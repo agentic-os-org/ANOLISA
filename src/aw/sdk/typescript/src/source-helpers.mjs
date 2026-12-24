@@ -264,6 +264,20 @@ export function snapshotInputArg(value, snapshotArg) {
   throw new AwError("source_input_snapshot_required");
 }
 
+// A selector miss permits opaque arguments. Still isolate every other argument.
+export function captureToolArgs(args, snapshotArg) {
+  let failure;
+  const callArgs = args.map((arg) => {
+    try {
+      return snapshotInputArg(arg, snapshotArg);
+    } catch (error) {
+      failure ??= { error };
+      return arg;
+    }
+  });
+  return { callArgs, failure };
+}
+
 export function snapshotStreamChunk(value) {
   const jsonCopy = clonePlainJson(value);
   return jsonCopy === UNCLONEABLE ? value : jsonCopy;

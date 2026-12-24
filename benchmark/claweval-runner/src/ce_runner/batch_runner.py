@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import hashlib
 import json
 import math
 import os
@@ -28,15 +29,24 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from ._common import (OPENCLAW_CONFIG, _REPO_DIR, attach_log_file,
                        detach_log_file, is_sandbox_task, load_config,
                        load_task_yaml, log, make_trace_dir,
-                       require_valid_config)
-from .agent import last_agent_error, run_agent, run_agent_with_user_agent
+                       require_valid_config, task_agent_id)
+from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
+from .batch_resume import (
+    atomic_write_json,
+    load_resume_state,
+    validate_resume_args,
+    write_batch_checkpoint,
+)
 from .infra import (check_gateway, cleanup_mock_services,
                     ensure_user_session_persistent, kill_mcp_bridges,
                     reap_orphan_agent_processes, restart_gateway,
@@ -45,9 +55,29 @@ from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
 from .preflight import find_missing_fixtures, run_preflight_checks
-from .sandbox import (attach_local_grader_files, collect_env_snapshot,
-                      convert_and_grade_sandbox, save_env_snapshot)
+from .sandbox import (
+    attach_local_grader_files,
+    collect_env_snapshot,
+    convert_and_grade_sandbox,
+    inject_sandbox_files,
+    save_env_snapshot,
+    trial_error_message,
+)
 from .session_trace_converter import fetch_audit_data
+
+
+@dataclass
+class _GradeTimer:
+    """One worker updates this trial's wall time before its future completes."""
+
+    wall_time_s: float
+    submitted: float
+
+    def run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return convert_and_grade_sandbox(*args, **kwargs)
+        finally:
+            self.wall_time_s += time.monotonic() - self.submitted
 
 
 def _collect_task_inputs(
@@ -79,11 +109,30 @@ def _collect_task_inputs(
         seen_ids[task_id] = task_yaml
         task_yamls.append(task_yaml)
         directory_map[task_yaml] = directory
+        # Use the mapping we actually selected, independent of its path,
+        # comments and YAML layout. Do not store prompts in the checkpoint.
+        definition = yaml.safe_dump(task, sort_keys=True, encoding="utf-8")
         metadata[task_id] = {
+            "task_yaml_sha256": hashlib.sha256(definition).hexdigest(),
             "task_name": task.get("task_name", "") or "",
             "difficulty": task.get("difficulty", "") or "",
         }
     return task_yamls, directory_map, metadata
+
+
+def _validate_chunk_worker_ids(
+    chunk_tasks: list[str], yaml_to_task_id: dict[str, str]
+) -> None:
+    """Reject worker-ID collisions among tasks registered in one chunk."""
+    seen_worker_ids: dict[str, str] = {}
+    for task_yaml in chunk_tasks:
+        worker_id = task_agent_id(yaml_to_task_id[task_yaml].strip())
+        if worker_id in seen_worker_ids:
+            raise ValueError(
+                f"Duplicate ClawEval worker ID {worker_id!r}: "
+                f"{seen_worker_ids[worker_id]} and {task_yaml}"
+            )
+        seen_worker_ids[worker_id] = task_yaml
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -93,8 +142,77 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
-def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
-              discover_tasks):
+def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
+    """Hold one writer from before checkpoint loading through final publication."""
+    try:
+        if os.name == "nt":
+            # A delete-on-close reservation also disappears on process exit.
+            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+            fd = os.open(Path(directory) / ".batch.lock", flags, 0o600)
+            lifetime.callback(os.close, fd)
+        else:
+            import fcntl
+
+            # Every checkpoint is replaced, so lock the stable directory inode.
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            lifetime.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, FileExistsError):
+        log(
+            f"[ERROR] Batch directory already in use: {directory}. "
+            "Retry after the active batch exits."
+        )
+        sys.exit(1)
+    except OSError as error:
+        log(f"[ERROR] Cannot lock batch directory {directory}: {error}")
+        sys.exit(1)
+
+
+def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> None:
+    """Check the fields used by the final report before starting pending work."""
+    fields = ["wall_time_s"]
+    if trials == 1:
+        fields.extend(("completion", "robustness", "communication", "safety"))
+    for entry in entries:
+        trial = entry["trial"]
+        source = f"task {entry['task_id']!r}, trial {trial['trial']}"
+        # load_resume_state checks the types of these fields when present.
+        for key in ("passed", "task_score"):
+            if key not in trial:
+                raise ValueError(f"{source}: missing {key}")
+        for key in fields:
+            value = trial.get(key)
+            try:
+                valid = type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                valid = False
+            if not valid or (key == "wall_time_s" and value < 0):
+                raise ValueError(f"{source}: invalid {key}")
+
+
+def run_batch(
+    args, get_judge_config, get_model_config, get_user_agent_config, discover_tasks
+):
+    """Run one batch with exclusive access to its output directory."""
+    with ExitStack() as lifetime:
+        _run_batch(
+            args,
+            get_judge_config,
+            get_model_config,
+            get_user_agent_config,
+            discover_tasks,
+            lifetime,
+        )
+
+
+def _run_batch(
+    args,
+    get_judge_config,
+    get_model_config,
+    get_user_agent_config,
+    discover_tasks,
+    lifetime: ExitStack,
+):
     """Execute batch of tasks with chunked parallel agent execution.
 
     Architecture (always-sandbox, chunked):
@@ -164,9 +282,12 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             if os.path.isdir(task_path) and os.path.isfile(os.path.join(task_path, "task.yaml")):
                 task_dirs.append(task_path)
             else:
-                log(f"[WARNING] Task not found: {name}")
+                log(f"[ERROR] Task not found: {name}")
         if not task_dirs:
             log(f"No valid tasks found from {source_desc}.")
+            sys.exit(1)
+        if len(task_dirs) != len(task_names):
+            log(f"[ERROR] Incomplete task selection from {source_desc}.")
             sys.exit(1)
         log(f"Loaded {len(task_dirs)} tasks from {source_desc}")
     else:
@@ -182,42 +303,106 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         log(f"[ERROR] Invalid batch task inputs: {error}")
         sys.exit(1)
 
-
     if getattr(args, "dry_run", False):
         log(f"Dry run: {len(task_dirs)} tasks x {trials} trials = {len(task_dirs) * trials} runs")
         for task_dir in task_dirs:
             log(f"  {os.path.basename(task_dir)}")
         return
 
+    resume_from_arg = getattr(args, "resume_from", None)
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    try:
+        resume_dir = validate_resume_args(resume_from_arg, retry_failed)
+    except ValueError as error:
+        log(f"[ERROR] {error}")
+        sys.exit(1)
+
     # Load config only after task selection so dry runs need no credentials.
     cfg = load_config(config_path) if config_path else {}
-    judge_config = get_judge_config(cfg)
+    judge_config = get_judge_config(cfg).copy()
+    # Match the grader's normalization before validation and checkpointing.
+    judge_config["model"] = str(judge_config.get("model") or "").strip()
     model_config = get_model_config(cfg)
     ua_config = get_user_agent_config(cfg)
     require_valid_config(config_path, judge_config, model_config)
+    skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
 
-    # Check gateway
-    gateway_port = check_gateway(OPENCLAW_CONFIG)
-    if not gateway_port:
-        log("[ERROR] openclaw gateway is not running")
+    ordered_task_ids = list(task_meta.keys())
+    yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
+
+    if resume_dir:
+        _reserve_trace_dir(resume_dir, lifetime)
+        try:
+            retained_entries, pending_trials_by_task = load_resume_state(
+                resume_dir,
+                ordered_task_ids,
+                trials,
+                retry_failed=retry_failed,
+                task_meta=task_meta,
+                judge_model=judge_config["model"],
+            )
+            _validate_retained_trials(retained_entries, trials)
+        except (OSError, ValueError) as error:
+            log(f"[ERROR] Cannot resume batch from {resume_dir}: {error}")
+            sys.exit(1)
+    else:
+        retained_entries = []
+        pending_trials_by_task = {
+            tid: list(range(1, trials + 1)) for tid in ordered_task_ids
+        }
+
+    pending_task_yamls = [
+        ty for ty in task_yamls_unique if pending_trials_by_task.get(yaml_to_task_id[ty])
+    ]
+    pending_task_dirs = [task_yaml_map[ty] for ty in pending_task_yamls]
+
+    # Only tasks registered together share a gateway config. Completed
+    # historical tasks stay in the selection, and chunks that are no longer
+    # pending must not fail a resume or --retry-failed before checkpoint load.
+    try:
+        for chunk_start in range(0, len(pending_task_yamls), chunk_size):
+            _validate_chunk_worker_ids(
+                pending_task_yamls[chunk_start : chunk_start + chunk_size],
+                yaml_to_task_id,
+            )
+    except ValueError as error:
+        log(f"[ERROR] Invalid batch task inputs: {error}")
         sys.exit(1)
 
+    # Check gateway only when there is pending work to execute
+    gateway_port = None
+    if pending_task_yamls:
+        gateway_port = check_gateway(OPENCLAW_CONFIG)
+        if not gateway_port:
+            log("[ERROR] openclaw gateway is not running")
+            sys.exit(1)
+
     total_runs = len(task_yamls_unique) * trials
-    trace_dir = make_trace_dir(getattr(args, 'trace_prefix', 'openclaw'))
+    trace_dir = resume_dir
+    if not trace_dir:
+        trace_dir = make_trace_dir(getattr(args, "trace_prefix", "openclaw"))
+        _reserve_trace_dir(trace_dir, lifetime)
 
     # Mirror every log() call to <trace_dir>/batch.log for postmortem debug.
     batch_log_path = os.path.join(trace_dir, "batch.log")
     attach_log_file(batch_log_path)
+    lifetime.callback(detach_log_file)
     log(f"Batch log: {batch_log_path}")
 
     n_with_files = sum(1 for td in task_dirs if is_sandbox_task(os.path.join(td, "task.yaml")))
     n_empty = len(task_dirs) - n_with_files
 
-    # Split tasks into chunks
-    n_chunks = math.ceil(len(task_yamls_unique) / chunk_size)
+    # Split pending tasks into chunks
+    n_chunks = math.ceil(len(pending_task_yamls) / chunk_size) if pending_task_yamls else 0
 
     log(f"Discovered {len(task_dirs)} tasks ({n_with_files} with sandbox_files, {n_empty} without)")
-    log(f"Gateway running on port {gateway_port}")
+    if resume_dir:
+        mode_desc = "retry-failed" if retry_failed else "resume"
+        pending_runs = sum(len(v) for v in pending_trials_by_task.values())
+        log(f"Resume mode ({mode_desc}): {len(retained_entries)} retained trial(s), "
+            f"{pending_runs} pending trial(s) across {len(pending_task_yamls)} task(s)")
+    if gateway_port:
+        log(f"Gateway running on port {gateway_port}")
     log(f"Model: {model_config['model_id']} @ {model_config['base_url']}")
     log(f"Judge: {judge_config['model']} @ {judge_config['base_url']}")
     log(f"Total task runs: {total_runs} ({len(task_dirs)} tasks x {trials} trials)")
@@ -228,13 +413,14 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     log("")
 
     # ── Pre-flight: ensure systemd user session persists ──────────────────
-    ensure_user_session_persistent()
+    if pending_task_yamls:
+        ensure_user_session_persistent()
 
     # ── Pre-flight: verify openclaw plugins + docker daemon are healthy ───
     # An intermittently broken openclaw install (e.g. a plugin that fails to
     # load) or an unreachable Docker daemon makes every task fail in confusing
     # ways, so abort the whole batch up front with an actionable message.
-    if not getattr(args, "skip_preflight", False):
+    if pending_task_yamls and not getattr(args, "skip_preflight", False):
         ok, preflight_errors = run_preflight_checks()
         if not ok:
             log(f"[ERROR] Pre-flight environment check failed "
@@ -249,7 +435,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
 
     # ── Pre-flight: warn on missing env vars for mock services ────────────
     _web_real_warned_tasks: set[str] = set()
-    for tyaml in task_yamls_unique:
+    for tyaml in pending_task_yamls:
         try:
             ty = load_task_yaml(tyaml)
             for svc in ty.get("services", []):
@@ -276,7 +462,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     # files and the agent fails the task with a confusing 0.2 score. Detect
     # them up front and skip those tasks (counted as errored, excluded from
     # avg_score) instead of burning ~45 min producing meaningless results.
-    missing_fixtures = find_missing_fixtures(task_dirs)
+    missing_fixtures = find_missing_fixtures(pending_task_dirs) if pending_task_dirs else {}
     if missing_fixtures:
         log(f"[WARNING] {len(missing_fixtures)} task(s) declare sandbox_files "
             f"that are missing on disk — these tasks will be SKIPPED "
@@ -295,10 +481,26 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         log("")
 
     # ── Chunked execution ────────────────────────────────────────────────
-    batch_results = []
-    finished_count = 0
+    batch_results = list(retained_entries)
+    finished_count = len(batch_results)
     wall_start = time.time()
     results_lock = __import__("threading").Lock()
+
+    def _save_checkpoint(*, final_results=None):
+        with results_lock:
+            snapshot = list(batch_results)
+        return write_batch_checkpoint(
+            trace_dir,
+            snapshot,
+            task_meta=task_meta,
+            judge_model=judge_config["model"],
+            trials_per_task=trials,
+            chunk_size=chunk_size,
+            n_chunks=n_chunks,
+            web_real_warned_tasks=_web_real_warned_tasks,
+            pass_at_k_fn=pass_at_k,
+            final_results=final_results,
+        )
 
     # Grade pool is sized independently of exec pool: each grader subprocess
     # hits the judge API (e.g. dashscope chat.completions), and N parallel
@@ -307,7 +509,6 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     # Default to min(parallel, 2); override with --grade-parallel.
     grade_parallel = getattr(args, "grade_parallel", 0) or min(parallel, 2)
     log(f"Grade pool workers: {grade_parallel} (judge API rate-limit guard)")
-    grade_pool = ThreadPoolExecutor(max_workers=grade_parallel)
     grade_futures: dict = {}
 
     # atexit hook — keeps a reference to the *current* chunk's setup_info
@@ -315,10 +516,25 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     _current_setup_info = {"ref": None}
     _cleanup_done = {"done": False}
 
+    # Never let a deferred checkpoint write outlive the directory lock.
+    @lifetime.callback
     def _emergency_cleanup():
         if _cleanup_done["done"]:
             return
+        atexit.unregister(_emergency_cleanup)
         _cleanup_done["done"] = True
+        # Executor shutdown waits for submitted grades, but it does not
+        # collect their results. Recover them while we still own the lock.
+        try:
+            if grade_futures:
+                _collect_completed(recovering=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            log(f"[atexit-cleanup] invalid grading result: {exc}")
+        try:
+            _save_checkpoint()
+            log("[atexit-cleanup] saved batch checkpoint")
+        except Exception as e:
+            log(f"[atexit-cleanup] save batch checkpoint failed: {e}")
         try:
             cleanup_mock_services()
             log("[atexit-cleanup] cleanup_mock_services succeeded")
@@ -333,15 +549,16 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         if si:
             try:
                 cleanup_parallel_workers(
-                    OPENCLAW_CONFIG, si, skip_dirs=False)
+                    OPENCLAW_CONFIG, si, skip_dirs=skip_cleanup_dirs)
                 log("[atexit-cleanup] cleanup_parallel_workers succeeded")
             except Exception as e:
                 log(f"[atexit-cleanup] cleanup_parallel_workers failed: {e}")
-        try:
-            restart_gateway(OPENCLAW_CONFIG, gateway_port)
-            log("[atexit-cleanup] restart_gateway succeeded")
-        except Exception as e:
-            log(f"[atexit-cleanup] restart_gateway failed: {e}")
+        if gateway_port:
+            try:
+                restart_gateway(OPENCLAW_CONFIG, gateway_port)
+                log("[atexit-cleanup] restart_gateway succeeded")
+            except Exception as e:
+                log(f"[atexit-cleanup] restart_gateway failed: {e}")
         try:
             reap_orphan_agent_processes()
             log("[atexit-cleanup] reap_orphan_agent_processes succeeded")
@@ -350,12 +567,25 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
 
     atexit.register(_emergency_cleanup)
 
-    def _collect_completed():
-        """Check for completed grade futures and log results."""
+    def _collect_completed(*, recovering: bool = False) -> None:
+        """Record completed grades, omitting progress output during cleanup."""
         nonlocal finished_count
         done_futs = [f for f in grade_futures if f.done()]
+        # An interrupt can land between recording an entry and retiring
+        # its future. Only the recovery pass needs to check for that gap.
+        recorded = set()
+        if recovering and done_futs:
+            recorded = {(e["task_id"], e["trial"]["trial"]) for e in batch_results}
         for fut in done_futs:
-            task_id, trial, t_submit, sid = grade_futures.pop(fut)
+            task_id, trial, timer, sid, saved_session = grade_futures[fut]
+            if recovering:
+                if (task_id, trial) in recorded or fut.cancelled():
+                    continue
+                # A worker interruption has no grade. Do not re-raise it over
+                # the original failure or prevent saving other workers' grades.
+                failure = fut.exception()
+                if failure is not None and not isinstance(failure, Exception):
+                    continue
             try:
                 result = fut.result()
             except Exception as exc:
@@ -363,10 +593,9 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                     "task_score": 0.0, "passed": False,
                     "completion": 0.0, "robustness": 0.0,
                     "communication": 0.0, "safety": 0.0,
-                    "error": str(exc),
+                    "error": trial_error_message(exc),
                 }
-            wall_t = time.time() - t_submit
-            result["wall_time_s"] = round(wall_t, 2)
+            result["wall_time_s"] = round(timer.wall_time_s, 2)
             with results_lock:
                 finished_count += 1
                 fc = finished_count
@@ -386,11 +615,17 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 "session_archive_file": result.get("session_archive_file"),
                 "session_origin_file": result.get("session_origin_file"),
             }
+            # A conversion failure can leave only the worker's saved copy.
+            if not entry["session_archive_file"] and os.path.isfile(saved_session):
+                entry["session_archive_file"] = saved_session
             for field in ("input_tokens", "output_tokens"):
                 if field in result:
                     entry[field] = result[field]
             with results_lock:
                 batch_results.append({"task_id": task_id, "trial": entry})
+            del grade_futures[fut]
+            if recovering:
+                continue
 
             status = "PASS" if result["passed"] else "FAIL"
             if result.get("error"):
@@ -436,10 +671,11 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         port_offset = slot["port_offset"]
 
         task_wall_start = time.time()
+        saved_session = None
 
         try:
-            # Unconditional reset — ensures clean state even for trial 1
-            reset_services_with_offset(task_yaml, port_offset)
+            # Services are already running and may hold a previous trial's actions.
+            reset_services_with_offset(task_yaml, port_offset, require_success=True)
 
             # Clear stale session files to prevent _find_session_file mtime
             # fallback from returning a previous trial's session
@@ -478,13 +714,14 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 # Inject task files into fresh container (no-op when empty).
                 runner = slot["sandbox_runner"]
                 task_def = slot["task_def"]
-                n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
+                inject_sandbox_files(runner, handle, task_def, task_dir)
 
                 # Run agent
-                if ua_enabled:
+                dialogue = DialogueProgress() if ua_enabled else None
+                if dialogue is not None:
                     session_file = run_agent_with_user_agent(
                         session_id, task_yaml, timeout, ua_config,
-                        agent_id=agent_id)
+                        agent_id=agent_id, progress=dialogue)
                 else:
                     session_file = run_agent(session_id, task_yaml, timeout,
                                             agent_id=agent_id)
@@ -499,9 +736,12 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                         "wall_time_s": round(time.time() - task_wall_start, 2),
                     }
 
+                # The next trial clears the worker directory even if grader
+                # setup, snapshot collection or audit capture fails.
+                saved_session = _preserve_session(session_file, task_id, trial)
+
                 # Inject grader files AFTER agent loop but BEFORE snapshot
-                n_grader = runner.inject_grader_files(handle, task_def,
-                                                      task_dir=task_dir)
+                inject_sandbox_files(runner, handle, task_def, task_dir, grader=True)
 
                 # Collect env_snapshot from sandbox container + host local grader files
                 task_data = load_task_yaml(task_yaml)
@@ -532,8 +772,10 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 gc.collect()
 
                 return {
-                    "task_id": task_id, "trial": trial,
-                    "session_file": _preserve_session(session_file, task_id, trial),
+                    "task_id": task_id,
+                    "trial": trial,
+                    "session_file": saved_session,
+                    "dialogue": dialogue,
                     "session_id": session_id,
                     "env_snapshot_path": env_snapshot_path,
                     "audit_data_path": audit_data_path,
@@ -543,23 +785,28 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 stop_sandbox_container(handle)
 
         except Exception as e:
-            log(f"[ERROR] {task_id} trial {trial} execution failed: {e}\n{traceback.format_exc()}")
-            return {
-                "task_id": task_id, "trial": trial,
-                "error": str(e),
+            log(
+                f"[ERROR] {task_id} trial {trial} execution failed: {e}\n{traceback.format_exc()}"
+            )
+            failure = {
+                "task_id": task_id,
+                "trial": trial,
+                "error": trial_error_message(e),
                 "wall_time_s": round(time.time() - task_wall_start, 2),
             }
+            if saved_session:
+                failure.update(session_id=session_id, session_file=saved_session)
+            return failure
 
-    def _execute_task_all_trials(task_yaml, task_dir, n_trials, task_slots):
-        """Execute all trials for a single task sequentially."""
+    def _execute_task_all_trials(task_yaml, task_dir, trial_numbers, task_slots):
+        """Execute pending trials for a single task sequentially."""
         results = []
-        for trial in range(1, n_trials + 1):
+        for trial in trial_numbers:
             result = _execute_one(task_yaml, task_dir, trial, task_slots)
             results.append(result)
         return results
 
     # ── Chunk loop ────────────────────────────────────────────────────────
-    skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
 
     # ── Layer 3: background orphan sweep (best-effort safety net) ─────────
     # Periodically reap claweval- tagged openclaw processes that have been
@@ -580,12 +827,12 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
 
     _sweep_thread = threading.Thread(
         target=_orphan_sweep_loop, name="orphan-sweep", daemon=True)
-    _sweep_thread.start()
 
-    for chunk_idx in range(n_chunks):
+    def _run_chunk(chunk_idx: int, exec_pool: ThreadPoolExecutor) -> None:
+        nonlocal finished_count
         chunk_start = chunk_idx * chunk_size
-        chunk_end = min(chunk_start + chunk_size, len(task_yamls_unique))
-        chunk_tasks = task_yamls_unique[chunk_start:chunk_end]
+        chunk_end = min(chunk_start + chunk_size, len(pending_task_yamls))
+        chunk_tasks = pending_task_yamls[chunk_start:chunk_end]
 
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Setting up tasks {chunk_start + 1}-{chunk_end}...")
 
@@ -596,8 +843,6 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         )
         task_slots = setup_info["task_slots"]
         _current_setup_info["ref"] = setup_info
-        # Reset the cleanup-done flag so atexit can fire for this chunk
-        _cleanup_done["done"] = False
 
         # Start mock services for this chunk's tasks (with port offsets)
         for tyaml, slot in task_slots.items():
@@ -632,17 +877,17 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Gateway ready. Starting execution.\n")
 
         # ── Phase 2: Parallel execution ───────────────────────────────────
-        exec_pool = ThreadPoolExecutor(max_workers=parallel)
         exec_futures = {}
 
         for tyaml in chunk_tasks:
             task_dir = task_yaml_map[tyaml]
             task = load_task_yaml(tyaml)
             task_id = task["task_id"]
+            trial_numbers = pending_trials_by_task.get(task_id, list(range(1, trials + 1)))
             mode_tag = " [with-files]" if is_sandbox_task(tyaml) else " [empty]"
-            log(f"  >> Submitting {task_id}{mode_tag} ({trials} trial{'s' if trials > 1 else ''})")
+            log(f"  >> Submitting {task_id}{mode_tag} ({len(trial_numbers)} trial{'s' if len(trial_numbers) > 1 else ''})")
 
-            fut = exec_pool.submit(_execute_task_all_trials, tyaml, task_dir, trials, task_slots)
+            fut = exec_pool.submit(_execute_task_all_trials, tyaml, task_dir, trial_numbers, task_slots)
             exec_futures[fut] = (tyaml, task_id)
 
         # Process execution results as they complete, submit grading
@@ -653,9 +898,12 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             except Exception as exc:
                 log(f"[ERROR] {submitted_task_id} execution future failed: "
                     f"{exc}\n{traceback.format_exc()}")
+                failed_trials = pending_trials_by_task.get(
+                    submitted_task_id, list(range(1, trials + 1))
+                )
                 trial_results = [
-                    {"task_id": submitted_task_id, "trial": t, "error": str(exc)}
-                    for t in range(1, trials + 1)
+                    {"task_id": submitted_task_id, "trial": t, "error": trial_error_message(exc)}
+                    for t in failed_trials
                 ]
 
             for exec_result in trial_results:
@@ -675,6 +923,9 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                         "error": exec_result["error"],
                         "wall_time_s": exec_result.get("wall_time_s", 0),
                     }
+                    if exec_result.get("session_file"):
+                        entry["session_id"] = exec_result["session_id"]
+                        entry["session_archive_file"] = exec_result["session_file"]
                     with results_lock:
                         batch_results.append({"task_id": task_id, "trial": entry})
                     log(f"  [{fc}/{total_runs}] {task_id}: 0.00  ERROR: {exec_result['error'][:60]}")
@@ -683,21 +934,22 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 # Submit convert+grade
                 session_file = exec_result["session_file"]
                 sid = exec_result.get("session_id", "")
-                t_submit = time.time() - exec_result.get("wall_time_s", 0)
 
                 # Determine port offset for correct audit-data fetching
                 _slot = task_slots.get(task_yaml, {})
                 _port_offset = _slot.get("port_offset", 0)
 
+                timer = _GradeTimer(exec_wt, time.monotonic())
                 gfut = grade_pool.submit(
-                    convert_and_grade_sandbox, task_id, session_file,
+                    timer.run, task_id, session_file,
                     task_yaml, trace_dir, judge_config,
                     exec_result.get("env_snapshot_path"), sid,
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
+                    dialogue=exec_result.get("dialogue"),
                 )
+                grade_futures[gfut] = (task_id, trial, timer, sid, session_file)
                 log(f"  >> grading {task_id} trial {trial}")
-                grade_futures[gfut] = (task_id, trial, t_submit, sid)
 
                 _collect_completed()
 
@@ -707,13 +959,18 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             # ports for audit-data, but does not need the stdio bridge.
             kill_mcp_bridges(task_yaml)
 
-        exec_pool.shutdown(wait=True)
-
         # Wait for this chunk's grading to complete before cleanup
         # (grading may need mock services for audit-data fetching)
         while grade_futures:
             time.sleep(0.5)
             _collect_completed()
+
+        # Persist chunk progress atomically before tearing down services
+        try:
+            ckpt_path = _save_checkpoint()
+            log(f"[chunk {chunk_idx + 1}/{n_chunks}] Saved batch checkpoint -> {ckpt_path}")
+        except Exception as e:
+            log(f"[WARN] Failed to save batch checkpoint: {e}")
 
         # ── Phase 3: Cleanup this chunk ───────────────────────────────────
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Cleaning up...")
@@ -738,23 +995,30 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         log(f"[chunk {chunk_idx + 1}/{n_chunks}] Chunk complete.\n")
         time.sleep(3)
 
-    # Mark cleanup done so atexit doesn't repeat
-    _cleanup_done["done"] = True
-
-    # Final gateway restart to restore clean state
+    # Drain workers and stop the sweep before the batch lifetime runs
+    # emergency cleanup and releases the directory lock on failure.
     try:
-        restart_gateway(OPENCLAW_CONFIG, gateway_port)
-    except RuntimeError as e:
-        log(f"[WARN] Final gateway restart skipped: {e}")
+        _sweep_thread.start()
+        with ThreadPoolExecutor(max_workers=grade_parallel) as grade_pool:
+            for chunk_idx in range(n_chunks):
+                with ThreadPoolExecutor(max_workers=parallel) as exec_pool:
+                    _run_chunk(chunk_idx, exec_pool)
+    finally:
+        _sweep_stop.set()
+        if _sweep_thread.ident is not None:
+            _sweep_thread.join(timeout=5)
+
+    _cleanup_done["done"] = True
     atexit.unregister(_emergency_cleanup)
 
-    # Stop the background orphan sweep thread
-    _sweep_stop.set()
-    _sweep_thread.join(timeout=5)
+    # Final gateway restart to restore clean state
+    if gateway_port:
+        try:
+            restart_gateway(OPENCLAW_CONFIG, gateway_port)
+        except RuntimeError as e:
+            log(f"[WARN] Final gateway restart skipped: {e}")
 
-    grade_pool.shutdown(wait=True)
-
-    # ── Aggregate results per task ───────────────────────────────────────
+    # Aggregate results per task.
     task_results = {}
     for entry in batch_results:
         tid = entry["task_id"]
@@ -775,8 +1039,9 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         tr["trials"].sort(key=lambda trial: trial["trial"])
         trials_list = tr["trials"]
         n = len(trials_list)
-        c = sum(1 for t in trials_list if t["passed"])
         errors = [t for t in trials_list if t.get("error")]
+        valid = [t for t in trials_list if not t.get("error")]
+        c = sum(1 for t in valid if t.get("passed"))
 
         for t in trials_list:
             total_wall_time += t["wall_time_s"]
@@ -784,7 +1049,6 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         if errors:
             n_errored += 1
 
-        valid = [t for t in trials_list if not t.get("error")]
         avg_score = sum(t["task_score"] for t in valid) / len(valid) if valid else 0.0
         if valid:
             score_sum += avg_score
@@ -798,7 +1062,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         tr["avg_score"] = round(avg_score, 4)
         tr["pass_at_1"] = pass_at_k(n, c, 1)
         tr["pass_hat_k"] = (c / n) ** n if n > 0 else 0.0
-        tr["avg_passed"] = avg_score >= 0.75
+        tr["avg_passed"] = tr["avg_score"] >= 0.75
         tr["error"] = errors[0].get("error", "all trials errored") if (errors and not valid) else None
         tr["n"] = n
         tr["c"] = c
@@ -811,6 +1075,44 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         if task_results
         else None
     )
+
+    # Publish the final scores and session map through the checkpoint writer.
+    # Reopening those files in place can truncate valid results on failure.
+    final_results = [
+        {
+            "task_id": tr["task_id"],
+            "task_name": task_meta.get(tr["task_id"], {}).get("task_name", ""),
+            "difficulty": task_meta.get(tr["task_id"], {}).get("difficulty", ""),
+            "trials": tr["trials"],
+            "error": tr["error"],
+            "avg_score": tr["avg_score"],
+            "pass_at_1": tr["pass_at_1"],
+            "pass_hat_k": tr["pass_hat_k"],
+            "avg_passed": tr["avg_passed"],
+        }
+        for tr in task_results.values()
+    ]
+    summary_file = os.path.join(trace_dir, "batch_summary.json")
+    try:
+        _save_checkpoint(final_results=final_results)
+        atomic_write_json(
+            summary_file,
+            {
+                "tasks": len(task_results),
+                "trials_per_task": trials,
+                "chunk_size": chunk_size,
+                "n_chunks": n_chunks,
+                f"pass_hat_{trials}": n_pass_hat_1,
+                f"pass_at_{trials}": tasks_with_pass,
+                "mean_pass_at_1": mean_pass_at_1,
+                "errored": n_errored,
+                "avg_score": round(avg_score_final, 4),
+                "total_wall_time_s": round(total_wall_time, 2),
+            },
+        )
+    except Exception:
+        detach_log_file()
+        raise
 
     # ── Print summary ────────────────────────────────────────────────────
     log("=" * 60)
@@ -831,16 +1133,11 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     for tid in sorted(task_results.keys()):
         tr = task_results[tid]
         avg = tr["avg_score"]
-        status = "PASS" if avg >= 0.75 else "FAIL"
+        status = "PASS" if tr["avg_passed"] else "FAIL"
         has_error = any(t.get("error") for t in tr["trials"])
         if has_error and not any(not t.get("error") for t in tr["trials"]):
             status = "ERROR"
 
-        last = tr["trials"][-1]
-        c_s = last["completion"]
-        r_s = last["robustness"]
-        m_s = last["communication"]
-        s_s = last["safety"]
         wt = sum(t["wall_time_s"] for t in tr["trials"])
 
         label = f"  {tid:<40s}  {avg:.2f}  {status}"
@@ -850,6 +1147,11 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             label += f"  pass^{tr['n']}={'Y' if tr['c'] == tr['n'] else 'N'}"
             label += f"  pass@{tr['n']}={'Y' if tr['c'] > 0 else 'N'}"
         else:
+            last = tr["trials"][-1]
+            c_s = last["completion"]
+            r_s = last["robustness"]
+            m_s = last["communication"]
+            s_s = last["safety"]
             label += f"  C={c_s:.2f} R={r_s:.2f} M={m_s:.2f} S={s_s:.2f}"
         label += f"  TIME=wall {wt:.1f}s"
         log(label)
@@ -857,76 +1159,6 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     log("\u2500" * 60)
     log(f"Trace dir: {trace_dir}")
 
-    # ── Write batch_results.json ─────────────────────────────────────────
-    results_file = os.path.join(trace_dir, "batch_results.json")
-    with open(results_file, "w") as f:
-        json.dump([
-            {
-                "task_id": tr["task_id"],
-                "task_name": task_meta.get(tr["task_id"], {}).get("task_name", ""),
-                "difficulty": task_meta.get(tr["task_id"], {}).get("difficulty", ""),
-                "trials": tr["trials"],
-                "error": tr["error"],
-                "avg_score": tr["avg_score"],
-                "pass_at_1": tr["pass_at_1"],
-                "pass_hat_k": tr["pass_hat_k"],
-                "avg_passed": tr["avg_passed"],
-                "task_note": (
-                    ["SERP_DEV_KEY not set — web_search returns empty results"]
-                    if tr["task_id"] in _web_real_warned_tasks else []
-                ),
-            }
-            for tr in task_results.values()
-        ], f, indent=2, ensure_ascii=False)
-
-    # ── Write batch_summary.json ─────────────────────────────────────────
-    summary_file = os.path.join(trace_dir, "batch_summary.json")
-    with open(summary_file, "w") as f:
-        json.dump(
-            {
-                "tasks": len(task_results),
-                "trials_per_task": trials,
-                "chunk_size": chunk_size,
-                "n_chunks": n_chunks,
-                f"pass_hat_{trials}": n_pass_hat_1,
-                f"pass_at_{trials}": tasks_with_pass,
-                "mean_pass_at_1": mean_pass_at_1,
-                "errored": n_errored,
-                "avg_score": round(avg_score_final, 4),
-                "total_wall_time_s": round(total_wall_time, 2),
-            },
-            f,
-            indent=2,
-        )
-
-    log(f"Results: {results_file}")
-
-    # ── Write session_map.json (trace ↔ openclaw session mapping) ───────────
-    session_map_entries = []
-    for entry in batch_results:
-        tid = entry["task_id"]
-        t = entry["trial"]
-        trace_path = t.get("trace_file")
-        archive_path = t.get("session_archive_file")
-        if not trace_path and not archive_path:
-            continue
-        session_map_entries.append({
-            "task_id": tid,
-            "trial": t.get("trial"),
-            "session_id": t.get("session_id", ""),
-            "trace_file": (os.path.relpath(trace_path, trace_dir)
-                           if trace_path else ""),
-            "session_file": (os.path.relpath(archive_path, trace_dir)
-                             if archive_path else ""),
-            "original_session_path": t.get("session_origin_file") or "",
-        })
-    session_map_file = os.path.join(trace_dir, "session_map.json")
-    with open(session_map_file, "w") as f:
-        json.dump({
-            "trace_dir": trace_dir,
-            "sessions_dir": "sessions",
-            "entries": session_map_entries,
-        }, f, indent=2, ensure_ascii=False)
-    log(f"Session map: {session_map_file}")
-
+    log(f"Results: {os.path.join(trace_dir, 'batch_results.json')}")
+    log(f"Session map: {os.path.join(trace_dir, 'session_map.json')}")
     detach_log_file()

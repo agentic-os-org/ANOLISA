@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
-from functools import lru_cache
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,22 @@ logger = logging.getLogger(__name__)
 
 _INPUT_MANIFESTS_DIR = "input-manifests"
 _INPUT_MANIFEST_SCHEMA_VERSION = 1
+_CORE_MANIFEST_KEYS = frozenset(
+    {
+        "schema_version",
+        "manifest_path",
+        "instance_id",
+        "agent_name",
+        "dataset",
+        "settings",
+        "runtime",
+        "prompt",
+        "files",
+        "metadata",
+        "runner",
+    }
+)
+_CORE_FILE_KEYS = frozenset({"per_case_prompt", "builtin_skill"})
 
 
 def _safe_manifest_component(value: str) -> str:
@@ -48,16 +66,41 @@ def _safe_manifest_component(value: str) -> str:
     return safe or "instance"
 
 
-@lru_cache(maxsize=1)
+_RUNNER_GIT_INFO_CACHE: dict[str, Any] | None = None
+
+
+def _find_repo_root(start: Path | None = None) -> Path:
+    here = (start or Path(__file__)).resolve()
+    for candidate in (here, *here.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return here.parents[min(3, len(here.parents) - 1)]
+
+
 def _runner_git_info() -> dict[str, Any]:
-    repo_root = Path(__file__).resolve().parents[3]
+    global _RUNNER_GIT_INFO_CACHE
+    if _RUNNER_GIT_INFO_CACHE is not None:
+        return _RUNNER_GIT_INFO_CACHE
+    repo_root = _find_repo_root()
     status = get_git_status_porcelain(repo_root, timeout=5)
-    return {
+    commit = get_git_revision(repo_root, timeout=5)
+    info = {
         "repo_root": str(repo_root),
-        "commit": get_git_revision(repo_root, timeout=5),
+        "commit": commit,
         "dirty": bool(status),
         "status_porcelain_sha256": sha256_text(status or ""),
     }
+    if commit and status is not None:
+        _RUNNER_GIT_INFO_CACHE = info
+    return info
+
+
+def _clear_runner_git_info_cache() -> None:
+    global _RUNNER_GIT_INFO_CACHE
+    _RUNNER_GIT_INFO_CACHE = None
+
+
+_runner_git_info.cache_clear = _clear_runner_git_info_cache  # type: ignore[attr-defined]
 
 
 def _manifest_path(output_dir: Path, instance_id: str) -> Path:
@@ -86,7 +129,14 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         if settings.agent.use_skill
         else {"path": None, "exists": False},
     }
-    files.update(agent_manifest.files)
+    for file_key, file_value in agent_manifest.files.items():
+        if file_key in _CORE_FILE_KEYS:
+            logger.warning("INPUT_MANIFEST_RESERVED_FILE_KEY_IGNORED key=%s", file_key)
+            continue
+        files[file_key] = copy.deepcopy(file_value)
+
+    explicit_image = artifacts.docker_image_name.strip() if artifacts.docker_image_name else ""
+    docker_image_name = explicit_image or get_docker_image_name(instance)
 
     manifest: dict[str, Any] = {
         "schema_version": _INPUT_MANIFEST_SCHEMA_VERSION,
@@ -109,25 +159,50 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         "runtime": {
             "work_dir": str(prepared.work_dir),
             "base_revision": prepared.base_revision,
-            "docker_image_name": artifacts.docker_image_name or get_docker_image_name(instance),
+            "docker_image_name": docker_image_name,
             "timeout": prepared.timeout,
             "max_turns": prepared.max_turns,
         },
         "prompt": text_record(prepared.prompt),
         "files": files,
         "metadata": metadata,
-        "runner": _runner_git_info(),
+        "runner": copy.deepcopy(_runner_git_info()),
     }
-    manifest.update(agent_manifest.sections)
+    for section_key, section_value in agent_manifest.sections.items():
+        if section_key in _CORE_MANIFEST_KEYS:
+            logger.warning("INPUT_MANIFEST_RESERVED_SECTION_IGNORED key=%s", section_key)
+            continue
+        manifest[section_key] = copy.deepcopy(section_value)
     return manifest
 
 
 def write_input_manifest(output_dir: Path, *, agent_name: str, prepared: PreparedAgentRun) -> Path:
-    """Write ``input-manifests/<instance_id>.json`` and return its path."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    """Write ``input-manifests/<instance_id>/input_manifest.json`` atomically and return its path."""
     path = _manifest_path(output_dir, prepared.instance.instance_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    manifests_root = output_dir / _INPUT_MANIFESTS_DIR
+    for target in (output_dir, manifests_root, path.parent, path):
+        if target.is_symlink():
+            raise ValueError(f"Refusing to write input manifest through symlink path: {target}")
     payload = build_input_manifest(agent_name=agent_name, prepared=prepared, manifest_path=path)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    except BaseException:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
     logger.info("INPUT_MANIFEST_WRITE instance=%s file=%s", prepared.instance.instance_id, path)
     return path

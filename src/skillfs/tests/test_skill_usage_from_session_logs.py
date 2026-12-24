@@ -26,6 +26,8 @@ Baseline on unchanged main:
   redirection operator.
 """
 
+import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -76,6 +78,154 @@ class SessionLogsTestCase(unittest.TestCase):
             text=True,
             timeout=timeout,
         )
+
+
+class TestSessionReportOutput(SessionLogsTestCase):
+    def test_failed_write_does_not_publish_a_partial_report(self):
+        import runpy
+
+        self.write_log([tool_call("cat skills/editor/SKILL.md")])
+        output = self.logs_dir / "report.json"
+        args = [str(SCRIPT), "--logs-dir", str(self.logs_dir), "--output", str(output)]
+
+        def fail_after_prefix(obj, stream, **kwargs):
+            stream.write('{"workspaces": ')
+            stream.flush()
+            raise OSError("simulated write failure")
+
+        for previous in (None, b'{"previous": true}'):
+            with self.subTest(previous=previous):
+                if previous is not None:
+                    output.write_bytes(previous)
+                before = set(self.logs_dir.iterdir())
+                with mock.patch.object(sys, "argv", args), mock.patch.object(
+                    json, "dump", side_effect=fail_after_prefix
+                ), mock.patch("builtins.print"), self.assertRaisesRegex(OSError, "simulated"):
+                    runpy.run_path(str(SCRIPT), run_name="__main__")
+                self.assertEqual(set(self.logs_dir.iterdir()), before)
+                if previous is not None:
+                    self.assertEqual(output.read_bytes(), previous)
+
+    def test_directory_suffix_does_not_overwrite_a_regular_report(self):
+        output = self.logs_dir / "report.json"
+        output.write_bytes(b"{}")
+        result = self.run_cli("--output", str(output) + os.sep)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output.read_bytes(), b"{}")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions and links")
+    def test_refresh_through_symlink_keeps_link_and_target_mode(self):
+        self.write_log([tool_call("cat skills/editor/SKILL.md")])
+        target = self.logs_dir / "report.json"
+        target.write_bytes(b"{}")
+        target.chmod(0o640)
+        alias = self.logs_dir / "latest.json"
+        alias.symlink_to(target.name)
+        result = self.run_cli("--output", str(alias))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        report = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"editor": 1}})
+
+
+class TestSessionExportInputs(SessionLogsTestCase):
+    def export_after_rotation(self, report: Path, *, replace: bool) -> None:
+        # Rotate between the read and the export without racing a subprocess.
+        spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        analyze = mod.analyze_all_sessions
+
+        def rotate(*args: object, **kwargs: object) -> dict:
+            results = analyze(*args, **kwargs)
+            self.log.rename(self.log.with_suffix(".jsonl.old"))
+            if replace:
+                self.write_log(['{"type": "session"}'])
+            return results
+
+        argv = [str(SCRIPT), "--logs-dir", str(self.logs_dir), "--output", str(report)]
+        with (
+            mock.patch.object(mod, "analyze_all_sessions", side_effect=rotate),
+            mock.patch.object(sys, "argv", argv),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            mod.main()
+
+    def test_rotated_session_hard_link_is_still_protected(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        original = self.log.read_bytes()
+        report = self.logs_dir / "report.json"
+        os.link(self.log, report)
+        with self.assertRaises(SystemExit) as error:
+            self.export_after_rotation(report, replace=True)
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.log.with_suffix(".jsonl.old").read_bytes(), original)
+
+    def test_moved_session_allows_unrelated_export(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        report = self.logs_dir / "report.json"
+        report.write_text("stale report", encoding="utf-8")
+        self.export_after_rotation(report, replace=False)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["by_agent"]["agent-1"], {"web": 1})
+
+    def test_replacement_at_original_path_is_also_protected(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        with self.assertRaises(SystemExit) as error:
+            self.export_after_rotation(self.log, replace=True)
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.log.read_text(encoding="utf-8"), '{"type": "session"}\n')
+
+    def assert_preserved(self, source: Path, destination: Path) -> None:
+        original = source.read_bytes()
+        result = self.run_cli("--output", str(destination))
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--output", result.stderr)
+        self.assertNotIn("Report saved", result.stdout)
+
+    def test_cannot_replace_config_or_session_with_no_calls(self) -> None:
+        config = self.logs_dir / "openclaw.json"
+        config.write_text('{"agents": {"list": []}}', encoding="utf-8")
+        self.write_log(['{"type": "session"}'])
+        for source in (config, self.log):
+            with self.subTest(source=source):
+                self.assert_preserved(source, source)
+
+    def test_cannot_replace_session_through_hard_link(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        alias = self.logs_dir / "report.json"
+        os.link(self.log, alias)
+        self.assert_preserved(self.log, alias)
+
+    def test_existing_unrelated_hard_link_updates_both_names(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        original = self.log.read_bytes()
+        report = self.logs_dir / "report.json"
+        previous = b"previous" * 500
+        report.write_bytes(previous)
+        alias = self.logs_dir / "latest.json"
+        os.link(report, alias)
+        result = self.run_cli("--output", str(alias))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(report.samefile(alias))
+        updated = report.read_bytes()
+        self.assertEqual(alias.read_bytes(), updated)
+        self.assertLess(len(updated), len(previous))
+        self.assertNotIn(b"previous", updated)
+        self.assertEqual(json.loads(updated)["by_agent"]["agent-1"], {"web": 1})
+        self.assertEqual(self.log.read_bytes(), original)
+
+    def test_existing_unrelated_output_is_replaced(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        report = self.logs_dir / "report.json"
+        report.write_text("previous" * 500, encoding="utf-8")
+        result = self.run_cli("--output", str(report))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["by_agent"]["agent-1"], {"web": 1})
 
 
 class TestNativeSkillReads(SessionLogsTestCase):
@@ -133,6 +283,52 @@ class TestNativeSkillReads(SessionLogsTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(report["by_agent"], {"agent-1": {"web": 2}})
+
+
+class TestWorkspaceFallback(SessionLogsTestCase):
+    def test_config_is_agent_specific_and_cwd_wins(self) -> None:
+        ws = self.logs_dir / "configured"
+        (ws / "skills/web").mkdir(parents=True)
+        (ws / "skills/LICENSE").touch()
+        other = self.logs_dir / "empty"
+        (other / "skills").mkdir(parents=True)
+        agents = [
+            {"id": "agent-1", "workspace": str(ws)},
+            {"id": "agent-2", "workspace": str(other)},
+        ]
+        config = self.logs_dir / "openclaw.json"
+        config.write_text(json.dumps({"agents": {"list": agents}}), encoding="utf-8")
+        calls = [tool_call("ls /skills/web"), tool_call("cat /skills/LICENSE")]
+        self.write_log(["{}", *calls])
+        self.log.with_name("override.jsonl").write_text(
+            "\n".join([json.dumps({"cwd": str(other)}), *calls]), encoding="utf-8"
+        )
+        second = self.logs_dir / "agents/agent-2/sessions/s2.jsonl"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(self.log.read_bytes())
+        output = self.logs_dir / "out.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 1}})
+        self.assertEqual(report["by_date"], {"2026-01-01": {"web": 1}})
+        (session,) = report["by_session"]
+        self.assertEqual(session["workspace"], str(ws))
+        self.assertEqual(session["calls"], 1)
+        self.assertEqual(session["skills"], {"web": 1})
+
+    def test_missing_config_never_borrows_another_session_cwd(self) -> None:
+        (self.logs_dir / "skills").mkdir()
+        self.write_log([json.dumps({"cwd": str(self.logs_dir)})])
+        self.log.with_name("later.jsonl").write_text(
+            tool_call("ls /skills/web"), encoding="utf-8"
+        )
+        for invalid_config in (False, True):
+            if invalid_config:
+                (self.logs_dir / "openclaw.json").mkdir()
+            proc = self.run_cli()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("web: 1", proc.stdout)
 
 
 class TestSessionLogDiscovery(SessionLogsTestCase):
@@ -211,8 +407,6 @@ class TestDateBuckets(SessionLogsTestCase):
                 )
 
     def test_boolean_timestamps_are_rejected_and_ignored(self):
-        import importlib.util
-
         spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -824,6 +1018,99 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
         self.assertIn("Total skill calls: 0", proc.stdout)
         self.assertNotIn("web:", proc.stdout)
+
+
+class TestCatalogScanAvoidance(SessionLogsTestCase):
+    """Ordinary shell commands must not scan every installed skill."""
+
+    def import_script(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import skill_usage_from_session_logs as skill_usage
+
+        return skill_usage
+
+    def release_script(self):
+        sys.path.pop(0)
+        sys.modules.pop("skill_usage_from_session_logs", None)
+
+    def make_workspace(self):
+        workspace = self.logs_dir / "ws"
+        (workspace / "skills" / "web").mkdir(parents=True)
+        (workspace / "skills" / "web-search").mkdir(parents=True)
+        return workspace
+
+    def test_unrelated_commands_make_no_reference_scans(self):
+        workspace = self.make_workspace()
+        self.write_log(
+            [
+                json.dumps({"cwd": str(workspace)}),
+                *[
+                    tool_call(command)
+                    for command in (
+                        "git status",
+                        "pwd",
+                        "python -V",
+                        "ls docs",
+                        "cat docs/skill-notes.md",
+                    )
+                ],
+            ]
+        )
+        skill_usage = self.import_script()
+        try:
+            with mock.patch.object(
+                skill_usage, "_references_path", wraps=skill_usage._references_path
+            ) as references_path:
+                _, by_skill, _ = skill_usage.analyze_session_file(self.log)
+            self.assertEqual(by_skill, {})
+            self.assertEqual(references_path.call_count, 0)
+        finally:
+            self.release_script()
+
+    def test_mixed_session_scans_only_skill_commands_and_sorts_once(self):
+        workspace = self.make_workspace()
+        skill_root = workspace / "skills"
+        web = (skill_root / "web" / "run.py").as_posix()
+        web_search = (skill_root / "web-search" / "run.py").as_posix()
+        web_dir = (skill_root / "web").as_posix()
+        self.write_log(
+            [
+                json.dumps({"cwd": str(workspace)}),
+                *[
+                    tool_call(command)
+                    for command in ("git status", "pwd", "python -V", "ls docs")
+                ]
+                * 5,
+                tool_call(f"python {web}"),
+                tool_call(f"python {web_search}"),
+                # Both paths are named; the most specific skill must still win.
+                tool_call(f"python {web_search} && cd {web_dir}"),
+            ]
+        )
+        skill_usage = self.import_script()
+        try:
+            paths = {
+                "web": (skill_root / "web").as_posix(),
+                "web-search": (skill_root / "web-search").as_posix(),
+            }
+            with mock.patch.object(
+                skill_usage, "get_skill_paths", return_value=paths
+            ), mock.patch.object(
+                skill_usage,
+                "_sorted_skill_paths",
+                wraps=skill_usage._sorted_skill_paths,
+            ) as sorted_paths, mock.patch.object(
+                skill_usage, "_references_path", wraps=skill_usage._references_path
+            ) as references_path:
+                _, by_skill, _ = skill_usage.analyze_session_file(self.log)
+            self.assertEqual(by_skill, {"web": 1, "web-search": 2})
+            self.assertEqual(sorted_paths.call_count, 1)
+            # 20 unrelated commands would have caused 40 scans before; only the
+            # three skill-bearing commands may touch the sorted catalog.
+            self.assertGreaterEqual(references_path.call_count, 3)
+            self.assertLessEqual(references_path.call_count, 6)
+        finally:
+            self.release_script()
 
 
 class TestConfigWorkspaces(SessionLogsTestCase):

@@ -135,6 +135,32 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
                 ["mcp.json", "mcp.json.bak"],
             )
 
+    def test_existing_regular_backup_is_preserved_and_aborts_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            backup = root / "mcp.json.bak"
+            backup.write_bytes(b"earlier valuable backup")
+
+            res = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), VALID_MERGE_PAYLOAD, "--merge", str(config)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("backup already exists", res.stderr)
+            self.assertIn("refusing to overwrite", res.stderr)
+            self.assertEqual(backup.read_bytes(), b"earlier valuable backup")
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir()),
+                ["mcp.json", "mcp.json.bak"],
+            )
+
     @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
     def test_malformed_backup_stages_0600_before_writing_secrets(self) -> None:
         module = _load_module()
@@ -169,6 +195,23 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
                 sorted(p.name for p in root.iterdir()),
                 ["mcp.json", "mcp.json.bak"],
             )
+
+    def test_absent_backup_replace_failure_leaves_no_staging_files(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            stderr = io.StringIO()
+            with mock.patch.object(module.os, "replace", side_effect=OSError("disk full")), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("ERROR: Cannot back up", stderr.getvalue())
+            self.assertNotIn("Original kept at", stderr.getvalue())
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["mcp.json"])
 
 
 if __name__ == "__main__":

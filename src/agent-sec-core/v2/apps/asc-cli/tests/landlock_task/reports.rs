@@ -10,10 +10,184 @@ use std::process::{Command, Stdio};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::Value;
 
-use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, file, launch, statement, tree};
+use super::{CLI, EXEC, Fixture, PYTHON, READ, READ_WRITE, WRITE, file, launch, statement, tree};
 
 fn kernel_tests_enabled() -> bool {
     std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_some()
+}
+
+#[test]
+fn inline_cedar_and_envelopes_match_policy_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("permit.cedar");
+    let cedar = format!("permit(principal, {READ}, resource);");
+    let check = |input: &Path| {
+        let output = launch(input)
+            .args(["--check", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), report["decision"] == "allow");
+        report
+    };
+    for input in [
+        cedar.clone(),
+        format!("  // policy\n@id(\"read\")\n{cedar}"),
+        format!("forbid (principal, {READ}, resource);"),
+        serde_json::json!({
+            "language": "cedar",
+            "content": {
+                "schema": asc_policy_cedar::schema::embedded_reference(),
+                "text": cedar
+            }
+        })
+        .to_string(),
+    ] {
+        fs::write(&path, &input).unwrap();
+        let report = check(&path);
+        assert_ne!(report["error"]["stage"], "policy", "{report}");
+        if kernel_tests_enabled() {
+            assert_eq!(report["installation"], "installed", "{report}");
+        }
+        assert_eq!(check(Path::new(&input)), report);
+    }
+    assert_eq!(
+        check(Path::new("permit(broken);"))["error"]["stage"],
+        "policy"
+    );
+    assert_eq!(
+        check(&tmp.path().join("missing.cedar"))["error"]["stage"],
+        "policy"
+    );
+}
+
+#[test]
+fn best_effort_skips_symlink_grants_without_granting_the_target() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("alias");
+    let target = fixture.root.join("denied");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let policy = fixture.root.join("symlink.cedar");
+    let grant = format!(
+        "@id(\"alias-read\")\n{}",
+        statement("permit", READ, "when", &tree(&alias))
+    );
+    fs::write(&policy, &grant).unwrap();
+    let check = || {
+        let output = launch(&policy)
+            .args(["--check", "--best-effort", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{report}");
+        assert_eq!(report["installation"], "installed");
+        assert_eq!(report["diagnostics"][0]["kind"], "skipped_grant");
+        assert_eq!(report["diagnostics"][0]["statement_id"], "alias-read");
+        assert!(
+            report["diagnostics"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(alias.to_str().unwrap())
+        );
+        report
+    };
+    assert_eq!(check()["projected"], serde_json::json!([]));
+
+    let mixed = grant + &statement("permit", READ, "when", &tree(Path::new("/usr")));
+    fs::write(&policy, mixed).unwrap();
+    let report = check();
+    assert_eq!(report["projected"].as_array().unwrap().len(), 1);
+    assert_eq!(report["projected"][0]["path"], "/usr");
+    let output = launch(&policy)
+        .args(["--best-effort", "--", "/usr/bin/cat"])
+        .arg(target.join("entry"))
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("alias-read"), "{stderr}");
+    assert!(stderr.contains("entry: Permission denied"), "{stderr}");
+}
+
+#[test]
+fn skipped_grants_do_not_mask_later_pin_errors() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("alias");
+    std::os::unix::fs::symlink(fixture.root.join("denied"), &alias).unwrap();
+    let child = file(&alias.join("entry"));
+    let missing = fixture.root.join("missing");
+    let policy = statement("permit", READ, "when", &file(Path::new("/dev/urandom")))
+        + &statement("permit", READ, "when", &child)
+        + &statement("permit", EXEC, "when", &child)
+        + &statement("permit", READ, "when", &file(&missing));
+    let output = launch(Path::new(&policy))
+        .args(["--check", "--best-effort", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["installation"], "not_attempted");
+    assert_eq!(report["error"]["stage"], "policy");
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(missing.to_str().unwrap()),
+        "{report}"
+    );
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 3, "{report}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item["kind"] == "skipped_grant")
+    );
+    assert_ne!(
+        diagnostics[1]["statement_id"],
+        diagnostics[2]["statement_id"]
+    );
+}
+
+#[test]
+fn unsupported_character_device_is_withheld_only_in_best_effort() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let device = Path::new("/dev/urandom");
+    let policy = statement("permit", READ, "when", &file(device));
+    for best_effort in [false, true] {
+        let mut command = launch(Path::new(&policy));
+        if best_effort {
+            command.arg("--best-effort");
+        }
+        let output = command
+            .args(["--check", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), best_effort, "{report}");
+        if best_effort {
+            assert_eq!(report["installation"], "installed");
+            assert_eq!(report["projected"], serde_json::json!([]));
+            assert_eq!(report["diagnostics"][0]["kind"], "skipped_grant");
+            assert!(
+                report["diagnostics"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/dev/urandom")
+            );
+        } else {
+            assert_eq!(report["error"]["stage"], "policy");
+        }
+    }
 }
 
 #[test]
@@ -169,6 +343,96 @@ fn unprojectable_execution_statements_cannot_enable_ambient_execution() {
                 "Permission denied",
             );
         }
+    }
+}
+
+#[test]
+fn symlink_alias_execution_restriction_withholds_execution_grants() {
+    let fixture = Fixture::new();
+    let granted = fixture.root.join("granted");
+    let payload = granted.join("payload.sh");
+    let alias = fixture.root.join("alias.sh");
+    let marker = fixture.root.join("marker");
+    fs::create_dir(&granted).unwrap();
+    fs::write(
+        &payload,
+        format!("#!/bin/sh\nprintf ran > \"{}\"\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&payload, &alias).unwrap();
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    let mut policy = statement("permit", READ, "when", &tree(Path::new("/")))
+        + &statement("permit", WRITE, "when", &tree(&fixture.root))
+        + &statement("permit", EXEC, "when", &tree(&granted))
+        + &statement("permit", EXEC, "when", &tree(shell.parent().unwrap()));
+    for runtime in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        if let Ok(runtime) = fs::canonicalize(runtime) {
+            policy.push_str(&statement("permit", EXEC, "when", &tree(&runtime)));
+        }
+    }
+    policy.push_str("@id(\"alias-exec\")\n@message(\"alias blocked\")\n");
+    policy.push_str(&statement("forbid", EXEC, "when", &file(&alias)));
+    fs::write(&fixture.policy, policy).unwrap();
+
+    let check = |args: &[&str]| {
+        let output = launch(&fixture.policy)
+            .arg("--check")
+            .args(args)
+            .arg("--")
+            .arg(&alias)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status, report)
+    };
+    let assert_execution_report = |report: &Value| {
+        let diagnostic = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["statement_id"] == "alias-exec" && item["kind"] == "unenforced")
+            .expect("the alias execution restriction is reported");
+        assert!(
+            diagnostic["reason"]
+                .as_str()
+                .unwrap()
+                .contains("withholding all execution grants"),
+            "{diagnostic}"
+        );
+        assert!(report["projected"].as_array().unwrap().iter().all(|rule| {
+            !rule["access"]
+                .as_array()
+                .unwrap()
+                .contains(&"execute".into())
+        }));
+    };
+    let (status, strict) = check(&[]);
+    assert_eq!(status.code(), Some(1), "{strict}");
+    assert_eq!(strict["error"]["stage"], "policy");
+    assert_eq!(strict["installation"], "not_attempted");
+    assert_execution_report(&strict);
+
+    if kernel_tests_enabled() {
+        let (status, best_effort) = check(&["--best-effort"]);
+        assert!(status.success(), "{best_effort}");
+        assert_eq!(best_effort["decision"], "allow");
+        assert_eq!(best_effort["installation"], "installed");
+        assert_execution_report(&best_effort);
+        let launch_output = launch(&fixture.policy)
+            .arg("--best-effort")
+            .arg("--")
+            .arg(&alias)
+            .output()
+            .unwrap();
+        assert!(!launch_output.status.success());
+        assert!(launch_output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&launch_output.stderr).contains("Permission denied"),
+            "{}",
+            String::from_utf8_lossy(&launch_output.stderr)
+        );
+        assert!(!marker.exists(), "the forbidden payload ran");
     }
 }
 

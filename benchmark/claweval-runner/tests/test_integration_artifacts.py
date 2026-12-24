@@ -14,16 +14,115 @@
 
 """Drive the integration CLI with an isolated batch producer."""
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 
+@pytest.mark.parametrize("passed", [True, False])
+def test_pytest_only_works_without_a_task_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    passed: bool,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    monkeypatch.setattr(integration, "CLAW_EVAL_DIR", tmp_path / "missing")
+    monkeypatch.setattr(integration.time, "sleep", lambda _: pytest.fail("no gateway"))
+    calls = []
+
+    def run(verbose, report_file):
+        calls.append((verbose, report_file))
+        return passed
+
+    monkeypatch.setattr(integration, "_run_pytest", run)
+    argv = ["integration", "--pytest-only", "--verbose", "--report", "run.json"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert calls == [(True, "run.json")]
+    assert error.value.code == (0 if passed else 1)
+    output = capsys.readouterr().out
+    skipped = [line for line in output.splitlines() if "Phase 1 (" in line or "Phase 2 (" in line]
+    assert len(skipped) == 2
+    assert all("跳过" in line for line in skipped)
+
+
+def test_integration_rejects_skipping_every_phase(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001"])
+    monkeypatch.setattr(sys, "argv", ["integration", "--pytest-only", "--no-pytest"])
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert error.value.code == 2
+    assert "全部通过" not in capsys.readouterr().out
+
+
+def _run_cli(tmp_path, monkeypatch, mode, produce, *, tasks="T001", trials=1):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "src"))
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import run_integration_test as integration
+    import run_task_compare
+
+    monkeypatch.setattr(integration, "CLAW_EVAL_DIR", tmp_path)
+    monkeypatch.setattr(integration, "TRACES_DIR", tmp_path / "traces")
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001", "T002"])
+
+    # Keep both batch helpers and their before/after trace lookups real.
+    calls = []
+
+    def run(cmd, cwd):
+        calls.append(cmd[0])
+        produce(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(sys, "argv", [
+        "integration", "--mode", mode, "--tasks-string", tasks,
+        "--trials", str(trials), "--no-pytest",
+    ])
+    with pytest.raises(SystemExit) as result:
+        integration.main()
+    expected = {
+        "native": ["claw-eval"],
+        "ce-runner": ["ce-runner"],
+        "both": ["claw-eval", "ce-runner"],
+    }
+    assert calls == expected[mode]
+    return result.value.code
+
+
+def _write_batch(run, results, summary, task_id="T001"):
+    run.mkdir(parents=True)
+    (run / f"{task_id}_12345678.jsonl").touch()
+    for filename, value in [("batch_results.json", results), ("batch_summary.json", summary)]:
+        if value is not None:
+            (run / filename).write_text(json.dumps(value), encoding="utf-8")
+
+
 @pytest.mark.parametrize(
     ("results", "summary", "trials", "exit_code"),
     [
         ([{"task_id": "T001", "trials": [{}]}], {"pass_hat_1": 1}, 1, 0),
+        ([{"task_id": "T001", "trials": []}, {"task_id": "T001", "trials": [{}]}],
+         {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [None]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": True}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 0}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 1}, {"trial": 1}]}], {"pass_hat_2": 1}, 2, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 1}, {}]}], {"pass_hat_2": 1}, 2, 1),
+        ([{"task_id": "T001", "trials": [{"trial": 2}, {"trial": 1}]}], {"pass_hat_2": 1}, 2, 0),
         (None, {"pass_hat_1": 1}, 1, 1),
         ([{"task_id": "T001", "trials": [{}]}], None, 1, 1),
         (None, None, 1, 1),
@@ -38,26 +137,148 @@ import pytest
     ],
 )
 def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, summary, trials, exit_code):
+    def produce(command):
+        _write_batch(tmp_path / "traces" / "openclaw_current", results, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials) == exit_code
+
+
+def test_native_batch_accepts_unnumbered_success_and_zero_based_error(tmp_path, monkeypatch):
+    def produce(command):
+        rows = [{"task_id": "T001", "trials": [{"trial": 0, "error": "timeout"}, {}]}]
+        _write_batch(tmp_path / "traces" / "native", rows, {"pass_hat_2": 0})
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce, trials=2) == 0
+
+
+RESULTS = [{"task_id": "T001", "trials": [{}]}]
+SUMMARY = {"pass_hat_1": 1}
+
+
+@pytest.mark.parametrize("mode", ["native", "ce-runner", "both"])
+def test_no_new_trace_rejects_complete_prior_batch(tmp_path, monkeypatch, capsys, mode):
+    _write_batch(tmp_path / "traces" / "openclaw_prior", RESULTS, SUMMARY)
+    assert _run_cli(tmp_path, monkeypatch, mode, lambda command: None) == 1
+    # Phase 1 already fails here. Phase 2 must not report the old batch as valid.
+    lines = capsys.readouterr().out.splitlines()
+    assert any("Phase 2 (" in line and "失败" in line for line in lines)
+
+
+@pytest.mark.parametrize(("complete", "exit_code"), [(True, 0), (False, 1)])
+def test_ignore_newer_unrelated_batch(tmp_path, monkeypatch, complete, exit_code):
+    traces = tmp_path / "traces"
+    _write_batch(traces / "openclaw_other", RESULTS, None if complete else SUMMARY)
+
+    def produce(command):
+        current = traces / "openclaw_current"
+        _write_batch(current, RESULTS, SUMMARY if complete else None)
+        os.utime(current, (1_000_000_000, 1_000_000_000))
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce) == exit_code
+
+
+@pytest.mark.parametrize(
+    ("mode", "native_summary", "ce_summary", "exit_code"),
+    [
+        ("native", SUMMARY, None, 0),
+        ("both", None, SUMMARY, 1),
+        ("both", SUMMARY, None, 1),
+        ("both", SUMMARY, SUMMARY, 0),
+    ],
+)
+def test_check_each_backend(tmp_path, monkeypatch, mode, native_summary, ce_summary, exit_code):
+    traces = tmp_path / "traces"
+
+    def produce(command):
+        if command == "claw-eval":
+            _write_batch(traces / "model_native", RESULTS, native_summary)
+        else:
+            _write_batch(traces / "openclaw_ce", RESULTS, ce_summary)
+
+    assert _run_cli(tmp_path, monkeypatch, mode, produce) == exit_code
+
+
+def test_reject_mixed_batch_directories(tmp_path, monkeypatch):
+    results = [*RESULTS, {"task_id": "T002", "trials": [{}]}]
+    traces = tmp_path / "traces"
+
+    def produce(command):
+        _write_batch(traces / "openclaw_first", results, SUMMARY)
+        _write_batch(traces / "openclaw_second", results, SUMMARY, "T002")
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, tasks="T001,T002") == 1
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ["--tasks-string", ""],
+        ["--tasks-string", " , "],
+        ["--range", ""],
+        ["--count", "-1"],
+        ["--parallel", "0"],
+        ["--timeout", "-1"],
+        ["--trials", "0"],
+        ["--keep-traces", "-1"],
+        ["--tasks-string", "T001, T002, T001 "],
+    ],
+)
+def test_invalid_selection_stops_before_cleanup_or_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: list[str]
+) -> None:
     root = Path(__file__).resolve().parents[1]
-    monkeypatch.syspath_prepend(str(root / "src"))
     monkeypatch.syspath_prepend(str(root / "scripts"))
     import run_integration_test as integration
 
-    run = tmp_path / "openclaw_current"
-    run.mkdir()
-    trace = run / "T001_12345678.jsonl"
-    trace.touch()
-    for filename, value in [("batch_results.json", results), ("batch_summary.json", summary)]:
-        if value is not None:
-            (run / filename).write_text(json.dumps(value), encoding="utf-8")
-
+    calls = []
     monkeypatch.setattr(integration, "TRACES_DIR", tmp_path)
-    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001"])
-    monkeypatch.setattr(integration, "run_ce_runner_batch", lambda **kwargs: {"T001": trace})
-    monkeypatch.setattr(sys, "argv", [
-        "integration", "--mode", "ce-runner", "--tasks-string", "T001",
-        "--trials", str(trials), "--no-pytest",
-    ])
-    with pytest.raises(SystemExit) as result:
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001", "T002"])
+    monkeypatch.setattr(
+        integration, "_cleanup_old_traces", lambda **kw: calls.append("cleanup")
+    )
+
+    def run(**kwargs):
+        calls.append(kwargs["task_ids"])
+        return {}
+
+    monkeypatch.setattr(integration, "run_ce_runner_batch", run)
+    argv = ["integration", "--mode", "ce-runner", "--cleanup", "--no-pytest"]
+    monkeypatch.setattr(sys, "argv", [*argv, *selection])
+    with pytest.raises(SystemExit) as error:
         integration.main()
-    assert result.value.code == exit_code
+    assert calls == []
+    assert error.value.code != 0
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        ([], [1, 2, 3, 4, 5]),
+        (["--count", "0"], [1, 2, 3, 4, 5, 6]),
+        (["--range", "2-3"], [2, 3]),
+        (["--tasks-string", "T002"], [2]),
+        (["--tasks-string", "T002", "--trials", "2", "--keep-traces", "0"], [2]),
+    ],
+)
+def test_integration_preserves_explicit_and_default_selection(
+    monkeypatch: pytest.MonkeyPatch, selection: list[str], expected: list[int]
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import run_integration_test as integration
+
+    tasks = [f"T{i:03d}" for i in range(1, 7)]
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: tasks)
+
+    selected = []
+
+    def capture(**kwargs):
+        selected.extend(kwargs["task_ids"])
+        return {}
+
+    monkeypatch.setattr(integration, "run_ce_runner_batch", capture)
+    argv = ["integration", "--mode", "ce-runner", "--no-pytest"]
+    monkeypatch.setattr(sys, "argv", [*argv, *selection])
+    with pytest.raises(SystemExit):
+        integration.main()
+    assert selected == [f"T{i:03d}" for i in expected]

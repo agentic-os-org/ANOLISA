@@ -43,6 +43,7 @@ for rep in $REPEATS; do
     else
         for arm_dir in "$W/out/repeat-$rep"/arm-*; do
             [ -d "$arm_dir" ] || continue
+            [[ ${arm_dir##*/} =~ ^arm-[a-z]$ ]] || continue
             eval_arms+=("${arm_dir##*/arm-}")
         done
     fi

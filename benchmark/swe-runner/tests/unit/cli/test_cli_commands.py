@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from typer.testing import CliRunner
 
+from swe_runner.cli import app
 from swe_runner.cli_commands import CommandUsageError, build_run_settings
 
 
@@ -161,3 +164,59 @@ def test_build_run_settings_maps_headroom_into_agent_config(tmp_path: Path) -> N
 
     assert settings.agent.headroom is True
     assert settings.agent.tokenless is False
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_flag", "expected_detail"),
+    [
+        (["--timeout", "0"], "--timeout", "greater than 0"),
+        (["--workers", "0"], "--workers", "greater than or equal to 1"),
+        (["--step-limit", "-1"], "--step-limit", "greater than or equal to 0"),
+        (["--temperature", "-0.1"], "--temperature", "greater than or equal to 0"),
+        (["--temperature", "2.5"], "--temperature", "less than or equal to 2"),
+        (["--temperature", "nan"], "--temperature", "finite"),
+        (["--temperature", "inf"], "--temperature", "finite"),
+    ],
+)
+def test_run_cli_reports_usage_error_for_out_of_range_options(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_flag: str,
+    expected_detail: str,
+) -> None:
+    output = tmp_path / "out"
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+        patch("swe_runner.cli_commands.RunSession") as mock_session,
+    ):
+        result = CliRunner().invoke(app, ["run", "--agent", "openclaw", "--output", str(output), *extra_args])
+
+    mock_logging.assert_not_called()
+    mock_session.assert_not_called()
+    assert not output.exists()
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Error:" in result.output
+    assert expected_flag in result.output
+    assert expected_detail in result.output
+
+
+def test_build_run_settings_converts_model_validation_errors(tmp_path: Path) -> None:
+    with pytest.raises(CommandUsageError, match="--temperature.*finite"):
+        build_run_settings(
+            agent="openclaw",
+            subset="lite",
+            split="test",
+            output=tmp_path,
+            timeout=1,
+            step_limit=0,
+            slice_range=None,
+            filter_regex=None,
+            instance_id=None,
+            workers=1,
+            docker_pull_registry=None,
+            use_skill=False,
+            tokenless=False,
+            per_case_prompt=False,
+            temperature=float("nan"),
+        )

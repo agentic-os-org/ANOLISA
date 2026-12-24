@@ -19,21 +19,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
+import tempfile
 from collections.abc import Iterator
-from pathlib import Path
-from typing import Any
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
+from typing import Any, TextIO
 
 
-def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any]]:
+def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream physical records without buffering the complete transcript."""
-    with path.open(encoding="utf-8") as source:
-        for line in source:
+    with path.open("rb") as source:
+        for number, raw in enumerate(source, 1):
+            try:
+                line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
+            except UnicodeDecodeError:
+                print(f"{path}:{number}: invalid UTF-8", file=sys.stderr)
+                yield None
+                continue
             if not line.strip():
                 continue
             try:
                 record = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
                 yield record
@@ -41,13 +51,14 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any]]:
 
 def _token_count(value: Any) -> int | None:
     """Keep explicit integer counts, including zero, separate from missing values."""
-    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
-        return None
-    try:
-        count = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return count if count >= 0 else None
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            return int(value)
+        except ValueError:  # Exceeds Python's integer string conversion limit.
+            return None
+    return None
 
 
 def session_totals(path: Path) -> dict:
@@ -55,7 +66,11 @@ def session_totals(path: Path) -> dict:
     measured = 0
     in_sum = out_sum = total_sum = cache_r = cache_w = 0
     last_total = None
+    readable = True
     for rec in _iter_jsonl_records(path):
+        if rec is None:
+            readable = False
+            continue
         msg = rec.get("message")
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -82,7 +97,7 @@ def session_totals(path: Path) -> dict:
         last_total = total_tokens if "totalTokens" in u else None
     return {
         "assistants": n_assist,
-        "has_usage_evidence": n_assist > 0 and measured == n_assist,
+        "has_usage_evidence": readable and n_assist > 0 and measured == n_assist,
         "input": in_sum,
         "output": out_sum,
         "total": total_sum,
@@ -96,8 +111,16 @@ def trace_totals(path: Path) -> dict:
     n_assist = 0
     measured = 0
     in_sum = out_sum = 0
-    end = None
+    end_counts: dict[str, list[int] | None] = {
+        "end_input": [],
+        "end_output": [],
+        "end_total": [],
+    }
+    readable = True
     for rec in _iter_jsonl_records(path):
+        if rec is None:
+            readable = False
+            continue
         t = rec.get("type")
         if t == "message":
             msg = rec.get("message")
@@ -113,26 +136,42 @@ def trace_totals(path: Path) -> dict:
                 in_sum += input_tokens or 0
                 out_sum += output_tokens or 0
         elif t == "trace_end":
-            end = rec
+            # A later record or alias must not hide an earlier discrepancy.
+            # Two distinct counts suffice: at least one will disagree with
+            # the final sum. Still check later values for invalid counts.
+            for source, target in (
+                ("model_input_tokens", "end_input"),
+                ("input_tokens", "end_input"),
+                ("model_output_tokens", "end_output"),
+                ("output_tokens", "end_output"),
+                ("total_tokens", "end_total"),
+            ):
+                if source not in rec:
+                    continue
+                count = _token_count(rec[source])
+                counts = end_counts[target]
+                if count is None:
+                    end_counts[target] = None
+                    readable = False
+                elif counts is not None and len(counts) < 2 and count not in counts:
+                    counts.append(count)
     out = {
         "assistants": n_assist,
-        "has_usage_evidence": n_assist > 0 and measured == n_assist,
+        "has_usage_evidence": readable and n_assist > 0 and measured == n_assist,
         "input": in_sum,
         "output": out_sum,
         "end_input": None,
         "end_output": None,
         "end_total": None,
     }
-    if end:
-        for source, target in (
-            ("model_input_tokens", "end_input"),
-            ("model_output_tokens", "end_output"),
-            ("total_tokens", "end_total"),
-        ):
-            if source in end:
-                out[target] = _token_count(end[source])
-                if out[target] is None:
-                    out["has_usage_evidence"] = False
+    for target, expected in (
+        ("end_input", in_sum),
+        ("end_output", out_sum),
+        ("end_total", in_sum + out_sum),
+    ):
+        counts = end_counts[target]
+        if counts:
+            out[target] = next((n for n in counts if n != expected), counts[0])
     return out
 
 
@@ -141,6 +180,7 @@ def find_pairs(run_dir: Path):
     sessions = {
         path.name.removesuffix(".session.jsonl"): path
         for path in sess_dir.glob("*.session.jsonl")
+        if path.is_file()
     }
     pairs = []
     for stem, session in sessions.items():
@@ -150,11 +190,48 @@ def find_pairs(run_dir: Path):
     # root (logs, timers) do not represent trials with a missing archive.
     for trace in run_dir.glob("*.jsonl"):
         if trace.stem not in sessions and trace.is_file():
-            first = next(_iter_jsonl_records(trace), {})
-            if first.get("type") == "trace_start":
-                pairs.append((trace.stem, None, trace))
+            # Decode errors are signalled by None. Only the first readable
+            # object can identify a trace, even if a log mentions one later.
+            for record in _iter_jsonl_records(trace):
+                if record is None:
+                    continue
+                if record.get("type") == "trace_start":
+                    pairs.append((trace.stem, None, trace))
+                break
     pairs.sort(key=lambda pair: pair[0])
     return pairs
+
+
+@contextmanager
+def _csv_output(name: str, sources: list[Path], ap: argparse.ArgumentParser) -> Iterator[TextIO]:
+    """Publish beside the resolved target so replacing it keeps the link intact."""
+    try:
+        target = Path(name).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            previous = target.stat()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            if not stat.S_ISREG(previous.st_mode):
+                ap.error(f"--csv expected a regular file: {name}")
+            for source in sources:
+                if os.path.samestat(previous, source.stat()):
+                    ap.error(f"--csv would overwrite input file {source}")
+
+        fd, tmp = tempfile.mkstemp(dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as stream:
+                yield stream
+                stream.flush()
+                os.fsync(stream.fileno())
+            if previous is not None:
+                os.chmod(tmp, stat.S_IMODE(previous.st_mode))
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        ap.error(f"--csv {name}: {exc}")
 
 
 def main():
@@ -162,25 +239,54 @@ def main():
     ap.add_argument("--root", default="claw-eval/traces", help="traces root dir")
     ap.add_argument("--run", help="only one run dir name; default: scan all")
     ap.add_argument("--detail", action="store_true", help="print per-trial rows even when matched")
-    ap.add_argument("--csv", help="optional CSV output path")
+    ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
-    root = Path(args.root)
-    if not root.is_dir():
-        print(f"no such dir: {root}", file=sys.stderr)
-        sys.exit(1)
+    for option, value in (("--root", args.root), ("--run", args.run), ("--csv", args.csv)):
+        if value is not None and (not value.strip() or "\0" in value):
+            ap.error(f"{option} requires a non-blank path without NUL bytes")
+    if args.csv and args.csv.endswith(("/", "\\")):
+        ap.error("--csv must name a file")
+    try:
+        root = Path(args.root).resolve()
+        if not root.is_dir():
+            ap.error(f"--root: no such dir: {root}")
+        if args.run is None:
+            by_resolved: dict[Path, Path] = {}
+            for candidate in root.iterdir():
+                if not candidate.is_dir():
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.parent != root:
+                    continue
+                current = by_resolved.get(resolved)
+                if current is None or (current.is_symlink() and not candidate.is_symlink()):
+                    by_resolved[resolved] = candidate
+            runs = sorted(by_resolved.values(), key=lambda path: path.name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        ap.error(f"--root: {exc}")
 
     if args.run is not None:
-        if not args.run or args.run in {".", ".."} or Path(args.run).name != args.run:
+        if (
+            args.run in {".", ".."} or "/" in args.run or "\\" in args.run
+            or PureWindowsPath(args.run).drive
+        ):
             ap.error("--run must name a direct child directory of --root")
         run_dir = root / args.run
-        if not run_dir.is_dir():
-            ap.error(f"no such run directory: {args.run}")
+        try:
+            if run_dir.resolve().parent != root:
+                ap.error("--run must stay directly under --root")
+            if not run_dir.is_dir():
+                ap.error(f"--run: no such run directory: {args.run}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.error(f"--run: {exc}")
         runs = [run_dir]
-    else:
-        runs = sorted(p for p in root.iterdir() if p.is_dir())
 
     rows = []
+    sources: list[Path] = []
     summary = {
         "total_pairs": 0,
         "matched": 0,
@@ -201,6 +307,8 @@ def main():
                 ap.error(f"no session/trace pairs found in selected run: {args.run}")
             continue
         for stem, sess, trace in pairs:
+            if args.csv:
+                sources.extend(path for path in (sess, trace) if path is not None)
             summary["total_pairs"] += 1
             if sess is None:
                 summary["missing_session"] += 1
@@ -279,7 +387,8 @@ def main():
 
     if args.csv:
         import csv
-        with open(args.csv, "w", newline="", encoding="utf-8") as f:
+
+        with _csv_output(args.csv, sources, ap) as f:
             w = csv.writer(f)
             w.writerow([
                 "run", "trial", "status",

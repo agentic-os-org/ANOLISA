@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import time
 from dataclasses import dataclass
@@ -32,6 +33,19 @@ from swe_runner.common.commands import run_command
 # budget and report its result; the watchdog only catches a CLI that ignores
 # its budget or hangs outright.
 _TIMEOUT_GRACE_SECONDS = 60
+_MAX_PARTIAL_OUTPUT_CHARS = 4096
+
+
+def _require_non_blank(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"OpenClaw {name} must be a non-empty string without NUL bytes")
+    return value
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"OpenClaw timeout must be a positive finite number, got {timeout!r}")
+    return timeout
 
 
 @dataclass(frozen=True)
@@ -52,9 +66,9 @@ class OpenClawClient:
         agent_id: str,
         cli_path: str = "openclaw",
     ) -> None:
-        self._profile = profile
-        self._agent_id = agent_id
-        self._cli_path = cli_path
+        self._profile = _require_non_blank("profile", profile)
+        self._agent_id = _require_non_blank("agent_id", agent_id)
+        self._cli_path = _require_non_blank("cli_path", cli_path)
 
     def run_prompt(
         self,
@@ -65,6 +79,8 @@ class OpenClawClient:
         max_steps: int,
     ) -> OpenClawRunOutcome:
         del max_steps
+        _require_non_blank("session_id", session_id)
+        validated_timeout = _validate_timeout(timeout)
         cmd = [
             self._cli_path,
             "--profile",
@@ -79,7 +95,7 @@ class OpenClawClient:
             "--message",
             prompt,
             "--timeout",
-            str(timeout),
+            str(validated_timeout),
         ]
 
         start_time = time.monotonic()
@@ -88,21 +104,30 @@ class OpenClawClient:
                 cmd,
                 # Watchdog = CLI budget + grace so the CLI's own timeout handling
                 # wins the race and its output is preserved (see constant above).
-                timeout=timeout + _TIMEOUT_GRACE_SECONDS,
+                timeout=validated_timeout + _TIMEOUT_GRACE_SECONDS,
                 encoding="utf-8",
                 errors="replace",
             )
         except subprocess.TimeoutExpired as exc:
             raise AgentTimeoutError(
-                f"OpenClaw local agent timed out after {timeout}s"
+                f"OpenClaw local agent timed out after {validated_timeout}s"
                 f" (+{_TIMEOUT_GRACE_SECONDS}s watchdog grace); partial output: {_partial_output(exc)}"
             ) from None
         except FileNotFoundError:
             raise AgentNotFoundError(f"'{self._cli_path}' not found in PATH") from None
+        except OSError as exc:
+            raise AgentNotFoundError(f"Failed to execute '{self._cli_path}': {exc}") from None
 
         duration = round(time.monotonic() - start_time, 2)
         combined_output = result.output
-        error = combined_output if result.returncode != 0 else None
+        if result.returncode != 0:
+            error: str | None = (
+                combined_output
+                if combined_output.strip()
+                else f"OpenClaw local exited with return code {result.returncode}"
+            )
+        else:
+            error = None
         return OpenClawRunOutcome(
             raw_output=combined_output,
             duration_seconds=duration,
@@ -112,7 +137,7 @@ class OpenClawClient:
 
 
 def _partial_output(exc: subprocess.TimeoutExpired) -> str:
-    """Return the output captured before the watchdog killed the CLI."""
+    """Return bounded output captured before the watchdog killed the CLI."""
     parts: list[str] = []
     for stream_name in ("stdout", "stderr"):
         captured = getattr(exc, stream_name, None)
@@ -120,4 +145,10 @@ def _partial_output(exc: subprocess.TimeoutExpired) -> str:
             captured = captured.decode("utf-8", errors="replace")
         if isinstance(captured, str) and captured.strip():
             parts.append(captured.strip())
-    return "\n".join(parts) or "<none captured>"
+    combined = "\n".join(parts)
+    if not combined:
+        return "<none captured>"
+    if len(combined) > _MAX_PARTIAL_OUTPUT_CHARS:
+        omitted = len(combined) - _MAX_PARTIAL_OUTPUT_CHARS
+        return f"... [truncated {omitted} chars]\n{combined[-_MAX_PARTIAL_OUTPUT_CHARS:]}"
+    return combined

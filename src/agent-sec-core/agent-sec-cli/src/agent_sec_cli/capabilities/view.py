@@ -376,13 +376,18 @@ AGENT_SPECS["cosh"]["intent-drift"] = CapabilitySpec(
     default_mode="-",
 )
 AGENT_SPECS["cosh"]["sandbox"] = CapabilitySpec(
-    ("PreToolUse:run_shell_command|shell", "PostToolUse:run_shell_command|shell"),
+    (
+        "UserPromptSubmit",
+        "PreToolUse:run_shell_command|shell",
+        "PostToolUse:run_shell_command|shell",
+    ),
     (
         EnvSpec("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", False, bool_style="fail_closed"),
         EnvSpec(
             "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE", "fixed", value_kind="literal"
         ),
         EnvSpec("AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS", "", value_kind="literal"),
+        EnvSpec("AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE", "manual", value_kind="literal"),
     ),
     "dangerous",
 )

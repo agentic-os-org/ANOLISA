@@ -152,14 +152,17 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
         buildroot = self.root / "buildroot"
         workdir = self.root / "buildwork"
         (workdir / "sdk").mkdir(parents=True)
+        providers = sdk_candidate.parse_spec_bundled_providers(spec_text)
+        self.assertIn(("ws-ckpt", "ws-ckpt"), providers)
         script = (
             check_body.replace("%{buildroot}", str(buildroot))
             .replace("%{aw_bindir}", "/usr/bin")
             .replace("%{aw_libexecdir}", "/usr/libexec/aw")
             .replace("%{aw_datadir}", "/usr/share/aw")
             .replace("%{aw_docroot}", "/usr/share/doc")
-            .replace("%{aw_bundled_providers}", "agent-sec-core:sec-core tokenless:tokenless")
+            .replace("%{aw_bundled_providers}", " ".join(f"{d}:{r}" for d, r in providers))
             .replace("%{name}", "aw")
+            .replace("%{version}", "0.2.4")
         )
         aw_bin = buildroot / "usr/bin/aw"
         aw_bin.parent.mkdir(parents=True)
@@ -170,7 +173,11 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
             encoding="utf-8",
         )
         aw_bin.chmod(0o755)
-        for role in ("sec-core", "tokenless"):
+        capabilities = {
+            "config": {"version": 1, "properties": {"version": "0.2.4"}},
+            "version": "0.2.4",
+        }
+        for _, role in providers:
             pbin = buildroot / f"usr/libexec/aw/providers/{role}/aw-provider-{role}"
             pbin.parent.mkdir(parents=True)
             pbin.write_text('#!/bin/sh\n[ "$1" = "--help" ]\n', encoding="utf-8")
@@ -178,7 +185,10 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
             cfg = buildroot / f"usr/share/aw/providers/{role}/examples/aw.yaml"
             cfg.parent.mkdir(parents=True)
             cfg.write_text("version: 1\n", encoding="utf-8")
-        for pkg in ("aw", "aw-provider-sec-core", "aw-provider-tokenless"):
+            (cfg.parent.parent / "capabilities.json").write_text(
+                json.dumps(capabilities), encoding="utf-8"
+            )
+        for pkg in sdk_candidate.parse_spec_packages(spec_text):
             ddir = buildroot / "usr/share/doc" / pkg
             ddir.mkdir(parents=True)
             for meta in ("source.json", "LICENSE", "NOTICE"):
@@ -190,6 +200,23 @@ class SpecContractAndVerifierTests(RpmSourceFixture):
         installed_sdk = buildroot / "usr/share/aw/sdk"
         shutil.copytree(workdir / "sdk", installed_sdk)
         subprocess.run(["/bin/sh", "-c", script], cwd=workdir, check=True, timeout=15)
+
+        manifest = buildroot / "usr/share/aw/providers/ws-ckpt/capabilities.json"
+        manifest.write_text(json.dumps({**capabilities, "version": "999.0.0"}), encoding="utf-8")
+        failed = subprocess.run(
+            ["/bin/sh", "-c", script], cwd=workdir, capture_output=True, text=True, timeout=15
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('ws-ckpt/capabilities.json must declare top-level version "0.2.4"', failed.stderr)
+        manifest.write_text(json.dumps(capabilities), encoding="utf-8")
+
+        bridge = buildroot / "usr/libexec/aw/providers/ws-ckpt/aw-provider-ws-ckpt"
+        bridge.chmod(0o644)
+        self.assertNotEqual(
+            subprocess.run(["/bin/sh", "-c", script], cwd=workdir, capture_output=True).returncode,
+            0,
+        )
+        bridge.chmod(0o755)
 
         extra = installed_sdk / "unrecorded.tgz"
         extra.write_bytes(b"stray")

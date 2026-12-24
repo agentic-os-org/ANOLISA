@@ -10,7 +10,12 @@
 | 命令 | 说明 |
 |------|------|
 | `ws-ckpt init -w <workspace>` | 初始化工作区 |
-| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
+| `ws-ckpt fork -w <workspace> -s <snapshot> --destination <path>` | 创建独立工作区 |
+| `ws-ckpt workspace list` | 列出工作区及来源 |
+| `ws-ckpt tree -w <workspace> [-s <snapshot>] [--all]` | 查看工作区或本地快照树 |
+| `ws-ckpt promote -w <fork> [--prune-root] [--dry-run]` | 标记保留结果，可选择剪枝 |
+| `ws-ckpt workspace delete -w <fork> [--dry-run]` | 删除一个分叉及其检查点 |
+| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>] [--json]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
 | `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | 查询登记身份，按指定代次创建快照，或回查执行凭据。 |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | 回滚到指定检查点，可选 JSON 输出 |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | 回滚 N 个祖先版本 |
@@ -24,16 +29,41 @@
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | 卸载运行时插件 |
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
 | `ws-ckpt unregister -w <workspace> [--force]` | 仅在子卷丢失时解除注册；不恢复数据 |
-| `ws-ckpt reload` | 重载 daemon 配置 |
-| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
+| `ws-ckpt reload` | 重载 daemon 配置（需 root 权限） |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level debug\|info\|warn\|error]` | 启动 daemon 进程。默认日志级别为 `info`，其余取值会在启动前被拒绝。 |
 
-空工作区执行 `checkpoint` 会提示 `Empty workspace, no snapshot created.` 并跳过创建，
-但退出码仍为 0。退出码为 0 不代表一定生成了快照；继续回滚前应通过 `list` 确认目标 ID。
+普通检查点遇到空工作区会跳过创建，退出码仍为 0。可通过
+[`checkpoint --json`](#检查点的-json-输出) 判断是否创建了快照。
+
+`-w` 选择器接受绝对路径、相对路径或生成的工作区 ID。只有符合生成 ID 格式
+（`ws-` 后跟六位小写十六进制数字，可带 `-2` 这样的碰撞后缀）的名称才按 ID
+查找；其余裸名称（包括 `ws-project`）都以 CLI 进程的工作目录为基准按相对
+路径解析。`init` 只接受目录路径。
 
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
-实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`
-时，请使用完整的注册路径，包括路径末尾用于注册工作区的符号链接。
+实际工作目录为准。对于 `checkpoint --guarded --json --check` 和
+`rollback --guarded --json --check`，`-w grel` 与 `-w ./grel` 都以 CLI 进程的
+当前目录解析。解析结果必须匹配注册路径，包括路径末尾用于注册工作区的符号链接。
+单独的 `-w .` 和 `-w ..` 沿用 CLI 的物理目录解析，不会自动发现已注册工作区的锚点。
+解析后仍含父目录分量的路径（例如 `-w ./..`）会被拒绝。绝对路径选择器原样传递。
+后续 guarded rollback 的预览或执行请使用检查返回的 `registered_path`。
+guarded checkpoint 的创建和 `--result` 仍要求传入返回的工作区 ID。
+
+守护进程在 IPC 套接字上按 Unix 对端 UID 强制鉴权：root（UID 0）拥有全部权限，
+非 root 调用者只能操作自己属主的工作区，且不能重载全局 daemon 配置
+（`ReloadConfig` / `ReloadGlobalConfig`）。只读的静态命名空间元数据与全局配置查询（`list`、`--orphans`、分页列表、
+`status`、`ws-ckpt config`、`Config` 与 `ConfigOverview`）对本地非 root 用户
+保持可读；变更活动读取（`diff`、`rollback-preview` 及 V2 guarded preview）、
+全部写操作以及全局 `delete` 解析仍按调用者属主严格隔离。对于尚未注册的路径（`init`、自动初始化 `checkpoint` 及未注册
+`recover`），非 root 调用者不能传入符号链接路径，且必须同时拥有工作区目录及其
+直接父目录的所有权（若工作区位于 `/tmp`、`/srv` 等 root 属主共享父目录下，请先
+建立用户属主的父目录或以 root 执行初始化）。已注册工作区在初始化落盘时即持久化
+记录属主 UID，即使重启或故障后 live 子卷缺失，原属主仍可执行 `recover` 与
+`unregister`。升级前尚未记录 `owner_uid` 的旧索引在启动恢复时会尝试从 live
+工作区回填并立即写盘；若启动落盘失败（回填值暂仅留在内存中）且在后续写盘前异常
+退出同时 live 子卷丢失，工作区会默认拒绝非 root 访问，仍需由 root 管理员执行
+恢复或注销。请同步升级 daemon、CLI 与 `cosh` 以兼容 `ErrorCode::PermissionDenied`。
 
 新建 checkpoint 的 ID 不得包含控制字符（例如换行或制表符）。已有此类 ID 的快照
 仍可删除、回滚或 diff。`list` 表格会转义快照 ID、工作区路径和备注中的控制字符及
@@ -48,12 +78,22 @@
 下面的命令是相互独立的单条示例，并非需要按顺序执行的完整脚本。
 `snap-001`、`snap-002` 等快照 ID 仅为示意，使用时请替换为实际的快照 ID。
 
+`init` 只接受目录路径。相对路径以调用者当前工作目录为基准，因此 `ws-abc123`
+这样的裸名称仍是路径，不是注册表 ID。对已注册路径再次执行 `init` 会返回
+`AlreadyInitialized`，不会迁移或替换现有工作区。
+
 ```bash
 # 初始化工作区
 ws-ckpt init -w /home/user/projects/my-project
 
 # 创建检查点
 ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refactor"
+
+# 自动生成快照 ID，以 JSON 格式返回创建结果
+ws-ckpt checkpoint -w /home/user/projects/my-project --json
+
+# 指定快照 ID、消息和元数据，以 JSON 格式返回创建结果
+ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-002 -m "before edit" --metadata '{"source":"cli"}' --json
 
 # 列出检查点
 ws-ckpt list -w /home/user/projects/my-project
@@ -79,12 +119,157 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 
 如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
 
+### 从快照创建独立工作区
+
+`fork` 将某个快照复制为一个拥有独立可写子卷的新工作区。源工作区与 fork 之后的写入
+互不可见。分叉自带一个固定保留的 `fork-initial` 检查点，供回滚到起始状态。
+
+```bash
+# 从快照派生新工作区；父目录必须存在，目标路径必须不存在
+ws-ckpt fork -w /home/user/projects/my-project -s snap-001 \
+  --destination /home/user/projects/my-project-variant
+
+# JSON 输出，包含来源工作区与来源快照
+ws-ckpt fork -w /home/user/projects/my-project -s snap-001 \
+  --destination /home/user/projects/my-project-variant --format json
+
+# 查看某工作区周边的 fork 来源树
+ws-ckpt tree -w /home/user/projects/my-project-variant
+
+# 一直追溯到根并展示全部后代
+ws-ckpt tree -w /home/user/projects/my-project-variant --all --format json
+```
+
+`--destination` 始终按路径解析，包括 `ws-abcdef` 这样的名称。
+相对路径以 CLI 的当前目录为起点。若目标路径无法用 UTF-8 表示，
+或使用相对路径时当前目录无法用 UTF-8 表示，CLI 会拒绝请求。
+
+分叉继承来源工作区记录的属主 UID。非 root 调用者必须拥有来源工作区和目标路径的
+父目录，标记、剪枝或删除分叉时还须拥有同一棵树中的所有已注册工作区。
+`workspace list` 与 `tree` 按照与 `status` 相同的规则提供静态元数据。
+
+每个 fork 会在新工作区的快照索引旁写入 `fork-origin.json` 记录来源。`tree` 读取这些
+记录，默认展示目标、其父节点、兄弟节点和直接子节点；`--all` 展示根之下的整棵树。
+来源记录无法读取或来源成环时，查询会报错。
+移除某个被其他 fork 记录为来源的工作区时，这些 fork 会改指向该工作区自身的来源，
+链条保持连通，`tree --all` 仍能到达它们；被移除的一跳保留在记录中，`tree` 依然会显示。
+同一快照的并发 fork 是受支持的：同一个目标路径只会有一个 fork 成功，失败的 fork
+不会触碰胜出者的注册。
+
+目标路径只在工作区准备完成之后才出现，因此解析到它的进程不会看到半成品；在发布之前
+失败的 fork 只删除还没有任何人能写入的数据。成功时，`--format json` 输出包含
+`elapsed_secs` 的单个对象。
+
+如果目标路径已可见，但 daemon 无法保存注册信息，`fork` 会报错退出并给出工作区 ID。
+请保留软链接和数据，排除提示的存储故障后重启 daemon。只要目标仍直接指向预期的
+工作区，daemon 就会根据索引旁的 `fork-pending.json` 恢复原有 ID。即使 daemon
+在返回结果前中断，重启时也会执行这项检查。重试前请先用
+`ws-ckpt status -w <destination>` 核实注册状态。如果软链接缺失或指向其他位置，
+daemon 会保留待恢复的 fork，不改动目标路径。请查看 daemon 日志，核实原始链接目标后
+再恢复链接并重启。
+
+### 保留分叉结果或清理候选工作区
+
+通过 `ws-ckpt workspace list --format json` 找到工作区 ID，再用
+`ws-ckpt status -w <id> --format json` 核对来源快照、快照是否可用、重连前的父节点
+以及当前保留标记的时间。`tree -w <id> -s fork-initial --all` 显示该工作区内部的快照树，
+包括当前 head 和初始检查点。加上 `--format json` 可以获取结构化结果。
+分叉只隔离文件，不隔离进程、内存和外部副作用。
+
+只有索引中的来源快照仍与记录的 Btrfs 子卷 UUID 一致时，`source_available`
+才为 true。删除后重建同名快照不会恢复原来的身份。缺少 UUID 的旧记录会显示
+false。只要分叉自己的 `fork-initial` 检查点仍在，就可以回滚到该检查点。
+
+只有本地检查点的 Btrfs UUID 与创建分叉时记录的起点 UUID 一致，快照树才会显示
+`initial: true`。强制删除 `fork-initial` 后重建的同名快照显示 false。
+如果本地起点 UUID 缺失或无法核验，该标记也为 false。
+
+以下示例独立使用。将 `FORK_ID` 设为已注册分叉的 ID，先停止使用相关工作区的进程，
+并备份需要保留的结果。
+
+```bash
+ws-ckpt promote -w "$FORK_ID"
+ws-ckpt promote -w "$FORK_ID" --prune-root --dry-run --format json
+ws-ckpt workspace delete -w "$FORK_ID" --dry-run --format json
+```
+
+单独执行 `promote` 会替换整棵树的保留标记，重复标记同一工作区会保留首次标记时间。
+删除单个分叉会移除其可写数据和本地检查点，直接子节点会重连到它的父节点。
+剪枝只保留本次显式指定的分叉，即使之前标记了另一个分叉。选中的工作区将移至原始
+入口，旧根最后清理。两个入口必须位于支持原子交换的同一文件系统上。
+
+从接回原目录的分叉再次创建候选工作区后，可以用该分叉的 ID 或原目录路径
+再次执行 `promote -w <ID或原路径> --prune-root`。照常预览并确认新计划后，
+只清理其他候选工作区，保留已有的 ID、入口和检查点，跳过路径交换。
+普通的原始工作区仍不能作为剪枝保留对象。
+
+通过 `recover` 将原根恢复为普通目录后，仍可预览并删除任意层级中没有子节点的分叉。
+例如在 `R → B → C` 中，删除 C 不会改动 B 或已恢复的目录 R。剪枝需要原根仍处于注册状态。
+
+**删除不可撤销。** 核对预览中的 ID 和路径，确定要执行时去掉 `--dry-run` 并在提示时
+输入 `DELETE`。在自动化任务中，用 `--confirm` 传入已核对的 JSON 预览中的
+`plan.digest`。计划变化后需要重新预览。若执行中断，请保留状态目录、软链接和子卷，
+修复报错后重启 daemon 以续做原计划。等计划完成后再降级。重启不能找回已删除的数据。
+删除待恢复期间，计划锁定的工作区会拒绝新的 guarded 检查点和回滚写入。
+只要工作区仍然注册，就可以用 `--result` 查询已有回执。
+
+若记录的剪枝或单个分叉删除计划无法完成，daemon 会锁定受影响的树和路径，
+包括已注销分叉的原路径和已经重连至其父节点的子分叉。其他树仍可使用。
+在 `workspace list` 或 `status` 中查看已注册工作区的 `recovery pending` 提示。
+使用 `--format json` 时，列表中的字段为 `workspaces[].recovery_pending`，
+状态中的字段为 `workspaces[].provenance.recovery_pending`。缺少 `provenance`
+表示状态查询未能确认恢复情况。请查看 daemon 日志中的路径。若旧分叉路径被新文件占用，
+将文件移至安全位置，保留恢复记录并重启 daemon。确认标记已清除后再继续写入。
+无法读取恢复记录或无法确认恢复范围时，daemon 仍可能拒绝启动。
+
+### 检查点的 JSON 输出
+
+`ws-ckpt checkpoint --json` 向 stdout 输出一个 JSON 对象。不带 `--guarded` 时，
+CLI 不从标准输入读取操作。创建成功时，返回实际创建的快照 ID。
+
+```json
+{
+  "created": true,
+  "elapsed_secs": 0.214,
+  "schema": "ws-ckpt.checkpoint.v1",
+  "snapshot_id": "snap-002",
+  "status": "succeeded"
+}
+```
+
+空工作区跳过创建时，退出码同样为 0。使用快照前请先检查 `created`。
+跳过时返回 `reason`，不包含 `snapshot_id`。
+
+```json
+{
+  "created": false,
+  "elapsed_secs": 0.203,
+  "reason": "Empty workspace, no snapshot created.",
+  "schema": "ws-ckpt.checkpoint.v1",
+  "status": "skipped"
+}
+```
+
+| `status` | `created` | 退出码 | 含义 |
+|---|---|---|---|
+| `succeeded` | `true` | 0 | `snapshot_id` 是实际创建的快照 ID，包括自动生成 ID 冲突后重试成功的情况。 |
+| `skipped` | `false` | 0 | 已跳过，未创建快照。原因见 `reason`。 |
+| `known_no_effect` | `false` | 1 或 2 | 未创建新快照。参数解析失败退出 2，metadata 无效、显式 ID 重复或连接失败退出 1。 |
+| `unknown` | `null` | 1 | 无法确认是否创建，例如响应丢失。重试前请先用 `list` 核对。 |
+
+失败时返回 `code` 和 `message`。结果只说明快照是否创建，daemon 可能已自动初始化工作区。
+只有 guarded 模式支持 `--check` 和 `--result`。
+
 ### 按工作区代次创建快照
 
 自动化调用先用准确的登记路径执行 `ws-ckpt checkpoint --guarded --json --check -w <registered_path>`。
 创建和 `--result` 回查时，向 `-w` 传入返回的工作区 ID，两次都从标准输入读取
 [同一份 JSON 请求](../../../../src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md#guarded-checkpoint-cli-json-契约)。
 创建时子卷代次已变化，daemon 会拒绝请求。创建响应丢失时，先用 `--result` 回查凭据。
+
+使用 `--guarded` 时，任务可以为空工作区创建快照，以便日后回滚到空目录。
+请查看 `evidence.outcome.Created.snapshot_id` 确认快照 ID。旧版 daemon 即使返回
+`status` 为 `succeeded`，`evidence.outcome` 中也可能包含 `Skipped`，表示本次操作没有创建快照。
 
 每个工作区最多保留 1000 条 Guarded 快照凭据。全部名额被有效快照占用时，创建会返回
 `EvidenceCapacityReached`。清理前请先核对需要保留的快照。例如，

@@ -143,8 +143,10 @@ try {
 ## 原生启动与空闲策略更新
 
 > [!IMPORTANT]
-> 必须以 `setsid python native_host.py` 在独立进程组启动宿主。没有独立进程组的宿主会在 Ready 前被拒绝；
-> SDK 取消无法确认时，AW 会向该进程组发送 `SIGKILL`。
+> 用 `setsid python native_host.py` 在独立进程组启动宿主。AW 在 Ready 前拒绝没有独立进程组的宿主。
+> `prepare_native()` 与 `aw run` 都使用受管客户端。仅当原生工作无法排空时，AW 才会向该组发送 `SIGKILL`。
+> 断开期间即使中断失败，AW 仍会尝试停止 CLI 并排空回调。排空后若 Scope 清理未获确认，
+> AW 会记录诊断信息，保留原生结果。
 
 1. 在宿主启动处加入一次性 AW 准备代码，所有客户端沿用 `aw_claude.create_client` 并确保关闭，最后在 `finally` 释放 binding：
 
@@ -184,7 +186,8 @@ finally:
 - 在 worker Python 环境安装 `anolisa-aw-sdk`、`anolisa-aw-sdk-claude` 和 Claude Agent SDK `0.2.88`
   （兼容路径 `aw_sdk.claude` 安装后自动转发），并与 Service 使用同一 Linux 用户。
 - 独立 worker 用 `setsid python worker.py` 启动；Gunicorn 在 `post_fork` 中调用 `os.setsid()` 并在 fork 后
-  创建 `ResidentClaude`，避免失败关闭时的 `SIGKILL` 波及 master 或其他 worker。无独立会话的进程在创建工厂时即失败。
+  创建 `ResidentClaude`。创建工厂时要求进程拥有独立会话。断开时若原生工作无法排空，
+  `ResidentClaude` 仅关闭受影响的客户端并报错。协作式清理不会终止宿主进程组。
 - 本入口固定要求 AW 可用（不支持 `native_fallback`）。
 
 1. 部署阶段编译 `claude-resident-hooks` Descriptor（若 `allow_plaintext_http_hosts` 非空，必须清除全部写权限位，如 `0400`）：

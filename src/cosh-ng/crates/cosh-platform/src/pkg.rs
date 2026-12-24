@@ -1,13 +1,14 @@
 //! Package management backend — routes operations to dnf/apt/zypper.
 
 use std::collections::HashSet;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use cosh_types::error::{CoshError, ErrorCode};
 use cosh_types::pkg::*;
 use regex::Regex;
 
 use crate::detect::{Distro, PkgManager};
+use crate::validate::validate_pkg_name;
 use crate::{run_command, PKG_TIMEOUT};
 
 /// Execute a package install operation on the detected distro.
@@ -30,6 +31,7 @@ pub fn pkg_install(
     package: &str,
     dry_run: bool,
 ) -> Result<PkgInstallResult, CoshError> {
+    validate_pkg_name(package)?;
     let mgr = distro.pkg_manager();
 
     // Brew has no native dry-run flag; validate existence via `brew info`.
@@ -128,7 +130,13 @@ pub fn pkg_install(
     }
 }
 
-/// Execute a package search operation using portable glob pattern semantics.
+/// Search for packages using the detected backend.
+///
+/// apt and dnf keep only packages whose whole name matches the glob, so a
+/// plain term returns exactly that package on both backends. For a plain term,
+/// `dnf search` itself also matches substrings in package names and summaries;
+/// those results are discarded. Use `bash*` for a prefix or `*bash*` for a
+/// substring.
 ///
 /// The query is passed as one argument without shell expansion. CLI callers use
 /// [`crate::validate::validate_pkg_search_query`] to enforce a portable pattern
@@ -136,16 +144,7 @@ pub fn pkg_install(
 pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshError> {
     let mgr = distro.pkg_manager();
     let apt_query = glob_to_apt_regex(query);
-    let apt_name_matcher = (mgr == PkgManager::Apt)
-        .then(|| Regex::new(&apt_query))
-        .transpose()
-        .map_err(|error| {
-            CoshError::new(
-                ErrorCode::InvalidInput,
-                format!("invalid package search pattern '{query}': {error}"),
-                "pkg",
-            )
-        })?;
+    let name_matcher = whole_name_matcher(mgr, query)?;
     let (cmd, args) = match mgr {
         PkgManager::Dnf => ("dnf", vec!["search", "-q", query]),
         PkgManager::Apt => ("apt-cache", vec!["search", "--names-only", &apt_query]),
@@ -170,9 +169,7 @@ pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshE
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut packages = parse_search_output(&stdout, mgr);
-    if let Some(matcher) = apt_name_matcher {
-        // Apt may return virtual-package matches despite `--names-only`; retain
-        // only package names that satisfy the portable glob.
+    if let Some(matcher) = name_matcher {
         packages.retain(|package| matcher.is_match(&package.name));
     }
 
@@ -187,6 +184,27 @@ pub fn pkg_search(distro: &Distro, query: &str) -> Result<PkgSearchResult, CoshE
 
     let total = packages.len();
     Ok(PkgSearchResult { packages, total })
+}
+
+/// Build the whole-name matcher for backends whose search returns more than
+/// whole-name matches.
+///
+/// Apt may return virtual-package matches despite `--names-only`, and
+/// `dnf search` matches substrings in names and summaries. Zypper and Brew
+/// results are returned as the backend reports them.
+fn whole_name_matcher(mgr: PkgManager, query: &str) -> Result<Option<Regex>, CoshError> {
+    if !matches!(mgr, PkgManager::Apt | PkgManager::Dnf) {
+        return Ok(None);
+    }
+    Regex::new(&glob_to_apt_regex(query))
+        .map(Some)
+        .map_err(|error| {
+            CoshError::new(
+                ErrorCode::InvalidInput,
+                format!("invalid package search pattern '{query}': {error}"),
+                "pkg",
+            )
+        })
 }
 
 // Search package names only and anchor both ends so the Apt regex preserves
@@ -251,10 +269,10 @@ fn check_search_status(
 
 /// List installed packages on the detected distro.
 ///
-/// When `installed_only` is true, only installed packages are returned.
-/// Currently only the installed-only mode is supported.
-pub fn pkg_list(distro: &Distro, installed_only: bool) -> Result<PkgListResult, CoshError> {
-    let _ = installed_only; // reserved for future "all available" mode
+/// Only installed packages are returned. Packages that are available in the
+/// repositories but not installed are never listed; callers looking for those
+/// use [`pkg_search`].
+pub fn pkg_list(distro: &Distro) -> Result<PkgListResult, CoshError> {
     let mgr = distro.pkg_manager();
     let (cmd, args): (&str, Vec<&str>) = match mgr {
         PkgManager::Dnf => ("dnf", vec!["list", "installed", "-q"]),
@@ -318,6 +336,7 @@ pub fn pkg_remove(
     package: &str,
     dry_run: bool,
 ) -> Result<PkgRemoveResult, CoshError> {
+    validate_pkg_name(package)?;
     let mgr = distro.pkg_manager();
 
     // Brew has no native dry-run flag; check if the package is installed.
@@ -357,10 +376,19 @@ pub fn pkg_remove(
     };
 
     let output = run_command(&mut pkg_command(cmd, &args, dry_run), PKG_TIMEOUT, "pkg")?;
+    classify_remove_output(package, dry_run, mgr, cmd, &output)
+}
 
+fn classify_remove_output(
+    package: &str,
+    dry_run: bool,
+    mgr: PkgManager,
+    cmd: &str,
+    output: &Output,
+) -> Result<PkgRemoveResult, CoshError> {
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // dnf returns exit 0 even when no packages matched for removal
+        // apt and dnf can exit successfully when there is nothing to remove.
         if is_remove_not_found(&stdout) {
             if dry_run {
                 // Dry-run pre-check: package is not installed, report PkgNotFound
@@ -485,7 +513,9 @@ fn is_already_installed(stdout: &str) -> bool {
 
 /// Detect whether remove output indicates the package was not found.
 fn is_remove_not_found(stdout: &str) -> bool {
-    stdout.contains("No match for argument") || stdout.contains("No packages marked for removal")
+    stdout.contains("No match for argument")
+        || stdout.contains("No packages marked for removal")
+        || stdout.contains("is not installed, so not removed")
 }
 
 /// Detect dnf declining the resolved transaction at the confirmation prompt,
@@ -542,26 +572,27 @@ fn build_dnf_install_args(package: &str, dry_run: bool) -> Vec<&str> {
             "--assumeno",
             DNF_PIN_DEBUGLEVEL,
             DNF_PIN_ERRORLEVEL,
+            "--",
             package,
         ]
     } else {
-        vec!["install", "-y", package]
+        vec!["install", "-y", "--", package]
     }
 }
 
 fn build_apt_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["install", "--dry-run", package]
+        vec!["install", "--dry-run", "--", package]
     } else {
-        vec!["install", "-y", package]
+        vec!["install", "-y", "--", package]
     }
 }
 
 fn build_zypper_install_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["install", "--dry-run", package]
+        vec!["install", "--dry-run", "--", package]
     } else {
-        vec!["install", "-y", package]
+        vec!["install", "-y", "--", package]
     }
 }
 
@@ -572,26 +603,27 @@ fn build_dnf_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
             "--assumeno",
             DNF_PIN_DEBUGLEVEL,
             DNF_PIN_ERRORLEVEL,
+            "--",
             package,
         ]
     } else {
-        vec!["remove", "-y", package]
+        vec!["remove", "-y", "--", package]
     }
 }
 
 fn build_apt_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["remove", "--dry-run", package]
+        vec!["remove", "--dry-run", "--", package]
     } else {
-        vec!["remove", "-y", package]
+        vec!["remove", "-y", "--", package]
     }
 }
 
 fn build_zypper_remove_args(package: &str, dry_run: bool) -> Vec<&str> {
     if dry_run {
-        vec!["remove", "--dry-run", package]
+        vec!["remove", "--dry-run", "--", package]
     } else {
-        vec!["remove", "-y", package]
+        vec!["remove", "-y", "--", package]
     }
 }
 
@@ -1165,6 +1197,96 @@ mod tests {
         assert!(check_search_status("dnf", true, Some(0), b"warning").is_ok());
     }
 
+    #[test]
+    fn whole_name_matcher_applies_to_name_matching_backends() {
+        for mgr in [PkgManager::Apt, PkgManager::Dnf] {
+            assert!(
+                whole_name_matcher(mgr, "nginx").unwrap().is_some(),
+                "{mgr:?} results must be filtered to whole-name matches"
+            );
+        }
+        for mgr in [PkgManager::Zypper, PkgManager::Brew, PkgManager::Unknown] {
+            assert!(
+                whole_name_matcher(mgr, "nginx").unwrap().is_none(),
+                "{mgr:?} results are returned as the backend reports them"
+            );
+        }
+    }
+
+    /// Re-exec stub test: a fake `dnf` on PATH answers every query with one
+    /// whole-name match, one name-substring match and one summary-only match,
+    /// mirroring `dnf search` for a plain term. RED before the fix (dnf results
+    /// were returned unfiltered); GREEN after.
+    #[test]
+    #[cfg(unix)]
+    fn pkg_search_dnf_keeps_only_whole_name_matches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MARKER: &str = "COSH_PKG_TEST_DNF_SEARCH_INNER";
+        if std::env::var_os(MARKER).is_some() {
+            // Inner half: run against the stubs on PATH.
+            let distro = Distro::Fedora {
+                version: "40".to_string(),
+            };
+
+            let plain = pkg_search(&distro, "nginx").unwrap();
+            assert_eq!(names(&plain), ["nginx"]);
+
+            let prefix = pkg_search(&distro, "nginx*").unwrap();
+            assert_eq!(names(&prefix), ["nginx", "nginx-mod-http"]);
+            return;
+        }
+
+        // Outer half: build the stubs and re-exec this test.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dnf = dir.path().join("dnf");
+        std::fs::write(
+            &dnf,
+            "#!/bin/sh
+printf '%s\\n' \
+  'nginx.x86_64 : Web server' \
+  'nginx-mod-http.x86_64 : Extra module' \
+  'unrelated.x86_64 : Other package with nginx in its summary'
+",
+        )
+        .expect("write dnf stub");
+        let rpm = dir.path().join("rpm");
+        std::fs::write(&rpm, "#!/bin/sh\nexit 1\n").expect("write rpm stub");
+        for stub in [&dnf, &rpm] {
+            let mut perms = std::fs::metadata(stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(stub, perms).unwrap();
+        }
+
+        let exe = std::env::current_exe().expect("current exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                std::env::args().next().unwrap_or_default().as_str(),
+                "--exact",
+                "pkg::tests::pkg_search_dnf_keeps_only_whole_name_matches",
+                "--nocapture",
+            ])
+            .env("PATH", dir.path())
+            .env(MARKER, "1")
+            .output()
+            .expect("re-exec");
+
+        assert!(
+            output.status.success(),
+            "inner half failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn names(result: &PkgSearchResult) -> Vec<&str> {
+        result
+            .packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect()
+    }
+
     // --- pkg_remove with unsupported distro ---
 
     #[test]
@@ -1242,7 +1364,7 @@ mod tests {
     #[test]
     fn test_build_dnf_install_args() {
         let args = build_dnf_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
     }
 
     #[test]
@@ -1250,6 +1372,7 @@ mod tests {
         let args = build_dnf_install_args("nginx", true);
         assert_eq!(args[0], "install");
         assert_eq!(args[1], "--assumeno");
+        assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last(), Some(&"nginx"));
         assert!(!args.contains(&"-y"), "dry-run must not confirm");
     }
@@ -1257,31 +1380,31 @@ mod tests {
     #[test]
     fn test_build_apt_install_args() {
         let args = build_apt_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_apt_install_args_dry_run() {
         let args = build_apt_install_args("nginx", true);
-        assert_eq!(args, vec!["install", "--dry-run", "nginx"]);
+        assert_eq!(args, vec!["install", "--dry-run", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_zypper_install_args() {
         let args = build_zypper_install_args("nginx", false);
-        assert_eq!(args, vec!["install", "-y", "nginx"]);
+        assert_eq!(args, vec!["install", "-y", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_zypper_install_args_dry_run() {
         let args = build_zypper_install_args("nginx", true);
-        assert_eq!(args, vec!["install", "--dry-run", "nginx"]);
+        assert_eq!(args, vec!["install", "--dry-run", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_dnf_remove_args() {
         let args = build_dnf_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
     }
 
     #[test]
@@ -1289,6 +1412,7 @@ mod tests {
         let args = build_dnf_remove_args("nginx", true);
         assert_eq!(args[0], "remove");
         assert_eq!(args[1], "--assumeno");
+        assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last(), Some(&"nginx"));
     }
 
@@ -1324,13 +1448,26 @@ mod tests {
     #[test]
     fn test_build_apt_remove_args() {
         let args = build_apt_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
     }
 
     #[test]
     fn test_build_zypper_remove_args() {
         let args = build_zypper_remove_args("nginx", false);
-        assert_eq!(args, vec!["remove", "-y", "nginx"]);
+        assert_eq!(args, vec!["remove", "-y", "--", "nginx"]);
+    }
+
+    #[test]
+    fn test_pkg_install_and_remove_reject_leading_dash_before_backend() {
+        let distro = Distro::Alinux {
+            version: "4".into(),
+        };
+        for bad in ["--help", "--assumeyes", "-badname"] {
+            let err = pkg_install(&distro, bad, true).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "install {bad:?}");
+            let err = pkg_remove(&distro, bad, true).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "remove {bad:?}");
+        }
     }
 
     // --- brew search output parsing ---
@@ -1496,7 +1633,7 @@ mod tests {
     #[test]
     fn test_pkg_list_unsupported() {
         let distro = Distro::Unknown("foobar".into());
-        let result = pkg_list(&distro, true);
+        let result = pkg_list(&distro);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::UnsupportedDistro);
@@ -1526,6 +1663,36 @@ mod tests {
     fn test_detect_remove_not_found_dnf_no_packages_marked() {
         let stdout = "No packages marked for removal.\nDependencies resolved.\nNothing to do.";
         assert!(is_remove_not_found(stdout));
+    }
+
+    const APT_NOT_INSTALLED: &str = "Reading package lists...\n\
+        Building dependency tree...\n\
+        Reading state information...\n\
+        Package 'hello' is not installed, so not removed\n\
+        0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n";
+
+    #[test]
+    fn test_detect_remove_not_found_apt() {
+        assert!(is_remove_not_found(APT_NOT_INSTALLED));
+    }
+
+    #[test]
+    fn test_apt_remove_not_installed_with_success_status() {
+        let output = Output {
+            status: std::process::ExitStatus::default(),
+            stdout: APT_NOT_INSTALLED.as_bytes().to_vec(),
+            stderr: vec![],
+        };
+        let classify = |dry_run| {
+            classify_remove_output("hello", dry_run, PkgManager::Apt, "apt-get", &output)
+                .unwrap_err()
+        };
+        let preview = classify(true);
+        assert_eq!(preview.code, ErrorCode::PkgNotFound);
+        assert_eq!(preview.hint.as_deref(), Some(PKG_LIST_INSTALLED_HINT));
+        let remove = classify(false);
+        assert_eq!(remove.code, ErrorCode::PkgBackendError);
+        assert!(remove.recoverable);
     }
 
     // --- pkg_command locale scoping ---

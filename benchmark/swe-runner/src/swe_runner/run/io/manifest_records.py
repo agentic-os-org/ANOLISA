@@ -43,10 +43,22 @@ _SENSITIVE_EXACT_KEYS = frozenset(
 )
 _SENSITIVE_KEY_SUFFIXES = (
     "_api_key",
+    "api_keys",
     "apikey",
+    "apikeys",
     "password",
+    "passwords",
     "secret",
+    "secrets",
     "token",
+    "_cookie",
+    "_cookies",
+    "_authorization",
+    "_credentials",
+    "access_tokens",
+    "refresh_tokens",
+    "auth_tokens",
+    "bearer_tokens",
 )
 # A credential mapping or list is routinely named in the plural ("tokens",
 # "secrets"); only whole words are generalised, so a numeric limit such as

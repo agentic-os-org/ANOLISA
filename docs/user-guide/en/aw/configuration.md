@@ -69,10 +69,18 @@ Generate an `aw/v1alpha2` short capability policy that enforces Shell command sc
    ```
 
 This short policy enforces Shell scanning (blocking on violations or check failures) and compresses supported tool outputs on a best-effort basis; it does not enable Tokenless command rewriting or retry suggestions.
+
+Use different filename stems for policies in the same directory. For example, `aw.yaml` and `aw.yml` both use `aw.deployment.json`. AW checks the filename recorded in a generated binding. If initialization leaves a policy after a binding conflict, inspect both files. Move the retained policy aside before you retry with a different stem.
+
 Keep `combined.deployment.json` private and regenerate it when target or Provider paths change. Pass `--binding FILE` to use a nonstandard binding path. You can also add an optional `hooks` map in `combined.yaml` to run a local command or a bound Provider operation on a specific event.
 
 Additional short-policy capabilities:
 
+- **Choose one output capability per target.** Both `sec-core.tool_output_mask` and `tokenless.tool_output_compression` use `replace_result` to replace the tool result at `tool.after`.
+  Combine `shell_scan` with either `tool_output_mask` or `tool_output_compression`.
+  To use masking in the example, remove the `tokenless` entry and set `tool_output_mask: best_effort` under `sec-core`.
+  In step 3, `aw config show` lists `scan_tool_output` for masking and `post_tool` for compression.
+  If you enable masking and compression on the same target, `aw config validate` rejects the policy when it reads the deployment binding. It reports `multiple result replacement owners for one target`.
 - **Qoder SDK `qoder-public-hooks` output masking**: Set `providers.sec-core.tool_output_mask: best_effort`. AW masks supported success output and [foreground Bash errors](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration) starting with `Exit code N`. If the Worker clips diagnostics or a check fails, `best_effort` can pass the original output. When masking is the only policy, the descriptor selects `native_fallback`; `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold failed results.
 - **Per-call shell approval with Ask**: After installing the [Ask Provider](../../../../providers/ask/README.md) and registering an approval callback, set `providers.ask.shell_approval: enforce`. Remove the `ask` entry to disable it and [apply the update between sessions](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
@@ -221,6 +229,7 @@ One target accepts up to 16 builtin and custom profiles combined (all sharing on
 
 ## Custom rules and service deployment
 
+- If `aw config validate` reports a [daemon path error](../../../developer-guide/en/aw/configuration.md#document-fields), correct the indicated path or set it to `auto`.
 - Custom rules can read tool events and return a JSON boolean; see the [Hook tutorial](../../../developer-guide/en/aw/providers/hooks.md).
 - For resident services, see [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md), [External process attachment](../../../developer-guide/en/aw/deployment/process-attach.md), and [Shutdown and concurrency](../../../developer-guide/en/aw/deployment/lifecycle.md).
 

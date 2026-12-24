@@ -122,7 +122,6 @@ install -d -m 0755 \
     %{buildroot}%{_datadir}/anolisa/agent-memory \
     %{buildroot}%{_datadir}/anolisa/mcp-servers \
     %{buildroot}%{_userunitdir} \
-    %{buildroot}%{_tmpfilesdir} \
     %{buildroot}%{_docdir}/%{name} \
     %{buildroot}%{_datadir}/anolisa/adapters/agent-memory/openclaw/scripts \
     %{buildroot}%{_datadir}/anolisa/adapters/agent-memory/openclaw/dist
@@ -142,9 +141,8 @@ python3 packaging/render-install.py systemd packaging/systemd/anolisa-memory@.se
     %{buildroot}%{_userunitdir}/anolisa-memory@.service %{_bindir}
 chmod 0644 %{buildroot}%{_userunitdir}/anolisa-memory@.service
 
-# Install tmpfiles.d snippet so /run/anolisa{,/sessions} is created at
-# boot with 0700 permissions even when the unit is started by hand.
-install -p -m 0644 packaging/systemd/anolisa-memory-tmpfiles.conf %{buildroot}%{_tmpfilesdir}/anolisa-memory.conf
+# Use the system install rule for the legacy session directories.
+make install-tmpfiles INSTALL_PROFILE=system DESTDIR="%{buildroot}" TMPFILESDIR="%{_tmpfilesdir}"
 
 # Install documentation (CHANGELOG only). The bilingual user manual moved
 # to the repository-level docs/user-guide tree and is published with the
@@ -226,6 +224,13 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Sun Dec 20 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.2.18-1
+- Recover OpenClaw memory calls after worker failures and improve recall
+- Refresh restored files on rescan and keep search results after incomplete scans
+- Preserve notes during failed rewrites and retain Markdown in exports
+- Correct task and session ordering and reduce memory use for long histories
+- Report missing explicit configuration files and improve automatic mount selection
+
 * Thu Nov 26 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.2.17-1
 - Keep OpenClaw memory tools working during discovery and plugin reloads
 - Improve recall, empty search results, and indexing of unreadable files

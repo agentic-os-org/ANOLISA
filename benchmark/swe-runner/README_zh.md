@@ -170,6 +170,8 @@ swe-runner run \
 2. `--filter`
 3. `--slice`
 
+命令行会在检查智能体环境或加载数据集之前，验证 `--filter` 中的 Python 正则表达式语法。
+
 示例：
 
 ```bash
@@ -203,6 +205,9 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 报错。文件只读取一次，解析出的 ID 保存到 run settings。匹配实例保持数据集
 顺序，再应用 `--filter` 和 `--slice`；所选数据集中不存在的 ID 不匹配任何实例。
 
+过滤后保留的 Git diff 必须是有效的 UTF-8 文本。如果含有无法解码的字节，
+该实例会报告后处理错误，不会提交字节被改写或仅包含部分修改的 prediction。
+
 ### 续跑与重跑
 
 默认情况下，runner 会检查 `<output>/run/results/*.json`，跳过已经有
@@ -214,6 +219,11 @@ swe-runner run --agent cosh --subset lite --redo
 
 重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
 条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
+
+如果批次在保存部分结果后中止，运行器仍会报错。退出前，它会尝试把已完成的
+尝试写入 `run/run_metadata.json`，以免续跑跳过这些实例时丢失追踪关联。
+排队但未开始的实例不计入尝试次数。如果进程被强制终止或元数据文件不可写，
+记录仍可能不完整。
 
 ### Docker registry
 
@@ -346,6 +356,10 @@ ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和�
 重试。运行成功表示 agent 完成并生成补丁，并不表示评估器已通过该补丁。
 `--retry-failed` 与 `--redo` 互斥。
 
+如果无法列出结果目录或其子目录的内容，续跑会在准备 agent 之前停止。
+请恢复目录访问权限后重试，避免重复执行已成功的实例。首次运行时允许结果目录
+尚不存在。单个无法读取或格式错误的结果文件仍按原规则跳过。
+
 ## Agent adapter
 
 ### `cosh`
@@ -393,6 +407,31 @@ OpenClaw profile、session 和 sandbox agent。
 
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
+
+每次评估只使用一个 `model_name_or_path`。SWE-bench 按第一个模型命名汇总报告。
+为避免把其他模型的结果算在它名下，如果待评估补丁的模型名缺失、为空白、不是
+字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
+跳过的空补丁不参与此检查。
+
+重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
+`evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
+可以用 `--output` 指向新目录继续评测，再核查旧快照。
+
+复用 `--run-id` 时，请保持数据集和分区不变。如果 SWE-bench 已保存 `run.json`，
+工具会在发布预测前核对解析后的数据集和分区。评测来源不同或元数据无法读取时，
+请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
+
+使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
+SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
+也要换用新的 `--run-id`。评测过程中请勿修改文件。此检查不适用于 Hub 数据集、
+目录或未记录摘要的旧运行。
+
+已保存的 `report.json` 若含重复字段，无法确认唯一判分结果。请更换运行 ID 重新评分。
+
+复用 `--run-id` 时，已完成实例的补丁必须保持不变。SWE-bench 会跳过已有
+`report.json` 的实例，因此工具在发布新预测之前，会逐字节比对这些实例的
+`patch.diff` 和本次补丁。如果内容不符或无法核验，请使用新的 `--run-id`
+评测，以免覆盖原有结果。没有报告的实例仍可继续评测。
 
 默认评估：
 
@@ -446,13 +485,61 @@ swe-runner evaluate --namespace none
 从 session JSONL 补录 trace。补录前会逐个检查选中的 profile。任何 profile
 只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
 reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
+`<id>.trajectory.jsonl` 是轨迹附属文件，不是会话记录。它不计入用量，也不能
+替代仅使用 SQLite 的 profile 中缺少的会话 JSONL。
+
+未使用的 profile 可以没有 sessions 目录。如果无法检查或列出已有的 profile、
+agents 或 sessions 目录，补录会报告出错路径并停止，不会覆盖原有 trace 和 CSV。
+
+如果多个路径指向同一个 OpenClaw profile 目录，每次执行补录时只读取该目录一次。
+不同 profile 目录中的会话即使 ID 相同，也会分别计入统计。
+
+JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
+按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
+
+当 `models` 和 `model` 都没有可用名称时，导出器按首次出现的顺序提取
+`steps` 数组中的非空白模型名并去重。如果 `steps` 缺失或类型不是数组，
+模型列留空，其他指标继续统计。
+
+如果 OpenClaw JSONL 记录超出 Python 的整数转换或 JSON 嵌套深度限制，
+读取器会记录文件名和记录序号，跳过该条记录并继续读取。被跳过的轮次不计入
+报告，比较 token 总量前请先检查这些警告。
 
 多个 recorder 并发记录同一实例时，各自将完整的会话发布为独立编号的 `traceN.json`。
 分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，
 并发写入同一目录的 recorder 应使用相同版本，以便按同一规则预留文件编号。
 
+不同的 OpenClaw 实例 ID 可能对应同一个轨迹目录。分析 JSONL 来源的轨迹时，如果
+记录的 `issue_id` 能映射回当前目录，就按原始 ID 分组。缺少这项信息的旧轨迹，
+以及移入其他名称目录的轨迹，仍按目录名分组。
+
+`trace_model_summary.csv` 按记录的模型汇总执行，包含不同用例数、执行次数、输入与输出
+Token 总数，以及每次执行的平均 Token 数和步骤数。用例数显示各模型的覆盖范围，
+平均值对每次执行赋予相同权重。使用多个模型的 session 保留在记录的模型组合组中，
+只计数一次。未记录模型的 trace 归入模型字段为空的组。
+
+用例和模型汇总都会保留执行次数，各项统计分别排除无法解析的测量值。输入与输出
+Token 合计和平均总量只使用两项计数均有效的同一次执行。明细 CSV 保留原始诊断文本。
+
+每个实例在 `trace_details/` 下各有一份 CSV。多个实例 ID 映射到同一文件名时，
+优先保留无需替换字符的 ID，其余重名文件加上原始 ID 的短哈希后缀。可用第一列的原始
+实例 ID 匹配对应的汇总行。
+
+分析已有 trace 时，如果无法列出根目录内容或检查某个实例目录，命令会停止，
+并保留上一次的 CSV。恢复对报错路径的访问后再重试。空目录仍然有效。
+
+导出程序先写完所有 CSV，再替换上一次的报告。重新导出前，请关闭占用报告文件的程序。
+替换失败时，导出程序会尝试恢复原来的 CSV。若有文件未能恢复，可在分析输出目录下的
+`.trace-csv-backup-*` 中找回。请勿同时向同一目录导出多份报告。
+
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
+
+Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、无效 JSON 及
+非对象根节点会作为分析错误报告，并包含对应路径。
+
+会话记录中的无效时间戳会触发警告，并在可用时采用其他支持的时间字段。
+即使记录没有有效时间戳，消息和 token 用量仍会保留；显式分析时间范围仍会校验。
 
 分析已有 trace：
 
@@ -522,7 +609,8 @@ output/
     │   └── <instance_id>.csv
     ├── trace_metrics/
     │   └── trace_metrics.csv
-    └── trace_summary.csv
+    ├── trace_summary.csv
+    └── trace_model_summary.csv
 ```
 
 重要文件：
@@ -544,6 +632,7 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 | `evaluate/*.json` | SWE-bench evaluation 汇总报告 |
 | `analyze-traces/trace_details/*.csv` | 每条 trace 的基础指标 |
 | `analyze-traces/trace_summary.csv` | 每个实例的汇总指标 |
+| `analyze-traces/trace_model_summary.csv` | 按模型汇总的 Token 预算与用例覆盖范围 |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | 更细的 trace、工具调用和 token 指标 |
 
 ## 项目结构

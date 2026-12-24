@@ -84,7 +84,33 @@ def test_unrecognized_commands_keep_only_original_exec_dispatch(
     assert dispatches[0]["tool_name"] == "exec"
 
 
-def _dispatches(tmp_path: Path, command: str) -> list[dict]:
+@pytest.mark.parametrize(
+    ("command", "details", "expected"),
+    [
+        ("mcporter call lookup;", {"status": "completed", "exitCode": 1}, 500),
+        ('mcporter call lookup query:"two\nlines"', {"status": "failed"}, 500),
+        ("mcporter call lookup&&(exit 1)", {"status": "completed", "exitCode": 1}, 200),
+        ("mcporter call lookup;(exit 1)", {"status": "completed", "exitCode": 1}, 200),
+        ("mcporter call lookup 2>/dev/null", {"status": "completed", "exitCode": 1}, 500),
+        ("/bin/mcporter call --config config.json lookup", {"status": "failed", "exitCode": 127}, 500),
+        ("mcporter call lookup", {"status": "failed", "exitCode": None}, 500),
+        ("mcporter call lookup", {"status": "completed", "exitCode": 0}, 200),
+        ("mcporter call lookup", {"status": "completed", "exitCode": True}, 200),
+        ("mcporter call lookup", None, 200),
+        ("mcporter call lookup && false", {"status": "completed", "exitCode": 1}, 200),
+        ("false && mcporter call lookup", {"status": "completed", "exitCode": 1}, 200),
+        ("mcporter call lookup\nfalse", {"status": "completed", "exitCode": 1}, 200),
+    ],
+)
+def test_only_standalone_calls_inherit_exec_failure(tmp_path, command, details, expected):
+    events = _dispatches(tmp_path, command, details=details)
+    assert {event["tool_name"]: event["response_status"] for event in events} == {
+        "exec": 200,
+        "lookup": expected,
+    }
+
+
+def _dispatches(tmp_path: Path, command: str, *, details=None) -> list[dict]:
     session = tmp_path / "session.jsonl"
     events = [
         {
@@ -108,6 +134,7 @@ def _dispatches(tmp_path: Path, command: str) -> list[dict]:
             "message": {
                 "role": "toolResult",
                 "toolCallId": "exec-1",
+                "details": details,
                 "content": [{"type": "text", "text": "found"}],
             },
         },

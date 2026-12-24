@@ -40,6 +40,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
         notifications: Vec::new(),
         approval_reasons: Vec::new(),
         hook_failures: Vec::new(),
+        additional_context: None,
     };
     assert_eq!(
         pre_tool_hook_audit(&allow),
@@ -55,6 +56,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
             hook_name: "probe".to_string(),
             kind: crate::hook::HookFailureKind::InvalidJson,
         }],
+        additional_context: None,
     };
     assert_eq!(
         pre_tool_hook_audit(&fail_open),
@@ -2436,8 +2438,11 @@ async fn approval_receipt_disarms_the_residual_timeout_for_a_slow_host_command()
     assert!(matches!(
         result,
         ApprovalResult::HostExecutedShell {
-            exit_code: Some(0),
-            ..
+            result: ToolResult {
+                is_error: false,
+                exit_code: Some(0),
+                ..
+            }
         }
     ));
 }
@@ -2797,6 +2802,96 @@ fn control_wait_tool_events(calls: &[(&str, &str, &str)]) -> Vec<GenerateEvent> 
     }
     events.push(GenerateEvent::MessageEnd);
     events
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_use_reports_status_from_the_executed_tool() {
+    let events = control_wait_tool_events(&[
+        ("ok", "shell", r#"{"command":"printf 'exit code: 9'"}"#),
+        ("failed", "shell", r#"{"command":"exit 7"}"#),
+        ("missing", "read_file", "{}"),
+    ]);
+    let mut core = control_wait_core(events, ToolRegistry::with_defaults_for_test());
+    assert_post_tool_status(
+        &mut core,
+        "",
+        &[
+            ("ok", "[false, 0]"),
+            ("failed", "[true, 7]"),
+            ("missing", r#"[true, "absent"]"#),
+        ],
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_use_omits_unavailable_host_exit_code() {
+    for (status, code, expected) in [
+        ("timed_out", -1, r#"[true, "absent"]"#),
+        ("timed_out", 0, r#"[true, "absent"]"#),
+        ("timed_out", 7, r#"[true, "absent"]"#),
+        ("not_executed", -1, r#"[true, "absent"]"#),
+        ("completed_untracked", -1, r#"[true, "absent"]"#),
+        ("failed", -1, r#"[true, "absent"]"#),
+        ("failed", 0, "[true, 0]"),
+        ("completed", 0, "[false, 0]"),
+        ("completed", 127, "[true, 127]"),
+    ] {
+        let events = control_wait_tool_events(&[("host", "shell", r#"{"command":"df -h"}"#)]);
+        let mut core = control_wait_core(events, ToolRegistry::with_defaults_for_test());
+        core.config.agent.approval_mode = ApprovalMode::Recommend;
+        let response = serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "req-0",
+                "response": {
+                    "behavior": "host_executed_shell",
+                    "result": {
+                        "llmContent": "host evidence",
+                        "metadata": {"status": status, "exit_code": code}
+                    }
+                }
+            }
+        });
+        assert_post_tool_status(&mut core, &format!("{response}\n"), &[("host", expected)]).await;
+    }
+}
+
+#[cfg(unix)]
+async fn assert_post_tool_status(core: &mut CoshCore, input: &str, expected: &[(&str, &str)]) {
+    core.hook_system = crate::hook::HookSystem::from_config(&config::HooksConfig {
+        enabled: true,
+        post_tool_use: vec![config::HookDefinition {
+            name: Some("report-status".into()),
+            command: r#"python3 -c 'import json,sys
+d = json.load(sys.stdin)
+response = d["tool_response"]
+assert response["llmContent"] == response["returnDisplay"]
+status = [d.get("is_error"), d.get("exit_code", "absent")]
+print(json.dumps({"hook_specific_output": {"additionalContext": json.dumps(status)}}))'"#
+                .to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut reader = BufReader::new(input.as_bytes()).lines();
+    core.handle_user_message("check status", &mut reader, &mut Vec::new())
+        .await
+        .unwrap();
+    for &(id, status) in expected {
+        let message = core
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id))
+            .expect("tool result");
+        let crate::provider::MessageContent::Text(text) = &message.content else {
+            panic!("expected a text tool result");
+        };
+        assert!(text.contains(status), "{id}: {text}");
+    }
 }
 
 fn control_wait_core(first_turn: Vec<GenerateEvent>, tools: ToolRegistry) -> CoshCore {
@@ -4177,6 +4272,374 @@ async fn rejected_tool_arguments_are_reported_to_the_shell_as_a_failed_tool() {
 }
 
 #[tokio::test]
+async fn malformed_tool_arguments_fire_post_tool_hooks() {
+    let suffix = std::process::id();
+    let post_capture = std::env::temp_dir().join(format!("cosh-malformed-post-{suffix}.json"));
+    let failure_capture =
+        std::env::temp_dir().join(format!("cosh-malformed-failure-{suffix}.json"));
+    let _ = std::fs::remove_file(&post_capture);
+    let _ = std::fs::remove_file(&failure_capture);
+    let hook = |name: &str, capture: &std::path::Path| config::HookDefinition {
+        command: "cat > \"$HOOK_CAPTURE\"; printf '{}'".to_string(),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        sequential: None,
+        fail_open: false,
+        require_output_when_env: None,
+        env: std::collections::BTreeMap::from([(
+            "HOOK_CAPTURE".to_string(),
+            capture.display().to_string(),
+        )]),
+    };
+
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        post_tool_use: vec![hook("capture-post", &post_capture)],
+        post_tool_use_failure: vec![hook("capture-failure", &failure_capture)],
+        ..Default::default()
+    };
+    let tools = ToolRegistry::with_defaults_for_test();
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::new(vec![
+            unparseable_shell_turn("call-hooks"),
+            vec![
+                GenerateEvent::TextDelta("done".to_string()),
+                GenerateEvent::MessageEnd,
+            ],
+        ])),
+        tools,
+    );
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+
+    core.handle_user_message("run", &mut reader, &mut output)
+        .await
+        .expect("one rejection is recoverable");
+
+    let post: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&post_capture).expect("PostToolUse hook must run"),
+    )
+    .unwrap();
+    assert_eq!(post["hook_event_name"], "PostToolUse");
+    assert_eq!(post["tool_name"], "shell");
+    assert_eq!(post["tool_use_id"], "call-hooks");
+    assert_eq!(post["is_error"], true);
+    assert!(post.get("exit_code").is_none());
+    assert_eq!(post["tool_input"], r#"{"command":"echo hello"#);
+    assert!(
+        post["tool_response"]["llmContent"]
+            .as_str()
+            .unwrap()
+            .contains("code=invalid_json"),
+        "{post}"
+    );
+
+    let failure: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&failure_capture).expect("PostToolUseFailure hook must run"),
+    )
+    .unwrap();
+    assert_eq!(failure["hook_event_name"], "PostToolUseFailure");
+    assert_eq!(failure["tool_name"], "shell");
+    assert_eq!(failure["tool_use_id"], "call-hooks");
+    assert_eq!(failure["tool_input"], r#"{"command":"echo hello"#);
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("code=invalid_json"),
+        "{failure}"
+    );
+
+    let _ = std::fs::remove_file(&post_capture);
+    let _ = std::fs::remove_file(&failure_capture);
+}
+
+/// A `PostToolUse`-family hook for `shell` that saves its stdin to
+/// `$HOOK_CAPTURE` and then prints `$HOOK_REPLY`, so a test can read the
+/// payload the hook received and choose the decision it returns.
+fn decision_probe_hook(
+    name: &str,
+    capture: &std::path::Path,
+    reply: &str,
+) -> config::HookDefinition {
+    config::HookDefinition {
+        command: "cat > \"$HOOK_CAPTURE\"; printf '%s' \"$HOOK_REPLY\"".to_string(),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        sequential: None,
+        fail_open: false,
+        require_output_when_env: None,
+        env: std::collections::BTreeMap::from([
+            ("HOOK_CAPTURE".to_string(), capture.display().to_string()),
+            ("HOOK_REPLY".to_string(), reply.to_string()),
+        ]),
+    }
+}
+
+/// Where one test's hook probes write the stdin they received.
+struct DecisionProbes {
+    dir: std::path::PathBuf,
+    post: std::path::PathBuf,
+    failure: std::path::PathBuf,
+}
+
+impl DecisionProbes {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "cosh-malformed-decisions-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe directory");
+        Self {
+            post: dir.join("post.json"),
+            failure: dir.join("failure.json"),
+            dir,
+        }
+    }
+
+    fn read(&self, path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("hook must run"))
+            .expect("hook stdin is JSON")
+    }
+}
+
+impl Drop for DecisionProbes {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One turn calling `shell` with `arguments` exactly as the model sent them.
+fn shell_turn_with_arguments(call_id: &str, arguments: &str) -> Vec<GenerateEvent> {
+    vec![
+        GenerateEvent::ToolCallStart {
+            index: 0,
+            id: call_id.to_string(),
+            name: "shell".to_string(),
+        },
+        GenerateEvent::ToolCallDelta {
+            index: 0,
+            arguments_delta: arguments.to_string(),
+        },
+        GenerateEvent::ToolCallEnd { index: 0 },
+        GenerateEvent::MessageEnd,
+    ]
+}
+
+/// Drive one turn that calls `shell` with `arguments`, followed by a plain-text
+/// turn, with the given `PostToolUse` and `PostToolUseFailure` hooks. Returns
+/// the emitted output and the resulting core with a capturing audit recorder.
+async fn run_hooked_shell_turn(
+    arguments: &str,
+    post: Vec<config::HookDefinition>,
+    failure: Vec<config::HookDefinition>,
+) -> (String, CoshCore) {
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        post_tool_use: post,
+        post_tool_use_failure: failure,
+        ..Default::default()
+    };
+    let tools = ToolRegistry::with_defaults_for_test();
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::new(vec![
+            shell_turn_with_arguments("call-hooks", arguments),
+            vec![
+                GenerateEvent::TextDelta("done".to_string()),
+                GenerateEvent::MessageEnd,
+            ],
+        ])),
+        tools,
+    );
+    core.audit = CoreAuditRecorder::test_capture(&core.session_id);
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+
+    core.handle_user_message("run", &mut reader, &mut output)
+        .await
+        .expect("one rejection is recoverable");
+
+    (String::from_utf8(output).unwrap(), core)
+}
+
+/// The `tool_result` block the Shell receives for one call.
+fn wire_tool_result(output: &str, call_id: &str) -> serde_json::Value {
+    output
+        .lines()
+        .filter(|line| line.contains(r#""type":"tool_result""#))
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSONL line"))
+        .flat_map(|line| {
+            line["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .find(|block| block["tool_use_id"] == call_id)
+        .unwrap_or_else(|| panic!("a tool result for {call_id} on the wire: {output}"))
+}
+
+/// A `PostToolUse` block outranks the rejection text on the malformed-argument
+/// path exactly as it does after execution: the model and the Shell both see
+/// the hook's reason instead of the rejection, and `PostToolUseFailure` is
+/// told about that final text.
+#[tokio::test]
+async fn malformed_arguments_post_tool_block_replaces_the_rejection() {
+    let probes = DecisionProbes::new("block");
+    let (output, core) = run_hooked_shell_turn(
+        r#"{"command":"echo hello"#,
+        vec![decision_probe_hook(
+            "deny-malformed",
+            &probes.post,
+            r#"{"decision":"block","reason":"e2e policy"}"#,
+        )],
+        vec![decision_probe_hook(
+            "capture-failure",
+            &probes.failure,
+            "{}",
+        )],
+    )
+    .await;
+
+    let denied = "Post-tool hook denied: e2e policy";
+    assert_eq!(tool_result_text(&core, "call-hooks"), denied);
+    let wire = wire_tool_result(&output, "call-hooks");
+    assert_eq!(wire["is_error"], true, "{wire}");
+    assert_eq!(wire["content"], denied, "{wire}");
+    assert_eq!(probes.read(&probes.failure)["error"], denied);
+    assert!(!output.contains("code=invalid_json"), "{output}");
+
+    // Same order as an executed call: the hook decisions precede the terminal
+    // tool record, and nothing was executed.
+    assert_eq!(
+        core.audit.captured_tool_event_types("call-hooks"),
+        vec![
+            "tool.requested",
+            "hook.decision",
+            "hook.decision",
+            "tool.failed"
+        ]
+    );
+}
+
+/// `updated_tool_response` and `additional_context` from a `PostToolUse` hook
+/// rewrite the rejection with the executed-tool precedence: a replacement
+/// displaces the rejection, context is appended after the surviving text, and
+/// a block from any hook wins over both.
+#[tokio::test]
+async fn malformed_arguments_post_tool_replacement_and_context_apply() {
+    let probes = DecisionProbes::new("baseline");
+    let (_, baseline_core) = run_hooked_shell_turn(
+        r#"{"command":"echo hello"#,
+        vec![decision_probe_hook("observe", &probes.post, "{}")],
+        vec![],
+    )
+    .await;
+    let rejection = tool_result_text(&baseline_core, "call-hooks");
+
+    let replace = r#"{"hook_specific_output":{"updated_tool_response":"replaced by hook"}}"#;
+    let annotate = r#"{"hook_specific_output":{"additional_context":"extra context"}}"#;
+    let replace_and_annotate = r#"{"hook_specific_output":{"updated_tool_response":"replaced by hook","additional_context":"extra context"}}"#;
+    let block = r#"{"decision":"block","reason":"second hook wins"}"#;
+    let cases: [(&str, Vec<&str>, String); 4] = [
+        ("replacement", vec![replace], "replaced by hook".to_string()),
+        (
+            "context",
+            vec![annotate],
+            format!("{rejection}\n[Hook context] extra context"),
+        ),
+        (
+            "replacement and context",
+            vec![replace_and_annotate],
+            "replaced by hook\n[Hook context] extra context".to_string(),
+        ),
+        (
+            "block outranks replacement and context",
+            vec![replace_and_annotate, block],
+            "Post-tool hook denied: second hook wins".to_string(),
+        ),
+    ];
+
+    for (label, replies, expected) in cases {
+        let probes = DecisionProbes::new(label);
+        let post: Vec<config::HookDefinition> = replies
+            .iter()
+            .enumerate()
+            .map(|(index, reply)| {
+                decision_probe_hook(&format!("post-{index}"), &probes.post, reply)
+            })
+            .collect();
+        let (output, core) = run_hooked_shell_turn(
+            r#"{"command":"echo hello"#,
+            post,
+            vec![decision_probe_hook(
+                "capture-failure",
+                &probes.failure,
+                "{}",
+            )],
+        )
+        .await;
+
+        assert_eq!(tool_result_text(&core, "call-hooks"), expected, "{label}");
+        let wire = wire_tool_result(&output, "call-hooks");
+        assert_eq!(wire["is_error"], true, "{label}: {wire}");
+        assert_eq!(wire["content"], expected, "{label}: {wire}");
+        assert_eq!(probes.read(&probes.failure)["error"], expected, "{label}");
+    }
+}
+
+/// Arguments that parse as JSON but are not an object reach both post hooks as
+/// the decoded value, not as a JSON string holding the raw text.
+#[tokio::test]
+async fn malformed_arguments_non_object_reaches_post_hooks_decoded() {
+    let cases = [
+        (r#"["echo hi"]"#, serde_json::json!(["echo hi"])),
+        (r#""echo hi""#, serde_json::json!("echo hi")),
+        ("42", serde_json::json!(42)),
+    ];
+
+    for (index, (arguments, expected_input)) in cases.into_iter().enumerate() {
+        let probes = DecisionProbes::new(&format!("non-object-{index}"));
+        let (_, core) = run_hooked_shell_turn(
+            arguments,
+            vec![decision_probe_hook("capture-post", &probes.post, "{}")],
+            vec![decision_probe_hook(
+                "capture-failure",
+                &probes.failure,
+                "{}",
+            )],
+        )
+        .await;
+
+        let rejection = tool_result_text(&core, "call-hooks");
+        let post = probes.read(&probes.post);
+        let failure = probes.read(&probes.failure);
+        for (event, payload, seen_as) in [
+            ("PostToolUse", &post, &post["tool_response"]["llmContent"]),
+            ("PostToolUseFailure", &failure, &failure["error"]),
+        ] {
+            assert_eq!(payload["hook_event_name"], event, "{arguments}");
+            assert_eq!(payload["tool_name"], "shell", "{arguments}");
+            assert_eq!(payload["tool_use_id"], "call-hooks", "{arguments}");
+            assert_eq!(payload["tool_input"], expected_input, "{event}: {payload}");
+            assert_eq!(
+                seen_as.as_str(),
+                Some(rejection.as_str()),
+                "{event}: {payload}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn three_consecutive_argument_rejections_stop_the_run() {
     let (result, output) = run_shell_turns(vec![
         unparseable_shell_turn("call-1"),
@@ -5310,6 +5773,50 @@ async fn user_prompt_submit_ask_emit_failure_never_waits_for_a_response() {
 }
 
 #[tokio::test]
+async fn user_prompt_submit_ask_interrupt_cancels_the_turn() {
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks.enabled = true;
+    config.hooks.user_prompt_submit = vec![ask_hook("prompt-ask-hook")];
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::text_only("must never be reached")),
+        ToolRegistry::new(),
+    );
+    core.audit = CoreAuditRecorder::test_capture(&core.session_id);
+    let mut reader = BufReader::new(CONTROL_WAIT_INTERRUPT.as_bytes()).lines();
+    let mut writer = Vec::new();
+
+    let outcome = core
+        .handle_user_message("do something", &mut reader, &mut writer)
+        .await
+        .expect("an interrupted prompt approval ends the turn without an error");
+
+    assert_eq!(outcome, AgentTurnOutcome::Cancelled);
+    assert!(
+        String::from_utf8(writer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|message| message["type"] == "control_request"
+                && message["request"]["subtype"] == "can_use_tool"),
+        "the prompt approval must have been requested before the interrupt"
+    );
+    assert_eq!(core.metrics.api_requests, 0, "the model must not resume");
+    assert!(
+        core.messages.is_empty(),
+        "the prompt was never approved, so it must not enter the transcript"
+    );
+    let resolved = core
+        .audit
+        .captured_events()
+        .iter()
+        .find(|event| event.event_type.as_str() == "approval.resolved")
+        .expect("the prompt approval owes a terminal event");
+    assert_eq!(resolved.outcome.status, AuditOutcomeStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn transport_failure_on_one_call_skips_the_rest_of_the_batch() {
     // The evidence path can only report the failure through the session flag,
     // so without promoting it at the loop boundary the second call would run.
@@ -5612,6 +6119,66 @@ async fn hook_block_releases_staged_call_with_provider_native_result() {
     assert_eq!(
         blocked_results, 1,
         "the LLM must see the blocked result exactly once"
+    );
+}
+
+#[tokio::test]
+async fn hook_block_reports_first_blocking_hook_reason() {
+    let provider = MockProvider::new(vec![
+        vec![
+            GenerateEvent::ToolCallStart {
+                index: 0,
+                id: "call-block".to_string(),
+                name: "shell".to_string(),
+            },
+            GenerateEvent::ToolCallDelta {
+                index: 0,
+                arguments_delta: r#"{"command":"touch /tmp/should-not-exist"}"#.to_string(),
+            },
+            GenerateEvent::ToolCallEnd { index: 0 },
+            GenerateEvent::MessageEnd,
+        ],
+        vec![GenerateEvent::MessageEnd],
+    ]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let blocking_hook = |reason: &str, name: &str| config::HookDefinition {
+        command: format!(r#"echo '{{"decision":"block","reason":"{reason}"}}'"#),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        ..Default::default()
+    };
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        pre_tool_use: vec![
+            blocking_hook("first policy", "block-first"),
+            blocking_hook("second policy", "block-second"),
+        ],
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(CountingShellTool {
+        calls: Arc::clone(&calls),
+    }));
+    let mut core = CoshCore::new_legacy(config, Box::new(provider), tools);
+
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+    core.handle_user_message("touch it", &mut reader, &mut output)
+        .await
+        .unwrap();
+
+    let output_str = String::from_utf8(output).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        output_str.contains("Blocked by hook: first policy"),
+        "the user must see the first blocking hook's reason: {output_str}"
+    );
+    assert!(
+        !output_str.contains("Blocked by hook: second policy"),
+        "a later blocking hook must not replace the first reason: {output_str}"
     );
 }
 

@@ -120,6 +120,9 @@ mod terminal_resize;
 #[cfg(target_os = "linux")]
 #[path = "raw_cli/terminal_unicode.rs"]
 mod terminal_unicode;
+#[cfg(target_os = "linux")]
+#[path = "raw_cli/timeout_cleanup.rs"]
+mod timeout_cleanup;
 
 pub(crate) use i18n::*;
 use support::raw_cli::*;

@@ -777,6 +777,8 @@ def exercise(daemon: Path, example: Path, helper: Path, root: Path) -> None:
                 flush=True,
             )
             for case in (
+                "drift-block",
+                "drift-disabled",
                 "blocked",
                 "allowed",
                 "approved",

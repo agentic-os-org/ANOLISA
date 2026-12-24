@@ -19,7 +19,19 @@
 1. **持久化所有消息** — 存入 SQLite 数据库，永不删除
 2. **摘要压缩旧轮次** — 超出 freshTailTurns 的旧轮次自动生成一句话摘要
 3. **保留最近轮次原文** — 最近 N 个 turn 的消息始终原样传递给 LLM
-4. **按需展开** — LLM 可通过 `expand_turn` 工具，按 turn_seq 展开被压缩轮次的完整原始消息
+4. **按需展开** — LLM 可通过 `expand_turn` 工具，按窗口中的轮次编号展开被压缩轮次的完整原始消息
+
+最近一次成功组装的上下文窗口编号会映射到持久归档轮次，完整轮次在缓存淘汰或重启后仍可
+召回。每次 `assemble` 替换内存窗口和持久映射；`afterTurn` 继续归档和生成摘要，不改动
+已发布的窗口。保存的消息边界排除同轮后来追加的消息；局部轮次、改写轮次或归档角色写法
+不同的轮次，在实时缓存丢失后返回缺失。窗口外编号仍按原归档编号查找，并返回存储的角色
+和内容。旧窗口标签会按最新成功窗口解析，可能静默返回新对应轮次的内容，
+不会因标签过期而报告缺失；同会话并发运行也没有独立的窗口标识。映射写入失败会
+使宿主收到上下文组装错误；操作人员须修复归档写入问题后重试。此时保留上一份完整映射，
+但不回滚此前导入的消息。新增的 `recall_aliases` 表不改写消息，旧版本忽略该表。
+完整边界见[用户指南](../../../../docs/user-guide/zh/tokenless/framework-integration.md#openclaw)。
+
+归档、历史摘要和 `expand_turn` 使用相同的轮次边界。宿主的 `custom` 消息按归档规则开始一个新轮次，后续问答的摘要与展开编号保持对应。
 
 宿主传入的 `tokenBudget` 按本地 Token 估算限制组装结果：优先保留完整的最近轮次，
 剩余空间保留连续的较新历史摘要，遇到放不下的摘要后不再填入更旧的轮次。省略范围会在
@@ -60,6 +72,12 @@ afterTurn() 生成摘要：
   - 为 freshTail 之外且尚无摘要的 turn 并行调用 LLM
   - 每个 turn 生成一句话摘要，存入 DB
 ```
+
+每个会话最多同时生成 4 份摘要。`assemble` 和 `afterTurn` 遇到相同输入时共享正在进行的请求。
+模型调用失败或只返回预览后，该会话暂停调用 60 秒，期间用原文首行预览，原始消息仍可通过
+`expand_turn` 展开。到期后的下一次组装或轮次结束只放行一次探测；成功后恢复正常生成，
+失败则再等 60 秒。预览和重试状态只在内存中保留，会话被逐出缓存或引擎重启后即可重新尝试。
+成功生成的完整轮次摘要才会写入归档。
 
 ## 快速上手
 
@@ -116,9 +134,9 @@ openclaw plugins install /path/to/selective-claw
 selective-claw/
 ├── src/
 │   ├── plugin/index.ts      # OpenClaw 插件入口，注册引擎和 expand_turn 工具
-│   ├── engine.ts             # SelectiveContextEngine（ContextEngine 实现）
+│   ├── engine.ts             # ContextEngine 与注册工具的窗口召回实现
 │   ├── assembler.ts          # 摘要 + fresh tail 组装器
-│   ├── recall-tool.ts        # expand_turn 工具实现
+│   ├── recall-tool.ts        # 旧独立归档召回辅助函数与结果类型
 │   ├── summarize.ts          # LLM 摘要生成
 │   ├── estimate-tokens.ts    # Token 估算
 │   ├── fts5-sanitize.ts      # FTS5 查询清理
@@ -126,7 +144,7 @@ selective-claw/
 │   ├── types.ts              # 配置类型
 │   ├── db/
 │   │   ├── connection.ts     # SQLite 连接（WAL 模式）
-│   │   └── migration.ts      # 数据表：conversations、messages、FTS5
+│   │   └── migration.ts      # 数据表：messages、recall_aliases、FTS5
 │   └── store/
 │       ├── message-store.ts  # 消息 CRUD + 全文搜索
 │       └── index.ts          # 重导出

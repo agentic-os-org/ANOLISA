@@ -71,10 +71,18 @@
    ```
 
 该短策略对受支持的 Shell 命令强制执行安全扫描（发现风险或故障时阻断），并以 best-effort 模式压缩受支持的工具输出；不开启 Tokenless 命令改写或重试建议。
+
+同一目录下的策略文件请使用不同的主文件名。例如，`aw.yaml` 和 `aw.yml` 默认都使用 `aw.deployment.json`。AW 会核对生成的绑定中记录的策略文件名。若初始化因绑定冲突而保留了策略文件，请检查这两个文件。移走保留的策略文件后，使用不同的主文件名重试。
+
 请保持 `combined.deployment.json` 为私有文件，目标或 Provider 安装位置变化时重新生成。非标准绑定路径可通过 `--binding FILE` 指定。需要按事件追加本地命令或已绑定 Provider 操作时，可在 `combined.yaml` 中添加可选的 `hooks` 字段。
 
 其他短策略能力：
 
+- **每个目标只选一种输出处理能力。** `sec-core.tool_output_mask` 和 `tokenless.tool_output_compression` 都使用 `replace_result` 在 `tool.after` 替换工具结果。
+  使用 `shell_scan` 时，可搭配 `tool_output_mask` 或 `tool_output_compression`。
+  要在上例中使用脱敏，请删除 `tokenless` 条目，并在 `sec-core` 下设置 `tool_output_mask: best_effort`。
+  在第 3 步中，启用脱敏时 `aw config show` 显示 `scan_tool_output`，启用压缩时显示 `post_tool`。
+  如果在同一目标上同时启用脱敏和压缩，`aw config validate` 读取部署绑定后会拒绝该策略，并报告 `multiple result replacement owners for one target`。
 - **Qoder SDK `qoder-public-hooks` 输出脱敏**：设置 `providers.sec-core.tool_output_mask: best_effort`。AW 可脱敏受支持的成功输出以及以 `Exit code N` 开头的[前台 Bash 失败结果](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。若 Worker 截断诊断或检查失败，`best_effort` 可能交付原文。仅启用脱敏时，Descriptor 选择 `native_fallback`；由于该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 - **使用 Ask 逐次审批 Shell 调用**：单独安装 [Ask Provider](../../../../providers/ask/README_zh.md) 并注册审批回调后，设置 `providers.ask.shell_approval: enforce`。删除 `ask` 条目即可关闭，变更需在[会话间隙应用](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
 
@@ -223,6 +231,7 @@ Profile 内设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 
 ## 自定义规则与服务部署
 
+- 如果 `aw config validate` 报告 [daemon 路径错误](../../../developer-guide/zh/aw/configuration.md#配置字段)，请修正提示中的路径或将该字段设为 `auto`。
 - 自定义规则可读取工具事件并返回 JSON 布尔值，见 [Hook 教程](../../../developer-guide/zh/aw/providers/hooks.md)。
 - 常驻应用部署见[策略更新](../../../developer-guide/zh/aw/deployment/policy-updates.md)、[外部进程接入](../../../developer-guide/zh/aw/deployment/process-attach.md)与[退出和并发设置](../../../developer-guide/zh/aw/deployment/lifecycle.md)。
 

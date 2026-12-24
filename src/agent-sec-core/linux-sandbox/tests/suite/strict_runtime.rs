@@ -784,12 +784,30 @@ fn strict_runtime_enforces_file_and_directory_noexec() {
     let executable = work.path().join("payload");
     std::fs::copy("/bin/true", &executable).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let command = format!(
-        "! ./payload && test -r ./payload && ! /proc/1/root{}/payload",
-        work.path().display()
-    );
+    let nested = work.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::copy(&executable, nested.join("payload")).unwrap();
     for path in [executable.as_path(), work.path()] {
+        // A separate writable bind must inherit the directory restriction,
+        // while a file-only restriction must leave its sibling executable.
+        let nested_status = if path == work.path() { 126 } else { 0 };
+        let command = format!(
+            r#"./payload
+               test $? -eq 126 && test -r ./payload || exit 1
+               ! /proc/1/root{}/payload || exit 1
+               printf ok > nested/out || exit 1
+               ./nested/payload
+               test $? -eq {nested_status}"#,
+            work.path().display()
+        );
         let mut spec = spec(work.path(), &command);
+        spec.path_facts.push(fact(&nested));
+        spec.permissions.filesystem.rules.push(
+            serde_json::from_value(serde_json::json!({
+                "effect":"allow","path":nested,"rights":["read","write"]
+            }))
+            .unwrap(),
+        );
         spec.permissions.execution.deny_paths = vec![path.to_str().unwrap().into()];
         if path != work.path() {
             spec.path_facts.push(fact(path));
@@ -801,6 +819,9 @@ fn strict_runtime_enforces_file_and_directory_noexec() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(statuses.contains(&BackendStatus::Installed));
+        assert_eq!(std::fs::read(nested.join("out")).unwrap(), b"ok");
+        std::fs::remove_file(nested.join("out")).unwrap();
+        assert!(Command::new(&executable).status().unwrap().success());
     }
 }
 
@@ -812,7 +833,10 @@ fn strict_runtime_drops_caps_and_applies_baseline_in_full_network() {
     let work = tempfile::tempdir().unwrap();
     let mut spec = spec(
         work.path(),
-        "grep -q '^CapEff:[[:space:]]*0000000000000000$' /proc/self/status && grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status && ! unshare -Ur true",
+        r#"for field in CapEff CapPrm CapInh CapAmb; do
+               grep -q "^${field}:[[:space:]]*0000000000000000$" /proc/$$/status || exit 1
+           done
+           grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/$$/status && ! unshare -Ur true"#,
     );
     spec.permissions.network.mode = asc_sandbox_types::NetworkMode::Full;
     let (output, statuses) = run(&spec);

@@ -244,6 +244,9 @@ impl ExtensionInstaller {
             previous_state: previous_state.clone(),
             phase: PendingCommitPhase::PublishedUnvalidated,
         };
+        // The journal must only outlive this call while a live, unvalidated
+        // mutation exists: recovery replays it by restoring this snapshot, so
+        // every clean failure below discards it once the store is restored.
         write_json_atomic(&journal_path, &journal)?;
 
         if expected.action == OperationAction::Update {
@@ -253,54 +256,83 @@ impl ExtensionInstaller {
                 } else if rollback.exists() {
                     rollback.as_path()
                 } else {
+                    remove_file_if_exists(&journal_path)?;
                     return Err(InstallerError::new(
                         "extension_update_recovery_conflict",
                         "both current installation and rollback candidate are missing",
                     ));
                 };
-                validate_current_update(current, expected)?;
+                if let Err(error) = validate_current_update(current, expected) {
+                    remove_file_if_exists(&journal_path)?;
+                    return Err(error);
+                }
                 if !expected.changed {
+                    // An interrupted switch may have left the only installation
+                    // copy in the rollback slot; restore it before reporting
+                    // success so finalization cannot delete the last copy.
+                    if current == rollback.as_path() {
+                        if let Err(error) = fs::rename(&rollback, &destination) {
+                            remove_file_if_exists(&journal_path)?;
+                            return Err(InstallerError::new(
+                                "extension_update_restore_failed",
+                                format!(
+                                    "failed to restore interrupted update for {}: {error}",
+                                    expected.name
+                                ),
+                            ));
+                        }
+                    }
                     let result = mutation_result(operation_id, expected);
                     return Ok(PendingMutation { result, lock });
                 }
                 if destination.exists() && !rollback.exists() {
-                    fs::rename(&destination, &rollback).map_err(|error| {
-                        InstallerError::new(
+                    if let Err(error) = fs::rename(&destination, &rollback) {
+                        remove_file_if_exists(&journal_path)?;
+                        return Err(InstallerError::new(
                             "extension_update_switch_failed",
                             format!("failed to preserve previous installation: {error}"),
-                        )
-                    })?;
+                        ));
+                    }
                 } else if destination.exists() || !rollback.exists() {
+                    remove_file_if_exists(&journal_path)?;
                     return Err(InstallerError::new(
                         "extension_update_recovery_conflict",
                         "update switch state is ambiguous; keep rollback and operation for doctor",
                     ));
                 }
                 if let Err(error) = fs::rename(&staging, &destination) {
-                    let restore_error = fs::rename(&rollback, &destination).err();
-                    let detail = restore_error.map_or_else(
-                        || format!("failed to publish update: {error}"),
-                        |restore| {
-                            format!(
-                                "failed to publish update: {error}; restore also failed: {restore}"
-                            )
-                        },
-                    );
-                    return Err(InstallerError::new("extension_update_rolled_back", detail));
+                    match fs::rename(&rollback, &destination) {
+                        Ok(()) => {
+                            remove_file_if_exists(&journal_path)?;
+                            return Err(InstallerError::new(
+                                "extension_update_rolled_back",
+                                format!("failed to publish update: {error}"),
+                            ));
+                        }
+                        Err(restore) => {
+                            return Err(InstallerError::new(
+                                "extension_update_rolled_back",
+                                format!(
+                                    "failed to publish update: {error}; restore also failed: {restore}"
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         } else {
             if !already_published {
-                fs::rename(&staging, &destination).map_err(|error| {
-                    InstallerError::new(
+                if let Err(error) = fs::rename(&staging, &destination) {
+                    remove_file_if_exists(&journal_path)?;
+                    return Err(InstallerError::new(
                         "extension_commit_failed",
                         format!(
                             "failed to publish {} as {}: {error}",
                             staging.display(),
-                            destination.display()
+                            destination.display(),
                         ),
-                    )
-                })?;
+                    ));
+                }
             }
 
             let mut next_state = previous_state.clone();
@@ -313,14 +345,23 @@ impl ExtensionInstaller {
             );
             if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref(), &lock)
             {
-                let rollback_error = fs::rename(&destination, &staging).err();
-                let detail = match rollback_error {
-                    Some(rollback) => format!(
-                        "failed to persist extension state: {error}; rollback also failed: {rollback}"
-                    ),
-                    None => format!("failed to persist extension state: {error}"),
-                };
-                return Err(InstallerError::new("extension_commit_rolled_back", detail));
+                match fs::rename(&destination, &staging) {
+                    Ok(()) => {
+                        remove_file_if_exists(&journal_path)?;
+                        return Err(InstallerError::new(
+                            "extension_commit_rolled_back",
+                            format!("failed to persist extension state: {error}"),
+                        ));
+                    }
+                    Err(rollback) => {
+                        return Err(InstallerError::new(
+                            "extension_commit_rolled_back",
+                            format!(
+                                "failed to persist extension state: {error}; rollback also failed: {rollback}"
+                            ),
+                        ));
+                    }
+                }
             }
         }
 
@@ -344,12 +385,15 @@ impl ExtensionInstaller {
         Ok(result)
     }
 
-    /// Restores package and state after candidate construction or health validation fails.
+    /// Restores package and state and discards the rejected candidate.
     pub fn rollback_pending(&self, pending: PendingMutation) -> Result<(), InstallerError> {
-        let operation_id = pending.result.operation_id.clone();
-        self.rollback_pending_locked(&operation_id, &pending.lock)?;
-        drop(pending.lock);
-        Ok(())
+        let operation_id = &pending.result.operation_id;
+        self.rollback_pending_locked(operation_id, &pending.lock)?;
+        // Explicit rejection ends this operation. Crash recovery still calls
+        // rollback_pending_locked directly so interrupted commits can be retried.
+        // Drop the record first so recovery can reap staging if cleanup stops.
+        remove_file_if_exists(&self.store.operation(operation_id))?;
+        remove_dir_if_exists(&self.store.staging(operation_id))
     }
 
     /// Starts a crash-recoverable desired-state or source-selection mutation.
@@ -418,6 +462,11 @@ impl ExtensionInstaller {
     }
 
     /// Cancels a prepared operation and removes its staged payload.
+    ///
+    /// Only a still-prepared operation can be cancelled: a receipt means the
+    /// operation already completed, and a missing record means the operation
+    /// id never existed in this store. Both must report an error instead of a
+    /// silent `cancelled` success that leaves committed state untouched.
     pub fn cancel(&self, operation_id: &str) -> Result<(), InstallerError> {
         self.recover()?;
         validate_operation_id(operation_id)?;
@@ -431,8 +480,21 @@ impl ExtensionInstaller {
                 "operation has entered atomic switch and cannot be cancelled",
             ));
         }
+        let operation = self.store.operation(operation_id);
+        if !operation.exists() {
+            if self.store.receipt(operation_id).exists() {
+                return Err(InstallerError::new(
+                    "extension_operation_already_committed",
+                    "operation has already completed and cannot be cancelled",
+                ));
+            }
+            return Err(InstallerError::new(
+                "extension_operation_not_found",
+                format!("no prepared operation exists for {operation_id}"),
+            ));
+        }
         remove_dir_if_exists(&self.store.staging(operation_id))?;
-        remove_file_if_exists(&self.store.operation(operation_id))
+        remove_file_if_exists(&operation)
     }
 
     /// Removes one managed installation and rolls back if state persistence fails.
@@ -469,22 +531,34 @@ impl ExtensionInstaller {
             phase: UninstallPhase::Rollback,
         };
         write_json_atomic(&journal_path, &journal)?;
-        fs::rename(&installation, &rollback).map_err(|error| {
-            InstallerError::new(
+        if let Err(error) = fs::rename(&installation, &rollback) {
+            remove_file_if_exists(&journal_path)?;
+            return Err(InstallerError::new(
                 "extension_uninstall_failed",
                 format!("failed to stage uninstall for {name}: {error}"),
-            )
-        })?;
+            ));
+        }
 
         let next_state =
             self.state_without_user_selection(name, &metadata.source_identity, &lock)?;
+        // A failed atomic save leaves the previous state document untouched, so
+        // restoring the package alone returns the store to its prior state.
         if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref(), &lock) {
-            return Err(InstallerError::new(
-                "extension_uninstall_recovery_required",
-                format!(
-                    "failed to persist extension state: {error}; commit-intent journal retained"
-                ),
-            ));
+            return match fs::rename(&rollback, &installation) {
+                Ok(()) => {
+                    remove_file_if_exists(&journal_path)?;
+                    Err(InstallerError::new(
+                        "extension_uninstall_rolled_back",
+                        format!("failed to persist extension state: {error}"),
+                    ))
+                }
+                Err(restore) => Err(InstallerError::new(
+                    "extension_uninstall_recovery_required",
+                    format!(
+                        "failed to persist extension state: {error}; rollback also failed: {restore}"
+                    ),
+                )),
+            };
         }
         let result = uninstall_mutation_result(&operation_id, name, &metadata, risk_summary);
         self.store

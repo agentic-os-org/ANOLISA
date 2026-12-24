@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    const USAGE: &str = "usage: aw-provider-ws-ckpt --cli ABSOLUTE_PATH";
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.split_first() {
         Some((command, rest)) if command == "policy" => {
@@ -30,8 +31,12 @@ async fn main() -> Result<()> {
         _ => {}
     }
     let cli = match args.as_slice() {
+        [flag] if flag == "--help" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
         [flag, path] if flag == "--cli" && Path::new(path).is_absolute() => Path::new(path),
-        _ => return Err("usage: aw-provider-ws-ckpt --cli ABSOLUTE_PATH".into()),
+        _ => return Err(USAGE.into()),
     };
     let mut bytes = Vec::new();
     io::stdin()

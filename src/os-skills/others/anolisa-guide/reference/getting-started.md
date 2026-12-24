@@ -76,3 +76,9 @@ ANOLISA 内置丰富的 Alibaba Cloud Linux 系统级 Skills，涵盖系统运�
 使用过程中如有疑问，可加入技术支持钉钉群：90400034325，联系技术支持获取帮助。
 
 *温馨提示：体验完成后，如不再使用 ECS 实例，建议及时释放以避免产生费用。操作路径：ECS 控制台 → 实例详情 → 释放设置 → 立即释放。*
+
+*环境维护提示：当 `anolisa-guide` 的本地虚拟环境（`~/.cache/anolisa/.venv`）出现失效的 `bin/python` 符号链接或残留半成品状态时，`scripts/setup_env.py` 会在校验父目录、受管子目录与 `pyvenv.cfg` 安全后自动使用 `venv --clear` 重建环境，无需手动附加 `--force`。*
+
+*环境隔离提示：`scripts/setup_env.py` 在执行依赖检查与 `pip` 安装时会将子进程工作目录固定为 `~/.cache/anolisa/.venv`，并剥离 `PYTHONHOME`/`PYTHONPATH`（以及安装阶段的 `PIP_USER`/`PIP_TARGET`/`PIP_PREFIX`/`PIP_ROOT`/`PIP_DRY_RUN`/`PIP_NO_DEPS`），避免当前目录同名脚本或宿主环境变量干扰虚拟环境校验与安装。*
+
+*文档同步提示：`scripts/crawl_docs.py` 在清理 Markdown 链接标签末尾空白时，会保留以奇数个反斜杠结尾的链接标签（如 `[foo\ ](url)`）及转义字面方括号（如 `\[bar ](url)`）原样，避免破坏链接语法或误删正文空格。*

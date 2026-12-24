@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +67,49 @@ def test_run_invalid_agent():
         result = runner.invoke(app, ["run", "--agent", "nonexistent", "--subset", "lite"])
         assert result.exit_code == 1
         assert "nonexistent" in result.output
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["[", "a{4294967296}", "(" * 2000 + ")" * 2000],
+    ids=["unterminated", "repeat-overflow", "deeply-nested"],
+)
+def test_run_rejects_invalid_filter_before_setup(pattern):
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--filter", pattern])
+
+    logging.assert_not_called()
+    session.assert_not_called()
+    assert result.exit_code == 1
+    assert "Invalid --filter" in result.output
+
+
+@pytest.mark.parametrize("ids", ["", "  ", ",", "a,", ",b", "a,  ,b"])
+def test_run_rejects_empty_instance_ids_before_setup(ids: str) -> None:
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--instance-id", ids])
+
+    logging.assert_not_called()
+    session.assert_not_called()
+    assert result.exit_code == 1
+    assert "--instance-id" in result.output
+    assert "empty" in result.output
+
+
+@pytest.mark.parametrize(("args", "expected"), [([], None), (["-i", "a, b"], ["a", "b"])])
+def test_run_distinguishes_omitted_and_explicit_ids(args, expected):
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        session.return_value.execute.return_value = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+        result = runner.invoke(app, ["run", "--agent", "cosh", *args])
+
+    assert result.exit_code == 0, result.output
+    assert session.call_args.args[0].dataset.instance_ids == expected
 
 
 def test_run_rejects_skill_and_per_case_prompt_together():
@@ -399,6 +443,96 @@ def test_analyze_traces_collects_openclaw_jsonl_by_session_ids_and_profile_dirs(
         run_metadata_path=metadata_path,
         openclaw_profiles_dir=None,
     )
+
+
+def test_analyze_traces_exports_only_collected_trace_files(tmp_path):
+    output = tmp_path / "output"
+    trace_root = output / "analyze-traces" / "traces"
+    old_file = trace_root / "old__case-1" / "trace1.json"
+    current_file = trace_root / "current__case-2" / "trace1.json"
+    for path, session, tokens in (
+        (old_file, "old-session", 99),
+        (current_file, "current-session", 5),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "session_id": session,
+                    "total_input_tokens": tokens,
+                    "total_output_tokens": 0,
+                    "total_steps": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+    metadata_path = tmp_path / "run_metadata.json"
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [current_file])
+
+    with patch(
+        "swe_runner.cli_commands.TraceCollectionPlan.resolve",
+        return_value=fake_plan,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                str(metadata_path),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    summary_csv = output / "analyze-traces" / "trace_summary.csv"
+    with summary_csv.open(encoding="utf-8", newline="") as summary:
+        rows = list(csv.DictReader(summary))
+    assert [row["用例ID"] for row in rows] == ["current__case-2"]
+    detail_dir = output / "analyze-traces" / "trace_details"
+    assert not (detail_dir / "old__case-1.csv").exists()
+    assert (detail_dir / "current__case-2.csv").exists()
+
+
+def test_analyze_traces_empty_collection_ignores_existing_trace_root(tmp_path):
+    output = tmp_path / "output"
+    old_file = output / "analyze-traces" / "traces" / "old__case-1" / "trace1.json"
+    old_file.parent.mkdir(parents=True, exist_ok=True)
+    old_file.write_text(
+        json.dumps(
+            {
+                "session_id": "old-session",
+                "total_input_tokens": 99,
+                "total_output_tokens": 0,
+                "total_steps": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    metadata_path = tmp_path / "run_metadata.json"
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [])
+
+    with patch(
+        "swe_runner.cli_commands.TraceCollectionPlan.resolve",
+        return_value=fake_plan,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                str(metadata_path),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    summary_csv = output / "analyze-traces" / "trace_summary.csv"
+    assert summary_csv.read_text(encoding="utf-8").splitlines() == [
+        "用例ID,执行次数,平均执行步骤数,最小执行步骤数,最大执行步骤数,平均输入Token数,平均输出Token数,平均总Token数,截尾平均输入Token数,截尾平均输出Token数,截尾平均总Token数,最小总Token数,最大总Token数"
+    ]
+    assert list((output / "analyze-traces" / "trace_details").glob("*.csv")) == []
 
 
 def _forbid_side_effects():
@@ -790,7 +924,7 @@ def _write_token_store(profiles_root: Path, instance_id: str, *, aggregate_input
                 (
                     "s1",
                     seq,
-                    json_mod.dumps({"message": {"usage": {"input": 50, "output": 5, "cacheRead": 500}}}),
+                    json_mod.dumps({"message": {"role": "assistant", "usage": {"input": 50, "output": 5, "cacheRead": 500}}}),
                 ),
             )
         connection.execute(
@@ -826,6 +960,66 @@ def test_token_report_writes_totals_and_the_metric_definition(tmp_path: Path) ->
     assert report["totals"]["prompt_tokens"] == 1100
     assert "requests" in report["metric_definition"]["note"]
     assert "requests" in result.output, "prompt volume must never be printed without the round count"
+
+
+@pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+def test_token_report_preserves_input_stores(tmp_path: Path, alias: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "first", aggregate_input=100)
+    _write_token_store(profiles, "second", aggregate_input=100)
+    store = next((profiles / "second").rglob("openclaw-agent.sqlite"))
+    previous = store.read_bytes()
+    output = tmp_path / "report.json"
+    if alias == "direct":
+        output = store
+    elif alias == "hardlink":
+        output.hardlink_to(store)
+    else:
+        try:
+            output.symlink_to(store)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "input SQLite store" in result.output
+    assert store.read_bytes() == previous
+    assert output.samefile(store)
+
+
+@pytest.mark.parametrize("failure", ["serialize", "flush", "replace"])
+def test_token_report_preserves_previous_report_on_io_error(tmp_path: Path, failure: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    output = reports / "report.json"
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+
+    target = {"serialize": "json.dump", "flush": "os.fsync", "replace": "os.replace"}[failure]
+    with patch(target, side_effect=OSError("simulated I/O failure")):
+        result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "simulated I/O failure" in result.output
+    assert output.read_bytes() == previous
+    assert list(reports.iterdir()) == [output]
+
+
+def test_token_report_replaces_existing_report(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    output.write_text("old report", encoding="utf-8")
+    previous_mode = output.stat().st_mode
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text(encoding="utf-8"))["totals"]["requests"] == 2
+    assert output.stat().st_mode == previous_mode
 
 
 def test_token_report_fails_when_the_two_readings_disagree(tmp_path: Path) -> None:

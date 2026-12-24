@@ -18,8 +18,12 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
+
+from pydantic import ValidationError
 
 from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
@@ -43,6 +47,19 @@ class CommandUsageError(ValueError):
     """Raised when CLI arguments are valid Typer values but invalid together."""
 
 
+def _format_settings_validation_error(exc: ValidationError) -> str:
+    """Format the first Pydantic settings validation error using CLI flag names."""
+    errors = exc.errors(include_url=False)
+    if not errors:
+        return str(exc)
+    first = errors[0]
+    loc = first.get("loc", ())
+    field = str(loc[-1]) if loc else ""
+    option = "--agent" if field == "name" else (f"--{field.replace('_', '-')}" if field else "")
+    message = str(first.get("msg", exc))
+    return f"Invalid {option}: {message}" if option else message
+
+
 @dataclass(frozen=True)
 class TraceAnalysisCommandResult:
     """Files produced by the trace analysis command."""
@@ -51,6 +68,11 @@ class TraceAnalysisCommandResult:
     detail_dir: Path
     summary_csv: Path
     trace_metrics_csv: Path
+
+    @property
+    def model_summary_csv(self) -> Path:
+        """Model budget report alongside the per-instance summary."""
+        return self.summary_csv.with_name("trace_model_summary.csv")
 
 
 def command_output_dir(output_root: Path, command_name: str) -> Path:
@@ -162,38 +184,50 @@ def build_run_settings(
     if headroom and not agent_supports_run_option(agent, HEADROOM_RUN_OPTION):
         raise CommandUsageError(f"--headroom is not supported by agent '{agent}'")
 
+    if filter_regex:
+        try:
+            re.compile(filter_regex)
+        except (re.error, OverflowError, RecursionError) as exc:
+            raise CommandUsageError("Invalid --filter regular expression") from exc
+
     if instances_file is not None and instance_id is not None:
         raise CommandUsageError("--instances-file and --instance-id are mutually exclusive")
-    if instances_file is None:
-        instance_ids = [item.strip() for item in instance_id.split(",")] if instance_id else None
-    else:
+    instance_ids = None
+    if instances_file is not None:
         instance_ids = _read_instance_list(instances_file)
-    return Settings(
-        agent=AgentConfig(
-            name=agent,
-            timeout=timeout,
-            step_limit=step_limit,
-            workers=workers,
-            docker_pull_registry=docker_pull_registry,
-            use_skill=use_skill,
-            skills_dir=skills_dir,
-            tokenless=tokenless,
-            headroom=headroom,
-            per_case_prompt=per_case_prompt,
-            prompts_dir=prompts_dir,
-            base_config=base_config,
-            temperature=temperature,
-            seed=seed,
-        ),
-        dataset=DatasetConfig(
-            subset=subset,
-            split=split,
-            filter_regex=filter_regex,
-            slice_range=slice_range,
-            instance_ids=instance_ids,
-        ),
-        output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
-    )
+    elif instance_id is not None:
+        instance_ids = [item.strip() for item in instance_id.split(",")]
+        if not all(instance_ids):
+            raise CommandUsageError("--instance-id cannot contain an empty ID")
+    try:
+        return Settings(
+            agent=AgentConfig(
+                name=agent,
+                timeout=timeout,
+                step_limit=step_limit,
+                workers=workers,
+                docker_pull_registry=docker_pull_registry,
+                use_skill=use_skill,
+                skills_dir=skills_dir,
+                tokenless=tokenless,
+                headroom=headroom,
+                per_case_prompt=per_case_prompt,
+                prompts_dir=prompts_dir,
+                base_config=base_config,
+                temperature=temperature,
+                seed=seed,
+            ),
+            dataset=DatasetConfig(
+                subset=subset,
+                split=split,
+                filter_regex=filter_regex,
+                slice_range=slice_range,
+                instance_ids=instance_ids,
+            ),
+            output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
+        )
+    except ValidationError as exc:
+        raise CommandUsageError(_format_settings_validation_error(exc)) from exc
 
 
 def evaluate_patches_command(
@@ -214,7 +248,7 @@ def evaluate_patches_command(
         raise CommandUsageError(f"Predictions file not found: {predictions}")
 
     resolved_predictions = predictions.resolve()
-    actual_run_id = run_id or f"eval-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     evaluate_output = command_output_dir(output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
@@ -274,6 +308,7 @@ def analyze_traces_command(
         trace_root=effective_trace_root,
         output_dir=analyze_output,
         trim_ratio=trim_ratio,
+        trace_files=trace_files,
     )
     return TraceAnalysisCommandResult(
         recorded_trace_count=len(trace_files) if trace_files is not None else None,

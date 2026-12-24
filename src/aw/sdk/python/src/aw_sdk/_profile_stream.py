@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from weakref import finalize
+from weakref import finalize, ref
 
 from aw_sdk.sources import SourceSession
 from aw_sdk.transport import AwError
@@ -69,7 +69,9 @@ class _SyncStream(_StreamContext):
                             max_workers=1, thread_name_prefix="aw-stream-close"
                         )
                         try:
-                            closer.submit(lambda: None)
+                            # A long-lived thread must not inherit the first
+                            # reader's request when it starts.
+                            Context().run(closer.submit, lambda: None)
                         except RuntimeError:
                             closer.shutdown(wait=False, cancel_futures=True)
                             self.context = None
@@ -125,15 +127,30 @@ class _SyncStream(_StreamContext):
         self._close_locked(abandoned=True)
 
     def schedule_close(self) -> None:
-        # An in-flight step schedules close again on return. Claim the stream in
-        # the worker so a failed submission never strands the stream lock.
+        # Either pool may be busy. The request owns the stream until it
+        # settles, so a queued callback need not keep the request alive.
+        pending = ref(self)
+
+        def close_if_pending():
+            stream = pending()
+            if stream is not None:
+                stream._close_abandoned()
+
         with self.source._lock:
             if self not in self.request.sync_streams or self.lock.locked():
                 return
+            # The default pool can accept work while all workers wait for
+            # this stream. The reserved worker guarantees an independent
+            # path. Only one worker can claim the stream in _close_abandoned.
+            self.source._sync_closer.submit(close_if_pending)
         try:
-            self.source._loop.run_in_executor(None, self._close_abandoned)
+            # A dropped iterator can schedule this inside the request. Keep
+            # the Future's callbacks from capturing it while the pool is busy.
+            # _close_locked still runs the finalizer in the reader's context.
+            Context().run(self.source._loop.run_in_executor, None, close_if_pending)
         except RuntimeError:
-            self.source._sync_closer.submit(self._close_abandoned)
+            # The application may already have shut down its executor.
+            pass
 
 
 class _RequestStream(Generator):

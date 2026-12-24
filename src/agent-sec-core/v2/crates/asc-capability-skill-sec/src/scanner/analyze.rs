@@ -26,22 +26,32 @@ pub struct AnalyzeResult {
     pub exit_code: i32,
 }
 
-/// Scans the current directory independently of signing keys and managed-directory registration.
-///
-/// # Errors
-/// A consumed deadline remains an execution failure, never a completed risk verdict.
-pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSecError> {
-    check_deadline(deadline)?;
-    let invalid = match root.symlink_metadata() {
+/// Classifies a root path that cannot be a Skill directory as documented bad input (exit code 2).
+pub(crate) fn invalid_root(root: &Path) -> Option<(&'static str, &'static str)> {
+    match root.symlink_metadata() {
         Ok(m) if m.file_type().is_symlink() => {
             Some(("root-symlink", "Skill root must not be a symbolic link."))
         }
         Ok(m) if !m.is_dir() => Some(("root-not-directory", "Skill root is not a directory.")),
         Err(_) => Some(("root-not-found", "Skill root does not exist.")),
         _ => None,
-    };
-    if let Some((code, message)) = invalid {
-        return Ok(failure(vec![json!({"code":code,"message":message})], 2));
+    }
+}
+
+/// Returns the structured bad-input result for a root that cannot be a Skill directory.
+pub(crate) fn bad_input(root: &Path) -> Option<AnalyzeResult> {
+    let (code, message) = invalid_root(root)?;
+    Some(failure(vec![json!({"code":code,"message":message})], 2))
+}
+
+/// Scans the current directory independently of signing keys and managed-directory registration.
+///
+/// # Errors
+/// A consumed deadline remains an execution failure, never a completed risk verdict.
+pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSecError> {
+    check_deadline(deadline)?;
+    if let Some(result) = bad_input(root) {
+        return Ok(result);
     }
     match open_directory(root) {
         Ok(directory) => analyze_directory(root, directory, deadline),

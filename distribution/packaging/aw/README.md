@@ -27,7 +27,7 @@ Prerequisites: clean Linux Git checkout on one unchanged commit, Rust 1.97.1, Py
 1. Run the archive assembly target with explicit `VERSION`, `COMPONENTS` (`core`, `sec-core`, `tokenless`, `ws-ckpt`), and `OUTPUT`.
 
    ```bash
-   make -C distribution aw-packages VERSION=0.3.0 \
+   make -C distribution aw-packages VERSION=0.3.1 \
      COMPONENTS='core sec-core tokenless ws-ckpt' OUTPUT="$PWD/target/aw-packages"
    ```
 
@@ -85,17 +85,19 @@ Prerequisites: clean Git commit SHA, empty output directory, Node 22+, and Pytho
 
    Verification compares filenames and file payloads (ignoring archive timestamps). Historical `v1` (2-package), `v2` (6-package), and `v3` (7-package) receipts must be verified with the script from their original candidate commit.
 
-3. (Optional) Pass three `--rpm /absolute/path/package.rpm` flags to `verify` to check the AW and both Provider RPMs (requires `rpm`, `rpm2cpio`, `cpio`, and Bash).
+3. (Optional) Pass four `--rpm /absolute/path/package.rpm` flags to `verify` to check AW and its three Provider RPMs (requires `rpm`, `rpm2cpio`, `cpio`, and Bash).
    - Embedded `source.json` must match `<full-commit-sha>` in `source_commit` (archive schema) or `commit` (native RPM schema), and agree when both appear.
-   - All three RPMs must share the same version, release, and architecture.
+   - All four RPMs must share the same version, release, and architecture.
    - Retain offline RPM build logs and source/vendor checksums separately; receipt checks do not replace binary reproducibility, install, or runtime acceptance gates.
 
 ## Build offline RPMs
 
-Build offline RPMs (`aw`, `aw-provider-sec-core`, `aw-provider-tokenless`) with matched `/usr/share/aw/sdk/` archives, `sdk-candidate.json`, and `source.json` from a clean Git commit:
+Build offline RPMs (`aw`, `aw-provider-sec-core`, `aw-provider-tokenless`, `aw-provider-ws-ckpt`) with matched `/usr/share/aw/sdk/` archives, `sdk-candidate.json`, and `source.json` from a clean Git commit:
 
 ```bash
 ./scripts/rpm-build.sh aw
 ```
+
+`aw-provider-ws-ckpt` requires the matching AW RPM and `ws-ckpt-core >= 0.8.0` for guarded checkpoints. Install `ws-ckpt-skills` separately for conversational controls.
 
 `rpm_source.py` reads the admitted AW and Provider workspaces directly from the candidate commit, packages the SDK archives into `Source0` (`aw-<version>.tar.gz`), and vendors Cargo dependencies into `Source1` (`aw-<version>-vendor.tar.gz`) so `rpmbuild` runs offline using `src/aw/packaging/rpm/aw.spec.in`.

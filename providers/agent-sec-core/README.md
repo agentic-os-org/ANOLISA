@@ -13,7 +13,8 @@ This directory maintains the AW bridge binary (`aw-provider-sec-core`); `src/age
 | `scan_prompt`, `scan_user_input` | `input.submit` | Block prompt injection and sensitive user text before model calls | [Submission checks](../../docs/developer-guide/en/aw/providers/sec-core.md#user-submission-checks) |
 | `scan_tool_input`, `scan_tool_output`, `check_final_tool_output` | `tool.before`, `tool.after` | Block sensitive tool arguments and mask or replace PII in tool results | [Tool PII example](examples/aw.tool-pii.yaml) |
 | `check_skill` | `tool.before`, `input.submit` | Verify native `Skill` (`skill_view` on Hermes, slash Skill input on Pi) before loading | [Skill checks](../../docs/developer-guide/en/aw/providers/sec-core.md#validate-skills-before-loading) · [Pi setup](../../docs/developer-guide/en/aw/agents/pi.md#validate-skill-submissions) |
-| `sandbox_bash` | `tool.before` | Prepare per-call Bash sandbox permissions via `replace_input` | [Bash sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls) |
+| `sandbox_bash_approval` | `tool.before` | Requires `bash_sandbox_approval: true`; asks the native host once when the PDP requires approval, showing the command, directory and requested permissions | [Bash sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls) |
+| `sandbox_bash` | `tool.before` | Prepares per-call Bash sandbox permissions via `replace_input`; single-step by default, or consumes the prior confirm approval when `bash_sandbox_approval: true` | [Bash sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls) |
 | `bind_session` | `session.start` | Assign durable Linux session slots for tool-thread attribution | [Session registry](../../docs/developer-guide/en/aw/providers/sec-core.md#bind-linux-tool-sessions) |
 
 ## Choose transport and failure behavior
@@ -24,6 +25,7 @@ This directory maintains the AW bridge binary (`aw-provider-sec-core`); `src/age
 | `pii.output_mode` | `mask` \| `replace_result` \| `observe` | `mask` preserves surrounding text (requires a V2 backend returning `summary.ruleset_id`). `replace_result` replaces the text slot with a safety message. `observe` reports findings only. |
 | `unmapped_tool` | error (default) \| `observe` | A selected tool missing from `config.tools` fails by default. Set `unmapped_tool: observe` to observe without scanning. |
 | `on_error` | `block` \| `withhold_result` | Use `mode: block` and `on_error: block` for required pre-execution checks. Use `on_error: withhold_result` for required output checks. |
+| `bash_sandbox_approval` | `false` (default) \| `true` | `false` runs one-step `sandbox_bash` for entrypoints supporting only `replace_input`; `true` enables `sandbox_bash_approval` plus `sandbox_bash` wrap for interactive entrypoints supporting both `ask` and `replace_input`. Requires `bash_sandbox`. |
 
 Match tools in each Hook step with `match.tools` using standard names (`bash`) or exact selectors (`native:<adapter>:<name>`), and map normalized `event.tool.name` values in `config.tools`.
 In the bundled [Qoder example](examples/aw.yaml), native `Bash` runs in both phases and unlisted tools remain native.

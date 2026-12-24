@@ -205,7 +205,7 @@ async fn pii_scan_finalizes_safe_outputs_with_peer_identity_and_business_trace()
     );
     for (extra, error) in [
         (json!({"unknown":"PRIVATE_PARAMETER"}), "invalid_request"),
-        (json!({"source":"PRIVATE_SOURCE"}), "invalid_argument"),
+        (json!({"source":7}), "invalid_request"),
         (json!({"maxBytes":0}), "invalid_argument"),
         (
             json!({"traceContext":{"traceId":"PRIVATE_OLD_TRACE"}}),
@@ -233,7 +233,18 @@ async fn pii_scan_finalizes_safe_outputs_with_peer_identity_and_business_trace()
             support::request_json(&daemon.socket_path, &json!({"method":method,"params":{}})).await;
         assert_eq!(response["error"]["code"], error);
     }
+    // Documented wire defaults: JSON null text and an unknown source label normalize.
     assert_pii_terminal_events(&daemon.output);
+    let response = support::request_json(
+        &daemon.socket_path,
+        &json!({"method":"action.pii_scan","traceContext":trace,"compatibility":compatibility,
+            "params":{"text":null,"source":"PRIVATE_SOURCE"}}),
+    )
+    .await;
+    assert_eq!(response["result"]["verdict"], "pass", "{response}");
+    assert_eq!(response["result"]["summary"]["source"], "unknown");
+    assert_eq!(response["result"]["summary"]["bytes_scanned"], 0);
+    assert!(!response.to_string().contains("PRIVATE"));
     // The following request has no carrier and must not inherit the prior caller's context.
     let response = support::request_json(
         &daemon.socket_path,
@@ -243,10 +254,17 @@ async fn pii_scan_finalizes_safe_outputs_with_peer_identity_and_business_trace()
     assert_eq!(response["result"]["verdict"], "pass");
     {
         let events = daemon.output.audit.lock().unwrap();
-        assert_eq!(events.len(), 6);
-        assert!(events[5].trace_id.is_empty());
-        assert!(events[5].session_id.is_none());
-        assert!(events[5].details["request"].get("agent_name").is_none());
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[5].trace_id, "trace");
+        assert_eq!(events[5].details["request"]["source"], "unknown");
+        assert!(
+            !serde_json::to_string(&events[5])
+                .unwrap()
+                .contains("PRIVATE")
+        );
+        assert!(events[6].trace_id.is_empty());
+        assert!(events[6].session_id.is_none());
+        assert!(events[6].details["request"].get("agent_name").is_none());
     }
     daemon.stop().await;
 }
@@ -304,7 +322,19 @@ async fn python_keyword_command_arguments_reuse_bash_findings() {
             "python",
         ),
         (
+            r#"subprocess.Popen(shell=True, args="rm -rf /tmp/test")"#,
+            "python",
+        ),
+        (
+            r#"subprocess.run(shell=True, args="rm -rf /tmp/test")"#,
+            "python",
+        ),
+        (
             r#"python3 -c 'subprocess.Popen(args="rm -rf /tmp/test", shell=True)'"#,
+            "bash",
+        ),
+        (
+            r#"python3 -c 'subprocess.run(shell=True, args="rm -rf /tmp/test")'"#,
             "bash",
         ),
     ] {
@@ -389,15 +419,72 @@ async fn an_unsupported_language_is_rejected_as_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_parameters_are_rejected_as_invalid_request() {
     let daemon = RunningDaemon::start(PrincipalRole::LocalUser).await;
-    let response = support::request_json(
+    for params in [
+        json!({"code": "echo hello", "language": "bash", "extra": true}),
+        json!({"code": 42, "language": "bash"}),
+    ] {
+        let response = support::request_json(
+            &daemon.socket_path,
+            &json!({"method": "action.code_scan", "params": params}),
+        )
+        .await;
+        assert_eq!(
+            response["error"]["code"],
+            json!("invalid_request"),
+            "{response}"
+        );
+        assert!(response.get("result").is_none());
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omitted_code_and_language_use_the_documented_wire_defaults() {
+    let daemon = RunningDaemon::start(PrincipalRole::LocalUser).await;
+    let bash = support::request_json(
         &daemon.socket_path,
-        &json!({"method": "action.code_scan", "params": {"language": "bash"}}),
+        &json!({
+            "method": "action.code_scan",
+            "params": {"code": "rm -rf /tmp/test", "language": "bash"}
+        }),
     )
     .await;
+    let defaulted = support::request_json(
+        &daemon.socket_path,
+        &json!({
+            "method": "action.code_scan",
+            "params": {"code": "rm -rf /tmp/test"}
+        }),
+    )
+    .await;
+    assert_eq!(defaulted["result"]["ok"], json!(true), "{defaulted}");
+    assert_eq!(defaulted["result"]["verdict"], json!("warn"), "{defaulted}");
     assert_eq!(
-        response["error"]["code"],
-        json!("invalid_request"),
-        "{response}"
+        defaulted["result"]["language"],
+        json!("bash"),
+        "{defaulted}"
+    );
+    assert_eq!(
+        defaulted["result"]["findings"], bash["result"]["findings"],
+        "{defaulted}"
+    );
+    assert_eq!(
+        defaulted["result"]["summary"], bash["result"]["summary"],
+        "{defaulted}"
+    );
+
+    let empty = support::request_json(
+        &daemon.socket_path,
+        &json!({"method": "action.code_scan", "params": {}}),
+    )
+    .await;
+    assert_eq!(empty["result"]["ok"], json!(false), "{empty}");
+    assert_eq!(empty["result"]["verdict"], json!("error"), "{empty}");
+    assert_eq!(empty["result"]["language"], json!("bash"), "{empty}");
+    assert_eq!(
+        empty["result"]["summary"],
+        json!("scan error: empty input code"),
+        "{empty}"
     );
     daemon.stop().await;
 }

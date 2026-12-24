@@ -107,6 +107,15 @@ impl SkillFs {
                 .filter(|name| !self.store_entry_is_staging_private(&store, name))
                 .filter_map(|name| {
                     let entry = store.get(name)?;
+                    // The virtual directory shadows only the source root's namesake.
+                    if self.skill_layout == SkillLayout::Hermes
+                        && entry
+                            .source_path
+                            .strip_prefix(&self.source)
+                            .is_ok_and(|path| path.starts_with("skill-discover"))
+                    {
+                        return None;
+                    }
                     Some(DiscoverEntry {
                         name: name.to_owned(),
                         source_path: entry.source_path.clone(),
@@ -136,8 +145,8 @@ impl SkillFs {
                 self.mountpoint.join("skills")
             }
         });
-        let absolute_paths = self.skill_discover_root.is_some() || mounted_root.is_some();
-        let common_prefix = if absolute_paths {
+        let reader_root = self.skill_discover_root.as_ref().or(mounted_root.as_ref());
+        let common_prefix = if reader_root.is_some() {
             None
         } else {
             let paths: Vec<_> = approved
@@ -156,7 +165,7 @@ impl SkillFs {
         );
         let mut body = String::from("\n# Secondary Skill Views\n\n");
 
-        if absolute_paths {
+        if reader_root.is_some() {
             body.push_str(
                 "The `source_path` values below are absolute paths in the readable SkillFS \
 view. Use `read_file` on any path to read the skill and learn how to use it.\n\n",
@@ -192,9 +201,7 @@ Use `read_file` on any `source_path` to read the skill and learn how to use it.\
             body.push_str("|------|-------------|-------------|\n");
 
             for entry in rows {
-                let path = if let Some(root) = &self.skill_discover_root {
-                    root.join(&entry.name).join("SKILL.md")
-                } else if let Some(root) = &mounted_root {
+                let path = if let Some(root) = reader_root {
                     if self.skill_layout == SkillLayout::Hermes {
                         let Ok(relative) = entry.source_path.strip_prefix(&self.source) else {
                             continue;
@@ -700,6 +707,21 @@ skills = ["zz``x"]
             !content.contains(&source.path().display().to_string()),
             "physical source path leaked into reader-visible output: {content}"
         );
+    }
+
+    #[test]
+    fn hermes_discover_root_preserves_the_category() {
+        let (_source, fs) = discover_fixture_with_extra_skills(
+            "[[view]]\nname = 'other'\nskills = ['notes', 'skill-discover', 'leaf']",
+            &["apple/notes", "apple/skill-discover", "skill-discover/leaf"],
+        );
+        let content = fs
+            .with_skill_layout(crate::SkillLayout::Hermes)
+            .with_skill_discover_root("/workload/skills".into())
+            .get_skill_discover_content();
+        assert!(content.contains("| /workload/skills/apple/notes/SKILL.md |"));
+        assert!(content.contains("| /workload/skills/apple/skill-discover/SKILL.md |"));
+        assert!(!content.contains("leaf"), "{content}");
     }
 
     #[test]

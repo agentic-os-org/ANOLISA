@@ -91,6 +91,35 @@ class OutputResidentTests(NativeFixture):
                     await asyncio.gather(task, return_exceptions=True)
                     await coordinator.shutdown()
 
+    async def test_native_permission_denial_reaches_context_after_review(self):
+        async def before(arguments, ctx):
+            raise PermissionError("private denial detail")
+
+        async def tool(call):
+            self.fail("denied tool ran")
+            yield response()
+
+        events, contexts = [], []
+        mw, agent, coordinator = self.setup_agent(tool, hooks=[self.strict(replace_result=True)])
+        coordinator.hooks.register("tool", before=before)
+
+        async def review(hook, payload):
+            result = payload["tool_response"]
+            self.assertEqual(result["state"], "error")
+            self.assertNotIn("private denial detail", str(result))
+            result["content"][0]["text"] = "Reviewed denial"
+            return 0, json.dumps({"aw_replacement": result}).encode()
+
+        mw.scope.invoke = review
+        try:
+            await self.event_request(mw, agent, self.call(), events, contexts)
+            self.assertEqual(self.deltas(events), ["Reviewed denial"])
+            self.assertEqual(events[-1]["state"], "error")
+            self.assertEqual(contexts[0].output[0].text, "Reviewed denial")
+            self.assertEqual(coordinator.get("native").final_response.content[0].text, "Reviewed denial")
+        finally:
+            await coordinator.shutdown()
+
     async def test_final_response_without_chunks_emits_checked_output(self):
         async def tool(tool_call):
             yield response("complete result")

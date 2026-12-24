@@ -156,6 +156,18 @@ class TestBuildPrompt:
 
         assert "docker exec -w /testbed test-container bash -c '<command>'" in prompt
 
+    def test_prompt_quotes_work_dir_in_docker_commands(self) -> None:
+        """Docker examples must preserve parentheses in the repository path."""
+        prompt = build_prompt(
+            instance=_make_instance(),
+            work_dir=Path("/work/django(2)"),
+            container_name="test-container",
+        )
+
+        commands = [line for line in prompt.splitlines() if "`docker exec -w " in line]
+        assert commands
+        assert all("docker exec -w '/work/django(2)' test-container bash -c " in line for line in commands)
+
     def test_prompt_requires_host_file_tools_and_container_shell(self) -> None:
         """Verify host-vs-container tool boundary is explicit."""
         prompt = build_prompt(

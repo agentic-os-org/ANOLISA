@@ -112,33 +112,42 @@ echo ""
 # ========== 步骤 7: 扩容分区 ==========
 echo "📀 扩容分区..."
 
-# 获取根分区号
+# 获取根分区号并先确认文件系统受支持
 ROOT_PARTITION=$(df / | tail -1 | awk '{print $1}' | grep -o 'p[0-9]*$' | tr -d 'p')
 if [ -z "$ROOT_PARTITION" ]; then
   ROOT_PARTITION=$(df / | tail -1 | awk '{print $1}' | grep -o '[0-9]*$')
 fi
 
-echo "   根分区号：$ROOT_PARTITION"
+case "$DEVICE" in
+  nvme*|mmcblk*) PART_DEV="/dev/${DEVICE}p${ROOT_PARTITION}" ;;
+  *) PART_DEV="/dev/${DEVICE}${ROOT_PARTITION}" ;;
+esac
+
+FS_TYPE=$(lsblk -f "$PART_DEV" --noheadings --output FSTYPE | tr -d ' ')
+case "$FS_TYPE" in
+  xfs|ext4|btrfs) ;;
+  *)
+    echo "❌ 未知或不支持的文件系统类型：$FS_TYPE ($PART_DEV)" >&2
+    exit 1
+    ;;
+esac
+
+echo "   根分区：$PART_DEV（$FS_TYPE）"
 growpart /dev/$DEVICE $ROOT_PARTITION
 echo ""
 
 # ========== 步骤 8: 扩容文件系统 ==========
 echo "📁 扩容文件系统..."
 
-FS_TYPE=$(lsblk -f /dev/${DEVICE}p${ROOT_PARTITION} --noheadings --output FSTYPE | tr -d ' ')
-echo "   文件系统类型：$FS_TYPE"
-
 if [ "$FS_TYPE" = "xfs" ]; then
   xfs_growfs /
   echo "   ✅ XFS 文件系统扩容完成"
 elif [ "$FS_TYPE" = "ext4" ]; then
-  resize2fs /dev/${DEVICE}p${ROOT_PARTITION}
+  resize2fs "$PART_DEV"
   echo "   ✅ EXT4 文件系统扩容完成"
-elif [ "$FS_TYPE" = "btrfs" ]; then
+else
   btrfs filesystem resize max /
   echo "   ✅ Btrfs 文件系统扩容完成"
-else
-  echo "⚠️  未知文件系统类型：$FS_TYPE"
 fi
 echo ""
 

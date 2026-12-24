@@ -1481,3 +1481,18 @@ def test_valid_regression_evidence_writes_pass_reports(tmp_path: Path) -> None:
     assert "| 通过命令 | 4/4 |" in (tmp_path / "final-report.md").read_text(
         encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize(("total", "success", "timeouts"), [("10", 11, 0), ("10", 9, 2), ("9" * 5000, 1, 0)],
+                         ids=["excess-success", "excess-timeouts", "oversized"])
+def test_bad_h2load_counts_leave_independent_rate_available(tmp_path, total, success, timeouts):
+    output = tmp_path / "h2load.txt"
+    output.write_text(
+        "finished in 1s, 10 req/s, 1KB/s\n"
+        f"requests: {total} total, 10 started, 10 done, {success} succeeded, "
+        f"1 failed, 1 errored, {timeouts} timeout\n",
+        encoding="utf-8",
+    )
+    load = h2load_stats.summarize_h2load(output)
+    assert load["available"] is False
+    assert load["throughput"] == 10.0

@@ -1492,44 +1492,9 @@ fn run_command_stats_disable_preserves_explicit_retention_opt_out() {
 }
 
 #[test]
-fn stats_persist_snapshot_enable_keeps_file_compression_and_sls() {
-    // A/B dry-run sets TOKENLESS_COMPRESSION_ENABLED=0 in the process, but
-    // `stats enable` must write the on-disk compression/SLS values, not the
-    // session overrides.
-    let file = TokenlessConfig {
-        stats_enabled: false,
-        sls_enabled: true,
-        compression_enabled: true,
-        stats_retention_days: Some(30),
-        stats_text_retention_days: Some(7),
-        ..TokenlessConfig::default()
-    };
-    let persisted = stats_persist_snapshot(file, true);
-    assert!(persisted.stats_enabled);
-    assert!(persisted.sls_enabled);
-    assert!(persisted.compression_enabled);
-    assert_eq!(persisted.stats_retention_days, Some(30));
-    assert_eq!(persisted.stats_text_retention_days, Some(7));
-}
-
-#[test]
-fn stats_persist_snapshot_disable_keeps_file_compression_and_sls() {
-    let file = TokenlessConfig {
-        stats_enabled: true,
-        sls_enabled: false,
-        compression_enabled: false,
-        ..TokenlessConfig::default()
-    };
-    let persisted = stats_persist_snapshot(file, false);
-    assert!(!persisted.stats_enabled);
-    assert!(!persisted.sls_enabled);
-    assert!(!persisted.compression_enabled);
-}
-
-#[test]
 fn run_command_stats_enable_does_not_persist_env_overrides() {
-    // Drive the production Enable arm (load_from_file + save). Replacing
-    // load_from_file() with load() would write the session env values.
+    // Drive the production Enable arm, which edits the on-disk document.
+    // Building it from load() would write the session env values.
     let guard = PersistConfigGuard::with_file_and_env(
         "{\"stats_enabled\":false,\"sls_enabled\":true,\"compression_enabled\":true,\"stats_retention_days\":90,\"stats_text_retention_days\":14}",
         "0",
@@ -1562,6 +1527,66 @@ fn run_command_stats_disable_does_not_persist_env_overrides() {
     assert!(!persisted.stats_enabled);
     assert!(!persisted.sls_enabled);
     assert!(!persisted.compression_enabled);
+}
+
+#[test]
+fn run_command_stats_disable_changes_only_stats_enabled() {
+    let guard = PersistConfigGuard::with_file_and_env(
+        r#"{"sls_enabled":false,"exclude_commands":"cargo xtask","note":"keep"}"#,
+        "",
+        "",
+        "",
+    );
+    run_command(Commands::Stats(StatsCommands::Disable)).unwrap();
+    // Compare the text: `Value` equality ignores member order.
+    assert_eq!(
+        std::fs::read_to_string(&guard.path).unwrap(),
+        "{\n  \"sls_enabled\": false,\n  \"exclude_commands\": \"cargo xtask\",\n  \"note\": \"keep\",\n  \"stats_enabled\": false\n}"
+    );
+}
+
+#[test]
+fn run_command_stats_enable_creates_a_missing_config() {
+    let guard = PersistConfigGuard::with_file_and_env("{}", "", "", "");
+    std::fs::remove_file(&guard.path).unwrap();
+    run_command(Commands::Stats(StatsCommands::Enable)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&guard.path).unwrap(),
+        "{\n  \"stats_enabled\": true\n}"
+    );
+}
+
+#[test]
+fn run_command_stats_enable_keeps_an_invalid_config() {
+    for file in [
+        r#"{"sls_enabled":false,"exclude_commands":["cargo xtask"],}"#,
+        "[1,2]",
+        "null",
+    ] {
+        let guard = PersistConfigGuard::with_file_and_env(file, "", "", "");
+        let (message, code) = run_command(Commands::Stats(StatsCommands::Enable)).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("not a valid JSON object ("), "{message}");
+        assert_eq!(std::fs::read_to_string(&guard.path).unwrap(), file);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_command_stats_enable_keeps_an_unreadable_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let file = r#"{"sls_enabled":false}"#;
+    let guard = PersistConfigGuard::with_file_and_env(file, "", "", "");
+    let set_mode =
+        |mode| std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(mode));
+    set_mode(0o000).unwrap();
+    if std::fs::read_to_string(&guard.path).is_ok() {
+        return; // root ignores the mode
+    }
+    let result = run_command(Commands::Stats(StatsCommands::Enable));
+    set_mode(0o600).unwrap();
+    assert_eq!(result.unwrap_err().1, 1);
+    assert_eq!(std::fs::read_to_string(&guard.path).unwrap(), file);
 }
 
 #[test]

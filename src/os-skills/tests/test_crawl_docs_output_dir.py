@@ -208,6 +208,131 @@ class CrawlDocsDefaultOutputDirTests(unittest.TestCase):
             )
             self.assertEqual(selected, static_dir)
 
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_existing_symlink_cache_ancestor_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static_dir = root / "static-reference"
+            static_dir.mkdir()
+            script_dir = root / "skill" / "scripts"
+
+            external_target = root / "external-target"
+            (external_target / "skills" / "anolisa-guide" / "reference").mkdir(parents=True)
+
+            link_parent = root / "home" / ".cache"
+            link_parent.mkdir(parents=True)
+            linked = link_parent / "anolisa"
+            linked.symlink_to(external_target)
+            cache_dir = linked / "skills" / "anolisa-guide" / "reference"
+
+            selected = self.crawl_docs._resolve_default_output_dir(
+                cache_dir=cache_dir,
+                static_dir=static_dir,
+                script_dir=script_dir,
+            )
+            self.assertEqual(selected, static_dir)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_existing_symlink_leaf_cache_dir_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static_dir = root / "static-reference"
+            static_dir.mkdir()
+            script_dir = root / "skill" / "scripts"
+
+            external_target = root / "external-reference"
+            external_target.mkdir()
+
+            cache_parent = root / "home" / ".cache" / "anolisa" / "skills" / "anolisa-guide"
+            cache_parent.mkdir(parents=True)
+            cache_dir = cache_parent / "reference"
+            cache_dir.symlink_to(external_target)
+
+            selected = self.crawl_docs._resolve_default_output_dir(
+                cache_dir=cache_dir,
+                static_dir=static_dir,
+                script_dir=script_dir,
+            )
+            self.assertEqual(selected, static_dir)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_write_text_atomic_rejects_symlink_output_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "victim.md"
+            target.write_text("original", encoding="utf-8")
+            link = root / "faq.md"
+            link.symlink_to(target)
+
+            with self.assertRaises(OSError):
+                self.crawl_docs._write_text_atomic(link, "overwritten")
+
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_symlink_static_dir_falls_back_to_script_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            external_target = root / "external-reference"
+            external_target.mkdir()
+            static_dir = root / "static-reference"
+            static_dir.symlink_to(external_target)
+            script_dir = root / "skill" / "scripts"
+            cache_dir = root / "blocked-cache"
+            cache_dir.write_text("not a directory", encoding="utf-8")
+
+            selected = self.crawl_docs._resolve_default_output_dir(
+                cache_dir=cache_dir,
+                static_dir=static_dir,
+                script_dir=script_dir,
+            )
+            self.assertEqual(selected, script_dir.parent / "reference")
+
+
+    def test_main_returns_nonzero_when_summary_reports_summary_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            expected = home / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+            fake_summary = {
+                "total_docs": 1,
+                "success_count": 1,
+                "failed_count": 0,
+                "summary_error": "Cannot save crawl_summary.json: Permission denied",
+                "results": [],
+            }
+            with (
+                mock.patch.object(Path, "home", return_value=home),
+                mock.patch.object(self.crawl_docs, "crawl_all_docs", return_value=fake_summary),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = self.crawl_docs.main([])
+            self.assertEqual(rc, 1, "main() must return 1 when summary_error is truthy despite failed_count == 0")
+            self.assertTrue(expected.is_dir())
+
+    def test_explicit_blank_or_nul_output_dir_never_falls_back_to_default_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home, workdir = root / "home", root / "work"
+            home.mkdir(); workdir.mkdir()
+            default_cache = home / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(workdir)
+                for bad_value in ("", "   ", "\t\n", "bad\x00dir"):
+                    stderr = io.StringIO()
+                    with self.subTest(output_dir=repr(bad_value)):
+                        with mock.patch.object(Path, "home", return_value=home), mock.patch.object(self.crawl_docs, "crawl_all_docs") as crawl_mock, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                            rc = self.crawl_docs.main(["--output-dir", bad_value])
+                        self.assertEqual(rc, 1, f"main() must reject invalid --output-dir={bad_value!r}")
+                        self.assertIn("--output-dir", stderr.getvalue())
+                        crawl_mock.assert_not_called()
+                        self.assertFalse(default_cache.exists(), "invalid --output-dir must not create default cache dir")
+                        self.assertEqual(list(workdir.iterdir()), [], "invalid --output-dir must not create dirs in cwd")
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

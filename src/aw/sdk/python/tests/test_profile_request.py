@@ -56,8 +56,10 @@ class ProfileRequestTests(ProfileFixture):
         self.assertEqual(self.tasks, [])
         first = asyncio.create_task(request("first", "dynamic", "turn-a"))
         await asyncio.wait_for(entered.wait(), 1)
+        active = profile._requests.copy()
         context.set("context-b")
         self.assertEqual(await request("second", None, "turn-b"), "second")
+        await self.drain_requests(profile, exclude=active)
         self.assertFalse(self.tasks[0].closed)
         self.assertTrue(self.tasks[1].closed)
         unblock.set()
@@ -65,6 +67,7 @@ class ProfileRequestTests(ProfileFixture):
         context.set(None)
         await request("third", None, "turn-c")
         self.assertEqual(len(self.tasks), 3)
+        await profile.teardown()
         self.assertTrue(all(task.closed for task in self.tasks))
         for task in self.tasks:
             self.assertEqual(
@@ -165,6 +168,35 @@ class ProfileRequestTests(ProfileFixture):
                 finally:
                     await profile.teardown()
 
+    async def test_async_method_forwards_self_keyword(self) -> None:
+        class Agent:
+            async def run(agent, /, **kwargs: dict) -> tuple["Agent", dict]:
+                return agent, kwargs["self"]
+
+        self.module.Agent = Agent
+        spec = target(
+            MODULE,
+            "Agent.run",
+            call="async",
+            hooks={"tool.before": capability()},
+            fields={
+                "tool_name": {"const": "run"},
+                "input": field("kwarg.self", "json"),
+            },
+        )
+        profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
+        agent = Agent()
+        payload = {"items": ["checked"]}
+        async with profile.request():
+            receiver, data = await agent.run(self=payload)
+        self.assertIs(receiver, agent)
+        self.assertEqual(data, payload)
+        self.assertIsNot(data, payload)
+        self.assertEqual(len(self.tasks[0].events), 1)
+        event, request = self.tasks[0].events[0]
+        self.assertEqual(event, "tool.before")
+        self.assertEqual(request["input"], payload)
+
     async def test_checked_argument_isolated_through_native_execution(self) -> None:
         entered, resume = asyncio.Event(), asyncio.Event()
         marker = object()
@@ -185,6 +217,25 @@ class ProfileRequestTests(ProfileFixture):
                     AwError, "source_probe_receiver_input_unsupported"
                 ):
                     ProfileSource.probe(document(spec))
+        perm_spec = tool_target("Agent.run")
+        perm_spec["hooks"] = {
+            "permission.request": capability(
+                "block", "ask", actions=("report",), mode="control"
+            )
+        }
+        del perm_spec["fields"]["result"]
+        for receiver_input in ("receiver.payload", "kwarg.self.payload"):
+            with self.subTest(
+                event="permission.request", receiver_input=receiver_input
+            ):
+                perm_spec["fields"]["input"] = field(receiver_input, "json")
+                with self.assertRaisesRegex(
+                    AwError, "source_probe_receiver_input_unsupported"
+                ):
+                    ProfileSource.probe(
+                        document(perm_spec),
+                        on_approval_requested=lambda *_: "allow_once",
+                    )
         spec["fields"]["input"] = field("arg.0.payload", "json")
         profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
         agent = Agent()
@@ -197,7 +248,7 @@ class ProfileRequestTests(ProfileFixture):
             self.assertEqual(await pending, (agent, ["checked"], marker, marker))
         self.assertEqual(self.tasks[0].events[0][1]["input"], {"items": ["checked"]})
 
-    async def test_request_exit_waits_for_native_call_and_after_hook(self) -> None:
+    async def test_release_waits_for_native_call_and_after_hook(self) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def run(payload):
@@ -221,14 +272,13 @@ class ProfileRequestTests(ProfileFixture):
         finally:
             release.set()
         self.assertEqual(await asyncio.wait_for(owner, 1), "done")
+        await profile.teardown()
         self.assertTrue(self.tasks[0].closed)
         self.assertEqual(
             [name for name, _ in self.tasks[0].events], ["tool.before", "tool.after"]
         )
 
-    async def test_borrowed_session_drains_native_work_and_after_on_owner_exit(
-        self,
-    ) -> None:
+    async def test_borrowed_session_drains_native_work_and_after(self) -> None:
         entered, finish = threading.Event(), threading.Event()
         after_entered, after_finish = asyncio.Event(), asyncio.Event()
         order = []
@@ -295,9 +345,7 @@ class ProfileRequestTests(ProfileFixture):
                 self.assertEqual(order, ["native", "after"])
                 self.assertTrue(existing.task.closed)
 
-    async def test_stream_resumption_checks_owner_and_allows_foreign_close(
-        self,
-    ) -> None:
+    async def test_stream_checks_owner_and_allows_foreign_close(self) -> None:
         actions = []
         identity = ContextVar("business_session")
         local = ContextVar("native_stream_state", default="caller")
@@ -379,6 +427,7 @@ class ProfileRequestTests(ProfileFixture):
             self.assertEqual(
                 [event for event, _ in self.tasks[0].events].count("tool.after"), 2
             )
+        await profile.teardown()
         self.assertTrue(all(task.closed for task in self.tasks))
 
     async def test_finalizer_can_finish_while_request_drains(self) -> None:
@@ -421,7 +470,7 @@ class ProfileRequestTests(ProfileFixture):
             closing.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await closing
-            self.assertFalse(owner.done())
+            self.assertTrue(owner.done())
             self.assertFalse(session.task.closed)
             with self.assertRaisesRegex(AwError, "source_request_session_required"):
                 ordinary.run(self.module.cleanup, {})
@@ -430,6 +479,7 @@ class ProfileRequestTests(ProfileFixture):
             await chunks.aclose()
             await owner
         await chunks.aclose()
+        await self.drain_requests(profile)
         self.assertEqual(completed, ["cleanup"])
         self.assertTrue(session.task.closed)
         self.assertEqual(
@@ -532,6 +582,7 @@ class ProfileRequestTests(ProfileFixture):
         async with profile.request():
             self.assertEqual(await anext(self.module.stream({})), "first")
             await asyncio.wait_for(finalized.wait(), 2)
+        await profile.teardown()
         self.assertTrue(tasks[0].done())
         self.assertTrue(self.tasks[0].closed)
 
@@ -589,7 +640,7 @@ class ProfileRequestTests(ProfileFixture):
                 reader.cancel()
             await asyncio.wait_for(cleaning.wait(), 2)
             self.assertFalse(reader.done())
-            self.assertFalse(owner.done())
+            self.assertTrue(owner.done())
             self.assertFalse(session.task.closed)
             with self.assertRaisesRegex(AwError, "source_request_session_required"):
                 expired.run(self.module.cleanup, {})
@@ -600,6 +651,7 @@ class ProfileRequestTests(ProfileFixture):
             await asyncio.wait_for(owner, 2)
         with self.assertRaises(TimeoutError if deadline else asyncio.CancelledError):
             await reader
+        await self.drain_requests(profile)
         self.assertEqual(completed, ["cleanup"])
         self.assertTrue(session.task.closed)
         self.assertEqual(
@@ -607,9 +659,7 @@ class ProfileRequestTests(ProfileFixture):
             ["tool.before", "tool.before", "tool.after"],
         )
 
-    async def test_lazy_calls_cannot_move_between_normal_and_fallback_requests(
-        self,
-    ) -> None:
+    async def test_lazy_calls_cannot_cross_fallback_requests(self) -> None:
         executed = []
 
         async def run(payload):

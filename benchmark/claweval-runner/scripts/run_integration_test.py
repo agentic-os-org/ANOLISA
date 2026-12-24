@@ -104,8 +104,11 @@ def _discover_tasks(task_type: str | None) -> list[str]:
         sys.exit(1)
 
     all_tasks = sorted(
-        d.name for d in tasks_base.iterdir()
-        if d.is_dir() and (task_type is None or d.name.startswith(task_type)) and (d / "task.yaml").exists()
+        d.name
+        for d in tasks_base.iterdir()
+        if d.is_dir()
+        and (task_type is None or d.name.startswith(task_type))
+        and (d / "task.yaml").is_file()
     )
 
     type_label = task_type or "ALL"
@@ -273,7 +276,9 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     return result.returncode == 0
 
 
-def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> bool:
+def _check_batch_artifacts(
+    run_dir: Path, task_ids: list[str], trials: int, *, native: bool = False
+) -> bool:
     """Check both required files even if one is missing or malformed."""
     ok = True
     results = run_dir / "batch_results.json"
@@ -282,13 +287,37 @@ def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> b
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
-        by_id = {row["task_id"]: row for row in data}
+        requested = set(task_ids)
+        by_id = {}
+        for row in data:
+            task_id = row["task_id"]
+            if task_id in requested:
+                if task_id in by_id:
+                    raise ValueError(f"duplicate task {task_id}")
+                by_id[task_id] = row
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
             entries = by_id[task_id].get("trials")
             if not isinstance(entries, list) or len(entries) != trials:
                 raise ValueError(f"{task_id}: expected {trials} trials")
+            # Native successes omit the number and native errors count from
+            # zero. ce-runner numbers from one. Keep legacy unnumbered rows.
+            numbers = set()
+            first = 0 if native else 1
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"{task_id}: expected a trial object")
+                if "trial" not in entry:
+                    continue
+                number = entry["trial"]
+                if type(number) is not int or not first <= number < first + trials:
+                    raise ValueError(f"{task_id}: invalid trial number {number!r}")
+                if number in numbers:
+                    raise ValueError(f"{task_id}: duplicate trial {number}")
+                numbers.add(number)
+            if not native and numbers and len(numbers) != trials:
+                raise ValueError(f"{task_id}: incomplete trial numbering")
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -307,20 +336,29 @@ def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> b
     return ok
 
 
-def _print_summary(phase1_ok: bool, phase2_ok: bool, phase3_ok: bool, elapsed: float):
-    """Print final summary."""
+def _print_summary(
+    phase1_ok: bool | None, phase2_ok: bool | None, phase3_ok: bool | None, elapsed: float
+) -> bool:
+    """Report skipped phases separately from the ones that actually passed."""
+
+    def outcome(value: bool | None) -> str:
+        if value is None:
+            return "⏭️ 跳过"
+        return "✅ 通过" if value else "❌ 失败"
+
     print(f"\n{'='*72}")
     print("  📊 集成测试总结")
     print(f"{'='*72}")
-    print(f"  Phase 1 (批量执行):   {'✅ 通过' if phase1_ok else '❌ 失败'}")
-    print(f"  Phase 2 (产物检查):   {'✅ 通过' if phase2_ok else '❌ 失败'}")
-    print(f"  Phase 3 (全量测试):   {'✅ 通过' if phase3_ok else '❌ 失败'}")
+    print(f"  Phase 1 (批量执行):   {outcome(phase1_ok)}")
+    print(f"  Phase 2 (产物检查):   {outcome(phase2_ok)}")
+    print(f"  Phase 3 (全量测试):   {outcome(phase3_ok)}")
     print(f"  总耗时:               {elapsed:.1f}s")
     print(f"{'='*72}")
 
-    all_ok = phase1_ok and phase2_ok and phase3_ok
+    ran = [ok for ok in (phase1_ok, phase2_ok, phase3_ok) if ok is not None]
+    all_ok = bool(ran) and all(ran)
     if all_ok:
-        print("\n🎉 全部通过！")
+        print("\n🎉 全部通过！" if len(ran) == 3 else "\n🎉 已执行阶段全部通过！")
     else:
         print("\n❌ 存在失败项，请检查上方输出")
 
@@ -401,16 +439,29 @@ def main():
                         help="不清理旧trace (默认)")
     parser.add_argument("--keep-traces", type=int, default=1,
                         help="清理时保留最新的N个trace目录 (默认: 1)")
-    parser.add_argument("--no-pytest", action="store_true",
-                        help="跳过pytest测试")
-    parser.add_argument("--pytest-only", action="store_true",
-                        help="仅执行pytest，跳过任务运行")
+    test_mode = parser.add_mutually_exclusive_group()
+    test_mode.add_argument("--no-pytest", action="store_true", help="跳过pytest测试")
+    test_mode.add_argument("--pytest-only", action="store_true", help="仅执行pytest，跳过任务运行")
     parser.add_argument("--verbose", action="store_true",
                         help="pytest详细输出")
     parser.add_argument("--report", type=str, default=None,
                         help="pytest报告文件路径 (JSON格式)")
 
     args = parser.parse_args()
+
+    # Explicit empty selectors must never fall back to the default batch.
+    if args.range_str is not None and not args.range_str.strip():
+        parser.error("--range 不能为空")
+    if args.count < 0:
+        parser.error("--count 必须为非负整数（0 表示全部）")
+    if args.parallel < 1:
+        parser.error("--parallel 必须为正整数")
+    if args.timeout < 1:
+        parser.error("--timeout 必须为正整数")
+    if args.trials < 1:
+        parser.error("--trials 必须为正整数")
+    if args.keep_traces < 0:
+        parser.error("--keep-traces 必须为非负整数")
 
     # When --range is used alone without --type explicitly set, auto-switch to all-types mode
     # argparse has no built-in way to detect "was this explicitly set", so check sys.argv
@@ -430,7 +481,7 @@ def main():
     print(f"{'='*72}")
 
     # Select tasks: --tasks-string takes priority, mutually exclusive with --type/--count/--range
-    if args.tasks_string:
+    if args.tasks_string is not None:
         type_explicitly = any(a.startswith("--type") for a in sys.argv[1:])
         count_explicitly = any(a.startswith("--count") for a in sys.argv[1:])
         if type_explicitly or count_explicitly or args.range_str:
@@ -440,6 +491,8 @@ def main():
         if not requested:
             print("❌ --tasks-string 为空", file=sys.stderr)
             sys.exit(1)
+        if len(set(requested)) != len(requested):
+            parser.error("--tasks-string 包含重复任务，请使用 --trials 重复执行")
         all_tasks = set(_discover_tasks(None))
         missing = [t for t in requested if t not in all_tasks]
         if missing:
@@ -449,9 +502,12 @@ def main():
         print(f"📋 按 --tasks-string 选择 {len(task_ids)} 个任务:")
         for i, tid in enumerate(task_ids, 1):
             print(f"   {i}. {tid}")
+    elif args.pytest_only:
+        # A tests-only checkout does not need the external task corpus.
+        task_ids = []
     else:
         task_ids = _select_tasks(task_type, args.count, range_str=args.range_str, mode=args.mode)
-    if not task_ids:
+    if not args.pytest_only and not task_ids:
         print("❌ 未选择任何任务", file=sys.stderr)
         sys.exit(1)
 
@@ -462,7 +518,8 @@ def main():
     # =====================================================================
     # Phase 1: Batch task execution
     # =====================================================================
-    phase1_ok = True
+    phase1_ok = None if args.pytest_only else True
+    batch_traces: dict[str, dict[str, Path | None]] = {}
 
     if not args.pytest_only:
         print(f"\n{'='*72}")
@@ -471,8 +528,6 @@ def main():
 
         run_native_mode = args.mode in ("native", "both")
         run_ce_mode = args.mode in ("ce-runner", "both")
-
-        trace_results = {}  # task_id -> {mode: trace_path}
 
         # --- Native claw-eval ---
         if run_native_mode:
@@ -494,15 +549,15 @@ def main():
                 shutil.rmtree(Path(tmp_tasks_dir).parent, ignore_errors=True)
             native_elapsed = time.time() - t0
 
+            batch_traces["native"] = native_map
             for tid, path in native_map.items():
-                trace_results.setdefault(tid, {})["native"] = path
                 status = "✅" if path else "❌"
                 print(f"   {status} {tid}: {path.name if path else '失败'}")
 
             print(f"⏱️  原生耗时: {native_elapsed:.1f}s")
 
             # Check for failures
-            native_failures = [tid for tid, path in native_map.items() if path is None]
+            native_failures = [tid for tid in task_ids if native_map.get(tid) is None]
             if native_failures:
                 print(f"⚠️  原生失败: {', '.join(native_failures)}")
                 phase1_ok = False
@@ -526,15 +581,15 @@ def main():
                 os.unlink(tmp_tasks_file)
             ce_elapsed = time.time() - t0
 
+            batch_traces["ce-runner"] = ce_map
             for tid, path in ce_map.items():
-                trace_results.setdefault(tid, {})["ce-runner"] = path
                 status = "✅" if path else "❌"
                 print(f"   {status} {tid}: {path.name if path else '失败'}")
 
             print(f"⏱️  ce-runner耗时: {ce_elapsed:.1f}s")
 
             # Check for failures
-            ce_failures = [tid for tid, path in ce_map.items() if path is None]
+            ce_failures = [tid for tid in task_ids if ce_map.get(tid) is None]
             if ce_failures:
                 print(f"⚠️  ce-runner失败: {', '.join(ce_failures)}")
                 phase1_ok = False
@@ -547,56 +602,57 @@ def main():
         print(f"  {'─'*40} {'─'*10} {'─'*12}")
 
         for tid in task_ids:
-            native_ok = "✅" if trace_results.get(tid, {}).get("native") else "❌"
-            ce_ok = "✅" if trace_results.get(tid, {}).get("ce-runner") else "❌"
+            native_ok = "✅" if batch_traces.get("native", {}).get(tid) else "❌"
+            ce_ok = "✅" if batch_traces.get("ce-runner", {}).get(tid) else "❌"
             native_label = native_ok if run_native_mode else "-"
             ce_label = ce_ok if run_ce_mode else "-"
             print(f"  {tid:<40s} {native_label:<10s} {ce_label:<12s}")
     else:
         print("\n⏭️  跳过任务执行 (--pytest-only)")
-        trace_results = {}
 
     # =====================================================================
     # Phase 2: Output artifact checks
     # =====================================================================
-    phase2_ok = True
+    phase2_ok = None if args.pytest_only else True
 
-    if not args.pytest_only and trace_results:
+    if not args.pytest_only:
         print(f"\n{'='*72}")
         print("  Phase 2: 产物格式检查")
         print(f"{'='*72}")
 
-        # Check batch output files
-        latest_trace_dir = None
-        if TRACES_DIR.exists():
-            dirs = sorted(
-                [d for d in TRACES_DIR.iterdir() if d.is_dir() and d.name.startswith("openclaw")],
-                key=lambda d: d.stat().st_mtime,
-                reverse=True
-            )
-            if dirs:
-                latest_trace_dir = dirs[0]
+        # Each backend writes one batch alongside its task traces. The shared
+        # trace root can also contain newer runs from other invocations.
+        for mode, traces in batch_traces.items():
+            paths = [traces.get(tid) for tid in task_ids]
+            if any(path is None for path in paths):
+                print(f"\n❌ {mode}: 缺少任务 trace，无法确定批次目录")
+                phase2_ok = False
+                continue
+            run_dirs = {path.parent for path in paths if path is not None}
+            if len(run_dirs) != 1:
+                print(f"\n❌ {mode}: 任务 trace 来自不同批次目录")
+                phase2_ok = False
+                continue
 
-        if latest_trace_dir:
-            print(f"\n📁 最新trace目录: {latest_trace_dir.name}")
-            phase2_ok = _check_batch_artifacts(latest_trace_dir, task_ids, args.trials)
-        else:
-            print("\n⚠️  未找到trace目录")
-            phase2_ok = False
+            run_dir = run_dirs.pop()
+            print(f"\n📁 {mode} trace 目录: {run_dir.name}")
+            if not _check_batch_artifacts(run_dir, task_ids, args.trials, native=mode == "native"):
+                phase2_ok = False
     else:
-        print("\n⏭️  跳过产物检查 (--pytest-only 或无trace)")
+        print("\n⏭️  跳过产物检查 (--pytest-only)")
 
     # =====================================================================
     # Phase 3: Full pytest suite
     # =====================================================================
     if args.no_pytest:
         print("\n⏭️  跳过pytest测试 (--no-pytest)")
-        phase3_ok = True
+        phase3_ok = None
     else:
-        # Give gateway time to stabilise after batch cleanup restart
-        STABILISE_WAIT = 10
-        print(f"\n⏳ 等待 {STABILISE_WAIT}s 让 gateway 稳定...")
-        time.sleep(STABILISE_WAIT)
+        if not args.pytest_only:
+            # Only a batch may have restarted the gateway during cleanup.
+            stabilise_wait = 10
+            print(f"\n⏳ 等待 {stabilise_wait}s 让 gateway 稳定...")
+            time.sleep(stabilise_wait)
         phase3_ok = _run_pytest(
             verbose=args.verbose,
             report_file=args.report,

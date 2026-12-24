@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use asc_agentsight_protocol::{
-    FILE_PROTECTION_POLICY_MEDIA_TYPE, FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy,
-    FileProtectionTargetKind,
+    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, FILE_PROTECTION_POLICY_MEDIA_TYPE,
+    FILE_PROTECTION_POLICY_VERSION, FileProtectionPolicy, FileProtectionTargetKind,
 };
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use asc_policy_types::target::TargetBindingPlan;
@@ -21,13 +21,14 @@ use crate::{
     ENFORCEMENT_HEALTH_PATH,
 };
 
+mod cgroup;
+pub use cgroup::{CGROUP_ROUTE, CgroupClient, CgroupRegistration, DEFAULT_ENFORCER_SOCKET};
 mod reconciliation;
 pub use reconciliation::{
     AGENTSIGHT_PREPARED_APPLY_FORMAT, AgentSightClientFactory, DEFAULT_AGENTSIGHT_ROUTE,
 };
 
 const BINDING_PLAN_FORMAT: &str = "agentsight.actplane.binding.v2";
-const BINDING_PLAN_SCHEMA_VERSION: u16 = 2;
 const ACTPLANE_POLICY_MEDIA_TYPE: &str = "application/vnd.actplane.dsl.v1";
 const MAX_PLAN_BYTES: usize = 1024 * 1024;
 const BINDING_ID_NAME_PREFIX: &str = "urn:agentseccore:agentsight-binding:";
@@ -372,7 +373,7 @@ struct AgentSightBindingPlan {
     scope: AgentSightScopePlan,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentSightSourceBinding {
     binding_id: ResourceId,
@@ -397,6 +398,9 @@ struct AgentSightPolicyPlan {
     deny_unknown_fields
 )]
 enum AgentSightScopePlan {
+    Cgroup {
+        instance: asc_policy_types::binding::CgroupIdentity,
+    },
     ProcessTree {
         root_pid: i32,
         process: asc_policy_types::process_discovery::ProcessIdentity,
@@ -434,16 +438,26 @@ impl DecodedPlan {
     }
 }
 
-fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClientError> {
+fn parse_plan(plan: &TargetBindingPlan) -> Result<AgentSightBindingPlan, AgentSightClientError> {
     if plan.format != BINDING_PLAN_FORMAT {
         return Err(rejected("AGENTSIGHT_UNSUPPORTED_PLAN_FORMAT"));
     }
     if plan.content.len() > MAX_PLAN_BYTES {
         return Err(rejected("AGENTSIGHT_INVALID_PLAN"));
     }
-    let plan: AgentSightBindingPlan =
-        serde_json::from_slice(&plan.content).map_err(|_| rejected("AGENTSIGHT_INVALID_PLAN"))?;
-    if plan.schema_version != BINDING_PLAN_SCHEMA_VERSION {
+    serde_json::from_slice(&plan.content).map_err(|_| rejected("AGENTSIGHT_INVALID_PLAN"))
+}
+
+fn file_policy(content: &str) -> Result<FileProtectionPolicy, AgentSightClientError> {
+    serde_json::from_str(content)
+        .ok()
+        .filter(valid_file_protection)
+        .ok_or_else(|| rejected("AGENTSIGHT_INVALID_FILE_PROTECTION_POLICY"))
+}
+
+fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClientError> {
+    let plan = parse_plan(plan)?;
+    if plan.schema_version != AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION {
         return Err(rejected("AGENTSIGHT_UNSUPPORTED_PLAN_SCHEMA"));
     }
     let AgentSightSourceBinding {
@@ -458,16 +472,13 @@ fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClient
             (plan.policy.content, None)
         }
         FILE_PROTECTION_POLICY_MEDIA_TYPE => {
-            let policy: FileProtectionPolicy = serde_json::from_str(&plan.policy.content)
-                .map_err(|_| rejected("AGENTSIGHT_INVALID_FILE_PROTECTION_POLICY"))?;
-            if !valid_file_protection(&policy) {
-                return Err(rejected("AGENTSIGHT_INVALID_FILE_PROTECTION_POLICY"));
-            }
-            (String::new(), Some(policy))
+            (String::new(), Some(file_policy(&plan.policy.content)?))
         }
         _ => return Err(rejected("AGENTSIGHT_UNSUPPORTED_POLICY_ARTIFACT")),
     };
-    let AgentSightScopePlan::ProcessTree { root_pid, process } = plan.scope;
+    let AgentSightScopePlan::ProcessTree { root_pid, process } = plan.scope else {
+        return Err(rejected("AGENTSIGHT_INVALID_SCOPE"));
+    };
     if root_pid <= 0
         || u32::try_from(root_pid).ok() != Some(process.pid)
         || process.start_time == 0

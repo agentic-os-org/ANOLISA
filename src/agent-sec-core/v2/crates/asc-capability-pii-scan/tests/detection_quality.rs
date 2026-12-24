@@ -168,7 +168,12 @@ fn credit_card_structure_and_complete_spans() {
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/credit_cards.json")).unwrap();
     let scanner = PiiScanner::new().unwrap();
-    for case in corpus["cases"].as_array().unwrap() {
+    for case in corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(corpus["v2_cases"].as_array().unwrap())
+    {
         let text = case["text"].as_str().unwrap();
         let report = scanner
             .scan(
@@ -212,6 +217,31 @@ fn credit_card_structure_and_complete_spans() {
             case["id"]
         );
         assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+    }
+}
+
+#[test]
+fn repeated_grouped_cards_and_phones_are_redacted_throughout_the_input() {
+    let scanner = PiiScanner::new().unwrap();
+    let sample = "card 4111 1111 1111 1111 13800138000 ";
+    let masked = "card [REDACTED_CARD:1111] 138****8000 ";
+    for size in [8192, 32768] {
+        let count = size / sample.len();
+        let padding = ".".repeat(size % sample.len());
+        let text = sample.repeat(count) + &padding;
+        let report = scanner
+            .scan(
+                &text,
+                &PiiScanOptions {
+                    redact_output: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            report.redacted_text.unwrap(),
+            masked.repeat(count) + &padding
+        );
     }
 }
 

@@ -40,23 +40,13 @@ def load_analysis(name: str = "analyze_runs") -> ModuleType:
     return module
 
 
-@pytest.mark.parametrize("refused", [True, False])
-def test_failed_report_is_not_an_instance_only_exclusion(
-    tmp_path: Path, refused: bool
-) -> None:
-    analysis = load_analysis()
-    analysis.ARMS = ["a", "b"]
+def write_flagged_repeat(tmp_path: Path, notice: str, *, bad_agrees: bool) -> Path:
     repeat = tmp_path / "host1" / "out" / "repeat-1"
     repeat.mkdir(parents=True)
-    notice = (
-        "token-report refused arm b"
-        if refused
-        else "token-report instance exclusions (per-turn vs aggregate mismatch): bad"
-    )
     (repeat / "sweep-summary.txt").write_text(
         "[sweep] sweep repeat=1 arms=a,b instances=2\n"
         "[sweep] --- arm a ---\n[sweep] runner rc=0\n"
-        f"[sweep] --- arm b ---\n[sweep] {notice}\n"
+        f"[sweep] --- arm b  config=b.json flags=none port=8100\n[sweep] {notice}\n"
         "[sweep] arms whose evidence did not hold: b\n",
         encoding="utf-8",
     )
@@ -72,7 +62,10 @@ def test_failed_report_is_not_an_instance_only_exclusion(
                             "requests": 2,
                             "aggregate_agrees": True,
                         },
-                        "bad": {"prompt_tokens": tokens, "aggregate_agrees": False},
+                        "bad": {
+                            "prompt_tokens": tokens,
+                            "aggregate_agrees": bad_agrees,
+                        },
                     }
                 }
             )
@@ -88,10 +81,188 @@ def test_failed_report_is_not_an_instance_only_exclusion(
                     }
                 )
             )
+    return repeat
+
+
+@pytest.mark.parametrize(
+    ("note", "expected"),
+    [
+        pytest.param("runner rc=0", None, id="no-notice"),
+        pytest.param(
+            "token-report instance exclusions (per-turn vs aggregate mismatch): bad",
+            {"good"},
+            id="notice-overrides-clean-report",
+        ),
+    ],
+)
+def test_flagged_repeat_requires_explicit_exclusions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    note: str,
+    expected: set[str] | None,
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    repro = load_analysis("analyze_reproducibility")
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    write_flagged_repeat(tmp_path, note, bad_agrees=True)
+    clean = analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)
+    assert clean["host1"]["b"] == 1
+    cell = repro.read_cell(str(tmp_path), "host1", 1, "b")
+    if expected is None:
+        assert cell is None
+    else:
+        assert set(cell) == expected
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_failed_publication_rejects_retained_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    repro = load_analysis("analyze_reproducibility")
+    first = write_flagged_repeat(
+        tmp_path, f"{repro.EXCLUSION_NOTICE} bad", bad_agrees=False
+    )
+    second = shutil.copytree(first, first.with_name("repeat-2"))
+    summary = second / "sweep-summary.txt"
+    attempt = summary.read_text().replace("repeat=1", "repeat=2")
+    summary.write_text(attempt)
+    arm = second / "arm-b"
+    report = arm / "report.json"
+    old = json.loads(report.read_text())
+    old["instances"]["good"]["prompt_tokens"] = 999
+    report.write_text(json.dumps(old))
+    assert (
+        repro.read_cell(str(tmp_path), "host1", 2, "b")["good"]["prompt_tokens"] == 999
+    )
+
+    # A second collect updates the retry evidence but leaves the destination-only
+    # report in place when the remote mv failed after logging the notice.
+    summary.write_text(attempt + attempt)
+    if legacy:
+        (arm / ".token-report.abc123").write_text("{}")
+    else:
+        (arm / "selection.json").write_text(
+            json.dumps(
+                {
+                    "instance_ids": ["good", "bad"],
+                    "attempt_complete": True,
+                    "attempt_exit": 1,
+                }
+            )
+        )
+    (arm / "run/results/good.json").write_text(
+        json.dumps({"instance_id": "good", "success": False})
+    )
+    output = tmp_path / "repro.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["repro", "--runs", str(tmp_path), "--repeats", "1,2", "-o", str(output)],
+    )
+    repro.main()
+    result = json.loads(output.read_text())
+    assert result["by_arm"]["b"]["instances_compared"] == 0
+    assert result["repeats_present_by_arm_host"]["b"]["host1"] == [1]
+    assert repro.read_cell(str(tmp_path), "host1", 2, "b") is None
+
+
+def test_empty_repeat_explains_zero_comparisons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    repro = load_analysis("analyze_reproducibility")
+    first = write_flagged_repeat(
+        tmp_path, f"{repro.EXCLUSION_NOTICE} bad", bad_agrees=True
+    )
+    for index in (2, 3):
+        repeat = shutil.copytree(first, first.with_name(f"repeat-{index}"))
+        summary = repeat / "sweep-summary.txt"
+        text = summary.read_text().replace("repeat=1", f"repeat={index}")
+        if index == 3:
+            text = text.replace(" bad\n", " bad good\n")
+        summary.write_text(text)
+    output = tmp_path / "repro.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["repro", "--runs", str(tmp_path), "--repeats", "1,2,3", "-o", str(output)],
+    )
+    repro.main()
+    report = json.loads(output.read_text())
+    assert report["repeats_present_by_arm_host"]["b"]["host1"] == [1, 2, 3]
+    assert report["by_arm"]["b"]["instances_compared"] == 0
+    assert report["by_arm"]["a"]["instances_compared"] == 2
+    assert report["excluded_cells"] == [
+        {
+            "host": "host1",
+            "arm": "b",
+            "repeat": 3,
+            "reason": "all instances excluded or no results",
+        }
+    ]
+
+
+def test_exclusion_notice_matches_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    repro = load_analysis("analyze_reproducibility")
+    runner = (SCRIPTS / "remote_run.sh").read_text(encoding="utf-8")
+    assert repro.EXCLUSION_NOTICE in runner
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_failed_report_is_not_an_instance_only_exclusion(
+    tmp_path: Path, refused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    notice = (
+        "token-report refused arm b"
+        if refused
+        else "token-report instance exclusions (per-turn vs aggregate mismatch): bad"
+    )
+    repeat = write_flagged_repeat(tmp_path, notice, bad_agrees=False)
     clean = analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)
     pool = analysis.paired(str(tmp_path), {"host1": "host1"}, clean, "b", True)
     assert clean["host1"]["b"] == (0 if refused else 1)
     assert pool["n"] == (0 if refused else 1)
+
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    repro = load_analysis("analyze_reproducibility")
+    first = repro.read_cell(str(tmp_path), "host1", 1, "b")
+    if refused:
+        assert first is None
+    else:
+        assert set(first) == {"good"}
+    second = shutil.copytree(repeat, repeat.with_name("repeat-2"))
+    summary = second / "sweep-summary.txt"
+    text = summary.read_text(encoding="utf-8").replace("repeat=1", "repeat=2")
+    summary.write_text(text, encoding="utf-8")
+    output = tmp_path / "repro.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "analyze_reproducibility.py"),
+            "--runs",
+            str(tmp_path),
+            "--repeats",
+            "1,2",
+            "--out",
+            str(output),
+        ],
+        check=True,
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["by_arm"]["b"]["instances_compared"] == (0 if refused else 1)
+    assert report["repeats_present_by_arm_host"]["b"]["host1"] == (
+        [] if refused else [1, 2]
+    )
+    if not refused:
+        summary.write_text(
+            text.replace(notice, f"GUARD FAILED\n[sweep] {notice}"), encoding="utf-8"
+        )
+        assert repro.read_cell(str(tmp_path), "host1", 2, "b") is None
 
 
 def test_provisioned_tokenless_binary_is_rebuilt_incrementally(tmp_path: Path) -> None:
@@ -208,6 +379,7 @@ def test_evaluation_completion_tracks_predictions(tmp_path: Path) -> None:
     work = tmp_path / "work"
     preds = work / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
+    (preds.parents[2] / "arm-a.backup").mkdir()
     preds.write_text('{"revision":1}')
     (preds.parent / "run_metadata.json").write_text('{"instance_ids":["fixture"]}')
     runner = work / "venv-swe" / "bin" / "swe-runner"
@@ -229,7 +401,7 @@ exit "${STUB_EVAL_RC:-0}"
 """)
     runner.chmod(0o755)
     env = dict(
-        os.environ, L4_REMOTE_WORK=str(work), L4_EVAL_REPEATS="1", L4_EVAL_ARMS="a"
+        os.environ, L4_REMOTE_WORK=str(work), L4_EVAL_REPEATS="1", L4_EVAL_ARMS=""
     )
 
     def evaluate(rc: str = "0") -> subprocess.CompletedProcess[str]:
@@ -267,7 +439,7 @@ exit "${STUB_EVAL_RC:-0}"
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
 
 
-@pytest.mark.parametrize("mode", ["unreadable", "mismatch", "success"])
+@pytest.mark.parametrize("mode", ["unreadable", "mismatch", "success", "mv-failed"])
 def test_report_retry_cannot_reuse_old_report(tmp_path: Path, mode: str) -> None:
     out = tmp_path / "arm-b"
     out.mkdir()
@@ -284,7 +456,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$REPORT_MODE" = unreadable ] && exit 1
 printf '{"totals":{"instances_with_disagreeing_aggregate":["current"]},"revision":"new"}' > "$output"
-[ "$REPORT_MODE" = mismatch ] && exit 1
+case "$REPORT_MODE" in mismatch|mv-failed) exit 1 ;; esac
 exit 0
 """)
     runner.chmod(0o755)
@@ -292,6 +464,7 @@ exit 0
     begin = re.search(r"    local report_(?:started|candidate)\n", source).start()
     end = source.index("\n}", begin)
     harness = (
+        'if [ "$REPORT_MODE" = mv-failed ]; then mv() { return 1; }; fi\n'
         'note() { printf "%s\\n" "$*"; }; run_report() { local ok=1 arm=b;\n'
         + source[begin:end]
         + "\n}; run_report"
@@ -309,8 +482,11 @@ exit 0
             REPORT_MODE=mode,
         ),
     )
-    assert result.returncode == (1 if mode == "unreadable" else 0), result.stderr
-    if mode == "unreadable":
+    assert result.returncode == int(mode in ("unreadable", "mv-failed")), result.stderr
+    assert ("token-report instance exclusions" in result.stdout) == (mode == "mismatch")
+    if mode == "mv-failed":
+        assert json.loads(report.read_text()) == stale
+    elif mode == "unreadable":
         assert json.loads(report.read_text()) == stale
         assert "token-report refused arm b" in result.stdout
     else:
@@ -1212,8 +1388,9 @@ def test_headroom_clone_requires_an_explicit_revision(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("partial", ["b", "a,b"])
 def test_interrupted_sweep_revokes_previous_clean_verdict(
-    tmp_path: Path, partial: str
+    tmp_path: Path, partial: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
     analysis = load_analysis()
     analysis.ARMS = ["a", "b"]
     repeat = tmp_path / "host1" / "out" / "repeat-1"
@@ -1241,8 +1418,8 @@ def test_interrupted_sweep_revokes_previous_clean_verdict(
 @pytest.mark.parametrize(
     ("root_name", "host", "arm", "decoy_root"),
     [
-        ("runs[ab]", "hostX-1", "a", "runsa"),
-        ("runs", "host[Y]-1", "b[z]", None),
+        ("runs[ab]", "host1-X", "a", "runsa"),
+        ("runs", "host1-[Y]", "b", None),
     ],
 )
 def test_reproducibility_reads_literal_run_paths(
@@ -1255,7 +1432,7 @@ def test_reproducibility_reads_literal_run_paths(
             results = base / "run" / "results"
             results.mkdir(parents=True)
             (run / "sweep-summary.txt").write_text(
-                f"[sweep] sweep repeat={repeat} arms={arm_name} instances=1\n"
+                f"[sweep] sweep repeat={repeat} arms={arm},{arm}.backup,b[z] instances=1\n"
                 "[sweep] all arms produced evidence-backed results\n",
                 encoding="utf-8",
             )
@@ -1272,8 +1449,14 @@ def test_reproducibility_reads_literal_run_paths(
 
     runs = tmp_path / root_name
     write_runs(runs, host, arm, 100)
+    write_runs(runs, host, arm + ".backup", 200)
+    write_runs(runs, host, "b[z]", 300)
+    # Explicit paths still treat glob characters literally.
+    repro = load_analysis("analyze_reproducibility")
+    assert repro.read_cell(str(runs), host, 1, "b[z]")["case"]["prompt_tokens"] == 300
+    assert load_analysis().discover_arms(str(runs), {"host": host}) == [arm]
     if decoy_root is not None:
-        write_runs(tmp_path / decoy_root, "hostDECOY-1", "decoy", 999)
+        write_runs(tmp_path / decoy_root, "host2-DECOY", "decoy", 999)
 
     output = tmp_path / "output" / "reproducibility.json"
     result = subprocess.run(
@@ -1299,7 +1482,6 @@ def test_reproducibility_reads_literal_run_paths(
     assert set(report["by_arm"]) == {arm}
     assert report["by_arm"][arm]["instances_compared"] == 1
     assert report["by_arm"][arm]["instances_bit_identical_prompt_tokens"] == 1
-
 
 
 @pytest.mark.parametrize("broken", ["mismatch", "unreadable"])
@@ -1538,6 +1720,17 @@ def test_capture_maximum_one_never_divides_by_zero() -> None:
         {"original": "second", "compressed": "b"},
     ]
     assert capture.thin(rows, 1, 0) == rows[:1]
+
+
+def test_capture_thin_keeps_nul_distinct_tool_result_pairs() -> None:
+    capture = load_analysis("extract_tool_results")
+    prefix = "path/" * 50
+    pairs = [(prefix, "a\0b"), (prefix + "\0a", "b"), (prefix, "a\0b")]
+    rows = [
+        {"original": original, "compressed": compressed, "call_id": index}
+        for index, (original, compressed) in enumerate(pairs)
+    ]
+    assert [row["call_id"] for row in capture.thin(rows, 400, 200)] == [0, 1]
 
 
 @pytest.mark.parametrize("dry", ["0", "1"])
@@ -2106,6 +2299,208 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
     )
     audit.main()
     assert requested == ["SWE-bench/SWE-bench_Lite"]
+
+
+def test_solve_rate_treats_harness_error_ids_as_unscored_not_model_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    solve = load_analysis("analyze_solve_rate")
+    selected = ["resolved", "graded_fail", "harness_err", "empty_patch", "timeout"]
+    preds_doc = {
+        "resolved": {"instance_id": "resolved", "model_patch": "diff --git a/a b/a"},
+        "graded_fail": {
+            "instance_id": "graded_fail",
+            "model_patch": "diff --git a/b b/b",
+        },
+        "harness_err": {
+            "instance_id": "harness_err",
+            "model_patch": "diff --git a/c b/c",
+        },
+        "empty_patch": {"instance_id": "empty_patch", "model_patch": ""},
+    }
+
+    def write_repeat(repeat: int, run_id: str, report: dict[str, object]) -> Path:
+        run = tmp_path / "host1" / "out" / f"repeat-{repeat}" / "arm-a" / "run"
+        run.mkdir(parents=True, exist_ok=True)
+        preds = run / "preds.json"
+        preds.write_text(json.dumps(preds_doc), encoding="utf-8")
+        (run / "run_metadata.json").write_text(
+            json.dumps({"instance_ids": selected}), encoding="utf-8"
+        )
+        evaluation = tmp_path / "host1" / "eval" / f"repeat-{repeat}-arm-a"
+        (evaluation / "evaluate").mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(preds.read_bytes()).hexdigest()
+        (evaluation / ".eval-complete").write_text(
+            f"{digest} {run_id}\n", encoding="utf-8"
+        )
+        report_path = evaluation / "evaluate" / f"model.{run_id}.json"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return report_path
+
+    # Repeat 1 has a submitted patch in error_ids (harness obtained no verdict).
+    write_repeat(
+        1,
+        "run-1",
+        {
+            "submitted_instances": 4,
+            "completed_instances": 2,
+            "resolved_ids": ["resolved"],
+            "unresolved_ids": ["graded_fail"],
+            "empty_patch_ids": ["empty_patch"],
+            "error_ids": ["harness_err"],
+        },
+    )
+    # Repeat 2 is unaffected and fully graded.
+    write_repeat(
+        2,
+        "run-2",
+        {
+            "submitted_instances": 4,
+            "completed_instances": 3,
+            "resolved_ids": ["resolved"],
+            "unresolved_ids": ["graded_fail", "harness_err"],
+            "empty_patch_ids": ["empty_patch"],
+            "error_ids": [],
+        },
+    )
+
+    output = tmp_path / "solve.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "solve",
+            "--evals",
+            str(tmp_path),
+            "--runs",
+            str(tmp_path),
+            "--out",
+            str(output),
+        ],
+    )
+    solve.main()
+    doc = json.loads(output.read_text(encoding="utf-8"))
+
+    r1 = doc["per_repeat_arm"]["repeat1-arma"]
+    r2 = doc["per_repeat_arm"]["repeat2-arma"]
+    pooled = doc["pooled_by_arm_over_repeats"]["a"]
+    failures = {
+        row["instance_id"]: row["failed_cells"]
+        for row in doc["instances_failing_most_often"]
+    }
+
+    assert r1["evaluation_complete"] is False
+    assert r1["solve_rate_pct"] is None
+    assert r1["hosts_scored"] == 0
+    assert r1["unscored_ids"] == ["harness_err"]
+    assert r1["error_ids"] == ["harness_err"]
+    assert r1["unresolved_ids"] == ["empty_patch", "graded_fail", "timeout"]
+    assert r2["evaluation_complete"] is True
+    assert r2["solve_rate_pct"] == 20.0
+    assert r2["hosts_scored"] == 1
+    assert pooled["evaluation_complete"] is False
+    assert pooled["solve_rate_pct"] is None
+    assert doc["prediction_verification"] == "incomplete"
+    assert failures == {
+        "empty_patch": 2,
+        "graded_fail": 2,
+        "timeout": 2,
+        "harness_err": 1,
+    }
+
+    # A subsequent successful re-grading of repeat 1 restores the normal 20% rate.
+    write_repeat(
+        1,
+        "run-1-retry",
+        {
+            "submitted_instances": 4,
+            "completed_instances": 3,
+            "resolved_ids": ["resolved"],
+            "unresolved_ids": ["graded_fail", "harness_err"],
+            "empty_patch_ids": ["empty_patch"],
+            "error_ids": [],
+        },
+    )
+    solve.main()
+    restored = json.loads(output.read_text(encoding="utf-8"))
+    assert restored["per_repeat_arm"]["repeat1-arma"]["evaluation_complete"] is True
+    assert restored["per_repeat_arm"]["repeat1-arma"]["solve_rate_pct"] == 20.0
+    assert restored["per_repeat_arm"]["repeat1-arma"]["unscored_ids"] == []
+    assert restored["pooled_by_arm_over_repeats"]["a"]["evaluation_complete"] is True
+    assert restored["pooled_by_arm_over_repeats"]["a"]["solve_rate_pct"] == 20.0
+    assert restored["prediction_verification"] == "current"
+    restored_failures = {
+        row["instance_id"]: row["failed_cells"]
+        for row in restored["instances_failing_most_often"]
+    }
+    assert restored_failures["harness_err"] == 2
+
+
+def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    solve = load_analysis("analyze_solve_rate")
+    run = tmp_path / "host1" / "out" / "repeat-1" / "arm-a" / "run"
+    run.mkdir(parents=True)
+    preds = run / "preds.json"
+    preds.write_text(
+        json.dumps(
+            [
+                {"instance_id": "resolved", "model_patch": "diff"},
+                {"instance_id": "dropped", "model_patch": "diff"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (run / "run_metadata.json").write_text(
+        json.dumps({"instance_ids": ["resolved", "dropped", "timeout"]}),
+        encoding="utf-8",
+    )
+    evaluation = tmp_path / "host1" / "eval" / "repeat-1-arm-a"
+    (evaluation / "evaluate").mkdir(parents=True)
+    digest = hashlib.sha256(preds.read_bytes()).hexdigest()
+    (evaluation / ".eval-complete").write_text(f"{digest} run-1\n", encoding="utf-8")
+    (evaluation / "evaluate" / "model.run-1.json").write_text(
+        json.dumps(
+            {
+                "submitted_instances": 2,
+                "completed_instances": 1,
+                "resolved_ids": ["resolved"],
+                "error_ids": ["timeout"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "solve.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "solve",
+            "--evals",
+            str(tmp_path),
+            "--runs",
+            str(tmp_path),
+            "--out",
+            str(output),
+        ],
+    )
+    solve.main()
+    doc = json.loads(output.read_text(encoding="utf-8"))
+    cell = doc["per_repeat_arm"]["repeat1-arma"]
+    assert cell["evaluation_complete"] is False
+    assert cell["solve_rate_pct"] is None
+    # Submitted patch missing from verdicts is unscored even when unresolved_ids is
+    # omitted, while unsubmitted timeout stays unresolved even if listed in error_ids.
+    assert cell["unscored_ids"] == ["dropped"]
+    assert cell["unresolved_ids"] == ["timeout"]
+    assert doc["instances_failing_most_often"] == [
+        {"instance_id": "timeout", "failed_cells": 1}
+    ]
 
 
 @pytest.mark.parametrize("consumer", ["analysis", "reproducibility"])

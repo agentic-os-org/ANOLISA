@@ -53,7 +53,6 @@ impl Tool for RunCommandTool {
 
 pub(crate) struct PublicCommandOutput {
     pub(crate) result: ToolResult,
-    pub(crate) exit_code: Option<i32>,
     pub(crate) complete: bool,
     pub(crate) filtered: bool,
 }
@@ -107,7 +106,6 @@ pub(crate) async fn run_public_command(
         }
         Err(OutputError::Timeout) => Ok(PublicCommandOutput {
             result: ToolResult::error(format!("Command timed out after {timeout_ms}ms")),
-            exit_code: None,
             complete: false,
             filtered: false,
         }),
@@ -153,13 +151,13 @@ fn format_public_command_output(
     PublicCommandOutput {
         result: ToolResult {
             output: text,
+            exit_code,
             is_error: !output.status.success()
                 || capture_truncated
                 || drain_timed_out
                 || stdout_credentials
                 || stderr_credentials,
         },
-        exit_code,
         complete: !capture_truncated
             && !drain_timed_out
             && (!redact_output
@@ -305,6 +303,7 @@ fn format_shell_output(output: crate::process::BoundedOutput) -> ToolResult {
 
     ToolResult {
         output: result_text,
+        exit_code: output.status.code(),
         is_error: !output.status.success()
             || truncated
             || output.drain_timed_out
@@ -469,6 +468,7 @@ mod tests {
                 true,
             );
             assert!(formatted.filtered);
+            assert_eq!(formatted.result.exit_code, Some(0));
             assert!(formatted.result.output.contains("late evidence"));
             assert!(
                 !formatted.result.output.contains(cookie),
@@ -489,6 +489,7 @@ mod tests {
             drain_timed_out: true,
         });
         assert!(output.is_error);
+        assert_eq!(output.exit_code, Some(0));
         assert!(output.output.contains("drain timed out"));
         assert!(output.output.contains("collected head"));
         assert!(output.output.contains("partial diagnostic"));
@@ -543,6 +544,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_error);
+        assert_eq!(result.exit_code, None);
         assert!(result.output.contains("timed out"));
     }
 

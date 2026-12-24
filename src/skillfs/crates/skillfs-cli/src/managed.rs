@@ -802,6 +802,7 @@ pub fn run_client(
 
     let normalized = normalize_mountpoint(mountpoint);
     let source_norm = normalize_mountpoint(source);
+    super::validate_source_location(&source_norm, &normalized)?;
     let instance_id = instance_id_for(&normalized);
     let paths = ManagedPaths::new(&instance_id);
 
@@ -809,7 +810,9 @@ pub fn run_client(
     // pid/state files it holds.
     secure_runtime_dir()?;
     let _claim = paths.claim()?;
-    let security = security_path.map(std::fs::read_to_string).transpose()?;
+    let security = security_path
+        .map(skillfs_core::startup_io::read_config)
+        .transpose()?;
     let worker_args = if mount_config.is_some() || security.is_some() {
         build_config_worker_args(raw_args, mount_config.as_ref(), &paths.mount_config)?
     } else {

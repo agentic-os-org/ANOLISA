@@ -6,6 +6,19 @@ use serde_json::Value;
 
 pub mod drift;
 
+/// Separate contract for a field prefill, never an approval or a Cedar draft.
+pub const EXTRACT_VERSION: &str = "asc.intent.extract.v1";
+
+/// Only the original task goes to the configured model.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractParams {
+    /// Must match the extraction contract.
+    pub format_version: String,
+    /// Original UTF-8 text, with line numbers derived on the server.
+    pub task: String,
+}
+
 /// Full request budget (including newlines).
 pub const INTENT_REQUEST_BYTES: usize = 256 * 1024;
 /// Full result budget.

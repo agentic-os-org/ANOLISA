@@ -288,9 +288,7 @@ def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
     for row in rows:
         if row["original"] == row["compressed"] or len(row["original"]) < min_chars:
             continue
-        key = hashlib.sha256(
-            (row["original"] + "\0" + row["compressed"]).encode()
-        ).hexdigest()
+        key = (row["original"], row["compressed"])
         if key not in seen:
             seen.add(key)
             unique.append(row)
@@ -321,7 +319,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_rows < 1 or args.min_chars < 0:
         parser.error("max-rows must be positive and min-chars must be non-negative")
-    since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+    try:
+        since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+    except ValueError:
+        parser.error(f"invalid --since value: {args.since!r}; expected a UTC ISO-8601 timestamp")
     if since.tzinfo is None:
         since = since.replace(tzinfo=datetime.timezone.utc)
     known = []

@@ -26,6 +26,12 @@ pub enum CodeScanError {
     /// V1 `ErrUnsupportedLang`: the language is outside the supported set.
     #[error("{}", with_detail("unsupported language", .0))]
     UnsupportedLanguage(String),
+    /// V2-only input validation: the engine mode is neither `regex` nor `llm`.
+    ///
+    /// V1 let unknown modes fall through to the regex engine; V2 rejects them
+    /// instead of silently running a different engine than the caller named.
+    #[error("invalid mode '{0}'. Choose from: regex, llm")]
+    InvalidMode(String),
     /// V1 `ErrRuleYamlParse`: the rule document could not be parsed.
     ///
     /// Carries the YAML file stem, which is what V1 reports; it is not
@@ -75,6 +81,7 @@ impl CodeScanError {
             Self::Internal => 100,
             Self::InputEmpty => 110,
             Self::UnsupportedLanguage(_) => 111,
+            Self::InvalidMode(_) => 113,
             Self::RuleYamlParse(_) => 121,
             Self::RuleValidation(_) => 122,
             Self::RuleRefResolve(_) => 123,
@@ -116,6 +123,14 @@ mod tests {
             (
                 CodeScanError::LlmUnparsable(String::new()),
                 "LLM response unparsable",
+            ),
+            (
+                CodeScanError::InvalidMode("bogus".into()),
+                "invalid mode 'bogus'. Choose from: regex, llm",
+            ),
+            (
+                CodeScanError::InvalidMode(String::new()),
+                "invalid mode ''. Choose from: regex, llm",
             ),
         ] {
             assert_eq!(error.to_string(), message);

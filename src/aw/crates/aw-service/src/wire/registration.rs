@@ -68,6 +68,25 @@ pub enum CallbackWindow {
     },
 }
 
+pub(crate) fn valid_callback_windows(windows: &BTreeMap<String, CallbackWindow>) -> bool {
+    use aw_contracts::source::{is_hook_event, HOOK_EVENTS};
+    // Workers may declare windows for known events before a policy enables them.
+    windows.len() <= HOOK_EVENTS.len()
+        && windows
+            .keys()
+            .all(|event| event.len() <= 64 && is_hook_event(event))
+}
+
+fn callback_windows<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, CallbackWindow>, D::Error> {
+    let windows = BTreeMap::deserialize(d)?;
+    if !valid_callback_windows(&windows) {
+        return Err(serde::de::Error::custom("invalid callback windows"));
+    }
+    Ok(windows)
+}
+
 /// Independent lifecycle commands. Ready acknowledges installed native routes;
 /// registration alone establishes no native interception or effect adoption.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -94,11 +113,18 @@ pub enum RegistrationCommand {
     RegisterSdk {
         /// Explicit SDK protocol discovered before sending this action.
         sdk_version: String,
+        /// Optional native and wrapper SourceCapability documents for tool callbacks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_sources: Option<Vec<serde_json::Value>>,
         /// Verified profile IDs and digests for deployments with custom targets.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_digests: Option<BTreeMap<String, String>>,
         /// Bounded native callbacks declared by the installed worker, keyed by event.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(
+            default,
+            deserialize_with = "callback_windows",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
         callback_windows: BTreeMap<String, CallbackWindow>,
         /// Use application scopes as the idle boundary for policy updates.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

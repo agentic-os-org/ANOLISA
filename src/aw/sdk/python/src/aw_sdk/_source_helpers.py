@@ -219,13 +219,38 @@ def isolate_call_args(
 def snapshot_input_arg(value: Any, snapshot_arg: Callable[[Any], Any] | None) -> Any:
     if is_plain_json(value):
         return deepcopy(value)
-    if type(value) in (bytes, float, complex):
+    if type(value) in (float, complex):
         return value
     if snapshot_arg is not None:
         copy = snapshot_arg(value)
-        if copy is not value:
+        # CPython can reuse the empty bytes singleton even for an explicit copy.
+        if copy is not value or (
+            type(value) is bytes and not value and type(copy) is bytes
+        ):
             return copy
     raise AwError("source_input_snapshot_required")
+
+
+def capture_tool_args(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    snapshot_arg: Callable[[Any], Any] | None,
+) -> tuple[tuple[Any, ...], dict[str, Any], Exception | None]:
+    """Keep opaque arguments for a possible selector miss and isolate the rest."""
+    failure = None
+
+    def capture(value: Any) -> Any:
+        nonlocal failure
+        try:
+            return snapshot_input_arg(value, snapshot_arg)
+        except Exception as error:
+            if failure is None:
+                failure = error
+            return value
+
+    call_args = tuple(capture(arg) for arg in args)
+    call_kwargs = {key: capture(value) for key, value in kwargs.items()}
+    return call_args, call_kwargs, failure
 
 
 def snapshot_stream_chunk(value: Any) -> Any:
@@ -375,7 +400,7 @@ def close_lazy_result(value: Any) -> None:
     if callable(closer):
         try:
             closer()
-        except BaseException:
+        except Exception:
             pass
 
 
@@ -386,7 +411,7 @@ async def aclose_lazy_result(value: Any) -> None:
         try:
             await acloser()
             return
-        except BaseException:
+        except Exception:
             return
     close_lazy_result(value)
 

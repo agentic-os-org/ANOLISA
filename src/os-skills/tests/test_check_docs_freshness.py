@@ -96,6 +96,76 @@ class FreshnessTimestampTests(unittest.TestCase):
                 self.assertIs(fresh, False)
                 self.assertIn(reason, message)
 
+    def test_long_first_line_does_not_hide_timestamp_on_later_physical_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "long-header.md"
+            doc.write_text(
+                "# " + ("x" * (10 * 4096)) + "\n\n> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
+    def test_timestamp_beyond_tenth_physical_line_is_still_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "late-stamp.md"
+            doc.write_text(
+                "\n" * 10 + "> **爬取时间**: 2026-10-02T12:00:00Z\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(check_docs.get_crawl_time(doc))
+
+    def _write_valid_pages(self, folder: Path, count: int) -> None:
+        stamp = NOW.isoformat()
+        for index in range(count):
+            (folder / f"page{index}.md").write_text(
+                f"**爬取时间**: {stamp}\nbody\n", encoding="utf-8"
+            )
+
+    def _run_with_fixed_clock(self, folder: Path):
+        with patch.object(check_docs, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda tz=None: (
+                NOW.astimezone(tz)
+                if tz is not None
+                else NOW.astimezone().replace(tzinfo=None)
+            )
+            return check_docs.check_freshness(folder)
+
+    def test_non_utf8_extra_page_rejects_cache_and_names_file(self) -> None:
+        for name, payload in (
+            ("whole-file", b"\xff\xfe bad"),
+            (
+                "after-header",
+                (f"**爬取时间**: {NOW.isoformat()}\n" + "\n" * 12).encode("utf-8")
+                + b"\xff\xfe bad",
+            ),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                self._write_valid_pages(folder, 13)
+                (folder / "broken.md").write_bytes(payload)
+                fresh, message = self._run_with_fixed_clock(folder)
+                self.assertIsNone(fresh, message)
+                self.assertIn("broken.md", message)
+
+    def test_unreadable_extra_page_rejects_cache_and_names_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self._write_valid_pages(folder, 13)
+            target = folder / "locked.md"
+            target.write_text(f"**爬取时间**: {NOW.isoformat()}\n", encoding="utf-8")
+            real_open = Path.open
+
+            def fake_open(path_self: Path, *args, **kwargs):
+                if path_self == target:
+                    raise PermissionError(13, "Permission denied", str(path_self))
+                return real_open(path_self, *args, **kwargs)
+
+            with patch.object(Path, "open", fake_open):
+                fresh, message = self._run_with_fixed_clock(folder)
+            self.assertIsNone(fresh, message)
+            self.assertIn("locked.md", message)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -186,6 +186,21 @@ with os.fdopen(int(sys.argv[4]), 'w') as status:
         '--landlock', 'auto', '--image', 'unused:test', '--permissions', str(source),
         '--', '/usr/bin/true'], cwd=root, capture_output=True, text=True, timeout=20)
     assert result.returncode != 0 and '--landlock requires the linux backend' in result.stderr, result
+    for option, value in [('--image', 'alpine'), ('--memory', '512m'), ('--cpus', '2.0'),
+                          ('--pids-limit', '64'), ('--docker-cli', str(root / 'other-docker')),
+                          ('--docker-cli', '/usr/bin/docker'),
+                          ('--docker-host', 'unix:///tmp/other.sock'),
+                          ('--docker-host', 'unix:///var/run/docker.sock')]:
+        result = subprocess.run([str(cli), 'sandbox', 'run', option, value,
+            '--permissions', str(source), '--', '/usr/bin/true'],
+            cwd=root, capture_output=True, text=True, timeout=20)
+        assert result.returncode != 0 and not result.stdout, (result.stdout, result.stderr)
+        assert option + ' requires the docker backend' in result.stderr, result.stderr
+    result = subprocess.run([str(cli), 'sandbox', 'run',
+        '--permissions', str(source), '--', '/usr/bin/true'],
+        cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 23, (result.stdout, result.stderr)
+    assert json.loads(result.stdout) == expected, result.stdout
     for text in [cedar, json.dumps({'language':'cedar','content':{'text':cedar}})]:
         source.write_text(text)
         result = subprocess.run([str(cli), 'sandbox', 'run', '--backend', 'docker',

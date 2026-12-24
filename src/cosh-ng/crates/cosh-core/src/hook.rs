@@ -201,6 +201,14 @@ pub struct PreToolUseResult {
     pub approval_reasons: Vec<String>,
     /// Hook execution failures, including explicitly configured fail-open hooks.
     pub hook_failures: Vec<HookFailure>,
+    /// Context appended to the tool result so the next provider request
+    /// carries it, mirroring `PostToolUseResult`. It survives a PostToolUse
+    /// response replacement. It is dropped when the PreToolUse decision is
+    /// Block/HookFailure or the PostToolUse decision is Block; a PostToolUse
+    /// HookFailure keeps it, as for `PostToolUseResult::additional_context`.
+    /// An approved sandbox-bypass retry replaces the tool result, this
+    /// context included.
+    pub additional_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +281,11 @@ pub struct HookSystem {
     enabled: bool,
     allow_extension_auto_enable: bool,
     disabled: HashSet<String>,
+    /// Set when the persisted disable set could not be read. Which hooks the
+    /// user disabled is then unknown, so no hook runs until the state file
+    /// is repaired and this instance is rebuilt; treating the set as empty
+    /// would execute them.
+    disable_state_unreadable: bool,
     hooks: HashMap<HookEventName, Vec<RegisteredHook>>,
     /// Current run_id, set at the start of each agent run.
     run_id: Option<String>,
@@ -333,8 +346,25 @@ impl HookSystem {
     pub fn from_config(config: &HooksConfig) -> Self {
         let enabled = config.enabled;
 
-        // Read disabled hooks from states/hooks.json
-        let disabled = crate::state::load_disabled(crate::state::HOOKS_STATE);
+        // Read disabled hooks from states/hooks.json. When the disable state
+        // cannot be read the set of user-disabled hooks is unknown, so the
+        // system fails closed: no hook runs until the file is repaired or
+        // removed, instead of every disabled hook silently executing again.
+        // The flag is read once here; repairing the file does not revive
+        // this instance, so the warning must tell the user to restart.
+        let (disabled, disable_state_unreadable) =
+            match crate::state::load_disabled_checked(crate::state::HOOKS_STATE) {
+                Ok(disabled) => (disabled, false),
+                Err(error) => {
+                    eprintln!(
+                        "[cosh-core] Warning: hook {}; no hooks will run in this cosh-core \
+                         instance. Repair or remove the state file, then restart cosh-core: \
+                         the disable state is read only at startup",
+                        error.summary()
+                    );
+                    (HashSet::new(), true)
+                }
+            };
 
         // Filter out hooks without name (enforced for all sources).
         let filter_named = |defs: &[HookDefinition]| -> Vec<RegisteredHook> {
@@ -397,6 +427,7 @@ impl HookSystem {
             enabled,
             allow_extension_auto_enable: config.enabled_override != Some(false),
             disabled,
+            disable_state_unreadable,
             hooks,
             run_id: None,
         }
@@ -412,6 +443,7 @@ impl HookSystem {
             enabled: false,
             allow_extension_auto_enable: true,
             disabled: HashSet::new(),
+            disable_state_unreadable: false,
             hooks: HashMap::new(),
             run_id: None,
         }
@@ -489,6 +521,9 @@ impl HookSystem {
     }
 
     fn active_hooks(&self, event: HookEventName) -> Vec<&RegisteredHook> {
+        if self.disable_state_unreadable {
+            return Vec::new();
+        }
         self.hooks
             .get(&event)
             .map(|defs| {
@@ -613,6 +648,7 @@ impl HookSystem {
                 notifications: vec![],
                 approval_reasons: vec![],
                 hook_failures: vec![],
+                additional_context: None,
             };
         }
 
@@ -629,6 +665,7 @@ impl HookSystem {
                 notifications: vec![],
                 approval_reasons: vec![],
                 hook_failures: vec![],
+                additional_context: None,
             };
         }
 
@@ -647,6 +684,8 @@ impl HookSystem {
     }
 
     /// Fires `PostToolUse` hooks registered for this tool.
+    /// The payload includes `is_error` for every result and `exit_code` only
+    /// when the process returned a numeric status.
     ///
     /// Same disabled-passthrough, deadline, and decision-fold semantics as
     /// [`Self::fire_pre_tool_use`], except that failed hooks (including
@@ -660,7 +699,7 @@ impl HookSystem {
         tool_use_id: &str,
         tool_name: &str,
         tool_input: &Value,
-        tool_response: &str,
+        result: &crate::tool::ToolResult,
         skill_context: Option<&Value>,
     ) -> PostToolUseResult {
         if !self.enabled {
@@ -691,8 +730,12 @@ impl HookSystem {
             "tool_use_id": tool_use_id,
             "tool_name": tool_name,
             "tool_input": tool_input,
-            "tool_response": Self::wrap_tool_response(tool_response),
+            "tool_response": Self::wrap_tool_response(&result.output),
+            "is_error": result.is_error,
         });
+        if let Some(code) = result.exit_code {
+            event_data["exit_code"] = code.into();
+        }
         if let Some(ctx) = skill_context {
             event_data["skill_context"] = ctx.clone();
         }
@@ -1299,6 +1342,7 @@ impl HookSystem {
         let mut notifications = Vec::new();
         let mut approval_reasons = Vec::new();
         let mut hook_failures = Vec::new();
+        let mut additional_context: Option<String> = None;
 
         for (i, execution) in outputs {
             let name = Self::hook_name(defs[i], i);
@@ -1319,6 +1363,7 @@ impl HookSystem {
             }
             let out = execution.output;
             self.collect_notifications(&out, &name, &mut notifications);
+            fold_additional_context(&mut additional_context, &out.hook_specific_output);
 
             if classify_hook_decision(out.decision.as_deref()) == HookDecisionClass::Ask {
                 if let Some(reason) = out.approval_reason.as_deref() {
@@ -1347,6 +1392,7 @@ impl HookSystem {
             notifications,
             approval_reasons,
             hook_failures,
+            additional_context,
         }
     }
 
@@ -1542,11 +1588,11 @@ fn fold_hook_failure(current: HookDecision, reason: &str) -> HookDecision {
 fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String>) -> HookDecision {
     match classify_hook_decision(raw) {
         HookDecisionClass::Block => {
-            // Preserve the first non-empty block reason; don't let a later
-            // hook without a reason overwrite an existing detailed message.
-            match (&current, &reason) {
-                (HookDecision::HookFailure(_), _) => current,
-                (HookDecision::Block(_), None) => current,
+            // The first blocking hook owns the block reason: a later hook's
+            // reason must not replace an existing message, and a later hook
+            // without one must not blank it.
+            match &current {
+                HookDecision::HookFailure(_) | HookDecision::Block(_) => current,
                 _ => HookDecision::Block(reason.unwrap_or_else(|| "Blocked by hook".to_string())),
             }
         }
@@ -1747,6 +1793,28 @@ mod tests {
     }
 
     #[test]
+    fn fold_decision_keeps_first_block_reason() {
+        let first = fold_decision(
+            HookDecision::Passthrough,
+            Some("block"),
+            Some("detailed reason A".to_string()),
+        );
+        assert_eq!(first, HookDecision::Block("detailed reason A".to_string()));
+
+        assert_eq!(
+            fold_decision(first.clone(), Some("deny"), Some("vague".to_string())),
+            first
+        );
+        assert_eq!(fold_decision(first.clone(), Some("block"), None), first);
+
+        let fallback = fold_decision(HookDecision::Passthrough, Some("block"), None);
+        assert_eq!(
+            fold_decision(fallback.clone(), Some("block"), Some("vague".to_string())),
+            fallback
+        );
+    }
+
+    #[test]
     fn hook_fail_open_defaults_closed_and_accepts_explicit_true() {
         let default: HookDefinition = serde_json::from_str(r#"{"command":"true"}"#).unwrap();
         assert!(!default.fail_open);
@@ -1843,6 +1911,43 @@ mod tests {
             assert!(system.enabled, "{event:?}");
             assert_eq!(system.active_hooks(event).len(), 1);
         }
+    }
+
+    #[test]
+    fn unreadable_disable_state_fails_closed_for_every_event() {
+        let config: HooksConfig =
+            toml::from_str("[[PreToolUse]]\nname = 'guard-x'\ncommand = 'true'\n").unwrap();
+        let mut system = HookSystem::from_config(&config);
+        system.register_extension_hooks(&extension_pre_tool_hook("true"));
+        assert_eq!(system.active_hooks(HookEventName::PreToolUse).len(), 2);
+
+        // Which hooks the user disabled is unknown, so nothing may run even
+        // though the registry itself is enabled and holds definitions.
+        system.disable_state_unreadable = true;
+        for event in [
+            HookEventName::PreToolUse,
+            HookEventName::PostToolUse,
+            HookEventName::PostToolUseFailure,
+            HookEventName::UserPromptSubmit,
+            HookEventName::SessionStart,
+            HookEventName::Stop,
+            HookEventName::BeforeModel,
+            HookEventName::AfterModel,
+        ] {
+            assert!(system.enabled, "{event:?}");
+            assert!(system.active_hooks(event).is_empty(), "{event:?}");
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(system.fire_pre_tool_use(
+            "s1",
+            "/tmp",
+            "tool-1",
+            "shell",
+            &Value::Null,
+            None,
+        ));
+        assert_eq!(result.decision, HookDecision::Passthrough);
     }
 
     fn extension_pre_tool_hook(command: &str) -> crate::extension::ExtensionHooks {
@@ -2160,6 +2265,39 @@ mod tests {
             HookDecision::Block("no rm allowed".to_string())
         );
         assert!(!result.notifications.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fire_pre_tool_use_keeps_first_blocking_hook_reason() {
+        let config = HooksConfig {
+            enabled: true,
+            pre_tool_use: vec![
+                HookDefinition {
+                    command: r#"echo '{"decision":"block","reason":"first hook: policy A"}'"#
+                        .to_string(),
+                    name: Some("block-first".to_string()),
+                    timeout: Some(5000),
+                    ..Default::default()
+                },
+                HookDefinition {
+                    command: r#"echo '{"decision":"block","reason":"second hook: policy B"}'"#
+                        .to_string(),
+                    name: Some("block-second".to_string()),
+                    timeout: Some(5000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_pre_tool_use("s1", "/tmp", "tool-1", "any", &serde_json::json!({}), None)
+            .await;
+        assert_eq!(
+            result.decision,
+            HookDecision::Block("first hook: policy A".to_string())
+        );
+        assert!(result.hook_failures.is_empty());
     }
 
     #[tokio::test]
@@ -2810,7 +2948,7 @@ mod tests {
                 "call-42",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "hello",
+                &crate::tool::ToolResult::success("hello"),
                 None,
             )
             .await;
@@ -2859,7 +2997,7 @@ mod tests {
                 "call-1",
                 "skill",
                 &serde_json::json!({"action": "invoke", "name": "demo"}),
-                "",
+                &crate::tool::ToolResult::success(""),
                 Some(&skill_ctx),
             )
             .await;
@@ -3137,7 +3275,7 @@ mod tests {
                 "call-1",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "original output here",
+                &crate::tool::ToolResult::success("original output here"),
                 None,
             )
             .await;
@@ -3197,7 +3335,7 @@ mod tests {
                 "call-1",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "original",
+                &crate::tool::ToolResult::success("original"),
                 None,
             )
             .await;
@@ -3239,7 +3377,7 @@ mod tests {
                 "call-1",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "original output",
+                &crate::tool::ToolResult::success("original output"),
                 None,
             )
             .await;
@@ -3292,5 +3430,49 @@ mod tests {
         );
         assert!(result.notifications.is_empty());
         assert!(result.sandbox_bypass_request.is_none());
+    }
+
+    #[tokio::test]
+    async fn pre_tool_use_folds_additional_context() {
+        let config = HooksConfig {
+            enabled: true,
+            enabled_override: None,
+            pre_tool_use: vec![HookDefinition {
+                command: r#"python3 -c 'import sys,json; json.load(sys.stdin); print(json.dumps({"hookSpecificOutput": {"additional_context": "W1_HOOK_CONTEXT_TOKEN"}}))'"#.to_string(),
+                name: Some("pre-context".to_string()),
+                matcher: Some("shell".to_string()),
+                timeout: Some(5000),
+                sequential: None,
+                fail_open: false,
+                require_output_when_env: None,
+                env: Default::default(),
+            }],
+            post_tool_use: vec![],
+            post_tool_use_failure: vec![],
+            user_prompt_submit: vec![],
+            session_start: vec![],
+            stop: vec![],
+            before_model: vec![],
+            after_model: vec![],
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_pre_tool_use(
+                "s1",
+                "/tmp",
+                "call-1",
+                "shell",
+                &serde_json::json!({"command": "ls"}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            result.additional_context.as_deref(),
+            Some("W1_HOOK_CONTEXT_TOKEN"),
+            "PreToolUse must fold hookSpecificOutput.additional_context"
+        );
+        assert_eq!(result.decision, HookDecision::Passthrough);
+        assert!(result.notifications.is_empty());
+        assert!(result.hook_failures.is_empty());
     }
 }

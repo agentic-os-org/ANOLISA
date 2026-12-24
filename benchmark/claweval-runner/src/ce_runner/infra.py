@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, RESET_PATHS, _PYTHON,
-                       atomic_write_config, load_task_yaml, log)
+                       atomic_write_config, load_config_for_update, load_task_yaml, log)
 from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
 from .skill_generator import cleanup_task_skill
@@ -170,6 +170,9 @@ def restart_gateway(config_path: str, gateway_port: int):
         config = json.load(f)
     gateway = config.get("gateway")
     if not isinstance(gateway, dict) or "mode" not in gateway:
+        # Only a rewrite needs exact numbers; a plain restart does not.
+        config = load_config_for_update(config_path_str)
+        gateway = config.get("gateway")
         if not isinstance(gateway, dict):
             gateway = {}
             config["gateway"] = gateway
@@ -670,14 +673,15 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
     return len(reaped)
 
 
-def reset_services(task_yaml: str = None):
+def reset_services(task_yaml: str | None = None, *, after_start: bool = False):
     """Reset remaining services via reset endpoints.
 
     If *task_yaml* is given, reset endpoints are read from the task YAML
-    (preferred).  Otherwise falls back to the hardcoded ``RESET_PATHS``.
+    (preferred). After startup, a probed service must clear its audit.
+    Without task YAML, fall back to the hardcoded ``RESET_PATHS``.
     """
     if task_yaml:
-        reset_services_with_offset(task_yaml, port_offset=0)
+        reset_services_with_offset(task_yaml, port_offset=0, after_start=after_start)
         return
     for port, path in RESET_PATHS.items():
         try:
@@ -758,8 +762,7 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
     # Fallback: clean all claweval- agents (batch mode)
     try:
-        with open(cleanup_path, encoding="utf-8") as f:
-            config = json.load(f)
+        config = load_config_for_update(cleanup_path)
 
         agents_list = config.get("agents", {}).get("list", [])
         removed_ids = [
@@ -811,5 +814,8 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
                         continue
                     if d.is_dir():
                         shutil.rmtree(d, ignore_errors=True)
+    except ValueError as exc:
+        # Cleanup stays best effort, but a refused config must not go unnoticed.
+        log(f"[cleanup] config cleanup failed: {exc}")
     except Exception:
         pass

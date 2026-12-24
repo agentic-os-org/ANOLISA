@@ -45,13 +45,17 @@ _CLAW_EVAL_SRC = _REPO_ROOT / "claw-eval" / "src"
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
-from ce_runner._common import (OPENCLAW_CONFIG, load_config,
-                                load_task_yaml, log, _REPO_DIR, _PYTHON)
-from ce_runner.infra import (configure_tools, cleanup_mock_services,
-                               reset_services, start_mock_services,
-                               restart_gateway, cleanup_config,
-                               check_gateway)
+from ce_runner._common import (OPENCLAW_CONFIG, _PYTHON, _REPO_DIR,
+                                _agent_sessions_dir, load_config,
+                                load_task_yaml, log)
+from ce_runner.infra import (_resolve_config_path, check_gateway,
+                             cleanup_config, cleanup_mock_services,
+                             configure_tools, kill_mcp_bridges,
+                             reset_services, restart_gateway,
+                             start_mock_services)
 from ce_runner.run_task import get_model_config
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
 # ── MCP tool verification ────────────────────────────────────────────────────
 
@@ -98,10 +102,43 @@ def verify_mcp_tools(task_yaml: str) -> list[str] | None:
 
 # ── Debug mode ───────────────────────────────────────────────────────────────
 
+def _resolve_debug_openclaw_config() -> str:
+    """Resolve active OpenClaw config path, honoring overrides and env vars."""
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
+    return _resolve_config_path()
+
+
+def _cleanup_debug_resources(state: dict) -> None:
+    """Best-effort teardown of container, bridges, config, and mock services."""
+    pending: BaseException | None = None
+    steps = []
+    if state.get("runner") is not None and state.get("handle") is not None:
+        steps.append(("stop_container", lambda: state["runner"].stop_container(state["handle"])))
+    if state.get("ctx") is not None:
+        steps.append(("kill_mcp_bridges", lambda: kill_mcp_bridges(state.get("task_yaml"))))
+        steps.append((
+            "cleanup_config",
+            lambda: cleanup_config(context=state["ctx"], config_path=state["config_path"]),
+        ))
+    if state.get("services_started"):
+        steps.append(("cleanup_mock_services", cleanup_mock_services))
+    for label, action in steps:
+        try:
+            action()
+            if label == "stop_container":
+                log("  Container: stopped")
+        except Exception as e:
+            log(f"  [warn] {label}: {e}")
+        except BaseException as exc:
+            if pending is None:
+                pending = exc
+    if pending is not None:
+        raise pending
+
+
 def run_debug(args):
     """Setup task environment and wait for manual interaction."""
-    import threading
-
     task_path = args.task
     config_path = getattr(args, "config", None)
     sandbox_image = getattr(args, "sandbox_image", None)
@@ -115,8 +152,11 @@ def run_debug(args):
     if not Path(task_yaml).exists():
         log(f"[ERROR] Task not found: {task_path}")
         sys.exit(1)
-    if not task_yaml.endswith(".yaml"):
+    if Path(task_yaml).is_dir():
         task_yaml = os.path.join(task_yaml, "task.yaml")
+    if not Path(task_yaml).is_file():
+        log(f"[ERROR] task.yaml not found: {task_yaml}")
+        sys.exit(1)
 
     task = load_task_yaml(task_yaml)
     task_id = task["task_id"]
@@ -124,6 +164,7 @@ def run_debug(args):
 
     cfg = load_config(config_path) if config_path else {}
     model_config = get_model_config(cfg)
+    openclaw_config_path = _resolve_debug_openclaw_config()
 
     log("=" * 60)
     log(f"  Debug Mode: {task_id}")
@@ -132,11 +173,52 @@ def run_debug(args):
     log("=" * 60)
 
     # Phase 1: Check gateway
-    gateway_port = check_gateway(OPENCLAW_CONFIG)
+    gateway_port = check_gateway(openclaw_config_path)
     if not gateway_port:
         log("[ERROR] openclaw gateway is not running")
         sys.exit(1)
     log(f"  Gateway:    running on port {gateway_port}")
+
+    state: dict = {
+        "runner": None,
+        "handle": None,
+        "ctx": None,
+        "config_path": openclaw_config_path,
+        "task_yaml": task_yaml,
+        "services_started": False,
+    }
+    try:
+        _run_debug_session(
+            state=state,
+            task=task,
+            task_id=task_id,
+            task_yaml=task_yaml,
+            task_dir=task_dir,
+            model_config=model_config,
+            gateway_port=gateway_port,
+            openclaw_config_path=openclaw_config_path,
+            sandbox_image=sandbox_image,
+        )
+    finally:
+        if any(state[k] for k in ("handle", "ctx", "services_started")):
+            log("\n  Cleaning up...")
+            _cleanup_debug_resources(state)
+            log("  Done.")
+
+
+def _run_debug_session(
+    *,
+    state: dict,
+    task: dict,
+    task_id: str,
+    task_yaml: str,
+    task_dir: str,
+    model_config: dict,
+    gateway_port: int,
+    openclaw_config_path: str,
+    sandbox_image: str | None,
+) -> None:
+    import threading
 
     # Phase 2: Start Docker container and inject sandbox files (no-op for empty file_list)
     sandbox_url = None
@@ -153,9 +235,11 @@ def run_debug(args):
     try:
         image = sandbox_image or "claw-eval-agent:latest"
         runner = SandboxRunner(SandboxConfig(image=image))
+        state["runner"] = runner
         run_id = f"debug-{task_id}-{int(time.time())}-{os.getpid()}"
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
         handle = runner.start_container(run_id=run_id)
+        state["handle"] = handle
         sandbox_url = handle.sandbox_url
 
         task_def = TaskDefinition.from_yaml(task_yaml)
@@ -167,34 +251,25 @@ def run_debug(args):
             log(f"  [WARN] only {n_injected}/{expected} files injected")
     except Exception as e:
         log(f"[ERROR] Sandbox container startup failed: {e}")
-        if runner is not None and handle is not None:
-            try:
-                runner.stop_container(handle)
-            except Exception:
-                pass
         sys.exit(1)
 
     # Phase 3: Configure MCP (sandbox_url=None → gateway-only registration)
-    agent_id, _injector, ctx = configure_tools(task_yaml, sandbox_url=sandbox_url)
+    agent_id, _injector, ctx = configure_tools(
+        task_yaml, sandbox_url=sandbox_url, config_path=openclaw_config_path,
+    )
+    state["ctx"] = ctx
     log(f"  Agent ID:   {agent_id}")
 
     # Phase 4: Start mock services
+    state["services_started"] = True
     cleanup_mock_services()
     reset_services(task_yaml)
     start_mock_services(task_yaml, task_dir)
     log("  Mock services: started")
 
     # Phase 5: Restart gateway
-    if not restart_gateway(OPENCLAW_CONFIG, gateway_port):
+    if not restart_gateway(openclaw_config_path, gateway_port):
         log("[ERROR] Gateway restart timed out")
-        # Stop container first so MCP unregister doesn't race a dead bridge
-        if runner is not None and handle is not None:
-            try:
-                runner.stop_container(handle)
-            except Exception as e:
-                log(f"  [warn] stop_container during failure: {e}")
-        cleanup_config(context=ctx)
-        cleanup_mock_services()
         sys.exit(1)
     log("  Gateway:      restarted")
 
@@ -256,7 +331,7 @@ def run_debug(args):
         print(f"      {sandbox_url}/exec")
         print()
     print(f"  Check sessions:")
-    print(f"    ls ~/.openclaw/agents/{agent_id}/sessions/")
+    print(f"    ls {_agent_sessions_dir(agent_id)}")
     print(f"{'=' * 60}")
     print(f"  Press Ctrl+C to exit and cleanup")
     print(f"{'=' * 60}\n")
@@ -276,18 +351,6 @@ def run_debug(args):
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
-
-    # Cleanup: stop container BEFORE config cleanup so MCP bridge teardown is clean
-    log("\n  Cleaning up...")
-    if runner is not None and handle is not None:
-        try:
-            runner.stop_container(handle)
-            log("  Container: stopped")
-        except Exception as e:
-            log(f"  [warn] stop_container: {e}")
-    cleanup_config(context=ctx)
-    cleanup_mock_services()
-    log("  Done.")
 
 
 def main():

@@ -531,6 +531,9 @@ fn run_trace(args: TraceArgs, distro: &Distro, start: Instant) -> i32 {
         Ok(value) => value,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
     };
+    if let Err(error) = check_time_range(since.as_ref().map(|bound| bound.timestamp), until) {
+        return print_failure(error, build_meta("audit", distro, start, false));
+    }
     let root = match audit::config::resolve_audit_root() {
         Ok(root) => root,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
@@ -600,20 +603,24 @@ fn run_prune(args: PruneArgs, distro: &Distro, start: Instant) -> i32 {
     }
 }
 
-fn build_event_filter(args: &EventArgs) -> Result<audit::query::AuditEventFilter, CoshError> {
-    let since = args.since.as_deref().map(parse_since_bound).transpose()?;
-    let until = args.until.as_deref().map(parse_timestamp).transpose()?;
-    if since
-        .map(|bound| bound.timestamp)
-        .zip(until)
-        .is_some_and(|(start, end)| start > end)
-    {
+fn check_time_range(
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), CoshError> {
+    if since.zip(until).is_some_and(|(start, end)| start > end) {
         return Err(CoshError::new(
             ErrorCode::InvalidInput,
             "--since must not be later than --until",
             "audit",
         ));
     }
+    Ok(())
+}
+
+fn build_event_filter(args: &EventArgs) -> Result<audit::query::AuditEventFilter, CoshError> {
+    let since = args.since.as_deref().map(parse_since_bound).transpose()?;
+    let until = args.until.as_deref().map(parse_timestamp).transpose()?;
+    check_time_range(since.as_ref().map(|bound| bound.timestamp), until)?;
     let generation = match args.schema.as_deref() {
         None => None,
         Some("v1") => Some(audit::query::AuditSchemaGenerationFilter::V1),
@@ -875,5 +882,32 @@ mod tests {
         assert_eq!(decision.reason, "parse failed: no tokens after split");
         assert_eq!(decision.matched_rule, None);
         assert_eq!(decision.policy_version, loaded.policy_version);
+    }
+
+    #[test]
+    fn structured_shell_target_matches_raw_action_string_decision() {
+        let loaded = audit::builtin::balanced();
+        let structured = match build_action(&CheckArgs {
+            subsystem: Some("shell".to_string()),
+            operation: Some("cat".to_string()),
+            target: Some("/etc/passwd".to_string()),
+            arg_key: vec![],
+            arg_value: vec![],
+            action_string: None,
+        }) {
+            BuiltAction::Structured(action) => action,
+            _ => panic!("expected structured action"),
+        };
+        let raw = parse_action_string("cat /etc/passwd").unwrap();
+
+        let structured_decision = audit::evaluate(&structured, &loaded);
+        let raw_decision = audit::evaluate(&raw, &loaded);
+        assert_eq!(structured_decision.outcome, Outcome::RequireApproval);
+        assert_eq!(
+            structured_decision.matched_rule.as_deref(),
+            Some("shell-sensitive-system-files")
+        );
+        assert_eq!(structured_decision.outcome, raw_decision.outcome);
+        assert_eq!(structured_decision.matched_rule, raw_decision.matched_rule);
     }
 }

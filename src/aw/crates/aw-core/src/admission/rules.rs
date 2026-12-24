@@ -1,7 +1,7 @@
 //! Pure capability admission rules for structured Providers and native hook steps.
 
 use super::{AdapterCapabilities, AdmissionError, AdmittedStep, ProviderEvidence, StepExecution};
-use aw_config::requirements::{configured_step, step_enabled, StepRequirement};
+use aw_config::requirements::{configured_step, step_enabled, HookRequirement, StepRequirement};
 use aw_contracts::hook_plan::{input_handoff, HANDOFF_UNSUPPORTED};
 use aw_provider::{EventGate, MutationSlot};
 use serde_json::Value;
@@ -45,6 +45,85 @@ pub(super) fn admit_requirements(
         check_provider(config.as_value(), step, adapter, providers)?;
     }
     Ok(steps)
+}
+
+/// Checks projected Hook replacement rules without loading profiles or probing capabilities.
+///
+/// # Errors
+/// Rejects unknown targets, unsupported events, invalid replacement order and
+/// boolean Hooks that request input or result replacement.
+pub fn validate_target(
+    config: &aw_config::Configuration,
+    target: &str,
+) -> Result<(), AdmissionError> {
+    let spec = &config.as_value()["spec"];
+    for requirement in aw_config::requirements::project(config, target)? {
+        validate_requirement(spec, &requirement)?;
+    }
+    Ok(())
+}
+
+/// Checks the projected event before either preflight path can discard optional steps.
+pub(crate) fn validate_requirement<'a>(
+    spec: &Value,
+    requirement: &HookRequirement<'a>,
+) -> Result<(EventGate, Option<&'a str>), AdmissionError> {
+    let order = replacement_order(requirement)?;
+    for step in &requirement.steps {
+        let (_, protocol) = configured_provider(spec, step.provider)?;
+        if protocol == aw_config::HOOK_PROTOCOL {
+            require(
+                !step
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(*effect, "replace_result" | "replace_input")),
+                "boolean Hooks cannot replace input or results",
+            )?;
+        }
+    }
+    Ok(order)
+}
+
+fn replacement_order<'a>(
+    requirement: &HookRequirement<'a>,
+) -> Result<(EventGate, Option<&'a str>), AdmissionError> {
+    let gate = EventGate::for_event(requirement.event)
+        .ok_or(AdmissionError::Rejected("enabled event is not supported"))?;
+    let enforcing: Vec<_> = requirement
+        .steps
+        .iter()
+        .filter(|step| step.configuration()["mode"] != "shadow")
+        .collect();
+    if let Some(index) = enforcing
+        .iter()
+        .position(|step| step.effects.contains(&"replace_result"))
+    {
+        require(
+            gate.mutation_slot() == Some(MutationSlot::PostToolResult)
+                && index + 1 == enforcing.len(),
+            "result replacement must be the last applicable enabled event step",
+        )?;
+    }
+    let handoff = input_handoff(
+        enforcing
+            .iter()
+            .map(|s| (s.step_id, s.effects.iter().copied(), s.on_error == "block")),
+    )
+    .map_err(AdmissionError::Rejected)?;
+    Ok((gate, handoff))
+}
+
+fn configured_provider<'a>(
+    spec: &'a Value,
+    name: &str,
+) -> Result<(&'a Value, &'a str), AdmissionError> {
+    let provider = spec["providers"]
+        .get(name)
+        .ok_or(AdmissionError::Rejected("unknown configured Provider"))?;
+    let protocol = provider["protocol"]
+        .as_str()
+        .unwrap_or(aw_config::HOOK_PROTOCOL);
+    Ok((provider, protocol))
 }
 
 /// Checks enabled steps before the Host discovers or runs any Provider.
@@ -136,46 +215,32 @@ pub(super) fn preflight_profiles(
         }
     }
     let source = crate::instrumentation::admitted_source(profiles, capabilities)?;
-    let mut candidates = Vec::new();
+    // Match Shadow Plan error precedence across events before checking individual steps.
+    let mut checked = Vec::new();
     for requirement in aw_config::requirements::project(config, target)? {
-        let event_name = requirement.event;
-        let event = requirement.configuration();
-        let enabled = &requirement.steps;
-        let gate = EventGate::for_event(event_name)
-            .ok_or(AdmissionError::Rejected("enabled event is not supported"))?;
-        if requirement.best_effort_only() && !capabilities.events.contains_key(event_name) {
-            continue;
-        }
-        let effects = capabilities
-            .events
-            .get(event_name)
-            .ok_or(AdmissionError::Rejected(
+        let (gate, handoff) = validate_requirement(spec, &requirement)?;
+        let Some(effects) = capabilities.events.get(requirement.event) else {
+            require(
+                requirement.best_effort_only(),
                 "Adapter evidence lacks an enabled event",
-            ))?;
+            )?;
+            continue;
+        };
+        checked.push((requirement, gate, handoff, effects));
+    }
+    let mut candidates = Vec::new();
+    for (requirement, gate, handoff, effects) in checked {
+        let event_name = requirement.event;
         require(
             event_name != "permission.request" || effects.iter().any(|e| e == "ask"),
             "native permission prompts require a single-use presenter",
         )?;
         require(
-            event.get("guard").is_none(),
+            requirement.configuration().get("guard").is_none(),
             "event guards are not supported",
         )?;
-        let enforcing: Vec<_> = enabled
-            .iter()
-            .filter(|step| step.configuration()["mode"] != "shadow")
-            .collect();
-        if let Some(index) = enforcing
-            .iter()
-            .position(|step| step.effects.contains(&"replace_result"))
-        {
-            require(
-                gate.mutation_slot() == Some(MutationSlot::PostToolResult)
-                    && index + 1 == enforcing.len(),
-                "result replacement must be the last applicable enabled event step",
-            )?;
-        }
-        let handoff = admitted_handoff(&requirement, capabilities)?;
-        for step in enabled {
+        let handoff = admitted_handoff(handoff, event_name, capabilities)?;
+        for step in &requirement.steps {
             if step.configuration()["assurance"] == "best_effort"
                 && step
                     .effects
@@ -196,24 +261,20 @@ pub(super) fn preflight_profiles(
     Ok(candidates)
 }
 
+/// Checks Adapter support for a statically valid post-permission handoff.
 pub(crate) fn admitted_handoff<'a>(
-    req: &aw_config::requirements::HookRequirement<'a>,
+    handoff: Option<&'a str>,
+    event: &str,
     caps: &AdapterCapabilities,
 ) -> Result<Option<&'a str>, AdmissionError> {
-    if !caps.events[req.event]
-        .iter()
-        .any(|effect| effect == "replace_input")
+    // Leave unsupported effects to the step capability check.
+    if !caps
+        .events
+        .get(event)
+        .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_input"))
     {
         return Ok(None);
     }
-    let enforcing = req
-        .steps
-        .iter()
-        .filter(|s| s.configuration()["mode"] != "shadow");
-    let handoff = input_handoff(
-        enforcing.map(|s| (s.step_id, s.effects.iter().copied(), s.on_error == "block")),
-    )
-    .map_err(AdmissionError::Rejected)?;
     require(
         handoff.is_none() || caps.post_permission,
         HANDOFF_UNSUPPORTED,
@@ -240,12 +301,7 @@ fn preflight_step(
         )?;
     }
     let provider_name = requirement.provider;
-    let provider = spec["providers"]
-        .get(provider_name)
-        .ok_or(AdmissionError::Rejected("unknown configured Provider"))?;
-    let protocol = provider["protocol"]
-        .as_str()
-        .unwrap_or(aw_config::HOOK_PROTOCOL);
+    let (provider, protocol) = configured_provider(spec, provider_name)?;
     require(
         matches!(
             protocol,
@@ -272,12 +328,6 @@ fn preflight_step(
             effects.push(effect.to_owned());
         }
         if protocol == aw_config::HOOK_PROTOCOL {
-            require(
-                !effects
-                    .iter()
-                    .any(|effect| matches!(effect.as_str(), "replace_result" | "replace_input")),
-                "boolean Hooks cannot replace input or results",
-            )?;
             StepExecution::Hook {
                 effects,
                 reason_code: step["reason_code"].as_str().map(str::to_owned),

@@ -23,7 +23,7 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -57,21 +57,40 @@ class Outcome:
 def _score(value: Any) -> Decimal | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         raise ValueError("avg_score must be a number or null")
-    try:
-        number = float(value)
-    except OverflowError:
-        raise ValueError("avg_score must be finite and nonnegative") from None
-    if not math.isfinite(number) or number < 0:
-        raise ValueError("avg_score must be finite and nonnegative")
-    return Decimal(str(value))
+    score = Decimal(value)
+    # Use float only for the range check. Rounding before subtraction can
+    # erase a recorded difference or turn a negative score into signed zero.
+    number = float(score)
+    if not math.isfinite(number) or score < 0 or (number == 0 and score != 0):
+        raise ValueError("avg_score must be finite, nonnegative and in float range")
+    return score
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Once decoded into a dict, conflicting recorded outcomes are indistinguishable.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in JSON object")
+    return fields
+
+
+def _has_error(value: object, task_id: str, field: str = "error") -> bool:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field} must be a string or null: {task_id}")
+    return bool(value)
 
 
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_unique_fields,
+            parse_float=Decimal,
+            parse_constant=Decimal,
+        )
         if not isinstance(data, list):
             raise ValueError("batch root must be a JSON array")
         outcomes = {}
@@ -87,9 +106,7 @@ def load_batch(path: Path) -> dict[str, Outcome]:
             passed = item.get("avg_passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(f"avg_passed must be a boolean or null: {task_id}")
-            error = item.get("error")
-            if error is not None and not isinstance(error, str):
-                raise ValueError(f"error must be a string or null: {task_id}")
+            error = _has_error(item.get("error"), task_id)
             status = (
                 "error"
                 if error
@@ -109,11 +126,18 @@ def load_batch(path: Path) -> dict[str, Outcome]:
                         f"trials must be an array of objects or null: {task_id}"
                     )
                 trials = len(trial_data)
-                error_trials = sum(bool(trial.get("error")) for trial in trial_data)
+                error_trials = sum(
+                    _has_error(trial.get("error"), task_id, f"trials[{index}].error")
+                    for index, trial in enumerate(trial_data)
+                )
             outcomes[task_id] = Outcome(
                 status, _score(item.get("avg_score")), trials, error_trials
             )
         return outcomes
+    except InvalidOperation as error:
+        raise BatchComparisonError(
+            f"Invalid batch input {path}: number outside decimal range"
+        ) from error
     except (OSError, ValueError) as error:
         raise BatchComparisonError(f"Invalid batch input {path}: {error}") from error
 
@@ -163,7 +187,7 @@ def comparison_rows(
             and before.score is not None
             and after.score is not None
         ):
-            # Float-range input exponents bound the exact difference precision.
+            # Keep bounded working precision across the full float range.
             with localcontext(Context(prec=700)):
                 delta = after.score - before.score
         rows.append(
@@ -236,16 +260,42 @@ def write_comparison(
                 )
 
 
+def _file_path(value: str) -> Path:
+    # Path() drops a trailing "/" or "/.", so "report.csv/" would name the file.
+    name = os.path.basename(value)
+    if name in ("", ".", ".."):
+        raise argparse.ArgumentTypeError(
+            f"must name a file, not a directory: {value!r}"
+        )
+    # Win32 strips these characters before opening or replacing a file.
+    # Explicit extended-length paths preserve the caller's literal name.
+    if (
+        os.name == "nt"
+        and not value.startswith("\\\\?\\")
+        and name.endswith((" ", "."))
+    ):
+        raise argparse.ArgumentTypeError(
+            f"trailing space or dot in Windows file name: {value!r}"
+        )
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--baseline", type=Path, required=True, help="Baseline batch_results.json"
+        "--baseline", type=_file_path, required=True, help="Baseline batch_results.json"
     )
     parser.add_argument(
-        "--candidate", type=Path, required=True, help="Candidate batch_results.json"
+        "--candidate",
+        type=_file_path,
+        required=True,
+        help="Candidate batch_results.json",
     )
     parser.add_argument(
-        "--output", "-o", type=Path, help="Optional CSV path; default: UTF-8 stdout"
+        "--output",
+        "-o",
+        type=_file_path,
+        help="Optional CSV path; default: UTF-8 stdout",
     )
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):

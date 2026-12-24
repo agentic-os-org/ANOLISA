@@ -121,6 +121,7 @@ fn error_case_name(value: &local::WsCkptErrorCode) -> &'static str {
         local::WsCkptErrorCode::CwdOccupied => "error/cwd_occupied",
         local::WsCkptErrorCode::CwdScanFailed => "error/cwd_scan_failed",
         local::WsCkptErrorCode::UnsupportedWorkspacePath => "error/unsupported_workspace_path",
+        local::WsCkptErrorCode::PermissionDenied => "error/permission_denied",
     }
 }
 
@@ -324,6 +325,7 @@ fn error_cases() -> Vec<(&'static str, local::WsCkptErrorCode)> {
         local::WsCkptErrorCode::CwdOccupied,
         local::WsCkptErrorCode::CwdScanFailed,
         local::WsCkptErrorCode::UnsupportedWorkspacePath,
+        local::WsCkptErrorCode::PermissionDenied,
     ];
     samples
         .into_iter()

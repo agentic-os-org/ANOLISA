@@ -37,7 +37,10 @@ jobs:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         with:
-          fetch-depth: 0
+          # Start with the event ref and its parents. Only path names matter here.
+          fetch-depth: 2
+          sparse-checkout: /.github/workflows/agentsight-runner-test.yml
+          sparse-checkout-cone-mode: false
 
       - name: Select AgentSight validation
         id: changes
@@ -63,8 +66,15 @@ jobs:
               exit 1
             fi
             RANGE="$BASE_SHA..$HEAD_SHA"
+            # A merge group can span several PRs. Only the two end trees matter.
+            depth=--depth=1
           else
             RANGE="$BASE_SHA...$HEAD_SHA"
+            # The PR merge base can lie outside the shallow checkout.
+            depth=--unshallow
+          fi
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            git fetch --no-tags --filter=blob:none "$depth" origin "$BASE_SHA" "$HEAD_SHA"
           fi
 
           changed_paths="$RUNNER_TEMP/agentsight-changed-paths"

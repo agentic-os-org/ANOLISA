@@ -636,7 +636,7 @@ impl BM25Store {
                         bind.push(rusqlite::types::Value::Text(s.clone()));
                     }
                 }
-                bind.push(rusqlite::types::Value::Integer(pool.max(1) as i64));
+                bind.push(rusqlite::types::Value::Integer(sqlite_limit(pool.max(1))));
 
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |row| {
@@ -649,7 +649,8 @@ impl BM25Store {
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             };
 
-        let rows = run_query(" AND ", top_k * 4, false)?;
+        let pool_size = top_k.saturating_mul(4);
+        let rows = run_query(" AND ", pool_size, false)?;
         // OR fallback mirroring the BM25 MATCH path: AND semantics return
         // zero rows when any single token is absent from the corpus, which
         // is routine for auto-recall keyword queries carrying filler tokens
@@ -659,7 +660,7 @@ impl BM25Store {
         // at least 50 rows (the `detect_conflicts_like` precedent) so the
         // Rust scorer sees a broad candidate set.
         let rows = if rows.is_empty() && tokens.len() > 1 {
-            run_query(" OR ", (top_k * 4).max(50), true)?
+            run_query(" OR ", pool_size.max(50), true)?
         } else {
             rows
         };
@@ -730,14 +731,15 @@ impl BM25Store {
                  AND mtime_ms < ?1 AND is_cold = 0",
             )?;
             let rows = stmt.query_map(params![cutoff_ms], |r| r.get::<_, String>(0))?;
-            rows.flatten().collect()
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        // Mark them as cold.
+        // A failed update must roll back earlier cold marks, otherwise the
+        // caller sees success and an inflated count after a partial compaction.
         {
             let mut stmt = tx.prepare("UPDATE files SET is_cold = 1 WHERE path = ?1")?;
             for path in &cold_paths {
-                let _ = stmt.execute(params![path]);
+                stmt.execute(params![path])?;
             }
         }
 
@@ -945,8 +947,14 @@ impl BM25Store {
             ))
         })?;
 
-        let mut scores: Vec<(String, f64)> = Vec::new();
-        for row in rows {
+        // Partitioning can reorder tied scores. Record their original scan
+        // positions and use them as the last ranking key.
+        let best_first = |a: &(usize, String, f64), b: &(usize, String, f64)| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+        };
+        let mut scores = Vec::new();
+        let mut cutoff = None;
+        for (position, row) in rows.enumerate() {
             let (path, blob, mtime_opt) = row?;
             let stored = blob_to_f32(&blob);
             if stored.len() != q_norm.len() {
@@ -960,14 +968,24 @@ impl BM25Store {
             }
             let decay = time_decay(mtime_opt.unwrap_or(0), self.time_decay_lambda);
             let adjusted = similarity * (1.0 + self.time_decay_alpha * decay);
-            scores.push((path, adjusted));
+            // Row decoding must still report errors when top_k is zero.
+            if top_k == 0 || cutoff.is_some_and(|score| adjusted.total_cmp(&score).is_le()) {
+                continue;
+            }
+            scores.push((position, path, adjusted));
+            if scores.len() == top_k.saturating_mul(2) {
+                let (_, last, _) = scores.select_nth_unstable_by(top_k - 1, best_first);
+                cutoff = Some(last.2);
+                scores.truncate(top_k);
+            }
         }
 
-        // total_cmp is well-defined and gives a deterministic order even for
-        // edge-case values (subnormals, -0.0).
-        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scores.sort_unstable_by(best_first);
         scores.truncate(top_k);
-        Ok(scores)
+        Ok(scores
+            .into_iter()
+            .map(|(_, path, score)| (path, score))
+            .collect())
     }
 
     /// Hybrid search: combines BM25 keyword ranking with vector cosine
@@ -1004,7 +1022,8 @@ impl BM25Store {
     ) -> Result<Vec<SearchHit>> {
         // A row decode failure makes a fallback result untrustworthy, even
         // when the other strategy succeeds with no matches.
-        let bm25_hits = match self.search(query, top_k * 2, exclude_cold) {
+        let candidate_limit = top_k.saturating_mul(2);
+        let bm25_hits = match self.search(query, candidate_limit, exclude_cold) {
             Err(e) if is_row_decode_error(&e) => {
                 tracing::error!(
                     "hybrid search: BM25 row decode failed (tables=files/files_fts, db={}): {e}; {ROW_DECODE_RECOVERY}",
@@ -1014,7 +1033,7 @@ impl BM25Store {
             }
             result => result,
         };
-        let vec_hits = match self.search_vec_with_cold(query_vec, top_k * 2, exclude_cold) {
+        let vec_hits = match self.search_vec_with_cold(query_vec, candidate_limit, exclude_cold) {
             Err(e) if is_row_decode_error(&e) => {
                 tracing::error!(
                     "hybrid search: vector row decode failed (table=files_vec, db={}): {e}; {ROW_DECODE_RECOVERY}",
@@ -1101,7 +1120,8 @@ impl BM25Store {
                 (path, final_score)
             })
             .collect();
-        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // A tied score at the cutoff must not let HashMap iteration pick the winner.
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         merged.truncate(top_k);
 
         Ok(merged
@@ -1358,6 +1378,12 @@ fn category_filter_sql(category: Option<&str>, placeholder: &str) -> (String, Op
     }
 }
 
+// SQLite treats a negative LIMIT as unbounded. Never wrap a large usize
+// to a negative integer when binding a search window.
+fn sqlite_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 /// Bind values for the FTS5 MATCH queries: `?1` = FTS query, `?2` = limit, then
 /// the optional agent-scope and category params in the order their `?N` slots
 /// were allocated (`category_filter_sql` picks `?3` when there is no agent
@@ -1371,7 +1397,7 @@ fn match_bind(
 ) -> Vec<rusqlite::types::Value> {
     let mut bind = vec![
         rusqlite::types::Value::Text(fts_q.to_string()),
-        rusqlite::types::Value::Integer(top_k as i64),
+        rusqlite::types::Value::Integer(sqlite_limit(top_k)),
     ];
     for v in [agent_param, category_param].into_iter().flatten() {
         bind.push(rusqlite::types::Value::Text(v.clone()));
@@ -1513,10 +1539,8 @@ fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
 /// and a `---` separator inside the body must never be mistaken for a fence —
 /// splicing the marker there would corrupt the note.
 ///
-/// Fences are LF-only by design: `---\r\n` does not open frontmatter here,
-/// matching all four frontmatter readers, which share the same LF-only
-/// assumption (CRLF notes are a documented out-of-scope gap, consistent
-/// with the pre-fix behaviour).
+/// Superseding a note still requires an LF opening fence. The CRLF
+/// support in the task reader and task export does not apply to notes.
 fn add_superseded_frontmatter(path: &std::path::Path, new_id: &str) -> std::io::Result<()> {
     let content = std::fs::read_to_string(path)?;
     // Files without a leading frontmatter fence are left untouched: the
@@ -1796,6 +1820,46 @@ mod tests {
     }
 
     #[test]
+    fn vector_limits_preserve_the_stable_score_prefix() {
+        let mut s = BM25Store::open_in_memory_with(0.0, 0.0, true).unwrap();
+        let query = [1.0, 0.0];
+        // Reverse lexical order within each score, including ties across batches.
+        for i in (0..41).rev() {
+            let score = (i % 5) as f32 / 2.0 - 1.0;
+            s.upsert_vec(&format!("{i:02}.md"), &[score, 0.0]).unwrap();
+        }
+        s.upsert_vec("wrong-size.md", &[2.0]).unwrap();
+        s.upsert_vec("nonfinite.md", &[f32::NAN, 0.0]).unwrap();
+
+        let all = s.search_vec(&query, usize::MAX).unwrap();
+        assert_eq!(all.len(), 41);
+        assert_eq!(all[0], ("39.md".to_string(), 1.0));
+        assert_eq!(all[1], ("34.md".to_string(), 1.0));
+        for k in 0..=all.len() + 1 {
+            assert_eq!(
+                s.search_vec(&query, k).unwrap(),
+                all[..k.min(all.len())],
+                "top_k = {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_cutoff_uses_the_adjusted_score() {
+        let mut s = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        s.upsert_vec("first.md", &[1.0]).unwrap();
+        s.upsert_vec("second.md", &[0.5]).unwrap();
+
+        // The later row beats the cutoff only after the recency boost.
+        s.upsert("recent.md", i64::MAX, 4, "text", None).unwrap();
+        s.upsert_vec("recent.md", &[0.75]).unwrap();
+        assert_eq!(
+            s.search_vec(&[1.0], 1).unwrap(),
+            vec![("recent.md".to_string(), 1.5)]
+        );
+    }
+
+    #[test]
     fn vector_and_hybrid_report_vector_row_decode_error() {
         let mut s = BM25Store::open_in_memory().unwrap();
         s.upsert("known.md", 100, 10, "deploymentmarker", None)
@@ -1810,6 +1874,7 @@ mod tests {
             .unwrap();
 
         for result in [
+            s.search_vec(&[1.0, 0.0], 0).map(|_| ()),
             s.search_vec(&[1.0, 0.0], 5).map(|_| ()),
             s.search_hybrid("deploymentmarker", &[1.0, 0.0], 5)
                 .map(|_| ()),
@@ -1854,6 +1919,24 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_breaks_equal_scores_by_path_before_the_cutoff() {
+        // Both files rank first in exactly one list, so their RRF scores tie.
+        for (keyword, vector) in [("z.md", "a.md"), ("a.md", "z.md")] {
+            let mut store = BM25Store::open_in_memory_with(0.0, 0.0, false).unwrap();
+            store.upsert(keyword, 100, 6, "marker", None).unwrap();
+            store.upsert_vec(vector, &[1.0, 0.0]).unwrap();
+
+            let hits = store.search_hybrid("marker", &[1.0, 0.0], 2).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].score, hits[1].score);
+            assert_eq!(hits[0].path, "a.md");
+            assert_eq!(hits[1].path, "z.md");
+            let first = store.search_hybrid("marker", &[1.0, 0.0], 1).unwrap();
+            assert_eq!(first[0].path, hits[0].path);
+        }
+    }
+
+    #[test]
     fn hybrid_keeps_vector_fallback_for_query_errors() {
         let mut s = BM25Store::open_in_memory().unwrap();
         s.upsert_vec("vector.md", &[1.0, 0.0]).unwrap();
@@ -1862,6 +1945,43 @@ mod tests {
         let hits = s.search_hybrid("deploymentmarker", &[1.0, 0.0], 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "vector.md");
+    }
+
+    #[test]
+    fn large_limits_keep_both_hybrid_sources() {
+        let mut store = BM25Store::open_in_memory().unwrap();
+        store.upsert("text.md", 0, 6, "needle", None).unwrap();
+        store.upsert_vec("vector.md", &[1.0, 0.0]).unwrap();
+
+        // Doubling this first large limit used to wrap to zero in release.
+        for limit in [2, usize::MAX / 2 + 1, usize::MAX] {
+            let hits = store.search_hybrid("needle", &[1.0, 0.0], limit).unwrap();
+            let mut paths: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+            paths.sort_unstable();
+            assert_eq!(paths, ["text.md", "vector.md"], "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn large_limits_keep_short_query_candidates() {
+        let mut store = BM25Store::open_in_memory().unwrap();
+        for path in ["one.md", "two.md"] {
+            store.upsert(path, 0, 2, "go", None).unwrap();
+        }
+
+        // A short token uses LIKE. The second query also needs its OR retry.
+        for query in ["go", "go absent"] {
+            for limit in [0, 1, 2, usize::MAX / 4 + 1, usize::MAX] {
+                let hits = store.search(query, limit, false).unwrap();
+                assert_eq!(hits.len(), limit.min(2), "{query}, limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_limits_bind_a_positive_sqlite_limit() {
+        let params = match_bind("needle", usize::MAX, &None, &None);
+        assert!(matches!(params[1], rusqlite::types::Value::Integer(n) if n > 0));
     }
 
     #[test]
@@ -2695,6 +2815,54 @@ mod tests {
         let hits2 = s.search("python", 5, true).unwrap();
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].path, "new.md");
+    }
+
+    #[test]
+    fn compact_rolls_back_when_a_cold_mark_fails() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for path in ["first.md", "second.md"] {
+            s.upsert(path, 0, 20, "ancient wisdom", None).unwrap();
+        }
+        // Fail after one successful update, independently of SELECT order.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_cold_mark BEFORE UPDATE OF is_cold ON files
+                 WHEN NEW.is_cold = 1
+                   AND (SELECT COUNT(*) FROM files WHERE is_cold = 1) > 0
+                 BEGIN SELECT RAISE(ABORT, 'cold mark failed'); END;",
+            )
+            .unwrap();
+
+        let error = s.compact(30).unwrap_err();
+        assert!(matches!(error, MemoryError::Sqlite(_)));
+        assert_eq!(s.warm_cold_counts().unwrap(), (2, 0));
+        assert_eq!(s.search("ancient", 10, true).unwrap().len(), 2);
+
+        s.conn.execute_batch("DROP TRIGGER fail_cold_mark").unwrap();
+        assert_eq!(s.compact(30).unwrap(), 2);
+        assert_eq!(s.warm_cold_counts().unwrap(), (0, 2));
+        assert_eq!(s.compact(30).unwrap(), 0);
+        assert_eq!(s.search_deep("ancient", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn compact_reports_candidate_decode_errors() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        s.upsert("valid.md", 0, 20, "ancient wisdom", None).unwrap();
+        s.upsert("corrupt.md", 0, 20, "ancient wisdom", None)
+            .unwrap();
+        // SQLite permits BLOB values in this TEXT column. Compaction must
+        // report an unreadable candidate instead of silently skipping it.
+        s.conn
+            .execute(
+                "UPDATE files SET path = X'00' WHERE path = 'corrupt.md'",
+                [],
+            )
+            .unwrap();
+
+        let error = s.compact(30).unwrap_err();
+        assert!(matches!(error, MemoryError::Sqlite(_)));
+        assert_eq!(s.warm_cold_counts().unwrap(), (2, 0));
     }
 
     #[test]

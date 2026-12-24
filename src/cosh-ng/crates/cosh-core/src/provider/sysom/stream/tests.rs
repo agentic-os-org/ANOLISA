@@ -605,6 +605,97 @@ fn malformed_json_and_wrong_types_fail_loudly() {
     );
 }
 
+/// A non-object `function` must not degrade to "no snapshot in this frame":
+/// `Value::get` on a scalar or array yields nothing, so the frame would be
+/// skipped and EOF would close the tool call with whatever it had so far.
+#[test]
+fn non_object_function_fails_loudly_and_null_function_does_not() {
+    for function in [
+        serde_json::json!("ask_user_question"),
+        serde_json::json!(["ask_user_question"]),
+        serde_json::json!(7),
+        serde_json::json!(true),
+    ] {
+        let mut state = SseParseState::default();
+        assert_eq!(
+            parse(
+                &frame(message_frame(
+                    None,
+                    vec![tool_entry(0, "call-1", "ask_user_question", ASK_ARGS)],
+                )),
+                &mut state
+            ),
+            vec![
+                "start:0:call-1:ask_user_question".to_string(),
+                format!("delta:0:{ASK_ARGS}"),
+            ]
+        );
+        let malformed = serde_json::json!({
+            "index": 0,
+            "id": "call-1",
+            "function": function,
+        });
+        assert_eq!(
+            parse_err(&frame(message_frame(None, vec![malformed])), &mut state),
+            SysomStreamError::FunctionWrongType { index: 0 }
+        );
+    }
+
+    let mut state = SseParseState::default();
+    assert_eq!(
+        parse(
+            &frame(message_frame(
+                None,
+                vec![tool_entry(0, "call-1", "ask_user_question", ASK_ARGS)],
+            )),
+            &mut state
+        ),
+        vec![
+            "start:0:call-1:ask_user_question".to_string(),
+            format!("delta:0:{ASK_ARGS}"),
+        ]
+    );
+    for null_function in [
+        serde_json::json!({ "index": 0, "id": "call-1", "function": null }),
+        serde_json::json!({ "index": 0, "id": "call-1" }),
+    ] {
+        assert_eq!(
+            parse(&frame(message_frame(None, vec![null_function])), &mut state),
+            Vec::<String>::new()
+        );
+    }
+}
+
+/// The issue's reproduction: a malformed frame after a valid opening frame
+/// must fail the stream instead of ending the tool call cleanly at EOF.
+#[tokio::test]
+async fn non_object_function_frame_fails_the_stream_instead_of_ending_cleanly() {
+    let events = collect_stream(vec![
+        frame(message_frame(
+            Some("checking"),
+            vec![tool_entry(0, "call-1", "ask_user_question", r#"{"question":"#)],
+        )),
+        frame(message_frame(
+            Some("checking"),
+            vec![serde_json::json!({
+                "index": 0,
+                "id": "call-1",
+                "function": "ask_user_question",
+            })],
+        )),
+    ])
+    .await;
+    assert_eq!(
+        events,
+        vec![
+            "text:checking".to_string(),
+            "start:0:call-1:ask_user_question".to_string(),
+            "delta:0:{\"question\":".to_string(),
+            "error:SysOM stream: tool 0 function was not an object".to_string(),
+        ]
+    );
+}
+
 /// A present container of the wrong shape must fail instead of degrading to
 /// "field absent": `tool_use: {…}` would otherwise drop the whole tool call
 /// while the turn still finishes with an empty assistant response.

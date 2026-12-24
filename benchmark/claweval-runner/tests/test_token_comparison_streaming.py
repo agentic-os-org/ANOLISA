@@ -130,16 +130,48 @@ def test_unicode_separators_inside_content_keep_one_record(
         ({"model_input_tokens": 3}, "ok"),
         ({"model_output_tokens": 2}, "ok"),
         ({"total_tokens": 5}, "ok"),
+        ({"input_tokens": 3, "output_tokens": 2}, "ok"),
+        ({"input_tokens": 99}, "trace_end"),
+        ({"output_tokens": 99}, "trace_end"),
+        ({"input_tokens": -1}, "insufficient_evidence"),
+        ({"model_input_tokens": 99, "input_tokens": 3}, "trace_end"),
+        ([{"total_tokens": -1}, {"total_tokens": 5}], "insufficient_evidence"),
+        ([{"total_tokens": 5}, {"total_tokens": -1}], "insufficient_evidence"),
+        ([{"total_tokens": 25}, {"total_tokens": 5}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 25}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 5}], "ok"),
+        ([{"model_input_tokens": 99}, {"input_tokens": 3}], "trace_end"),
+        ([{"output_tokens": 9}, {"total_tokens": 5}], "trace_end"),
+        (
+            [{"output_tokens": 2}, {"output_tokens": 9}, {"model_output_tokens": -1}],
+            "insufficient_evidence",
+        ),
+        (
+            {
+                "model_input_tokens": 3,
+                "model_output_tokens": 2,
+                "input_tokens": 99,
+                "output_tokens": 88,
+                "total_tokens": 5,
+            },
+            "trace_end",
+        ),
         ({"model_output_tokens": 9}, "trace_end"),
-        ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 900}, "trace_end"),
-        ({"model_input_tokens": 9, "model_output_tokens": 8, "total_tokens": 17}, "trace_end"),
+        (
+            {"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 900},
+            "trace_end",
+        ),
+        (
+            {"model_input_tokens": 9, "model_output_tokens": 8, "total_tokens": 17},
+            "trace_end",
+        ),
     ],
 )
 def test_offline_comparison_csv_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    end_counts: dict[str, int],
+    end_counts: dict[str, int] | list[dict[str, int]],
     status: str,
 ) -> None:
     run = tmp_path / "run-one"
@@ -154,11 +186,11 @@ def test_offline_comparison_csv_contract(
     (sessions / "case-1.session.jsonl").write_text(
         json.dumps(session) + "\n", encoding="utf-8"
     )
+    endings = [end_counts] if isinstance(end_counts, dict) else end_counts
+    events = [_record("trace_totals")]
+    events.extend({"type": "trace_end", **counts} for counts in endings)
     (run / "case-1.jsonl").write_text(
-        json.dumps(_record("trace_totals"))
-        + "\n"
-        + json.dumps({"type": "trace_end", **end_counts}),
-        encoding="utf-8",
+        "\n".join(map(json.dumps, events)), encoding="utf-8"
     )
     output = tmp_path / "comparison.csv"
     monkeypatch.setattr(
@@ -176,11 +208,24 @@ def test_offline_comparison_csv_contract(
     summary = capsys.readouterr().out.splitlines()
     assert f"  matched: {int(status == 'ok')}" in summary
     assert f"  trace_end_mismatch: {int(status == 'trace_end')}" in summary
+    assert (
+        f"  insufficient_evidence: {int(status == 'insufficient_evidence')}" in summary
+    )
     with output.open(encoding="utf-8", newline="") as source:
         rows = list(csv.DictReader(source))
     assert len(rows) == 1
     assert rows[0]["status"] == status
     assert rows[0]["session_input"] == rows[0]["trace_input"] == "3"
+    if status == "trace_end":
+        # The CSV should show the discrepancy even when one alias is correct.
+        assert any(
+            row_value and row_value != str(measured)
+            for row_value, measured in (
+                (rows[0]["trace_end_input"], 3),
+                (rows[0]["trace_end_output"], 2),
+                (rows[0]["trace_end_total"], 5),
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -271,6 +316,8 @@ OPTIONAL_COUNTERS = [
     ("session_totals", "cacheWrite", "cache_write"),
     ("trace_totals", "model_input_tokens", "end_input"),
     ("trace_totals", "model_output_tokens", "end_output"),
+    ("trace_totals", "input_tokens", "end_input"),
+    ("trace_totals", "output_tokens", "end_output"),
     ("trace_totals", "total_tokens", "end_total"),
 ]
 
@@ -356,3 +403,21 @@ def test_cli_keeps_healthy_trials_after_invalid_optional_count(
         ("a-invalid", "insufficient_evidence"),
         ("b-healthy", "ok"),
     ]
+
+
+@pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
+def test_bom_and_invalid_bytes(
+    tmp_path: Path, reader: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    row = json.dumps(_record(reader)).encode() + b"\n"
+    path.write_bytes(b"\xef\xbb\xbf" + row + row)
+    result = getattr(MODULE, reader)(path)
+    assert (result["input"], result["output"]) == (6, 4)
+    assert result["has_usage_evidence"]
+
+    path.write_bytes(row + b"\xff\n" + row)
+    result = getattr(MODULE, reader)(path)
+    assert (result["input"], result["output"]) == (6, 4)
+    assert not result["has_usage_evidence"]
+    assert f"{path}:2" in capsys.readouterr().err

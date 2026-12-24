@@ -1189,6 +1189,8 @@ fn shell_secret_detectors_match_canonical_shapes_and_boundaries() {
         "你好 ALIBABA_CLOUD_ACCESS_KEY_ID = TEST_ONLY_RECOVERY_SECRET",
         "MEMORY_OPENAI_API_KEY=TEST_ONLY_RECOVERY_SECRET",
         "MY_TOKEN=TEST_ONLY_RECOVERY_SECRET",
+        "MY_TOKEN+=TEST_ONLY_RECOVERY_SECRET",
+        "你好 MY_TOKEN += TEST_ONLY_RECOVERY_SECRET",
         "FOO_PASSWORD=TEST_ONLY_RECOVERY_SECRET",
         "AUTH_REFRESH_TOKEN=TEST_ONLY_RECOVERY_SECRET",
         "AUTHTOKEN=TEST_ONLY_RECOVERY_SECRET",
@@ -1270,6 +1272,7 @@ fn shell_secret_detectors_match_canonical_shapes_and_boundaries() {
         "你好 AWS_ACCESS_KEY_ID =",
         "你好 MY_OPENAI_API_KEY_LABEL = public-name",
         "你好 MY_TOKEN_COUNT = 5",
+        "你好 MY_TOKEN_COUNT += 5",
         r"curl -H Cookie\:header-meaning",
         r"curl -H Crookie\:session=quoted-cookie-value-42",
         r#"tool x-H"Cookie: session=quoted-cookie-value-42""#,
@@ -3123,6 +3126,55 @@ fn shell_host_pty_statusful_precmd_marker_completes_inflight_command() {
         .expect("real command finish event");
     assert_eq!(real.kind, ShellEventKind::CommandCompleted);
     assert_eq!(real.exit_code, Some(0));
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+// A command whose output ends in a partial control-sequence prefix keeps
+// those bytes in its own captured output once the precmd boundary arrives.
+#[test]
+fn shell_host_pty_partial_control_prefix_stays_with_its_command() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-shell-pty-clean-control-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    std::fs::create_dir_all(&work_dir).expect("work dir");
+
+    let mut config = ShellHostConfig::new("pty-clean-control", &work_dir);
+    config.native_mode = false;
+    let output = run_scripted_bash(
+        &config,
+        &[
+            ScriptedInput::user_line(r#"printf 'tail\033['"#),
+            ScriptedInput::user_line("echo next"),
+        ],
+    )
+    .expect("scripted bash pty");
+
+    let captured = |needle: &str| {
+        let event = output
+            .events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.kind,
+                    ShellEventKind::CommandCompleted | ShellEventKind::CommandFailed
+                ) && event
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("command finish event for {needle}"));
+        std::fs::read(event.terminal_output_ref.as_deref().expect("output ref"))
+            .expect("captured output")
+    };
+    assert_eq!(captured("printf"), b"tail\x1b[");
+    assert_eq!(captured("echo next"), b"next\r\n");
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }

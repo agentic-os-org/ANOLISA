@@ -38,8 +38,8 @@ mod rules;
 mod selection;
 
 pub use aw_provider::ProviderEvidence;
-pub(crate) use rules::admitted_handoff;
-pub use rules::{admit, preflight};
+pub use rules::{admit, preflight, validate_target};
+pub(crate) use rules::{admitted_handoff, validate_requirement};
 pub use selection::{matches_tool_selectors, projected_out_steps, ProjectedOutStep};
 
 use aw_config::{Configuration, Validator};

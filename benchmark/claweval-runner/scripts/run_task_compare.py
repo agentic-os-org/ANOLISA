@@ -36,6 +36,8 @@ Usage:
 
 import argparse
 import os
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -51,12 +53,16 @@ def find_task_dir(task_id: str) -> Path | None:
     """Find task directory by task ID."""
     # Try exact match
     task_dir = TASKS_DIR / task_id
-    if task_dir.is_dir() and (task_dir / "task.yaml").exists():
+    if task_dir.is_dir() and (task_dir / "task.yaml").is_file():
         return task_dir
 
     # Try fuzzy match (case-insensitive)
     for d in TASKS_DIR.iterdir():
-        if d.is_dir() and d.name.lower() == task_id.lower():
+        if (
+            d.is_dir()
+            and d.name.lower() == task_id.lower()
+            and (d / "task.yaml").is_file()
+        ):
             return d
 
     return None
@@ -94,13 +100,14 @@ def run_native(task_dir: Path, config: str | None = None,
     print(f"  [native] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
+    before = _trace_snapshot([task_dir.name])
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
 
     if result.returncode != 0:
         print(f"\n[native] ❌ Failed with exit code {result.returncode}")
         return None
 
-    return _find_latest_trace(task_dir.name, dir_pattern=None)
+    return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
 
 
 def run_ce_runner(task_dir: Path, config: str | None = None,
@@ -128,28 +135,29 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     print(f"  [ce-runner] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
+    before = _trace_snapshot([task_dir.name])
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
 
     if result.returncode != 0:
         print(f"\n[ce-runner] ❌ Failed with exit code {result.returncode}")
         return None
 
-    return _find_latest_trace(task_dir.name, dir_pattern=None)
+    return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
 
 
-def _find_latest_trace(task_id: str, dir_pattern: str | None) -> Path | None:
-    """Find the latest trace file matching task_id in traces directory.
+_TraceSnapshot = dict[Path, tuple[int, int, int]]
 
-    Args:
-        task_id: Task ID to match in filename
-        dir_pattern: If set, only search directories starting with this prefix.
-            None means search all directories.
-    """
+
+def _trace_snapshot(
+    task_ids: list[str], dir_pattern: str | None = None
+) -> _TraceSnapshot:
+    """Record matching files in one scan, without loading transcript contents."""
     traces_dir = CLAW_EVAL_DIR / "traces"
-    if not traces_dir.exists():
-        return None
+    if not task_ids or not traces_dir.is_dir():
+        return {}
 
-    candidates = []
+    wanted = set(task_ids)
+    snapshot = {}
     for d in traces_dir.iterdir():
         if not d.is_dir():
             continue
@@ -158,14 +166,37 @@ def _find_latest_trace(task_id: str, dir_pattern: str | None) -> Path | None:
 
         for f in d.glob("*.jsonl"):
             trace_task_id, _, run_id = f.stem.rpartition("_")
-            if trace_task_id == task_id and run_id and f.is_file():
-                candidates.append((f.stat().st_mtime, f))
+            if trace_task_id not in wanted or not run_id:
+                continue
+            try:
+                info = f.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                snapshot[f] = (info.st_mtime_ns, info.st_size, info.st_ino)
+    return snapshot
 
-    if not candidates:
-        return None
 
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1]
+def _changed_traces(
+    task_ids: list[str], before: _TraceSnapshot, dir_pattern: str | None = None
+) -> dict[str, Path | None]:
+    """Select the latest changed trace per task, even with newer archived files."""
+    after = _trace_snapshot(task_ids, dir_pattern)
+    latest: dict[str, Path | None] = dict.fromkeys(task_ids)
+    for path, stamp in after.items():
+        if before.get(path) == stamp:
+            continue
+        task_id = path.stem.rpartition("_")[0]
+        prior = latest[task_id]
+        if prior is None or (stamp[0], str(path)) > (after[prior][0], str(prior)):
+            latest[task_id] = path
+    return latest
+
+
+def _find_latest_trace(
+    task_id: str, dir_pattern: str | None, before: _TraceSnapshot | None = None
+) -> Path | None:
+    return _changed_traces([task_id], before or {}, dir_pattern)[task_id]
 
 
 def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
@@ -176,6 +207,27 @@ def _discover_task_dirs(task_ids: list[str]) -> list[Path]:
         if td:
             dirs.append(td)
     return dirs
+
+
+def _native_prefix_range(prefix: str, range_str: str | None) -> str:
+    """Translate the prefix slice into the pinned native CLI's 1-based range."""
+    # All matching names form a contiguous block in native discovery order.
+    names = sorted(
+        d.name for d in TASKS_DIR.iterdir()
+        if d.is_dir() and (d / "task.yaml").exists()
+    )
+    positions = [i for i, name in enumerate(names, 1) if name.startswith(prefix)]
+    if range_str:
+        match = re.fullmatch(r"(\d+)-(\d+)", range_str)
+        if not match:
+            raise ValueError("native --prefix requires a range of the form L-R")
+        lo, hi = map(int, match.groups())
+        if lo < 1 or hi < lo:
+            raise ValueError("native --range requires 1 <= L <= R")
+        positions = positions[lo - 1:hi]
+    if not positions:
+        raise ValueError(f"No tasks selected for prefix {prefix!r} and range {range_str!r}")
+    return f"{positions[0]}-{positions[-1]}"
 
 
 def run_native_batch(task_ids: list[str], config: str | None = None,
@@ -191,7 +243,8 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     Uses only parameters supported by both claw-eval and ce-runner:
     --filter, --tag, --range, --trials
 
-    Returns dict mapping task_id -> trace_path.
+    Returns dict mapping task_id -> trace_path. A failed command with no
+    explicit task IDs raises CalledProcessError because no row can carry it.
     """
     cmd = [
         "claw-eval", "batch",
@@ -215,7 +268,7 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     elif tag:
         cmd.extend(["--tag", tag])
     elif prefix:
-        cmd.extend(["--prefix", prefix])
+        cmd.extend(["--range", _native_prefix_range(prefix, range_str)])
     elif range_str:
         cmd.extend(["--range", range_str])
     elif task_ids:
@@ -234,16 +287,15 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
     print(f"  [native-batch] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
+    before = _trace_snapshot(task_ids)
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
     if result.returncode != 0:
         print(f"\n[native-batch] ❌ Failed with exit code {result.returncode}")
+        if not task_ids:
+            raise subprocess.CalledProcessError(result.returncode, cmd)
         return {tid: None for tid in task_ids}
 
-    # Find traces for each task
-    results = {}
-    for tid in task_ids:
-        results[tid] = _find_latest_trace(tid, dir_pattern=None)
-    return results
+    return _changed_traces(task_ids, before)
 
 
 def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
@@ -255,7 +307,8 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
                         tasks_file: str = None) -> dict[str, Path | None]:
     """Run ce-runner batch mode.
 
-    Returns dict mapping task_id -> trace_path.
+    Returns dict mapping task_id -> trace_path. A failed command with no
+    explicit task IDs raises CalledProcessError because no row can carry it.
     """
     cmd = [
         "ce-runner", "batch",
@@ -303,16 +356,15 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
     print(f"  [ce-runner-batch] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
+    before = _trace_snapshot(task_ids)
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
     if result.returncode != 0:
         print(f"\n[ce-runner-batch] ❌ Failed with exit code {result.returncode}")
+        if not task_ids:
+            raise subprocess.CalledProcessError(result.returncode, cmd)
         return {tid: None for tid in task_ids}
 
-    # Find traces for each task
-    results = {}
-    for tid in task_ids:
-        results[tid] = _find_latest_trace(tid, dir_pattern=None)
-    return results
+    return _changed_traces(task_ids, before)
 
 
 def main():
@@ -377,7 +429,7 @@ Batch mode:
         print(f"❌ Task not found: {args.task}", file=sys.stderr)
         print(f"\nAvailable tasks (first 20):")
         for i, d in enumerate(sorted(TASKS_DIR.iterdir())):
-            if d.is_dir() and (d / "task.yaml").exists():
+            if d.is_dir() and (d / "task.yaml").is_file():
                 print(f"  {d.name}")
                 if i >= 19:
                     print(f"  ...")
@@ -425,6 +477,9 @@ Batch mode:
         print(f"\n  Or run tests:")
         print(f"    pytest tests/test_trace_timestamps.py -v")
 
+    if any(trace is None for trace in results.values()):
+        sys.exit(1)
+
 
 def _run_batch_mode(args) -> None:
     """Run batch comparison for multiple tasks."""
@@ -437,6 +492,12 @@ def _run_batch_mode(args) -> None:
     if not task_ids and not has_filter:
         print("❌ Batch mode requires --tasks, --range, --tag, --prefix, --filter, or --tasks-file",
               file=sys.stderr)
+        sys.exit(1)
+
+    if args.mode != "ce-runner" and args.prefix and (
+        args.tag or args.filter_str or args.tasks_file or task_ids
+    ):
+        print("Combine native --prefix only with --range for task selection", file=sys.stderr)
         sys.exit(1)
 
     print(f"\n{'='*60}")
@@ -452,31 +513,46 @@ def _run_batch_mode(args) -> None:
     start_time = time.time()
     results: dict[str, dict[str, Path | None]] = {}
 
-    # Run native batch
-    if args.mode in ("native", "both"):
-        native_results = run_native_batch(
-            task_ids=task_ids, config=args.config, sandbox=args.sandbox,
-            sandbox_image=args.sandbox_image, timeout=args.timeout,
-            parallel=args.parallel, tag=args.tag, range_str=args.range_str,
-            prefix=args.prefix, filter_str=args.filter_str,
-            tasks_file=args.tasks_file,
-        )
-        for tid, path in native_results.items():
-            results.setdefault(tid, {})["native"] = path
-        print(f"\n  [native-batch] {sum(1 for v in native_results.values() if v is not None)}/{len(native_results)} succeeded")
+    failed = False
+    for mode, runner in (
+        ("native", run_native_batch),
+        ("ce-runner", run_ce_runner_batch),
+    ):
+        if args.mode not in (mode, "both"):
+            continue
+        try:
+            traces = runner(
+                task_ids=task_ids,
+                config=args.config,
+                sandbox=args.sandbox,
+                sandbox_image=args.sandbox_image,
+                timeout=args.timeout,
+                parallel=args.parallel,
+                tag=args.tag,
+                range_str=args.range_str,
+                prefix=args.prefix,
+                filter_str=args.filter_str,
+                tasks_file=args.tasks_file,
+            )
+        except (OSError, ValueError) as error:
+            print(f"Cannot run {mode} batch: {error}", file=sys.stderr)
+            sys.exit(1)
+        except subprocess.CalledProcessError:
+            # The other backend should still run in comparison mode.
+            failed = True
+            continue
+        if not task_ids:
+            print(f"\n  [{mode}-batch] Command completed without explicit task IDs")
+            continue
+        for tid, path in traces.items():
+            results.setdefault(tid, {})[mode] = path
+        succeeded = sum(path is not None for path in traces.values())
+        print(f"\n  [{mode}-batch] {succeeded}/{len(traces)} succeeded")
 
-    # Run ce-runner batch
-    if args.mode in ("ce-runner", "both"):
-        ce_results = run_ce_runner_batch(
-            task_ids=task_ids, config=args.config, sandbox=args.sandbox,
-            sandbox_image=args.sandbox_image, timeout=args.timeout,
-            parallel=args.parallel, tag=args.tag, range_str=args.range_str,
-            prefix=args.prefix, filter_str=args.filter_str,
-            tasks_file=args.tasks_file,
-        )
-        for tid, path in ce_results.items():
-            results.setdefault(tid, {})["ce-runner"] = path
-        print(f"\n  [ce-runner-batch] {sum(1 for v in ce_results.values() if v is not None)}/{len(ce_results)} succeeded")
+    if not task_ids:
+        if failed:
+            sys.exit(1)
+        return
 
     elapsed = time.time() - start_time
 
@@ -493,10 +569,18 @@ def _run_batch_mode(args) -> None:
         ce_ok = "✅" if results[tid].get("ce-runner") else "❌"
         print(f"  {tid:<40s} {native_ok:>10s} {ce_ok:>10s}")
 
-    if results.get("native") and results.get("ce-runner"):
+    if any(v.get("native") and v.get("ce-runner") for v in results.values()):
         print(f"\n  Compare traces:")
         print(f"    python scripts/check_trace_timestamps.py <trace_file>")
         print(f"    pytest tests/test_trace_timestamps.py -v")
+
+    expected_modes = ["native", "ce-runner"] if args.mode == "both" else [args.mode]
+    if failed or any(
+        results.get(tid, {}).get(mode) is None
+        for tid in task_ids
+        for mode in expected_modes
+    ):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

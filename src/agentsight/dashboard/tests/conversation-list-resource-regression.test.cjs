@@ -241,6 +241,7 @@ test('conversation list: rejects invalid, overflowing, and inverted URL timestam
   const defaultSpan = 24 * 3600 * 1000;
   for (const qs of [
     'start=abc&end=def', 'start=-100&end=1000', 'start=0&end=1000',
+    'start=1.0000001&end=2', 'start=0x10&end=0x20', 'start=1e3&end=1e6',
     'start=9223372036855&end=9223372036856', 'start=Infinity&end=2000', 'start=2000000&end=1000000',
   ]) {
     const before = Date.now();

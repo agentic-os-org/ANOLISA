@@ -49,14 +49,17 @@ def install_repo_exclude_rules(repo_dir: Path, *, instance_id: str) -> None:
     info_dir = git_dir / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
     exclude_path = info_dir / "exclude"
-    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+    # Git treats this file as bytes and existing entries may use a local
+    # encoding, so append rules without round-tripping the file through UTF-8.
+    existing = exclude_path.read_bytes() if exclude_path.exists() else b""
     existing_lines = {line.strip() for line in existing.splitlines()}
-    missing = [line for line in REPO_EXCLUDE_RULES if line not in existing_lines]
+    missing = [line for line in REPO_EXCLUDE_RULES if line.encode("utf-8") not in existing_lines]
     if not missing:
         return
 
-    prefix = "" if not existing or existing.endswith("\n") else "\n"
-    exclude_path.write_text(existing + prefix + "\n".join(missing) + "\n", encoding="utf-8")
+    prefix = b"" if not existing or existing.endswith(b"\n") else b"\n"
+    rules = b"\n".join(line.encode("utf-8") for line in missing) + b"\n"
+    exclude_path.write_bytes(existing + prefix + rules)
     logger.info(
         "REPO_EXCLUDE_INSTALLED instance=%s path=%s added=%d",
         instance_id,

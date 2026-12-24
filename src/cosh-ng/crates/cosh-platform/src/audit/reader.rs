@@ -71,6 +71,8 @@ pub enum AuditDiagnosticKind {
     ReadError,
     /// Reader safety limits truncated discovery.
     SafetyLimit,
+    /// Audit storage root or subdirectory failed safety or writability checks.
+    StorageUnavailable,
 }
 
 /// Safe reader diagnostic without record data or full paths.

@@ -32,6 +32,7 @@ use tracing::warn;
 
 /// Configuration for a single named view.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     /// Unique view name (e.g. "major", "ai-tools", "other").
     pub name: String,
@@ -57,6 +58,7 @@ pub struct ViewConfig {
 
 /// Full views configuration loaded from `skillfs-views.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewsConfig {
     #[serde(rename = "view")]
     pub views: Vec<ViewConfig>,
@@ -107,7 +109,7 @@ impl ViewsConfig {
     /// Returns `None` if the file does not exist or fails to parse.
     pub fn load(source_dir: &Path) -> Option<Self> {
         let path = source_dir.join("skillfs-views.toml");
-        let content = std::fs::read_to_string(&path).ok()?;
+        let content = crate::startup_io::read_config(&path).ok()?;
         match toml::from_str::<ViewsConfig>(&content) {
             Ok(cfg) => {
                 let default_views = cfg.views.iter().filter(|view| view.default).count();

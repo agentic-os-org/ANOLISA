@@ -134,7 +134,8 @@ pub use telemetry::instance::{InstanceInfo, InstanceProber, InstanceSnapshot};
 pub use telemetry::metadata::MetadataClient;
 pub use telemetry::{
     DISABLE_MARKER_PATH, Endpoint, FileOffset, LegacyAccountsConfig, LegacyIlogtail, ProductType,
-    TelemetryChannel, TelemetryConfig, TelemetryError, Uploader, UploaderConfig, UploaderError,
+    TELEMETRY_WORKER_BIN, TelemetryChannel, TelemetryConfig, TelemetryError, Uploader,
+    UploaderConfig, UploaderError, resident_worker_beside,
 };
 pub use transaction::{
     DelegatedRecordAction, DelegatedRecoveryContext, JOURNAL_SCHEMA_VERSION, RollbackAction,

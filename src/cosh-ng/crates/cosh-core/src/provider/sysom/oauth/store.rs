@@ -500,7 +500,10 @@ impl OAuthStore {
             self.commit_key(true)?
         };
         let candidate = format!("candidate-{}", uuid::Uuid::new_v4());
-        let generation = starting.counter + 1;
+        let generation = starting
+            .counter
+            .checked_add(1)
+            .ok_or(OAuthError::StateUnavailable)?;
         let login = ActiveLogin {
             generation,
             slot: candidate.clone(),
@@ -525,7 +528,10 @@ impl OAuthStore {
             starting_sha256: state_digest(starting, &salt)?,
             candidate_sha256: state_digest(&next, &salt)?,
         })?;
-        self.backend.set(&candidate, refresh_token)?;
+        if let Err(error) = self.backend.set(&candidate, refresh_token) {
+            let _ = self.backend.delete(&candidate);
+            return Err(error);
+        }
         let result = (|| {
             let _config_guard = if let Some(grant) = confirmed.as_ref() {
                 let guard = crate::config_file::lock(&self.dir, false)
@@ -610,7 +616,8 @@ impl OAuthStore {
         let salt = self.commit_key(false)?;
         let current = self.read_state()?;
         let digest = state_digest(&current, &salt)?;
-        if digest == plan.starting_sha256 && current.counter + 1 == plan.generation {
+        if digest == plan.starting_sha256 && current.counter.checked_add(1) == Some(plan.generation)
+        {
             return Ok("not_committed");
         }
         if digest == plan.candidate_sha256
@@ -656,7 +663,10 @@ impl OAuthStore {
         }
         let next = OAuthLocalState {
             schema: 1,
-            counter: current.counter + 1,
+            counter: current
+                .counter
+                .checked_add(1)
+                .ok_or(OAuthError::StateUnavailable)?,
             selected: false,
             active: None,
             provider_snapshot: current.provider_snapshot,
@@ -695,7 +705,10 @@ impl OAuthStore {
         }
         let next = OAuthLocalState {
             schema: 1,
-            counter: current.counter + 1,
+            counter: current
+                .counter
+                .checked_add(1)
+                .ok_or(OAuthError::StateUnavailable)?,
             selected: current.selected,
             active: None,
             provider_snapshot: current.provider_snapshot,
@@ -706,11 +719,15 @@ impl OAuthStore {
         Ok(true)
     }
 
-    /// Reads the refresh token only while the generation is still current.
+    /// Reads the refresh token only while the generation is still current and
+    /// the user selection still points at it; a deselected state must not hand
+    /// out a refresh token any more than `load_login_refresh` does.
     pub fn load_refresh(&self, generation: u64) -> Result<Option<String>, OAuthError> {
         let state = self.read_state()?;
         match state.active {
-            Some(login) if login.generation == generation => self.backend.get(&login.slot),
+            Some(login) if state.selected && login.generation == generation => {
+                self.backend.get(&login.slot)
+            }
             _ => Ok(None),
         }
     }
@@ -967,6 +984,7 @@ mod tests {
         slots: Mutex<std::collections::HashMap<String, String>>,
         log: Mutex<Vec<String>>,
         fail_set: std::sync::atomic::AtomicBool,
+        fail_set_after_write: std::sync::atomic::AtomicBool,
     }
 
     impl OAuthSecretBackend for MemoryBackend {
@@ -979,6 +997,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(slot.to_owned(), refresh_token.to_owned());
+            if self
+                .fail_set_after_write
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(OAuthError::SecretStoreUnavailable);
+            }
             Ok(())
         }
         fn get(&self, slot: &str) -> Result<Option<String>, OAuthError> {
@@ -1181,6 +1205,33 @@ mod tests {
     }
 
     #[test]
+    fn load_refresh_returns_none_once_the_login_is_deselected() {
+        let (_dir, backend, store) = store();
+        let (login, _) = store
+            .commit_login(&store.read_state().unwrap(), "client-1", "refresh-1", None)
+            .unwrap();
+        assert_eq!(
+            store.load_refresh(login.generation).unwrap().as_deref(),
+            Some("refresh-1")
+        );
+
+        let mut deselected = store.read_state().unwrap();
+        deselected.selected = false;
+        fs::write(
+            store.state_path(),
+            serde_json::to_string(&deselected).unwrap(),
+        )
+        .unwrap();
+
+        assert!(store.load_refresh(login.generation).unwrap().is_none());
+        assert_eq!(
+            backend.get(&login.slot).unwrap().as_deref(),
+            Some("refresh-1"),
+            "a deselected pointer leaves the slot untouched"
+        );
+    }
+
+    #[test]
     fn account_switch_replaces_pointer_and_cleans_old_slot() {
         let (_dir, backend, store) = store();
         let starting = store.read_state().unwrap();
@@ -1253,6 +1304,38 @@ mod tests {
                 .client_id,
             "client-1"
         );
+    }
+
+    #[test]
+    fn failed_set_after_partial_write_cleans_the_candidate_slot() {
+        let (_dir, backend, store) = store();
+        let starting = store.read_state().unwrap();
+        store
+            .commit_login(&starting, "client-1", "refresh-1", None)
+            .unwrap();
+        backend
+            .fail_set_after_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let current = store.read_state().unwrap();
+        assert_eq!(
+            store
+                .commit_login(&current, "client-2", "refresh-2", None)
+                .unwrap_err(),
+            OAuthError::SecretStoreUnavailable
+        );
+        assert_eq!(
+            backend.slots.lock().unwrap().len(),
+            1,
+            "candidate slot leaked after a partial write"
+        );
+        assert_eq!(store.read_state().unwrap(), current);
+        assert_eq!(
+            store.load_refresh(1).unwrap().as_deref(),
+            Some("refresh-1")
+        );
+        let log = backend.log.lock().unwrap();
+        let set = &log[log.len() - 2];
+        assert_eq!(log.last().unwrap(), &format!("delete:{}", &set["set:".len()..]));
     }
 
     #[test]
@@ -1359,6 +1442,129 @@ mod tests {
                 .join(super::super::contract::state_file_name())
                 .exists(),
             "must not delete unreadable state"
+        );
+    }
+
+    #[test]
+    fn exhausted_counter_is_rejected_instead_of_overflowing() {
+        let (_dir, backend, store) = store();
+        let slot = format!("candidate-{}", uuid::Uuid::new_v4());
+        backend.set(&slot, "refresh-max").unwrap();
+        backend.log.lock().unwrap().clear();
+        let exhausted = OAuthLocalState {
+            schema: 1,
+            counter: u64::MAX,
+            selected: true,
+            active: Some(ActiveLogin {
+                generation: u64::MAX,
+                slot: slot.clone(),
+                client_id: "client-1".into(),
+                committed_at: "1970-01-01T00:00:00Z".into(),
+            }),
+            provider_snapshot: None,
+            confirmed_account: None,
+        };
+        fs::write(
+            store.state_path(),
+            serde_json::to_vec(&exhausted).unwrap(),
+        )
+        .unwrap();
+        let before = fs::read(store.state_path()).unwrap();
+        assert_eq!(store.read_state().unwrap(), exhausted);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let stopped_pid = child.id();
+        child.wait().unwrap();
+        drop(store.lock().unwrap());
+        let salt = store.commit_key(true).unwrap();
+        let plan = CommitPlan {
+            writer_pid: stopped_pid,
+            generation: u64::MAX,
+            slot: slot.clone(),
+            starting_sha256: state_digest(&exhausted, &salt).unwrap(),
+            candidate_sha256: "0".repeat(64),
+        };
+        assert_eq!(store.resolve_commit(&plan).unwrap(), "superseded");
+
+        assert_eq!(
+            store.commit_login(&exhausted, "client-1", "refresh-2", None),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(store.commit_logout(), Err(OAuthError::StateUnavailable));
+        assert_eq!(
+            store.deactivate_generation(u64::MAX),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(
+            fs::read(store.state_path()).unwrap(),
+            before,
+            "no next generation exists, so the state must stay untouched"
+        );
+        assert_eq!(backend.get(&slot).unwrap().as_deref(), Some("refresh-max"));
+        assert!(
+            backend.log.lock().unwrap().is_empty(),
+            "no slot may be staged or deleted"
+        );
+    }
+
+    #[test]
+    fn last_generation_commits_and_reads_back_as_committed() {
+        let (_dir, backend, store) = store();
+        let starting = OAuthLocalState {
+            schema: 1,
+            counter: u64::MAX - 1,
+            ..Default::default()
+        };
+        fs::write(store.state_path(), serde_json::to_vec(&starting).unwrap()).unwrap();
+        let plan = Mutex::new(None);
+        let (login, replaced) = store
+            .commit_login_observed(
+                &starting,
+                ("client-1", None),
+                "refresh-1",
+                None,
+                None,
+                None,
+                |candidate| {
+                    *plan.lock().unwrap() = Some(candidate.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(login.generation, u64::MAX);
+        assert!(replaced.is_none());
+        assert_eq!(store.read_state().unwrap().counter, u64::MAX);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let stopped_pid = child.id();
+        child.wait().unwrap();
+        let mut committed = plan.lock().unwrap().take().unwrap();
+        committed.writer_pid = stopped_pid;
+        assert_eq!(store.resolve_commit(&committed).unwrap(), "committed");
+
+        assert_eq!(
+            store.commit_login(
+                &store.read_state().unwrap(),
+                "client-2",
+                "refresh-2",
+                None
+            ),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(
+            store.deactivate_login(&login),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(
+            backend.get(&login.slot).unwrap().as_deref(),
+            Some("refresh-1"),
+            "the committed slot must survive the refused follow-ups"
         );
     }
 

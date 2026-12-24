@@ -7,32 +7,44 @@ vi.mock("fs", () => ({
   rmdirSync: vi.fn(),
   accessSync: vi.fn(),
   statSync: vi.fn(),
+  lstatSync: vi.fn(),
+  realpathSync: { native: vi.fn() },
   constants: { X_OK: 1 },
 }));
 
-vi.mock("../commands.js", () => ({
+vi.mock("../commands.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../commands.js")>(),
   runCrontab: vi.fn(),
 }));
 
-import { accessSync, statSync, mkdirSync, rmdirSync } from "fs";
+import { accessSync, statSync, lstatSync, mkdirSync, realpathSync, rmdirSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
+  LOCK_DIR,
+  dedupeCronSchedules,
+  trimCronPadding,
   validateCronExpr,
   parseSchedulesUpdate,
   CrontabManager,
+  type CronSyncDiagnostics,
 } from "../cron.js";
 
 const mockRunCrontab = runCrontab as ReturnType<typeof vi.fn>;
 const mockMkdirSync = mkdirSync as ReturnType<typeof vi.fn>;
 const mockAccessSync = vi.mocked(accessSync);
 const mockStatSync = vi.mocked(statSync);
+const mockLstatSync = vi.mocked(lstatSync);
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv("PATH", "/usr/bin:/bin");
+  vi.mocked(realpathSync.native).mockReturnValue(Buffer.from("/launch/session"));
   mockMkdirSync.mockImplementation(() => undefined);
   mockAccessSync.mockImplementation(() => undefined);
   mockStatSync.mockReturnValue({ isFile: () => true } as ReturnType<typeof statSync>);
+  mockLstatSync.mockImplementation(() => {
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
 });
 
 afterEach(() => {
@@ -75,6 +87,15 @@ describe("validateCronExpr", () => {
 });
 
 describe("parseSchedulesUpdate", () => {
+  it("keeps the first occurrence and removes legacy duplicates in one edit", () => {
+    const a = "0 * * * *", b = "5 4 * * *";
+    const old = [a, b, a];
+    expect(parseSchedulesUpdate("set " + JSON.stringify([a, b, "  " + a + "  "]), [])).toEqual({ schedules: [a, b] });
+    expect(parseSchedulesUpdate("remove " + a, old)).toEqual({ schedules: [b] });
+    expect(parseSchedulesUpdate("add " + b, old)).toEqual({ schedules: [a, b] });
+    expect(old).toEqual([a, b, a]);
+  });
+
   it("add valid expression", () => {
     const r = parseSchedulesUpdate('add "0 * * * *"', []);
     expect("schedules" in r && r.schedules).toEqual(["0 * * * *"]);
@@ -139,12 +160,174 @@ describe("parseSchedulesUpdate", () => {
     const r = parseSchedulesUpdate("add '0 * * * *'", []);
     expect("schedules" in r && r.schedules).toEqual(["0 * * * *"]);
   });
+
+  it("rejects non-string entries in set", () => {
+    const cases: Array<[string, string]> = [
+      ['set [["0 * * * *"]]', "cronSchedules[0] must be a string; got array"],
+      ['set [{"expr": "0 * * * *"}]', "cronSchedules[0] must be a string; got object"],
+      ["set [12345]", "cronSchedules[0] must be a string; got number"],
+      ["set [true]", "cronSchedules[0] must be a string; got boolean"],
+      ['set ["0 * * * *", null]', "cronSchedules[1] must be a string; got null"],
+    ];
+    for (const [payload, expected] of cases) {
+      const r = parseSchedulesUpdate(payload, []);
+      expect("error" in r && r.error).toBe(expected);
+    }
+    expect(parseSchedulesUpdate('set ["bad"]', [])).toEqual({
+      error: 'Invalid cron expression in array: "bad"',
+    });
+  });
+
+  it("trims padded cron expressions and leading command whitespace", () => {
+    const added = parseSchedulesUpdate('  add "  0 * * * *  "', []);
+    expect("schedules" in added && added.schedules).toEqual(["0 * * * *"]);
+
+    const deduped = parseSchedulesUpdate('add "0 * * * *"', "schedules" in added ? added.schedules : []);
+    expect("schedules" in deduped && deduped.schedules).toEqual(["0 * * * *"]);
+
+    const removed = parseSchedulesUpdate('  remove "  0 * * * *  "', ["0 * * * *"]);
+    expect("schedules" in removed && removed.schedules).toEqual([]);
+
+    const legacy = ["  0 * * * *  ", "\t5 4 * * *\t"];
+    for (const expr of ["  0 * * * *  ", "0 * * * *", "\t0 * * * *\t"]) {
+      expect(parseSchedulesUpdate(`add "${expr}"`, legacy)).toEqual({ schedules: legacy });
+      expect(parseSchedulesUpdate(`remove "${expr}"`, legacy)).toEqual({ schedules: ["\t5 4 * * *\t"] });
+    }
+    expect(legacy).toEqual(["  0 * * * *  ", "\t5 4 * * *\t"]);
+
+    const plain = "0 * * * *";
+    const padded = "  0 * * * *  ";
+    expect(parseSchedulesUpdate(`remove "${padded}"`, [plain, padded])).toEqual({ schedules: [plain] });
+    expect(parseSchedulesUpdate(`remove "${plain}"`, [padded, plain])).toEqual({ schedules: [padded] });
+
+    expect(parseSchedulesUpdate("set []", legacy)).toEqual({ schedules: [] });
+
+    const replaced = parseSchedulesUpdate('  set ["  0 * * * *  ", "\\t5 4 * * *\\t"]', []);
+    expect("schedules" in replaced && replaced.schedules).toEqual(["0 * * * *", "5 4 * * *"]);
+
+    const blank = parseSchedulesUpdate('add "   "', []);
+    expect("error" in blank && blank.error).toContain("add requires");
+  });
 });
 
 // Literal job generated by the first plugin version, before the CLI switched to -s.
 const legacyArgs = String.raw`checkpoint -w '/ws' -i "cron-$(date +\%s)" -m "scheduled snapshot" --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
 
 describe("CrontabManager.sync", () => {
+  it.each(["./app", "ws-abc123"])("rejects lossy cwd decoding for %s", async (workspace) => {
+    // A string lookup would silently select the valid sibling /session-�.
+    const raw = Buffer.concat([Buffer.from("/session-"), Buffer.from([0xff])]);
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    vi.mocked(realpathSync.native).mockImplementation((_path, encoding: unknown) =>
+      encoding === "buffer" ? raw : raw.toString("utf8"),
+    );
+    if (workspace === "ws-abc123") vi.stubEnv("PATH", "bin");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await CrontabManager.sync(workspace, ["5 4 * * *"])).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("UTF-8"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps a literal replacement character in a valid UTF-8 directory", async () => {
+    vi.mocked(realpathSync.native).mockReturnValue(Buffer.from("/session-\ufffd"));
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    expect(await CrontabManager.sync("./app", ["5 4 * * *"])).toBe(true);
+    expect(mockRunCrontab.mock.calls[1][1].input).toContain("checkpoint -w '/session-\ufffd/./app'");
+  });
+
+  it("anchors a relative selector at the renamed launch directory", async () => {
+    const fs = await vi.importActual<typeof import("fs")>("fs");
+    const root = fs.mkdtempSync(resolve("node_modules", "cron-cwd-"));
+    const old = resolve(root, "old");
+    const moved = resolve(root, "moved");
+    fs.mkdirSync(old);
+    // Vitest worker threads cannot chdir. Capture both lookups after a real
+    // rename in a child with its own cwd, then replay them at the fs boundary.
+    try {
+      const paths = JSON.parse(execFileSync(process.execPath, ["-e", `
+        const fs = require("node:fs");
+        const old = process.cwd();
+        fs.renameSync(old, process.argv[1]);
+        fs.mkdirSync(old);
+        console.log(JSON.stringify([old, fs.realpathSync.native(".")]));
+      `, moved], { cwd: old, encoding: "utf8" }));
+      const cached = vi.spyOn(process, "cwd").mockReturnValue(paths[0]);
+      try {
+        vi.mocked(realpathSync.native).mockReturnValue(Buffer.from(paths[1]));
+        vi.stubEnv("PATH", "bin");
+        mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+        expect(await CrontabManager.sync("./app", ["5 4 * * *"])).toBe(true);
+        const physical = fs.realpathSync(moved);
+        expect(mockRunCrontab.mock.calls[1][1].input).toContain(
+          `'${physical}/bin/ws-ckpt' checkpoint -w '${physical}/./app' -s`,
+        );
+        expect(realpathSync.native).toHaveBeenCalledWith(".", "buffer");
+      } finally {
+        cached.mockRestore();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["relws", "/launch/session/relws"],
+    ["./project", "/launch/session/./project"],
+    ["./a\u0085b", "/launch/session/./a\u0085b"],
+    ["ws-dir/project", "/launch/session/ws-dir/project"],
+    ["ws-dir\\project", "/launch/session/ws-dir\\project"],
+    ["./ws-abc", "/launch/session/./ws-abc"],
+    ["alias/../live", "/launch/session/alias/../live"],
+    ["a\\b", "/launch/session/a\\b"],
+    [".", "/launch/session"],
+    ["..", "/launch"],
+    ["ws-abc123", "ws-abc123"],
+    ["ws-abc123-2", "ws-abc123-2"],
+    ["ws-project", "/launch/session/ws-project"],
+    ["ws-abc", "/launch/session/ws-abc"],
+    ["/project", "/project"],
+  ])("keeps the CLI target for %s across resync and removal", async (selector, target) => {
+    const other = `0 9 * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/other/project'")}\n`;
+    const custom = `15 2 * * * ws-ckpt checkpoint -w '${selector}' -s nightly\n`;
+    let installed = other + custom + `5 3 * * * ws-ckpt ${legacyArgs.replace("'/ws'", `'${selector}'`)}\n`;
+    mockRunCrontab.mockImplementation(async (_args, opts) => {
+      if (opts?.input !== undefined) installed = opts.input;
+      return { exitCode: 0, stdout: installed, stderr: "" };
+    });
+    expect(await CrontabManager.listInstalled(selector)).toEqual(["5 3 * * *"]);
+    for (let i = 0; i < 2; i++) {
+      expect(await CrontabManager.sync(selector, ["5 4 * * *"])).toBe(true);
+      expect(installed).toContain(`checkpoint -w '${target}' -s`);
+      expect(await CrontabManager.listInstalled(selector)).toEqual(["5 4 * * *"]);
+    }
+    expect(await CrontabManager.remove(selector)).toBe(true);
+    expect(installed).toBe(other + custom);
+  });
+
+  it.each(["", "   ", "\u0085", " \u0085 "])("rejects blank workspace %j before resolving it", async (selector) => {
+    const diagnostics: CronSyncDiagnostics = {
+      lockError: { kind: "timeout", lockPath: "/previous", message: "previous timeout" },
+    };
+    expect(await CrontabManager.sync(selector, ["5 4 * * *"], { diagnostics })).toBe(false);
+    expect(diagnostics.lockError).toBeUndefined();
+    expect(mockMkdirSync).not.toHaveBeenCalled();
+    expect(realpathSync.native).not.toHaveBeenCalled();
+    expect(mockRunCrontab).not.toHaveBeenCalled();
+  });
+
+  it.each(["/bad\nname", "/bad\\%name", ""])("leaves the table untouched for unusable cwd %j", async (dir) => {
+    vi.mocked(realpathSync.native).mockImplementation(() => {
+      if (!dir) throw new Error("cwd unavailable");
+      return Buffer.from(dir);
+    });
+    expect(await CrontabManager.sync("./project", ["5 4 * * *"])).toBe(false);
+    expect(mockRunCrontab).not.toHaveBeenCalled();
+  });
+
   it("replaces old entries and adds new", async () => {
     mockRunCrontab
       .mockResolvedValueOnce({ exitCode: 0, stdout: `0 * * * * ws-ckpt ${legacyArgs}\n# comment\n`, stderr: "" })
@@ -641,5 +824,315 @@ describe("withLock recovery", () => {
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     await expect(CrontabManager.syncWithRetry("/ws", [])).resolves.toBe(true);
     expect(mockRmdirSync).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the coordinated per-user lockdir path with 0o700 mode so legacy lock files never block sync", async () => {
+    const uid = typeof process.getuid === "function" ? process.getuid() : "user";
+    expect(LOCK_DIR).toMatch(new RegExp(`ws-ckpt-cron-${uid}\\.lockdir$`));
+    expect(LOCK_DIR).not.toMatch(/ws-ckpt-cron\.lock$/);
+
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    expect(await CrontabManager.sync("/ws", [])).toBe(true);
+    expect(mockMkdirSync).toHaveBeenCalledWith(LOCK_DIR, { mode: 0o700 });
+    expect(mockRmdirSync).toHaveBeenCalledWith(LOCK_DIR);
+  });
+});
+
+describe("withLock failure diagnostics", () => {
+  it("timeout logs and reports exact lockdir path and rmdir recovery without evicting foreign lock", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+      const diagnostics: CronSyncDiagnostics = {};
+      const pending = CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics });
+      await vi.advanceTimersByTimeAsync(5100);
+
+      expect(await pending).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(mockRmdirSync).not.toHaveBeenCalled();
+
+      expect(diagnostics.lockError).toBeDefined();
+      expect(diagnostics.lockError?.kind).toBe("timeout");
+      expect(diagnostics.lockError?.lockPath).toBe(LOCK_DIR);
+      expect(diagnostics.lockError?.osError).toBeUndefined();
+      expect(diagnostics.lockError?.message).toContain("Timed out acquiring cron lock directory");
+      expect(diagnostics.lockError?.message).toContain(LOCK_DIR);
+      expect(diagnostics.lockError?.message).toContain("Confirm no live holder process is running");
+      expect(diagnostics.lockError?.message).toContain(`\`rmdir ${LOCK_DIR}\``);
+      expect(diagnostics.lockError?.message).not.toContain("crontab -e");
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toContain(LOCK_DIR);
+      expect(warnSpy.mock.calls[0][0]).toContain(`\`rmdir ${LOCK_DIR}\``);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("non-directory lock path reports rm recovery instead of rmdir", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      mockLstatSync.mockReturnValue({
+        isDirectory: () => false,
+        isSymbolicLink: () => false,
+        isFile: () => true,
+      } as ReturnType<typeof statSync>);
+      mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+      const diagnostics: CronSyncDiagnostics = {};
+      const pending = CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics });
+      await vi.advanceTimersByTimeAsync(5100);
+
+      expect(await pending).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(diagnostics.lockError?.kind).toBe("timeout");
+      expect(diagnostics.lockError?.message).toContain("regular file");
+      expect(diagnostics.lockError?.message).toContain("not a directory");
+      expect(diagnostics.lockError?.message).toContain(`\`rm ${LOCK_DIR}\``);
+      expect(diagnostics.lockError?.message).not.toContain(`\`rmdir`);
+      expect(warnSpy.mock.calls[0][0]).toContain(`\`rm ${LOCK_DIR}\``);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { code: "EACCES", message: "permission denied", expectedDetail: "EACCES: permission denied" },
+    { code: "EROFS", message: "read-only file system", expectedDetail: "EROFS: read-only file system" },
+    { code: "EACCES", message: "EACCES", expectedDetail: "EACCES" },
+    { code: "EPERM", message: "", expectedDetail: "EPERM" },
+  ])(
+    "non-contention OS error ($code / $message) fails immediately with lockdir path, error detail, and recovery step",
+    async ({ code, message, expectedDetail }) => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        mockMkdirSync.mockImplementation(() => {
+          throw Object.assign(new Error(message), { code });
+        });
+        mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+        const diagnostics: CronSyncDiagnostics = {};
+        expect(await CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics })).toBe(false);
+        expect(mockMkdirSync).toHaveBeenCalledTimes(1);
+        expect(mockRmdirSync).not.toHaveBeenCalled();
+        expect(mockRunCrontab).not.toHaveBeenCalled();
+
+        expect(diagnostics.lockError).toBeDefined();
+        expect(diagnostics.lockError?.kind).toBe("os_error");
+        expect(diagnostics.lockError?.lockPath).toBe(LOCK_DIR);
+        expect(diagnostics.lockError?.osError).toBe(expectedDetail);
+        expect(diagnostics.lockError?.message).toContain(
+          `Failed to create cron lock directory ${LOCK_DIR} (${expectedDetail})`,
+        );
+        expect(diagnostics.lockError?.message).toContain(
+          "confirming no live holder process is running",
+        );
+        expect(diagnostics.lockError?.message).toContain(`\`rmdir ${LOCK_DIR}\``);
+        expect(diagnostics.lockError?.message).not.toContain("crontab -e");
+
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy.mock.calls[0][0]).toContain(LOCK_DIR);
+        expect(warnSpy.mock.calls[0][0]).toContain(expectedDetail);
+        expect(warnSpy.mock.calls[0][0]).toContain(`\`rmdir ${LOCK_DIR}\``);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it("syncWithRetry stops early on lock failures but still retries crontab command failures", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Non-contention OS error fails on attempt 1 without retrying 3 times.
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      });
+      const osDiag: CronSyncDiagnostics = {};
+      expect(await CrontabManager.syncWithRetry("/ws", ["0 * * * *"], 3, { diagnostics: osDiag })).toBe(false);
+      expect(mockMkdirSync).toHaveBeenCalledTimes(1);
+      expect(osDiag.lockError?.kind).toBe("os_error");
+
+      // Timeout fails after one wait window instead of burning 3 x 5s.
+      mockMkdirSync.mockReset();
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      const timeoutDiag: CronSyncDiagnostics = {};
+      const pendingTimeout = CrontabManager.syncWithRetry("/ws", ["0 * * * *"], 3, { diagnostics: timeoutDiag });
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(await pendingTimeout).toBe(false);
+      expect(timeoutDiag.lockError?.kind).toBe("timeout");
+      // 1 initial attempt + 100 poll retries (5000ms / 50ms) = 101 calls, not 303.
+      expect(mockMkdirSync).toHaveBeenCalledTimes(101);
+
+      // Crontab failure (lock acquired) still retries all 3 times with no lockError or lock warning.
+      warnSpy.mockClear();
+      mockMkdirSync.mockImplementation(() => undefined);
+      mockRunCrontab.mockResolvedValue({ exitCode: 2, stdout: "", stderr: "crontab failed" });
+      const crontabDiag: CronSyncDiagnostics = {};
+      expect(await CrontabManager.syncWithRetry("/ws", ["0 * * * *"], 3, { diagnostics: crontabDiag })).toBe(false);
+      expect(mockRunCrontab).toHaveBeenCalledTimes(3);
+      expect(crontabDiag.lockError).toBeUndefined();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("migrate surfaces lock timeout diagnostics instead of crontab -e / manual retry advice", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+
+      const pending = CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      // Two operations in migrate (remove old + install new), each fails after one 5s window.
+      await vi.advanceTimersByTimeAsync(10_500);
+      const warnings = await pending;
+
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toContain("Failed to remove cron entries for old workspace /old");
+      expect(warnings[1]).toContain("Failed to install cron entries for /new");
+      for (const warning of warnings) {
+        expect(warning).toContain(LOCK_DIR);
+        expect(warning).toContain("Timed out acquiring cron lock directory");
+        expect(warning).toContain("Confirm no live holder process is running");
+        expect(warning).toContain(`\`rmdir ${LOCK_DIR}\``);
+        expect(warning).not.toContain("crontab -e");
+        expect(warning).not.toContain("manual retry");
+      }
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(mockRmdirSync).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("migrate surfaces non-contention OS error diagnostics", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("read-only file system"), { code: "EROFS" });
+      });
+
+      const warnings = await CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      expect(warnings).toHaveLength(2);
+      for (const warning of warnings) {
+        expect(warning).toContain(LOCK_DIR);
+        expect(warning).toContain("EROFS: read-only file system");
+        expect(warning).toContain(`\`rmdir ${LOCK_DIR}\``);
+        expect(warning).not.toContain("crontab -e");
+        expect(warning).not.toContain("manual retry");
+      }
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("migrate keeps crontab-command warnings distinct from lock diagnostics", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockRunCrontab.mockResolvedValue({ exitCode: 2, stdout: "", stderr: "crontab error" });
+
+      const warnings = await CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toContain("crontab -e");
+      expect(warnings[1]).toContain("manual retry");
+      for (const warning of warnings) {
+        expect(warning).not.toContain(LOCK_DIR);
+        expect(warning).not.toContain("rmdir");
+        expect(warning).not.toContain("cron lock directory");
+      }
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
+
+describe("dedupeCronSchedules and CrontabManager.sync deduplication", () => {
+  it("trims only leading/trailing spaces and tabs without stripping newlines", () => {
+    expect(trimCronPadding("  \t0 * * * *\t  ")).toBe("0 * * * *");
+    expect(trimCronPadding("0 * * * *\n")).toBe("0 * * * *\n");
+    expect(trimCronPadding("\r0 * * * *")).toBe("\r0 * * * *");
+  });
+
+  it("deduplicates schedules by space/tab-trimmed expression while preserving first-seen order", () => {
+    expect(
+      dedupeCronSchedules([
+        "  30 2 * * *  ",
+        "0 * * * *",
+        "\t30 2 * * *\t",
+        "15 4 * * 1-5",
+        "0 * * * *",
+      ]),
+    ).toEqual(["30 2 * * *", "0 * * * *", "15 4 * * 1-5"]);
+  });
+
+  it("CrontabManager.sync emits each normalized schedule once in first-seen order", async () => {
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") {
+        return { exitCode: 1, stdout: "", stderr: "no crontab for user" };
+      }
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const ok = await CrontabManager.sync("/my/ws", [
+      "  0 * * * *  ",
+      "30 2 * * *",
+      "0 * * * *",
+      "\t30 2 * * *\t",
+      "45 5 * * 1-5",
+    ]);
+    expect(ok).toBe(true);
+    const lines = written.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^0 \* \* \* \* /);
+    expect(lines[1]).toMatch(/^30 2 \* \* \* /);
+    expect(lines[2]).toMatch(/^45 5 \* \* 1-5 /);
+  });
+
+  it("CrontabManager.sync replaces existing duplicates and preserves unrelated crontab lines", async () => {
+    const existing = [
+      "# user backup job",
+      "10 3 * * * /usr/local/bin/backup.sh",
+      '0 * * * * /usr/bin/ws-ckpt checkpoint -w \'/my/ws\' -s "cron-$(date +\\%s)" -m "scheduled snapshot" --metadata \'{"auto":true,"type":"cron"}\' >/dev/null 2>&1',
+      '0 * * * * /usr/bin/ws-ckpt checkpoint -w \'/my/ws\' -s "cron-$(date +\\%s)" -m "scheduled snapshot" --metadata \'{"auto":true,"type":"cron"}\' >/dev/null 2>&1',
+    ].join("\n") + "\n";
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") {
+        return { exitCode: 0, stdout: existing, stderr: "" };
+      }
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const ok = await CrontabManager.sync("/my/ws", ["  0 * * * *  ", "0 * * * *"]);
+    expect(ok).toBe(true);
+    const lines = written.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe("# user backup job");
+    expect(lines[1]).toBe("10 3 * * * /usr/local/bin/backup.sh");
+    expect(lines[2]).toMatch(/^0 \* \* \* \* /);
   });
 });

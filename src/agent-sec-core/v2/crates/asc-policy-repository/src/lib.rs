@@ -39,16 +39,25 @@ pub struct BindingStateSnapshot {
 }
 
 impl BindingStateSnapshot {
-    /// Targets that can be withdrawn without admitting or retiring this Binding.
-    pub fn withdrawal_targets(&self) -> impl Iterator<Item = &TargetRef> {
+    /// Process deployment withdraws a superseded file revision independently of
+    /// discovery. Cgroup deployment keeps the last installation until the enforcer
+    /// checks its registration and atomically replaces the expected generation.
+    pub fn withdraw_before_replacement(&self) -> bool {
         let spec = &self.binding.spec;
-        let status = &self.binding.status;
-        let file_apply_failed = status.phase == BindingStatus::ApplyFailed
+        !spec.scope.selector.is_cgroup()
             && spec
                 .policy
                 .deployment
                 .as_ref()
-                .is_some_and(|selection| selection.backend == DeploymentBackend::ActPlane);
+                .is_some_and(|selection| selection.backend == DeploymentBackend::ActPlane)
+    }
+
+    /// Targets that can be withdrawn without admitting or retiring this Binding.
+    pub fn withdrawal_targets(&self) -> impl Iterator<Item = &TargetRef> {
+        let spec = &self.binding.spec;
+        let status = &self.binding.status;
+        let file_apply_failed =
+            status.phase == BindingStatus::ApplyFailed && self.withdraw_before_replacement();
         let error = status.error.as_ref().filter(|_| file_apply_failed);
         let superseded = error.is_some_and(|e| e.code == Failure::FILE_REVISION_SUPERSEDED);
         let queue_rejected = error.is_some_and(Failure::is_queue_rejection);

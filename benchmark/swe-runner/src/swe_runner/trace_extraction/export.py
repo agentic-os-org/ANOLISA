@@ -15,10 +15,17 @@
 """CSV export for trace analysis results."""
 
 import csv
+import os
+import shutil
+import stat
+import tempfile
+from collections.abc import Iterable
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 
-from swe_runner.trace_extraction.analysis import analyze_trace_files
-from swe_runner.trace_extraction.helpers import sanitize_path_component
+from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files
+from swe_runner.trace_extraction.helpers import ExtractionError, _format_metric, _mean, sanitize_path_component
 
 _DETAIL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("用例ID", "instance_id"),
@@ -75,44 +82,168 @@ _METRIC_COLUMNS: tuple[tuple[str, str], ...] = (
     ("文件编辑工具次数", "file_edit_tool_count"),
 )
 
+_MODEL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("模型", "model"),
+    ("用例数", "instance_count"),
+    ("执行次数", "execution_count"),
+    ("总输入Token数", "total_input_tokens"),
+    ("总输出Token数", "total_output_tokens"),
+    ("总Token数", "total_tokens"),
+    ("平均输入Token数", "avg_input_tokens"),
+    ("平均输出Token数", "avg_output_tokens"),
+    ("平均总Token数", "avg_total_tokens"),
+    ("平均执行步骤数", "avg_steps"),
+)
+
 
 def _localized_row(row: dict[str, str | int], columns: tuple[tuple[str, str], ...]) -> dict[str, str | int]:
     return {header: row.get(key, "") for header, key in columns}
+
+
+def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
+    """Reserve existing spellings first, including on case-insensitive filesystems."""
+    stems = {key: sanitize_path_component(key) for key in instance_ids}
+    # Sanitized stems are ASCII. Leave room for the extension on 255-byte filesystems.
+    limit = 255 - len(".csv")
+    names: dict[str, str] = {}
+    used: set[str] = set()
+    for key in sorted(stems, key=lambda k: (k != stems[k], len(stems[k]) > limit, k)):
+        stem = stems[key]
+        # The sanitizer never emits "~", so a suffix cannot claim a plain ID.
+        base = stem[:limit]
+        candidate = base
+        if candidate.casefold() in used:
+            # Inserting another alias must not renumber an existing collision.
+            digest = sha256(key.encode("utf-8")).hexdigest()[:12]
+            suffix = f"~{digest}"
+            candidate = base[: limit - len(suffix)] + suffix
+            number = 1
+            while candidate.casefold() in used:
+                number += 1
+                suffix = f"~{digest}-{number}"
+                candidate = base[: limit - len(suffix)] + suffix
+        used.add(candidate.casefold())
+        names[key] = f"{candidate}.csv"
+    return names
+
+
+def _model_summary_rows(per_trace_rows: list[dict[str, str | int]]) -> list[dict[str, str | int]]:
+    grouped: dict[str, list[dict[str, str | int]]] = {}
+    for row in per_trace_rows:
+        grouped.setdefault(str(row["model"]), []).append(row)
+    summaries: list[dict[str, str | int]] = []
+    for model, rows in sorted(grouped.items()):
+        steps, inputs, outputs, totals = _usage_samples(rows)
+        summaries.append({
+            "model": model,
+            "instance_count": len({row["instance_id"] for row in rows}),
+            "execution_count": len(rows),
+            "total_input_tokens": sum(inputs),
+            "total_output_tokens": sum(outputs),
+            "total_tokens": sum(totals),
+            "avg_input_tokens": _format_metric(_mean(inputs)),
+            "avg_output_tokens": _format_metric(_mean(outputs)),
+            "avg_total_tokens": _format_metric(_mean(totals)),
+            "avg_steps": _format_metric(_mean(steps)),
+        })
+    return summaries
 
 
 def write_trace_analysis_csvs(
     trace_root: str | Path,
     output_dir: str | Path,
     trim_ratio: float = 0.1,
+    trace_files: list[Path] | None = None,
 ) -> tuple[Path, Path]:
     """Write trace summary CSVs plus a separate detailed trace metrics CSV."""
     per_trace_rows, per_instance_rows = analyze_trace_files(
         trace_root,
         trim_ratio=trim_ratio,
+        trace_files=trace_files,
         include_metrics=True,
     )
 
     output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
+    try:
+        output_path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output_path, prefix=".trace-csv-") as temp:
+            staged = Path(temp)
+            _write_csvs(staged, per_trace_rows, per_instance_rows)
+            _publish_csvs(staged, output_path)
+    except (OSError, UnicodeError) as exc:
+        raise ExtractionError(f"Could not export trace CSVs to {output_path}: {exc}") from exc
+    return output_path / "trace_details", output_path / "trace_summary.csv"
 
+
+def _publish_csvs(staged: Path, output: Path) -> None:
+    """Roll back ordinary publication failures, not crashes or concurrent exports."""
+    details = output / "trace_details"
+    metrics = output / "trace_metrics"
+    details.mkdir(exist_ok=True)
+    metrics.mkdir(exist_ok=True)
+    summary = output / "trace_summary.csv"
+    model_summary = output / "trace_model_summary.csv"
+    metrics_csv = metrics / "trace_metrics.csv"
+    # Keep prior files outside the auto-cleaned staging area: if restoration
+    # itself fails, never discard the remaining originals.
+    with ExitStack() as rollback:
+        backup = Path(tempfile.mkdtemp(dir=output, prefix=".trace-csv-backup-"))
+        rollback.callback(backup.rmdir)
+        for folder in (backup / details.name, backup / metrics.name):
+            folder.mkdir()
+            rollback.callback(folder.rmdir)
+
+        prior_details = [path for path in details.iterdir() if path.match("*.csv")]
+        for old in [*prior_details, summary, model_summary, metrics_csv]:
+            try:
+                mode = old.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode) or not os.access(old, os.W_OK):
+                raise OSError(f"Not a writable regular CSV: {old}")
+            relative = old.relative_to(output)
+            replacement = staged / relative
+            if replacement.exists():
+                replacement.chmod(mode & 0o777)
+            saved = backup / relative
+            old.replace(saved)
+            rollback.callback(saved.replace, old)
+
+        for source in [
+            *(staged / details.name).iterdir(),
+            staged / metrics.name / metrics_csv.name,
+            staged / model_summary.name,
+            staged / summary.name,
+        ]:
+            destination = output / source.relative_to(staged)
+            source.replace(destination)
+            rollback.callback(destination.unlink)
+        rollback.pop_all()
+    shutil.rmtree(backup)
+
+
+def _write_csvs(
+    output_path: Path,
+    per_trace_rows: list[dict[str, str | int]],
+    per_instance_rows: list[dict[str, str | int]],
+) -> None:
     detail_dir = output_path / "trace_details"
     detail_dir.mkdir(parents=True, exist_ok=True)
-    for stale_csv in detail_dir.glob("*.csv"):
-        stale_csv.unlink()
 
     grouped_trace_rows: dict[str, list[dict[str, str | int]]] = {}
     for row in per_trace_rows:
         grouped_trace_rows.setdefault(str(row["instance_id"]), []).append(row)
 
+    filenames = _detail_filenames(grouped_trace_rows)
     for instance_id, rows in grouped_trace_rows.items():
-        detail_csv = detail_dir / f"{sanitize_path_component(instance_id)}.csv"
+        detail_csv = detail_dir / filenames[instance_id]
         with open(detail_csv, "w", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(
                 f,
                 fieldnames=[header for header, _ in _DETAIL_COLUMNS],
             )
             writer.writeheader()
-            writer.writerows([_localized_row(row, _DETAIL_COLUMNS) for row in rows])
+            writer.writerows(_localized_row(row, _DETAIL_COLUMNS) for row in rows)
 
     per_instance_csv = output_path / "trace_summary.csv"
     with open(per_instance_csv, "w", encoding="utf-8", newline="") as f:
@@ -121,7 +252,7 @@ def write_trace_analysis_csvs(
             fieldnames=[header for header, _ in _SUMMARY_COLUMNS],
         )
         writer.writeheader()
-        writer.writerows([_localized_row(row, _SUMMARY_COLUMNS) for row in per_instance_rows])
+        writer.writerows(_localized_row(row, _SUMMARY_COLUMNS) for row in per_instance_rows)
 
     trace_metrics_dir = output_path / "trace_metrics"
     trace_metrics_dir.mkdir(parents=True, exist_ok=True)
@@ -132,6 +263,10 @@ def write_trace_analysis_csvs(
             fieldnames=[header for header, _ in _METRIC_COLUMNS],
         )
         writer.writeheader()
-        writer.writerows([_localized_row(row, _METRIC_COLUMNS) for row in per_trace_rows])
+        writer.writerows(_localized_row(row, _METRIC_COLUMNS) for row in per_trace_rows)
 
-    return detail_dir, per_instance_csv
+
+    with open(output_path / "trace_model_summary.csv", "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=[header for header, _ in _MODEL_COLUMNS])
+        writer.writeheader()
+        writer.writerows(_localized_row(row, _MODEL_COLUMNS) for row in _model_summary_rows(per_trace_rows))

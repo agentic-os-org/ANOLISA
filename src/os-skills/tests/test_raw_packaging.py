@@ -38,6 +38,107 @@ class RawPackagingTests(unittest.TestCase):
             text=True,
         )
 
+    def assert_payload_and_sbom(
+        self, archive: Path, expected_payload: dict[str, bytes], version: str, arch: str
+    ) -> None:
+        manifest_path = ".anolisa/component.toml"
+        expected_names = [*expected_payload, manifest_path]
+        with tarfile.open(archive) as package:
+            members = [member for member in package.getmembers() if member.isfile()]
+            names = [member.name.removeprefix("./") for member in members]
+            # Check multiplicity before a dictionary could hide duplicate members.
+            self.assertCountEqual(
+                names, expected_names, "archive regular-file inventory"
+            )
+            contents = {
+                name: package.extractfile(member).read()
+                for name, member in zip(names, members)
+            }
+        for name, expected in expected_payload.items():
+            self.assertEqual(contents[name], expected, f"payload bytes: {name}")
+
+        contract = tomllib.loads(contents[manifest_path].decode())
+        self.assertEqual(contract["component"]["name"], "os-skills")
+        self.assertEqual(contract["component"]["version"], version)
+        self.assertIn("linux", contract["component"]["platform"]["os"])
+        self.assertIn(arch, contract["component"]["platform"]["arch"])
+        self.assertCountEqual(contract["install"]["modes"], ["user", "system"])
+        destinations = {
+            (entry["source"], entry["target"])
+            for entry in contract["component"]["layout"]["files"]
+        }
+        self.assertIn(
+            (manifest_path, "{datadir}/components/os-skills/component.toml"),
+            destinations,
+        )
+        self.assertIn(("share/anolisa/skills/", "{datadir}/skills"), destinations)
+
+        sbom = json.loads(archive.with_name(f"{archive.name}.cdx.json").read_text())
+        records = sbom["components"]
+        self.assertCountEqual(
+            [record["name"] for record in records],
+            expected_names,
+            "SBOM file inventory",
+        )
+        references = [record["bom-ref"] for record in records]
+        self.assertEqual(len(references), len(set(references)), "SBOM references")
+        for record in records:
+            self.assertEqual(record["type"], "file")
+            hashes = [
+                entry["content"]
+                for entry in record["hashes"]
+                if entry["alg"] == "SHA-256"
+            ]
+            expected_hash = hashlib.sha256(contents[record["name"]]).hexdigest()
+            self.assertEqual(hashes, [expected_hash], f"SBOM SHA-256: {record['name']}")
+
+    def test_fixture_payload_and_sbom_fidelity(self) -> None:
+        fixture = {
+            "ai/example/SKILL.md": b"# Example skill\nFixed packaging fixture.\n",
+            "ai/example/references/notes.txt": b"first line\r\nsecond line\n",
+            "ai/example/assets/sample.bin": b"\x00\xff\x80\x01binary\x00\r\n",
+            "others/second/SKILL.md": b"# Second skill\nDistinct fixture bytes.\n",
+        }
+        expected_payload = {
+            "share/anolisa/skills/example/SKILL.md": fixture["ai/example/SKILL.md"],
+            "share/anolisa/skills/example/references/notes.txt": fixture[
+                "ai/example/references/notes.txt"
+            ],
+            "share/anolisa/skills/example/assets/sample.bin": fixture[
+                "ai/example/assets/sample.bin"
+            ],
+            "share/anolisa/skills/second/SKILL.md": fixture["others/second/SKILL.md"],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            contract = (ROOT / "component.toml").read_bytes()
+            (source / "component.toml").write_bytes(contract)
+            version = tomllib.loads(contract.decode())["component"]["version"]
+            for name, data in fixture.items():
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            # The package now includes only paths admitted by the release catalog.
+            catalog = source / "packaging" / "released-skills.txt"
+            catalog.parent.mkdir()
+            catalog.write_text("ai/example\nothers/second\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            subprocess.run(
+                ["git", "-C", str(source), "add", "component.toml", "packaging", *fixture],
+                check=True,
+            )
+            for arch in ("x86_64", "aarch64"):
+                with self.subTest(arch=arch):
+                    output = root / arch
+                    result = self.build(source, output, arch)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    archive = output / f"os-skills-{version}-linux-{arch}.tar.gz"
+                    self.assert_payload_and_sbom(
+                        archive, expected_payload, version, arch
+                    )
+
     def test_real_payload_and_reproducibility(self):
         version = tomllib.loads((ROOT / "component.toml").read_text())["component"]["version"]
         tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "."], cwd=ROOT)

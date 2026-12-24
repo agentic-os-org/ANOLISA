@@ -121,8 +121,8 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 
 ## What The Script Does
 
-- Checks Node.js/npm and installs them with `dnf`/`yum` when needed.
-- Runs dependency precheck before installing or writing config.
+- Checks for Node.js 22 or later and npm. Installs missing dependencies with `dnf`, `yum`, or `apt-get`. On Debian and Ubuntu, it requests only `npm` if Node.js already meets the version requirement.
+- Runs dependency precheck before installing or writing config. Configuration-only runs skip local command and installation privilege checks.
 - Runs a model endpoint pre-flight check before writing config or starting Gateway. It uses the official Alibaba Cloud OpenClaw `anthropic-messages` shape and validates the resolved API key, Base URL, and model ID. Pass `--skip-preflight` only when the endpoint is temporarily unreachable and the user accepts deferring validation to Gateway startup.
 - With `--dry-run`, still resolves config and runs the model pre-flight check, but skips local install/config/gateway changes. Combine with `--skip-preflight` only for an offline local-flow preview.
 - With `--precheck-only`, checks only local dependencies and prints the API key source; it does not require or validate an API key.
@@ -130,12 +130,19 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - With `--skip-install-openclaw`, an existing OpenClaw CLI is required for Gateway startup or `--install-dingtalk-plugin`. If it is missing, dependency precheck stops before model pre-flight or configuration changes. Configuration-only runs (`--skip-gateway` without `--install-dingtalk-plugin`) and `--dry-run` previews do not require the CLI.
 - Uses npm registry `https://registry.npmmirror.com` by default; override with `--npm-registry`.
 - Writes only OpenClaw schema-supported config fields.
-- Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`.
+- Rejects a non-regular config path (FIFO, directory, device) with an explicit error instead of blocking on read.
+- Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.
+- Serializes config merges between local installer processes. If the script reports `OpenClaw config busy`, wait for the other installer to finish before retrying the same command. The busy attempt leaves the config and its backup untouched.
+- Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`; an empty, whitespace-only, or control-character `--provider-api` value is rejected before any config is written instead of silently disabling the model pre-flight check.
+- `--dingtalk-dm-policy`, `--dingtalk-group-policy` and `--dingtalk-message-type` are written to `channels.dingtalk` only after trimming and rejecting empty, whitespace-only or control-character values, so an unset policy cannot silently disable the channel's routing.
+- The wrapper prints `missing value for --apikey` or `missing value for --provider` when that option is last or empty, instead of a bash parameter-expansion diagnostic.
+- The wrapper's `--provider` aliases are trimmed of ASCII and Unicode whitespace together (the Unicode list matches Python `str.isspace()`, including U+001C-U+001F and excluding U+180E), so padding mixed across both, e.g. U+00A0 followed by a space, still maps to its plan in any locale (`LC_ALL=C` included) instead of falling through to `--provider-id`; a whitespace-only value fails with `missing value for --provider`.
+- Hardens its own output against non-UTF-8 terminal encodings (`PYTHONIOENCODING=ascii`, or `LC_ALL=C` without `PYTHONUTF8`): progress output and the resolved config path degrade to backslash escapes instead of an uncaught `UnicodeEncodeError` after the config was already written.
 - Sets `gateway.mode = local`, `gateway.bind = loopback`, and `gateway.auth.mode = none` for local single-machine setup.
 - Starts OpenClaw through `openclaw gateway install` and `openclaw gateway restart` unless `--skip-gateway` is passed.
 - Runs every `openclaw` child command it launches (plugin installs, `doctor --fix`, `gateway stop`/`install`/`restart`/`status --deep`, and the `agent` write-scope smoke test) with `OPENCLAW_CONFIG_PATH` set to the resolved `--config` path, so those commands act on the configuration the script just wrote instead of the default config or an override inherited from the environment.
-- After the Gateway port is listening, runs a bounded local message smoke test to verify the local operator device has `operator.write`. If stale read-only local operator device state exists, the script clears it and retries the message smoke test.
-- If the gateway port is occupied by OpenClaw, it clears that stale listener. If the port is occupied by another process, it stops and prints the process details for the user to decide.
+- After the Gateway port is listening, runs a bounded local message smoke test to verify the local operator device has `operator.write`. If stale read-only or unreadable/unserializable local operator device or pairing state exists (including malformed UTF-8, lone surrogates, oversized JSON integers, or deeply nested JSON), the script backs up or skips the broken cache cleanly and retries the message smoke test.
+- If the gateway port is occupied by OpenClaw, it clears that stale listener. If the port is occupied by another process, it stops and prints the process details for the user to decide. Gateway port/process inspection (`fuser`, `lsof`, `ps`) and fallback log-tail diagnostics degrade cleanly on non-ENOENT `OSError` failures such as permission or exec errors.
 - **Auto-installs the tokenless OpenClaw plugin** after OpenClaw is installed, for token usage tracking and response compression. Pass `--skip-tokenless` to opt out.
 - Prints first-run BOOTSTRAP guidance by default. Tell the user `openclaw onboard --skip-bootstrap` keeps the first real task from being interrupted by OpenClaw's introductory `BOOTSTRAP.md` flow, and that they can still adjust `IDENTITY.md`, `USER.md`, and `SOUL.md` later under the OpenClaw workspace.
 

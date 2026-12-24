@@ -58,6 +58,7 @@ fn canonical_cache_model(
             Some(name) => crate::models::canonical_l2_model(name)
                 .map(Some)
                 .ok_or_else(|| {
+                    let name = name.escape_debug();
                     ScannerError::Config(format!("unsupported L2 classifier model: {name}"))
                 }),
         },
@@ -186,7 +187,7 @@ impl CapabilityWarmup for PromptScanWarmup {
 /// `multi_turn` runs the L4 conversation-triple pipeline; it accepts the same
 /// request shape, with `history`/`assistantResponse` carrying the triple.
 fn parse_mode(literal: &str) -> Option<ScanMode> {
-    match literal {
+    match literal.to_ascii_lowercase().as_str() {
         "fast" => Some(ScanMode::Fast),
         "standard" => Some(ScanMode::Standard),
         "strict" => Some(ScanMode::Strict),
@@ -243,7 +244,16 @@ fn error_scan_value(message: &str) -> Value {
 impl CapabilityExecutor for PromptScanExecutor {
     type Request = PromptScanRequest;
 
-    fn execute(&self, _: &ExecutionControl, request: &PromptScanRequest) -> ActionOutcome {
+    fn execute(&self, control: &ExecutionControl, request: &PromptScanRequest) -> ActionOutcome {
+        if control.cancelled {
+            return error_outcome("scan_cancelled", "scan cancelled".to_owned());
+        }
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         let mode_literal = request.mode.as_deref().unwrap_or("standard");
         let Some(mode) = parse_mode(mode_literal) else {
             return error_outcome(
@@ -271,6 +281,12 @@ impl CapabilityExecutor for PromptScanExecutor {
                 return error_outcome(error_type, format!("prompt scanner unavailable: {error}"));
             }
         };
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         if mode == ScanMode::MultiTurn {
             // A malformed turn degrades to the UNKNOWN role inside `Turn`'s
             // tolerant serde decode, so history decoding cannot fail here.
@@ -372,7 +388,7 @@ mod tests {
 
     fn control() -> ExecutionControl {
         ExecutionControl {
-            deadline: std::time::Instant::now(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
             cancelled: false,
         }
     }
@@ -401,6 +417,42 @@ mod tests {
 
     fn execute(executor: &PromptScanExecutor, request: &PromptScanRequest) -> ActionOutcome {
         executor.execute(&control(), request)
+    }
+
+    #[test]
+    fn stopped_scan_skips_backend() {
+        let provider = Arc::new(ModeRecordingProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
+        let request = request("hello", Some("fast"), None);
+        let now = std::time::Instant::now();
+        for (cancelled, deadline, kind, message) in [
+            (
+                true,
+                now + std::time::Duration::from_secs(30),
+                "scan_cancelled",
+                "scan cancelled",
+            ),
+            (
+                false,
+                now,
+                "scan_deadline_exceeded",
+                "scan deadline exceeded",
+            ),
+        ] {
+            let result = executor.execute(
+                &ExecutionControl {
+                    cancelled,
+                    deadline,
+                },
+                &request,
+            );
+            assert!(!result.success);
+            assert_eq!(result.exit_code, 1);
+            assert_eq!(result.error_type, kind);
+            assert_eq!(result.error.as_deref(), Some(message));
+            assert!(result.data.is_empty());
+        }
+        assert!(provider.requested.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -451,6 +503,50 @@ mod tests {
     }
 
     #[test]
+    fn mode_names_are_case_insensitive_for_scan_and_warmup() {
+        for (literal, expected) in [
+            ("fast", ScanMode::Fast),
+            ("FAST", ScanMode::Fast),
+            ("Fast", ScanMode::Fast),
+            ("standard", ScanMode::Standard),
+            ("STANDARD", ScanMode::Standard),
+            ("StAnDaRd", ScanMode::Standard),
+            ("strict", ScanMode::Strict),
+            ("STRICT", ScanMode::Strict),
+            ("Strict", ScanMode::Strict),
+            ("multi_turn", ScanMode::MultiTurn),
+            ("MULTI_TURN", ScanMode::MultiTurn),
+            ("Multi_Turn", ScanMode::MultiTurn),
+        ] {
+            let provider = Arc::new(ModeRecordingProvider::default());
+            let executor = PromptScanExecutor::new(provider.clone());
+            let outcome = execute(&executor, &request("hello", Some(literal), None));
+            assert!(outcome.success, "{literal}: {:?}", outcome.error);
+            let warmup = PromptScanWarmup::new(provider.clone());
+            let status = warmup.warmup(&PromptScanWarmupRequest {
+                mode: Some(literal.to_owned()),
+                model: None,
+            });
+            assert_eq!(status, WarmupStatus::Ready);
+            assert_eq!(
+                *provider.requested.lock().expect("test mode log lock"),
+                vec![(expected, None), (expected, None)]
+            );
+        }
+        for literal in ["turbo", "FASTEST", ""] {
+            assert_eq!(parse_mode(literal), None);
+            let outcome = execute(&executor(), &request("hello", Some(literal), None));
+            assert_eq!(outcome.error_type, "ErrInvalidMode");
+            let warmup = PromptScanWarmup::new(Arc::new(CachingScannerProvider::default()));
+            let status = warmup.warmup(&PromptScanWarmupRequest {
+                mode: Some(literal.to_owned()),
+                model: None,
+            });
+            assert!(matches!(status, WarmupStatus::InvalidParameter(_)));
+        }
+    }
+
+    #[test]
     fn a_model_override_is_trimmed_and_forwarded() {
         let provider = Arc::new(ModeRecordingProvider::default());
         let executor = PromptScanExecutor::new(provider.clone());
@@ -480,24 +576,27 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_model_is_rejected_as_invalid_model() {
-        struct RejectingModelProvider;
-        impl ScannerProvider for RejectingModelProvider {
-            fn scanner(
-                &self,
-                _mode: ScanMode,
-                _model: Option<&str>,
-            ) -> Result<Arc<PromptScanner>, ScannerError> {
-                Err(ScannerError::Config(
-                    "Unsupported L2 model: \"gpt-4o\"".to_owned(),
-                ))
-            }
-        }
-        let executor = PromptScanExecutor::new(Arc::new(RejectingModelProvider));
+    fn unsupported_model_diagnostics_escape_controls_in_scan_and_warmup() {
+        let provider = Arc::new(CachingScannerProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
         let mut request = request("hello", Some("standard"), None);
-        request.model = Some("gpt-4o".to_owned());
+        request.model = Some("bad\nline\r\x1b[31mred".to_owned());
+        let expected = r"unsupported L2 classifier model: bad\nline\r\u{1b}[31mred";
+
         let outcome = execute(&executor, &request);
         assert_eq!(outcome.error_type, "ErrInvalidModel");
+        assert_eq!(outcome.exit_code, 1);
+        let error = outcome.error.unwrap();
+        assert!(error.ends_with(expected));
+        assert!(!error.chars().any(char::is_control));
+
+        let warmup = PromptScanWarmup::new(provider);
+        let status = warmup.warmup(&PromptScanWarmupRequest {
+            mode: Some("strict".to_owned()),
+            model: request.model,
+        });
+        let diagnostic = format!("invalid scanner configuration: {expected}");
+        assert_eq!(status, WarmupStatus::InvalidParameter(diagnostic));
     }
 
     #[test]

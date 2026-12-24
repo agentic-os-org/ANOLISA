@@ -129,7 +129,7 @@ command is missing from the image (for example no `curl`), the interval is too
 short, or the process listens on `127.0.0.1` while the probe targets the
 container IP from the network namespace.
 
-**Restart loops**: check `.State.ExitCode` and `.State.RestartCount` with
+**Restart loops**: check `.State.ExitCode` and `.RestartCount` with
 `docker inspect`, then read the logs (next section) for the crash reason.
 `ExitCode 137` means OOM kill or `docker kill` - confirm with
 `.State.OOMKilled`.
@@ -235,7 +235,7 @@ Key points:
 | Symptom | Locate with | Action |
 |---------|-------------|--------|
 | Container exits immediately | `docker inspect` `.State.ExitCode` + logs | Fix per exit code; 137 means OOM first |
-| Restart loop | `.State.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
+| Restart loop | `.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
 | Health check never passes | `{{json .State.Health}}` log array | Fix probe command / interval / listen address |
 | Disk full under the docker data-root | `sudo docker info --format '{{.DockerRootDir}}'` + `sudo df -h <data-root>` | Follow the cleanup flow - one category at a time, never `prune -a --volumes` blindly |
 | Container log fills the disk | `DATA_ROOT=$(sudo docker info --format '{{.DockerRootDir}}'); sudo sh -c "du -sh '$DATA_ROOT'/containers/*/*-json.log \| sort -h \| tail"` (the glob must expand inside the privileged shell) | With user confirmation: `sudo truncate -s 0 <file>` - never `rm` (it orphans the fd until the container restarts); log rotation config is a daemon topic (out of scope here) |

@@ -12,14 +12,37 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# Detect default parallel jobs without aborting when nproc is unavailable or invalid.
+detect_parallel_jobs() {
+    local detected=""
+    if command -v nproc &>/dev/null; then
+        if ! detected=$(LC_ALL=C nproc 2>/dev/null); then
+            detected=""
+        fi
+        detected="${detected%$'\r'}"
+    fi
+    if [[ ! "$detected" =~ ^[1-9][0-9]*$ ]] && command -v getconf &>/dev/null; then
+        if ! detected=$(LC_ALL=C getconf _NPROCESSORS_ONLN 2>/dev/null); then
+            detected=""
+        fi
+        detected="${detected%$'\r'}"
+    fi
+    if [[ "$detected" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "$detected"
+    else
+        printf '1\n'
+    fi
+}
+
 # Default options
 BUILD_METHOD="${1:-upstream}"
 KERNEL_VERSION="${2:-latest}"
-PARALLEL_JOBS="${3:-$(nproc)}"
+PARALLEL_JOBS="${3:-$(detect_parallel_jobs)}"
 CONFIG_TYPE="${4:-defconfig}"
 OUTPUT_DIR="/root/rpmbuild"
 WORK_DIR="/root/upstream-kernel"
-LOG_FILE="/tmp/kernel-build.log"
+LOG_FILE="/root/kernel-build.log"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Color output functions
 info() { echo -e "${BLUE}[INFO]${NC} $1"; }
@@ -42,7 +65,19 @@ check_root() {
 detect_system() {
     ARCH=$(uname -m)
     KERNEL_VER=$(uname -r)
-    OS_ID=$(grep -i '^ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"')
+    local os_release_file="${OS_RELEASE_FILE:-/etc/os-release}"
+    OS_ID=""
+    if [ -f "$os_release_file" ] && [ -r "$os_release_file" ]; then
+        OS_ID=$(
+            grep -im1 '^ID=' "$os_release_file" 2>/dev/null \
+                | cut -d'=' -f2- \
+                | tr -d "\"'\r" \
+                || true
+        )
+        OS_ID="${OS_ID#"${OS_ID%%[![:space:]]*}"}"
+        OS_ID="${OS_ID%"${OS_ID##*[![:space:]]}"}"
+    fi
+    OS_ID="${OS_ID:-unknown}"
     
     info "Architecture: $ARCH"
     info "Current Kernel: $KERNEL_VER"
@@ -68,24 +103,51 @@ detect_system() {
     success "System detected: $ARCH ($OS_ID)"
 }
 
+# Validate parallel compilation job count
+validate_parallel_jobs() {
+    local jobs="${1-$PARALLEL_JOBS}"
+    if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+        error "Invalid parallel jobs: '$jobs' (must be a positive integer)"
+        exit 1
+    fi
+}
+
+# Reject unsupported upstream configuration targets before touching build inputs.
+validate_config_type() {
+    local config_type="${1-$CONFIG_TYPE}"
+    case "$config_type" in
+        defconfig|tinyconfig|menuconfig|current) ;;
+        *)
+            error "Unknown config type: $config_type (expected defconfig|tinyconfig|menuconfig|current)" >&2
+            exit 1
+            ;;
+    esac
+}
+
 # Install build dependencies
 install_deps() {
     step "Installing Build Dependencies"
     
-    local deps=(
-        gcc gcc-c++ make binutils
-        flex bison
-        libelf-devel openssl-devel ncurses-devel
-        pahole perl python3 python3-devel
-        git ccache dwarves wget curl kmod
-        rpm-build rpmdevtools yum-utils
-    )
-    
-    info "Installing packages: ${deps[*]}"
-    $SUDO_CMD yum install -y "${deps[@]}" > /dev/null 2>&1 || {
-        warn "Some packages may have failed to install"
-    }
-    
+    # shellcheck source-path=SCRIPTDIR source=packages.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+    local PKG_MGR
+    PKG_MGR=$(detect_package_manager) || exit 1
+    if [ "$PKG_MGR" = apt-get ] && [ "$BUILD_METHOD" = srpm ]; then
+        error "Alinux4 SRPM builds require dnf or yum. Use upstream with apt-get."
+        exit 1
+    fi
+    set_package_lists
+    if [ "$PKG_MGR" != apt-get ]; then
+        COMMON_PACKAGES+=(rpm-build rpmdevtools yum-utils)
+    fi
+
+    info "Installing packages: ${COMMON_PACKAGES[*]}"
+    update_package_index || exit $?
+    if ! install_packages "${COMMON_PACKAGES[@]}"; then
+        error "Failed to install required build dependencies via $PKG_MGR"
+        exit 1
+    fi
+
     success "Dependencies installed"
 }
 
@@ -93,12 +155,10 @@ install_deps() {
 get_latest_kernel() {
     local version
     version=$(
-        curl -sL https://kernel.org/ 2>/dev/null \
+        curl -fsSL https://kernel.org/ 2>/dev/null \
             | grep -o 'linux-[0-9.]*\.tar\.xz' \
-            | head -1 \
-            | sed 's/linux-//;s/\.tar\.xz//' \
-            || true
-    )
+            | sed -n '1{s/linux-//;s/\.tar\.xz//;p;}'
+    ) || version=""
 
     if [ -z "$version" ]; then
         version="6.12.9"  # Fallback version
@@ -111,14 +171,44 @@ get_latest_kernel() {
 }
 
 # Build using SRPM method (Alinux4 official)
+validate_log_file() {
+    if [ -L "$LOG_FILE" ] || { [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; }; then
+        error "Refusing unsafe log file (symlink or non-regular file): $LOG_FILE"
+        exit 1
+    fi
+}
+
+validate_srpm_version() {
+    local kernel_ver="$1"
+    local release="$kernel_ver"
+    case "$release" in
+        *.x86_64|*.aarch64) release="${release%.*}" ;;
+    esac
+    if [[ ! "$kernel_ver" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+        [[ ! "$release" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
+}
+
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
+    validate_log_file
+    validate_parallel_jobs
     
     local kernel_ver="$KERNEL_VERSION"
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
         kernel_ver="$(uname -r)"
     fi
-    local spec_file="$OUTPUT_DIR/SPECS/kernel.spec"
+    validate_srpm_version "$kernel_ver"
+    # uname -r includes the binary architecture, but a source RPM normally
+    # uses just the version and release. Also accept the old cache spelling.
+    local release="$kernel_ver"
+    case "$release" in
+        *.x86_64|*.aarch64) release="${release%.*}" ;;
+    esac
+    local package="kernel-$release"
+    local srpm="$OUTPUT_DIR/SRPMS/$package.src.rpm"
     
     info "Building kernel: $kernel_ver"
     info "Output directory: $OUTPUT_DIR"
@@ -127,18 +217,35 @@ build_srpm() {
     # Create RPM build directory structure
     mkdir -p "$OUTPUT_DIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
     
-    # Download SRPM if not exists
-    if [ ! -f "$OUTPUT_DIR/SRPMS/kernel-${kernel_ver}.src.rpm" ]; then
-        info "Downloading SRPM for $kernel_ver"
-        cd "$OUTPUT_DIR/SRPMS"
-        yumdownloader --source kernel --releasever=4 2>/dev/null || {
-            error "Failed to download SRPM"
-            exit 1
-        }
+    if [ ! -f "$srpm" ] && [ -f "$OUTPUT_DIR/SRPMS/kernel-$kernel_ver.src.rpm" ]; then
+        srpm="$OUTPUT_DIR/SRPMS/kernel-$kernel_ver.src.rpm"
     fi
-    
-    # Install SRPM to extract spec and sources
-    rpm -ivh "$OUTPUT_DIR/SRPMS/"*.src.rpm 2>/dev/null || true
+    if [ ! -f "$srpm" ]; then
+        info "Downloading SRPM for $kernel_ver"
+        if ! (cd "$OUTPUT_DIR/SRPMS" && yumdownloader --source "$package" --releasever=4) ||
+            [ ! -f "$srpm" ]; then
+            error "Failed to download $package.src.rpm"
+            exit 1
+        fi
+    fi
+
+    # A filename alone cannot establish what will replace SPECS/kernel.spec.
+    local identity
+    if ! identity=$(rpm -qp --queryformat '%{NAME}-%{VERSION}-%{RELEASE}:%{SOURCEPACKAGE}' "$srpm") ||
+        [ "$identity" != "$package:1" ]; then
+        error "Expected a source RPM for $package, got $srpm"
+        exit 1
+    fi
+    if ! rpm -qpl "$srpm" | grep -Fx 'kernel.spec' >/dev/null; then
+        error "Cannot find kernel.spec in $srpm"
+        exit 1
+    fi
+    # A custom _specdir can otherwise leave rpmbuild reading an old spec.
+    if ! rpm -ivh --define "_topdir $OUTPUT_DIR" \
+        --define "_specdir $OUTPUT_DIR/SPECS" "$srpm"; then
+        error "Failed to extract $srpm"
+        exit 1
+    fi
     
     # Prepare build
     info "Preparing build environment..."
@@ -153,6 +260,8 @@ build_srpm() {
         set -o pipefail
         rpmbuild -bc kernel.spec \
             --define "_topdir $OUTPUT_DIR" \
+            --define "_smp_build_ncpus $PARALLEL_JOBS" \
+            --define "_smp_mflags -j$PARALLEL_JOBS" \
             --define "with_debug 0" \
             --define "with_doc 0" \
             --define "with_headers 1" \
@@ -168,12 +277,71 @@ build_srpm() {
     wait $build_pid
     
     success "SRPM build completed"
-    info "RPMs location: $OUTPUT_DIR/RPMS/x86_64/"
+    info "RPMs location: $OUTPUT_DIR/RPMS/$ARCH/"
 }
+
+validate_upstream_version() {
+    local kernel_ver="$1"
+    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
+}
+
+# Only publish completed downloads and extractions. A killed job may leave
+# its private staging directory behind, but a retry never reads from it.
+prepare_upstream_source() (
+    local kernel_ver="$1" download_url="$2"
+    local name="linux-$kernel_ver"
+    cd "$WORK_DIR" || exit 1
+    local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
+    local stage
+
+    if [ -s "$tarball" ] && [ -d "$src_dir" ] && [ -r "$src_dir" ] && [ -x "$src_dir" ] \
+       && [ -f "$src_dir/Makefile" ] && [ -r "$src_dir/Makefile" ]; then
+        success "Source directory exists: $src_dir"
+        return 0
+    fi
+
+    stage=$(mktemp -d "$PWD/.$name.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$stage"' EXIT
+    cd "$stage" || exit 1
+
+    if [ ! -s "$tarball" ]; then
+        info "Downloading kernel source..."
+        if ! wget -q "$download_url" || [ ! -s "$name.tar.xz" ]; then
+            error "Failed to download kernel $kernel_ver"
+            exit 1
+        fi
+        mv -T -- "$name.tar.xz" "$tarball" || exit 1
+        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
+    else
+        success "Source tarball exists: $tarball"
+    fi
+
+    if [ -d "$src_dir" ] && { [ ! -r "$src_dir" ] || [ ! -x "$src_dir" ] \
+       || [ ! -f "$src_dir/Makefile" ] || [ ! -r "$src_dir/Makefile" ]; }; then
+        warn "Incomplete source directory: $src_dir; re-extracting"
+        mv -T -- "$src_dir" "$stage/incomplete" || exit 1
+    fi
+
+    if [ ! -d "$src_dir" ]; then
+        info "Extracting source..."
+        if ! tar -xf "$tarball" || [ ! -d "$name" ]; then
+            error "Failed to extract kernel archive: $tarball"
+            exit 1
+        fi
+        mv -T -- "$name" "$src_dir" || exit 1
+        success "Extracted to: $src_dir"
+    fi
+)
 
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
+    validate_config_type
+    validate_log_file
+    validate_parallel_jobs
     
     local kernel_ver
     if [ -z "$KERNEL_VERSION" ] || [ "$KERNEL_VERSION" = "latest" ]; then
@@ -181,15 +349,11 @@ build_upstream() {
     else
         kernel_ver="$KERNEL_VERSION"
     fi
+    validate_upstream_version "$kernel_ver"
     local major_ver="${kernel_ver%%.*}"
-    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
-        error "Invalid kernel version: $kernel_ver"
-        exit 1
-    fi
     local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
-    local tarball="$WORK_DIR/linux-$kernel_ver.tar.xz"
     
     info "Building kernel: $kernel_ver"
     info "Work directory: $WORK_DIR"
@@ -197,34 +361,7 @@ build_upstream() {
     
     # Create work directory
     mkdir -p "$WORK_DIR"
-    cd "$WORK_DIR"
-    
-    # Download kernel source if not exists
-    if [ ! -s "$tarball" ]; then
-        rm -f "$tarball"
-        info "Downloading kernel source..."
-        wget -q "$download_url" || {
-            rm -f "$tarball"
-            error "Failed to download kernel $kernel_ver"
-            exit 1
-        }
-        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
-    else
-        success "Source tarball exists: $tarball"
-    fi
-
-    # Extract if not already extracted
-    if [ ! -d "$src_dir" ]; then
-        info "Extracting source..."
-        if ! tar -xf "$tarball"; then
-            rm -rf "$src_dir"
-            error "Failed to extract kernel archive: $tarball"
-            exit 1
-        fi
-        success "Extracted to: $src_dir"
-    else
-        success "Source directory exists: $src_dir"
-    fi
+    prepare_upstream_source "$kernel_ver" "$download_url" || return 1
     
     cd "$src_dir"
     
@@ -257,8 +394,8 @@ build_upstream() {
             fi
             ;;
         *)
-            warn "Unknown config type: $CONFIG_TYPE, using defconfig"
-            make defconfig 2>&1 | tee -a "$LOG_FILE"
+            error "Unknown config type: $CONFIG_TYPE (expected defconfig|tinyconfig|menuconfig|current)" >&2
+            return 1
             ;;
     esac
     
@@ -292,11 +429,28 @@ build_upstream() {
 install_kernel() {
     step "Installing Kernel"
     
-    local method="$1"
+    local method="${1:-}"
+    validate_log_file
     
     if [ "$method" = "srpm" ]; then
+        local rpm_dir="$OUTPUT_DIR/RPMS/$ARCH"
+        local had_nullglob=0
+        shopt -q nullglob && had_nullglob=1
+        shopt -s nullglob
+        local -a rpms=()
+        local package
+        for package in "$rpm_dir/"kernel-*.rpm; do
+            if [ -f "$package" ]; then
+                rpms+=("$package")
+            fi
+        done
+        [ "$had_nullglob" -eq 1 ] || shopt -u nullglob
+        if [ "${#rpms[@]}" -eq 0 ]; then
+            error "No kernel RPM packages found in $rpm_dir/"
+            exit 1
+        fi
         info "Installing RPM packages..."
-        $SUDO_CMD rpm -ivh "$OUTPUT_DIR/RPMS/x86_64/"kernel-*.rpm 2>&1 | tee -a "$LOG_FILE"
+        $SUDO_CMD rpm -ivh "${rpms[@]}" 2>&1 | tee -a "$LOG_FILE"
         
         info "Updating GRUB2 configuration..."
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
@@ -306,12 +460,17 @@ install_kernel() {
     elif [ "$method" = "upstream" ]; then
         local requested_ver="${2:-latest}"
         local kernel_ver
-        if [ "$requested_ver" = "latest" ] || [ -z "$requested_ver" ]; then
+        if [ -z "$requested_ver" ] || [ "$requested_ver" = "latest" ]; then
             kernel_ver=$(get_latest_kernel)
         else
             kernel_ver="$requested_ver"
         fi
+        validate_upstream_version "$kernel_ver"
         local src_dir="$WORK_DIR/linux-$kernel_ver"
+        if [ ! -d "$src_dir" ]; then
+            error "Kernel source directory not found: $src_dir"
+            exit 1
+        fi
         
         cd "$src_dir"
         
@@ -325,6 +484,10 @@ install_kernel() {
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
         
         success "Upstream kernel installed"
+    else
+        error "Unknown install method: $method"
+        usage
+        exit 1
     fi
     
     info "Reboot to use new kernel: sudo reboot"
@@ -335,8 +498,8 @@ show_status() {
     step "Build Status"
     
     info "SRPM Build Log:"
-    if [ -f "/tmp/kernel-rpmbuild.log" ]; then
-        tail -10 /tmp/kernel-rpmbuild.log
+    if [ -f "$LOG_FILE" ]; then
+        tail -10 "$LOG_FILE"
     else
         warn "SRPM build log not found"
     fi
@@ -351,7 +514,7 @@ show_status() {
     
     echo ""
     info "Running Build Processes:"
-    ps aux | grep -E "make.*kernel|rpmbuild" | grep -v grep | head -5 || warn "No active builds found"
+    ps aux | grep -E "make.*kernel|rpmbuild" | grep -v grep | awk 'NR <= 5' || warn "No active builds found"
 }
 
 # Print usage
@@ -367,7 +530,7 @@ Methods:
 Options:
   method   : srpm | upstream | status (default: upstream)
   version  : Kernel version (default: latest)
-  jobs     : Parallel compilation jobs (default: CPU cores)
+  jobs     : Parallel compilation jobs, positive integer (default: CPU cores)
   config   : Config type: defconfig|tinyconfig|menuconfig|current (default: defconfig)
 
 Examples:
@@ -387,6 +550,17 @@ EOF
 
 # Main execution
 main() {
+    case "$BUILD_METHOD" in
+        help|--help|-h)
+            usage
+            exit 0
+            ;;
+    esac
+
+    if [ "$BUILD_METHOD" = upstream ]; then
+        validate_config_type
+    fi
+
     echo "========================================"
     echo "  Alinux4 Kernel Build Automation"
     echo "========================================"
@@ -397,10 +571,18 @@ main() {
     
     case "$BUILD_METHOD" in
         srpm)
+            validate_parallel_jobs
+            if [ -n "$KERNEL_VERSION" ] && [ "$KERNEL_VERSION" != "latest" ]; then
+                validate_srpm_version "$KERNEL_VERSION"
+            fi
             install_deps
             build_srpm
             ;;
         upstream)
+            validate_parallel_jobs
+            if [ -n "$KERNEL_VERSION" ] && [ "$KERNEL_VERSION" != "latest" ]; then
+                validate_upstream_version "$KERNEL_VERSION"
+            fi
             install_deps
             build_upstream
             ;;
@@ -409,10 +591,6 @@ main() {
             ;;
         status)
             show_status
-            ;;
-        help|--help|-h)
-            usage
-            exit 0
             ;;
         *)
             error "Unknown method: $BUILD_METHOD"

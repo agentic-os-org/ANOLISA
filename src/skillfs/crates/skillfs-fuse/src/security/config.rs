@@ -236,7 +236,7 @@ struct ParsedOsAdapterConfig<'a> {
 
 impl SecurityConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let content = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        let content = skillfs_core::startup_io::read_config(path).map_err(ConfigError::Io)?;
         let cfg: Self = toml::from_str(&content).map_err(ConfigError::Parse)?;
         cfg.validate()?;
         Ok(cfg)
@@ -719,10 +719,10 @@ impl SecurityConfig {
     ///
     /// Returns [`OsAdapterError`] when `target_os` is an unsupported value, the
     /// external rule artifact is missing/unreadable, a configured `rules_path`
-    /// is blank/whitespace, the YAML is malformed, a rule is invalid, the
-    /// resolved target has duplicate/ambiguous patterns, or `target_os = auto`
-    /// cannot map the host distribution. Callers must surface this before
-    /// mounting.
+    /// is blank/whitespace, the YAML is malformed, a rule is invalid, either
+    /// target has duplicate or ambiguous active mappings, or
+    /// `target_os = auto` cannot map the host distribution. Callers must
+    /// surface this before mounting.
     ///
     /// This builder is **fail-closed** — on both a blank `rules_path` and an
     /// invalid `target_os` — independently of [`Self::load`]'s validation, so an

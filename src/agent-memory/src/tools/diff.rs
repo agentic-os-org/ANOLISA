@@ -38,20 +38,8 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
     let rel1 = relative_to_mount(&svc.mount, &r1);
     let rel2 = relative_to_mount(&svc.mount, &r2);
 
-    let body1 = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(&rel1)) {
-        Ok(b) => b,
-        Err(e) => {
-            svc.audit_log(AuditEntry::new(TOOL).path(rel1).error(e.to_string()));
-            return Err(e);
-        }
-    };
-    let body2 = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(&rel2)) {
-        Ok(b) => b,
-        Err(e) => {
-            svc.audit_log(AuditEntry::new(TOOL).path(rel2).error(e.to_string()));
-            return Err(e);
-        }
-    };
+    let body1 = read_diff_input(svc, &rel1)?;
+    let body2 = read_diff_input(svc, &rel2)?;
     let mut options = diffy::DiffOptions::new();
     options
         .set_original_filename(rel1.clone())
@@ -91,4 +79,115 @@ pub fn diff(svc: &MemoryService, path1: &str, path2: &str) -> Result<String> {
     );
 
     Ok(formatted)
+}
+
+fn read_diff_input(svc: &MemoryService, rel: &str) -> Result<String> {
+    let rel_path = Path::new(rel);
+    let meta = match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
+        Ok(m) => m,
+        Err(e) => {
+            svc.audit_log(
+                AuditEntry::new(TOOL)
+                    .path(rel.to_string())
+                    .error(e.to_string()),
+            );
+            return Err(e);
+        }
+    };
+    if !meta.is_file() {
+        let err = MemoryError::InvalidArgument(format!("'{rel}' is not a file"));
+        svc.audit_log(
+            AuditEntry::new(TOOL)
+                .path(rel.to_string())
+                .error(err.to_string()),
+        );
+        return Err(err);
+    }
+
+    let cap = svc.config.memory.max_read_bytes;
+    if meta.len() > cap {
+        let err = MemoryError::InvalidArgument(format!(
+            "file '{rel}' exceeds read limit: {} > {} bytes",
+            meta.len(),
+            cap
+        ));
+        svc.audit_log(
+            AuditEntry::new(TOOL)
+                .path(rel.to_string())
+                .error(err.to_string()),
+        );
+        return Err(err);
+    }
+
+    match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel_path) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            svc.audit_log(
+                AuditEntry::new(TOOL)
+                    .path(rel.to_string())
+                    .error(e.to_string()),
+            );
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(max_read_bytes: u64) -> (tempfile::TempDir, MemoryService) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
+        config.memory.max_read_bytes = max_read_bytes;
+        let svc = MemoryService::new(config).unwrap();
+        (tmp, svc)
+    }
+
+    #[test]
+    fn diff_rejects_file_exceeding_max_read_bytes() {
+        let (_tmp, svc) = setup(16);
+        svc.write("notes/small.md", "hello\n", false).unwrap();
+        svc.write("notes/large.md", &"x".repeat(32), false).unwrap();
+
+        let err1 = diff(&svc, "notes/large.md", "notes/small.md").unwrap_err();
+        assert!(
+            matches!(err1, MemoryError::InvalidArgument(ref msg) if msg.contains("exceeds read limit")),
+            "expected InvalidArgument read limit error for path1, got {err1:?}"
+        );
+
+        let err2 = diff(&svc, "notes/small.md", "notes/large.md").unwrap_err();
+        assert!(
+            matches!(err2, MemoryError::InvalidArgument(ref msg) if msg.contains("exceeds read limit")),
+            "expected InvalidArgument read limit error for path2, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn diff_rejects_directory_as_invalid_argument() {
+        let (_tmp, svc) = setup(1024);
+        svc.write("notes/a.md", "hello\n", false).unwrap();
+
+        let err = diff(&svc, "notes", "notes/a.md").unwrap_err();
+        assert!(
+            matches!(err, MemoryError::InvalidArgument(ref msg) if msg.contains("is not a file")),
+            "expected InvalidArgument for directory input, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn diff_allows_files_within_max_read_bytes() {
+        let (_tmp, svc) = setup(64);
+        svc.write("notes/a.md", "line1\n", false).unwrap();
+        svc.write("notes/b.md", "line2\n", false).unwrap();
+
+        let patch = diff(&svc, "notes/a.md", "notes/b.md").unwrap();
+        assert!(patch.contains("-line1"));
+        assert!(patch.contains("+line2"));
+    }
 }

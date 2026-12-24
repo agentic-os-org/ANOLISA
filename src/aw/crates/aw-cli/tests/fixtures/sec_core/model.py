@@ -1,16 +1,16 @@
 """Deterministic loopback model for stock QwenPaw App tool turns."""
 
+import argparse
 import http.server
 import json
 import os
 from pathlib import Path
-import sys
 import time
 
-from runtime import save
+from runtime import DEFAULT_DEADLINE_SECONDS, save
 
 
-def model_server(case):
+def model_server(case: Path, deadline_seconds: int) -> None:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -117,10 +117,14 @@ def model_server(case):
     with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
         save(case / "model-server.json", {"pid": os.getpid(), "port": server.server_port})
         server.timeout = 0.5
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + deadline_seconds
         while time.monotonic() < deadline:
             server.handle_request()
 
 
 if __name__ == "__main__":
-    model_server(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("case", type=Path)
+    parser.add_argument("--deadline-seconds", type=int, default=DEFAULT_DEADLINE_SECONDS)
+    args = parser.parse_args()
+    model_server(args.case, args.deadline_seconds)

@@ -29,7 +29,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 | --- | --- | --- |
 | `--transport cli\|daemon` | 可选（默认 `cli`） | `daemon` 直连 `--socket`（校验 `SO_PEERCRED` UID 0、`DaemonRequest` 与 `TraceCarrierV1`），不拉起 `agent-sec-cli`；切回 `cli` 即可回退。 |
 | `--socket ABSOLUTE_PATH` | 必填 | 已有 V2 daemon Unix socket 绝对路径。 |
-| `--cli ABSOLUTE_PATH` | `cli`、`check_skill`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill` 与 `sandbox_bash`）。 |
+| `--cli ABSOLUTE_PATH` | `cli`、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
 | `--wait-for-backend` | 可选 | 并行启动阶段在调用预算内等待缺失的 socket 就绪。 |
 
 ## 绑定 Linux 工具会话
@@ -60,12 +60,42 @@ session.start:
 注册表合同（`aw-sec-session-registry/v1alpha2`）：
 - 键由根 `identity.instance.instance_id` 与原生会话 ID 以 `\u0000` 拼接（回调 Scope 不新建行；兼容读取 `v1alpha1` 并在下次写入升级——升级或回滚前排空活跃会话）。
 - 开始返回 `session_bound`（重复相同元数据幂等，元数据冲突或复用已结束 ID 返回 `session_binding_conflict`）；结束返回 `session_ended`。将原生 `session_binding_epoch`（缺省回退 `session_epoch`）记为 `session_epoch`。
-- 开启 `notify_daemon: true` 时调用 V2 daemon `session.bind`（使用 `identity.session.binding_generation`），确认前新槽保持 `pending: true, active: false`（重命名后若回复丢失，用原归属与 epoch 重放同一事件即可对账）。
+- 开启 `notify_daemon: true` 后，Provider 用 `identity.session.binding_generation` 调用 V2 daemon 的 `session.bind`。新槽在确认前保持 `pending: true, active: false`。回复丢失时，即使事件显示 `coverage=checked`，也要核对绑定状态。若事件已关闭，在同一注册下新建 Task，使用原会话 ID、归属和代次重试。复用已关闭的事件会返回 `native_event_closed`。
 - 详见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)与 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
 
 ### 自定义 SDK 工具的线程归属
 
-在宿主机 PID 命名空间内使用已确认的 `availability: required` SDK Task。发送带 `session_id` 和新 `session_epoch` 的 `session.start`（保留至 `session.end`），在工具体采纳 `tool.before` 后通过载体执行实际读写，并保持 Task、会话与 BPF pin 存活直至全部归属子进程退出。
+使用受信任的 Linux 应用和已确认的 `availability: required` SDK Task。
+为 `session_id` 生成新的 `session_epoch`，随 `session.start` 发送并保留至 `session.end`。
+在工具体采纳 `tool.before` 后调用载体。保持 Task、会话和映射可用，直至所有归属子进程退出。
+
+若 [`ProfileSource`](../deployment/native-sdk.md#标记同步工具的执行线程) 已包装获准执行的 `call: "sync"` 工具，
+请将宿主持有的 `TidCarrier` 和派发时的会话代次传给 `probe()`。Python 使用 `thread_carrier` 和
+`session_epoch`，TypeScript 使用 `threadCarrier` 和 `sessionEpoch`。该工具可省略下例中手动调用载体的步骤。
+请让工具返回已完成的结果。原生回退、异步目标和迭代器目标均跳过标记发布。
+
+SDK 写入工作进程可见的进程 ID 和线程 ID。如果消费者比对宿主机 ID，请在宿主机 PID 命名空间中运行应用。
+如需在其他 PID 命名空间中运行，启动器必须为每个进程实例提供独立的全零映射。
+消费者必须按进程实例选择映射，并在工作进程的命名空间内比对 ID。不同工作进程或重启后的进程可能使用相同的 PID。
+
+如果工作进程无法打开 BPF pin，受信任的启动器可以传入可写的 BPF 数组描述符（`fd`）。
+启动器必须确认映射、工作进程和消费者的对应关系。SDK 通过 `/proc/self/fdinfo` 检查[数组布局](../../../../../providers/agent-sec-core/include/tid_session_abi.h)。
+如果无法访问 procfs，SDK 会查询 BPF 对象信息。用户态测试时，两种 SDK 的描述符入口也接受工作进程所有、
+权限为 `0600` 的 16384 字节普通文件。保持文件大小不变。文件测试仅验证发布和清理。
+内核强制执行要求 BPF 消费者加载对应的会话策略。
+
+| 映射来源 | Python | Node.js |
+| --- | --- | --- |
+| 启动器传入的描述符 | `TidCarrier.from_fd(fd, resolver)` | `TidCarrier.fromFd(fd, registryPath)` |
+| BPF pin | `TidCarrier.from_bpf_pin(pin, resolver)` | `TidCarrier.fromBpfPin(pin, registryPath)` |
+| 测试文件 | `TidCarrier.from_mmap_file(file, resolver)` | `TidCarrier.fromMmapFile(file, registryPath)` |
+
+使用绝对路径。将 `resolver` 设为 `SessionSlotResolver(registry_path)`。
+构造期间保持描述符打开。调用方拥有原描述符，可在构造成功或抛出异常后关闭它。
+Node.js 在首次获准调用时打开路径。即使路径或描述符编号被复用，两种 SDK 也会使用原映射，直至调用 `carrier.close()`。
+每次工具调用仍会检查会话绑定。fork 后，请用子进程自己的映射新建载体。
+线程标记生效时关闭载体会报 `tid_carrier_busy`。挂起的 Python 协程可能没有活跃标记。请等待所有工作完成后再关闭载体。可以重复关闭。
+关闭后再次调用会报 `tid_carrier_closed`。
 
 **Python**（`async def` 工具使用 `await carrier.run_tool(...)`，排空后调用 `carrier.close()`）：
 
@@ -78,7 +108,9 @@ carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
 text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
 ```
 
-**Node.js**（安装核心包后在应用目录编译一次可选扩展；若 `node_api.h` 不在 `/usr/include/node`，设置 `NODE_INCLUDE`）：
+让工具返回已完成的结果。若工具返回异步可迭代对象，Python 的 `run_tool` 会抛出 `tid_carrier_unsupported_tool` 错误。
+
+**Node.js**。每次升级 SDK 后，在应用目录编译可选原生扩展。如果 `node_api.h` 不在 `/usr/include/node`，请设置 `NODE_INCLUDE`。
 
 ```bash
 sdk="$(npm root)/@anolisa/aw-sdk/dist"
@@ -97,7 +129,27 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 仅使用同步叶子回调（`spawn()` 在回调内返回子进程并在外部等待；严禁在 `runToolSync` 中返回 Promise 或调用 `fs.promises`）。
 
+#### 在 Node.js 工作线程读取文件
+
+使用[文件读取示例](../../../../../src/aw/sdk/typescript/examples/file-worker.mjs)让调用方保持异步。
+在工作线程内连接 SDK 实例，创建载体，再调用 `await serveFileReads(instance, carrier)`。
+函数返回或抛出错误时，关闭载体和实例。
+
+该实例的会话绑定生效后，由可信宿主发送 `worker.postMessage({ sessionId, sessionEpoch, path })`。
+沿用派发时的代次，指定已获准读取的小型普通文件的绝对路径。
+将应用原有的目录和大小检查保留在同步回调内。
+工作线程在同一线程上完成打开、检查、读取和关闭，按请求顺序返回 `{ bytes }` 或文件错误 `{ error }`。
+收到回复后再发送下一项请求。发送 `null` 停止工作线程。
+
+如果工作线程在回复前报错或退出，将待处理请求标记为失败并停用该线程。
+替换线程需要独立的绑定。
+
 ## 重叠后端与 Agent 启动
+
+使用 `--transport daemon` 时，`scan_tool_output` 在每次扫描首次发送请求前等待缺失的 socket。
+默认情况下，同一次调用中对工具结果的所有扫描共用最多 200 毫秒的等待时间，且受原截止时间限制。
+如果路径无法表示为 Unix socket 地址，Provider 立即返回 `daemon_transport_error`。
+指定 `--wait-for-backend` 后，等待可使用全部剩余预算。
 
 在 `transport.argv` 末尾追加 `--wait-for-backend`，允许 `agent-sec-core` 与 Agent 并行启动，同时保持受保护任务开始前的 AW 就绪要求：
 
@@ -106,7 +158,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - 仅在 `--socket` 尚未出现时等待（共享调用预算；`describe`、`validate_config`、`observe_tool`、配置为 `observe` 的未映射工具、普通 Pi 文本和空 Prompt 均不等待）。
-- `--transport daemon` 下，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）仅在准入前返回 `scan_busy` 时在原预算内重试；`--transport cli` 不重试。
+- 使用 `--transport daemon` 时，只有守护进程返回 `scan_busy`，明确在扫描准入前拒绝请求，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）才会重试。
+  重试沿用原截止时间，跳过 socket 等待。
+  连接失败、响应丢失或执行状态未知时，Provider 不会重发请求。
+  使用 `--transport cli` 时，Provider 不会重试。
 
 ## 外部后台与显式健康诊断
 
@@ -162,7 +217,8 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
-| `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash` |
+| `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
+| `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
 | `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`bash_sandbox` 时可省略） |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 中字符串的 JSON Pointer（`""` 表示根、`/command`、`/items/0`） |
@@ -171,12 +227,36 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 
 | 操作 | 事件 | 结果 |
 | --- | --- | --- |
-| `sandbox_bash` | `tool.before` | 授权后返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
+| `sandbox_bash_approval` | `tool.before` | 须配置 `bash_sandbox_approval: true`；PDP 要求审批时返回 `ask`（命令、目录与权限摘要；超出范围且准入 `block` 时返回 `block`），否则返回空效果以继续链 |
+| `sandbox_bash` | `tool.before` | 默认单步模式：只求值一次并固定一个决定，`allow`/`modify` 返回 `replace_input`，`step_up` 安全失败。配置 `bash_sandbox_approval: true` 时消费 confirm 步骤的一次性批准并返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`；`warn`/`deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk`（使用 `--mode regex`，不执行代码） |
 | `check_skill` | `tool.before`、`input.submit` | `pass` -> `observe/skill_pass`；不可信状态按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`（不访问后端） |
 
-已映射工具缺少输入或非字符串时一律返回 `invalid_tool_input`（即使 `mode: observe` 或 `unmapped_tool: observe`）。CLI stdout 上限 `1 MiB`、stderr 上限 `64 KiB`、调用预算上限 `60 s`。
+已映射工具缺少输入或非字符串时一律返回 `invalid_tool_input`（即使 `mode: observe` 或 `unmapped_tool: observe`）。CLI 调用的 stdout 上限通常为 `1 MiB`，其中 `sandbox prepare-shell` 上限为 `32 KiB`，PII 脱敏上限为 `4 MiB`。stderr 上限为 `64 KiB`，调用预算上限为 `60 s`。
+
+### Bash 审批展示
+
+请同步升级 sec-core Provider、CLI 和 daemon。仅当宿主能在 confirm 和 wrap 两步之间保留同一会话、
+原生调用 ID 和完整工具输入时，才启用两步模式。每次重试必须使用新调用 ID，即使原决定已经过期。
+daemon 会拒绝仍在等待的重复申请。原决定释放后，仅凭输入摘要无法区分两次输入相同的调用。
+即使只修改工具超时参数，恢复也会失败，原决定仍然有效。将 `approval_timeout_ms` 设为小于 300000
+的值并丢弃迟到答复。AW 在审批步骤终止调用后，Provider 不会再收到请求。
+
+处理 [Pi Bash 单次审批](../agents/pi.md#内建-bash-单次审批)时，`onApprovalRequested` 界面须展示
+会话、原生调用 ID、工作目录和未经改写的
+`request.toolCall.rawInputJson`，并同时展示 **`request.reason` 和
+`request.toolCall.requestedPermissions`**。策略处理后的命令可能与原始输入不同。
+审批正文展示最终解析出的可执行文件路径、完整参数列表（含 `argv[0]`）和工作目录（`cwd`），
+以及权限列表无法容纳的文件权限条目。列表最多 32 项，每项最多 512 个字符。
+仅获准进入私有 `cwd` 时，进程无权读取宿主目录本身，只能看到另行授权的宿主子路径。
+
+允许用户选择 `allow_once` 前，须完整展示正文（最多 4096 个字符）和每项权限。
+若界面无法完整展示或收到中止信号，应取消审批。
+
+策略说明可以为空。若 CLI 回包缺少审批正文或网络模式等必要信息，Provider 返回
+`incomplete_shell_approval`，不会发出 `ask`。两步都要配置 `on_error: block`。
+待审批名额上限和到期回收规则见 [Bash 沙箱指南](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
 
 ## 用户提交检查
 

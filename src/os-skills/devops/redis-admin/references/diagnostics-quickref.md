@@ -33,7 +33,7 @@ run `MONITOR`.
 
 | Command | Purpose |
 |---------|---------|
-| `redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len` | Whether the slowlog is on and its capacity (0 = off) |
+| `redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len` | Threshold in microseconds (negative = off, 0 = log every eligible command) and capacity in entries |
 | `redis-cli --raw SLOWLOG GET 10` | Last 10 slow commands with full argument vectors |
 | `redis-cli --raw SLOWLOG LEN` | Entry count (`SLOWLOG RESET` clears evidence - it is a write, confirm first, see checklist) |
 | `CONFIG RESETSTAT` (not runnable as listed - write, see checklist) | Zeroes the `INFO stats`/`commandstats` counters - gated the same way as `SLOWLOG RESET`: capture current values first, then only on explicit confirmation |

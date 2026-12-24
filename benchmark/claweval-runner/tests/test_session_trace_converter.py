@@ -119,7 +119,9 @@ def test_string_content_matches_text_block(tmp_path, role):
         message = {"role": role, "content": content, "toolCallId": "call-1"}
         session.write_text(json.dumps({"type": "message", "message": message}))
         convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
-        events = [json.loads(line) for line in output.read_text().splitlines()]
+        events = [
+            json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()
+        ]
         body = next(e["message"] for e in events if e["type"] == "message")
         return body, events[-1]["final_text"]
 
@@ -403,7 +405,7 @@ class TestTokenConsistency:
         from ce_runner.session_trace_converter import convert_session_to_trace
 
         session_file = tmp_path / "session.jsonl"
-        session_file.write_text("".join(lines))
+        session_file.write_text("".join(lines), encoding="utf-8")
         task_yaml = tmp_path / "task.yaml"
         task_yaml.write_text("task_id: T001\nservices: []\ntools: []\n")
         task = load_task_yaml(str(task_yaml))
@@ -448,6 +450,13 @@ class TestTokenConsistency:
         assert trace_end["input_tokens"] == in_sum
         assert trace_end["output_tokens"] == out_sum
         assert trace_end["total_tokens"] == in_sum + out_sum
+
+    def test_first_assistant_usage_after_bom(self, tmp_path):
+        ts = "2024-01-15T10:00:00.000Z"
+        events = self._run(tmp_path, ["\ufeff" + self._assistant_msg(ts, 13, 7)])
+        end = events[-1]
+        assert end["final_text"] == f"reply@{ts}"
+        assert (end["model_input_tokens"], end["model_output_tokens"]) == (13, 7)
 
     def test_zero_token_session(self, tmp_path):
         """A session with no assistant turns yields zero totals (and no NaN)."""
@@ -573,6 +582,43 @@ class TestMcporterDispatchStatus:
 
         assert self._virtual_dispatch(events)["response_status"] == 500
 
+    def test_error_text_in_json_field_stays_200(self, tmp_path: Path) -> None:
+        events = self._convert(tmp_path, '{\n  "subject": "Error: nightly build"\n}')
+
+        assert self._virtual_dispatch(events)["response_status"] == 200
+
+    @pytest.mark.parametrize("sep", ["\u0085", "\u2028", "\u2029"])
+    def test_unicode_separator_in_json_stays_200(
+        self, tmp_path: Path, sep: str
+    ) -> None:
+        payload = {"subject": "Job" + sep + "Error: nightly build"}
+        body = json.dumps(payload, ensure_ascii=False)
+        assert sep in body
+        assert json.loads(body) == payload
+        events = self._convert(tmp_path, body)
+        statuses = {
+            e["tool_name"]: e["response_status"]
+            for e in events
+            if e["type"] == "tool_dispatch"
+        }
+        assert statuses == {"exec": 200, "search": 200}
+
+    @pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"])
+    def test_indented_diagnostic_reports_500(self, tmp_path: Path, sep: str) -> None:
+        events = self._convert(tmp_path, "progress" + sep + "  Error: unknown tool")
+        assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_explicit_tool_error_still_reports_500(self, tmp_path: Path) -> None:
+        events = self._convert(tmp_path, "Request failed", is_error=True)
+
+        assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_validation_error_stays_422(self, tmp_path: Path) -> None:
+        body = '{"detail":[{"type":"missing","loc":["body"],"msg":"Field required"}]}'
+        events = self._convert(tmp_path, body)
+
+        assert self._virtual_dispatch(events)["response_status"] == 422
+
 
 class TestAuditSnapshotUrls:
     """Verify audit_snapshot URLs stay isolated per service and honor port offsets."""
@@ -631,54 +677,55 @@ class TestAuditSnapshotUrls:
             "calendar": "http://localhost:9102/calendar/audit",
         }
 
-    def test_audit_snapshot_applies_mock_port_offset(self, tmp_path):
-        """Both preloaded and live-fetched audit_snapshot events record offset ports."""
+    @pytest.mark.parametrize("preloaded", [False, True], ids=["live", "saved"])
+    @pytest.mark.parametrize(
+        ("service_url", "worker_url", "trust_env"),
+        [
+            ("http://localhost:9101", "http://localhost:9151", False),
+            ("http://127.0.0.1:9101", "http://127.0.0.1:9151", False),
+            ("http://[::1]:9101", "http://[::1]:9151", False),
+            ("http://LOCALHOST:9101", "http://LOCALHOST:9151", False),
+            ("http://example.org/localhost:9101", "http://example.org/localhost:9101", True),
+        ],
+    )
+    def test_audit_snapshot_applies_mock_port_offset(
+        self, tmp_path, service_url, worker_url, trust_env, preloaded
+    ):
+        """Fetch and record the same worker's audit URL without refetching saved data."""
         from ce_runner.session_trace_converter import convert_session_to_trace
 
         session_file = self._write_minimal_session(tmp_path)
         task = {
             "task_id": "T011",
             "services": [
-                {"name": "gmail", "reset_endpoint": "http://localhost:9101/gmail/reset"},
+                {"name": "gmail", "reset_endpoint": f"{service_url}/gmail/reset"},
             ],
             "tools": [],
         }
-
-        preloaded_out = tmp_path / "preloaded.jsonl"
-        convert_session_to_trace(
-            str(session_file),
-            task,
-            str(preloaded_out),
-            mock_port_offset=50,
-            preloaded_audit_data={"gmail": {"messages": []}},
-        )
-        preloaded_snapshots = [
-            json.loads(line)
-            for line in preloaded_out.read_text(encoding="utf-8").splitlines()
-            if line.strip() and json.loads(line).get("type") == "audit_snapshot"
-        ]
-        assert len(preloaded_snapshots) == 1
-        assert preloaded_snapshots[0]["audit_url"] == "http://localhost:9151/gmail/audit"
-
-        live_out = tmp_path / "live.jsonl"
-        resp = MagicMock()
-        resp.raise_for_status.return_value = None
-        resp.json.return_value = {"messages": ["m1"]}
-        with patch("ce_runner.session_trace_converter.httpx.get", return_value=resp) as mock_get:
+        audit_url = f"{worker_url}/gmail/audit"
+        output = tmp_path / "trace.jsonl"
+        saved = {"gmail": {"messages": ["saved"]}}
+        live = {"messages": ["live"]}
+        with patch("ce_runner.session_trace_converter.httpx.get") as mock_get:
+            mock_get.return_value.json.return_value = live
             convert_session_to_trace(
                 str(session_file),
                 task,
-                str(live_out),
+                str(output),
                 mock_port_offset=50,
+                preloaded_audit_data=saved if preloaded else None,
             )
-        mock_get.assert_called_once_with("http://localhost:9151/gmail/audit", timeout=10)
-        live_snapshots = [
-            json.loads(line)
-            for line in live_out.read_text(encoding="utf-8").splitlines()
-            if line.strip() and json.loads(line).get("type") == "audit_snapshot"
-        ]
-        assert len(live_snapshots) == 1
-        assert live_snapshots[0]["audit_url"] == "http://localhost:9151/gmail/audit"
+        if preloaded:
+            mock_get.assert_not_called()
+        else:
+            mock_get.assert_called_once_with(
+                audit_url, timeout=10, trust_env=trust_env
+            )
+
+        events = map(json.loads, output.read_text(encoding="utf-8").splitlines())
+        (snapshot,) = [event for event in events if event["type"] == "audit_snapshot"]
+        assert snapshot["audit_url"] == audit_url
+        assert snapshot["audit_data"] == (saved["gmail"] if preloaded else live)
 
     def test_nameless_service_entry_does_not_crash_audit_resolution(self, tmp_path):
         """Service entries missing 'name' are skipped without raising KeyError."""
@@ -700,7 +747,9 @@ class TestAuditSnapshotUrls:
         with patch("ce_runner.session_trace_converter.httpx.get", return_value=resp) as mock_get:
             convert_session_to_trace(str(session_file), task, str(output_file))
 
-        mock_get.assert_called_once_with("http://localhost:9101/gmail/audit", timeout=10)
+        mock_get.assert_called_once_with(
+            "http://localhost:9101/gmail/audit", timeout=10, trust_env=False
+        )
         snapshots = [
             json.loads(line)
             for line in output_file.read_text(encoding="utf-8").splitlines()
@@ -776,3 +825,146 @@ def test_trace_retains_sub_microsecond_ordering_precision_and_true_ties(tmp_path
     texts = [e["message"]["content"][0]["text"] for e in events if e["type"] == "message"]
     assert events[0]["timestamp"] == "2026-01-01T00:00:00.1234561+00:00"
     assert texts == ["earlier", "tie-first", "tie-second", "later"]
+    assert events[-1]["final_text"] == "later"
+
+
+def test_tool_result_does_not_finish_an_assistant_turn(tmp_path: Path) -> None:
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+
+    def row(second: int, role: str, **fields: object) -> str:
+        return json.dumps(
+            {
+                "type": "message",
+                "timestamp": f"2026-01-01T00:00:0{second}Z",
+                "message": {"role": role, **fields},
+            }
+        )
+
+    draft = row(
+        1,
+        "assistant",
+        content=[
+            {"type": "text", "text": "draft report"},
+            {"type": "toolCall", "id": "last", "name": "read", "arguments": {}},
+        ],
+        stopReason="toolUse",
+    )
+    result = row(2, "toolResult", toolCallId="last", content="last email")
+    answer = row(3, "assistant", content="final report", stopReason="stop")
+
+    def convert(*events: str) -> None:
+        session.write_text("\n".join(events), encoding="utf-8")
+        convert_session_to_trace(str(session), {"task_id": "T093"}, str(trace))
+
+    convert(answer, draft, result)
+    saved = trace.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "final report"
+    for rows in [(draft,), (draft, result)]:
+        with pytest.raises(ValueError, match="toolUse"):
+            convert(*rows)
+        assert trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(("reason", "text"), [("aborted", ""), ("error", "partial")])
+def test_terminal_assistant_failure_stops_conversion_but_allows_retries(
+    tmp_path, reason, text
+):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+
+    def reply(stamp, content, stop):
+        return json.dumps(
+            {
+                "type": "message",
+                "timestamp": stamp,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "stopReason": stop,
+                },
+            }
+        )
+
+    def convert(*lines):
+        session.write_text("\n".join(lines))
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+
+    previous = reply("2026-01-01T00:00:00Z", "previous", "stop")
+    failed = reply("2026-01-01T08:00:01+08:00", text, reason)
+    retry = reply("2026-01-01T00:00:02Z", "recovered", "stop")
+    convert(retry, failed)
+    saved = output.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "recovered"
+
+    tie = reply("2026-01-01T00:00:01Z", "same instant", "stop")
+    for rows in ((failed, previous), (tie, failed)):
+        with pytest.raises(ValueError, match=reason):
+            convert(*rows)
+        assert output.read_bytes() == saved
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["last", "middle"])
+def test_incomplete_session_object_preserves_trace(tmp_path, later):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    draft = '{"type":"message","message":{"role":"assistant","content":"draft"}}'
+    final = draft.replace("draft", "final")
+    prefix = f"diagnostic\n{draft}\n\n  "
+
+    def convert(text):
+        session.write_text(text, encoding="utf-8-sig")
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+
+    # A complete object needs no trailing newline.
+    convert(prefix + final)
+    saved = output.read_bytes()
+    assert json.loads(saved.splitlines()[-1])["final_text"] == "final"
+
+    broken = final.replace("final", "private message")[:-1]
+    with pytest.raises(ValueError, match="line 4") as exc:
+        convert(prefix + broken + ("\n" + final if later else ""))
+    assert "private message" not in str(exc.value)
+    assert output.read_bytes() == saved
+
+
+@pytest.mark.parametrize("second_id", ["b", "a"], ids=["different", "reused"])
+def test_session_headers_keep_tool_evidence_and_answers_in_one_trial(
+    tmp_path, second_id
+):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    header = {"type": "session", "version": 3, "id": "a"}
+    call = {"type": "toolCall", "name": "read", "id": "m1", "arguments": {}}
+    request = {"type": "message", "message": {"role": "assistant", "content": [call]}}
+    result = {
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "m1",
+            "toolName": "read",
+            "content": "ok",
+        },
+    }
+    answer = {"type": "message", "message": {"role": "assistant", "content": "Report"}}
+
+    def convert(*events):
+        session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8-sig")
+        return convert_session_to_trace(str(session), {"task_id": "T001"}, str(trace))
+
+    for prefix in ([], [header, {"type": "session_info", "name": "inbox"}]):
+        assert convert(*prefix, request, result, answer)["tool_dispatches"] == 1
+        assert json.loads(trace.read_bytes().splitlines()[-1])["final_text"] == "Report"
+
+    saved = trace.read_bytes()
+    with pytest.raises(ValueError, match="session header at line 4"):
+        convert(header, request, result, {**header, "id": second_id}, answer)
+    assert trace.read_bytes() == saved

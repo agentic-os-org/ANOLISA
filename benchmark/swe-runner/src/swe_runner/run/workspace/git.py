@@ -33,6 +33,9 @@ class GitCommandError(RuntimeError):
         details = f"git command failed: {' '.join(self.command)}"
         if returncode is not None:
             details = f"{details} (exit {returncode})"
+        detail_output = output.strip()
+        if detail_output:
+            details = f"{details}: {detail_output}"
         super().__init__(details)
 
 
@@ -59,13 +62,19 @@ def run_git(
     timeout: float | None = None,
     check: bool = False,
     preserve_newlines: bool = False,
+    preserve_stdout_bytes: bool = False,
 ) -> CommandResult:
     """Run a git command with normalized execution and optional error mapping."""
     command = _git_command(args, work_dir=work_dir, config=config)
     try:
-        result = run_command(command, timeout=timeout, preserve_newlines=preserve_newlines)
+        result = run_command(
+            command,
+            timeout=timeout,
+            preserve_newlines=preserve_newlines,
+            preserve_stdout_bytes=preserve_stdout_bytes,
+        )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise GitCommandError(command, output=str(exc)) from exc
+        raise GitCommandError(command, output=str(exc).strip() or type(exc).__name__) from exc
     if check and result.returncode != 0:
         raise GitCommandError(command, returncode=result.returncode, output=result.output)
     return result
@@ -84,7 +93,7 @@ def _successful_stdout(
         return None
     if result.returncode != 0:
         return None
-    stdout = result.stdout.strip()
+    stdout = result.stdout.rstrip("\r\n")
     if empty_as_none and not stdout:
         return None
     return stdout
@@ -113,7 +122,7 @@ def cached_diff(
     base_revision: str | None = None,
     pathspecs: Sequence[str] = (),
 ) -> str:
-    """Return the cached text diff for *work_dir*."""
+    """Return the cached diff with undecodable bytes preserved until patch filtering."""
     args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
     if base_revision:
         args.append(base_revision)
@@ -123,6 +132,8 @@ def cached_diff(
         work_dir=work_dir,
         config=(
             ("core.quotepath", "off"),
+            # With zero context, git apply can silently append a mid-file insertion.
+            ("diff.context", "3"),
             # Submitted patches must keep the ``a/`` and ``b/`` prefixes that
             # ``patch -p1`` expects and expand renames/copies into full
             # delete/add hunks. A user's ``diff.noprefix``,
@@ -135,8 +146,13 @@ def cached_diff(
             ("diff.srcPrefix", "a/"),
             ("diff.dstPrefix", "b/"),
             ("diff.renames", "false"),
+            # A user ``diff.submodule=log`` setting drops the ``diff --git``
+            # header and ``diff.submodule=diff`` inlines the nested project's
+            # files. Pin the short form so nested repositories stay gitlink
+            # sections that the patch policy recognises and removes.
+            ("diff.submodule", "short"),
         ),
         check=True,
-        preserve_newlines=True,
+        preserve_stdout_bytes=True,
     )
     return result.stdout

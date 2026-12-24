@@ -35,6 +35,16 @@ class HermesCommandLinkTests(unittest.TestCase):
         source = SCRIPT.read_text(encoding="utf-8")
         function = re.search(r"^setup_path\(\) \{.*?^\}", source, re.M | re.S)
         self.assertIsNotNone(function)
+        # Exercise the installer's command -v lookup without a host Hermes.
+        tools = self.base / "tools"
+        tools.mkdir()
+        for name in ("bash", "ln", "mkdir"):
+            binary = shutil.which(name)
+            self.assertIsNotNone(binary, f"Missing test utility: {name}")
+            (tools / name).symlink_to(os.path.abspath(binary))
+        search_path = str(tools)
+        if executable is not None:
+            search_path = os.pathsep.join((str(executable.parent), search_path))
         driver = "\n".join(
             [
                 "log_info() { printf '%s\\n' \"$*\"; }",
@@ -42,7 +52,6 @@ class HermesCommandLinkTests(unittest.TestCase):
                 "log_warn() { printf '%s\\n' \"$*\"; }",
                 f"get_command_link_dir() {{ printf '%s\\n' {shlex.quote(str(self.bin))}; }}",
                 "get_command_link_display_dir() { printf '%s\\n' test-bin; }",
-                f"which() {{ printf '%s\\n' {shlex.quote(str(executable) if executable else '')}; }}",
                 f"INSTALL_DIR={shlex.quote(str(self.install))}",
                 f"USE_VENV={'true' if use_venv else 'false'}",
                 "DISTRO=termux",
@@ -52,7 +61,12 @@ class HermesCommandLinkTests(unittest.TestCase):
             ]
         )
         return subprocess.run(
-            ["bash", "-e"], input=driver, capture_output=True, text=True, timeout=10
+            ["bash", "-e"],
+            input=driver,
+            env={"HOME": str(self.base), "PATH": search_path},
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
 
     def assert_success(self, result: subprocess.CompletedProcess[str]) -> None:

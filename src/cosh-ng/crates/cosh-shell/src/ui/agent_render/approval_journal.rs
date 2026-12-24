@@ -9,7 +9,10 @@ use ratatui::{
 };
 
 use super::{
-    approval::{approval_content_width, audit_ref_line, audit_ref_rows, wrapped_preview_rows},
+    approval::{
+        approval_content_width, audit_ref_line, audit_ref_rows, sanitize_preview_text,
+        wrapped_preview_rows,
+    },
     approval_details::CommandAssessmentSummaryModel,
     buffer_to_lines, buffer_to_styled_lines, RatatuiInlineRenderer,
 };
@@ -183,7 +186,7 @@ impl RatatuiInlineRenderer {
             lines.push(format!(
                 "  {}: {}",
                 approval_journal_preview_label(&i18n, entry.subject),
-                entry.preview
+                sanitize_preview_text(entry.preview)
             ));
         }
         lines
@@ -328,11 +331,7 @@ fn render_approval_journal_panel(
             ),
         ]));
         if let Some(assessment) = entry.assessment {
-            for row in approval_assessment_summary_rows(
-                i18n,
-                assessment,
-                inner.width.saturating_sub(2) as usize,
-            ) {
+            for row in approval_assessment_summary_rows(i18n, assessment, inner.width as usize) {
                 lines.push(Line::from(row));
             }
         }
@@ -418,7 +417,7 @@ fn render_approval_journal_panel(
                 approval_journal_preview_label(i18n, entry.subject),
                 entry.preview
             ),
-            inner.width.saturating_sub(2) as usize,
+            inner.width as usize,
             2,
         ) {
             lines.push(Line::from(row));

@@ -113,8 +113,8 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
         result["policy_source_sha256"],
         "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
     );
-    assert_eq!(result["provider_versions"]["sec-core"], "0.3.0");
-    assert_eq!(result["provider_versions"]["tokenless"], "0.3.0");
+    assert_eq!(result["provider_versions"]["sec-core"], "0.3.1");
+    assert_eq!(result["provider_versions"]["tokenless"], "0.3.1");
     assert_eq!(result["config_revision"].as_str().unwrap().len(), 64);
 
     let output = run(&[
@@ -138,37 +138,6 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
         before["steps"][0]["effective_tools"],
         json!(["native:qoder:Bash"])
     );
-
-    let source = root.path().join("source.json");
-    fs::write(
-        &source,
-        serde_json::to_vec(&json!({
-            "version":"aw-source-capability/v1alpha1",
-            "source_id":"qoder-native",
-            "kind":"native",
-            "adapter":"qoder",
-            "contract":"1.1.64",
-            "entrypoint":"print",
-            "hooks":{
-                "tool.before":{"mode":"control","effects":["observe","block"],"failure_actions":["report","block"]},
-                "tool.after":{"mode":"control","effects":["observe","replace_result"],"failure_actions":["report"]}
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let output = run(&[
-        text("plan"),
-        text("--config"),
-        config.to_string_lossy().into_owned(),
-        text("--agent"),
-        text("qoder"),
-        text("--source"),
-        source.to_string_lossy().into_owned(),
-    ]);
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(plan["hook_plan"]["adapter"], "qoder");
-    assert_eq!(plan["hook_plan"]["coverage"]["gaps"], json!([]));
 
     let mut binding_value: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
     binding_value["configuration"]["spec"]["agents"]["qoder-sdk"] =
@@ -203,6 +172,106 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
     assert_eq!(
         validate(&effective)["result"]["config_revision"],
         descriptor["configuration_sha256"]
+    );
+}
+
+#[test]
+fn default_binding_matches_only_the_initialized_policy_filename() {
+    for (name, other) in [
+        ("aw.yaml", "aw.yml"),
+        ("aw.yml", "aw.yaml"),
+        ("aw.yaml", "aw"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.path().join(name);
+        let binding = root.path().join("aw.deployment.json");
+        let state = root.path().join("state");
+        run(&[
+            text("config"),
+            text("init"),
+            text("--short"),
+            text("--prefix"),
+            root.path().join("prefix").display().to_string(),
+            text("--config"),
+            config.display().to_string(),
+            text("--state-dir"),
+            state.display().to_string(),
+            text("--qoder"),
+            text("/bin/true"),
+        ]);
+        let document: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+        assert_eq!(document["policy_file"], name);
+        assert_eq!(
+            document["configuration"]["spec"]["daemon"]["state_dir"],
+            json!(state)
+        );
+        let checked = validate(&config);
+        assert!(checked["result"].get("schema_only").is_none());
+        let shown = run(&[
+            "config",
+            "show",
+            "--config",
+            config.to_str().unwrap(),
+            "--agent",
+            "qoder",
+        ]
+        .map(text));
+        let view: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(
+            view["effective_revision"],
+            checked["result"]["config_revision"]
+        );
+        // A delayed binding rename can leave both policies beside the winner's binding.
+        let retained = root.path().join(other);
+        fs::copy(&config, &retained).unwrap();
+        check_mismatched_binding(&retained, &binding, name);
+    }
+}
+
+fn check_mismatched_binding(retained: &Path, binding: &Path, winner: &str) {
+    for action in ["show", "validate"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+        command.args(["config", action, "--config"]).arg(retained);
+        if action == "show" {
+            command.args(["--agent", "qoder"]);
+        }
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains(winner)
+                && error.contains(retained.to_str().unwrap())
+                && error.contains("--binding"),
+            "{error}"
+        );
+        assert!(command
+            .arg("--binding")
+            .arg(binding)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn legacy_binding_accepts_an_aw_json_filename_with_the_same_stem() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let binding = root.path().join("aw.deployment.json");
+    let retained = root.path().join("aw.json");
+    fs::copy(&config, &retained).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+    assert_eq!(
+        legacy.as_object_mut().unwrap().remove("policy_file"),
+        Some(json!("aw.yaml"))
+    );
+    fs::write(binding, legacy.to_string()).unwrap();
+    assert_eq!(
+        validate(&retained)["result"]["config_revision"],
+        validate(&config)["result"]["config_revision"]
     );
 }
 
@@ -346,6 +415,38 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
 }
 
 #[test]
+fn bound_short_policy_allows_only_one_result_replacement_per_target() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let binding = config.with_extension("deployment.json");
+    let scan = "    shell_scan: enforce\n";
+    let mask = "    tool_output_mask: best_effort\n";
+    let compress = "  tokenless:\n    tool_output_compression: best_effort\n";
+    let conflict = "multiple result replacement owners for one target";
+    for (capabilities, valid) in [
+        (format!("{scan}{mask}{compress}"), false),
+        (format!("{mask}{compress}"), false),
+        (format!("{scan}{mask}"), true),
+        (format!("{scan}{compress}"), true),
+    ] {
+        let policy = format!("apiVersion: aw/v1alpha2\nproviders:\n  sec-core:\n{capabilities}");
+        fs::write(&config, &policy).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["config", "validate", "--config"])
+            .arg(&config)
+            .arg("--binding")
+            .arg(&binding)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), valid, "{policy}\n{stderr}");
+        if !valid {
+            assert!(stderr.contains(conflict), "{policy}\n{stderr}");
+        }
+    }
+}
+
+#[test]
 fn compression_alone_has_only_optional_after_routes() {
     let root = tempfile::tempdir().unwrap();
     let config = initialize(root.path(), true);
@@ -409,4 +510,90 @@ fn compression_alone_has_only_optional_after_routes() {
     let out = run(&args.map(text));
     let descriptor: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(descriptor["availability"], "native_fallback");
+}
+
+#[test]
+fn plan_can_require_complete_coverage_without_changing_the_report() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let source = root.path().join("source.json");
+    let policy = fs::read_to_string(&config).unwrap();
+    let observer = r#"hooks:
+  tool.after:
+    - {id: audit, command: [/bin/false], effect: observe, tools: ["*"], mode: best_effort}
+"#;
+    fs::write(&config, format!("{policy}\n{observer}")).unwrap();
+    let declaration = json!({
+        "version":"aw-source-capability/v1alpha1",
+        "source_id":"qoder-native",
+        "kind":"native",
+        "adapter":"qoder",
+        "contract":"1.1.64",
+        "entrypoint":"print",
+        "hooks":{
+            "tool.before":{"mode":"control","effects":["observe","block"],"failure_actions":["report","block"]},
+            "tool.after":{"mode":"control","effects":["observe","replace_result"],"failure_actions":["report"]}
+        }
+    });
+    let run_both = |source: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+        command
+            .args(["plan", "--config"])
+            .arg(&config)
+            .args(["--agent", "qoder"]);
+        if let Some(path) = source {
+            command.arg("--source").arg(path);
+        }
+        let default = command.output().unwrap();
+        let strict = command.arg("--require-complete").output().unwrap();
+        (default, strict)
+    };
+
+    let compare = |candidate: &Value, exit_code| {
+        fs::write(&source, serde_json::to_vec(candidate).unwrap()).unwrap();
+        let (output, strict) = run_both(Some(&source));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(strict.status.code(), Some(exit_code));
+        assert_eq!(strict.stdout, output.stdout);
+        assert!(strict.stderr.is_empty());
+        let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plan["source_readiness"], "unknown");
+        plan
+    };
+    let plan = compare(&declaration, 0);
+    assert_eq!(plan["hook_plan"]["adapter"], "qoder");
+    assert_eq!(plan["hook_plan"]["coverage"]["gaps"], json!([]));
+
+    let mut partial = declaration;
+    partial["hooks"]["tool.after"] = json!({
+        "mode":"observe","effects":["observe"],"failure_actions":["report"]
+    });
+    let plan = compare(&partial, 1);
+    let coverage = &plan["hook_plan"]["coverage"];
+    assert_eq!(coverage["gaps"], json!([]));
+    assert!(coverage["satisfied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hook| hook["event"] == "tool.after"
+            && hook["unavailable_optional_steps"]
+                .as_array()
+                .is_some_and(|steps| steps.len() == 1)));
+
+    partial["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool.after");
+    let plan = compare(&partial, 1);
+    assert_eq!(
+        plan["hook_plan"]["coverage"]["gaps"][0]["event"],
+        "tool.after"
+    );
+
+    let (default, strict) = run_both(None);
+    assert!(!strict.status.success());
+    assert!(strict.stdout.is_empty());
+    assert_eq!(strict.status, default.status);
+    assert_eq!(strict.stderr, default.stderr);
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("tool.before"));
 }

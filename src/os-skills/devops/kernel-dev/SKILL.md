@@ -1,7 +1,7 @@
 ---
 name: kernel-dev
 version: 1.0.0
-description: Linux 内核研发自动化技能（RPM 包管理系统），提供内核编译（SRPM/Upstream 双方法）、内核 module 开发环境搭建、依赖安装、示例代码生成等功能。Linux 官方内核及上游最新内核，兼容 x86_64 和 aarch64 双架构。使用场景：内核定制开发、驱动模块研发、内核漏洞修复验证。适用于 RPM 包管理的 Linux 系统（如 Alibaba Cloud Linux）。
+description: Linux 内核研发自动化技能。支持在 Alinux4、Debian 和 Ubuntu 上检查和安装内核模块开发依赖，准备上游内核编译工具。提供 Alinux4 SRPM 编译流程、驱动模块开发示例和测试步骤。适用于 x86_64 和 aarch64。
 layer: core
 lifecycle: production
 ---
@@ -13,7 +13,7 @@ lifecycle: production
 **五大功能：**
 1. **依赖检测与安装** - 自动检测并安装内核开发所需的软件包
 2. **工具链安装** - 安装编译器（gcc）、make、git 等开发工具
-3. **内核 devel 包安装** - 下载并安装当前系统内核的 devel 包
+3. **内核头文件安装** - 安装与运行内核版本匹配的开发包
 4. **内核编译** - 支持两种编译方法：
    - **SRPM 方法**：Alinux4 官方内核，输出 RPM 包，适合生产环境
    - **Upstream 方法**：kernel.org 最新内核，编译快速，适合新特性测试
@@ -25,7 +25,9 @@ lifecycle: production
 
 **重要约束：**
 - 🔒 需要 root 权限执行内核相关操作
-- 📦 仅Linux操作系统
+- 📦 仅Linux操作系统（`setup.sh` / `check-env.sh` / `verify-env.sh` 在缺失 `PRETTY_NAME` 的 Alinux `/etc/os-release` 上回退为 `Alinux4`，非 Alinux 无交互 EOF 时 `setup.sh` 会报错退出）
+- `verify-env.sh` 的 `is_alinux_os_release()` 只把 `ID`/`ID_LIKE`/`NAME`/`PRETTY_NAME`/`VARIANT`/`VARIANT_ID`/`CPE_NAME` 这些身份字段算作发行版依据：token 只出现在 `VERSION`、`HOME_URL` 等非身份字段时不再把 Ubuntu 主机误判为 Alinux4（避免整轮 false pass）
+- `setup.sh` 的 build 目录校验与 `check-env.sh`/`install-deps.sh` 对齐：目录不可搜索（缺 `-r`/`-x`）、Kbuild `Makefile` 不可读或软链断裂时输出明确诊断并以非 0 退出，不再打印 `Setup Complete`；与 `73c0ffaaf`（只修了 check-env.sh）的判定一致。`build-kernel.sh` 复用的内核源缓存同样要求目录可读可搜索、`Makefile` 可读，否则从已缓存 tarball 重新解压
 - ⚠️ 内核编译会消耗大量系统资源（建议至少 4GB 内存）
 - ⏱️ 编译时间：SRPM 方法 1-3 小时，Upstream 方法 30-60 分钟
 
@@ -33,40 +35,31 @@ lifecycle: production
 
 ## 快速开始
 
-### 一键搭建开发环境
+### 安装模块开发依赖
+
+在 `kernel-dev` 目录中运行以下命令。Debian 和 Ubuntu 使用 `dpkg-query` 检查软件包，
+使用 `apt-get` 更新索引并安装依赖。Alinux4 使用 `rpm` 检查软件包，使用 `dnf` 或 `yum` 安装依赖。
 
 ```bash
-# 1. 检测系统架构
-ARCH=$(uname -m)
-KERNEL_VER=$(uname -r)
-echo "架构: $ARCH | 内核: $KERNEL_VER"
-# x86_64 示例输出：架构: x86_64 | 内核: 6.6.102-5.2.alnx4.x86_64
-# aarch64 示例输出：架构: aarch64 | 内核: 6.6.102-5.2.alnx4.aarch64
+sudo ./scripts/install-deps.sh
+./scripts/check-env.sh
+```
 
-# 2. 检查 Alinux4 系统
-grep -i 'alinux\|alnx' /etc/os-release || echo "[警告] 非 Alinux4 系统"
+检查成功时，脚本显示 `All dependencies are installed!`。如果软件仓库缺少与运行内核匹配的
+`linux-headers-$(uname -r)` 或 `kernel-devel-$(uname -r)`，请先从内核提供方获取对应的开发包。
 
-# 3. 安装所有依赖（两种架构通用）
-sudo yum install -y \
-  gcc gcc-c++ make binutils \
-  flex bison \
-  libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 python3-devel \
-  git ccache dwarves wget curl kmod \
-  rpm-build rpmdevtools
+### 编译内核（可选）
 
-# 4. 安装内核 devel 包（yum 自动匹配当前架构）
-sudo yum install -y kernel-devel-$KERNEL_VER kernel-headers-$KERNEL_VER
+SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_mflags` 宏。
+如果 spec 自行指定并行数，则以 spec 的设置为准。
 
-# 5. 验证环境
-ls -l /lib/modules/$KERNEL_VER/build
-gcc --version
+`build-kernel.sh` 会单独安装编译工具。软件包索引更新或依赖安装失败时，脚本退出并跳过编译。
 
-# 6. 编译内核（可选，两种方法）
-# 方法 A: Upstream 方法（推荐，快速）
+```bash
+# 从 kernel.org 编译上游内核
 sudo ./scripts/build-kernel.sh upstream latest 8 defconfig
 
-# 方法 B: SRPM 方法（Alinux4 官方）
+# 仅在 Alinux4 上使用 SRPM
 sudo ./scripts/build-kernel.sh srpm 6.6.102-5.2.alnx4.x86_64
 ```
 
@@ -137,7 +130,7 @@ sudo make unload
 
 ---
 
-## Step-by-Step 环境搭建
+## Alinux4 手动搭建开发环境
 
 ### Step 1: 检测系统架构与信息
 
@@ -404,11 +397,11 @@ dmesg | tail -10
 # 自动安装缺失的依赖
 sudo ./scripts/install-deps.sh
 
-# 一键搭建环境
+# 仅在 Alinux4 上一键搭建环境
 sudo ./scripts/setup.sh
 ```
 
-### 常见问题
+### Alinux4 常见问题
 
 **Q1: 缺少内核头文件**
 
@@ -496,7 +489,7 @@ gcc --version
 # 如需 BTF 支持，需要编译完整的内核
 ```
 
-### 诊断命令
+### Alinux4 诊断命令
 
 ```bash
 # 检查已安装的依赖
@@ -561,7 +554,7 @@ sudo rmmod test_mod  # 无报错
 
 ## 最佳实践
 
-### 1. 使用 ccache 加速编译
+### 1. 在 Alinux4 上使用 ccache 加速编译
 
 ```bash
 # 安装
@@ -627,8 +620,8 @@ git commit -m "Initial kernel module"
 | `scripts/build-kernel.sh` | **内核编译自动化**（支持 SRPM/Upstream 双方法） |
 | `scripts/check-env.sh` | 检查环境依赖 |
 | `scripts/install-deps.sh` | 自动安装依赖 |
-| `scripts/setup.sh` | 一键搭建开发环境 |
-| `scripts/verify-env.sh` | 全面验证环境（含测试编译） |
+| `scripts/setup.sh` | 在 Alinux4 上一键搭建开发环境 |
+| `scripts/verify-env.sh` | 在 Alinux4 上全面验证环境（含测试编译） |
 | `scripts/test-module.sh` | 自动化测试内核模块 |
 
 **build-kernel.sh 用法：**
@@ -665,7 +658,7 @@ git commit -m "Initial kernel module"
 
 ---
 
-**适用版本**: Alinux4 (alnx4)
+**适用系统**: Alinux4 (alnx4)。Debian 和 Ubuntu 可使用依赖检查、安装和上游内核编译准备功能。
 **支持架构**: x86_64, aarch64
 **支持内核**:
   - Alinux4 官方内核（通过 SRPM 编译，如 6.6.102-5.2.alnx4）

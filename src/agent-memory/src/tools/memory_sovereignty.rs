@@ -10,10 +10,11 @@
 //! - `memory_auto_created`: List all auto-created memories for review
 //! - `memory_consent`: Set auto-memory preferences
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::fd::AsFd;
+use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use walkdir::WalkDir;
 
@@ -142,8 +143,60 @@ pub struct AutoCreatedEntry {
     pub created_at: String,
 }
 
-/// List all memories created automatically (by consolidation or auto-capture).
-pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
+fn auto_created_entry(content: &str, relative: &Path) -> Option<AutoCreatedEntry> {
+    // Borrow the header without normalizing or copying the whole body.
+    let (header, _) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?
+        .split_once("\n---")?;
+
+    let mut source = "";
+    let mut created_at = "";
+    let mut title = None;
+    let mut category = "uncategorized";
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "source" => source = value,
+            "created_at" => created_at = value,
+            "title" => title = Some(value),
+            "category" => category = value,
+            _ => {}
+        }
+    }
+    if !source.starts_with("auto-") {
+        return None;
+    }
+    let path = relative.to_string_lossy().into_owned();
+    Some(AutoCreatedEntry {
+        title: title.unwrap_or(&path).to_owned(),
+        path,
+        category: category.to_owned(),
+        source: source.to_owned(),
+        created_at: created_at.to_owned(),
+    })
+}
+
+type DatedEntry = (Option<DateTime<Utc>>, AutoCreatedEntry);
+
+fn keep_newest(entries: &mut Vec<DatedEntry>, limit: usize) {
+    entries.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.created_at, &left.path),
+            (right_time, &right.created_at, &right.path),
+        )
+    });
+    entries.truncate(limit);
+}
+
+fn recent_auto_created(svc: &MemoryService, limit: usize) -> Vec<AutoCreatedEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
     let meta_dir = svc.mount.meta_dir.clone();
     let mut entries = Vec::new();
 
@@ -169,46 +222,26 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
             Err(_) => continue,
         };
 
-        let fm = parse_frontmatter_flat(&content);
-        let source = fm.get("source").cloned().unwrap_or_default();
-
-        // Only include auto-created memories
-        if !source.starts_with("auto-") {
+        let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        let Some(entry) = auto_created_entry(&content, relative) else {
             continue;
+        };
+        entries.push((parse_created_at(&entry.created_at), entry));
+
+        // Keep only the best prefix after each batch. Stable sorting keeps
+        // scan order even when two paths have the same lossy representation.
+        if entries.len() == limit.saturating_mul(2) {
+            keep_newest(&mut entries, limit);
         }
-
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-        let title = fm.get("title").cloned().unwrap_or_else(|| rel_path.clone());
-        let category = fm
-            .get("category")
-            .cloned()
-            .unwrap_or_else(|| "uncategorized".into());
-
-        entries.push((
-            parse_created_at(&created_at),
-            AutoCreatedEntry {
-                path: rel_path,
-                title,
-                category,
-                source,
-                created_at,
-            },
-        ));
     }
 
-    entries.sort_by(|(left_time, left), (right_time, right)| {
-        compare_created_at_descending(
-            (left_time, &left.created_at, &left.path),
-            (right_time, &right.created_at, &right.path),
-        )
-    });
-    let entries: Vec<AutoCreatedEntry> = entries.into_iter().take(limit).map(|(_, e)| e).collect();
+    keep_newest(&mut entries, limit);
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// List all memories created automatically (by consolidation or auto-capture).
+pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
+    let entries = recent_auto_created(svc, limit);
 
     svc.audit_log(
         AuditEntry::new("memory_auto_created")
@@ -458,30 +491,6 @@ pub fn is_source_allowed(svc: &MemoryService, source: &str) -> bool {
     }
 }
 
-// ── Helpers ─────────────────────────────────────────────────────
-
-fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
-    let mut fm = HashMap::new();
-
-    // Handle both LF and CRLF line endings
-    let content = content.replace("\r\n", "\n");
-
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-        }
-    }
-    fm
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +521,61 @@ mod tests {
         config.memory.git.enabled = false;
         config.memory.session.base_dir = dir.join("sessions").to_string_lossy().to_string();
         MemoryService::new(config).unwrap()
+    }
+
+    #[test]
+    fn auto_created_keeps_the_ranked_prefix_and_original_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        let root = &svc.mount.root;
+        fs::create_dir_all(root).unwrap();
+        for n in (0..45).rev() {
+            fs::write(
+                root.join(format!("note-{n:02}.md")),
+                "---\nsource: auto-capture\ncreated_at: 2026-01-01\n---\nbody",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("recent.md"),
+            "---\r\nsource: manual\r\nsource: auto-extra\r\ntitle: \"A: title\"\r\n\
+             category: review\r\ncreated_at: 2025-12-31T20:00:00-05:00\r\n---\r\nsource: manual",
+        )
+        .unwrap();
+        fs::write(root.join("undated.md"), "---\nsource: auto-capture\n---").unwrap();
+        fs::write(
+            root.join("manual.md"),
+            "---\nsource: manual\n---\nsource: auto-capture",
+        )
+        .unwrap();
+
+        assert_eq!(
+            memory_auto_created(&svc, 0).unwrap(),
+            "(no auto-created memories found)"
+        );
+        let read = |limit| {
+            serde_json::from_str::<Vec<serde_json::Value>>(
+                &memory_auto_created(&svc, limit).unwrap(),
+            )
+            .unwrap()
+        };
+        let all = read(usize::MAX);
+        assert_eq!(all.len(), 47);
+        assert_eq!(
+            all[0],
+            serde_json::json!({
+                "path": "recent.md", "title": "A: title", "category": "review",
+                "source": "auto-extra", "created_at": "2025-12-31T20:00:00-05:00"
+            })
+        );
+        for n in 0..45 {
+            assert_eq!(all[n + 1]["path"], format!("note-{n:02}.md"));
+        }
+        assert_eq!(all[46]["title"], "undated.md");
+        assert_eq!(all[46]["category"], "uncategorized");
+        for limit in [1, 3, 20, 46, 47] {
+            assert_eq!(read(limit), all[..limit]);
+        }
     }
 
     #[test]

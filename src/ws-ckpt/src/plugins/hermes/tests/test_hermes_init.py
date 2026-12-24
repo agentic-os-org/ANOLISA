@@ -560,6 +560,153 @@ class TestOnSessionStart:
         h._on_session_start()
         mgr.create_checkpoint.assert_called_once()
 
+    @patch("hermes.checkpoint_manager.os.getcwd", return_value="/other")
+    @patch("hermes.get_manager")
+    def test_second_session_keeps_baseline_after_already_initialized(
+        self, mock_get_mgr, _
+    ):
+        cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mgr.init_workspace.side_effect = [
+            CommandOutput(exit_code=0, stdout="ok", stderr=""),
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr="Error [AlreadyInitialized]: workspace is already registered: /ws",
+            ),
+        ]
+        mgr.create_checkpoint.return_value = CheckpointResult(
+            success=True, message="ok", snapshot="s1"
+        )
+        mock_get_mgr.return_value = mgr
+        import hermes as h
+
+        h._on_session_start()
+        h._on_session_start()
+
+        assert mgr.init_workspace.call_count == 2
+        assert mgr.create_checkpoint.call_count == 2
+
+    def test_already_initialized_requires_an_error_line_prefix(self):
+        import hermes as h
+
+        marker = "Error [AlreadyInitialized]:"
+        assert h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=f"\x1b[31m{marker} workspace is already registered\x1b[0m",
+            )
+        )
+        assert not h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "Error [InternalError]: workspace registered but detached at "
+                    f"'demo {marker} copy'; run ws-ckpt recover"
+                ),
+            )
+        )
+        assert not h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "Error [InternalError]: workspace registered but detached at "
+                    f"'demo\u2028{marker} copy'; run ws-ckpt recover"
+                ),
+            )
+        )
+
+    def test_cron_lock_timeout_prints_lockdir_and_recovery(
+        self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    ):
+        import os
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-init.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        cfg = HermesPluginConfig(
+            workspace="/ws", auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with (
+            patch("hermes.get_manager", return_value=mgr),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            h._on_session_start()
+            mock_read.assert_not_called()
+
+        out = capsys.readouterr().out
+        assert "[ws-ckpt] Cron sync failed due to cron lock failure:" in out
+        assert lock_dir in out
+        assert "Timed out acquiring cron lock directory" in out
+        assert "Confirm no live holder process is running" in out
+        assert f"`rmdir {lock_dir}`" in out
+        assert "after 3 attempts" not in out
+        assert os.path.isdir(lock_dir)
+
+    def test_cron_lock_os_error_prints_detail_and_recovery(
+        self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    ):
+        import errno
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-init.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        cfg = HermesPluginConfig(
+            workspace="/ws", auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with (
+            patch("hermes.get_manager", return_value=mgr),
+            patch(
+                "hermes.cron.os.mkdir",
+                side_effect=PermissionError(errno.EACCES, "Permission denied"),
+            ),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            h._on_session_start()
+            mock_read.assert_not_called()
+
+        out = capsys.readouterr().out
+        assert "[ws-ckpt] Cron sync failed due to cron lock failure:" in out
+        assert lock_dir in out
+        assert "EACCES" in out
+        assert f"`rmdir {lock_dir}`" in out
+        assert "after 3 attempts" not in out
+
+    def test_cron_command_failure_prints_generic_retry_message_without_lock_guidance(
+        self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-init.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        cfg = HermesPluginConfig(
+            workspace="/ws", auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with (
+            patch("hermes.get_manager", return_value=mgr),
+            patch("hermes.cron.shutil.which", return_value="/usr/bin/ws-ckpt"),
+            patch("hermes.cron._read_crontab", return_value=None),
+        ):
+            h._on_session_start()
+
+        out = capsys.readouterr().out
+        assert "[ws-ckpt] Cron sync failed after 3 attempts" in out
+        assert lock_dir not in out
+        assert "rmdir" not in out
+
 
 # ---------------------------------------------------------------------------
 # register

@@ -51,7 +51,6 @@
 //! dispatch, or the active resolver.
 
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,11 +178,7 @@ impl JsonlProtocolEventWriter {
             queue_capacity
         };
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
+        let file = skillfs_core::startup_io::open_log(&path)?;
 
         let (tx, rx) = sync_channel::<ProtocolEvent>(capacity);
         let dropped = Arc::new(AtomicU64::new(0));

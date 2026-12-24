@@ -34,6 +34,7 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
         "aw connect",
         "aw disconnect",
         "aw update",
+        "aw config profile",
         "aw config validate",
         "aw service stop",
         "aw list",
@@ -45,6 +46,7 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
         assert!(names.contains(&public), "missing {public}");
     }
     for hidden in [
+        "aw instance ensure-service",
         "aw hook",
         "aw bridge",
         "aw serve",
@@ -96,11 +98,24 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
             "aw update",
             "aw inspect",
             "aw instance setup",
+            "aw instance exec",
             "aw instance prepare",
             "aw instance release",
             "aw instance list",
         ]
     );
+    let profile = commands
+        .iter()
+        .find(|entry| entry["command"] == "aw config profile")
+        .unwrap();
+    let required: Vec<_> = profile["arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|arg| arg["required"] == true)
+        .map(|arg| arg["long"].as_str().unwrap())
+        .collect();
+    assert_eq!(required, ["runtime", "module", "target"]);
     let install = commands
         .iter()
         .find(|entry| entry["command"] == "aw install")

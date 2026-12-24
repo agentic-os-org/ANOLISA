@@ -43,6 +43,30 @@ def _make_tasks(base: Path, names: list[str], with_yaml: bool = True) -> None:
 
 
 class TestScanTaskIndex:
+
+    def test_manifest_directory_does_not_shift_ranges(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import list_tasks
+        import run_integration_test
+        import run_task_compare
+        from ce_runner.run_task import discover_tasks
+
+        root = tmp_path / "tasks"
+        (root / "T001_bad" / "task.yaml").mkdir(parents=True)
+        _make_tasks(root, ["T002_ok"])
+        monkeypatch.setattr(run_integration_test, "CLAW_EVAL_DIR", tmp_path)
+        monkeypatch.setattr(run_task_compare, "TASKS_DIR", root)
+
+        assert scan_task_index(root) == [(1, "T002_ok")]
+        assert discover_tasks(str(root), range_str="1-1") == [str(root / "T002_ok")]
+        assert [t["task_id"] for t in list_tasks.scan_tasks(tasks_dir=root)] == [
+            "T002_ok"
+        ]
+        assert run_integration_test._discover_tasks("T") == ["T002_ok"]
+        assert run_task_compare.find_task_dir("T001_bad") is None
+        assert run_task_compare.find_task_dir("t002_OK") == root / "T002_ok"
+
     def test_basic_indexing(self, tmp_path):
         _make_tasks(tmp_path, ["T002_b", "T001_a", "C01_c"])
         result = scan_task_index(tmp_path)

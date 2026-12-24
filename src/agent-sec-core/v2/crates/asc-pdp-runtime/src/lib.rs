@@ -13,6 +13,7 @@ use asc_daemon_protocol::authorization::{Decision, OsAuthorizationRequest};
 use asc_policy_cedar::selection::{Selection, ValidatedStatement};
 use asc_policy_types::Validate;
 use asc_policy_types::cedar::AuthorizationPolicySet;
+use asc_policy_types::denial::Denial;
 use cedar_policy::Schema;
 
 use crate::cedar::CompiledPolicySet;
@@ -23,7 +24,7 @@ pub const DECISION_TTL_SECONDS: u64 = 60;
 /// A version-pinned PDP.
 pub struct PdpRuntime {
     version: String,
-    schema: Schema,
+    schema: &'static Schema,
     policy: CompiledPolicySet,
 }
 
@@ -60,8 +61,9 @@ impl PdpRuntime {
                 "policy set version is required".into(),
             ));
         }
-        let schema =
-            asc_policy_cedar::schema::load_schema(&asc_policy_cedar::schema::embedded_reference())?;
+        let schema = asc_policy_cedar::schema::shared_schema(
+            &asc_policy_cedar::schema::embedded_reference(),
+        )?;
         Ok(Self {
             version,
             schema,
@@ -79,8 +81,27 @@ impl PdpRuntime {
         request: &OsAuthorizationRequest,
         now: u64,
     ) -> Result<Decision, PdpError> {
+        self.evaluate_detailed(request, now)
+            .map(|(decision, _)| decision)
+    }
+
+    /// Keeps denial provenance alongside the wire decision for the daemon's receipt.
+    ///
+    /// # Errors
+    /// Rejects malformed requests and invalid decision deadlines.
+    pub fn evaluate_detailed(
+        &self,
+        request: &OsAuthorizationRequest,
+        now: u64,
+    ) -> Result<(Decision, Option<Denial>), PdpError> {
         request.validate()?;
         self.evaluate_request(request, now)
+    }
+
+    /// Selected launch statements for offline comparison, including namespaced rule IDs.
+    /// These do not represent the deployment backend or supersede request evaluation.
+    pub fn selected_policies(&self) -> &cedar_policy::PolicySet {
+        self.policy.selected_policies()
     }
 
     /// Immutable publication identity used by this runtime.
@@ -119,7 +140,7 @@ pub enum PdpError {
     /// Cedar request construction or evaluation failed closed.
     #[error("Cedar evaluation failed: {0}")]
     Evaluation(String),
-    /// A required grant was absent or explicitly forbidden.
-    #[error("authorization denied: {0}")]
-    Denied(String),
+    /// A classified refusal and its display-safe explanation.
+    #[error("authorization denied: {1}")]
+    Denied(Denial, String),
 }

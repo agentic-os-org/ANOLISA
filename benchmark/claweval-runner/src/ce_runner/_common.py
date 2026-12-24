@@ -21,12 +21,15 @@ circular import issues.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
 import threading
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -79,7 +82,18 @@ def _default_sessions_dir() -> str:
     return str(Path.home() / ".openclaw" / "agents" / "main" / "sessions")
 
 
+def _resolve_openclaw_config_path() -> str:
+    """Resolve OpenClaw config path dynamically: override > env > ~/.openclaw."""
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
+    env = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env:
+        return os.path.expanduser(env)
+    return str(Path.home() / ".openclaw" / "openclaw.json")
+
+
 OPENCLAW_CONFIG = _default_openclaw_config()
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 SESSIONS_DIR = _default_sessions_dir()
 
 RESET_PATHS = {
@@ -148,7 +162,8 @@ def _agent_sessions_dir(agent_id: str) -> str:
     openclaw normalises agent IDs to lowercase internally, so we must
     match that when resolving the filesystem path.
     """
-    return str(Path.home() / ".openclaw" / "agents" / agent_id.lower() / "sessions")
+    state_dir = Path(_resolve_openclaw_config_path()).parent
+    return str(state_dir / "agents" / agent_id.lower() / "sessions")
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -218,7 +233,12 @@ def init_config_defaults():
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
-    subprocess.run([_PYTHON, script], capture_output=True)
+    result = subprocess.run(
+        [_PYTHON, script], capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    if result.returncode != 0:
+        reason = (result.stderr.strip().splitlines() or ["no error output"])[-1]
+        log(f"[WARNING] OpenClaw defaults were not applied: {reason}")
 
 
 def _load_yaml_mapping(path: str, *, allow_empty: bool = False) -> dict:
@@ -318,22 +338,68 @@ def make_trace_dir(prefix: str = "openclaw") -> str:
     return tempfile.mkdtemp(prefix=f"{prefix}_{ts}-", dir=trace_root)
 
 
-def atomic_write_config(config_path: str, config: dict) -> None:
+def _reject_constant(_token: str) -> float:
+    raise ValueError("it contains NaN or Infinity, which standard JSON does not allow")
+
+
+def _parse_exact_float(token: str) -> float:
+    value = float(token)
+    try:
+        # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
+        exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        raise ValueError(
+            "it contains a number that cannot be rewritten without changing its value"
+        )
+    return value
+
+
+def load_config_for_update(config_path: str | Path) -> Any:
+    """Read an OpenClaw config that will be written back.
+
+    Raises ValueError if a number would change when rewritten, following the
+    rule of ``scripts/configure_openclaw.py``. That script runs standalone, so
+    it keeps its own copy. The message does not repeat the number.
+    """
+    with open(config_path, encoding="utf-8") as f:
+        try:
+            return json.load(
+                f, parse_float=_parse_exact_float, parse_constant=_reject_constant
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise
+        except ValueError as exc:
+            raise ValueError(f"cannot update OpenClaw config {config_path}: {exc}") from None
+
+
+def atomic_write_config(config_path: str | Path, config: dict) -> None:
     """Atomically write *config* as JSON to *config_path*.
 
     Uses write-to-tempfile + os.replace() so the gateway's chokidar watcher
     never observes a half-written file (which would trigger last-known-good
     recovery and clobber our changes).
 
-    Unconditionally overwrites ``.last-good`` and ``.bak`` to keep backups
-    in sync and prevent the gateway's size-drop guard from restoring stale
-    data.
+    Preserves symlinks and existing permission bits, and atomically refreshes
+    ``.last-good`` and ``.bak`` at ``0o600`` to prevent stale backup recovery.
+
+    Raises ValueError for NaN or Infinity before touching any of the files.
     """
-    import shutil
+    import stat
     import tempfile
 
-    config_dir = os.path.dirname(config_path)
-    data = json.dumps(config, indent=2, ensure_ascii=False)
+    link_path = Path(config_path).expanduser()
+    target = link_path.resolve()
+    target_str = str(target)
+    config_dir = str(target.parent)
+    os.makedirs(config_dir, exist_ok=True)
+    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        pass
 
     fd, tmp_path = tempfile.mkstemp(
         prefix=".openclaw-cfg-", suffix=".tmp", dir=config_dir
@@ -346,14 +412,34 @@ def atomic_write_config(config_path: str, config: dict) -> None:
             os.fsync(f.fileno())
 
         for suffix in (".last-good", ".bak"):
-            target = config_path + suffix
+            backup_path = target_str + suffix
+            bak_tmp: str | None = None
             try:
-                shutil.copy2(tmp_path, target)
-                os.chmod(target, 0o600)
+                bak_fd, bak_tmp = tempfile.mkstemp(
+                    prefix=".openclaw-cfg-", suffix=".bak.tmp", dir=config_dir
+                )
+                with os.fdopen(bak_fd, "w", encoding="utf-8") as bf:
+                    bf.write(data)
+                    bf.write("\n")
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                os.chmod(bak_tmp, 0o600)
+                os.replace(bak_tmp, backup_path)
+                bak_tmp = None
+            except OSError:
+                if bak_tmp is not None:
+                    try:
+                        os.unlink(bak_tmp)
+                    except OSError:
+                        pass
+
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp_path, existing_mode)
             except OSError:
                 pass
 
-        os.replace(tmp_path, config_path)
+        os.replace(tmp_path, target_str)
     except BaseException:
         try:
             os.unlink(tmp_path)

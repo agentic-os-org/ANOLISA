@@ -16,12 +16,14 @@
 
 import csv
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from swe_runner.trace_extraction import (
     analyze_trace_files,
+    export,
     record_openclaw_jsonl_traces_in_window,
     write_trace_analysis_csvs,
 )
@@ -37,6 +39,24 @@ from swe_runner.trace_extraction.token_counting import count_tokens
 # ---------------------------------------------------------------------------
 # Unit tests for helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scale", [1, 1_000, 1_000_000, 1_000_000_000])
+def test_numeric_epoch_respects_trace_window(tmp_path, scale):
+    from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
+
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    epoch = 1_700_000_000
+    for offset in (-1, 0, 1):
+        message = {"role": "assistant", "content": "done", "usage": {"input": 1}}
+        event = {"type": "message", "timestamp": (epoch + offset) * scale, "message": message}
+        (sessions / f"run{offset}.jsonl").write_text(json.dumps(event), encoding="utf-8")
+
+    instant = epoch * 1_000_000_000
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+    assert [trace["session_id"] for trace in traces] == ["run0"]
+    assert traces[0]["steps"][0]["timestamp_ns"] == instant
 
 
 class TestNsToIso:
@@ -93,6 +113,31 @@ class TestSanitizePathComponent:
 
 
 class TestRecordOpenClawJsonlTracesInWindow:
+
+    def test_bom_session_header_survives_explicit_selection(self, tmp_path: Path) -> None:
+        profiles = tmp_path / "profiles"
+        sessions = profiles / "profile" / "agents" / "main" / "sessions"
+        sessions.mkdir(parents=True)
+        path = sessions / "renamed.jsonl"
+        entries = [
+            {"type": "session", "id": "original"},
+            {"role": "user", "content": "Issue ID: demo__case-1"},
+            {"role": "assistant", "content": "answer\ufefftext", "usage": {"input": 10, "output": 3}},
+        ]
+        payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in entries).encode("utf-8-sig")
+        path.write_bytes(payload)
+
+        recorded = record_openclaw_jsonl_traces_in_window(
+            0, 1, profiles_root=profiles, trace_root=tmp_path / "traces", session_ids={"original"}
+        )
+
+        assert len(recorded) == 1
+        trace = json.loads(recorded[0].read_text(encoding="utf-8"))
+        assert trace["session_id"] == "original"
+        assert trace["steps"][0]["assistant_output"][0]["content"] == "answer\ufefftext"
+        assert trace["total_input_tokens"] == 10
+        assert path.read_bytes() == payload
+
     @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
     @pytest.mark.parametrize("damage", [b"\xe4\xb8", b'{"text":"\xff"}'])
     @pytest.mark.parametrize("position", ["middle", "tail"])
@@ -154,6 +199,28 @@ class TestRecordOpenClawJsonlTracesInWindow:
         assert f"line={4 if position == 'middle' else 5}" in caplog.text
         for path, payload in originals.items():
             assert path.read_bytes() == payload
+
+    @pytest.mark.parametrize("separator", ["\n", "\u2028"], ids=["newline", "legacy"])
+    @pytest.mark.parametrize("limit", ["integer", "nesting"])
+    def test_jsonl_reader_recovers_after_decoder_limit(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, separator: str, limit: str
+    ) -> None:
+        from swe_runner.trace_extraction.openclaw_jsonl import _iter_jsonl
+
+        if limit == "integer":
+            digits = sys.get_int_max_str_digits()
+            if not digits:
+                pytest.skip("Python integer conversion limit is disabled")
+            value = "1" * (digits + 1)
+        else:
+            value = "[" * 10_000 + "]" * 10_000
+
+        path = tmp_path / "session.jsonl"
+        records = ['{"id":"before"}', '{"data":' + value + "}", '{"id":"after"}']
+        path.write_text(separator.join(records), encoding="utf-8")
+
+        assert list(_iter_jsonl(path)) == [{"id": "before"}, {"id": "after"}]
+        assert f"Skipping malformed OpenClaw JSONL line file={path} line=2 " in caplog.text
 
     def test_jsonl_reader_propagates_filesystem_errors(self, tmp_path: Path) -> None:
         from swe_runner.trace_extraction.openclaw_jsonl import _iter_jsonl
@@ -691,6 +758,18 @@ class TestRecordOpenClawJsonlTracesInWindow:
 
 
 class TestTraceAnalysis:
+    @pytest.mark.parametrize(
+        ("models", "expected"),
+        [("model-1", "model-1"), ([None, "model-2", 7], "model-2"), (42, "fallback"), ([" "], "fallback")],
+    )
+    def test_model_labels_survive_non_list_metadata(self, tmp_path, models, expected):
+        directory = tmp_path / "case"
+        directory.mkdir()
+        trace = {"models": models, "model": "fallback"}
+        (directory / "trace1.json").write_text(json.dumps(trace), encoding="utf-8")
+        rows, _ = analyze_trace_files(tmp_path)
+        assert rows[0]["model"] == expected
+
     def test_analyze_trace_files_returns_per_trace_and_summary_rows(self, tmp_path):
         trace_root = tmp_path / "traces"
         case_dir = trace_root / "django__django-12345"
@@ -867,6 +946,42 @@ class TestTraceAnalysis:
         assert "工具结果近似Token数" not in detail_header
         assert "平均工具结果近似Token数" not in summary_header
 
+    def test_csv_export_localizes_rows_as_the_writer_consumes_them(self, tmp_path, monkeypatch):
+        traces = tmp_path / "traces"
+        for instance in ("first", "second"):
+            case = traces / instance
+            case.mkdir(parents=True)
+            for index in range(2):
+                (case / f"trace{index}.json").write_text("{}", encoding="utf-8")
+
+        # Check the order of production and consumption without a memory threshold.
+        localize = export._localized_row
+        writerows = csv.DictWriter.writerows
+        pending = 0
+
+        def count_row(row, columns):
+            nonlocal pending
+            pending += 1
+            return localize(row, columns)
+
+        def check_rows(writer, rows):
+            def consume():
+                nonlocal pending
+                for row in rows:
+                    assert pending == 1
+                    pending -= 1
+                    yield row
+
+            writerows(writer, consume())
+
+        monkeypatch.setattr(export, "_localized_row", count_row)
+        monkeypatch.setattr(csv.DictWriter, "writerows", check_rows)
+        output = tmp_path / "analysis"
+        write_trace_analysis_csvs(traces, output)
+        with (output / "trace_metrics" / "trace_metrics.csv").open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream))
+        assert [row[0] for row in rows[1:]] == ["first", "first", "second", "second"]
+
     def test_analyze_trace_files_can_limit_to_selected_files(self, tmp_path):
         trace_root = tmp_path / "traces"
         keep_dir = trace_root / "keep__case-1"
@@ -959,3 +1074,22 @@ def test_unrepresentable_integer_cost_uses_valid_estimate():
     from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
 
     assert _normalize_usage({"cost": 10**400, "estimated_cost": 0.0}) == {"cost": 0.0}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newline):
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "agents" / "django__django-12345" / "sessions" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = f"Repository: django/django{newline}Issue ID: \t{newline}Base Commit: abc"
+    messages = [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "done", "usage": {"input": 1}},
+    ]
+    path.write_text("\n".join(json.dumps({"type": "message", "message": msg}) for msg in messages))
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["issue_id"] == "django__django-12345"
+    assert extract_issue_id(prompt) is None

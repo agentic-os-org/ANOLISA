@@ -35,6 +35,7 @@ mod file_protection_rename_tests;
 mod file_protection_tree_read_tests;
 #[cfg(test)]
 mod file_protection_write_tests;
+mod pid_tree_policy;
 mod process_adoption;
 mod target_identity;
 use capability::{
@@ -52,6 +53,7 @@ pub use file_protection_map_writer::{
     FILE_PROTECTION_MAX_TARGETS, FILE_PROTECTION_NAME_MAX,
 };
 pub use file_protection_pinned_maps::PinnedFileProtectionMaps;
+pub use pid_tree_policy::PidTreePolicySelector;
 pub use target_identity::{
     procfs_start_time_from_boottime, resolve_process_identity, ProcessIdentity,
 };
@@ -1149,6 +1151,21 @@ fn pinned_engine_present_inner(
     let budget = HookBudget::for_pinned_reserve(reserve);
     let tracepoints_held =
         tracepoint_holder_owned_by_current_process(paths, allow_current_tracepoint_holder)?;
+    if reserve.pid_trees {
+        if !tracepoints_held || !paths.link("pid_tree_reserve").try_exists()? {
+            return Ok(false);
+        }
+        for name in [
+            "te_pid_members",
+            "te_pid_reserved",
+            "te_pid_tree_loss",
+            "te_pid_tree_active",
+        ] {
+            if !paths.map(name).try_exists()? {
+                return Ok(false);
+            }
+        }
+    }
     for spec in TRACEPOINTS {
         let exists = paths.link(spec.name).try_exists()?;
         let expected = tracepoint_needed(spec, budget);
@@ -2727,6 +2744,7 @@ struct HookReserve {
     advanced_tracepoints: bool,
     suppress_dataflow_tracepoints: bool,
     file_open_only: bool,
+    pid_trees: bool,
     policy_features: u32,
 }
 
@@ -2750,6 +2768,7 @@ impl HookReserve {
             advanced_tracepoints: true,
             suppress_dataflow_tracepoints: false,
             file_open_only: false,
+            pid_trees: false,
             policy_features: PINNED_POLICY_FEATURES,
         }
     }
@@ -2800,6 +2819,9 @@ impl HookReserve {
     }
 
     fn profile_marker(self) -> &'static str {
+        if self.pid_trees {
+            return "agentsight_profile_pid_tree_validation_v1";
+        }
         if self.file_open_only {
             if self.block_connect {
                 PINNED_CREDENTIAL_PROFILE_MARKER
@@ -2826,6 +2848,10 @@ impl HookReserve {
             Some(value) if value.eq_ignore_ascii_case("agent-file-guard") => {
                 Ok(HookReserve::agent_file_guard())
             }
+            Some("pid-tree-file-guard") => Ok(HookReserve {
+                pid_trees: true,
+                ..HookReserve::agent_file_guard()
+            }),
             Some(value) => Err(err(format!(
                 "unsupported ACTPLANE_PINNED_PROFILE value {value:?}"
             ))),
@@ -3496,14 +3522,28 @@ impl Loader {
         }
 
         let mut loader = EbpfLoader::new();
+        let object_features = if hook_reserve.pid_trees {
+            0
+        } else {
+            policy_features
+        };
         loader
             .allow_unsupported_maps()
             .set_global("enforce_mode", &enforce_mode, true)
-            .set_global("policy_features", &policy_features, true);
+            .set_global("policy_features", &object_features, true);
 
+        let object = if hook_reserve.pid_trees {
+            static PID_TREE_OBJECT: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/process-pid-tree.bpf.o"
+            )));
+            &PID_TREE_OBJECT.0
+        } else {
+            object_bytes()
+        };
         let mut bpf = loader
-            .load(object_bytes())
-            .map_err(|e| err(format!("Ebpf::load: {e}")))?;
+            .load(object)
+            .map_err(|e| err(format!("Ebpf::load: {e:?}")))?;
 
         // Populate writable array maps for updates and rules.
         populate_update_map(&mut bpf, &cfg)?;
@@ -3536,6 +3576,15 @@ impl Loader {
         load_exec_tail_programs(&mut bpf)?;
         let mut pending_links: Vec<(String, FdLink)> = Vec::new();
         let mut tracepoints_held = false;
+        if hook_reserve.pid_trees {
+            if !enforce || pin_paths.is_none() {
+                return Err(err(
+                    "PID tree profile requires live LSM and an isolated pin layout",
+                ));
+            }
+            pid_tree_policy::attach_membership(&mut bpf, &mut pending_links)?;
+            tracepoints_held = true;
+        }
 
         // Attach only the tracepoints required by this loaded hook set, then LSM
         // programs only when BPF LSM is active.

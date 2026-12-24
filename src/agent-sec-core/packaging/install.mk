@@ -78,6 +78,14 @@ install-sandbox: ## Install linux-sandbox binary only
 	install -d -m 0755 $(DESTDIR)$(BINDIR)
 	install -p -m 0755 $(BUILD_DIR)/linux-sandbox $(DESTDIR)$(BINDIR)/
 
+# Debian packages can stage this AppArmor 4 profile without loading host policy.
+.PHONY: stage-sandbox-apparmor
+stage-sandbox-apparmor: ## Stage the AppArmor profile for /usr/bin/linux-sandbox
+	@test -n $(call sandbox_shell_quote,$(DESTDIR)) && test $(call sandbox_shell_quote,$(BINDIR)) = /usr/bin || \
+		{ echo 'Set DESTDIR to the package root and PREFIX to /usr' >&2; exit 1; }
+	install -Dm 0644 packaging/apparmor/anolisa-linux-sandbox \
+		$(call sandbox_shell_quote,$(DESTDIR)/etc/apparmor.d/anolisa-linux-sandbox)
+
 .PHONY: install-tool
 install-tool: ## Install sign-skill.sh to LIBEXECDIR
 	install -d -m 0755 $(DESTDIR)$(LIBEXECDIR)
@@ -279,16 +287,33 @@ install-all-for-rpmbuild-v2: install-cli-v2 $(filter-out install-component-manif
 .PHONY: install-systemd-system
 install-systemd-system: install-sandbox-permissions ## Stage V2 system unit and preserve existing settings
 	install -d -m 0755 $(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)
+	install -d -m 0755 $(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)
+	@# Preserve discovery only for a legacy unit that used the missing default
+	@# file. A mask or an explicit config path does not imply prior discovery.
+	@config="$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json"; \
+	unit="$(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service"; \
+	legacy_unit=$(call sandbox_shell_quote,$(DESTDIR)$(SOURCE_SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service); \
+	v2_unit="$(DESTDIR)/usr/lib/systemd/system/agent-sec-core.service"; \
+	default_config="$(DESTDIR)/etc/agent-sec/skillsec.json"; \
+	if [ ! -e "$$config" ] && [ ! -L "$$config" ]; then \
+		if [ ! -e "$$unit" ] && [ ! -L "$$unit" ]; then \
+			unit="$$legacy_unit"; \
+			if [ ! -e "$$unit" ] && [ ! -L "$$unit" ] && [ "$(SYSTEM_SEC_CORE_CONFIG_DIR)" = /etc/agent-sec ]; then \
+				unit="$$v2_unit"; \
+			fi; \
+		fi; \
+		if [ ! -e "$$default_config" ] && [ ! -L "$$default_config" ] && \
+			[ ! -L "$$unit" ] && [ -f "$$unit" ] && \
+			grep -Eq '^ExecStart="/[^"]*/agent-sec-daemon" serve$$' "$$unit"; then \
+			(umask 077; set -C; printf '%s\n' '{"enableDefaultSkillDirs":true}' > "$$config"); \
+		else \
+			install -m 0600 packaging/systemd/skillsec.json "$$config"; \
+		fi; \
+	fi
 	sed -e 's|{bindir}|$(SYSTEMD_SERVICE_BINDIR)|g' \
 		-e 's|^\(ExecStart=.* serve\)$$|\1$(SYSTEMD_SKILLSEC_CONFIG_ARGS)|' $(SYSTEMD_SYSTEM_UNIT_TEMPLATE) \
 		> $(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service
 	chmod 0644 $(DESTDIR)$(SYSTEMD_SYSTEM_UNIT_DIR)/agent-sec-core.service
-	install -d -m 0755 $(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)
-	@if [ ! -e "$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json" ] && \
-		[ ! -L "$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json" ]; then \
-		install -m 0600 packaging/systemd/skillsec.json \
-			"$(DESTDIR)$(SYSTEM_SEC_CORE_CONFIG_DIR)/skillsec.json"; \
-	fi
 
 .PHONY: install-systemd-system-source
 install-systemd-system-source: install-sandbox-permissions ## Install V2 system unit for source builds

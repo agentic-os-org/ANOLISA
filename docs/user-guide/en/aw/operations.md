@@ -27,6 +27,10 @@ Resident Pi, Claude SDK, Qoder SDK, and QwenPaw tasks report `instances[].scope_
 - Idle health checks run 2 seconds after the previous check finishes; the service blocks a scope after 15 seconds without a successful check.
 - If `covered_bridge` enters `failed`, AW blocks covered calls on that task while healthy sibling tasks keep running. Drain and close the failed task, then start a new managed task. If native cleanup cannot be confirmed, restart the task owner. AW never replays failed calls automatically.
 
+If a native QwenPaw Hook refuses a tool call, the tool stays unexecuted.
+The Agent can continue the reply after the result checks. See
+[QwenPaw resident behavior](../../../developer-guide/en/aw/agents/qwenpaw.md#resident-behavior-strict-output-skill-checks-and-compaction).
+
 ## Check installation
 
 For local Provider extensions, check inventory and file integrity against your `AW_EXTENSION_PREFIX`:
@@ -83,6 +87,15 @@ Stop any AW process holding package files before uninstalling. For root-managed 
 
 `state_dir/journal` stores AW call metadata. See [Tokenless data and privacy](tokenless.md#data-and-privacy) for tool-text retention settings.
 
+`aw-service` keeps the last 4,096 released audit chains. Ordinary chains and observation chains share this limit.
+It automatically deletes older chains and their shadow records, including when the service restarts.
+Active chains and lifecycle receipts used to detect duplicate requests are outside this limit.
+During recovery, the service also keeps incomplete chains and records it cannot identify or verify.
+
+For long-term storage, run [`aw audit-export`](../../../developer-guide/en/aw/reference/cli.md#public-audit-export) regularly.
+Save each page outside the journal before the chain expires.
+If the service deletes a chain before you finish, the next read with its cursor returns `history_missing`.
+
 | Symptom / Condition | Cause | Action |
 | --- | --- | --- |
 | Validation passes, but `aw run` fails | Wrong Agent version, missing binary path, or Provider error | Check the reported Agent version, executable path, and Provider configuration. |
@@ -90,7 +103,7 @@ Stop any AW process holding package files before uninstalling. For root-managed 
 | Configuration edits do not take effect | Old AW service is still running | Exit Agents, run `aw service stop` with the original config, and relaunch. |
 | Unsafe configuration or directory error | Wrong owner, group/other write permissions, or symlink | Use a private directory owned by your user without symlinks. |
 | Service protocol mismatch | Running service uses a different AW build | Stop the service with the old `aw` binary, then use the new `aw` binary consistently. |
-| Stale socket left after forced exit | Previous service crashed or was killed | Relaunch in the same private state directory; AW recovers owned refused sockets and preserves the journal. |
+| Stale socket left after forced exit | Previous service crashed or was killed | Relaunch in the same private state directory. AW recovers owned refused sockets and applies the retention limit. |
 | `native_event_limit` error | Managed Agent hit its per-instance event cap | Restart the AW-managed Agent instance (a new native session alone does not reset the counter). |
 | Empty Tokenless statistics | No eligible tool calls ran, or recording is off | Trigger a supported text tool call and check `TOKENLESS_STATS_ENABLED`. |
 

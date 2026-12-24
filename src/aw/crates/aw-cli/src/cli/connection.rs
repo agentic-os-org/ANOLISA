@@ -30,6 +30,12 @@ struct Connection {
     identity: Identity,
 }
 
+impl Connection {
+    fn matches(&self, paths: &launch_service::ServicePaths) -> bool {
+        self.socket == paths.socket && self.identity.config_revision == paths.config_revision
+    }
+}
+
 fn private_directory(path: &Path, create: bool) -> Result<bool> {
     if create {
         match DirBuilder::new().mode(0o700).create(path) {
@@ -133,11 +139,11 @@ fn check_cancelled() -> Result<()> {
     Ok(())
 }
 
-fn lock(path: &Path, deadline: Instant) -> Result<File> {
+fn lock(path: &Path, deadline: Instant, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(create)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -159,13 +165,37 @@ fn lock(path: &Path, deadline: Instant) -> Result<File> {
     Err("AW connection is being changed; retry explicitly".into())
 }
 
-pub(super) fn connect_recorded(config: &Path, deadline: Instant) -> Result<Option<Client>> {
+// Keep a mutable configuration pinned during a read-only service probe.
+// Only a launch that can publish a new record may redirect the configuration.
+pub(super) fn lock_recorded(
+    config: &Path,
+    expected: &launch_service::ServicePaths,
+    deadline: Instant,
+) -> Result<Option<File>> {
+    let Some((configuration, path)) = location(config, false)? else {
+        return Ok(None);
+    };
+    let guard = lock(&path, deadline, false)?;
+    if read(&path, &configuration)?.is_some_and(|record| !record.matches(expected)) {
+        return Err("configuration path already selects another service".into());
+    }
+    Ok(Some(guard))
+}
+
+pub(super) fn connect_recorded(
+    config: &Path,
+    expected: Option<&launch_service::ServicePaths>,
+    deadline: Instant,
+) -> Result<Option<Client>> {
     let Some((configuration, path)) = location(config, false)? else {
         return Ok(None);
     };
     let Some(connection) = read(&path, &configuration)? else {
         return Ok(None);
     };
+    if expected.is_some_and(|paths| !connection.matches(paths)) {
+        return Err("--binding does not match the recorded AW service".into());
+    }
     let client = Client::connect(&connection.socket, deadline)?;
     if client.identity() != &connection.identity {
         return Err("recorded AW service changed; reconnect explicitly before updating".into());
@@ -189,7 +219,7 @@ impl LockedRecord {
         let Some((configuration, path)) = location(config, create)? else {
             return Ok(None);
         };
-        let lock = lock(&path, deadline)?;
+        let lock = lock(&path, deadline, true)?;
         check_cancelled()?;
         let previous = read(&path, &configuration)?;
         Ok(Some(Self {
@@ -262,10 +292,23 @@ pub(super) fn launch(
     create: bool,
     deadline: Instant,
 ) -> Result<EnsuredService> {
-    let ensure =
-        || launch_service::ensure_service_cancellable(bytes, executable, deadline, &CANCELLED);
+    let record = launch_record(config, bytes, create, deadline)?;
+    let service =
+        launch_service::ensure_service_cancellable(bytes, executable, deadline, &CANCELLED)?;
+    if let Some(record) = record {
+        record.save(&service.paths.socket, &service.client)?;
+    }
+    Ok(service)
+}
+
+fn launch_record(
+    config: &Path,
+    bytes: &[u8],
+    create: bool,
+    deadline: Instant,
+) -> Result<Option<LockedRecord>> {
     let Some(mut record) = LockedRecord::open(config, create, deadline)? else {
-        return Ok(ensure()?);
+        return Ok(None);
     };
     let probe = deadline.min(Instant::now() + Duration::from_secs(5));
     if let Some((client, _)) = record.reconnect(bytes, probe)? {
@@ -273,9 +316,35 @@ pub(super) fn launch(
             return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
         }
     }
-    let service = ensure()?;
-    record.save(&service.paths.socket, &service.client)?;
-    Ok(service)
+    Ok(Some(record))
+}
+
+// Release the record before the helper repeats discovery under the startup
+// lock. Only a missing or refused on-demand endpoint can need that helper.
+pub(super) fn reuse_service(
+    config: &Path,
+    bytes: &[u8],
+    paths: &launch_service::ServicePaths,
+    deadline: Instant,
+) -> Result<Option<u32>> {
+    let record = launch_record(config, bytes, false, deadline)?;
+    let (client, pid) = match launch_service::probe_service(paths, deadline) {
+        Ok(service) => service,
+        Err(aw_service::Error::Io(error))
+            if paths.on_demand()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(record) = record {
+        record.save(&paths.socket, &client)?;
+    }
+    Ok(Some(pid))
 }
 
 // Keep an owned child handle alive until the caller finishes using the client.

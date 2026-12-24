@@ -13,19 +13,22 @@ call, which is per-turn (one user message), not per-session.
 
 from __future__ import annotations
 
+import re
 import secrets
 import threading
 from datetime import datetime, timezone
 from typing import Any
 
 from .checkpoint_manager import (
+    CommandOutput,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
+    plugin_config_lock,
     resolve_workspace_path,
     workspace_registration_path,
 )
-from .config import MSG_TRUNCATE_LEN
+from .config import MSG_TRUNCATE_LEN, emit_diagnostic
 from .cron import CrontabManager
 from .tools import TOOLS, check_ws_ckpt_available
 
@@ -35,6 +38,7 @@ from .tools import TOOLS, check_ws_ckpt_available
 
 _last_user_message: dict[str, str] = {}
 _msg_lock = threading.Lock()
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 # ---------------------------------------------------------------------------
@@ -49,11 +53,18 @@ def _has_configured_workspace(workspace: Any) -> bool:
 
 def _warn_checkpoint_skipped(reason: str) -> None:
     """Record a skipped checkpoint in the host's diagnostic output."""
-    print(
+    emit_diagnostic(
         f"[ws-ckpt] Automatic checkpoint skipped: {reason.rstrip('.')}. "
-        "Run ws-ckpt-config view to check the configuration.",
-        flush=True,
+        "Run ws-ckpt-config view to check the configuration."
     )
+
+
+def _init_already_registered(output: CommandOutput) -> bool:
+    """Return True only when the CLI's first diagnostic confirms registration."""
+    if output.exit_code == 0:
+        return False
+    stderr = _ANSI_ESCAPE_RE.sub("", output.stderr)
+    return stderr.startswith("Error [AlreadyInitialized]:")
 
 
 def _resolve_workspace_or_skip(
@@ -86,24 +97,31 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     """Handle on_session_start — init the workspace then create a baseline checkpoint."""
     manager = get_manager()
 
-    # Sync cron schedules — independent of autoCheckpoint
-    ws = manager.config.workspace
-    has_workspace = _has_configured_workspace(ws)
-    if has_workspace and "\x00" not in ws:
+    # Read and sync together so a session cannot reinstall a removed job.
+    with plugin_config_lock:
+        ws = manager.config.workspace
+        has_workspace = _has_configured_workspace(ws)
         schedules = manager.config.cron_schedules
-        if schedules:
+        if has_workspace and "\x00" not in ws and schedules:
             try:
+                CrontabManager.clear_last_lock_error()
                 if CrontabManager.sync_with_retry(ws, schedules):
-                    print(
-                        f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)",
-                        flush=True,
+                    emit_diagnostic(
+                        f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)"
                     )
                 else:
-                    print("[ws-ckpt] Cron sync failed after 3 attempts", flush=True)
+                    lock_err = CrontabManager.last_lock_error()
+                    if lock_err is not None:
+                        emit_diagnostic(
+                            f"[ws-ckpt] Cron sync failed due to cron lock failure: {lock_err.message}"
+                        )
+                    else:
+                        emit_diagnostic("[ws-ckpt] Cron sync failed after 3 attempts")
             except Exception as e:
-                print(f"[ws-ckpt] Cron sync error: {e}", flush=True)
+                emit_diagnostic(f"[ws-ckpt] Cron sync error: {e}")
+        auto_checkpoint = manager.config.auto_checkpoint
 
-    if not manager.config.auto_checkpoint:
+    if not auto_checkpoint:
         return
 
     if not has_workspace:
@@ -119,13 +137,13 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     if _refuse_if_cwd_inside_workspace(resolved_workspace):
         return
 
-    # Idempotent: ws-ckpt init is a no-op if the workspace is already registered,
-    # so eager-init here avoids the implicit init-on-first-checkpoint cost.
+    # Eager-init avoids the implicit init-on-first-checkpoint cost. A confirmed
+    # live registration is already sufficient for this and later sessions; other
+    # failures still stop the hook before a baseline can be created.
     init_output = manager.init_workspace(workspace=resolved_workspace)
-    if init_output.exit_code != 0:
-        print(
-            f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}",
-            flush=True,
+    if init_output.exit_code != 0 and not _init_already_registered(init_output):
+        emit_diagnostic(
+            f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}"
         )
         return
 
@@ -145,10 +163,13 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         workspace=ws,
     )
 
-    if result.success:
-        print(f"[ws-ckpt] Initial snapshot saved ✓ {result.snapshot}", flush=True)
+    if result.skipped:
+        reason = result.reason or result.message
+        emit_diagnostic(f"[ws-ckpt] Initial snapshot skipped: {reason}")
+    elif result.success:
+        emit_diagnostic(f"[ws-ckpt] Initial snapshot saved ✓ {result.snapshot}")
     else:
-        print(f"[ws-ckpt] Initial snapshot failed ✗ {result.message}", flush=True)
+        emit_diagnostic(f"[ws-ckpt] Initial snapshot failed ✗ {result.message}")
 
 
 def _on_pre_llm_call(
@@ -228,10 +249,13 @@ def _on_session_end(
         workspace=ws,
     )
 
-    if result.success:
-        print(f"[ws-ckpt] Turn {turn} snapshot saved ✓ {result.snapshot}", flush=True)
+    if result.skipped:
+        reason = result.reason or result.message
+        emit_diagnostic(f"[ws-ckpt] Turn {turn} snapshot skipped: {reason}")
+    elif result.success:
+        emit_diagnostic(f"[ws-ckpt] Turn {turn} snapshot saved ✓ {result.snapshot}")
     else:
-        print(f"[ws-ckpt] Turn {turn} snapshot failed ✗ {result.message}", flush=True)
+        emit_diagnostic(f"[ws-ckpt] Turn {turn} snapshot failed ✗ {result.message}")
 
 
 # ---------------------------------------------------------------------------

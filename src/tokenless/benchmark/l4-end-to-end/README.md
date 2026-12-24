@@ -518,9 +518,22 @@ arrives. Its `ended_at` records completion when there is no selection manifest.
 When both files exist, the selection manifest describes the current attempt.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Every retry archives the old run tree before
+and suppress the pooled rate. Within a current evaluation report, submitted
+patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
+and `empty_patch_ids` also remain `unscored` (marking the cell
+`evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and
+`instances_failing_most_often`, and suppressing the affected repeat and pooled
+solve rates) until a clean re-grading supplies verdicts. Every retry archives
+the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
+
+Without a selection manifest, the collector uses `run/run_metadata.json`
+to check completion. The runner records `ended_at` as an extended timestamp
+such as `2026-12-01T00:00:00.123456789Z`. Use `YYYY-MM-DD` and `HH:MM:SS`
+separated by `T`, `t` or a space. Fractional seconds and a zone (`Z`, `z`
+or `±HH:MM`) are optional. A missing timestamp, a compact date or an invalid
+offset such as `+00:60` leaves the shard pending.
 
 ## Inputs this repository does not contain
 

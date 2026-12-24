@@ -362,6 +362,8 @@ fn render_human(payload: &RestartPayload, no_color: bool) {
 mod tests {
     use super::*;
 
+    use std::collections::BTreeMap;
+
     use crate::commands::tier1::rpm_install;
     use crate::context::InstallMode;
     use anolisa_core::domain::{
@@ -484,22 +486,38 @@ mod tests {
         store.save(&state_path).expect("save state");
     }
 
-    /// Fake `CommandRunner` returning a canned `rpm -ql` listing (or a spawn
-    /// error), so the RPM discovery path is exercised without a real `rpm`.
+    /// Replay RPM requirements and package manifests without touching the host.
+    #[derive(Default)]
     struct FakeRpm {
-        stdout: String,
-        code: Option<i32>,
+        listings: BTreeMap<String, String>,
+        default_listing: String,
+        failed_package: Option<String>,
         spawn_err: Option<std::io::ErrorKind>,
+        requires_stdout: Option<String>,
     }
 
     impl CommandRunner for FakeRpm {
-        fn run(&self, _program: &str, _args: &[&str]) -> std::io::Result<CommandOutput> {
+        fn run(&self, _program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
             if let Some(kind) = self.spawn_err {
                 return Err(std::io::Error::new(kind, "fake spawn failure"));
             }
+            if args.get(1) == Some(&"--requires") {
+                return Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: self.requires_stdout.clone().unwrap_or_default(),
+                    stderr: String::new(),
+                });
+            }
+            assert_eq!(args.get(1), Some(&"--list"));
+            let package = args.last().copied().unwrap_or_default();
+            let stdout = self
+                .listings
+                .get(package)
+                .unwrap_or(&self.default_listing)
+                .clone();
             Ok(CommandOutput {
-                code: self.code,
-                stdout: self.stdout.clone(),
+                code: Some(i32::from(self.failed_package.as_deref() == Some(package))),
+                stdout,
                 stderr: String::new(),
             })
         }
@@ -507,9 +525,8 @@ mod tests {
 
     fn fake_query(listing: &str) -> RpmPackageQuery<FakeRpm> {
         RpmPackageQuery::with_runner(FakeRpm {
-            stdout: listing.to_string(),
-            code: Some(0),
-            spawn_err: None,
+            default_listing: listing.to_string(),
+            ..Default::default()
         })
     }
 
@@ -799,13 +816,92 @@ mod tests {
     }
 
     #[test]
+    fn discover_rpm_units_includes_the_pinned_core_payload() {
+        // Split packaging: the recorded meta package owns no files at all; the
+        // units live in its required `-core` payload.
+        let query = RpmPackageQuery::with_runner(FakeRpm {
+            listings: BTreeMap::from([(
+                "agentsight-core".to_string(),
+                "/usr/lib/systemd/system/agentsight.service\n\
+                 /usr/lib/systemd/system/agentsight-enforcer.service\n"
+                    .to_string(),
+            )]),
+            requires_stdout: Some(
+                "agentsight-core = 0.16.2-1.alnx4\n\
+                 systemd\n\
+                 rpmlib(VersionedDependencies) = 4.16\n\
+                 /usr/bin/needed\n"
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        let (units, notes) = discover_rpm_units(Some("agentsight"), "agentsight", &query)
+            .expect("split-package discovery ok");
+        assert_eq!(units.len(), 2, "both payload units expected: {units:?}");
+        assert!(units.iter().any(|u| u.unit == "agentsight.service"));
+        assert!(
+            units
+                .iter()
+                .any(|u| u.unit == "agentsight-enforcer.service")
+        );
+        assert!(
+            units.iter().all(|u| u.scope == ServiceScope::System),
+            "{units:?}"
+        );
+        assert!(units.iter().all(|u| u.component == "agentsight"));
+        assert!(
+            notes.is_empty(),
+            "no template guidance expected here: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn discover_rpm_units_excludes_service_bearing_runtime_dependencies() {
+        let query = RpmPackageQuery::with_runner(FakeRpm {
+            listings: BTreeMap::from([(
+                "systemd".to_string(),
+                "/usr/lib/systemd/system/systemd-logind.service\n".to_string(),
+            )]),
+            default_listing: "/usr/lib/systemd/system/agent-sec-core.service\n".to_string(),
+            requires_stdout: Some("systemd\n".to_string()),
+            ..Default::default()
+        });
+        let (units, notes) =
+            discover_rpm_units(Some("agent-sec-core"), "sec-core", &query).unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0].unit, "agent-sec-core.service");
+    }
+
+    #[test]
+    fn discover_rpm_units_fails_when_a_required_manifest_is_unreadable() {
+        for package in ["ws-ckpt", "ws-ckpt-core"] {
+            let query = RpmPackageQuery::with_runner(FakeRpm {
+                failed_package: Some(package.to_string()),
+                requires_stdout: Some("ws-ckpt-core = 0.7.2-1.alnx4\n".to_string()),
+                ..Default::default()
+            });
+            let err = discover_rpm_units(Some("ws-ckpt"), "ws-ckpt", &query).unwrap_err();
+            assert!(err.reason().contains(&format!("'{package}'")), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn discover_rpm_units_meta_with_empty_closure_still_discovers_nothing() {
+        // No dependency closure and an empty manifest keeps the previous
+        // "no restartable units" contract — an empty discovery, not an error.
+        let (units, notes) = discover_rpm_units(Some("agentsight"), "agentsight", &fake_query(""))
+            .expect("empty manifest without closure is a normal empty discovery");
+        assert!(units.is_empty() && notes.is_empty());
+    }
+
+    #[test]
     fn discover_rpm_units_tooling_missing_maps_to_actionable_error() {
         // `rpm` absent (spawn NotFound) → the uniform rpm/dnf-not-found message,
         // not a generic "command not found".
         let query = RpmPackageQuery::with_runner(FakeRpm {
-            stdout: String::new(),
-            code: None,
             spawn_err: Some(std::io::ErrorKind::NotFound),
+            ..Default::default()
         });
         let err = discover_rpm_units(Some("agent-memory"), "agent-memory", &query)
             .expect_err("missing rpm tooling must error");

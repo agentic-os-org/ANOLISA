@@ -36,10 +36,34 @@ def resolve_builtin_skill_path(skills_dir: Path | None = None) -> Path:
     return root / SKILL_NAME / "SKILL.md"
 
 
+def _validate_single_path_component(instance_id: str) -> str:
+    if (
+        not isinstance(instance_id, str)
+        or not instance_id
+        or not instance_id.strip()
+        or instance_id != instance_id.strip()
+        or "\x00" in instance_id
+        or instance_id in (".", "..")
+        or "/" in instance_id
+        or "\\" in instance_id
+    ):
+        raise ValueError(f"Invalid instance_id for custom prompt: {instance_id!r}")
+    candidate_rel = Path(instance_id)
+    if candidate_rel.is_absolute() or candidate_rel.name != instance_id or len(candidate_rel.parts) != 1:
+        raise ValueError(f"Invalid instance_id for custom prompt: {instance_id!r}")
+    return instance_id
+
+
 def resolve_custom_prompt_path(instance_id: str, prompts_dir: Path | None = None) -> Path:
-    """Resolve a per-instance prompt path using the original resource naming."""
+    """Resolve a per-instance prompt path confined inside *prompts_dir*."""
+    clean_id = _validate_single_path_component(instance_id)
     root = prompts_dir or CUSTOM_PROMPTS_DIR
-    return root / instance_id
+    resolved_root = root.resolve()
+    candidate = root / clean_id
+    resolved_candidate = candidate.resolve()
+    if resolved_candidate.parent != resolved_root:
+        raise ValueError(f"Custom prompt path for {instance_id!r} escapes prompts directory {root}")
+    return candidate
 
 
 def load_custom_prompt(instance_id: str, *, prompts_dir: Path | None = None) -> str | None:
@@ -50,13 +74,13 @@ def load_custom_prompt(instance_id: str, *, prompts_dir: Path | None = None) -> 
         return None
 
     try:
-        content = prompt_file.read_text(encoding="utf-8").strip()
+        content = prompt_file.read_text(encoding="utf-8-sig").strip()
         if content:
             logger.info("CUSTOM_PROMPT_LOADED instance=%s file=%s size=%d", instance_id, prompt_file, len(content))
             return content
         logger.info("CUSTOM_PROMPT_EMPTY instance=%s file=%s", instance_id, prompt_file)
         return None
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         logger.warning("CUSTOM_PROMPT_LOAD_FAILED instance=%s file=%s error=%s", instance_id, prompt_file, exc)
         return None
 
@@ -68,8 +92,8 @@ def load_required_custom_prompt(instance_id: str, *, prompts_dir: Path | None = 
         raise FileNotFoundError(f"Per-case prompt file not found for {instance_id}: {prompt_file}")
 
     try:
-        content = prompt_file.read_text(encoding="utf-8").strip()
-    except OSError as exc:
+        content = prompt_file.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
         raise RuntimeError(f"Failed to load per-case prompt for {instance_id}: {prompt_file}") from exc
 
     if not content:
@@ -80,8 +104,14 @@ def load_required_custom_prompt(instance_id: str, *, prompts_dir: Path | None = 
 
 
 def builtin_skill_available(*, skills_dir: Path | None = None) -> bool:
-    """Return whether the optional package-local SWE-bench skill is bundled."""
-    return resolve_builtin_skill_path(skills_dir).is_file()
+    """Return whether a readable, non-empty package-local SWE-bench skill is bundled."""
+    skill_path = resolve_builtin_skill_path(skills_dir)
+    if not skill_path.is_file():
+        return False
+    try:
+        return bool(skill_path.read_text(encoding="utf-8-sig").strip())
+    except (OSError, UnicodeError):
+        return False
 
 
 def load_builtin_skill_text(*, skills_dir: Path | None = None) -> str:
@@ -91,8 +121,8 @@ def load_builtin_skill_text(*, skills_dir: Path | None = None) -> str:
         raise FileNotFoundError(f"SWE-bench skill file is not available: {skill_path}")
 
     try:
-        content = skill_path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
+        content = skill_path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
         raise RuntimeError(f"Failed to load SWE-bench skill from {skill_path}") from exc
 
     if not content:

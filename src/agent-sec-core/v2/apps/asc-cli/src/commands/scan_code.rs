@@ -8,6 +8,11 @@ use clap::Args;
 
 use crate::InputError;
 
+/// Every engine mode the daemon serves; the CLI rejects anything else locally,
+/// so an unknown or empty `--mode` is a usage error rather than a silent run
+/// of the regex engine.
+const SUPPORTED_MODES: [&str; 2] = ["regex", "llm"];
+
 /// Scans one Bash or Python snippet through `asc-daemon`.
 ///
 /// `--code` is the V1 argv channel and inherits the platform's single-argument
@@ -43,11 +48,14 @@ impl ScanCodeCommand {
 
     /// Builds the request sent to the code-scan Action handler.
     pub(crate) fn request(&self) -> Result<DaemonRequest, InputError> {
+        if !SUPPORTED_MODES.contains(&self.mode.as_str()) {
+            return Err(InputError::InvalidCodeMode(self.mode.clone()));
+        }
         let code = self.source()?;
         if code.trim().is_empty() {
             return Err(InputError::EmptyCode);
         }
-        Ok(DaemonRequest {
+        let request = DaemonRequest {
             trace_context: None,
             compatibility: None,
             method: method::ACTION_CODE_SCAN.to_owned(),
@@ -57,7 +65,11 @@ impl ScanCodeCommand {
                 rules: None,
                 mode: Some(self.mode.clone()),
             })?,
-        })
+        };
+        if !fits_business_frame(&request)? {
+            return Err(InputError::CodeTooLarge);
+        }
+        Ok(request)
     }
 
     /// Resolves the source from exactly one channel, reading a file or stdin
@@ -81,11 +93,13 @@ impl ScanCodeCommand {
     }
 }
 
-/// Reads a whole source over a file or stdin and bounds it to the daemon frame.
+/// Reads a whole source over a file or stdin, stopping at the raw frame size.
 ///
-/// The daemon carries the source in the 4 MiB business frame, so a larger
-/// source can never be delivered; rejecting it here names the actual limit
-/// instead of surfacing a transport failure. Non-UTF-8 bytes are reported,
+/// JSON encoding never shrinks a source, so anything longer than the 4 MiB
+/// business frame can never be delivered and is rejected without reading
+/// further, naming the actual limit instead of surfacing a transport failure.
+/// Sources within that bound still may not fit once encoded; the exact
+/// check runs in [`ScanCodeCommand::request`]. Non-UTF-8 bytes are reported,
 /// never lossily repaired, matching the other source-carrying commands.
 fn read_source(reader: impl std::io::Read) -> Result<String, InputError> {
     let limit = asc_daemon_client::MAX_FRAME_BYTES;
@@ -98,4 +112,17 @@ fn read_source(reader: impl std::io::Read) -> Result<String, InputError> {
         return Err(InputError::CodeTooLarge);
     }
     String::from_utf8(bytes).map_err(|_| InputError::CodeUtf8)
+}
+
+/// Whether the encoded request fits the daemon's business frame.
+///
+/// The transport admits a request by its serialized size, and JSON escaping
+/// can grow a source well past its raw length, so this measures the same
+/// bytes with the protocol's own budget rule. Propagation members that the
+/// client attaches later are charged to their separate allowance and never
+/// reduce the business budget, so they are deliberately absent here.
+fn fits_business_frame(request: &DaemonRequest) -> Result<bool, serde_json::Error> {
+    let mut payload = serde_json::to_vec(request)?;
+    payload.push(b'\n');
+    asc_daemon_protocol::request_fits_budget(&payload)
 }

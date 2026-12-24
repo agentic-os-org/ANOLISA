@@ -133,7 +133,7 @@ pub enum ErrorCode {
 | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------ |
 | `WorkspaceNotFound`                                                                                                     | 工作区未注册                                                                     | 调用方传了未 init 的路径                   |
 | `SnapshotNotFound`                                                                                                      | 快照不存在 / 前缀无法解析 / 祖先链断裂                                           | rollback / delete 目标找不到；`-n` 遇到 head 为空、parent 链中断或深度不足 |
-| `AlreadyInitialized`                                                                                                    | 工作区已被 daemon 管理                                                           | init 重复调用（幂等成功）                  |
+| `AlreadyInitialized`                                                                                                    | 工作区已被 daemon 管理                                                           | 显式 init 重复调用返回该错误；Plugin 可据此确认注册仍存活并继续创建基线 |
 | `SnapshotAlreadyExists`                                                                                                 | 同 workspace 内 snapshot id 冲突                                                 | checkpoint id 重复                         |
 | `WriteLockConflict`                                                                                                     | 工作区正在写入                                                                   | inotify 检测到 in-flight 写                |
 | `CwdOccupied`                                                                                                           | 确认有进程把 cwd 设在工作区内                                                    | init / rollback 拒绝执行（NOT retryable）  |
@@ -225,7 +225,8 @@ ws-ckpt init -w <workspace>
 设计取舍：
 
 - **路径作为身份**：用 path-hash 而非 inode，是为了让 daemon 重启 / 子卷恢复后还能找回工作区（inode 会变，path 不变）
-- **三种重入路径**：① 已注册工作区的 init 是幂等 no-op；② daemon 重启后发现 symlink 仍指向 `<data_root>/<ws_id>`，触发 `adopt_existing_subvol` 重新登记；③ symlink 不存在但 ws_id 命中持久化记录，按"恢复模式"重建索引
+- **三种重入路径**：① 已注册工作区的显式 init 返回 `AlreadyInitialized`，不再替换目录；Hermes Plugin 将该错误视为注册存活的确认并继续创建基线；② daemon 重启后发现 symlink 仍指向 `<data_root>/<ws_id>`，触发 `adopt_existing_subvol` 重新登记；③ symlink 不存在但 ws_id 命中持久化记录，按“恢复模式”重建索引
+- **绝对路径边界**：显式 `Init` 请求在 lookup、恢复或 bootstrap 之前拒绝相对路径，避免旧客户端把名字解析到 daemon 的工作目录；`status` / `list` 仍接受工作区 ID
 - **cwd 占用守卫**：在 rsync 之前调用 `guard_cwd_occupants`（含 bind-mount 别名推导），避免 symlink swap 撕掉其他进程的 cwd。扫描失败返回 `CwdScanFailed`（可重试），确认有占用返回 `CwdOccupied`（不可重试）
 - **非 UTF-8 路径拒绝**：canonicalize 后检查 `to_str().is_none()`，拒绝非 UTF-8 路径——lossy 字符串写入 manifest 后 daemon 重启会 IO 失败
 - **故障安全**：BtrfsBase InPlace 模式下先 `rename` 原目录为 `.pre-init-bak`，再用 `cp --reflink=always`（CoW 零拷贝）迁移数据；任何步骤失败都能从 backup 完整恢复用户数据。`backup_owned` 标记保证只有本次 init 创建的 backup 才会被 cleanup 还原，不会覆盖用户的其他数据
@@ -632,12 +633,18 @@ pub struct DaemonState {
    mount/data root 就绪后同步恢复可证明的 interrupted rollback，再重建 in-memory state 和 watcher，
    并按 Btrfs lineage 校正过期的 `index.head`
 6. `save_manifest`：持久化初始状态（bootstrap 可能改了 backend 选择）
-7. `util::ensure_symlinks`：重启后修复工作区 symlink
+7. `util::ensure_symlinks`：重启后仅在父目录为真实非 symlink 目录时重建缺失（`ENOENT`）的工作区 symlink 并补挂 watcher；已存在的条目（包括健康注册以及损坏/失配的 symlink、普通文件或目录等异常条目）保持原样不修改，异常时记录告警并提示人工恢复步骤
 8. `seccomp::apply_seccomp_filter`
-9. `scheduler::start_scheduler` 启动后台任务
-10. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
+9. 注册 SIGTERM / SIGINT 处理器，SIGHUP 保持 no-op（reload 走 IPC）
+10. `scheduler::start_scheduler` 启动后台任务并返回停止令牌
 11. spawn `listener::run_listener` 进入 accept 循环
-12. 等待 shutdown 信号 → cancel token → drain listener → flush 所有 index.json → save final state.json → 删 lockfile
+12. 收到退出信号后取消并等待 listener。listener 意外退出也会执行以下收尾步骤。
+13. 通知调度器停止，等待连接处理任务和调度任务结束。已开始的自动清理会完成本轮操作。
+14. 等待这些任务提交到阻塞线程池的索引、清单和策略写入完成。即使连接处理任务已经被取消，
+    仍需等待它提交的写入，以免旧索引覆盖最终状态。策略更新和重置会持有工作区变更锁和策略锁，
+    直到内存同步完成，避免排队的自动清理沿用旧策略。已进入索引归档阶段的注销操作会持有
+    初始化锁和工作区变更锁，直到清单提交或索引回滚完成，避免最终写盘把索引和策略分开。
+15. 写入各工作区的 `index.json`，保存最终的 `state.json`，再释放并删除 lockfile。
 
 ---
 

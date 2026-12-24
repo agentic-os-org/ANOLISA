@@ -18,9 +18,9 @@ mod shutdown;
 
 pub use config::{ConfigError, ServiceConfig};
 pub use dispatcher::{
-    ConnectionSession, DispatchControl, DispatchError, DispatchRequest, PeerCredentials, PeerPidfd,
-    RejectedRequest, RejectionEncoder, RejectionReason, RequestDispatcher, ResponseDisposition,
-    SessionStep, StartedSession,
+    ConnectionSession, DispatchControl, DispatchError, DispatchOptions, DispatchRequest,
+    PeerCredentials, PeerPidfd, RejectedRequest, RejectionEncoder, RejectionReason,
+    RequestDispatcher, ResponseDisposition, SessionStep, StartedSession,
 };
 pub use server::{
     BindError, BoundUnixSocket, SESSION_FRAME_BYTES, ServeError, ServeReport, UnixService,

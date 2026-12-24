@@ -87,7 +87,8 @@ class TestSessionTraceUtf8(unittest.TestCase):
                 "mode disabled; a real non-UTF-8 locale is required."
             )
 
-    def convert(self, text: str, *, escaped: bool, utf8_mode: bool) -> None:
+    def convert(self, text: str, *, escaped: bool, utf8_mode: bool,
+                encoding: str = "utf-8") -> None:
         events = [
             {
                 "type": "message",
@@ -110,7 +111,7 @@ class TestSessionTraceUtf8(unittest.TestCase):
         ]
         self.session.write_text(
             "".join(json.dumps(event, ensure_ascii=escaped) + "\n" for event in events),
-            encoding="utf-8",
+            encoding=encoding,
         )
         result = subprocess.run(
             [
@@ -160,6 +161,9 @@ class TestSessionTraceUtf8(unittest.TestCase):
         self.assertEqual(end["total_tokens"], 22)
         self.assertEqual(end["final_text"], text)
         self.assertEqual(json.loads(result.stdout)["input_tokens"], 17)
+
+    def test_session_signature_preserves_first_turn_and_embedded_bom(self) -> None:
+        self.convert("café\ufefftest", escaped=False, utf8_mode=True, encoding="utf-8-sig")
 
     def test_literal_utf8_session_under_legacy_file_encoding(self) -> None:
         self.require_legacy_file_encoding()

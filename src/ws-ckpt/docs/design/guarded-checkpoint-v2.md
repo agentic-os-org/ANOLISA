@@ -39,10 +39,9 @@ every ordinary content write inside that subvolume.
 
 The registered path is replaceable by the workspace owner, so it is only the
 daemon's saved user-facing representation. V2 performs a point-in-time symlink
-mapping check before identity resolution and creation. Empty-workspace checks
-and snapshot creation always use the internal `data_root/ws_id`, never the
-replaceable registered path. The generation check and backend creation operate
-on that internal live subvolume while holding the same daemon locks.
+mapping check before identity resolution and creation. The daemon holds the
+same locks while checking the generation and creating the snapshot. Both
+operations use the internal live subvolume at `data_root/ws_id`.
 
 ## Guarded creation and evidence
 
@@ -50,8 +49,14 @@ Before the backend runs, guarded creation validates syntax, registration,
 generation, ID conflicts, peer credentials, quiescence, and metadata. After a
 successful snapshot, the daemon clones the snapshot metadata and evidence into
 the next `SnapshotIndex`, strictly persists file contents, rename, and parent
-directory, and only then publishes the state in memory. An empty workspace's
-`Skipped` evidence follows the same save-before-publish order.
+directory, and only then publishes the state in memory.
+
+Guarded creation takes a snapshot even when the workspace is empty. A managed
+task can then roll back to the empty directory after writing its first files.
+Ordinary `checkpoint` skips an empty workspace. Older daemons may also return
+`Skipped` for a guarded request. Callers that require a recovery point must
+check for `Created` in `evidence.outcome`. A `Skipped` receipt records that
+the operation created no snapshot.
 
 Evidence records the `caller_uid` obtained from the listener's `SO_PEERCRED`.
 This is receipt attribution, not a daemon UID allowlist; the socket retains its
@@ -103,12 +108,16 @@ rollback, so it can never roll back twice; this rejection does not reveal the
 original outcome either. Eviction deletes the receipt from the index, and
 running an older daemon does not restore it.
 
-`GuardedCheckpointV2Rejected` means the backend did not run and therefore the
-checkpoint had no side effect. An error after backend execution begins uses the
-legacy `Response::Error`; the caller must treat it as uncertain and query
-evidence. Created is conclusive only when exact evidence exists and the Created
-snapshot metadata exists with `missing == false`. Every other result is
-Unknown.
+`GuardedCheckpointV2Rejected` means the backend did not run and the checkpoint
+had no side effect. If the daemon returns the legacy `Response::Error` after
+the backend starts, the caller must query the original operation's receipt
+before drawing any conclusion about the outcome.
+
+- A matching `Skipped` receipt confirms that the operation created no snapshot.
+- A matching `Created` receipt confirms creation only if the corresponding
+  snapshot metadata exists and `missing == false`.
+- If the query cannot confirm either outcome, treat the result as `Unknown`.
+  This includes a response with `evidence: null`.
 
 C0 has no prepared journal or permanent receipt ledger, so a process crash
 between backend success and evidence persistence may leave a permanent Unknown.

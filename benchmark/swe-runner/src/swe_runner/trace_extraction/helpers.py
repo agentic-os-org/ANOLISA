@@ -19,6 +19,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from math import floor, isfinite
 from typing import Any
 
@@ -40,6 +41,13 @@ class ExtractionError(Exception):
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# Anchor the fraction to the clock, before any offset. fromisoformat validates
+# both calendar and week dates, including their compact forms.
+_ISO_SUBMICROSECONDS = re.compile(
+    r"\d{4}(?:-?\d{2}-?\d{2}|-?W\d{2}(?:-?\d)?)"
+    r".\d{2}(?::?\d{2}){0,2}[.,]\d{6}(\d{1,3})",
+    re.ASCII | re.DOTALL,
+)
 
 
 def ns_to_iso(ns: int) -> str:
@@ -86,8 +94,10 @@ def parse_time_value(value: str) -> int:
     # (dt.timestamp() * 1e9) injects binary floating-point error into the
     # nanosecond result and rounds the maximum supported datetime into the
     # next year. timedelta components are exact for every supported date.
-    delta = dt - datetime(1970, 1, 1, tzinfo=UTC)
-    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+    delta = dt - _EPOCH
+    fraction = _ISO_SUBMICROSECONDS.match(normalized)
+    remainder_ns = int(fraction[1].ljust(3, "0")) if fraction else 0
+    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000 + remainder_ns
 
 
 def parse_json_column(raw: str | None) -> list[Any]:
@@ -121,9 +131,9 @@ def extract_issue_id(text: str | None) -> str | None:
     """Extract SWE-bench issue id from prompt text if present."""
     if not text:
         return None
-    match = re.search(r"Issue ID:\s*([^\n\r]+)", text)
+    match = re.search(r"Issue ID:([^\n\r]*)", text)
     if match:
-        return match.group(1).strip()
+        return match.group(1).strip() or None
     return None
 
 
@@ -156,14 +166,18 @@ def _safe_int(value: object) -> int | None:
         return value
     if isinstance(value, float):
         return int(value) if isfinite(value) else None
-    if isinstance(value, str) and value.strip():
+    if isinstance(value, str):
+        if not value.strip():
+            return 0
         # Trace JSON 来自手工编辑或第三方目录：非数字字符串是无效测量，
         # 不是测得的 0——返回 None 让调用方排除出统计并保留原始值诊断。
         try:
             return int(value)
         except ValueError:
             return None
-    return 0
+    # Lists, mappings, and other non-scalar JSON values are invalid
+    # measurements, not measured zeros.
+    return None
 
 
 def _mean(values: list[int]) -> float:
@@ -179,7 +193,7 @@ def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
         return 0.0
 
     ordered = sorted(values)
-    trim_count = floor(len(ordered) * trim_ratio)
+    trim_count = floor(len(ordered) * Fraction(str(trim_ratio)))
     if trim_count == 0 or (trim_count * 2) >= len(ordered):
         return _mean(ordered)
     return _mean(ordered[trim_count:-trim_count])

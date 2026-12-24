@@ -482,6 +482,27 @@ class ConfigEnvTestCase(unittest.TestCase):
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
         self.assertEqual(env["ANOLISA_TARGET"], "openclaw")
 
+    def test_tokenless_plugin_falls_through_inaccessible_env_adapter_to_home(self):
+        home = self.tmpdir / "home-with-adapter"
+        home_adapter = home / ".local" / "share" / "anolisa" / "adapters" / "tokenless"
+        (home_adapter / "openclaw" / "scripts").mkdir(parents=True)
+        (home_adapter / "manifest.json").write_text("{}", encoding="utf-8")
+        install_script = home_adapter / "openclaw" / "scripts" / "install.sh"
+        install_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        blocked, orig_is_dir = self.tmpdir / "blocked-adapter", Path.is_dir
+
+        def fake_is_dir(path_obj):
+            if path_obj == blocked:
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return False if path_obj == Path("/usr/share/anolisa/adapters/tokenless") else orig_is_dir(path_obj)
+
+        args, recorder = make_args("--config", str(self.selected)), ChildCallRecorder()
+        env_patch = {"HOME": str(home), "ANOLISA_TOKENLESS_ADAPTER_DIR": str(blocked)}
+        with patch.dict(os.environ, env_patch, clear=False), patch.object(Path, "is_dir", autospec=True, side_effect=fake_is_dir), patch.object(installer, "run_command", recorder):
+            installer.install_tokenless_plugin(args)
+        cmd, env = recorder.calls[0]
+        self.assertEqual((cmd[:2], env["ANOLISA_ADAPTER_DIR"], env[CONFIG_ENV_VAR]), (["bash", str(install_script)], str(home_adapter), str(self.selected)))
+
     def test_state_paths_follow_the_selected_config(self):
         args = make_args("--config", str(self.selected))
         self.assertEqual(
@@ -577,6 +598,44 @@ class ConfigEnvTestCase(unittest.TestCase):
         written = json.loads(selected.read_text(encoding="utf-8"))
         self.assertEqual(written["skills"]["load"], expected)
 
+    def test_rerun_with_empty_skills_extra_dir_preserves_existing_dirs(self) -> None:
+        selected = self.tmpdir / "empty-extra-dir-openclaw.json"
+        original = json.dumps({
+            "skills": {"load": {"extraDirs": ["/fixture/first", "/fixture/second"], "watch": False}}
+        })
+        selected.write_text(original, encoding="utf-8")
+        expected = {"extraDirs": ["/fixture/first", "/fixture/second"], "watch": False}
+
+        self.run_main("--config", str(selected), "--skip-gateway", "--skills-extra-dir", "")
+        self.assertEqual(json.loads(selected.read_text(encoding="utf-8"))["skills"]["load"], expected)
+        self.assertEqual(selected.with_suffix(".json.bak").read_text(encoding="utf-8"), original)
+
+        self.run_main(
+            "--config", str(selected), "--skip-gateway",
+            "--skills-extra-dir", "", "--skills-extra-dir", "",
+        )
+        self.assertEqual(json.loads(selected.read_text(encoding="utf-8"))["skills"]["load"], expected)
+
+    def test_rerun_with_mixed_empty_and_new_skills_extra_dir_appends_only_real_dirs(self) -> None:
+        selected = self.tmpdir / "mixed-extra-dir-openclaw.json"
+        original = json.dumps({
+            "skills": {"load": {"extraDirs": ["/fixture/first", "/fixture/second"], "watch": False}}
+        })
+        selected.write_text(original, encoding="utf-8")
+
+        self.run_main(
+            "--config", str(selected), "--skip-gateway",
+            "--skills-extra-dir", "",
+            "--skills-extra-dir", "/fixture/added",
+            "--skills-extra-dir", "/fixture/first",
+            "--skills-extra-dir", "",
+        )
+        self.assertEqual(
+            json.loads(selected.read_text(encoding="utf-8"))["skills"]["load"],
+            {"extraDirs": ["/fixture/first", "/fixture/second", "/fixture/added"], "watch": False},
+        )
+        self.assertEqual(selected.with_suffix(".json.bak").read_text(encoding="utf-8"), original)
+
     def test_children_really_read_the_selected_config_not_the_default_fixture(self):
         """Executable reproduction: a stub `openclaw` reports which config it read."""
         home = self.tmpdir / "home"
@@ -618,7 +677,9 @@ class ConfigEnvTestCase(unittest.TestCase):
             },
         ), patch.object(installer, "dependency_precheck", lambda *_: None), patch.object(
             installer, "clear_openclaw_gateway_port", lambda *_: None
-        ), patch.object(installer, "print_gateway_logs", lambda *_: None):
+        ), patch.object(installer, "print_gateway_logs", lambda *_: None), patch.object(
+            installer, "wait_gateway_ready", lambda *_: True
+        ):
             installer.main()
 
         records = [
@@ -637,6 +698,34 @@ class ConfigEnvTestCase(unittest.TestCase):
             self.assertEqual(record["config"], str(selected), record["argv"])
             self.assertEqual(record["primary"], written_primary, record["argv"])
         self.assertEqual(primary_model(stale_default), "fixture-old/old-model")
+
+    def test_full_flow_writes_stripped_api_key_from_fallback_env(self):
+        selected = self.tmpdir / "trimmed-openclaw.json"
+        recorder = ChildCallRecorder()
+        argv = ["install_openclaw.py", "--config", str(selected), "--api-key", "  \t\r\n  ",
+                "--skip-preflight", "--skip-install-openclaw", "--skip-gateway"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {"BAILIAN_API_KEY": "  env-key-fixture \r\n"}, clear=True), patch.object(
+            installer, "dependency_precheck", lambda *_: None
+        ), patch.object(subprocess, "run", side_effect=recorder):
+            installer.main()
+        written = json.loads(selected.read_text(encoding="utf-8"))
+        self.assertEqual(written["models"]["providers"]["bailian"]["apiKey"], "env-key-fixture")
+        self.assertEqual(recorder.calls, [])
+
+    def test_full_flow_rejects_multiline_api_key_before_writing_config(self):
+        selected = self.tmpdir / "rejected-openclaw.json"
+        recorder = ChildCallRecorder()
+        argv = ["install_openclaw.py", "--config", str(selected), "--api-key",
+                "tok-alpha\r\nX-Injected: 1", "--skip-preflight", "--skip-install-openclaw"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), patch.object(
+            installer, "dependency_precheck", lambda *_: None
+        ), patch.object(subprocess, "run", side_effect=recorder), self.assertRaises(SystemExit) as raised:
+            installer.main()
+        message = str(raised.exception)
+        self.assertIn("whitespace or control characters", message)
+        self.assertTrue("tok-alpha" not in message and "X-Injected" not in message)
+        self.assertFalse(selected.exists())
+        self.assertEqual(recorder.calls, [])
 
 
 if __name__ == "__main__":

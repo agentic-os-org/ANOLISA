@@ -107,6 +107,38 @@ async function withSocket(handler, fn) {
   }
 }
 
+test("manual retries after stop leave background releases paused", async () => {
+  const identity = { generation: "g1", config_revision: "c1" };
+  let attempts = 0;
+  await withSocket(
+    ({ operation }) => {
+      if (operation.method === "release_instance" && ++attempts < 3)
+        return { identity, result: null, error: "instance_release_timeout" };
+      return { identity, result: {}, error: null };
+    },
+    async (endpoint) => {
+      const instance = makeClient(endpoint);
+      const connection = { identity };
+      instance.connection = connection;
+      const task = new Task(instance, connection);
+      task.binding = { instance_id: "child" };
+      await assert.rejects(task.close(), { code: "instance_release_timeout" });
+      await instance.stop();
+      assert.equal(attempts, 1);
+      await instance.retryRelease();
+      assert.equal(attempts, 2);
+      assert(instance.releases.has(task));
+      assert.equal(instance.releasePaused, true);
+      assert.equal(instance.releaseTimer, undefined);
+      await instance.retryRelease();
+      assert.equal(attempts, 3);
+      assert.equal(instance.releases.size, 0);
+      assert.equal(instance.releasePaused, true);
+      assert.equal(instance.releaseTimer, undefined);
+    },
+  );
+});
+
 test("child release ETIMEDOUT and instance_release_timeout preserve siblings while stale_service retires", async () => {
   const identity = { generation: "g1", config_revision: "c1" };
   let mode = "timeout";

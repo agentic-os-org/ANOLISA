@@ -196,6 +196,9 @@ ledger 回滚本次请求的全部暂存写入，包括其他区域成功的写�
 区域识别只覆盖与
 其他领域相同的 64 KiB / 200 行检测窗口，开在窗口之外的区域逐字节保留。区域压缩产生的
 Stash 写入与可恢复性按各区域结果合并，取最弱可恢复性。
+
+检测为 `Diff`、`BuildLog` 或 `SearchResults` 的内容即使不满足各自的压缩条件，也不进入
+混合路由，以免把补丁上下文行等原文当作独立的 JSON 文档改写。
 `protect_search_output` 为真的请求（Grep 工具输出与已识别的 Shell `grep`/`rg` 命令输出）
 不进入该路由，关闭搜索路径共享也不例外；`replace_with_text` 为假的请求同样不进入。
 
@@ -364,6 +367,17 @@ Protocol v2 调用 Core，由 Core
 即使确认输出未变，回退也仅接受无损候选。缺少稳定 Tool Call ID 时保持原命令不变；宿主未发送
 PostTool 事件时遗留的状态会在后续 PreTool 调用中按 24 小时 TTL 和 1024 个文件上限清理。
 
+Adapter 按宿主信封选择交给 Core 的文本。结构化 Shell 包装中的 `stdout` 或 `stderr` 字符串达到长度
+下限（通常 200 字符，Cosh-NG 旧结构化信封为 2000）后才进入文本路由。以下文本槽不受该下限约束，短输出
+同样交给 Core：Claude Code Bash 在 `stderr` 为空字符串且 `stdout` 非空时选择 `stdout`，两者都为空时仍按
+信封路由；Qoder 原生 Bash 只在干净 completed 且 `stderr` 为空、无辅助/失败字段时选择字符串 `stdout`（包括空值，见路径 4）；Cosh-NG 的 Shell 文本带宿主框架
+（捕获不完整时的状态行、`[stderr]` 段、输出截断提示，以及截断提示后的保留或未保留输出行）时按框架拆分，
+只把主流交给 Core，并在替换值中原样恢复框架。行尾 `[exit code: N]` 只在 `run_command` 中属于框架；`shell`
+仅在捕获不完整时打印退出状态行。`[stderr]` 段从最后一个 `\n[stderr]\n` 标记开始：stdout 自己打印该标记时，主流在
+最后一个标记处结束，其余原文保留在 stderr 位置。拆出的流是命令自己的输出，即使能解析为带 `stdout`、
+`stderr`、`exit_code` 键的 JSON，也按文本处理，不当宿主信封读取；宿主打印的退出状态行作为 `exit_code`
+透传，宿主没有打印时不上报。
+
 **TOON 效果**：对结构化/表格数据可额外节省 30-60%，整体压缩效果 = 响应压缩节省 + TOON 语法消除。例如：原始 JSON 4480 字节，经响应压缩至 625 字节（~86%），再经 TOON 编码进一步缩减。实测表格数据（`[{"id":...}]`）可达到 44% 的 TOON 单独节省。自 toon-format 0.7.0（TOON spec v4.4）起，嵌套 Record 数组与按 ID 建键的对象映射也进入可节省范围，编码形式与版本兼容性见 §9.4。
 
 ### 路径 3：Hermes Agent 插件（`transform_tool_result` hook）
@@ -395,7 +409,7 @@ Hermes Adapter 不再持有 200 字符门禁、JSON 检测、截断阈值、TOON
 
 Qoder 通过原生插件目录 `hooks/hooks.json` 加载 hook，并在运行时展开 `${QODER_PLUGIN_ROOT}`。插件内的 `hooks/run-hook.sh` 再从 ANOLISA adapter 目录定位共享的 `compress_response_hook.py`，无需改写 `~/.qoder/settings.json` 或将机器相关绝对路径写入插件缓存。
 
-Qoder CLI 支持对任意工具使用 `hookSpecificOutput.updatedToolOutput`，因此压缩结果会**替换**原始工具输出，`additionalContext` 仅在显式提供时传递追加上下文（环境错误归因已下线）。原生 Bash 只允许替换字符串 `stdout`，包括较短或为空的值；压缩后回填到原对象，`stderr` 和其他字段保持不变。`stdout` 缺失或不是字符串时不替换原结果。其他可替换的结构化结果沿用 JSON 字符串返回。Bash 对象的其他字段保持原值，由 Qoder 决定其模型可见的渲染方式；字符串响应可使用更小的 TOON 文本。Marker 中的 `tokenless retrieve` 命令可以通过已有 Shell Tool 执行，成功结果原样旁路。其他不支持输出替换的 agent 才使用 `additionalContext` 回退。
+Qoder CLI 支持对任意工具使用 `hookSpecificOutput.updatedToolOutput`，因此压缩结果会**替换**原始工具输出，`additionalContext` 仅在显式提供时传递追加上下文（环境错误归因已下线），且响应不再携带 `suppressOutput`（避免 `qodercli` / `qoderclicn` 将 `returnDisplay` 覆盖为 `[Output suppressed by hook]`）。原生 Bash 仅选择字符串 `stdout`（包括较短或为空的值），并仅在 `kind` 缺失或为 `"completed"`、`stderr` 为空且不存在 `returnCodeInterpretation`、`staleReadFileStateHint`、`persistedOutput`、`persistedOutputPath`、`persistedOutputSize`、`backgroundTaskId`、`errorMessage`、`signal`、`error`、`interrupted`、`timedOut`、`isError`、`isImage` 或多模态内容块时回填原对象，因为 `qodercli` 对对象形式的 `updatedToolOutput` 只提取 `stdout`，而 CodeMode 要求 `toolUseResult` 保持 completed 对象；不满足条件时保持透传。`PowerShell` 将符合条件的输出渲染为纯文本（`stdout:`、`stderr:` 与可选 `returnCodeInterpretation`），对非零退出码（与 `result_utils.extract_exit_code` 同源）、`errorMessage`、`staleReadFileStateHint`、后台任务或已落盘/异常状态保持透传。懒加载 `mcp_call` 优先通过 `mcp_context`（其次 `tool_input.toolName`）解析真实工具名并统一保留 `mcp__` 命名空间前缀以维持 `api_response` 路由，仅含遥测字段的 `mcp_list`/`mcp_get`/`mcp_call` 回调直接跳过；含多模态块的 MCP 结果原样透传，纯文本 MCP 内容块数组在将裸字符串省略提示包装为文本块后直接返回原始 JSON 数组，其余通用结构化对象仍序列化为 JSON 字符串。字符串响应可使用更小的 TOON 文本。Marker 中的 `tokenless retrieve` 命令可以通过已有 Shell Tool 执行，成功结果原样旁路。其他不支持输出替换的 agent 才使用 `additionalContext` 回退。
 
 这也意味着原生 Bash 对象中的独立 `stderr` 字段不再压缩或生成检索标记；Hook 返回 `{}`
 表示不替换工具结果，不表示给模型返回空文本。Qoder 1.1.78 的真实 Bash 探针中，进程的
@@ -415,7 +429,7 @@ stdout/stderr 合并进入 `tool_response.stdout`，`tool_response.stderr` 为�
 
 通过 `run-hook.sh` 调度器定位共享 hook 脚本，调用 `compress_response_hook.py`。Claude Code 复制插件到版本化缓存目录，因此 `run-hook.sh` 通过 FHS 路径查找共享 hook。
 
-与其他 agent 不同，Claude Code 的 `additionalContext` 是**追加式**的（模型会同时看到原始工具结果和注入内容），因此压缩结果通过 `hookSpecificOutput.updatedToolOutput`（Claude Code >= 2.1.121）**替换**模型可见的工具结果，`additionalContext` 仅保留显式追加信息（环境错误归因已下线）。替换时会回填被压缩剥离的空 schema 字段（如 Bash 的 `stderr`/`interrupted`/`isImage`），保持内置工具输出结构不变；结构化响应不做 TOON 编码（TOON 为文本格式，会破坏 schema）。Marker 中的 `tokenless retrieve` 命令可以通过 Bash 执行，成功结果原样旁路。旧版本 Claude Code（< 2.1.121）或版本无法探测时 fail-open：直接透传原始结果，不注入重复内容。版本探测结果缓存于 `~/.tokenless/.claude-version`（0600 权限、拒绝符号链接，与其他 hook 状态文件一致），缓存键为 claude 二进制的路径+mtime+大小，升级 Claude Code 后自动失效重探，避免每次 PostToolUse 都启动 node CLI。
+与其他 agent 不同，Claude Code 的 `additionalContext` 是**追加式**的（模型会同时看到原始工具结果和注入内容），因此压缩结果通过 `hookSpecificOutput.updatedToolOutput`（Claude Code >= 2.1.121）**替换**模型可见的工具结果，`additionalContext` 仅保留显式追加信息（环境错误归因已下线）。替换时会回填被压缩剥离的空 schema 字段（如 Bash 的 `stderr`/`interrupted`/`isImage`），保持内置工具输出结构不变；Bash 信封的 `stderr` 为空字符串且 `stdout` 非空时直接选择 `stdout` 文本槽，不限长度，此时信封只有这一个流，`stdout` 也为空时按原信封路由；结构化响应不做 TOON 编码（TOON 为文本格式，会破坏 schema）。Marker 中的 `tokenless retrieve` 命令可以通过 Bash 执行，成功结果原样旁路。旧版本 Claude Code（< 2.1.121）或版本无法探测时 fail-open：直接透传原始结果，不注入重复内容。版本探测结果缓存于 `~/.tokenless/.claude-version`（0600 权限、拒绝符号链接，与其他 hook 状态文件一致），缓存键为 claude 二进制的路径+mtime+大小，升级 Claude Code 后自动失效重探，避免每次 PostToolUse 都启动 node CLI。
 
 ### 路径 6：Codex 插件（`PostToolUse` hook）
 
@@ -429,7 +443,13 @@ TOON；独立脚本 `response-diagnostics` 也已随 `[tokenless:env]` 环境诊
 DSH 默认关闭 `tools/pre-execute` RTK 重试建议（设置 `rtkEnabled: true` 可按需开启）。
 PostTool 阶段，DSH 把可替换的单文本结果——以及非 `isError`、无 `signal`、非 `timedOut` 的
 可替换结构化命令失败结果——连同 `exit_code` 和 `replace_output: true`
-交给 PostTool Core（环境错误归因已下线）。普通成功结果与可替换结构化失败均声明恢复可用；Marker 中的
+交给 PostTool Core（环境错误归因已下线）。成功的前台 Shell 结果若在结构化 `result.value` 中带有
+`stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架（stdout，随后是 `[stderr]` 段）
+开头，则只把较长的一段流交给 Core：长度相同时取 `stdout`，`stdout` 为空时即 `stderr`。替换值由压缩后的这段流、
+另一段流和渲染文本其后的宿主内容（如 `[exit code: N]`）重新拼成，并且只在整体变短时采用。被截断的流
+不交给 Core：`stdout` 被截断时整个结果提交渲染文本，较长的 `stderr` 被截断时同样如此；`stderr` 较短且被
+截断时，`stdout` 照常交给 Core，`stderr` 连同它的截断提示原样保留。其余结果仍提交渲染文本。普通成功结果与可替换
+结构化失败均声明恢复可用；Marker 中的
 `tokenless retrieve` 由已有 Shell Tool 执行后，Adapter 从实际的
 `exec.arguments.command` 识别成功的单条恢复命令，并把输出标记为 Retrieve Result，确保
 恢复内容不会再次压缩。只有裸 `tokenless` 能从 Shell `PATH` 解析到 Adapter 为 Core 选中的
@@ -783,7 +803,9 @@ TOON 取代 JSON，但证明方式不同：PostTool JSON 域按 R8 全程携带�
 | 入口 | 保真校验 | 不过校验时 |
 | --- | --- | --- |
 | PostTool JSON 域（`compress-response` / 各 Adapter hook） | R8 的 `ExactValue` 携带源字面量，`toon_candidate()` 要求解码结果在结构、字符串、数值类型与精确十进制值上都与原文档一致 | 保留已压缩的精确 JSON 候选，数字按原拼写输出 |
-| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 先用 `numbers_are_exact()`（由 `tokenless-compressors` 导出）扫描原始文本，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this payload's numbers exactly` |
+| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 复用 JSON 域解析器确认每个对象内的成员名唯一、数字能精确保留，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this JSON payload exactly` |
+
+两个入口都会原样返回对象内含同名成员的 JSON，保留每次出现的值。
 
 直接入口的闸门是本次升级补上的：0.5.0 下按 ID 建键与嵌套两种形状编不出比 JSON 更短的文本，
 带这类数值的载荷根本进不了 TOON；0.7.0 让它们跨过尺寸门槛后，缺闸门就等于把 `1e-400` 静默

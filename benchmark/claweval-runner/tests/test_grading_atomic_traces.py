@@ -63,7 +63,7 @@ def grader_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     modules["claw_eval.models.scoring"].compute_task_score = lambda value: 0.75
     modules["claw_eval.models.scoring"].is_pass = lambda value: True
     modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
-        from_yaml=lambda path: SimpleNamespace(task_id="T001")
+        from_yaml=lambda path: SimpleNamespace(task_id="T001", env_snapshot_commands=[])
     )
     modules["claw_eval.trace.reader"].load_trace = lambda path: (
         SimpleNamespace(trace_id="trace-1", task_id="T001"),
@@ -104,6 +104,63 @@ def trace(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize(
+    ("index", "event"),
+    [
+        (0, {"type": "message", "trace_id": "trace-1"}),
+        (1, {"type": "trace_start", "trace_id": "trace-1", "task_id": "T001"}),
+        (2, {"type": "tool_dispatch", "trace_id": "other"}),
+        (2, {"type": "audit_snapshot", "trace_id": "other"}),
+        (3, {"type": "trace_end", "trace_id": "trace-1"}),
+        (3, {"type": "message", "trace_id": "trace-1"}),
+        (4, {"type": "grading_result", "trace_id": "other"}),
+    ],
+)
+def test_mixed_trace_rejected_before_grading(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    index: int,
+    event: dict[str, Any],
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    lines.insert(index, json.dumps(event))
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    original = trace.read_bytes()
+
+    def unexpected_lookup(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Mixed evidence must be rejected before looking up a grader")
+
+    monkeypatch.setattr(grader_module, "get_grader", unexpected_lookup)
+    with pytest.raises(ValueError, match="Cannot grade trace"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+
+
+def test_concatenated_trials_preserve_both_grades(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    original = trace.read_bytes() * 2
+    trace.write_bytes(original)
+    with pytest.raises(ValueError, match="Cannot grade trace"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+
+
+def test_regrade_single_trace_without_end(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    trace.write_text("\n".join(lines[:2]) + "\n", encoding="utf-8")
+    for _ in range(2):
+        assert grader_module.grade_trace(str(trace), "task.yaml")["task_score"] == 0.75
+    events = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [e["type"] for e in events] == ["trace_start", "message", "grading_result"]
+    assert events[-1]["trace_id"] == "trace-1"
+
+
 def test_mismatched_task_preserves_trace_before_grader_lookup(
     grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -121,6 +178,40 @@ def test_mismatched_task_preserves_trace_before_grader_lookup(
     with pytest.raises(ValueError, match=r"trace.*T001.*task definition.*T002"):
         grader_module.grade_trace(str(trace), "task.yaml")
     assert trace.read_bytes() == original
+
+
+def test_overflow_in_tool_response_preserves_original_trace(
+    grader_module: ModuleType, trace: Path
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    # This JSON number overflows a Python float when the runner reads it.
+    lines[1] = (
+        '{"type":"tool_dispatch","trace_id":"trace-1","tool_use_id":"u",'
+        '"tool_name":"query","endpoint_url":"local","response_body":{"delta":1e400}}'
+    )
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    original = trace.read_bytes()
+
+    with pytest.raises(ValueError, match="Cannot serialize graded trace event 2"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+    assert not list(trace.parent.glob(".ce-grade-*.tmp"))
+
+
+@pytest.mark.parametrize("score", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_grade_preserves_original_trace(
+    grader_module: ModuleType,
+    trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    score: float,
+) -> None:
+    original = trace.read_bytes()
+    monkeypatch.setattr(grader_module, "compute_task_score", lambda _: score)
+
+    with pytest.raises(ValueError, match="Cannot serialize graded trace event 3"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == original
+    assert not list(trace.parent.glob(".ce-grade-*.tmp"))
 
 
 def test_serialization_failure_preserves_original_trace(
@@ -285,3 +376,23 @@ def test_grading_preserves_changed_evidence(
         grader_module.grade_trace(str(trace), "task.yaml")
     assert trace.read_bytes() == updated
     assert not list(trace.parent.glob(".ce-grade-*.tmp"))
+
+
+def test_cli_reports_trace_conflict_before_publication(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def competing_grade(scores: Any) -> float:
+        replacement = trace.with_suffix(".other")
+        replacement.write_bytes(trace.read_bytes())
+        replacement.replace(trace)
+        return 0.25
+
+    monkeypatch.setattr(grader_module, "compute_task_score", competing_grade)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["grader_runner", "--trace", str(trace), "--task-yaml", "task.yaml"],
+    )
+    with pytest.raises(SystemExit) as stopped:
+        grader_module.main()
+    assert stopped.value.code == 75

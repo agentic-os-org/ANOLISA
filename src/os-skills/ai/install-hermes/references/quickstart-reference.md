@@ -16,6 +16,15 @@
 8. 配置全局 `hermes` 命令
 9. 引导 LLM Provider 配置
 
+- **uv 下载管道校验**：`install_uv()` 在独立子 shell 中启用 `set -o pipefail` 执行 `curl -LsSf https://astral.sh/uv/install.sh | sh`，确保网络、TLS 或 HTTP 错误直接触发“Failed to install uv”及手动安装提示，避免空输出被 `sh` 吞掉后误报未找到 `uv`，且不改变后续步骤的 shell 选项。
+- **pip 回退容错**：`uv pip install` 失败回退至 `pip` 时，可选的 `pip`/`setuptools`/`wheel` 自升级统一使用阿里云 PyPI 镜像；自升级失败（含 Termux 分支）仅打印告警并继续使用现有版本执行依赖安装，避免 `set -e` 在回退安装或错误提示前提前中止。
+- **Node.js 可用性探测**：`check_node()` 会先校验 `PATH` 上的 `node --version` 正常退出且输出非空版本后再标记 `HAS_NODE=true`；遇到损坏的 `node` shim 或不可用的 `$HERMES_HOME/node/bin/node` 时不会污染 `PATH`，而是依次回退至健康的托管运行时或 `install_node()`（Termux 走 `pkg` 分支）。
+- **Python 可用性探测**：`check_python()` 会先校验 `uv python find` 返回的候选路径为可执行普通文件且 `--version` 正常退出并输出非空版本后再直接复用；遇到损坏、空输出或非可执行路径时仅告警并回退至 `uv python install`，安装后再次探测（Termux 分支同样校验 `pkg install` 后的 `python` 版本 `>= 3.11` 与 `--version` 非空输出），失败时输出明确错误与手动安装提示并退出 `1`。
+- **只读 shell 配置容错**：`setup_path()` 在追加 `~/.local/bin` 前检查配置可写性（`[ -e ] && [ ! -w ]`），目标不存在时再检查父目录（`[ ! -e ] && [ ! -w "$(dirname ...)" ]`），写入本身失败（磁盘满、只读挂载等）也只告警；只读的 `~/.bashrc`、`~/.profile`、`~/.zshrc` 或 fish 配置仅告警并跳过，继续尝试其它可写配置；全部不可写时给出 `Add manually:` 提示而不是因 `set -e` 中止，后续 `copy_config_templates`/`run_setup_wizard`/`maybe_start_gateway` 仍会执行，包括全新 Bash home 且家目录不可写的场景。
+- **网关启动存活校验**：无 systemd 的后台启动分支在 `nohup hermes gateway` 后校验进程存活（含僵尸进程判定），入口缺失/不可执行时仅告警并提示手动 `hermes gateway`，避免把「未启动」报告为 `Gateway started`。
+- **Termux Node 探测与 root 构建工具**：`install_node()` 的 Termux 分支会 trim `node --version` 输出并要求非空版本（空白/CR 只告警，`HAS_NODE=false`）；Debian/Ubuntu 构建工具在 root 且无 `sudo` 时直接经 `apt-get` 安装，失败仅告警，既非 root 又无 `sudo` 时给出手动安装提示。
+- **系统可选工具可用性探测**：`install_system_packages()` 会校验 `PATH` 上的 `rg --version` 与 `ffmpeg -version` 均正常退出且输出非空版本后再标记 `HAS_RIPGREP=true`/`HAS_FFMPEG=true`；遇到损坏或空输出 shim 时仅告警并继续触发包管理器安装（含 `cargo` 回退或手动安装提示），避免误报已安装或泄露错误输出。
+
 ## config.yaml 配置结构
 
 Hermes 将配置分为两个文件：
@@ -167,6 +176,11 @@ hermes claw migrate --workspace-target  # 包含 AGENTS.md 等工作区文件
 hermes update     # 更新到最新版本
 hermes doctor     # 诊断环境问题
 ```
+
+### 可选 Node.js 探测与降级
+
+- `install_node()` 解压托管的 `~/.hermes/node/` 后会先探测 `$HERMES_HOME/node/bin/node --version`；若提取出的二进制无法执行或仅输出空白版本，仅告警并将 `HAS_NODE` 置为 `false`，不创建 `~/.local/bin/{node,npm,npx}` 软链、不修改 `PATH`，且不中断 `install.sh` 后续阶段。
+- `install_node_deps()` 仅在各发行版分支中的 `npx --yes playwright install ...` 实际以 `0` 退出时才输出 `Browser engine setup complete`；当 `npx` 缺失或安装失败（含 `macos`/`alpine` 等默认 `*` 分支）时，记录明确的 Playwright 安装失败告警且不误报浏览器引擎就绪。
 
 ## 相关链接
 

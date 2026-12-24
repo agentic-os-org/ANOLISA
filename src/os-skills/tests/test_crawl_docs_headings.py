@@ -83,6 +83,14 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
         )
         self.assertEqual(self.crawl_docs.post_process_markdown(doc), expected)
 
+    def test_heading_preserves_link_destination_and_title(self) -> None:
+        target = '(https://example.org/a(b)?pattern=**/*.py "keep **  here")'
+        raw = f"## **Use** [**files**]{target}  `**` **now**"
+        self.assertEqual(
+            self.crawl_docs.post_process_markdown(raw),
+            f"## Use [files]{target} `**` now",
+        )
+
     def test_heading_inline_code_keeps_literal_markers_and_spacing(self) -> None:
         cases = [
             ("## Match `**/*.log`", "## Match `**/*.log`"),
@@ -155,6 +163,48 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
         raw = '[guide \n](url)\n\n## **Run** `**/*.log`'
         expected = '[guide](url)\n\n## Run `**/*.log`'
         self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_preserves_escaped_brackets_and_odd_backslash_labels(self) -> None:
+        cases = [
+            (
+                r'## **Read** [foo\ ](https://example.com/guide) and \[bar ](https://example.com/lit)',
+                r'## Read [foo\ ](https://example.com/guide) and \[bar ](https://example.com/lit)',
+            ),
+            (
+                r'## **Read** [foo\\ ](https://example.com/guide) and \\[bar ](https://example.com/lit)',
+                r'## Read [foo\\](https://example.com/guide) and \\[bar](https://example.com/lit)',
+            ),
+            (
+                r'### **Check** \\[foo\ ](https://example.com/odd) and \[bar\\ ](https://example.com/esc)',
+                r'### Check \\[foo\ ](https://example.com/odd) and \[bar\\ ](https://example.com/esc)',
+            ),
+            (
+                r'## **Match** \[bar ](https://example.com/x) `**/*.log` [ok ](https://example.com/ok)',
+                r'## Match \[bar ](https://example.com/x) `**/*.log` [ok](https://example.com/ok)',
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_boundaries_stop_unmatched_backticks_while_prose_spans_wrap(self) -> None:
+        cases = [
+            (
+                "## **Use** `unmatched\nSee [guide ](https://example.com/after-heading) and `ok`",
+                "## Use `unmatched\nSee [guide](https://example.com/after-heading) and `ok`",
+            ),
+            (
+                "Intro `unmatched\n## **Next** [guide ](https://example.com/in-heading) and `ok`",
+                "Intro `unmatched\n## Next [guide](https://example.com/in-heading) and `ok`",
+            ),
+            (
+                "## **Guide**\nRun `cmd\n[keep ](https://example.com/code)` and [clean ](https://example.com/prose)",
+                "## Guide\nRun `cmd\n[keep ](https://example.com/code)` and [clean](https://example.com/prose)",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
 
 if __name__ == "__main__":

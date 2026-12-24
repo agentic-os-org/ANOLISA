@@ -52,7 +52,11 @@ impl BtrfsLoopBackend {
         subvol_path: &Path,
         snap_dir: &Path,
         owned_backup: &mut Option<btrfs_common::PinnedInitBackup>,
+        verified: Option<&ws_ckpt_common::backend::VerifiedInitTarget>,
     ) -> anyhow::Result<()> {
+        if let Some(expected) = verified {
+            btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
+        }
         // Pin the workspace's parent directory without following symlinks BEFORE
         // creating storage so ancestor swaps cannot redirect init operations.
         let orig_owned = original_path.to_string();
@@ -75,9 +79,22 @@ impl BtrfsLoopBackend {
         // 3. Record permissions and move original aside as backup (#673) via
         //    the pinned parent fd so symlinks are never followed.
         let pinned_step3 = std::sync::Arc::clone(&pinned);
+        let verified_step3 = verified.cloned();
         let (orig_uid, orig_gid, backup_identity) =
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let (uid, gid, backup_id) = pinned_step3.inspect_original_dir()?;
+                if let Some(expected) = &verified_step3 {
+                    if uid != expected.peer_uid
+                        || backup_id.dev != expected.target_dev
+                        || backup_id.ino != expected.target_ino
+                    {
+                        return Err(ws_ckpt_common::backend::InitPermissionDenied(format!(
+                            "workspace {:?} changed ownership or inode before rename",
+                            expected.canonical_path
+                        ))
+                        .into());
+                    }
+                }
                 pinned_step3.rename_original_to_backup()?;
                 Ok((uid, gid, backup_id))
             })
@@ -181,6 +198,14 @@ impl StorageBackend for BtrfsLoopBackend {
         &self.snapshots_dir
     }
 
+    fn snapshot_uuid(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<[u8; 16]> {
+        btrfs_common::ensure_snapshot_id_is_single_component(snapshot_id)?;
+        Ok(
+            btrfs_identity::subvolume_lineage(&self.snapshots_dir.join(ws_id).join(snapshot_id))?
+                .uuid,
+        )
+    }
+
     async fn live_generation(&self, ws_id: &str) -> anyhow::Result<WorkspaceGenerationTokenV2> {
         btrfs_identity::live_generation(&self.mount_path, ws_id)
     }
@@ -190,10 +215,26 @@ impl StorageBackend for BtrfsLoopBackend {
         original_path: &str,
         ws_id: &str,
     ) -> anyhow::Result<WorkspaceInfo> {
+        self.init_workspace_verified(original_path, ws_id, None)
+            .await
+    }
+
+    async fn init_workspace_verified(
+        &self,
+        original_path: &str,
+        ws_id: &str,
+        verified: Option<&ws_ckpt_common::backend::VerifiedInitTarget>,
+    ) -> anyhow::Result<WorkspaceInfo> {
+        if let Some(expected) = verified {
+            btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
+        }
         recover_orphan_backup(original_path, &self.mount_path.join(ws_id)).await?;
 
         // Resolve symlink to real path to avoid copying the symlink itself
         let resolved = resolve_symlink_path(original_path).await?;
+        if let Some(expected) = verified {
+            btrfs_common::verify_resolved_init_target(&resolved, expected)?;
+        }
         let resolved_str = resolved.to_string_lossy().to_string();
 
         let subvol_path = self.mount_path.join(ws_id);
@@ -209,6 +250,7 @@ impl StorageBackend for BtrfsLoopBackend {
                 &subvol_path,
                 &snap_dir,
                 &mut owned_backup,
+                verified,
             )
             .await
         {

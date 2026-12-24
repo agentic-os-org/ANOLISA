@@ -15,7 +15,11 @@
 """CLI entry point for swe-runner."""
 
 import json
+import os
+import tempfile
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -29,6 +33,7 @@ from swe_runner.cli_commands import (
 )
 from swe_runner.evaluation import PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
+from swe_runner.run.io.output_store import ResultScanError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
 app = typer.Typer(
@@ -155,6 +160,9 @@ def run(
             retry_failed=retry_failed,
             verbose=verbose,
         )
+    except ResultScanError as e:
+        console.print(f"Error: {e}", style="red", markup=False)
+        raise typer.Exit(code=1) from None
     except (CommandUsageError, DuplicateInstanceError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
@@ -274,6 +282,39 @@ def analyze_traces(
     console.print(f"[green]Per-trace CSV dir:[/green] {result.detail_dir}")
     console.print(f"[green]Per-case summary CSV:[/green] {result.summary_csv}")
     console.print(f"[green]Trace metrics CSV:[/green] {result.trace_metrics_csv}")
+    console.print(f"[green]Per-model summary CSV:[/green] {result.model_summary_csv}")
+
+
+def _write_token_report(output: Path, report: dict[str, Any]) -> None:
+    """Publish a complete report without replacing any input transcript."""
+    # Follow an existing report symlink just as the original writer did.
+    destination = output.resolve()
+    previous_mode = None
+    if destination.exists():
+        if not destination.is_file():
+            raise OSError(f"report output is not a regular file: {output}")
+        for instance in report["instances"].values():
+            if destination.samefile(instance["store_path"]):
+                raise SqliteUsageError(f"report output refers to an input SQLite store: {output}")
+        if not os.access(destination, os.W_OK):
+            raise PermissionError(f"report output is not writable: {output}")
+        previous_mode = destination.stat().st_mode & 0o777
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".token-report-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if previous_mode is not None:
+            os.chmod(temporary, previous_mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 @app.command("token-report")
@@ -287,17 +328,17 @@ def token_report(
     Exits non-zero when an instance's per-turn sum disagrees with the aggregate the
     agent recorded for the same session: the numbers stay in the report so the
     disagreement can be inspected, but they must not pass as corroborated.
-    If a store contains billed turns from multiple sessions, the command exits
-    non-zero before writing a report.
+    If a store contains billed turns from multiple sessions or two profiles
+    refer to the same SQLite store, the command exits non-zero before writing
+    a report. Output must be a regular file distinct from every input store.
+    Failed writes leave the previous report intact.
     """
     try:
         report = build_usage_report(arm=arm, profiles_root=profiles_dir)
-    except SqliteUsageError as e:
+        _write_token_report(output, report)
+    except (SqliteUsageError, OSError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     totals = report["totals"]
     console.print(f"[green]Token report:[/green] {output}")

@@ -244,7 +244,7 @@ make M=drivers/net -j8
 
 ```bash
 # Check build logs
-tail -100 /tmp/kernel-build.log
+tail -100 /root/kernel-build.log
 tail -100 /tmp/kernel-rpmbuild.log
 tail -100 /tmp/upstream-kernel-build.log
 
@@ -259,6 +259,8 @@ top -n 1
 # Verify dependencies
 ./scripts/verify-env.sh
 ```
+
+When testing kernel modules with `./scripts/test-module.sh <module_name>`, Step 6 (`tail -n 10`) and Step 10 (`tail -n 5`) filter `dmesg` by bounded module token (including its underscore-normalized kernel name) before truncation so unrelated kernel log bursts do not hide module logs or match similarly named modules.
 
 ## Quick Recovery
 

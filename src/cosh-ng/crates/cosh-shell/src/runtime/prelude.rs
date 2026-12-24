@@ -20,7 +20,8 @@ pub(crate) use crate::config::{
 };
 pub(crate) use crate::config::{
     language_config_status, load_config, parse_language_setting, resolve_language_setting,
-    write_user_language_config, CoshConfig, Language, LanguageConfigStatus,
+    resolve_saved_session_language, write_user_language_config, CoshConfig, Language,
+    LanguageConfigStatus,
 };
 pub(crate) use crate::evidence::{
     build_related_history_index, context_blocks_from_entries, redact_provider_command_text,

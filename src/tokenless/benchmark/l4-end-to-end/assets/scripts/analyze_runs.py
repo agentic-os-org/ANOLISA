@@ -53,18 +53,27 @@ def glob_under(directory: str, pattern: str) -> list[str]:
 def hosts(runs: str) -> dict[str, str]:
     """Map `hostN` to its on-disk directory name, which carries the IP."""
     out = {}
+    ignored = []
     for d in sorted(glob_under(runs, "host*")):
         if not os.path.isdir(d):
             continue
         name = os.path.basename(d)
         slot = name.split("-", 1)[0]
+        # Match the numbered slots used by the solve-rate report.
+        if not re.fullmatch(r"host[0-9]+", slot):
+            arms = glob.iglob(f"{glob.escape(d)}/out/repeat-*/arm-*")
+            if any(os.path.isdir(arm) for arm in arms):
+                raise SystemExit(f"run data in {name}: expected host<N>[-suffix] under {runs}")
+            ignored.append(name)
+            continue
         if slot in out:
             raise SystemExit(
                 f"ambiguous fleet slot {slot}: {out[slot]} and {name}; select a single fleet collection"
             )
         out[slot] = name
     if not out:
-        raise SystemExit(f"no host* run trees under {runs}")
+        found = f" (found: {', '.join(ignored)})" if ignored else ""
+        raise SystemExit(f"no numbered host<N>[-suffix] run trees under {runs}{found}")
     return out
 
 
@@ -84,7 +93,7 @@ def discover_arms(runs: str, hosts_map: dict[str, str]) -> list[str]:
     for hdir in hosts_map.values():
         for d in glob_under(f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*"):
             letter = os.path.basename(d).split("-", 1)[1]
-            if letter:
+            if os.path.isdir(d) and re.fullmatch("[a-z]", letter):
                 found.add(letter)
     return sorted(found)
 
@@ -1017,7 +1026,7 @@ def report_date(runs, hosts_map):
     latest = None
     for hdir in hosts_map.values():
         for mf in glob_under(
-            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*/run/run_metadata.json"
+            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-[a-z]/run/run_metadata.json"
         ):
             try:
                 ended = json.load(open(mf)).get("ended_at")

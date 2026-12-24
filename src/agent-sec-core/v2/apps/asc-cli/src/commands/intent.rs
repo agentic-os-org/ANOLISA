@@ -3,9 +3,11 @@
 mod command;
 mod credential;
 mod drift;
+mod guided;
 mod hook;
 mod render;
 mod session;
+mod verify;
 
 pub(crate) use command::propose_shell_policy;
 
@@ -59,6 +61,8 @@ pub(crate) enum IntentCommand {
     DriftHook(hook::DriftHook),
     /// Generates validated Cedar locally from explicit rules; no daemon, model or network.
     Init(Init),
+    /// Compare a candidate with reviewed requirements, optionally including current PAP policies.
+    Verify(verify::Verify),
 }
 
 /// Local init output budget for a spec file read from disk or stdin.
@@ -68,6 +72,9 @@ const INIT_VERSION: &str = "asc.intent.init.v1";
 
 #[derive(Debug, Args)]
 pub(crate) struct Propose {
+    /// Extract fields once, clarify locally and emit an unapproved preview.
+    #[arg(long,conflicts_with_all=["included_policy","ttl"])]
+    interactive: bool,
     /// Complete task text; never interpreted as CLI options.
     #[arg(long, allow_hyphen_values = true)]
     task: String,
@@ -101,6 +108,12 @@ enum Format {
 /// permit, and anything no permit names stays denied by default.
 #[derive(Debug, Args)]
 pub(crate) struct Init {
+    /// Build requirements in a local terminal without contacting the daemon.
+    #[arg(long,conflicts_with_all=["allow_read","allow_write","allow_exec","deny_read","deny_write","deny_exec","allow_network","deny_network","program","spec_file"])]
+    interactive: bool,
+    /// Compile reviewed asc.intent.requirements.v1 JSON locally, or - for stdin.
+    #[arg(long,value_name="FILE",conflicts_with_all=["interactive","allow_read","allow_write","allow_exec","deny_read","deny_write","deny_exec","allow_network","deny_network","program","spec_file"])]
+    requirements: Option<String>,
     /// Path granted file.read; repeatable. A trailing /* or /** grants the whole subtree.
     #[arg(long, value_name = "PATH")]
     allow_read: Vec<String>,
@@ -220,6 +233,23 @@ impl IntentCommand {
         let interrupted = Arc::new(AtomicBool::new(false));
         let signal = Interrupt::register(Arc::clone(&interrupted))?;
         let result = match self {
+            Self::Verify(options) => options.run(socket, timeout, &interrupted),
+            Self::Init(Init {
+                requirements: Some(path),
+                format,
+                ..
+            }) => {
+                let raw = verify::read(path, SPEC_FILE_BYTES)?;
+                let spec = serde_json::from_str(&raw)
+                    .map_err(|_| IntentFailure::Input("expected requirements JSON"))?;
+                guided::emit(&spec, (*format).into(), &interrupted)
+            }
+            Self::Init(options) if options.interactive => {
+                guided::local(options.format, &interrupted)
+            }
+            Self::Propose(options) if options.interactive => {
+                guided::prefill(options, socket, timeout, &interrupted)
+            }
             Self::Propose(options) => options.run(socket, timeout, &interrupted),
             Self::ProposeCommand(options) => options.run(socket, timeout, &interrupted),
             Self::Drift(options) => options.run(socket, timeout, &interrupted),
@@ -372,51 +402,64 @@ impl Propose {
             ttl: self.ttl,
             agent_type: self.agent_type.clone(),
         };
-        let request = DaemonRequest {
-            method: INTENT_PROPOSE.into(),
-            params: serde_json::to_value(params).map_err(|_| IntentFailure::Response)?,
-            trace_context: None,
-            compatibility: None,
-        };
-        // Reserve the newline; the server still checks line length after propagation injection.
-        if serde_json::to_vec(&request)
-            .map_err(|_| IntentFailure::Response)?
-            .len()
-            >= INTENT_REQUEST_BYTES
-        {
-            return Err(IntentFailure::Limit);
-        }
+        request(socket, timeout, interrupted, INTENT_PROPOSE, params)
+    }
+}
+
+fn request<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    timeout: Duration,
+    interrupted: &AtomicBool,
+    method: &str,
+    params: impl serde::Serialize,
+) -> Result<T, IntentFailure> {
+    check_interrupt(interrupted)?;
+    let request = DaemonRequest {
+        method: method.into(),
+        params: serde_json::to_value(params).map_err(|_| IntentFailure::Response)?,
+        trace_context: None,
+        compatibility: None,
+    };
+    // Reserve the newline; the server still checks line length after propagation injection.
+    if serde_json::to_vec(&request)
+        .map_err(|_| IntentFailure::Response)?
+        .len()
+        >= INTENT_REQUEST_BYTES
+    {
+        return Err(IntentFailure::Limit);
+    }
+    if method == INTENT_PROPOSE {
         writeln!(
             io::stderr(),
             "The task text will be sent to the configured model and may incur charges. Local credential settings and token contents are not sent."
         )?;
-        // The call polls the SIGINT flag, so Ctrl-C ends the wait instead of waiting for the
-        // response or the whole timeout.
-        let response = asc_daemon_client::call_interruptible(socket, &request, timeout, || {
-            interrupted.load(Ordering::Relaxed)
-        })
-        .map_err(|error| match error {
-            asc_daemon_client::ClientError::Interrupted => IntentFailure::Interrupted,
-            _ => IntentFailure::Transport,
-        })?;
-        let value = match response {
-            DaemonResponse::Success(response) => response.result,
-            DaemonResponse::Error(response) => {
-                return Err(IntentFailure::Daemon {
-                    hint: daemon_hint(&response.error.code, socket),
-                    code: response.error.code,
-                });
-            }
-        };
-        if serde_json::to_vec(&value)
-            .map_err(|_| IntentFailure::Response)?
-            .len()
-            > INTENT_RESULT_BYTES
-        {
-            return Err(IntentFailure::Response);
-        }
-        serde_json::from_value(value).map_err(|_| IntentFailure::Response)
     }
+    // The call polls the SIGINT flag, so Ctrl-C ends the wait instead of waiting for the
+    // response or the whole timeout.
+    let response = asc_daemon_client::call_interruptible(socket, &request, timeout, || {
+        interrupted.load(Ordering::Relaxed)
+    })
+    .map_err(|error| match error {
+        asc_daemon_client::ClientError::Interrupted => IntentFailure::Interrupted,
+        _ => IntentFailure::Transport,
+    })?;
+    let value = match response {
+        DaemonResponse::Success(response) => response.result,
+        DaemonResponse::Error(response) => {
+            return Err(IntentFailure::Daemon {
+                hint: daemon_hint(&response.error.code, socket, method),
+                code: response.error.code,
+            });
+        }
+    };
+    if serde_json::to_vec(&value)
+        .map_err(|_| IntentFailure::Response)?
+        .len()
+        > INTENT_RESULT_BYTES
+    {
+        return Err(IntentFailure::Response);
+    }
+    serde_json::from_value(value).map_err(|_| IntentFailure::Response)
 }
 
 /// Names the socket and the usual causes when the daemon exposes no intent service.
@@ -424,14 +467,16 @@ impl Propose {
 /// An unavailable service covers both configuration and an unusable model answer, and an older
 /// build answers `unknown_method`; without this hint the message never names the endpoint that
 /// was actually contacted, which is the most common deployment mistake.
-fn daemon_hint(code: &ErrorCode, socket: &Path) -> String {
+fn daemon_hint(code: &ErrorCode, socket: &Path, method: &str) -> String {
     let socket = socket.display();
     match code.as_str() {
+        error_code::PERMISSION_DENIED if method==asc_daemon_protocol::method::INTENT_SNAPSHOT => "; --active requires policy administrator access".into(),
+        error_code::UNAVAILABLE if method==asc_daemon_protocol::method::INTENT_SNAPSHOT => "; cannot read request policies from the daemon".into(),
         error_code::UNAVAILABLE => format!(
             "; the intent service on {socket} is disabled or misconfigured, or the model returned no valid draft; check --socket or AGENT_SEC_DAEMON_SOCKET, ASC_INTENT_ENABLED=true and the model settings, then retry"
         ),
         error_code::UNKNOWN_METHOD => format!(
-            "; {socket} does not register intent.propose, so it is an older daemon; check --socket or AGENT_SEC_DAEMON_SOCKET and restart the daemon built from this source tree"
+            "; {socket} does not register {method}, so it is an older daemon; check --socket or AGENT_SEC_DAEMON_SOCKET and restart the daemon built from this source tree"
         ),
         error_code::INVALID_ARGUMENT => "; check the task text, TTL and the request format version; use CLI and daemon built from the same source".into(),
         _ => String::new(),

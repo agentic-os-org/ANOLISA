@@ -56,6 +56,7 @@ By default, AW loads the sibling `<policy-stem>.deployment.json` (override with 
 
 | Field | Contract |
 | --- | --- |
+| `policy_file` | Optional policy filename, including the extension. `aw config init --short` records this name. AW rejects a different filename during default lookup. Explicit `--binding FILE` selection skips this check. |
 | `configuration` | Complete `aw/v1alpha1` config with target argv, Provider transports, and backend paths; `spec.events` must be empty |
 | `capabilities.<provider>` | Offline snapshot of `share/aw/providers/<provider>/capabilities.json` (refresh binding when Provider manifests change) |
 | `targets.<id>.shell_tools` | `{native_name, provider_name, input_pointer}` mappings; accepted only by Adapters allowing target mappings (`agentscope`, `codex`, `sdk`) |
@@ -64,7 +65,11 @@ Key short-policy compilation rules:
 
 - **Tool mappings**: Built-in Adapters supply default Shell mappings and authorized result slots. AgentScope binds its Toolkit Shell tool once; Codex selects `/command` or `/cmd` explicitly (command arrays and `apply_patch` are never auto-classified as Shell); generic `sdk` binds exact callback tool names (e.g. `{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`). `LanguageSource` using compression must enable `replace_result=True` / `replaceResult: true`; `ProfileSource` must declare that effect on its `tool.after` seam.
 - **Large input omission** applies when every `tool.after` consumer declares `optional_tool_input: true` and the policy has no `tool.before` or `permission.request` steps. AW preserves exact argument snapshots (`raw_input_json`) for validation. For other inputs, if the encoded JSON exceeds `256 KiB`, AW sends `{"aw_input_omitted":true}` in `event.tool.input` to the Provider. Hermes, Pi, DeepSeek Harness, and Qoder SDK also reduce the projection before they send the callback to AW. The native tool receives the original arguments.
-- **Capability bindings and ordering**: `shell_scan` binds `tool.before` -> `scan_code`; `tool_output_mask` binds `tool.after` -> `scan_tool_output`; `tool_output_compression` accepts only `best_effort` on `tool.after` -> `post_tool`. Enforced steps mark their event required; optional-only policies select native fallback. Single result replacement always runs last (conflicting claims fail validation); other steps order as enforced Provider -> enforced custom -> optional.
+- **Capability bindings and ordering**
+  - `shell_scan` calls `scan_code` at `tool.before`. At `tool.after`, `sec-core.tool_output_mask` calls `scan_tool_output` and `tokenless.tool_output_compression` calls `post_tool`. Compression accepts only `best_effort`.
+  - Both output capabilities claim `replace_result` at `tool.after`. AW permits only one result replacement step per target. If you enable masking and compression on the same target, `aw config validate` rejects the policy when it reads the deployment binding. It reports `multiple result replacement owners for one target`.
+  - AW runs the result replacement step last. Before that step, AW runs enforced Provider steps, enforced custom steps, and optional steps in that order.
+- AW sets **`required: true`** in the expanded policy only if the event has an `enforce` step and every target that matches a step also matches an `enforce` step. If Pi matches an `enforce` step and OpenClaw matches only a `best_effort` step, the shared flag is `false`. Pi still requires the event.
 - **Step IDs & revisions**: Step IDs default to `<provider>.<capability>.<binding>` (or a digest when ambiguous/long/split); inspect with `aw config show --agent TARGET`. When a binding is present, `aw config validate` validates expansion and reports `policy_source_sha256`, `policy_mapping_sha256`, `provider_versions`, and `config_revision`.
 
 ## Document fields
@@ -75,7 +80,7 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | --- | --- |
 | `metadata.name` (outside `spec`) | 1–128 ASCII letters, digits, `.`, `_`, `-` |
 | `daemon.startup` | `on_demand` (start or reuse) or `external` (must already run); validation starts neither |
-| `daemon.endpoint`, `daemon.state_dir` | Nonempty; `auto` picks a private config-scoped location, or both must be absolute paths agreeing on `aw.sock` |
+| `daemon.endpoint`, `daemon.state_dir` | Set each field to `auto` or an absolute path without `..` components. The endpoint must be `<state_dir>/aw.sock` and use fewer than 108 bytes. AW derives either path from the other. If both fields are `auto`, the launcher selects a private directory for the configuration. |
 | `execution.guarantee` | `native_hook` only |
 | `execution.explicit_hooks` | Set to `true` by the short-policy compiler to subscribe only to configured Hooks (omit to keep Adapter default observers) |
 | `execution.default_event_budget_ms` | Required positive shared event budget (not reset per step) |
@@ -91,7 +96,7 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | `providers.<id>.max_output_bytes` | Positive stdout ceiling |
 | `providers.<id>.config` | Required opaque JSON object for structured Providers; `{}` for native Hooks; omit or `{}` for boolean Hooks |
 | `events.<name>.enabled` | Required boolean for declared events (omitted = disabled) |
-| `events.<name>.required` | Default `false` (disabled events cannot be required) |
+| `events.<name>.required` | Defaults to `false`. A disabled event cannot be required. An applicable enabled event is required for a target if this flag is `true` or any applicable step has `assurance: enforce`. |
 | `events.<name>.budget_ms` | Optional positive override of default event budget |
 | `events.<name>.approval_timeout_ms` | Human approval wait on `tool.before` / `permission.request`: `100..300000` ms, default `60000` |
 | `events.<name>.steps` | Required ordered array (`[]` invokes no Provider) |

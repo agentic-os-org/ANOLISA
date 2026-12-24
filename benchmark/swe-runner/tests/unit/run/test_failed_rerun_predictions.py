@@ -14,8 +14,12 @@
 
 """The evaluator sees predictions from the latest saved attempt only."""
 
+import errno
 import json
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
 from swe_runner.run.io.output_store import RunOutputStore
@@ -77,3 +81,93 @@ def test_missing_prediction_leaves_other_entries_unchanged(tmp_path: Path, sampl
 
     assert store.predictions_path.read_bytes() == before
     assert store.predictions_path.stat().st_mtime_ns == modified_at
+
+
+def test_interrupted_removal_preserves_other_predictions_on_retry(
+    tmp_path: Path, sample_instance: SWEInstance, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RunOutputStore(tmp_path)
+    other = sample_instance.model_copy(update={"instance_id": "other"})
+    store.save_instance_result(_result(sample_instance, success=True))
+    store.save_instance_result(_result(other, success=True))
+    previous_predictions = store.predictions_path.read_bytes()
+    result_path = store.results_dir / f"{sample_instance.instance_id}.json"
+    previous_result = result_path.read_bytes()
+    write_text = Path.write_text
+
+    def interrupted_write(path: Path, data: str, *, encoding: str) -> int:
+        write_text(path, data[:8], encoding=encoding)
+        raise OSError(errno.ENOSPC, "simulated full output disk")
+
+    failed = _result(sample_instance, success=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", interrupted_write)
+        with pytest.raises(OSError) as exc:
+            store.save_instance_result(failed)
+    assert exc.value.errno == errno.ENOSPC
+    assert store.predictions_path.read_bytes() == previous_predictions
+    assert result_path.read_bytes() == previous_result
+
+    store.save_instance_result(failed)
+    predictions = json.loads(store.predictions_path.read_bytes())
+    assert predictions == {"other": json.loads(previous_predictions)["other"]}
+    assert store.load_attempted_instance_ids(successful_only=True) == {"other"}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"{}",
+        b'{"django__django-12345": ',
+        b"null",
+        b'["django__django-12345"]',
+        b"\xff",
+    ],
+    ids=["empty", "empty-object", "truncated", "null", "list", "invalid-utf8"],
+)
+def test_failed_attempt_is_saved_without_reusing_predictions_file(
+    tmp_path: Path, sample_instance: SWEInstance, content: bytes
+) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_bytes(content)
+
+    store.save_instance_result(_result(sample_instance, success=False))
+
+    result_path = store.results_dir / f"{sample_instance.instance_id}.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["instance_id"] == sample_instance.instance_id
+    assert result["success"] is False
+    assert store.load_attempted_instance_ids() == {sample_instance.instance_id}
+    # There is no obsolete prediction to remove, so the file keeps its bytes.
+    assert store.predictions_path.read_bytes() == content
+    assert not (tmp_path / "preds.json.tmp").exists()
+
+
+def test_malformed_predictions_file_is_rebuilt_by_later_successful_attempt(
+    tmp_path: Path, sample_instance: SWEInstance
+) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_text("null", encoding="utf-8")
+
+    store.save_instance_result(_result(sample_instance, success=False))
+    store.save_instance_result(_result(sample_instance, success=True))
+
+    predictions = json.loads(store.predictions_path.read_text(encoding="utf-8"))
+    assert list(predictions) == [sample_instance.instance_id]
+    result = json.loads((store.results_dir / f"{sample_instance.instance_id}.json").read_text(encoding="utf-8"))
+    assert result["success"] is True
+
+
+def test_failed_attempt_still_surfaces_predictions_read_errors(tmp_path: Path, sample_instance: SWEInstance) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_text('{"other": {}}', encoding="utf-8")
+
+    with (
+        patch.object(Path, "read_text", side_effect=PermissionError("cannot read predictions")),
+        pytest.raises(PermissionError, match="cannot read predictions"),
+    ):
+        store.save_instance_result(_result(sample_instance, success=False))
+
+    assert store.predictions_path.read_text(encoding="utf-8") == '{"other": {}}'
+    assert not (store.results_dir / f"{sample_instance.instance_id}.json").exists()

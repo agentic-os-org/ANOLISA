@@ -37,8 +37,9 @@ case "$1" in
 esac
 """ % KERNEL_VER
 
-YUM_STUB = """#!/bin/sh
+PKG_MGR_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$YUM_LOG"
+printf '%s %s\\n' "${0##*/}" "$*" >> "$PKG_LOG"
 case "$3" in
     kernel-devel-*) exit "$KERNEL_INSTALL_STATUS" ;;
     *) exit "$COMMON_INSTALL_STATUS" ;;
@@ -56,24 +57,30 @@ echo 'Copyright (C) 2022 Free Software Foundation, Inc.'
 
 
 def build_env(
-    root: Path, with_gcc: bool, *, build_dir_mode: str = "dir"
+    root: Path,
+    with_gcc: bool,
+    *,
+    build_dir_mode: str = "dir",
+    gcc_stub: str = GCC_STUB,
+    pkg_managers: tuple[str, ...] = ("yum",),
 ) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
     bindir = root / "bin"
     bindir.mkdir()
 
-    for name, body in (
+    stubs = [
         ("uname", UNAME_STUB),
-        ("yum", YUM_STUB),
         ("sudo", SUDO_STUB),
-    ):
+        *((mgr, PKG_MGR_STUB) for mgr in pkg_managers),
+    ]
+    for name, body in stubs:
         stub = bindir / name
         stub.write_text(body)
         stub.chmod(0o755)
 
     if with_gcc:
         gcc = bindir / "gcc"
-        gcc.write_text(GCC_STUB)
+        gcc.write_text(gcc_stub)
         gcc.chmod(0o755)
 
     for tool in REAL_TOOLS:
@@ -110,6 +117,18 @@ def build_env(
         build_dir.mkdir()
     elif build_dir_mode == "missing":
         pass
+    elif build_dir_mode == "unreadable_makefile":
+        build_dir.mkdir()
+        makefile = build_dir / "Makefile"
+        makefile.write_text("# stub kernel build tree\n")
+        makefile.chmod(0o000)
+    elif build_dir_mode == "unreadable_dir":
+        build_dir.mkdir()
+        (build_dir / "Makefile").write_text("# stub kernel build tree\n")
+        build_dir.chmod(0o000)
+    elif build_dir_mode == "broken_makefile_symlink":
+        build_dir.mkdir()
+        (build_dir / "Makefile").symlink_to(root / "usr" / "src" / "missing-Kbuild")
     else:
         raise ValueError(f"unsupported build_dir_mode: {build_dir_mode}")
 
@@ -135,9 +154,17 @@ def run_setup(
     common_install_status: int = 0,
     kernel_install_status: int = 0,
     build_dir_mode: str = "dir",
+    gcc_stub: str = GCC_STUB,
+    pkg_managers: tuple[str, ...] = ("yum",),
 ) -> subprocess.CompletedProcess[str]:
     """Run the redirected setup.sh with PATH limited to the mock bin dir."""
-    bindir = build_env(root, with_gcc, build_dir_mode=build_dir_mode)
+    bindir = build_env(
+        root,
+        with_gcc,
+        build_dir_mode=build_dir_mode,
+        gcc_stub=gcc_stub,
+        pkg_managers=pkg_managers,
+    )
     script = redirected_script(root)
     env = {
         "PATH": str(bindir),
@@ -145,6 +172,7 @@ def run_setup(
         "LC_ALL": "C",
         "TERM": "dumb",
         "YUM_LOG": str(root / "yum.log"),
+        "PKG_LOG": str(root / "pkg.log"),
         "COMMON_INSTALL_STATUS": str(common_install_status),
         "KERNEL_INSTALL_STATUS": str(kernel_install_status),
     }
@@ -288,6 +316,48 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertIn("Makefile", output)
         self.assertNotIn("Setup Complete", output)
 
+    @unittest.skipIf(
+        os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "Requires non-root POSIX permissions",
+    )
+    def test_unreadable_build_makefile_fails_setup(self) -> None:
+        """A mode-000 Kbuild Makefile must abort instead of reporting success."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, build_dir_mode="unreadable_makefile")
+            os.chmod(root / "lib" / "modules" / KERNEL_VER / "build" / "Makefile", 0o644)
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Makefile is not readable", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
+        self.assertNotIn("environment is ready", proc.stdout)
+
+    @unittest.skipIf(
+        os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "Requires non-root POSIX permissions",
+    )
+    def test_unreadable_build_directory_fails_setup(self) -> None:
+        """A build directory this process cannot search must abort."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, build_dir_mode="unreadable_dir")
+            os.chmod(root / "lib" / "modules" / KERNEL_VER / "build", 0o755)
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("not accessible", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
+
+    def test_broken_build_makefile_symlink_fails_setup(self) -> None:
+        """A dangling Makefile symlink must be named instead of reported as success."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp), with_gcc=True, bash=self.bash, build_dir_mode="broken_makefile_symlink"
+            )
+
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Makefile symlink is broken", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
+
     def test_missing_build_directory_fails_setup(self) -> None:
         """A missing build directory must fail setup cleanly."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -318,6 +388,101 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, output)
         self.assertIn(str(root / "usr" / "src" / "kernels" / KERNEL_VER), proc.stdout)
         self.assertIn("Setup Complete", proc.stdout)
+
+    def test_failing_gcc_version_probe_fails_setup(self) -> None:
+        """A gcc binary on PATH whose --version exits non-zero must fail setup."""
+        failing_gcc = "#!/bin/sh\necho 'gcc: error while loading shared libraries' >&2\nexit 127\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=failing_gcc,
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc --version failed", proc.stderr)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_empty_gcc_version_output_fails_setup(self) -> None:
+        """A gcc binary that exits 0 without printing a version line must fail setup."""
+        empty_gcc = "#!/bin/sh\nexit 0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=empty_gcc,
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc --version failed", proc.stderr)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_dnf_only_host_completes_setup(self) -> None:
+        """A host providing dnf without yum must complete setup using dnf."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, pkg_managers=("dnf",))
+            calls = (root / "pkg.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("dnf install -y gcc "), calls)
+        self.assertIn(f"dnf install -y kernel-devel-{KERNEL_VER}", calls[1])
+        self.assertIn("Setup Complete", proc.stdout)
+
+    def test_prefers_dnf_over_yum_when_both_available(self) -> None:
+        """When both dnf and yum exist on PATH, setup.sh should invoke dnf."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, pkg_managers=("dnf", "yum")
+            )
+            calls = (root / "pkg.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(all(line.startswith("dnf ") for line in calls), calls)
+
+    def test_missing_rpm_package_managers_fails_cleanly(self) -> None:
+        """Missing both dnf and yum must fail early with an explicit error."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash, pkg_managers=())
+            pkg_log_exists = (root / "pkg.log").exists()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("dnf or yum", proc.stderr)
+        self.assertFalse(pkg_log_exists)
+        self.assertNotIn("Installing common packages", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_dnf_remediation_hint_on_gcc_failure(self) -> None:
+        """GCC verification hints should reference dnf when dnf was selected."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_missing = run_setup(
+                Path(tmp), with_gcc=False, bash=self.bash, pkg_managers=("dnf",)
+            )
+        self.assertEqual(proc_missing.returncode, 1)
+        self.assertIn("dnf install -y gcc", proc_missing.stdout + proc_missing.stderr)
+
+        failing_gcc = "#!/bin/sh\nexit 127\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_broken = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=failing_gcc,
+                pkg_managers=("dnf",),
+            )
+        self.assertEqual(proc_broken.returncode, 1)
+        self.assertIn("dnf reinstall -y gcc", proc_broken.stderr)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, patch
 from aw_sdk import AwError
 from aw_sdk.profile_source import ProfileSource, function_code_sha256
 from source_fixture import fake_source
-from test_profile_eval import capability, document, target
+from test_profile_eval import capability, document, field, target
 
 MODULE = "aw_profile_patch_demo"
 
@@ -525,3 +525,90 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(function_code_sha256(same), digest)
         self.assertEqual(function_code_sha256(relocated), digest)
         self.assertNotEqual(function_code_sha256(lambda: b"different"), digest)
+
+    def test_rejects_undeliverable_positional_only_receiver_kwarg_input(self) -> None:
+        module = self.eager_module()
+
+        class NoKwAgent:
+            async def run(agent, /):
+                return "native"
+
+        class NoKwPayloadAgent:
+            async def run(agent, /, payload):
+                return payload
+
+        class VarPosNoKwAgent:
+            async def run(*args):
+                return args
+
+        class RegularWithKwargsAgent:
+            async def run(self, **kwargs):
+                return kwargs
+
+        class PosOnlyWithKwargsAgent:
+            async def run(agent, /, **kwargs):
+                return kwargs
+
+        for cls in (
+            NoKwAgent,
+            NoKwPayloadAgent,
+            VarPosNoKwAgent,
+            RegularWithKwargsAgent,
+            PosOnlyWithKwargsAgent,
+        ):
+            setattr(module, cls.__name__, cls)
+        sys.modules[MODULE] = module
+
+        hooks_cases = (
+            (
+                "tool.before",
+                capability("block", "replace_input", actions=("block", "report"), mode="control"),
+                {},
+            ),
+            (
+                "permission.request",
+                capability("block", "ask", actions=("report",), mode="control"),
+                {"on_approval_requested": lambda *_: "allow_once"},
+            ),
+        )
+        reject_cases = (
+            ("NoKwAgent.run", "kwarg.agent.payload"),
+            ("NoKwPayloadAgent.run", "kwarg.agent.payload"),
+            ("VarPosNoKwAgent.run", "kwarg.args"),
+            ("RegularWithKwargsAgent.run", "kwarg.self.payload"),
+            ("PosOnlyWithKwargsAgent.run", "receiver.payload"),
+        )
+        for qualname, input_path in reject_cases:
+            for event, cap, probe_opts in hooks_cases:
+                with self.subTest(qualname=qualname, event=event, input_path=input_path):
+                    spec = target(
+                        MODULE,
+                        qualname,
+                        call="async",
+                        hooks={event: cap},
+                        fields={
+                            "tool_name": {"const": "run"},
+                            "input": field(input_path, "json"),
+                        },
+                    )
+                    with self.assertRaisesRegex(
+                        AwError, "source_probe_receiver_input_unsupported"
+                    ):
+                        ProfileSource.probe(document(spec), **probe_opts)
+
+        # Positional-only receiver with **kwargs can legitimately accept kwarg.<receiver>
+        for event, cap, probe_opts in hooks_cases:
+            with self.subTest(allowed_event=event):
+                allowed_spec = target(
+                    MODULE,
+                    "PosOnlyWithKwargsAgent.run",
+                    call="async",
+                    hooks={event: cap},
+                    fields={
+                        "tool_name": {"const": "run"},
+                        "input": field("kwarg.agent.payload", "json"),
+                    },
+                )
+                self.assertIsNotNone(
+                    ProfileSource.probe(document(allowed_spec), **probe_opts)
+                )

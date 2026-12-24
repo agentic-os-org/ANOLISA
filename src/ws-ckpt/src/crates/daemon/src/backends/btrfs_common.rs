@@ -15,7 +15,9 @@ use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
-use ws_ckpt_common::backend::{CreateAdmissionRefused, DiffError, SnapshotDeleteOutcome};
+use ws_ckpt_common::backend::{
+    CreateAdmissionRefused, DiffError, InitPermissionDenied, SnapshotDeleteOutcome,
+};
 use ws_ckpt_common::{ChangeType, DiffEntry};
 
 use super::fd_fs::{
@@ -23,6 +25,116 @@ use super::fd_fs::{
     remove_verified_dir_all_at, rename_noreplace_at, DirIdentity,
 };
 use crate::util::proc_mounts_in;
+
+/// Verify that `path` (and its immediate parent) still refers to the exact
+/// non-symlink directory object authorized for `expected.peer_uid`.
+/// Fails closed with a typed [`InitPermissionDenied`] error so callers can
+/// surface `ErrorCode::PermissionDenied` via `downcast_ref`.
+pub fn verify_init_target_identity(
+    path: &Path,
+    expected: &ws_ckpt_common::backend::VerifiedInitTarget,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        InitPermissionDenied(format!(
+            "cannot inspect workspace {:?} before migration: {e}",
+            path
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(InitPermissionDenied(format!(
+            "workspace {:?} became a symlink before migration",
+            path
+        ))
+        .into());
+    }
+    if meta.uid() != expected.peer_uid
+        || meta.dev() != expected.target_dev
+        || meta.ino() != expected.target_ino
+    {
+        return Err(InitPermissionDenied(format!(
+            "workspace {:?} changed ownership or inode before migration",
+            path
+        ))
+        .into());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
+            InitPermissionDenied(format!(
+                "cannot inspect parent directory of {:?} before migration: {e}",
+                path
+            ))
+        })?;
+        if parent_meta.file_type().is_symlink() || parent_meta.uid() != expected.peer_uid {
+            return Err(InitPermissionDenied(format!(
+                "parent directory of {:?} became a symlink or changed ownership before migration",
+                path
+            ))
+            .into());
+        }
+        if let (Some(exp_dev), Some(exp_ino)) = (expected.parent_dev, expected.parent_ino) {
+            if parent_meta.dev() != exp_dev || parent_meta.ino() != exp_ino {
+                return Err(InitPermissionDenied(format!(
+                    "parent directory of {:?} changed inode before migration",
+                    path
+                ))
+                .into());
+            }
+        }
+    } else if expected.parent_dev.is_some() || expected.parent_ino.is_some() {
+        return Err(InitPermissionDenied(format!(
+            "workspace {:?} has no parent directory before migration",
+            path
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Verify immediately after `resolve_symlink_path()` that the resolved path
+/// still matches the exact authorized canonical path and inode identity before
+/// any subvolume creation or rename occurs.
+pub fn verify_resolved_init_target(
+    resolved: &Path,
+    expected: &ws_ckpt_common::backend::VerifiedInitTarget,
+) -> Result<()> {
+    if resolved != expected.canonical_path {
+        return Err(InitPermissionDenied(format!(
+            "resolved workspace path {:?} diverged from authorized target {:?}",
+            resolved, expected.canonical_path
+        ))
+        .into());
+    }
+    verify_init_target_identity(resolved, expected)
+}
+
+/// Verify immediately after `rename(original, backup)` that the moved backup
+/// directory is still the exact non-symlink inode authorized for
+/// `expected.peer_uid` before any `cp`/`rsync` data migration runs.
+pub fn verify_moved_backup_identity(
+    backup_path: &Path,
+    expected: &ws_ckpt_common::backend::VerifiedInitTarget,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(backup_path).map_err(|e| {
+        InitPermissionDenied(format!(
+            "cannot inspect moved backup {:?} before migration: {e}",
+            backup_path
+        ))
+    })?;
+    if meta.file_type().is_symlink()
+        || meta.uid() != expected.peer_uid
+        || meta.dev() != expected.target_dev
+        || meta.ino() != expected.target_ino
+    {
+        return Err(InitPermissionDenied(format!(
+            "moved backup {:?} changed ownership or inode before migration",
+            backup_path
+        ))
+        .into());
+    }
+    Ok(())
+}
 
 /// init_workspace backup path (#673).
 pub fn backup_path_for(original_path: &str) -> String {
@@ -2364,8 +2476,14 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     let mut rename_map: HashMap<String, String> = HashMap::new();
     let mut link_pairs: Vec<(String, String)> = Vec::new();
     let mut unlinked: HashSet<String> = HashSet::new();
+    // Btrfs can move an existing file or non-empty directory to a temporary
+    // o<ino>-<gen>-0 name before unlink/rmdir (e.g. overwrite rename `mv A B`
+    // or deleting a non-empty directory) or before moving it to its final path.
+    // Match the specific rename, since users can also name a path o<ino>-<gen>-0.
+    let mut pending_temp_targets: HashMap<String, usize> = HashMap::new();
+    let mut staged_renames: HashSet<usize> = HashSet::new();
 
-    for line in output.lines() {
+    for (line_no, line) in output.lines().enumerate() {
         let line = line.trim_start();
         if line.is_empty() {
             continue;
@@ -2377,17 +2495,36 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             }
         } else if let Some(rest) = line.strip_prefix("rename") {
             if let Some((src, dst)) = parse_dest_pair(rest, &snapshot_prefix, "rename")? {
-                rename_map.insert(src, dst);
+                let was_staged = if let Some(rename_line) = pending_temp_targets.remove(&src) {
+                    staged_renames.insert(rename_line);
+                    true
+                } else {
+                    false
+                };
+                if is_btrfs_temp_ref(&dst) {
+                    pending_temp_targets.insert(dst.clone(), line_no);
+                } else if !was_staged
+                    && is_btrfs_temp_ref(&src)
+                    && !has_pending_temp_prefix(&src, &pending_temp_targets)
+                {
+                    rename_map.insert(src, dst);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("rmdir") {
+            let path = strip_snap_prefix(&first_token(rest, "rmdir", "path")?, &snapshot_prefix);
+            if let Some(rename) = pending_temp_targets.remove(&path) {
+                staged_renames.insert(rename);
             }
         } else if let Some(rest) = line.strip_prefix("link") {
             if let Some((new_real, dest_path)) = parse_dest_pair(rest, &snapshot_prefix, "link")? {
                 link_pairs.push((new_real, dest_path));
             }
         } else if let Some(rest) = line.strip_prefix("unlink") {
-            unlinked.insert(strip_snap_prefix(
-                &first_token(rest, "unlink", "path")?,
-                &snapshot_prefix,
-            ));
+            let path = strip_snap_prefix(&first_token(rest, "unlink", "path")?, &snapshot_prefix);
+            if let Some(rename) = pending_temp_targets.remove(&path) {
+                staged_renames.insert(rename);
+            }
+            unlinked.insert(path);
         }
     }
 
@@ -2408,8 +2545,9 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     let mut entries: Vec<DiffEntry> = Vec::new();
     // Per path: true while every metadata op seen is a capability set_xattr.
     let mut capability_evidence: HashMap<String, bool> = HashMap::new();
+    let mut original_dirs = HashMap::new();
 
-    for line in output.lines() {
+    for (line_no, line) in output.lines().enumerate() {
         let line = line.trim_start();
         if line.is_empty() {
             continue;
@@ -2440,19 +2578,25 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             );
         } else if let Some(rest) = line.strip_prefix("link") {
             if let Some((new_real, _)) = parse_dest_pair(rest, &snapshot_prefix, "link")? {
+                let resolved_new = resolve_renamed_path(&new_real, &rename_map);
                 if let Some(old) = mv_renames.get(&new_real).cloned() {
+                    let old = original_dirs
+                        .get(&old)
+                        .cloned()
+                        .or_else(|| original_removal_path(&old, &original_dirs))
+                        .unwrap_or_else(|| resolve_renamed_path(&old, &rename_map));
                     insert_dedup(
                         &mut seen,
                         &mut entries,
-                        new_real.clone(),
+                        resolved_new.clone(),
                         ChangeType::Renamed,
-                        Some(format!("{} → {}", old, new_real)),
+                        Some(format!("{} → {}", old, resolved_new)),
                     );
                 } else {
                     insert_dedup(
                         &mut seen,
                         &mut entries,
-                        new_real,
+                        resolved_new,
                         ChangeType::Added,
                         Some("hardlink".to_string()),
                     );
@@ -2460,11 +2604,21 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             }
         } else if let Some(rest) = line.strip_prefix("unlink") {
             let path = strip_snap_prefix(&first_token(rest, "unlink", "path")?, &snapshot_prefix);
-            if !suppressed_unlinks.contains(&path) {
+            if suppressed_unlinks.contains(&path) {
+                original_dirs.remove(&path);
+            } else {
+                let path = original_dirs
+                    .remove(&path)
+                    .or_else(|| original_removal_path(&path, &original_dirs))
+                    .unwrap_or(path);
                 insert_dedup(&mut seen, &mut entries, path, ChangeType::Deleted, None);
             }
         } else if let Some(rest) = line.strip_prefix("rmdir") {
             let path = strip_snap_prefix(&first_token(rest, "rmdir", "path")?, &snapshot_prefix);
+            let path = original_dirs
+                .remove(&path)
+                .or_else(|| original_removal_path(&path, &original_dirs))
+                .unwrap_or(path);
             insert_dedup(
                 &mut seen,
                 &mut entries,
@@ -2475,7 +2629,18 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
         } else if let Some(rest) = line.strip_prefix("rename") {
             // temp→real renames are folded via rename_map; only emit the rest.
             if let Some((src, dst)) = parse_dest_pair(rest, &snapshot_prefix, "rename")? {
-                if !is_btrfs_temp_ref(&src) {
+                let original = original_dirs
+                    .remove(&src)
+                    .or_else(|| original_removal_path(&src, &original_dirs));
+                if staged_renames.contains(&line_no) {
+                    // Save the full source now, before a parent rmdir drops its mapping.
+                    original_dirs.insert(dst, original.unwrap_or(src));
+                    continue;
+                }
+                // A child moved out of a staged tree can itself be named o<ino>-<gen>-0.
+                if original.is_some() || !is_btrfs_temp_ref(&src) {
+                    let src = original.unwrap_or(src);
+                    let dst = resolve_renamed_path(&dst, &rename_map);
                     insert_dedup(
                         &mut seen,
                         &mut entries,
@@ -2490,10 +2655,10 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
             let path = resolve_path(rest, &snapshot_prefix, &rename_map, "update_extent")?;
             insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("write") {
-            let path = strip_snap_prefix(&first_token(rest, "write", "path")?, &snapshot_prefix);
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, "write")?;
             insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("truncate") {
-            let path = strip_snap_prefix(&first_token(rest, "truncate", "path")?, &snapshot_prefix);
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, "truncate")?;
             insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("clone") {
             // A reflink (FICLONE, `cp --reflink`) rewrites the destination's data
@@ -2567,6 +2732,56 @@ fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     })
 }
 
+fn has_pending_temp_prefix(path: &str, pending_temp_targets: &HashMap<String, usize>) -> bool {
+    let mut split_idx = path.len();
+    while let Some(slash) = path[..split_idx].rfind('/') {
+        if pending_temp_targets.contains_key(&path[..slash]) {
+            return true;
+        }
+        split_idx = slash;
+    }
+    false
+}
+
+fn original_removal_path(path: &str, original_dirs: &HashMap<String, String>) -> Option<String> {
+    let mut split_idx = path.len();
+    while let Some(slash) = path[..split_idx].rfind('/') {
+        if let Some(original) = original_dirs.get(&path[..slash]) {
+            return Some(format!("{original}{}", &path[slash..]));
+        }
+        split_idx = slash;
+    }
+    None
+}
+
+fn resolve_renamed_path(path: &str, rename_map: &HashMap<String, String>) -> String {
+    let mut current = path.to_string();
+    for _ in 0..64 {
+        if let Some(mapped) = rename_map.get(&current) {
+            if mapped == &current {
+                break;
+            }
+            current = mapped.clone();
+            continue;
+        }
+        let mut replaced = None;
+        let mut split_idx = current.len();
+        while let Some(slash) = current[..split_idx].rfind('/') {
+            let prefix = &current[..slash];
+            if let Some(mapped_prefix) = rename_map.get(prefix) {
+                replaced = Some(format!("{mapped_prefix}{}", &current[slash..]));
+                break;
+            }
+            split_idx = slash;
+        }
+        match replaced {
+            Some(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+    current
+}
+
 /// Record a content change. btrfs send emits xattr items before extent
 /// items of the same inode, so a `set_xattr` may already have labelled the
 /// path `metadata`; the content change supersedes that label.
@@ -2594,7 +2809,7 @@ fn resolve_path(
     operation: &'static str,
 ) -> Result<String> {
     let path = strip_snap_prefix(&first_token(rest, operation, "path")?, snapshot_prefix);
-    Ok(rename_map.get(&path).cloned().unwrap_or(path))
+    Ok(resolve_renamed_path(&path, rename_map))
 }
 
 /// Parse a `<src>  dest=<dst>` line tail into `(src, dst)`, both with the
@@ -3769,6 +3984,149 @@ mod tests {
         assert_eq!(entries[5].change_type, ChangeType::Deleted); // rmdir
         assert_eq!(entries[6].change_type, ChangeType::Modified); // truncate
         assert_eq!(entries[7].change_type, ChangeType::Modified); // update_extent
+    }
+
+    #[test]
+    fn parse_btrfs_diff_deleted_tree_keeps_the_original_parent() {
+        // The outer directory can be removed before its former child is emptied.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/dir dest=./s2/o257-2414-0\n\
+                      rename ./s2/o257-2414-0/sub dest=./s2/o258-2414-0\n\
+                      rmdir ./s2/o257-2414-0\n\
+                      unlink ./s2/o258-2414-0/deep.txt\n\
+                      rmdir ./s2/o258-2414-0\n\
+                      unlink ./s2/plain.txt\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        for (entry, expected) in entries.iter().zip([
+            ("dir", Some("directory")),
+            ("dir/sub/deep.txt", None),
+            ("dir/sub", Some("directory")),
+            ("plain.txt", None),
+        ]) {
+            assert_eq!((entry.path.as_str(), entry.detail.as_deref()), expected);
+            assert_eq!(entry.change_type, ChangeType::Deleted);
+        }
+    }
+
+    #[test]
+    fn parse_btrfs_diff_deleted_tree_keeps_moves_and_literal_names() {
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/old dest=./s2/o257-2414-0\n\
+                      rename ./s2/o257-2414-0/kept dest=./s2/outside\n\
+                      rmdir ./s2/o257-2414-0/sub\n\
+                      rmdir ./s2/o257-2414-0\n\
+                      rename ./s2/real dest=./s2/o257-2414-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(entries[0].detail.as_deref(), Some("old/kept → outside"));
+        assert_eq!(entries[1].path, "old/sub");
+        assert_eq!(entries[2].path, "old");
+        assert_eq!(entries[3].change_type, ChangeType::Renamed);
+        assert_eq!(entries[3].detail.as_deref(), Some("real → o257-2414-0"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_deleted_tree_keeps_a_move_of_a_temp_shaped_child() {
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/old dest=./s2/o257-2414-0\n\
+                      rename ./s2/o257-2414-0/o260-2414-0 dest=./s2/retained\n\
+                      rmdir ./s2/o257-2414-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].path, "retained");
+        assert_eq!(
+            entries[0].detail.as_deref(),
+            Some("old/o260-2414-0 → retained")
+        );
+        assert_eq!(entries[1].change_type, ChangeType::Deleted);
+        assert_eq!(entries[1].path, "old");
+    }
+
+    #[test]
+    fn parse_btrfs_diff_move_into_new_directory_resolves_temp_dir_prefix() {
+        // Moving an existing file into a directory created after the snapshot:
+        // btrfs send links into o265-133-0/moveme before renaming o265-133-0 to newdir.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      mkdir ./s2/o265-133-0\n\
+                      link ./s2/o265-133-0/moveme dest=moveme\n\
+                      unlink ./s2/moveme\n\
+                      chmod ./s2/o265-133-0/moveme mode=644\n\
+                      rename ./s2/o265-133-0 dest=./s2/newdir\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Added);
+        assert_eq!(entries[0].path, "newdir");
+        assert_eq!(entries[0].detail.as_deref(), Some("directory"));
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].path, "newdir/moveme");
+        assert_eq!(entries[1].detail.as_deref(), Some("moveme → newdir/moveme"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_nested_new_dirs_and_hardlink_resolve_temp_prefixes() {
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      mkdir ./s2/o265-133-0\n\
+                      mkdir ./s2/o265-133-0/o266-133-0\n\
+                      link ./s2/o265-133-0/o266-133-0/moveme dest=moveme\n\
+                      unlink ./s2/moveme\n\
+                      link ./s2/o265-133-0/o266-133-0/hl dest=seed\n\
+                      rename ./s2/o265-133-0/o266-133-0 dest=./s2/o265-133-0/sub\n\
+                      rename ./s2/o265-133-0 dest=./s2/newdir\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(entries[0].path, "newdir");
+        assert_eq!(entries[1].path, "newdir/sub");
+        assert_eq!(entries[2].change_type, ChangeType::Renamed);
+        assert_eq!(entries[2].path, "newdir/sub/moveme");
+        assert_eq!(
+            entries[2].detail.as_deref(),
+            Some("moveme → newdir/sub/moveme")
+        );
+        assert_eq!(entries[3].change_type, ChangeType::Added);
+        assert_eq!(entries[3].path, "newdir/sub/hl");
+        assert_eq!(entries[3].detail.as_deref(), Some("hardlink"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_overwrite_rename_suppresses_displaced_temp_inode() {
+        // `mv A B` where B existed in the parent snapshot: btrfs send orphanizes
+        // B to a temporary inode name, moves A into B, then unlinks the temp ref.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/B dest=./s2/o261-131-0\n\
+                      link ./s2/B dest=A\n\
+                      unlink ./s2/A\n\
+                      chmod ./s2/B mode=644\n\
+                      unlink ./s2/o261-131-0\n\
+                      rename ./s2/sub/D dest=./s2/sub/o262-131-0\n\
+                      rename ./s2/sub/C dest=./s2/sub/D\n\
+                      unlink ./s2/sub/o262-131-0\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].path, "sub/D");
+        assert_eq!(entries[1].detail.as_deref(), Some("sub/C → sub/D"));
+    }
+
+    #[test]
+    fn parse_btrfs_diff_staged_chain_rename_resolves_original_source() {
+        // `mv B C && mv A B`: btrfs send stages B at a temp ref before renaming it to C.
+        let output = "snapshot ./s2 uuid=abc transid=3\n\
+                      rename ./s2/B dest=./s2/o261-131-0\n\
+                      rename ./s2/A dest=./s2/B\n\
+                      rename ./s2/o261-131-0 dest=./s2/C\n";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].change_type, ChangeType::Renamed);
+        assert_eq!(entries[0].path, "B");
+        assert_eq!(entries[0].detail.as_deref(), Some("A → B"));
+        assert_eq!(entries[1].change_type, ChangeType::Renamed);
+        assert_eq!(entries[1].path, "C");
+        assert_eq!(entries[1].detail.as_deref(), Some("B → C"));
     }
 
     #[test]
@@ -6087,5 +6445,85 @@ rootfs / rootfs rw 0 0
         assert!(err.to_string().contains("symlink"), "{err:#}");
         assert!(fake_bak.exists(), "outside backup must not be moved");
         assert!(!outside.join("ws").exists());
+    }
+
+    #[test]
+    fn verify_init_target_and_moved_backup_reject_swap_and_symlink() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("owner-parent");
+        let ws = parent.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let ws_meta = std::fs::symlink_metadata(&ws_canon).unwrap();
+        let parent_meta = std::fs::symlink_metadata(ws_canon.parent().unwrap()).unwrap();
+        let expected = ws_ckpt_common::backend::VerifiedInitTarget {
+            peer_uid: ws_meta.uid(),
+            canonical_path: ws_canon.clone(),
+            target_dev: ws_meta.dev(),
+            target_ino: ws_meta.ino(),
+            parent_dev: Some(parent_meta.dev()),
+            parent_ino: Some(parent_meta.ino()),
+        };
+
+        assert!(verify_init_target_identity(&ws_canon, &expected).is_ok());
+        assert!(verify_resolved_init_target(&ws_canon, &expected).is_ok());
+        assert!(verify_moved_backup_identity(&ws_canon, &expected).is_ok());
+
+        // Swapping to a different directory (different inode) must fail closed with typed error.
+        let replacement = parent.join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        let displaced = parent.join("displaced");
+        std::fs::rename(&ws, &displaced).unwrap();
+        std::fs::rename(&replacement, &ws).unwrap();
+        assert!(verify_init_target_identity(&ws_canon, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        assert!(verify_moved_backup_identity(&ws_canon, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+
+        // Symlink pointing elsewhere + post-resolve canonical mismatch must fail closed before rename.
+        std::fs::remove_dir(&ws).unwrap();
+        std::os::unix::fs::symlink(&displaced, &ws).unwrap();
+        let resolved_other = std::fs::canonicalize(&ws).unwrap();
+        assert!(verify_init_target_identity(&ws_canon, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        assert!(verify_resolved_init_target(&resolved_other, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        assert!(verify_moved_backup_identity(&ws_canon, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+
+        // Swapping the parent directory to a symlink must also fail closed with typed error.
+        let real_parent_backup = dir.path().join("owner-parent-real");
+        std::fs::remove_file(&ws).unwrap();
+        std::fs::rename(&displaced, &ws).unwrap();
+        std::fs::rename(&parent, &real_parent_backup).unwrap();
+        std::os::unix::fs::symlink(&real_parent_backup, &parent).unwrap();
+        assert!(verify_init_target_identity(&ws, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+
+        // Wrong peer_uid must fail closed even on the original inode.
+        let wrong_uid = ws_ckpt_common::backend::VerifiedInitTarget {
+            peer_uid: expected.peer_uid.wrapping_add(1),
+            ..expected
+        };
+        assert!(
+            verify_init_target_identity(&real_parent_backup.join("ws"), &wrong_uid)
+                .unwrap_err()
+                .downcast_ref::<InitPermissionDenied>()
+                .is_some()
+        );
     }
 }

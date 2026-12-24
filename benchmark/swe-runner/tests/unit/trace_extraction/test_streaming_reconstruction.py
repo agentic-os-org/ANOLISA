@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from swe_runner.trace_extraction.helpers import ExtractionError
-from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces, reconstruct_openclaw_jsonl_session
 
 
 def events(header_position: str = "late") -> list[dict]:
@@ -83,6 +83,43 @@ def write_events(path: Path, rows: list[dict], ending: str = "\n") -> None:
     path.write_bytes((ending.join(json.dumps(row, ensure_ascii=False) for row in rows) + ending).encode("utf-8"))
 
 
+def test_flat_content_blocks_preserve_the_selected_trace(tmp_path: Path) -> None:
+    path = tmp_path / "agents/main/sessions/trial.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = events("first")
+    rows[1]["message"]["content"] = [{"type": "text", "text": "Issue ID: owner__repo-17"}]
+    rows[3]["message"]["content"] = [{"type": "text", "text": "file contents"}]
+    write_events(path, rows)
+    expected = reconstruct_openclaw_jsonl_session(path)
+    assert expected is not None and expected["issue_id"] == "owner__repo-17"
+    assert expected["file_read_tool_count"] == 1
+    assert expected["steps"][1]["tool_responses"][0]["response"] == "file contents"
+
+    for row in rows:
+        if "message" in row:
+            row.update(row.pop("message"))
+    write_events(path, rows)
+    selected = iter_openclaw_jsonl_traces(
+        profile_dirs=[tmp_path], instance_ids={"owner__repo-17"}, start_ns=0, end_ns=50
+    )
+    assert selected == [expected]
+
+
+@pytest.mark.parametrize("empty_content", [[], [None, "ignored"]])
+def test_flat_content_preserves_other_message_sources(tmp_path: Path, empty_content: list) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("first")
+    rows[1] = {"role": "user", "content": empty_content, "text": "Issue ID: owner__repo-17"}
+    rows[2]["content"] = [{"type": "toolCall", "name": "edit"}]
+    rows[4]["parts"] = [{"type": "text", "text": "explicit parts"}]
+    rows[4]["content"] = [{"type": "text", "text": "duplicate"}]
+    write_events(path, rows)
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None and trace["issue_id"] == "owner__repo-17"
+    assert trace["tool_call_counts"] == {"read": 1}
+    assert trace["steps"][1]["assistant_output"] == [{"type": "text", "content": "explicit parts"}]
+
+
 @pytest.mark.parametrize("position", ["first", "late", "absent"])
 @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
 def test_canonical_trace_matches_baseline_golden(tmp_path, position, ending):
@@ -98,6 +135,34 @@ def test_canonical_trace_matches_baseline_golden(tmp_path, position, ending):
         "absent": "bf9a02f3348361aee819826f63019356cffe4c5c8f73c61b99897470e4aee2ab",
     }
     assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == expected[position]
+
+
+def test_non_model_usage_does_not_consume_tool_responses(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("absent")
+    rows[0]["message"]["usage"] = {"input": 80}
+    rows[2]["message"]["usage"] = {"input": 80}
+    write_events(path, rows)
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 2
+    assert trace["total_input_tokens"] == 16
+    assert trace["tool_result_count"] == 1
+    assert trace["steps"][1]["tool_response_count"] == 1
+
+
+def test_flat_non_model_usage_and_legacy_roleless_usage(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = [{"role": role, "usage": {"input": 80}} for role in ("user", "toolResult", "system")]
+    write_events(path, rows)
+    assert reconstruct_openclaw_jsonl_session(path) is None
+
+    write_events(path, [*rows, {"usage": {"input": 10}}])
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["llm_turn_count"] == 1
+    assert trace["total_input_tokens"] == 10
 
 
 def test_reconstruction_does_not_bulk_read_transcript(tmp_path, monkeypatch):
@@ -155,15 +220,20 @@ def test_no_usage_records_still_produce_no_trace(tmp_path):
 
 def test_source_handle_closes_on_processing_error(tmp_path, monkeypatch):
     path = tmp_path / "fixture.jsonl"
-    write_events(path, [{"timestamp": "not-a-timestamp", "usage": {"input": 1}}])
+    write_events(path, [{"type": "message", "usage": {"input": 1}}])
     handle = path.open("r", encoding="utf-8")
     original = Path.open
 
     def tracked_open(candidate, *args, **kwargs):
         return handle if candidate == path else original(candidate, *args, **kwargs)
 
+    def fail_processing(entry):
+        assert not handle.closed
+        raise ExtractionError("injected entry processing error")
+
     monkeypatch.setattr(Path, "open", tracked_open)
-    with pytest.raises(ExtractionError):
+    monkeypatch.setattr("swe_runner.trace_extraction.openclaw_jsonl._entry_parts", fail_processing)
+    with pytest.raises(ExtractionError, match="injected entry processing error"):
         reconstruct_openclaw_jsonl_session(path)
     assert handle.closed
 

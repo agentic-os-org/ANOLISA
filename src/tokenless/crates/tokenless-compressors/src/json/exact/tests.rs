@@ -39,7 +39,7 @@ fn retained_literals_round_trip_verbatim() {
 }
 
 #[test]
-fn scanner_acceptance_matches_serde_json() {
+fn scanner_syntax_matches_serde_json_with_unique_member_names() {
     let mut documents = [
         "",
         " ",
@@ -76,7 +76,6 @@ fn scanner_acceptance_matches_serde_json() {
         "{}",
         "[[]]",
         "{\"a\":{\"b\":[1,2,{\"c\":null}]}}",
-        "{\"a\":1,\"a\":2}",
         "NaN",
         "Infinity",
         "1e400",
@@ -161,11 +160,11 @@ fn string_escapes_match_serde_json() {
 }
 
 #[test]
-fn duplicate_keys_keep_the_last_value() {
-    let document = parse(r#"{"a":1,"a":2}"#).unwrap();
-    assert_eq!(write_to_string(&document), r#"{"a":2}"#);
-    let document = parse(r#"{"a":{"b":1,"b":2},"a":{"c":3}}"#).unwrap();
-    assert_eq!(write_to_string(&document), r#"{"a":{"c":3}}"#);
+fn rejects_repeated_member_names_within_one_object() {
+    for document in [r#"{"a":1,"a":2}"#, r#"[{"outer":{"b":1,"\u0062":2}}]"#] {
+        assert!(parse(document).is_err(), "{document}");
+    }
+    assert!(parse(r#"[{"a":1},{"a":2}]"#).is_ok());
 }
 
 #[test]
@@ -201,11 +200,23 @@ fn matches_exact_rejects_precision_type_and_sign_changes() {
         ("1.2500", "1.25", true),
         ("1e3", "1000.0", true),
         ("-0", "-0.0", true),
+        ("9007199254740993", "9007199254740993", true),
+        ("-9223372036854775808", "-9223372036854775808", true),
         ("18446744073709551615", "18446744073709551615", true),
         ("1.234567890123456789", "1.2345678901234567", false),
+        ("18446744073709551616", "1.8446744073709552e19", false),
         ("18446744073709551617", "18446744073709551615", false),
         ("18446744073709551617", "1.8446744073709552e19", false),
+        ("18446744073709552000", "1.8446744073709552e19", false),
         ("-9223372036854775809", "-9.223372036854776e18", false),
+        ("-9223372036854776000", "-9.223372036854776e18", false),
+        ("1000000000000000000000000000000000000000", "1e39", false),
+        (
+            "1000000000000000000000000000000000000000",
+            "1000000000000000000000000000000000000000",
+            false,
+        ),
+        ("-1000000000000000000000000000000000000000", "-1e39", false),
         ("1e-400", "0", false),
         ("1e-400", "0.0", false),
         ("-0", "0", false),

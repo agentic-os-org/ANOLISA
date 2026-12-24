@@ -23,7 +23,13 @@ pub use expand::{AdapterPolicy, Deployment, ExpandedPolicy, ShellTool, DEPLOYMEN
 pub use short::{ShortPolicy, SHORT_SCHEMA};
 
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Return the sibling `<policy-stem>.deployment.json` for a short policy.
+pub fn default_binding(config: &Path) -> PathBuf {
+    config.with_extension("deployment.json")
+}
 
 /// Authoritative configuration shape, available to offline editor tooling.
 pub const SCHEMA: &str = include_str!("../schemas/configuration-v1alpha1.schema.json");
@@ -49,11 +55,20 @@ pub fn parse_value(input: &[u8]) -> Result<Value, Error> {
     parsing::parse(input)
 }
 
+/// Formats an optional one-based source location as ` (line L, column C)`.
+fn location(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(" (line {line}, column {column})"),
+        (Some(line), None) => format!(" (line {line})"),
+        _ => String::new(),
+    }
+}
+
 /// Errors report locations and constraints without printing configuration values.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Invalid, ambiguous, oversized or excessively nested YAML/JSON.
-    #[error("invalid AW configuration: {reason} (line {line:?}, column {column:?})")]
+    #[error("invalid AW configuration: {reason}{}", location(*.line, *.column))]
     Document {
         /// Constraint that failed, without source text.
         reason: &'static str,

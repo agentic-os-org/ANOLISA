@@ -172,6 +172,15 @@ pub trait ConnectionSession: Send {
     fn advance(&mut self, payload: &[u8]) -> Result<SessionStep, DispatchError>;
 }
 
+/// Execution budget and wire projection selected from a complete request frame.
+#[derive(Default)]
+pub struct DispatchOptions {
+    /// Uses the service default when omitted.
+    pub timeout: Option<std::time::Duration>,
+    /// Overrides only the response to an expired dispatch deadline.
+    pub timeout_encoder: Option<Arc<dyn RejectionEncoder>>,
+}
+
 /// Protocol adapter injected into the UDS service framework.
 ///
 /// Implementations decode request bytes, generate protocol request identities,
@@ -206,6 +215,14 @@ pub trait RequestDispatcher: Send + Sync + 'static {
     /// Implementations must perform bounded parsing only, never I/O or capability work.
     fn dispatch_timeout(&self, _payload: &[u8]) -> Option<std::time::Duration> {
         None
+    }
+
+    /// Selects a budget and optional timeout dialect in one bounded parse before dispatch.
+    fn dispatch_options(&self, payload: &[u8]) -> DispatchOptions {
+        DispatchOptions {
+            timeout: self.dispatch_timeout(payload),
+            timeout_encoder: None,
+        }
     }
 
     /// Dispatches one complete bounded request frame.

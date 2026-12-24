@@ -24,8 +24,10 @@
 Service 在准备实例前与本次准入快照逐项比对。缺失、多余或不一致均报
 `source_profile_binding_mismatch`。仅凭相同的 Hook 能力无法确定应用实际包装了哪些函数。
 
-`native_fallback` 要求注册目标适用的已启用事件都设置 `required: false`。策略更新按同一目标校验
-候选配置；如有冲突，当前策略继续生效。Provider 仍可明确拒绝，`on_error: block` 保留在线
+如果注册目标的[配置需求投影](../core-admission.md#配置需求投影)包含必需事件，
+Service 会拒绝 `native_fallback`。事件设为 `required: true` 或任一适用步骤声明了
+`assurance: enforce` 时，该事件就是必需的。策略更新按同一目标校验候选配置。
+如有冲突，当前策略继续生效。Provider 仍可明确拒绝，`on_error: block` 保留在线
 行为。策略错误和 Provider 故障均不能作为传输不可用的依据。
 
 ## 通用语义入口

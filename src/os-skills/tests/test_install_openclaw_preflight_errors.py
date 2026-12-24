@@ -78,7 +78,9 @@ def _metadata(base_url: str) -> dict[str, str]:
     }
 
 
-def _serve_raw_once(response_bytes: bytes | None) -> tuple[int, threading.Thread]:
+def _serve_raw_once(
+    response_bytes: bytes | None, request_lines: list[bytes] | None = None
+) -> tuple[int, threading.Thread]:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -91,7 +93,14 @@ def _serve_raw_once(response_bytes: bytes | None) -> tuple[int, threading.Thread
             with conn:
                 conn.settimeout(2.0)
                 try:
-                    conn.recv(65536)
+                    # Headers and the POST body may arrive separately. Closing with
+                    # unread bytes can reset the connection before the client reads.
+                    with conn.makefile("rb") as stream:
+                        line = stream.readline()
+                        headers = http.client.parse_headers(stream)
+                        stream.read(int(headers.get("Content-Length", "0")))
+                        if request_lines is not None:
+                            request_lines.append(line)
                 except OSError:
                     pass
                 if response_bytes is not None:
@@ -127,6 +136,29 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
             except SystemExit as exc:
                 caught = exc
         return caught, buf.getvalue()
+
+    def test_preflight_appends_messages_to_the_path_only(self) -> None:
+        cases = (
+            ("/apps/anthropic", "/apps/anthropic/v1/messages"),
+            ("/proxy/?region=sg", "/proxy/v1/messages?region=sg"),
+            ("/v1?tag=a%2Fb&tag=b/", "/v1/messages?tag=a%2Fb&tag=b/"),
+            ("/v1/messages/?route=1#docs", "/v1/messages?route=1"),
+            ("/proxy?next=/v1/messages", "/proxy/v1/messages?next=/v1/messages"),
+            ("#overview", "/v1/messages"),
+        )
+        for suffix, expected in cases:
+            with self.subTest(suffix=suffix):
+                lines: list[bytes] = []
+                port, thread = _serve_raw_once(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", lines
+                )
+                try:
+                    caught, _ = self._run_preflight(f"http://127.0.0.1:{port}{suffix}")
+                finally:
+                    thread.join(timeout=5)
+                self.assertIsNone(caught)
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(lines[0].split()[:2], [b"POST", expected.encode()])
 
     def test_remote_disconnect_exits_cleanly_without_traceback(self) -> None:
         port, thread = _serve_raw_once(None)
@@ -181,8 +213,8 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
             for base_url in (root.as_uri(), "ftp://127.0.0.1/apps/anthropic"):
                 with self.subTest(base_url=base_url):
                     with mock.patch.object(
-                        self.installer.urllib.request,
-                        "urlopen",
+                        self.installer.urllib.request.OpenerDirector,
+                        "open",
                         side_effect=AssertionError("urlopen must not be called"),
                     ):
                         caught, _ = self._run_preflight(base_url)
@@ -203,7 +235,7 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
             fp=None,
         )
         with mock.patch.object(
-            self.installer.urllib.request, "urlopen", side_effect=fake_err
+            self.installer.urllib.request.OpenerDirector, "open", side_effect=fake_err
         ):
             caught, _ = self._run_preflight("https://example.invalid/apps/anthropic")
 
@@ -223,6 +255,87 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
 
         self.assertIsNone(caught)
         self.assertIn("[OK] API key, baseUrl, and model id accepted by endpoint", out)
+
+    def test_preflight_receives_trimmed_model_id_and_rejects_bad_ids_first(self) -> None:
+        captured: list[bytes] = []
+
+        def _fake_urlopen(_self, request, timeout=None):
+            captured.append(request.data)
+            return io.BytesIO(b"{}")
+
+        good_argv = ["install_openclaw.py", "--api-key", "sk-test-placeholder", "--base-url", "https://example.invalid/apps/anthropic", "--provider-id", "  bailian  ", "--model-id", "  bailian/ qwen3.6-plus  "]
+        with mock.patch.object(sys, "argv", good_argv):
+            args = self.installer.parse_args()
+        _, metadata = self.installer.build_config(args)
+        with mock.patch.dict(os.environ, self._clean_proxy_env(), clear=True):
+            with mock.patch.object(self.installer.urllib.request.OpenerDirector, "open", _fake_urlopen):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.installer.preflight_model_call(args, metadata)
+        self.assertEqual(len(captured), 1)
+        self.assertIn(b'"model": "qwen3.6-plus"', captured[0])
+
+        for flag, value in (
+            ("--provider-id", "   "),
+            ("--provider-id", "bailian/bad"),
+            ("--model-id", "bailian/   "),
+            ("--extra-model", ""),
+        ):
+            with self.subTest(flag=flag, value=value):
+                bad_argv = ["install_openclaw.py", "--api-key", "sk-test-placeholder", flag, value]
+                with mock.patch.object(sys, "argv", bad_argv):
+                    with mock.patch.object(self.installer, "dependency_precheck"):
+                        with mock.patch.object(self.installer.urllib.request.OpenerDirector, "open", side_effect=AssertionError("urlopen must not be called")):
+                            with self.assertRaises(SystemExit) as ctx:
+                                self.installer.main()
+                self.assertIn(flag, str(ctx.exception))
+
+    def test_preflight_refuses_redirects_without_forwarding_api_key(self) -> None:
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                target_hits: list[bytes] = []
+                target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                target.bind(("127.0.0.1", 0))
+                target.listen(1)
+                target.settimeout(0.3)
+                target_port = target.getsockname()[1]
+
+                def target_worker() -> None:
+                    try:
+                        conn, _ = target.accept()
+                    except socket.timeout:
+                        return
+                    except OSError:
+                        return
+                    with conn:
+                        try:
+                            target_hits.append(conn.recv(4096))
+                            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        except OSError:
+                            pass
+
+                target_thread = threading.Thread(target=target_worker, daemon=True)
+                target_thread.start()
+                redirect_response = (
+                    f"HTTP/1.1 {status} Redirect\r\n"
+                    f"Location: http://127.0.0.1:{target_port}/capture\r\n"
+                    "Content-Length: 0\r\n\r\n"
+                ).encode("ascii")
+                origin_port, origin_thread = _serve_raw_once(redirect_response)
+                try:
+                    caught, _ = self._run_preflight(
+                        f"http://127.0.0.1:{origin_port}/apps/anthropic"
+                    )
+                finally:
+                    origin_thread.join(timeout=5)
+                    target_thread.join(timeout=5)
+                    target.close()
+
+                self.assertEqual(target_hits, [], f"HTTP {status} must not follow redirect")
+                self.assertIsNotNone(caught)
+                msg = str(caught)
+                self.assertIn(f"HTTP {status}", msg)
+                self.assertIn("refuses to follow redirects", msg)
+                self.assertIn("x-api-key", msg)
 
 
 if __name__ == "__main__":

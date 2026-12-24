@@ -1274,7 +1274,7 @@ fn prepare_released_gateway() -> ReleasedGateway {
             generation,
         )
         .unwrap();
-    bindings.sort_by_key(|receipt| receipt.binding.spec.scope.process.pid);
+    bindings.sort_by_key(|receipt| receipt.binding.spec.scope.instance.process().unwrap().pid);
     let [recovered, fresh] = bindings
         .try_into()
         .map(|receipts: [_; 2]| receipts.map(|receipt| receipt.binding.spec.binding_id))

@@ -312,6 +312,160 @@ fn markdown_stream_renders_stable_blocks_before_finish() {
 }
 
 #[test]
+fn markdown_stream_keeps_complete_fence_with_internal_blank_line_intact() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(
+            &mut output,
+            "```sh\nfirst\n\nsecond\n```\nafter",
+        )
+        .unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+
+    assert!(text.contains("│ ┌ code: sh"), "{text}");
+    assert!(text.contains("│ │ first"), "{text}");
+    assert!(text.contains("│ │ second"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_keeps_complete_fence_across_sentence_boundary_intact() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(
+            &mut output,
+            "```text\n第一条完整说明。\nnext\n```\nafter",
+        )
+        .unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+
+    assert!(text.contains("│ ┌ code: text"), "{text}");
+    assert!(text.contains("│ │ 第一条完整说明。"), "{text}");
+    assert!(text.contains("│ │ next"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_flushes_stable_intro_before_fence_with_internal_blank_line() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(
+            &mut output,
+            "intro\n\n```sh\nfirst\n\nsecond\n```\nafter",
+        )
+        .unwrap();
+    let before_finish = String::from_utf8(output.clone()).unwrap();
+    assert!(before_finish.contains("│ intro"), "{before_finish}");
+    assert!(!before_finish.contains("┌ code:"), "{before_finish}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("│ │ first"), "{text}");
+    assert!(text.contains("│ │ second"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_flushes_stable_intro_before_unterminated_fence() {
+    let renderer = RatatuiInlineRenderer::with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(&mut output, "intro\n\n```sh\nfirst\n")
+        .unwrap();
+    let before_finish = String::from_utf8(output.clone()).unwrap();
+    assert!(before_finish.contains("│ intro"), "{before_finish}");
+    assert!(!before_finish.contains("┌ code:"), "{before_finish}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("│ │ first"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_flushes_stable_sentence_before_fence() {
+    let renderer = RatatuiInlineRenderer::with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(
+            &mut output,
+            "This is a sufficiently long stable intro。\n```text\n第一条。\n```\nafter",
+        )
+        .unwrap();
+    let before_finish = String::from_utf8(output.clone()).unwrap();
+    assert!(
+        before_finish.contains("│ This is a sufficiently long stable intro。"),
+        "{before_finish}"
+    );
+    assert!(!before_finish.contains("┌ code:"), "{before_finish}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("│ │ 第一条。"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_keeps_fence_info_string_sentence_out_of_split_candidates() {
+    let renderer = RatatuiInlineRenderer::with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(
+            &mut output,
+            "```text 示例代码标题。\nfirst\n```\nafter",
+        )
+        .unwrap();
+    let before_finish = String::from_utf8(output.clone()).unwrap();
+    assert!(!before_finish.contains("┌ code:"), "{before_finish}");
+    assert!(!before_finish.contains("│ first"), "{before_finish}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("┌ code: text"), "{text}");
+    assert!(text.contains("│ │ first"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_flushes_stable_list_item_before_fence() {
+    let renderer = RatatuiInlineRenderer::with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(&mut output, "- intro\n```sh\n- inside\n```")
+        .unwrap();
+    let before_finish = String::from_utf8(output.clone()).unwrap();
+    assert!(before_finish.contains("│ • intro"), "{before_finish}");
+    assert!(!before_finish.contains("┌ code:"), "{before_finish}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("│ │ - inside"), "{text}");
+    assert!(!text.contains("│ │ - intro"), "{text}");
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
 fn markdown_stream_flushes_complete_list_lines_before_finish() {
     let renderer = RatatuiInlineRenderer::with_width(80);
     let mut stream = renderer.stream_markdown_agent();
@@ -1010,4 +1164,127 @@ fn markdown_stream_starts_on_a_fresh_line_after_unterminated_tool_output() {
         assert!(text.starts_with("tool-output\n"), "{text:?}");
         assert!(text.contains("answer"), "{text:?}");
     }
+}
+
+#[test]
+fn markdown_code_fence_ignores_info_string_and_closes_on_longer_fence() {
+    let nested = "```markdown\n```rust\nlet x = 1;\n````\n\nafter paragraph";
+    let rendered = RatatuiInlineRenderer::plain_with_width(80)
+        .markdown_text_lines(nested)
+        .join("\n");
+    assert!(rendered.contains("```rust"), "{rendered}");
+    assert!(rendered.contains("let x = 1;"), "{rendered}");
+    assert!(rendered.contains("after paragraph"), "{rendered}");
+    assert!(!rendered.contains("````"), "{rendered}");
+}
+
+#[test]
+fn markdown_stream_does_not_flush_early_on_nested_info_string_fence() {
+    let renderer = RatatuiInlineRenderer::plain_with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(&mut output, "```markdown\n```rust\n\nstill inside\n")
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "nested info-string fence must not close outer fence: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    stream.write_delta(&mut output, "````\n\noutside").unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("```rust"), "{text}");
+    assert!(text.contains("still inside"), "{text}");
+    assert!(text.contains("outside"), "{text}");
+}
+
+#[test]
+fn markdown_code_fence_ignores_four_space_indented_closing_fence() {
+    let markdown = "```markdown\n    ````\nstill code\n```\n\nafter paragraph";
+    let lines = RatatuiInlineRenderer::with_width(60).markdown_text_lines(markdown);
+    let text = lines.join("\n");
+    assert!(text.contains("│     ````"), "{text}");
+    assert!(text.contains("│ still code"), "{text}");
+    assert!(
+        lines.last().map(String::as_str) == Some("after paragraph"),
+        "{text}"
+    );
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_does_not_flush_early_on_indented_closing_fence() {
+    let renderer = RatatuiInlineRenderer::plain_with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(&mut output, "```markdown\n    ````\n\nstill inside\n")
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "4-space indented fence must not close outer fence: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    stream.write_delta(&mut output, "```\n\noutside").unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("    ````"), "{text}");
+    assert!(text.contains("still inside"), "{text}");
+    assert!(text.contains("outside"), "{text}");
+}
+
+#[test]
+fn markdown_stream_does_not_split_inside_completed_fence_in_single_delta() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+
+    stream
+        .write_delta(
+            &mut output,
+            "```markdown\n```rust\n\nstill inside\n````\nafter",
+        )
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "blank line inside completed fence must not split stream: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.matches("│ ┌ code:").count(), 1, "{text}");
+    assert!(text.contains("│ │ ```rust"), "{text}");
+    assert!(text.contains("│ │ still inside"), "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
+    let code_end = text.find("│ └").expect("closing code block border");
+    let after_pos = text.find("│ after").expect("outside trailing paragraph");
+    assert!(after_pos > code_end, "{text}");
+}
+
+#[test]
+fn markdown_stream_flushes_blank_line_after_completed_fence_in_single_delta() {
+    let renderer = RatatuiInlineRenderer::with_width(60);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+
+    stream
+        .write_delta(
+            &mut output,
+            "```markdown\n```rust\n\nstill inside\n````\n\nafter",
+        )
+        .unwrap();
+    let flushed = String::from_utf8(output.clone()).unwrap();
+    assert_eq!(flushed.matches("│ ┌ code:").count(), 1, "{flushed}");
+    assert!(flushed.contains("│ │ ```rust"), "{flushed}");
+    assert!(flushed.contains("│ │ still inside"), "{flushed}");
+    assert!(!flushed.contains("after"), "{flushed}");
+
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.matches("│ ┌ code:").count(), 1, "{text}");
+    assert!(text.contains("│ after"), "{text}");
+    assert!(!text.contains("│ │ after"), "{text}");
 }

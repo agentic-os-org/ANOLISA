@@ -818,6 +818,86 @@ fn schema_no_savings_rolls_back_stash() {
     assert_eq!(store.len(), 0);
 }
 
+fn schema_with_numeric_minimum(literal: &str) -> String {
+    let description = "Preserve the exact measurement and its validation bounds. ".repeat(20);
+    format!(
+        " {{\"function\":{{\"name\":\"measure\",\"description\":\"{description}\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"amount\":{{\"type\":\"number\",\"minimum\":{literal}}}}}}}}}}}\n"
+    )
+}
+
+#[test]
+fn schema_inexact_numbers_pass_through_without_stash_or_stats() {
+    for literal in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
+        for compression_enabled in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = TokenlessRuntime::new(RuntimeConfig {
+                data_dir: Some(directory.path().to_path_buf()),
+                stats_enabled: true,
+                compression_enabled,
+                ..RuntimeConfig::default()
+            })
+            .unwrap();
+            let store = SqliteStore::new(directory.path().join("stash.db")).unwrap();
+            let existing = store.stash("earlier schema description").unwrap();
+            let input = schema_with_numeric_minimum(literal);
+            let attribution = Attribution {
+                session_id: Some("numeric-schema".to_string()),
+                ..Attribution::new("numeric-schema")
+            };
+            let result = runtime.compress_schema(&input, &attribution).unwrap();
+
+            assert_eq!(result.disposition, Disposition::Passthrough, "{literal}");
+            assert_eq!(result.output, input, "{literal}");
+            assert_eq!(result.compressed_output, input, "{literal}");
+            assert_eq!(result.before_tokens, result.after_tokens);
+            assert_eq!(store.len(), 1);
+            assert_eq!(
+                store.retrieve(&existing.key).unwrap().as_deref(),
+                Some("earlier schema description")
+            );
+            let recorder = StatsRecorder::new(directory.path().join("stats.db")).unwrap();
+            assert!(
+                recorder
+                    .records_by_session("numeric-schema", None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_exact_numeric_bounds_still_compress_and_retrieve() {
+    for literal in ["-9223372036854775808", "18446744073709551615", "1.2500"] {
+        let input = schema_with_numeric_minimum(literal);
+        let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+        let result = compress_schema_with_store(&input, true, Some(&store)).unwrap();
+        assert_eq!(result.disposition, Disposition::Applied, "{literal}");
+        let original: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(
+            output["function"]["parameters"],
+            original["function"]["parameters"]
+        );
+        let hash = extract_hash(&result.output).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().unwrap(),
+            original["function"]["description"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn schema_numeric_preflight_does_not_accept_invalid_json() {
+    let input = r#"{"minimum":1e-400,}"#;
+    let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+    assert!(matches!(
+        compress_schema_with_store(input, true, Some(&store)),
+        Err(RuntimeError::InvalidJson(_))
+    ));
+    assert_eq!(store.len(), 0);
+}
+
 /// State directory whose `stash.db` exists but is not a SQLite database.
 ///
 /// A non-empty file with an invalid header satisfies the shared path
@@ -879,6 +959,42 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
     assert!(config.vcs_status_enabled);
     assert!(config.vcs_log_enabled);
     assert!(config.browser_snapshot_enabled);
+}
+
+#[test]
+fn before_model_preserves_descriptions_within_limits_with_tool_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let mut request = long_tool_request();
+    for (func_len, param_len) in [(160, 64), (256, 160)] {
+        request.tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": format!("lookup_{func_len}"),
+                "description": "A".repeat(func_len),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "B".repeat(param_len)}}
+                }
+            }
+        }));
+    }
+
+    let response = runtime
+        .before_model(&request, &ProtocolAttribution::new("runtime-test"))
+        .unwrap();
+    assert_eq!(response.tools[1..], request.tools[1..]);
+    let oversized = response.tools[0]["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(oversized.chars().count() <= 256);
+    assert!(oversized.contains("If needed, call tool tokenless_retrieve with hash_or_marker="));
+    assert_eq!(response.visible_markers.len(), 1);
 }
 
 #[test]
@@ -1061,17 +1177,27 @@ fn toon_declines_numbers_it_cannot_retain() {
     assert!(control.applied());
     assert!(control.after_tokens < control.before_tokens);
 
-    // `1e-400` underflows, `1.234567890123456789` rounds and
-    // `18446744073709551617` exceeds `u64`, so the literal scan rejects
-    // all three. `-0.0` and `1e3` survive the scan and are caught only by
-    // the decode round trip: TOON writes them as `0` and `1000`, losing
-    // the sign and the float type.
+    // `1e-400` underflows, `1.234567890123456789` rounds, and the remaining
+    // integer literals exceed `i64`/`u64`. In particular, `serde_json` writes
+    // some out-of-range powers of ten back with the same exact decimal value
+    // (`10^39` becomes `1e39`), so comparing only those values misses the
+    // integer-to-float coercion. `-0.0` and `1e3` survive the scan and are
+    // caught only by the decode round trip: TOON writes them as `0` and
+    // `1000`, losing the sign and the float type.
     for ratio in [
         "1e-400",
+        "-0",
         "-0.0",
         "1e3",
         "1.234567890123456789",
+        "18446744073709551616",
         "18446744073709551617",
+        "18446744073709552000",
+        "100000000000000000000",
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "-9223372036854775809",
+        "-9223372036854776000",
     ] {
         let input = keyed_records(ratio);
         let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
@@ -1086,6 +1212,47 @@ fn toon_declines_numbers_it_cannot_retain() {
             "ratio {ratio} must not report a candidate"
         );
         assert_eq!(result.before_tokens, result.after_tokens, "ratio {ratio}");
+    }
+}
+
+#[test]
+fn toon_declines_repeated_json_members_even_in_dry_run() {
+    let clean = keyed_records("0.5");
+    assert!(compress_toon(&clean, true, 0).unwrap().applied());
+    let input = clean.replacen(
+        r#""active":true"#,
+        r#""active":false,"\u0061ctive":true"#,
+        1,
+    );
+    for compression_enabled in [false, true] {
+        let result = compress_toon(&input, compression_enabled, 0).unwrap();
+        assert_eq!(result.disposition, Disposition::Passthrough);
+        assert_eq!(result.output, input);
+        assert_eq!(result.compressed_output, input);
+        assert_eq!(result.before_tokens, result.after_tokens);
+    }
+    assert!(matches!(
+        compress_toon(r#"{"code":1,"code":}"#, true, 0),
+        Err(RuntimeError::InvalidJson(_))
+    ));
+}
+
+#[test]
+fn toon_retains_in_range_integer_boundaries() {
+    for literal in [
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let input = keyed_records(literal);
+        let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
+        assert!(result.applied(), "integer {literal} should still encode");
+        let decoded: serde_json::Value =
+            toon_format::decode_default(&result.output).expect("valid TOON output");
+        assert_eq!(
+            decoded,
+            serde_json::from_str::<serde_json::Value>(&input).unwrap()
+        );
     }
 }
 

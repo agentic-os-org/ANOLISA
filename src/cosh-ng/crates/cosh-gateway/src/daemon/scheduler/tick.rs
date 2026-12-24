@@ -57,40 +57,103 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 binding,
                 mut handle,
             }) => {
-                let opened_at_ms = refreshed_now_ms(now_ms)?;
+                let opened_at_ms = match refreshed_now_ms(now_ms) {
+                    Ok(ts) => ts,
+                    Err(error) => {
+                        let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                        return Err(error);
+                    }
+                };
                 if opened_at_ms >= lease_deadline {
                     let _ = handle.shutdown(CancelReason::RuntimeShutdown);
                     return Err(stale_operation_error());
                 }
                 let mut lease = lease;
                 let mut lease_expires_at_ms = lease_deadline;
-                renew_for_operation(
-                    &mut self.coordinator,
-                    &scheduled.actor.actor_id,
-                    &mut lease,
-                    &mut lease_expires_at_ms,
-                    self.config,
-                    opened_at_ms,
-                )?;
-                self.coordinator
-                    .persist_runtime_binding(&lease, &binding, opened_at_ms)?;
-                self.coordinator.record_runtime_binding_sequence(
-                    &lease,
-                    &binding,
-                    1,
-                    opened_at_ms,
-                )?;
-                let bound_at_ms = refreshed_now_ms(opened_at_ms)?;
+                let renew_result = {
+                    #[cfg(test)]
+                    let injected = take_tick_open_guard_fault(
+                        &mut self.fail_next_tick_open_guard,
+                        "renew_for_operation",
+                    );
+                    #[cfg(not(test))]
+                    let injected = Ok(());
+                    injected.and_then(|()| {
+                        renew_for_operation(
+                            &mut self.coordinator,
+                            &scheduled.actor.actor_id,
+                            &mut lease,
+                            &mut lease_expires_at_ms,
+                            self.config,
+                            opened_at_ms,
+                        )
+                    })
+                };
+                if let Err(error) = renew_result {
+                    let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                    return Err(error);
+                }
+                let persist_result = {
+                    #[cfg(test)]
+                    let injected = take_tick_open_guard_fault(
+                        &mut self.fail_next_tick_open_guard,
+                        "persist_runtime_binding",
+                    );
+                    #[cfg(not(test))]
+                    let injected = Ok(());
+                    injected.and_then(|()| {
+                        self.coordinator
+                            .persist_runtime_binding(&lease, &binding, opened_at_ms)
+                    })
+                };
+                if let Err(error) = persist_result {
+                    let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                    return Err(error);
+                }
+                let sequence_result = {
+                    #[cfg(test)]
+                    let injected = take_tick_open_guard_fault(
+                        &mut self.fail_next_tick_open_guard,
+                        "record_runtime_binding_sequence",
+                    );
+                    #[cfg(not(test))]
+                    let injected = Ok(());
+                    injected.and_then(|()| {
+                        self.coordinator.record_runtime_binding_sequence(
+                            &lease,
+                            &binding,
+                            1,
+                            opened_at_ms,
+                        )
+                    })
+                };
+                if let Err(error) = sequence_result {
+                    let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                    return Err(error);
+                }
+                let bound_at_ms = match refreshed_now_ms(opened_at_ms) {
+                    Ok(ts) => ts,
+                    Err(error) => {
+                        let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                        return Err(error);
+                    }
+                };
                 if bound_at_ms >= lease_expires_at_ms {
                     let _ = handle.shutdown(CancelReason::RuntimeShutdown);
                     return Err(stale_operation_error());
                 }
                 if let Err(ack_error) = self.coordinator.store.complete_outbox(&claim, bound_at_ms)
                 {
-                    let abort_error = runtime_lost_error(
+                    let abort_error = match runtime_lost_error(
                         "runtime_start_unacknowledged",
                         "Runtime start could not be acknowledged durably",
-                    )?;
+                    ) {
+                        Ok(err) => err,
+                        Err(error) => {
+                            let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                            return Err(error);
+                        }
+                    };
                     let shutdown_acknowledged =
                         handle.shutdown(CancelReason::RuntimeShutdown).is_ok();
                     self.active = Some(ActiveRun {
@@ -116,7 +179,28 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                     }
                     return Err(ack_error.into());
                 }
-                let task = self.coordinator.store.load_task(&scheduled.task_id)?;
+                let task_result = {
+                    #[cfg(test)]
+                    let injected = take_tick_open_guard_fault(
+                        &mut self.fail_next_tick_open_guard,
+                        "load_task",
+                    );
+                    #[cfg(not(test))]
+                    let injected = Ok(());
+                    injected.and_then(|()| {
+                        self.coordinator
+                            .store
+                            .load_task(&scheduled.task_id)
+                            .map_err(Into::into)
+                    })
+                };
+                let task = match task_result {
+                    Ok(task) => task,
+                    Err(error) => {
+                        let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                        return Err(error);
+                    }
+                };
                 let view = TaskView::from(&task);
                 self.active = Some(ActiveRun {
                     scheduled,
@@ -219,4 +303,18 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             Err(error) => self.finish_failed(error, stopped_at_ms),
         }
     }
+}
+
+#[cfg(test)]
+fn take_tick_open_guard_fault(
+    slot: &mut Option<&'static str>,
+    guard: &'static str,
+) -> Result<(), GatewayDaemonError> {
+    if *slot == Some(guard) {
+        *slot = None;
+        return Err(GatewayDaemonError::Protocol(format!(
+            "injected {guard} failure"
+        )));
+    }
+    Ok(())
 }

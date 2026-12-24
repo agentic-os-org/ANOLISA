@@ -111,9 +111,15 @@ fn shared_path_rules_preserve_service_errors_and_component_normalization() {
         let mut value = config();
         value["spec"]["daemon"]["state_dir"] = json!(state);
         value["spec"]["daemon"]["endpoint"] = json!(endpoint);
-        assert!(
-            matches!(resolve(&bytes(&value), None), Err(crate::Error::Rejected(actual)) if actual == code)
-        );
+        let error =
+            aw_config::service_paths::resolve(Path::new(state), Path::new(endpoint)).unwrap_err();
+        assert_eq!(error.to_string(), code);
+        assert!(matches!(
+            resolve(&bytes(&value), None),
+            Err(crate::Error::Configuration(
+                aw_config::Error::Invariant { .. }
+            ))
+        ));
     }
     let mut value = config();
     value["spec"]["daemon"]["state_dir"] = json!("/run/aw");
@@ -123,15 +129,21 @@ fn shared_path_rules_preserve_service_errors_and_component_normalization() {
         Path::new("/run/aw/aw.sock")
     );
     for (length, accepted) in [(98, true), (99, false)] {
-        value["spec"]["daemon"]["state_dir"] = json!(format!("/{}", "x".repeat(length)));
+        let state = format!("/{}", "x".repeat(length));
+        value["spec"]["daemon"]["state_dir"] = json!(state);
         value["spec"]["daemon"]["endpoint"] = json!("auto");
         let result = resolve(&bytes(&value), None);
         if accepted {
             assert_eq!(result.unwrap().socket.as_os_str().len(), 107);
         } else {
-            assert!(
-                matches!(result, Err(crate::Error::Rejected(code)) if code == "service_socket_path_too_long")
-            );
+            let error = aw_config::service_paths::resolve(Path::new(&state), Path::new("auto"))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "service_socket_path_too_long");
+            assert!(matches!(
+                result,
+                Err(crate::Error::Configuration(aw_config::Error::Invariant { path, .. }))
+                    if path == "/spec/daemon/state_dir"
+            ));
         }
     }
 }
@@ -260,15 +272,21 @@ fn startup_lock_obeys_deadline_and_rejects_symlink_replacement() {
     let fixture = Fixture::new();
     let cancelled = AtomicBool::new(false);
     let lock = |deadline| files::lock(&fixture.0, deadline, &cancelled);
+    let probe = || files::lock_existing(&fixture.0, Instant::now() + Duration::from_millis(30));
+    assert!(probe().unwrap().is_none());
+    assert!(!fixture.0.join("launch.lock").exists());
     let held = lock(Instant::now() + Duration::from_secs(1)).unwrap();
+    assert!(probe().is_err());
     let started = Instant::now();
     assert!(lock(started + Duration::from_millis(30)).is_err());
     assert!(started.elapsed() < Duration::from_secs(1));
     drop(held);
+    assert!(probe().unwrap().is_some());
     fs::remove_file(fixture.0.join("launch.lock")).unwrap();
     let target = fixture.0.join("target");
     fs::write(&target, b"do not change").unwrap();
     symlink(&target, fixture.0.join("launch.lock")).unwrap();
+    assert!(probe().is_err());
     assert!(lock(Instant::now() + Duration::from_secs(1)).is_err());
     assert_eq!(fs::read(target).unwrap(), b"do not change");
 }

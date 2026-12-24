@@ -61,6 +61,27 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.qoder.yaml
   （短策略 `best_effort` 或 `effects: [observe]` + `on_error: report`）。原生 `PreCompact` 在单一预算内等待观察步骤，
   共用操作 ID，仅传递会话与触发方式（不含正文、路径或自定义指令），失败不阻止压缩。print、预装与可重载入口未开放此事件。
 
+## 恢复已保存的会话
+
+上一个进程退出后，将 `SESSION_ID` 设为已保存的 Qoder 会话 ID。
+在原工作目录中选择一条命令运行。
+
+从 `src/aw` 受管启动时，将 `--resume` 放在 AW 分隔符 `--` 之后、`-p` 之前。
+
+```bash
+target/debug/aw run --config crates/aw-service/examples/aw.qoder.yaml --agent qoder -- --resume "$SESSION_ID" -p 'Summarize our previous conversation.'
+```
+
+已预装启动 Hook 时，直接运行 Qoder。
+
+```bash
+qodercli --resume "$SESSION_ID" -p 'Summarize our previous conversation.'
+```
+
+Qoder 恢复会话历史。AW 按本次启动的策略处理新输入和工具调用。
+Provider 收到的事件保留原会话 ID。AW 也接受 `--resume=<id>`，
+拒绝空 ID、未指定 ID 的 `--resume`、`-r`、`--continue` 和 `-c`。
+
 ## 单次工具审批
 
 独立 `qoder` CLI 适配器在受管启动、预装启动 Hook 与 TUI 附着下均拒绝 `permission.request` 与 `tool.before` `ask`
@@ -71,10 +92,14 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.qoder.yaml
 
 ## 准备原生命令启动
 
-前提条件：先停止 Qoder。确保 `argv[0]` 指向真实 `qodercli` 可执行文件（不推测任意包装脚本），且 `HOME/.qoder`
-与启动目录均为当前用户所有、权限 `0700` 的规范绝对路径。安装保留现有设置与用户 Hook。
+将 `argv[0]` 设为实际的 `qodercli` 可执行文件。`$HOME/.qoder` 与启动目录须使用规范绝对路径，归当前用户所有，权限为 `0700`。
 
-1. 安装一次启动 Hook，之后直接用 `qoder`（TUI 或 print 模式）启动：
+每次执行 `aw instance setup` 或 `aw instance setup --remove` 前，先停止 Qoder。
+停止其他写入 `$HOME/.qoder/settings.json` 的程序，关闭该文件的所有可写句柄。
+其他程序不得修改或替换 AW 的内部临时文件。命令结束后，按路径重新打开当前设置文件再编辑。
+在线挂接、探测和解除挂接时，Qoder 可以继续运行。
+
+1. 安装启动 Hook。安装成功后，使用 TUI 或 print 模式启动 `qoder`。
 
 ```bash
 mkdir -p "$HOME/.local/state/aw"
@@ -93,9 +118,9 @@ qoder -p 'Review this harmless prompt.'
 target/debug/aw update --config aw.yaml --instance INSTANCE_ID
 ```
 
-   print 请求保持启动时的策略；自定义设置源、关闭 Hook、worktree、恢复会话与远程入口不在范围内。
+   print 请求保持启动时的策略；自定义设置源、关闭 Hook、worktree 与远程入口不在范围内。
 
-3. 全部进程退出（异常退出需待 Service 清理完成）后，无损移除安装：
+3. 全部进程退出后，按上述要求关闭设置写入程序和可写句柄。异常退出时，等待 Service 清理完成。执行移除命令：
 
 ```bash
 target/debug/aw instance setup --remove --config aw.yaml --agent qoder \
@@ -104,6 +129,18 @@ target/debug/aw instance setup --remove --config aw.yaml --agent qoder \
 
    移除会拒绝存活进程，按精确匹配移除 AW Hook 组（被手动改动的 AW 组须先恢复）并保留用户设置。
    TUI 附着另见[独立实例](../deployment/independent-instances.md)。
+
+### 处理安装或移除错误
+
+恢复期间保持 Qoder 停止运行。目录锁只协调同一启动目录下的 AW 安装与移除操作。
+发布前检测到冲突时，AW 拒绝发布。交换设置文件后，如果目录同步失败、无法安全读取旧文件或旧文件内容与原始内容不同，AW 会保留旧文件并报告恢复路径。
+
+AW 可能漏检并发修改。通过旧句柄写入的数据可能落在已移除的文件中。
+对于这些写入或其他程序放在 AW 临时路径上的替换文件，AW 无法保证完整恢复。
+
+- 如果 AW 报告了被替换的设置文件路径，先检查该文件的所有者和权限。将其与 `$HOME/.qoder/settings.json` 比较。合并需要保留的用户修改。
+- 如果 AW 保留了启动描述符，使用原安装参数执行第 3 步的移除命令。确认设置中仍有自己的 Hook。
+- 清理期间，如果其他程序替换了正式路径上的描述符，AW 会尝试恢复该替换文件，并避免覆盖更新的文件。如果 AW 报告了恢复路径，请比较两份文件，检查 Hook 引用的配置。
 
 ## 检查用户提交
 
@@ -152,4 +189,4 @@ target/debug/aw run --config ./aw.yaml --agent qoder --native-settings ./qoder.s
 
 - **不支持顺序输入改写链**：若前置命令返回 `updatedInput`，后续收到变更输入的 AW 回调将按 `on_error` 拒绝。
 - **拒绝冲突参数与范围**：AW 拒绝直接传 `--settings`、`--setting-sources`、`--headless-fast-hooks` 与禁用 Hook 的设置。
-  自定义配置根目录、恢复／远程会话与 worktree 不在当前范围内。短选项须拆分传入，并在目标工作目录启动。
+  自定义配置根目录、远程会话与 worktree 不在当前范围内。短选项须拆分传入，并在目标工作目录启动。

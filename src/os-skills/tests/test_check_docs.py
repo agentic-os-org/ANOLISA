@@ -7,6 +7,8 @@ cache empty (or still holding the pre-crawl pages) used to be reported as
 `[成功] 文档已更新` and the unusable cache directory was recommended.
 """
 
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
@@ -131,7 +133,7 @@ class TestMainFallbackBehavior(unittest.TestCase):
 
         with (
             mock.patch.object(setup_env, "VENV_DIR", venv_link),
-            mock.patch.object(setup_env, "check_venv", return_value=False),
+            mock.patch.object(setup_env, "check_venv", side_effect=[False, True]),
             mock.patch.object(setup_env, "create_venv", return_value=True),
             mock.patch.object(setup_env, "install_dependencies", return_value=True),
             mock.patch.object(sys, "argv", ["setup_env.py", "--force"]),
@@ -142,6 +144,95 @@ class TestMainFallbackBehavior(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertFalse(venv_link.is_symlink())
         self.assertTrue(sentinel.exists())
+
+    def test_ensure_venv_timeout_exceeds_setup_env_budget(self):
+        import setup_env
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["timeout"] = kwargs["timeout"]
+            return mock.Mock(returncode=0, stderr="")
+
+        with (
+            mock.patch.object(check_docs, "check_venv", side_effect=[False, True]),
+            mock.patch.object(check_docs.subprocess, "run", side_effect=fake_run),
+        ):
+            result = check_docs.ensure_venv()
+
+        self.assertEqual(result, check_docs.get_venv_python())
+        min_budget = (
+            setup_env.VENV_LOCK_TIMEOUT
+            + setup_env.VENV_CREATE_TIMEOUT
+            + setup_env.PIP_INSTALL_TIMEOUT
+            + 10
+        )
+        self.assertGreaterEqual(captured["timeout"], min_budget)
+
+    def test_setup_env_create_venv_clears_existing_dir_only(self):
+        import setup_env
+
+        base_dir, venv_dir = self.root / "anolisa", self.root / "anolisa" / ".venv"
+        cache_dir = base_dir / "skills" / "anolisa-guide" / "reference"
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        with mock.patch.object(setup_env, "USER_CACHE_DIR", base_dir), mock.patch.object(setup_env, "VENV_DIR", venv_dir), mock.patch.object(setup_env, "CACHE_DIR", cache_dir), mock.patch.object(setup_env.subprocess, "run", return_value=ok) as run_mock:
+            self.assertTrue(setup_env.create_venv())
+            fresh_cmd = run_mock.call_args[0][0]
+            (venv_dir / "bin").mkdir(parents=True)
+            (venv_dir / "bin" / "python").symlink_to(self.root / "removed-python")
+            self.assertTrue(setup_env.create_venv())
+            existing_cmd = run_mock.call_args[0][0]
+        self.assertEqual(fresh_cmd, [sys.executable, "-m", "venv", str(venv_dir)])
+        self.assertEqual(existing_cmd, [sys.executable, "-m", "venv", "--clear", str(venv_dir)])
+
+    def test_setup_env_create_venv_blocks_symlinked_managed_subdir(self):
+        import setup_env
+
+        base_dir, venv_dir, external_dir = self.root / "anolisa", self.root / "anolisa" / ".venv", self.root / "external_subdir"
+        external_dir.mkdir()
+        sentinel = external_dir / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        venv_dir.mkdir(parents=True)
+        (venv_dir / "bin").symlink_to(external_dir)
+        with mock.patch.object(setup_env, "USER_CACHE_DIR", base_dir), mock.patch.object(setup_env, "VENV_DIR", venv_dir), mock.patch.object(setup_env, "CACHE_DIR", base_dir / "cache"), mock.patch.object(setup_env.subprocess, "run") as run_mock:
+            self.assertFalse(setup_env.create_venv())
+        run_mock.assert_not_called()
+        self.assertTrue(sentinel.exists())
+
+    def test_inaccessible_cache_dir_stat_falls_back_to_static_docs(self):
+        real_is_dir = Path.is_dir
+
+        def deny_dir(path_obj):
+            if path_obj == self.cache_dir:
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_is_dir(path_obj)
+
+        with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(check_docs, "USER_CACHE_DIR", self.root / "cache"), mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir), mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock, mock.patch.object(Path, "is_dir", deny_dir):
+            self.assertEqual(check_docs.main(), 0)
+        crawl_mock.assert_not_called()
+
+    def test_main_empty_argv_uses_same_fallback_path_as_default_call(self):
+        write_cache(self.cache_dir, datetime.now() - timedelta(days=30))
+        out = io.StringIO()
+        with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(
+            check_docs, "CACHE_DIR", self.cache_dir
+        ), mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock, contextlib.redirect_stdout(out):
+            rc = check_docs.main([])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(out.getvalue().strip().splitlines()[-1], str(self.static_dir))
+        crawl_mock.assert_called_once_with(self.cache_dir)
+
+    def test_main_rejects_unrecognized_cli_args_without_running_crawl(self):
+        for bad_argv in (["--bogus-flag"], ["unexpected-arg"], ["--"]):
+            with self.subTest(argv=bad_argv):
+                err = io.StringIO()
+                with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(
+                    check_docs, "CACHE_DIR", self.cache_dir
+                ), mock.patch.object(check_docs, "run_crawl") as crawl_mock, contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    check_docs.main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2, f"expected argparse exit code 2 for {bad_argv!r}")
+                self.assertIn("unrecognized arguments:", err.getvalue())
+                crawl_mock.assert_not_called()
 
 
 if __name__ == "__main__":

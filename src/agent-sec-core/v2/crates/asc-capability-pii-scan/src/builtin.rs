@@ -293,6 +293,7 @@ impl BuiltinDetector {
                 command_scanned_to: 0,
                 command_start: 0,
                 next: None,
+                card_fragments: None,
                 done: false,
             }),
         }
@@ -315,7 +316,14 @@ struct Cursor<'a> {
     command_scanned_to: usize,
     command_start: usize,
     next: Option<Candidate<'a>>,
+    card_fragments: Option<CardFragments>,
     done: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CardFragments {
+    end: usize,
+    search: usize,
 }
 
 impl<'a> Iterator for Matches<'a> {
@@ -390,6 +398,7 @@ impl<'a> Cursor<'a> {
             .ok_or(ScanError::InvalidBuiltin)?;
         let result = match self.id {
             "_API_KEY_RE" => api_key(text, pattern, &mut self.position, deadline),
+            "_CREDIT_CARD_RE" => next_card(text, pattern, self, deadline),
             "_EMAIL_RE" => {
                 let remote = detector
                     .patterns
@@ -454,6 +463,16 @@ mod resource_tests {
             Err(ScanError::DeadlineExceeded)
         ));
     }
+
+    #[test]
+    fn card_fragment_scan_checks_deadline() {
+        let input = "4111111111111111- 4000000000000002";
+        let mut search = 0;
+        assert!(matches!(
+            next_card_fragment(input, &mut search, input.len(), Some(Instant::now())),
+            Err(ScanError::DeadlineExceeded)
+        ));
+    }
 }
 
 fn candidate<'a>(
@@ -506,13 +525,7 @@ fn basic<'a>(
     let matched = captures
         .get(usize::from(id == "_BEARER_RE"))
         .ok_or(ScanError::Matching)?;
-    // The cursor consumes the whole numeric expression; only trailing punctuation
-    // lies outside the card's evidence and redaction span.
-    let value = if id == "_CREDIT_CARD_RE" {
-        matched.as_str().trim_end_matches([' ', '-'])
-    } else {
-        matched.as_str()
-    };
+    let value = matched.as_str();
     let mut metadata = BTreeMap::new();
     let (kind, base, validator) = match id {
         "_PRIVATE_KEY_RE" => ("private_key", 1.0, Some("pem_private_key")),
@@ -523,7 +536,6 @@ fn basic<'a>(
         "_JWT_RE" if jwt_boundaries(text.input, matched) && validators::jwt(value) => {
             ("jwt", 0.94, Some("jwt_structure"))
         }
-        "_CREDIT_CARD_RE" if validators::credit_card(value) => ("credit_card", 0.92, Some("luhn")),
         "_CN_ID_RE" if validators::cn_id(value) => ("cn_id", 0.93, Some("cn_id_checksum")),
         "_PHONE_CN_RE" => ("phone_cn", 0.78, None),
         _ => return Ok(None),
@@ -531,13 +543,108 @@ fn basic<'a>(
     if let Some(validator) = validator {
         metadata.insert("validator".into(), json!(validator));
     }
-    Ok(Some(candidate(
+    Ok(Some(candidate(text, matched.range(), kind, base, metadata)))
+}
+
+fn next_card<'a>(
+    text: &Text<'a>,
+    pattern: &Regex,
+    cursor: &mut Cursor<'a>,
+    deadline: Option<Instant>,
+) -> Result<Option<Candidate<'a>>, ScanError> {
+    if let Some(mut fragments) = cursor.card_fragments.take()
+        && let Some(found) =
+            next_card_fragment(text.input, &mut fragments.search, fragments.end, deadline)?
+    {
+        cursor.card_fragments = Some(fragments);
+        return Ok(Some(card_candidate(text, found)));
+    }
+    loop {
+        check_deadline(deadline)?;
+        let Some(captures) = pattern
+            .captures_from_pos(text.input, cursor.position)
+            .map_err(|_| ScanError::Matching)?
+        else {
+            return Ok(None);
+        };
+        check_deadline(deadline)?;
+        let whole = captures.get(0).ok_or(ScanError::Matching)?;
+        cursor.position = whole.end();
+        let value = whole.as_str().trim_end_matches([' ', '-']);
+        let end = whole.start() + value.len();
+        if validators::credit_card(value) {
+            return Ok(Some(card_candidate(text, whole.start()..end)));
+        }
+        let mut fragments = CardFragments {
+            end,
+            search: whole.start(),
+        };
+        if let Some(found) = next_card_fragment(text.input, &mut fragments.search, end, deadline)? {
+            cursor.card_fragments = Some(fragments);
+            return Ok(Some(card_candidate(text, found)));
+        }
+    }
+}
+
+fn next_card_fragment(
+    input: &str,
+    search: &mut usize,
+    end: usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Range<usize>>, ScanError> {
+    while *search < end {
+        check_deadline(deadline)?;
+        let rest = &input[*search..end];
+        let start = *search + rest.len() - rest.trim_start_matches(' ').len();
+        if start >= end {
+            break;
+        }
+        let tail = &input[start..end];
+        let fragment_end = start + tail.find(' ').unwrap_or(tail.len());
+        *search = fragment_end;
+        let value = input[start..fragment_end].trim_end_matches([' ', '-']);
+        let value_end = start + value.len();
+        if value_end > start && validators::credit_card(value) {
+            return Ok(Some(start..value_end));
+        }
+        if let Some(length) = grouped_card_len(tail) {
+            *search = start + length;
+            return Ok(Some(start..*search));
+        }
+    }
+    Ok(None)
+}
+
+// Supported space-grouped formats start with four digits and span 3–5 groups.
+// Keep the longest valid sequence of whole fields. Bounded lookahead keeps
+// retries linear even for a long run of short numeric fields.
+fn grouped_card_len(tail: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut longest = None;
+    for (index, group) in tail.split(' ').take(5).enumerate() {
+        if group.is_empty() || (index == 0 && group.chars().take(5).count() != 4) {
+            break;
+        }
+        let end = offset + group.trim_end_matches('-').len();
+        if index >= 2 && validators::credit_card(&tail[..end]) {
+            longest = Some(end);
+        }
+        if group.contains('-') {
+            break;
+        }
+        offset += group.len() + 1;
+    }
+    longest
+}
+
+fn card_candidate<'a>(text: &Text<'a>, matched: Range<usize>) -> Candidate<'a> {
+    candidate(
         text,
-        matched.start()..matched.start() + value.len(),
-        kind,
-        base,
-        metadata,
-    )))
+        matched,
+        "credit_card",
+        0.92,
+        BTreeMap::from([("validator".into(), json!("luhn"))]),
+    )
 }
 
 fn word(c: char) -> bool {

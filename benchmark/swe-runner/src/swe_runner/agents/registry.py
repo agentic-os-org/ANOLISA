@@ -46,6 +46,19 @@ class AgentDescriptor:
     metadata_collectors: tuple[MetadataCollectorFunc, ...] = field(default_factory=tuple)
     input_manifest_collectors: tuple[InputManifestCollectorFunc, ...] = field(default_factory=tuple)
 
+    def __post_init__(self) -> None:
+        normalized_module = (
+            self.adapter_module.strip()
+            if isinstance(self.adapter_module, str) and self.adapter_module.strip()
+            else None
+        )
+        object.__setattr__(self, "adapter_module", normalized_module)
+        object.__setattr__(self, "required_binaries", _dedupe(self.required_binaries))
+        object.__setattr__(self, "environment_checks", _dedupe(self.environment_checks))
+        object.__setattr__(self, "supported_run_options", _dedupe(self.supported_run_options))
+        object.__setattr__(self, "metadata_collectors", _dedupe(self.metadata_collectors))
+        object.__setattr__(self, "input_manifest_collectors", _dedupe(self.input_manifest_collectors))
+
     def merged_with(self, other: AgentDescriptor) -> AgentDescriptor:
         """Merge another descriptor for the same agent name."""
         if self.name != other.name:
@@ -88,7 +101,7 @@ def register_agent_descriptor(descriptor: AgentDescriptor) -> None:
     merged = existing.merged_with(descriptor) if existing is not None else descriptor
     AGENT_DESCRIPTOR_REGISTRY[descriptor.name] = merged
 
-    if merged.adapter_module is not None:
+    if merged.adapter_module:
         _ADAPTER_MODULES[merged.name] = merged.adapter_module
     if merged.adapter_cls is not None:
         ADAPTER_REGISTRY[merged.name] = merged.adapter_cls
@@ -160,7 +173,7 @@ def iter_metadata_collectors() -> tuple[MetadataCollectorFunc, ...]:
     collectors: list[MetadataCollectorFunc] = []
     for descriptor in AGENT_DESCRIPTOR_REGISTRY.values():
         collectors.extend(descriptor.metadata_collectors)
-    return tuple(collectors)
+    return _dedupe(collectors)
 
 
 def iter_input_manifest_collectors() -> tuple[InputManifestCollectorFunc, ...]:
@@ -169,7 +182,7 @@ def iter_input_manifest_collectors() -> tuple[InputManifestCollectorFunc, ...]:
     collectors: list[InputManifestCollectorFunc] = []
     for descriptor in AGENT_DESCRIPTOR_REGISTRY.values():
         collectors.extend(descriptor.input_manifest_collectors)
-    return tuple(collectors)
+    return _dedupe(collectors)
 
 
 def _load_all_agent_descriptors() -> None:
@@ -192,12 +205,20 @@ def _sync_adapter_registry_from_descriptor(name: str) -> None:
 
 
 def _dedupe[T](items: Iterable[T]) -> tuple[T, ...]:
-    seen: set[int] = set()
+    seen_hashable: set[Any] = set()
+    seen_unhashable: list[T] = []
     result: list[T] = []
     for item in items:
-        marker = id(item)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        result.append(item)
+        try:
+            hash(item)
+        except TypeError:
+            if any(existing == item for existing in seen_unhashable):
+                continue
+            seen_unhashable.append(item)
+            result.append(item)
+        else:
+            if item in seen_hashable:
+                continue
+            seen_hashable.add(item)
+            result.append(item)
     return tuple(result)

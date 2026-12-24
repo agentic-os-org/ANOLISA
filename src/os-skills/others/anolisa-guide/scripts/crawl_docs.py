@@ -3,6 +3,7 @@
 ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
+import copy
 import json
 import os
 import re
@@ -10,9 +11,9 @@ import stat
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
 import markdownify
@@ -38,8 +39,8 @@ DOC_URLS = [
     ("faq", "/zh/alinux/faq"),
 ]
 
-def get_page_content(url):
-    """获取页面 HTML 内容"""
+def get_page_content(url, final_urls=None):
+    """获取页面 HTML 内容，并在 final_urls 中记录跟随重定向后的地址"""
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -48,19 +49,23 @@ def get_page_content(url):
         }
         response = requests.get(BASE_URL + url, headers=headers, timeout=30)
         response.raise_for_status()
+        if final_urls is not None:
+            final_urls[url] = response.url
         status_code = getattr(response, 'status_code', None)
         if (
             isinstance(status_code, int)
             and not isinstance(status_code, bool)
-            and not (200 <= status_code < 300)
+            # 206 carries only part of the page; saving it would replace a full copy.
+            and (status_code == 206 or not (200 <= status_code < 300))
         ):
             raise requests.HTTPError(
                 f"Unexpected HTTP status {status_code} for {BASE_URL + url}",
                 response=response,
             )
-        response.encoding = 'utf-8'
-        html = response.text
-        if not isinstance(html, str) or not html.strip():
+        # Response.text silently replaces invalid bytes. Reject the page before
+        # that lossy text can replace a usable cached copy.
+        html = response.content.decode("utf-8")
+        if not html.strip():
             print("  ❌ 获取失败: 响应内容为空")
             return None
         return html
@@ -68,24 +73,154 @@ def get_page_content(url):
         print(f"  ❌ 获取失败: {e}")
         return None
 
-def extract_markdown(html, url):
+def _separate_cell_paragraphs(body):
+    """Keep adjacent paragraphs distinct without splitting a Markdown row."""
+    for cell in body.find_all(["td", "th"]):
+        previous_paragraph = False
+        for child in list(cell.children):
+            if isinstance(child, str) and not child.strip():
+                continue
+            if getattr(child, "name", None) != "p":
+                previous_paragraph = False
+                continue
+            if not child.get_text(strip=True) and not any(
+                img.get("src") for img in child.find_all("img")
+            ):
+                continue
+            if previous_paragraph:
+                # A real HTML br is flattened by markdownify in inline mode.
+                # A text node leaves a literal break in the Markdown cell.
+                child.insert_before("<br>")
+            previous_paragraph = True
+
+
+def _cell_span(cell, attribute, limit):
+    """Read a bounded span from an HTML attribute, defaulting to one."""
+    value = cell.get(attribute)
+    if isinstance(value, str):
+        value = value.strip(" \t\n\r\f")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        return 1
+    # Clamp the text first: int() rejects very long digit strings.
+    value = value.lstrip("0") or "0"
+    return limit if len(value) > len(str(limit)) else min(int(value), limit)
+
+
+def _child_tags(tag, names):
+    """Return the direct child elements of tag with one of the given names."""
+    return [child for child in tag.children if getattr(child, "name", None) in names]
+
+
+def _table_row_groups(table):
+    """Yield the rows of each row group in a table, without nested tables."""
+    rows = []
+    for child in _child_tags(table, ("tr", "thead", "tbody", "tfoot")):
+        if child.name == "tr":
+            rows.append(child)
+            continue
+        if rows:
+            yield rows
+            rows = []
+        yield _child_tags(child, ("tr",))
+    if rows:
+        yield rows
+
+
+def _expand_row_spans(body):
+    """Repeat each cell that spans rows in every row it covers."""
+    # Markdown tables have no rowspan. Without the copy, the next row starts
+    # one column early and its cells sit under the wrong headers.
+    # Inner tables go first, so copies of a cell that holds one are complete.
+    for table in reversed(body.find_all("table")):
+        for rows in _table_row_groups(table):
+            pending = {}  # first column -> [rows below, cell, width]
+            for index, row in enumerate(rows):
+                started = dict(pending)
+                carried = dict(pending)
+                column = 0
+
+                def fill(before):
+                    nonlocal column
+                    while column in carried:
+                        _, cell, width = carried.pop(column)
+                        clone = copy.copy(cell)
+                        del clone["rowspan"]
+                        if before is None:
+                            row.append(clone)
+                        else:
+                            before.insert_before(clone)
+                        column += width
+
+                for cell in _child_tags(row, ("td", "th")):
+                    fill(cell)
+                    width = max(1, _cell_span(cell, "colspan", 1000))
+                    # Hand the renderer the same bounded width used for
+                    # layout. It would parse the original attribute again.
+                    if cell.get("colspan") is not None:
+                        cell["colspan"] = str(width)
+                    # As in HTML, a span ends with its row group, and
+                    # rowspan="0" reaches that end.
+                    span = _cell_span(cell, "rowspan", 65534)
+                    span = min(span or len(rows), len(rows) - index)
+                    if span > 1:
+                        pending[column] = [span - 1, cell, width]
+                    column += width
+                for start in sorted(carried):
+                    if start >= column:
+                        column = start
+                        fill(None)
+                for start, entry in started.items():
+                    entry[0] -= 1
+                    if not entry[0] and pending.get(start) is entry:
+                        del pending[start]
+
+
+def _use_newlines_in_code_blocks(body):
+    """Replace br inside pre with the newline it displays as."""
+    for pre in body.find_all("pre"):
+        for line_break in pre.find_all("br"):
+            # markdownify renders br as two spaces and a newline. In a code block
+            # the spaces are literal and break a shell line ending in a backslash.
+            line_break.replace_with("\n")
+
+
+def _link_base(soup, page_url):
+    """Return the URL that relative targets in the served document refer to."""
+    # As in browsers, only the first base with an href counts, even if unusable.
+    hrefs = [tag.get("href") for tag in soup.find_all("base")]
+    href = next((href for href in hrefs if href is not None), "")
+    try:
+        base = urljoin(page_url, href.strip())
+    except ValueError:
+        return page_url
+    return base if base.startswith(("http://", "https://")) else page_url
+
+
+def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     if not isinstance(html, str) or not html.strip():
         print("  ❌ 页面内容为空")
         return None
 
+    # html.parser preserves source CRLF in preformatted text. Normalize before
+    # parsing so Windows text output cannot turn one break into CR CR LF.
+    html = html.replace("\r\n", "\n").replace("\r", "\n")
     soup = BeautifulSoup(html, 'html.parser')
 
     # 提取标题
     title_tag = soup.find('h1')
-    if not title_tag:
+    if title_tag:
+        # <h1> is the authored heading: keep spaced hyphens and the spaces
+        # around inline elements such as <code>.
+        title = re.sub(r'\s+', ' ', title_tag.get_text()).strip()
+    else:
         title_tag = soup.find('title')
-    title = title_tag.get_text(strip=True) if title_tag else "未知标题"
-    # 清理标题中的网页后缀
-    if ' - ' in title:
-        title = title.split(' - ')[0]
-    if 'Alibaba Cloud Linux' in title:
-        title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
+        title = title_tag.get_text(strip=True) if title_tag else "未知标题"
+        # 清理标题中的网页后缀
+        if ' - ' in title:
+            title = title.split(' - ')[0]
+        if 'Alibaba Cloud Linux' in title:
+            title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
 
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})
@@ -111,27 +246,34 @@ def extract_markdown(html, url):
         tag.decompose()
 
     # Cached Markdown no longer has the source page's URL context.
+    link_base = _link_base(soup, final_url or BASE_URL + url)
     for element, attribute in (("a", "href"), ("img", "src")):
         for tag in markdown_body.find_all(element):
             target = tag.get(attribute)
-            if isinstance(target, str) and target:
-                try:
-                    tag[attribute] = urljoin(BASE_URL + url, target)
-                except ValueError:
-                    # Keep malformed source targets rather than aborting the page.
-                    continue
+            if not isinstance(target, str):
+                continue
+            target = target.strip()
+            if not target:
+                continue
+            try:
+                resolved = urljoin(link_base, target).replace(" ", "%20")
+            except ValueError:
+                # Keep malformed source targets rather than aborting the page.
+                continue
+            # In Markdown's <...> form, parentheses are literal even when unpaired.
+            # Encode angle brackets so they cannot terminate the destination early.
+            if "(" in resolved or ")" in resolved:
+                resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
+            tag[attribute] = resolved
+
+    _expand_row_spans(markdown_body)
+    _separate_cell_paragraphs(markdown_body)
+    _use_newlines_in_code_blocks(markdown_body)
 
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
-    content = markdownify.markdownify(
-        str(markdown_body),
-        heading_style="ATX",
-        bullets="-",
-        strip=["script", "style"],
-        # Alibaba Cloud guide tables often put column labels in ordinary td cells.
-        table_infer_header=True,
-    )
+    content = _convert_guide(str(markdown_body))
 
     # 后处理：优化格式
     content = post_process_markdown(content)
@@ -147,17 +289,141 @@ def extract_markdown(html, url):
         "content": content,
     }
 
+
+def _escape_label(text: str) -> str:
+    """Quote literal label delimiters and backslashes outside code spans."""
+    return re.sub(r"([\\\[\]`])", r"\\\1", text)
+
+
+def _fence_language(pre: Any) -> str:
+    """Prefer the code's language, falling back to the guide's pre class."""
+    # Table cells flatten newlines, so a fence label would become literal code.
+    if pre.find_parent(["td", "th"]):
+        return ""
+    for tag in (pre.find("code"), pre):
+        if tag is None:
+            continue
+        for name in tag.get("class", []):
+            if re.fullmatch(r"language-[\w.+#-]+", name):
+                return name[len("language-"):]
+    return ""
+
+
+def _convert_guide(html: str) -> str:
+    """Preserve table markup and choose code fences before HTML boundaries are lost."""
+    options = dict(
+        heading_style="ATX", bullets="-", strip=["script", "style"],
+        table_infer_header=True, code_language_callback=_fence_language,
+    )
+    table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
+    has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
+    if "<pre" not in html and "<code" not in html and not has_labels and not table_markup:
+        return markdownify.markdownify(html, **options)
+
+    class GuideConverter(markdownify.MarkdownConverter):
+
+        def process_text(self, el: Any, parent_tags: Any = None) -> str:
+            # Quoted arguments can contain significant repeated spaces.
+            if parent_tags and "code" in parent_tags and "pre" not in parent_tags:
+                parent_tags = parent_tags | {"pre"}
+            return super().process_text(el, parent_tags)
+
+        def convert_hN(self, n: int, el: Any, text: str, parent_tags: Any) -> str:
+            if "_inline" in parent_tags or el.find("code") is None:
+                return super().convert_hN(n, el, text, parent_tags)
+            # markdownify collapses whitespace again across the whole heading.
+            # Keep ATX headings on one line and let _normalize_heading clean prose.
+            hashes = "#" * max(1, min(6, n))
+            title = text.strip().replace("\n", " ")
+            return f"\n\n{hashes} {title}\n\n"
+
+        def escape(self, text: str, parent_tags: Any) -> str:
+            escape = super().escape
+            if "a" in parent_tags:
+                # Link-like text here is part of the label. Only code is verbatim.
+                return _transform_inline_prose(
+                    text,
+                    lambda part: escape(_escape_label(part), parent_tags),
+                    protect_targets=False,
+                )
+            return escape(text, parent_tags)
+
+        def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # A physical newline would split the row. Use the same inline
+            # break as adjacent cell paragraphs, except in literal code.
+            if el.find_parent(["td", "th"]) and not el.find_parent(
+                ["code", "pre", "kbd", "samp"]
+            ):
+                return "<br>"
+            return super().convert_br(el, text, *args, **kwargs)
+
+        def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            if "```" not in text:
+                return super().convert_pre(el, text, *args, **kwargs)
+            fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
+            language = _fence_language(el)
+            body = text.strip("\n")
+            return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
+
+        def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # Image descriptions come from attributes, bypassing escape().
+            if el.get("alt"):
+                el["alt"] = _transform_inline_prose(
+                    el["alt"], _escape_label, protect_targets=False
+                )
+            # Inline mode keeps only alt text, losing image-only links as well.
+            # A link or paragraph may separate the image from the table cell.
+            if el.get("src") and el.find_parent(["td", "th"]):
+                image = super().convert_img(el, text, set())
+                # A pipe in the newly retained URL or title must not split the row.
+                return image.replace("|", r"\|")
+            return super().convert_img(el, text, *args, **kwargs)
+
+        def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_td(el, _escape_cell_pipes(text), *args, **kwargs)
+
+        def convert_th(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_th(el, _escape_cell_pipes(text), *args, **kwargs)
+
+    return GuideConverter(**options).convert(html)
+
+
+def _escape_cell_pipes(text: str) -> str:
+    """Escape bare pipes inside a table cell so GFM does not split the row.
+
+    GFM treats "|" as a cell separator even inside a code span, so text such
+    as `/mode approval [recommend|auto|trust]` added extra cells and shifted
+    the whole table. A pipe that is already escaped (an odd number of
+    preceding backslashes, as convert_img produces) is left untouched.
+    """
+    pieces = []
+    for index, character in enumerate(text):
+        if character == "|" and _trailing_backslashes(text, index) % 2 == 0:
+            pieces.append("\\|")
+        else:
+            pieces.append(character)
+    return "".join(pieces)
+
+
+def _trailing_backslashes(text: str, end: int) -> int:
+    """Count consecutive backslashes immediately preceding `end` in `text`."""
+    cursor = end
+    while cursor > 0 and text[cursor - 1] == '\\':
+        cursor -= 1
+    return end - cursor
+
+
 def _post_process_prose(segment, re_mod):
     """Apply Markdown prose cleanup outside fenced code blocks."""
     # 3. 清理多余的空行（连续超过3个）
     while '\n\n\n\n' in segment:
         segment = segment.replace('\n\n\n\n', '\n\n\n')
 
-    # 4. 确保列表项之间没有多余空行
-    segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
+    # Only an ordered list starting at 1 can interrupt a paragraph.
+    segment = re_mod.sub(r'\n\n(- |\* |1\. )', r'\n\1', segment)
 
     # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
-    spans = iter(_inline_code_spans(segment))
+    spans = iter(_protected_inline_spans(segment))
     span = next(spans, None)
 
     def _clean_links(match):
@@ -167,25 +433,75 @@ def _post_process_prose(segment, re_mod):
                 span = next(spans, None)
             if span is not None and span[0] <= position:
                 return match.group(0)
+        # Skip escaped literal brackets (`\[... ](url)`) and labels ending in
+        # an unescaped backslash (`[foo\ ](url)`), where removing the space
+        # would turn `\` + `]` into an escaped `\]` and break the link.
+        if (
+            _trailing_backslashes(segment, match.start()) % 2 == 1
+            or _trailing_backslashes(segment, match.end(1)) % 2 == 1
+        ):
+            return match.group(0)
         return f"[{match.group(1)}]("
 
     segment = re_mod.sub(r'\[([^\]]*?[^\s\]])(\s+)\]\(', _clean_links, segment)
     return segment
 
 
-def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
-    """Find same-line backtick pairs without treating escaped openers as code."""
+_ATX_HEADING_LINE_RE = re.compile(r'^ {0,3}#{1,6}(?:[ \t\r]|$)')
+_BLOCK_START_LINE_RE = re.compile(
+    r'^(?:'
+    r' {0,3}#{1,6}(?:[ \t\r]|$)'
+    r'|[ \t]*[-*+][ \t]'
+    r'|[ \t]*\d+[.)][ \t]'
+    r'|[ \t]*>'
+    r'| {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)\r?$'
+    r')'
+)
+
+
+def _is_inline_code_boundary(text: str, newline_pos: int) -> bool:
+    """Return True if the newline at `newline_pos` terminates an inline code span."""
+    prev_start = text.rfind('\n', 0, newline_pos) + 1
+    prev_line = text[prev_start:newline_pos]
+    if not prev_line.strip() or _ATX_HEADING_LINE_RE.match(prev_line):
+        return True
+
+    next_end = text.find('\n', newline_pos + 1)
+    next_line = text[newline_pos + 1:] if next_end == -1 else text[newline_pos + 1:next_end]
+    if not next_line.strip() or _BLOCK_START_LINE_RE.match(next_line):
+        return True
+    return False
+
+
+def _protected_inline_spans(
+    text: str, *, protect_targets: bool = True
+) -> Iterator[Tuple[int, int]]:
+    """Protect inline code and, for assembled Markdown, link targets."""
     runs = list(re.finditer(r'`+|\n', text))
     next_run = {}
     code_ends = {}
-    # Index matching runs once so unmatched openers do not rescan the line.
+    # Index matching runs once so unmatched openers do not rescan the paragraph;
+    # inline code spans may cross soft line breaks (CommonMark §6.1) until a
+    # blank line or block-level boundary terminates the enclosing block.
     for run in reversed(runs):
         if run.group() == '\n':
-            next_run.clear()
+            if next_run and _is_inline_code_boundary(text, run.start()):
+                next_run.clear()
             continue
         length = run.end() - run.start()
         if length in next_run:
             code_ends[run.start()] = next_run[length]
+        # When an odd backslash run escapes the first backtick of a multi-tick
+        # run, the forward scanner skips `\` + `` ` `` and lands on
+        # `run.start() + 1` as a length-(N - 1) opener. Keep `next_run[length]`
+        # intact so backslashes remain literal inside already-open code spans
+        # (CommonMark §6.1).
+        if (
+            length > 1
+            and _trailing_backslashes(text, run.start()) % 2 == 1
+            and (length - 1) in next_run
+        ):
+            code_ends[run.start() + 1] = next_run[length - 1]
         next_run[length] = run.end()
 
     cursor = 0
@@ -204,13 +520,14 @@ def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
                 cursor = code_ends[start]
                 yield start, cursor
             continue
-        if character == '[':
+        if protect_targets and character == "[":
             label_depth += 1
         elif character == ']' and label_depth:
             label_depth -= 1
             if text[cursor + 1:cursor + 2] == '(':
                 target_end = _link_target_end(text, cursor + 2)
                 if target_end is not None:
+                    yield cursor + 1, target_end
                     cursor = target_end
                     continue
         cursor += 1
@@ -249,11 +566,13 @@ def _link_target_end(text: str, start: int) -> Optional[int]:
     return None
 
 
-def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
-    """Apply cleanup only to text outside inline code spans."""
+def _transform_inline_prose(
+    text: str, transform: Callable[[str], str], *, protect_targets: bool = True
+) -> str:
+    """Apply cleanup only to text outside protected spans."""
     parts = []
     cursor = 0
-    for start, end in _inline_code_spans(text):
+    for start, end in _protected_inline_spans(text, protect_targets=protect_targets):
         parts.append(transform(text[cursor:start]))
         parts.append(text[start:end])
         cursor = end
@@ -262,10 +581,62 @@ def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
 
 
 def _normalize_heading(title: str) -> str:
-    """Clean heading prose without rewriting matched inline code spans."""
+    """Clean heading prose without rewriting inline code or link targets."""
     return _transform_inline_prose(
         title, lambda prose: re.sub(r'\s+', ' ', prose.replace('**', ''))
     ).strip()
+
+
+def _opening_fence(line: str) -> Optional[Tuple[str, str, list]]:
+    """Return fence marker, info string, and container prefixes for an opener."""
+    view = line
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    prefixes = []
+    while True:
+        blockquote = re.match(r' {0,3}> ?', view)
+        if blockquote:
+            prefixes.append(None)
+            view = view[blockquote.end():]
+            continue
+        list_marker = re.match(r' {0,3}((?:[-*+]|\d+[.)]) +)', view)
+        if list_marker:
+            prefixes.append(len(list_marker.group(1)))
+            view = view[list_marker.end():]
+            continue
+        break
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    match = re.match(r'^(`{3,}|~{3,})', view)
+    if not match:
+        return None
+    return match.group(1), view[match.end():], prefixes
+
+
+def _closing_fence(line: str, prefixes: list) -> Optional[Tuple[str, str]]:
+    """Return marker and trailing text when line closes a fence with prefixes."""
+    view = line
+    for prefix in prefixes:
+        if prefix is None:
+            blockquote = re.match(r' {0,3}> ?', view)
+            if not blockquote:
+                return None
+            view = view[blockquote.end():]
+        else:
+            spaces = len(view) - len(view.lstrip(' '))
+            view = view[min(spaces, prefix):]
+    leading = len(view) - len(view.lstrip(' '))
+    if leading > 3:
+        return None
+    view = view[leading:]
+    match = re.match(r'^(`{3,}|~{3,})', view)
+    if not match:
+        return None
+    return match.group(1), view[match.end():]
 
 
 def post_process_markdown(content):
@@ -278,29 +649,16 @@ def post_process_markdown(content):
     in_fence = False
     fence_char = ''
     fence_len = 0
+    fence_prefixes = []
 
     for line in lines:
-        stripped = line.lstrip()
-        fence_match = re.match(r'^(`{3,}|~{3,})', stripped)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                # A backtick fence cannot have backticks in its info string.
-                if marker[0] == "`" and "`" in stripped[len(marker):]:
-                    prose_buf.append(line)
-                    continue
-                if prose_buf:
-                    segments.append((False, '\n'.join(prose_buf)))
-                    prose_buf = []
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-                fence_buf.append(line)
-                continue
+        if in_fence:
+            closing = _closing_fence(line, fence_prefixes)
             if (
-                marker[0] == fence_char
-                and len(marker) >= fence_len
-                and not stripped[len(marker):].strip()
+                closing is not None
+                and closing[0][0] == fence_char
+                and len(closing[0]) >= fence_len
+                and not closing[1].strip()
             ):
                 fence_buf.append(line)
                 segments.append((True, '\n'.join(fence_buf)))
@@ -308,8 +666,25 @@ def post_process_markdown(content):
                 in_fence = False
                 fence_char = ''
                 fence_len = 0
+                fence_prefixes = []
                 continue
-        if in_fence:
+            fence_buf.append(line)
+            continue
+
+        opening = _opening_fence(line)
+        if opening is not None:
+            marker, info, prefixes = opening
+            # A backtick fence cannot have backticks in its info string.
+            if marker[0] == "`" and "`" in info:
+                prose_buf.append(line)
+                continue
+            if prose_buf:
+                segments.append((False, '\n'.join(prose_buf)))
+                prose_buf = []
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_prefixes = prefixes
             fence_buf.append(line)
             continue
 
@@ -336,9 +711,13 @@ def _write_text_atomic(output_path, content):
     """原子写入文本文件，避免中断时破坏已有缓存"""
     output_path = Path(output_path)
     try:
-        mode = stat.S_IMODE(output_path.stat().st_mode)
+        lstat_res = output_path.lstat()
     except OSError:
         mode = 0o644
+    else:
+        if stat.S_ISLNK(lstat_res.st_mode):
+            raise OSError(f"Refusing to write through symlink: {output_path}")
+        mode = stat.S_IMODE(lstat_res.st_mode)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{output_path.name}.",
@@ -365,7 +744,9 @@ def save_markdown_file(data, output_path):
     if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
         raise ValueError("Markdown content is empty")
 
-    crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Keep the offset: hosts and containers in other zones may read this cache.
+    # Starting from UTC also keeps a repeated daylight-saving hour unambiguous.
+    crawl_time = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     
     # 构建文件内容
     file_content = f"""# {data['title']}
@@ -393,12 +774,13 @@ def crawl_all_docs(reference_dir):
     
     results = []
     success_count = 0
+    final_urls = {}
     
     for filename, url in DOC_URLS:
         print(f"\n[{filename}] {url}")
         
         # 获取页面
-        html = get_page_content(url)
+        html = get_page_content(url, final_urls)
         if not html:
             results.append({
                 'filename': filename,
@@ -409,7 +791,20 @@ def crawl_all_docs(reference_dir):
             continue
         
         # 提取 Markdown
-        data = extract_markdown(html, url)
+        try:
+            data = extract_markdown(html, url, final_urls.get(url))
+        except (ValueError, RecursionError) as exc:
+            # Malformed lists or deeply nested HTML can fail inside the
+            # converter. Keep the old page and report the rest of the batch.
+            reason = f"Cannot convert {filename}.md: {type(exc).__name__}"
+            print(reason, file=sys.stderr)
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': reason,
+            })
+            continue
         if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
             results.append({
                 'filename': filename,
@@ -460,17 +855,44 @@ def crawl_all_docs(reference_dir):
     }
     
     summary_path = reference_dir / 'crawl_summary.json'
-    _write_text_atomic(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
+    try:
+        _write_text_atomic(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        reason = f"Cannot save {summary_path.name}: {exc.strerror or type(exc).__name__}"
+        print(reason, file=sys.stderr)
+        summary['summary_error'] = reason
     
     print("\n" + "=" * 60)
     print(f"爬取完成！成功: {success_count}/{len(DOC_URLS)}")
-    print(f"摘要已保存: {summary_path}")
+    if 'summary_error' not in summary:
+        print(f"摘要已保存: {summary_path}")
     print("=" * 60)
     
     return summary
 
-def _can_write_or_create_dir(path: Path) -> bool:
+def _has_symlink_component(path: Path, stop_at: Optional[Path] = None) -> bool:
+    """Return True if path or any managed ancestor below stop_at is a symlink."""
+    candidate = path
+    while True:
+        if stop_at is not None and candidate == stop_at:
+            return False
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+        parent = candidate.parent
+        if parent == candidate:
+            return False
+        if stop_at is None and candidate.name == ".cache":
+            return False
+        candidate = parent
+
+
+def _can_write_or_create_dir(path: Path, stop_at: Optional[Path] = None) -> bool:
     """Return True if path is a writable dir or can be created under a writable ancestor."""
+    if (stop_at is not None or ".cache" in path.parts) and _has_symlink_component(path, stop_at=stop_at):
+        return False
     candidate = path
     while True:
         try:
@@ -478,7 +900,7 @@ def _can_write_or_create_dir(path: Path) -> bool:
             exists = candidate.exists()
         except OSError:
             return False
-        if is_link and not exists:
+        if is_link:
             return False
         if exists:
             try:
@@ -497,21 +919,44 @@ def _resolve_default_output_dir(
     script_dir: Optional[Path] = None,
 ) -> Path:
     """Select the default output directory, preferring a writable/creatable user cache."""
+    cache_stop_at: Optional[Path] = None
     if cache_dir is None:
-        cache_dir = Path.home() / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+        cache_stop_at = Path(os.path.abspath(Path.home()))
+        cache_dir = cache_stop_at / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
     if static_dir is None:
         static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
+        static_stop_at: Optional[Path] = Path("/usr")
+    else:
+        static_stop_at = static_dir.parent
     if script_dir is None:
-        script_dir = Path(__file__).parent
+        script_dir = Path(os.path.abspath(Path(__file__).parent))
 
     # 优先使用用户缓存目录（已存在且可写，或可从最近已存在的可写祖先目录创建）
-    if _can_write_or_create_dir(cache_dir):
+    if _can_write_or_create_dir(cache_dir, stop_at=cache_stop_at):
         return cache_dir
-    if static_dir.is_dir() and os.access(static_dir, os.W_OK):
+    if (
+        not _has_symlink_component(static_dir, stop_at=static_stop_at)
+        and static_dir.is_dir()
+        and os.access(static_dir, os.W_OK)
+    ):
         # 缓存目录不可写，尝试静态目录（开发环境）
         return static_dir
     # 使用相对路径（开发环境）
     return script_dir.parent / 'reference'
+
+
+OUTPUT_LOCK_TIMEOUT = 420.0
+
+
+def _load_dir_lock_helpers():
+    import importlib.util
+    setup_path = Path(__file__).resolve().parent / "setup_env.py"
+    spec = importlib.util.spec_from_file_location("setup_env", setup_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载目录锁辅助模块: {setup_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.acquire_dir_lock, mod.release_dir_lock, mod.inherited_dir_lock_matches
 
 
 def main(argv=None):
@@ -523,24 +968,49 @@ def main(argv=None):
     args = parser.parse_args(argv)
     
     # 确定输出目录
-    if args.output_dir:
+    if args.output_dir is not None:
+        if not args.output_dir.strip() or "\x00" in args.output_dir:
+            print("错误: --output-dir 不能为空、纯空白或包含 NUL 字符", file=sys.stderr)
+            return 1
         # 用户指定输出目录
         reference_dir = Path(args.output_dir)
     else:
         reference_dir = _resolve_default_output_dir()
     
-    # 确保 reference 目录存在
-    reference_dir.mkdir(parents=True, exist_ok=True)
-    
-    print(f"输出目录: {reference_dir}")
-    
-    # 爬取文档
-    summary = crawl_all_docs(reference_dir)
+    # 加载目录锁辅助函数，避免 setup_env.py 缺失、不可读或损坏时抛出未捕获回溯
+    try:
+        acquire_dir_lock, release_dir_lock, inherited_matches = _load_dir_lock_helpers()
+    except (OSError, ImportError, AttributeError, SyntaxError, RuntimeError) as e:
+        print(f"错误: 无法加载目录锁辅助模块: {e}", file=sys.stderr)
+        return 1
+    # 确保 reference 目录存在并获取目录锁
+    lock_fd = None
+    owns_lock = False
+    try:
+        reference_dir.mkdir(parents=True, exist_ok=True)
+        reference_dir = Path(os.path.abspath(os.fspath(reference_dir)))
+        if not inherited_matches(reference_dir):
+            lock_fd, _ = acquire_dir_lock(reference_dir, timeout=OUTPUT_LOCK_TIMEOUT)
+            if lock_fd is None:
+                print(f"错误: 输出目录正被其他爬取进程占用: {reference_dir}", file=sys.stderr)
+                return 1
+            owns_lock = True
+    except OSError as e:
+        print(f"错误: 无法锁定输出目录 {reference_dir}: {e}", file=sys.stderr)
+        return 1
+    try:
+        print(f"输出目录: {reference_dir}")
+        summary = crawl_all_docs(reference_dir)
+    finally:
+        if owns_lock:
+            release_dir_lock(lock_fd)
     if summary['failed_count'] > 0:
         print(
             f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",
             file=sys.stderr,
         )
+        return 1
+    if summary.get('summary_error'):
         return 1
     return 0
 

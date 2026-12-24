@@ -9,6 +9,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-20
+
+### Fixed
+
+- `install-openclaw` reads configuration and cache files that carry a UTF-8
+  BOM, so Windows-edited files merge cleanly instead of being rejected as
+  invalid (#12571, #13004)
+- OpenClaw configuration updates are staged before the backup, are rejected
+  when they would lose existing data, and resolve config paths to their
+  intended locations (#13890, #14065, #13486, #13225)
+- OpenClaw health checks, diagnostics, and dry runs leave the existing
+  configuration, extra skill directories, and install probes untouched
+  (#13499, #13507, #13509, #13894, #12905)
+- OpenClaw credentials are staged in a private file before being written
+  (#11967)
+- OpenClaw port handling reports listener parsing, selected-port conflicts,
+  gateway timeouts, and stale ports clearly instead of failing ambiguously
+  (#12198, #13248, #13431, #13960)
+- OpenClaw preflight and CLI checks precheck a reused CLI, keep queries after
+  the path, report a missing OpenClaw in the status log, and separate stderr
+  from stdout output (#11973, #12855, #14040, #13970, #13964)
+- OpenClaw sudo commands forward the NO_PROXY environment, and the shell
+  wrapper consumes the `--` separator so arguments after it reach the CLI
+  untouched (#14003, #11964)
+- `install-openclaw` honors an absolute HOME on Windows (#11988)
+- OpenClaw diagnostics warn when model references would be dropped (#12852)
+- `setup-mcp` reads configuration files with a UTF-8 BOM and reports
+  configuration directory errors clearly (#12584, #13016, #12628)
+- `setup-mcp` rejects invalid transport values, wrong stdio argument types,
+  NUL bytes, lone UTF-16 surrogates, non-finite numbers, duplicate JSON keys,
+  and extra CLI arguments with clear errors before any write (#4034, #12960,
+  #12481, #14057, #13610, #13542, #12600, #13502)
+- `setup-mcp` stages config backups privately, serializes concurrent merges,
+  and preserves the existing backup when a malformed merge is rejected
+  (#11976, #13283, #13284)
+- Claude Code settings are read with a UTF-8 BOM, same-second backups no
+  longer overwrite each other, and staged settings stay private (#12992,
+  #12923, #11971)
+- Claude Code installation rejects invalid JSON and duplicate keys in the
+  existing settings file instead of writing on top of them (#13919, #13987)
+- Claude Code installation validates the detected CLI and tolerates a failing
+  npm prefix lookup (#13367, #13933, #14019)
+- QwenPaw setup decodes JSON templates with a UTF-8 BOM, resolves the
+  user-installed uv, and reuses a previously downloaded binary on reruns
+  (#13006, #13504, #13516)
+- QwenPaw setup rejects unexpected extra arguments and stages its
+  configurations together (#13526, #13662)
+- QwenPaw setup refuses symlinked directories, logs, and markdown templates
+  (#13474, #13577)
+- Hermes writes its `.env` file privately and safely (#11977, #12011)
+- Hermes handles Node.js extraction errors, occupied Node paths, npm and apt
+  failures, dependency refreshes, and `--full` reruns without abandoning a
+  usable installation (#12835, #12967, #13989, #14007, #13611, #13210)
+- Hermes anchors relative install paths, preserves clone destinations and the
+  selected data path, matches PATH entries literally, keeps itself in the
+  Bash login PATH, and resolves the setup Python with the active interpreter
+  (#12323, #12944, #12971, #13972, #13943, #13513, #13581, #13469)
+- Hermes updates restore only their own stash and detect linked Git worktrees
+  (#13239, #13936)
+- The Hermes npm mirror applies only during setup, and optional package names
+  are joined readably (#12964, #12005)
+- `anolisa-guide` crawling retains inline code in headings, nested and
+  properly indented fences, numbered continuations, heading URLs, cell
+  paragraph breaks, and table column labels (#11764, #12418, #12445, #12455,
+  #13573, #12825, #14021, #12761)
+- `anolisa-guide` encodes spaces in URLs, preserves parentheses, and resolves
+  links from the final redirected URL (#12401, #14037, #14053)
+- `anolisa-guide` keeps crawling on GBK and non-UTF-8 pages, rejects partial
+  responses, continues after save failures, isolates conversion failures,
+  and refuses empty offline fallbacks (#12320, #14045, #13910, #12771,
+  #13606, #12259)
+- `anolisa-guide` compares cache timestamps timezone-aware, saves crawl times
+  with their offset, and handles extreme timestamps instead of misjudging
+  freshness (#4033, #13908, #12764)
+- `anolisa-guide` hardens venv setup and timeouts, avoids duplicate crawls,
+  and picks a creatable user cache directory (#12525, #12020, #11979)
+- `anolisa-guide` rejects symlinked environment, cache, and parent paths
+  (#13450, #13576, #13593)
+- `anolisa-guide` verifies its imports after installation (#13551)
+- `kernel-dev` fails install-deps without a build directory, verifies the
+  build directory and its Makefile, stops on dependency failures, and warns
+  when optional tool probes fail (#12617, #13599, #13583, #12092, #13594)
+- `kernel-dev` stops setup when the gcc probe fails (#13592)
+- `kernel-dev` rejects broken build-directory symlinks (#12647, #13488)
+- `kernel-dev` hardens source fetch and SRPM handling, builds only the
+  selected SRPM, and validates the install version and RPM architecture
+  (#12860, #13540, #13475)
+- `kernel-dev` matches hyphenated and exact module names in status and load
+  checks (#11793, #13560)
+- `kernel-dev` validates tool versions, runs post-unload status checks, fails
+  fast on rmmod errors, and cleans parallel rebuilds (#13368, #13224, #13582,
+  #13494)
+- `storage-resize` fixes partition naming and repairs dead cross-references
+  (#13946, #12659)
+- `ktuner` documentation matches the actual CLI contract (#13966)
+- `sysom-diagnosis` uses the installed agentsight CLI path (#13962)
+- `docker-admin` reads the top-level Docker RestartCount field (#13958)
+- `redis-admin` uses correct slowlog thresholds (#13955)
+- `mysql-admin` restores MariaDB read-only checks (#13953)
+- Installers refuse to write configuration through unsafe symlinks (#12185)
+
 ## [0.9.0] - 2026-12-06
 
 ### Added

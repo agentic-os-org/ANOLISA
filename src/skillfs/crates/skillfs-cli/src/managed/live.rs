@@ -1,5 +1,5 @@
-//! Read-only diagnosis for supervised, read-only multi-source mounts. Only the
-//! worker that loaded the sources and serves the FUSE session publishes facts.
+//! Startup selections for managed mounts with multiple sources or packages.
+//! Only the worker that serves the FUSE session publishes its observations.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -155,7 +155,11 @@ fn pinned_paths(directory: &fs::File, instance: &str) -> ManagedPaths {
     ManagedPaths::in_directory(&dir, instance)
 }
 
-/// Observe the same merge used to construct the read-only store. Other mount
+fn supports_snapshot(sources: &[PathBuf], packages: &[mount_file::PackageConfig]) -> bool {
+    sources.len() > 1 || !packages.is_empty()
+}
+
+/// Observe the same merge used to construct the mounted store. Other mount
 /// modes retain the ordinary loader and allocate no diagnostic catalogue.
 pub(crate) fn load_sources(
     mountpoint: &Path,
@@ -163,19 +167,23 @@ pub(crate) fn load_sources(
     config: &ParseConfig,
 ) -> Result<(SkillStore, PackageStore, Option<MountedListingObserver>)> {
     let roots = &file.sources;
+    let mut packages = PackageStore::new();
     let instance = instance_id_for(mountpoint);
-    if roots.len() < 2 || std::env::var(INSTANCE_ENV).as_deref() != Ok(instance.as_str()) {
+    if !supports_snapshot(roots, &file.packages)
+        || std::env::var(INSTANCE_ENV).as_deref() != Ok(instance.as_str())
+    {
         let mut store = mount_file::load_sources(roots, config)?;
-        let packages = mount_file::load_packages(
+        mount_file::load_packages(
             &file.packages,
             &mut store,
             &mut mount_file::IgnoreObservations,
+            &mut packages,
         )?;
         return Ok((store, packages, None));
     }
     let mut skills = Selections::default();
     let mut store = mount_file::load_sources_observed(roots, config, &mut skills)?;
-    let packages = mount_file::load_packages(&file.packages, &mut store, &mut skills)?;
+    mount_file::load_packages(&file.packages, &mut store, &mut skills, &mut packages)?;
     let directory = match private_directory() {
         Ok(directory) => directory,
         Err(error) => {
@@ -219,9 +227,11 @@ fn current_snapshot(mountpoint: &Path, instance: &str, root: &fs::File) -> Resul
     if state
         .mount_config
         .as_ref()
-        .is_none_or(|cfg| cfg.sources.len() <= 1)
+        .is_none_or(|cfg| !supports_snapshot(&cfg.sources, &cfg.packages))
     {
-        return Err("runtime diagnosis requires a managed multi-source configuration mount".into());
+        return Err(
+            "runtime diagnosis requires a managed mount with multiple sources or a package".into(),
+        );
     }
     let file = fs::OpenOptions::new()
         .read(true)

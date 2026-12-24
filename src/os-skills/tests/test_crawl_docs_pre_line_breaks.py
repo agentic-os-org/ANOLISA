@@ -1,0 +1,142 @@
+"""Line breaks in cached code blocks must not gain trailing spaces."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+import test_crawl_docs as support  # noqa: E402
+
+
+def _page(body: str) -> str:
+    return f'<h1>Guide</h1><div class="markdown-body">{body}</div>'
+
+
+class PreLineBreakInputTests(unittest.TestCase):
+    """Check the HTML given to markdownify; needs only the standard library."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+
+    def _converter_input(self, body: str):
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", return_value="page text"
+        ) as convert:
+            self.assertIsNotNone(self.crawl_docs.extract_markdown(_page(body), "/x"))
+        return support._simple_soup(convert.call_args.args[0])
+
+    def test_breaks_in_pre_become_plain_newlines(self) -> None:
+        for source, expected in (
+            ("<code>run \\<br>  --flag</code>", "run \\\n  --flag"),
+            ("<code>run \\<br/>\t--flag</code>", "run \\\n\t--flag"),
+            ("one<br>two", "one\ntwo"),
+            ("<code><span>a<br></span><span>  b</span></code>", "a\n  b"),
+            ("<code>a<br><br>b\n\n  c  \nd</code>", "a\n\nb\n\n  c  \nd"),
+            ("<code>a\n  b</code>", "a\n  b"),
+            ("<code>a\r\n  b\r\n\r\nc</code>", "a\n  b\n\nc"),
+            ("<code>a\r  b<br>c</code>", "a\n  b\nc"),
+        ):
+            with self.subTest(source=source):
+                pre = self._converter_input(f"<pre>{source}</pre>").find("pre")
+                self.assertEqual(pre.get_text(), expected)
+                self.assertEqual(pre.find_all("br"), [])
+
+    def test_breaks_outside_pre_are_left_to_markdownify(self) -> None:
+        body = self._converter_input(
+            "<p>note<br>line</p><p><code>x<br>y</code></p>"
+            "<table><tr><td>a<br>b</td></tr></table><pre>c<br>d</pre>"
+        )
+        for name, count in (("p", 1), ("td", 1), ("pre", 0)):
+            for tag in body.find_all(name):
+                with self.subTest(tag=str(tag)):
+                    self.assertEqual(len(tag.find_all("br")), count)
+
+
+class PreLineBreakMarkdownTests(unittest.TestCase):
+    """Check the saved Markdown with the real converter when it is installed."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+        if not hasattr(cls.crawl_docs.markdownify, "MarkdownConverter"):
+            raise unittest.SkipTest("requires markdownify and beautifulsoup4")
+
+    def _saved(self, body: str) -> str:
+        page = self.crawl_docs.extract_markdown(_page(body), "/x")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "page.md"
+            self.crawl_docs.save_markdown_file(page, path)
+            return path.read_text(encoding="utf-8")
+
+    def test_inline_command_preserves_spaces_in_quoted_arguments(self):
+        saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
+        self.assertIn('printf "a  b"', saved)
+
+    def test_heading_keeps_command_spacing_while_normalizing_prose(self) -> None:
+        saved = self._saved(
+            '<h2><strong>Run</strong>  <code>printf "a  b"</code><br>now</h2>'
+            '<h4>Then\n<code>echo "a\tb"</code></h4>'
+        )
+        self.assertIn('## Run `printf "a  b"` now', saved.splitlines())
+        self.assertIn('#### Then `echo "a\tb"`', saved.splitlines())
+
+    def test_heading_in_a_table_cell_stays_inline(self) -> None:
+        saved = self._saved(
+            "<table><tr><th>Command</th></tr>"
+            '<tr><td><h3>Run <code>printf "a  b"</code></h3></td></tr></table>'
+        )
+        self.assertIn('| Run `printf "a  b"` |', saved.splitlines())
+
+    def test_cached_command_has_one_break_per_source_newline(self) -> None:
+        for newline in ("\r\n", "\r", "\n"):
+            with self.subTest(newline=newline):
+                content = self._saved(
+                    f"<pre><code>run \\{newline}  --flag{newline}</code></pre>"
+                )
+                self.assertEqual(content.split("```")[1], "\nrun \\\n  --flag\n")
+
+    def test_saved_shell_continuation_still_runs(self) -> None:
+        for line_break in ("<br>", "<br/>", "\n"):
+            with self.subTest(line_break=line_break):
+                content = self._saved(
+                    f"<pre><code>printf '%s' \\{line_break}  'guide-ok'</code></pre>"
+                )
+                code = content.split("```")[1]
+                self.assertEqual(code, "\nprintf '%s' \\\n  'guide-ok'\n")
+                result = subprocess.run(
+                    ["/bin/sh", "-c", code], capture_output=True, text=True, timeout=10
+                )
+                self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
+
+    def test_explicit_cell_breaks_survive_without_a_pre_or_image(self) -> None:
+        content = self._saved(
+            "<table><tr><th>Action<br>Command</th><th>Unit</th></tr>"
+            "<tr><td><code>stop</code><br/><code>start</code></td>"
+            "<td>demo</td></tr></table>"
+        )
+        rows = [line for line in content.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], "| Action<br>Command | Unit |")
+        self.assertEqual(rows[2], "| `stop`<br>`start` | demo |")
+
+    def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
+        content = self._saved(
+            "<p>note<br>line</p>"
+            "<table><tr><th>h</th><th>i</th></tr>"
+            "<tr><td>a<br>b</td><td><pre>c<br>d</pre></td></tr></table>"
+            "<pre><code>```<br>    x<br>```</code></pre>"
+        )
+        self.assertIn("note  \nline", content)
+        self.assertIn("| a<br>b | ``` c d ``` |", content)
+        self.assertIn("````\n```\n    x\n```\n````", content)
+
+
+if __name__ == "__main__":
+    unittest.main()

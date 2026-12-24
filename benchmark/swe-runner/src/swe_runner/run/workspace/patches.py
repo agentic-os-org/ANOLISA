@@ -67,6 +67,14 @@ def extract_patch(
             )
         else:
             patch = clean_model_patch_diff(raw)
+            # Only retained hunks and paths must round-trip through UTF-8
+            # predictions. A discarded helper may contain arbitrary bytes.
+            if patch:
+                try:
+                    patch.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    line = patch.count("\n", 0, exc.start) + 1
+                    raise ValueError(f"Cannot submit prediction: non-UTF-8 bytes in Git diff at line {line}") from exc
             logger.info(
                 "PATCH_EXTRACT instance=%s method=git-diff-cached found=%s work_dir=%s size=%s base_revision=%s",
                 instance_id,

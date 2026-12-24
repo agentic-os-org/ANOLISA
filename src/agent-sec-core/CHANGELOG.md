@@ -1,5 +1,147 @@
 # Changelog
 
+## 1.5.0
+
+**Breaking Changes**
+
+- Added two-step AW approval for sandboxed Bash `STEP_UP` invocations: `prepare_shell`
+  and `resume_shell` now require a `shell_input_digest` field. Upgrade the
+  sec-core Provider, CLI and daemon together; a mixed-version deployment will
+  fail because the required field is missing. (#12854)
+
+**RPM User-facing Changes**
+
+### Cosh Intent & Guardian
+
+- Added intent drift detection hooks for Cosh with pre-action checks and
+  background trajectory audits, controlled via `ASC_INTENT_DRIFT_MODE` and
+  `ASC_INTENT_DRIFT_AUDIT`. (#12833)
+- Added Guardian approval for Cosh sandbox requests with `shadow` and `auto`
+  delegated-review modes; the default remains `manual` (no behavior change). (#13198)
+- Added interactive guided authoring (`intent init/propose --interactive`) and
+  Cedar policy verification (`intent verify`) with symbolic cross-checking. (#13569)
+- Allowed concurrent intent requests so independent policy evaluations proceed
+  in parallel instead of serializing on a single lock. (#13432)
+
+### Sandbox & Policy
+
+- Added structured denial explanations to sandbox decisions, including optional
+  `@message` on Cedar `forbid` statements and differentiated denial reason codes
+  in event queries. (#13066)
+- Blocked `always_allow` resurrection on recovery so a revoked permission
+  cannot be re-applied from stale state. (#12904)
+- Reported invalid linux-sandbox CLI input instead of silently ignoring it. (#13347)
+- Preserved the `analyze` bad-input exit code through the daemon RPC path. (#12986)
+- Rejected unsafe JSONL append paths that escape the audit or events directory. (#11746)
+- Hardened scans and Landlock launch against boundary conditions and
+  misconfigured sandbox profiles. (#13345)
+
+### Code Scanner & Prompt Scanner
+
+- Flagged any `GIT_SSL_NO_VERIFY` value (including empty and non-`1`) as a
+  TLS-bypass risk. (#13352)
+- Rejected Docker `--security-opt` and related container escape options on
+  Linux scans. (#13348)
+- Rejected invalid `scan-code` modes with a clear error instead of falling
+  through to an unintended default. (#13344)
+- Prevented engine resource exhaustion when Bash input begins with large runs
+  of whitespace. (#13390)
+- Matched wrapped interpreters behind path components such as
+  `/usr/bin/env python`. (#13332)
+- Lowered regular scan rules to compiled regex where the model was not
+  contributing additional coverage, reducing latency and cost. (#13126)
+- Validated the `maxFileBytes` scanner option and rejected values that exceed
+  the practical limit. (#12236)
+- Normalized Bash inline backslash and quote obfuscation before pattern
+  matching. (#11402)
+- Honored case and whitespace variants of `scan --mode llm` instead of
+  rejecting them as unknown. (#11285)
+- Decoded every Base64 token in the prompt scanner instead of stopping at the
+  first decode failure. (#11840)
+- Kept quoted separators in prompt segments so `"key=value"` is not split at
+  the `=`. (#11836)
+
+### PII & Credentials
+
+- Added detection for 21 Alibaba Cloud credential environment variable names
+  with appropriate classification and redaction. (#12147)
+- Surfed PII text truncation in OpenClaw hook output so incomplete matches are
+  visible. (#13218)
+- Aggregated PII summary `by_type` counts across findings instead of listing
+  each individually. (#13219)
+- Validated card fragments separately before merging, preventing malformed
+  card content from corrupting the combined result. (#13220)
+- Masked adjacent card fragments so overlapping PII regions are fully
+  redacted. (#13079)
+- Scanned oversized Qwen PII hook input by truncating to the configured limit
+  instead of failing or skipping. (#13331)
+
+### Agent Hook Integrations
+
+- Redacted Qwen stop reasons in observability output to avoid leaking model
+  internals. (#13330)
+- Authenticated `COSH_RC` bypass tokens instead of accepting them
+  unconditionally. (#11559)
+- Guarded Cosh `code_scanner_hook` inputs against missing or malformed fields.
+  (#11549)
+- Failed open on unknown prompt scanner verdicts rather than blocking benign
+  actions. (#11500)
+- Failed open on non-object findings in the Qwen hook path, avoiding
+  zero-finding block notices. (#12022)
+- Failed open on non-object JSON payloads in the Cosh `prompt_scanner_hook`.
+  (#6115)
+
+### SkillSec
+
+- Added opt-in `ownershipIsolation` that binds SkillSec operations to the
+  filesystem owner; default remains off. (#11780)
+- Counted V2 skill ledger checks in the daemon metrics so they appear in
+  observability output. (#13326)
+- Deduplicated Codex skill roots so the same canonical root is not scanned
+  twice. (#13191)
+- Stopped skill fallback at `Block` so a denied skill does not fall through to
+  a less restrictive entry. (#11698)
+
+### Events & Observability
+
+- Exposed `nextOffset` on list pages so callers can resume from the last
+  returned record without recalculating. (#11365)
+- Counted Hermes placeholder turns in V1 session queries so repeated
+  `before_agent_run` entries are not undercounted. (#11511)
+- Deduplicated Qwen metric scans so identical requests do not inflate
+  observability counts. (#11391)
+- Stabilized V2 SQLite pagination so concurrent writes do not cause
+  inconsistent page boundaries. (#11570)
+- Rejected trailing newlines in the security-event stream name whitelist. (#9598)
+
+### Gateway
+
+- Rebound live gateway processes so a configuration reload reconnects running
+  instances without requiring a restart. (#11806)
+- Tracked the connected shell launcher so the gateway reports which shell
+  backend is active. (#12508)
+
+**Source-only Changes (not included in this RPM release)**
+
+- Added the `drain` control command to the Lua-LSM template and a client
+  capability to detect drain support from saved deployment evidence; no RPM
+  runtime behavior change. (#12245)
+
+**Testing & CI**
+
+- Trimmed shared and component checkouts to reduce CI download time. (#13663)
+- Isolated full scan timing test in nextest to avoid interference from
+  parallel suites. (#12174)
+- Ran slow V2 SQLite tests first to surface failures earlier in CI. (#11944)
+- Pinned non-dict `tool_input` fail-open for Codex `code_scanner_hook`. (#11404)
+- Pinned the `scan-prompt` mode and subcommand in the Qwen CLI argv. (#6490)
+
+**Documentation**
+
+- Fixed the PII checker stdin example. (#13325)
+- Defined Binding member lifetime in the library documentation. (#12177)
+- Used `events --summary` in the agent-sec-cli README. (#12028)
+
 ## 1.4.1
 
 **RPM User-facing Changes**

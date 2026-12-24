@@ -32,7 +32,14 @@ Two units are installed:
 | Unit | Role |
 |---|---|
 | `agentsight.service` | Runs `/usr/bin/agentsight-start`, which supervises `agentsight trace` and `agentsight serve --host 0.0.0.0` |
-| `agentsight-enforcer.service` | Optional ActPlane enforcement daemon; pulled in by the main unit and required for the Risk Enforcement page |
+| `agentsight-enforcer.service` | Optional ActPlane enforcement daemon; requested by the main unit and required for the Risk Enforcement page |
+
+On Linux 7.0.x, the packaged launcher skips the enforcer because its eBPF programs can be rejected by
+that kernel's verifier. `trace` and `serve` still start normally. No enforcer-backed security auditing or
+blocking is available in this mode. A direct systemd start of the enforcer also skips it and logs the
+reason; starting the unit successfully does not mean the enforcer is running. On other kernel versions,
+the default roles and startup ordering are unchanged. Genuine enforcer failures are limited to three
+start attempts in five minutes; this limit does not apply to the observability unit.
 
 What the packaged unit gives you:
 
@@ -58,6 +65,8 @@ Because the unit binds the Dashboard to `0.0.0.0`, restrict TCP 7396 in your fir
 security group before exposing the host.
 
 ### Enable system-level file deletion protection
+
+These instructions do not apply on Linux 7.0.x, where the packaged launcher skips the enforcer.
 
 The packaged enforcer unit defaults to `ACTPLANE_PINNED_PROFILE=credential-exfiltration`.
 It retains credential-to-network blocking but does not reserve the write-rule hooks needed

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { AwError, Task } from "./client.mjs";
+import { takeWorkerBinding } from "./profile-call.mjs";
 
 function parseRegistry(fd) {
   let registry;
@@ -29,25 +30,90 @@ function parseRegistry(fd) {
   return sessions;
 }
 
+function deferred(fn) {
+  return types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
+    Object.prototype.toString.call(fn) !== "[object Function]";
+}
+
+// A synchronous wrapper can still return a rejected promise. The caller gets
+// the synchronous contract error and cannot handle that promise itself.
+function discardPromise(result) {
+  if (types.isPromise(result)) Promise.prototype.then.call(result, undefined, () => {});
+}
+
+function eager(result) {
+  if (typeof result?.then === "function" || typeof result?.next === "function" ||
+      typeof result?.[Symbol.asyncIterator] === "function") {
+    discardPromise(result);
+    throw new AwError("tid_carrier_unsupported_tool");
+  }
+  return result;
+}
+
 function identity(task, sessionId, sessionEpoch) {
-  if (!(task instanceof Task) || !task._activeScope())
-    throw new AwError("tid_carrier_session_unacknowledged");
-  task.signal?.throwIfAborted();
-  const expected = {
-    cwd: task.cwd,
-    adapter: task.instance.options.capabilities.adapter,
-    binding_id: task.instance.options.target,
-    instance_id: task.connection.handle.binding.instance_id,
-    session_epoch: sessionEpoch,
-  };
+  let binding = takeWorkerBinding(task);
+  if (!binding) {
+    if (!(task instanceof Task) || !task._activeScope())
+      throw new AwError("tid_carrier_session_unacknowledged");
+    task.signal?.throwIfAborted();
+    binding = {
+      cwd: task.cwd,
+      adapter: task.instance.options.capabilities.adapter,
+      binding_id: task.instance.options.target,
+      instance_id: task.connection.handle.binding.instance_id,
+    };
+  }
+  const expected = { ...binding, session_epoch: sessionEpoch };
   if ([sessionId, ...Object.values(expected)].some((v) => typeof v !== "string" || !v.trim()))
     throw new AwError("tid_carrier_binding_mismatch");
   return expected;
 }
 
+function addon() {
+  try {
+    return createRequire(import.meta.url)("./tid-carrier.node");
+  } catch (cause) {
+    throw new AwError("tid_carrier_native_unavailable", {
+      message: "Compile the optional tid-carrier.c addon beside tid-carrier.mjs",
+      cause,
+    });
+  }
+}
+
+/** Borrow a per-process table FD. Publish directly on this worker's thread. */
+export function createSessionWriter(fd) {
+  if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+    throw new AwError("tid_carrier_invalid_fd");
+  const write = addon()(fd, true);
+  function publish(identity) {
+    if (identity === null) return write(null);
+    const bytes = Buffer.alloc(1008);
+    function field(text, offset, size) {
+      if (typeof text !== "string" || !/[^\s\u0085\u001c-\u001f]/u.test(text) || text.includes("\0") ||
+          !text.isWellFormed() || Buffer.byteLength(text) > size)
+        throw new AwError("tid_carrier_binding_mismatch");
+      bytes.write(text, offset, size);
+    }
+    field(identity.instanceId, 0, 256);
+    field(identity.sessionId, 256, 512);
+    field(identity.sessionEpoch, 768, 240);
+    return write(bytes);
+  }
+  publish.close = () => write();
+  return publish;
+}
+
 export class TidCarrier {
+  #open;
   #run;
   #registry;
+
+  /** Borrow a descriptor from the trusted launcher during construction. */
+  static fromFd(fd, registryPath) {
+    if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+      throw new AwError("tid_carrier_invalid_fd");
+    return new TidCarrier(fd, registryPath);
+  }
 
   static fromBpfPin(pin, registryPath) {
     return new TidCarrier(pin, registryPath, true);
@@ -58,20 +124,20 @@ export class TidCarrier {
     return new TidCarrier(file, registryPath, false);
   }
 
-  constructor(path, registryPath, pinned) {
-    if (!isAbsolute(path) || !isAbsolute(registryPath))
+  constructor(source, registryPath, pinned) {
+    if ((pinned !== undefined && !isAbsolute(source)) || !isAbsolute(registryPath))
       throw new AwError("tid_carrier_path_must_be_absolute");
     this.#registry = registryPath;
-    let native;
-    try {
-      native = createRequire(import.meta.url)("./tid-carrier.node");
-    } catch (cause) {
-      throw new AwError("tid_carrier_native_unavailable", {
-        message: "Compile the optional tid-carrier.c addon beside tid-carrier.mjs",
-        cause,
-      });
-    }
-    this.#run = (slot, fn) => native(path, pinned, slot, fn);
+    const native = addon();
+    // Path callers can provision the map before the first admitted tool.
+    // A borrowed FD is valid only for the duration of this constructor.
+    if (pinned === undefined) this.#run = native(source, pinned);
+    else this.#open = () => native(source, pinned);
+  }
+
+  close() {
+    this.#run?.();
+    this.#open = this.#run = undefined;
   }
 
   #row(sessionId, instanceId) {
@@ -91,9 +157,9 @@ export class TidCarrier {
 
   /** The caller must keep all attributed work on this thread until fn returns. */
   runToolSync(task, sessionId, sessionEpoch, fn) {
+    if (!this.#run && !this.#open) throw new AwError("tid_carrier_closed");
     if (typeof fn !== "function" || types.isProxy(fn) ||
-        types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
-        Object.prototype.toString.call(fn) !== "[object Function]")
+        deferred(fn))
       throw new AwError("tid_carrier_unsupported_tool");
     const expected = identity(task, sessionId, sessionEpoch);
     let row;
@@ -107,12 +173,54 @@ export class TidCarrier {
       throw new AwError("tid_carrier_session_unbound");
     for (const [key, value] of Object.entries(expected))
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
-    return this.#run(row.slot, () => {
-      const result = fn();
-      if (typeof result?.then === "function" || typeof result?.next === "function" ||
-          typeof result?.[Symbol.asyncIterator] === "function")
-        throw new AwError("tid_carrier_unsupported_tool");
-      return result;
-    });
+    this.#run ??= this.#open();
+    return eager(this.#run(row.slot, fn));
+  }
+}
+
+/** Publish the dispatch identity on the calling thread for a synchronous tool. */
+export class SessionCarrier {
+  #publish;
+  #current = null;
+  #failed = false;
+
+  constructor(publish) {
+    if (typeof publish !== "function" || types.isProxy(publish) || deferred(publish))
+      throw new AwError("tid_carrier_invalid_writer");
+    this.#publish = publish;
+  }
+
+  #write(marker) {
+    const result = this.#publish(marker);
+    if (result !== true) {
+      discardPromise(result);
+      throw new AwError("tid_carrier_publication_failed");
+    }
+  }
+
+  runToolSync(task, sessionId, sessionEpoch, fn) {
+    if (typeof fn !== "function" || types.isProxy(fn) ||
+        deferred(fn))
+      throw new AwError("tid_carrier_unsupported_tool");
+    if (this.#failed) throw new AwError("tid_carrier_publication_failed");
+    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
+    const marker = Object.freeze({ instanceId, sessionId, sessionEpoch });
+    const previous = this.#current;
+    this.#write(marker);
+    this.#current = marker;
+    let result;
+    try {
+      result = fn();
+    } finally {
+      this.#current = previous;
+      try {
+        this.#write(previous);
+      } catch (error) {
+        this.#failed = true;
+        discardPromise(result);
+        throw error;
+      }
+    }
+    return eager(result);
   }
 }

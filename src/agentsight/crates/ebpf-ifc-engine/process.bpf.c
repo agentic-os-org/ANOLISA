@@ -17,6 +17,7 @@ const volatile unsigned int enforce_mode = 0;
 const volatile unsigned int policy_features = 0;
 
 #include "taint_engine.bpf.h"
+#include "pid_tree_membership.bpf.h"
 
 #ifndef EPERM
 #define EPERM 1
@@ -179,9 +180,12 @@ struct inode_guard_val {
 	__u32 rule_id;	/* lowered rule reported in the violation event */
 	__u32 _pad;
 };
+#ifndef ACTPLANE_PID_TREE_INODE_LIMIT
+#define ACTPLANE_PID_TREE_INODE_LIMIT 4096
+#endif
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
+	__uint(max_entries, ACTPLANE_PID_TREE_INODE_LIMIT);
 	__type(key, struct file_id);
 	__type(value, struct inode_guard_val);
 } te_inode_guard SEC(".maps");
@@ -204,6 +208,8 @@ struct {
 #define INODE_GUARD_WRITE   4
 #define INODE_GUARD_TREE    8
 #define INODE_GUARD_READ    16
+
+static __always_inline __u32 te_file_guard_domain(pid_t pid);
 
 /* Returns the guard entry when the inode is guarded for guard_flag in the
  * caller's domain, NULL otherwise. */
@@ -238,8 +244,8 @@ static __always_inline const struct inode_guard_val *te_inode_guarded(
 		return NULL;
 	/* Verify the guard belongs to the caller's domain so bindings
 	 * from different agents do not cross-block each other. */
-	__u32 *domain = bpf_map_lookup_elem(&cap_task, &pid);
-	return domain && *domain == val->domain_id ? val : NULL;
+	__u32 domain = te_file_guard_domain(pid);
+	return domain && domain == val->domain_id ? val : NULL;
 }
 
 /* Mount- and domain-scoped path identity shared by every structured policy map.
@@ -641,12 +647,22 @@ static __always_inline void te_policy_classify(const struct path *dir,
 	}
 }
 
+static __always_inline __u32 te_file_guard_domain(pid_t pid)
+{
+#ifdef ACTPLANE_PID_TREE_ALLOC_PROBE
+	__u32 active = pid_tree_active_domain();
+	if (active && bpf_map_lookup_elem(&te_policy_domains, &active))
+		return active;
+#endif
+	return cap_domain_for_pid(pid);
+}
+
 static __always_inline const struct te_policy_domain_val *te_policy_domain(pid_t pid)
 {
-	__u32 *domain_id = bpf_map_lookup_elem(&cap_task, &pid);
+	__u32 domain_id = te_file_guard_domain(pid);
 	if (!domain_id)
 		return NULL;
-	return bpf_map_lookup_elem(&te_policy_domains, domain_id);
+	return bpf_map_lookup_elem(&te_policy_domains, &domain_id);
 }
 
 static __always_inline bool te_policy_denied(
@@ -2593,6 +2609,23 @@ static __always_inline void te_inode_guard_violation(
 
 #include "file_read_guard.bpf.h"
 
+#ifdef ACTPLANE_PID_TREE_ALLOC_PROBE
+static __always_inline int te_guard_pid_tree_exact_write(const void *object,
+	__u32 kind, struct dentry *dentry)
+{
+	pid_t pid = bpf_get_current_pid_tgid() >> 32;
+	const struct inode_guard_val *guard;
+
+	if (!enforce_mode || !object)
+		return 0;
+	guard = te_inode_guarded(object, NULL, kind, INODE_GUARD_WRITE, pid);
+	if (!guard)
+		return 0;
+	te_inode_guard_violation(pid, dentry, guard, TE_EVENT_OP_ORDINARY_WRITE);
+	return -EPERM;
+}
+#endif
+
 static __always_inline int te_handle_file_permission(struct file *file,
 						     __u32 access, __u32 mode)
 {
@@ -2973,9 +3006,12 @@ static __always_inline int te_policy_handle_file_permission(struct file *file, i
 {
 	if (!enforce_mode || !(mask & MAY_WRITE) || !file)
 		return 0;
+#ifdef ACTPLANE_PID_TREE_ALLOC_PROBE
+	int rc = te_guard_pid_tree_exact_write(file, TE_REF_FILE, BPF_CORE_READ(file, f_path.dentry));
+	if (rc)
+		return rc;
+#endif
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	if (!te_pid_active(pid))
-		return 0;
 	const struct te_policy_domain_val *domain = te_policy_domain(pid);
 	if (!domain || !domain->ordinary_write_mask)
 		return 0;
@@ -3011,9 +3047,12 @@ static __always_inline int te_policy_handle_path_permission(const struct path *p
 {
 	if (!enforce_mode || !(mask & MAY_WRITE) || !path)
 		return 0;
+#ifdef ACTPLANE_PID_TREE_ALLOC_PROBE
+	int rc = te_guard_pid_tree_exact_write(path, TE_REF_PATH, BPF_CORE_READ(path, dentry));
+	if (rc)
+		return rc;
+#endif
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	if (!te_pid_active(pid))
-		return 0;
 	const struct te_policy_domain_val *domain = te_policy_domain(pid);
 	if (!domain || !domain->ordinary_write_mask)
 		return 0;
@@ -3051,6 +3090,14 @@ SEC("lsm/file_open")
 int BPF_PROG(enforce_file_open, struct file *file)
 {
 	unsigned int flags = BPF_CORE_READ(file, f_flags);
+#ifdef ACTPLANE_PID_TREE_ALLOC_PROBE
+	if (!(flags & 010000000) && (te_access_from_open_flags(flags) & TE_ACCESS_WRITE)) {
+		int rc = te_guard_pid_tree_exact_write(file, TE_REF_FILE,
+			BPF_CORE_READ(file, f_path.dentry));
+		if (rc)
+			return rc;
+	}
+#endif
 	/* O_PATH holds identity only and cannot read file contents. */
 	if (!(flags & 010000000) && (flags & O_ACCMODE) != O_WRONLY) {
 		int rc = te_deny_file_read(file);
@@ -3160,7 +3207,7 @@ int BPF_PROG(enforce_path_unlink, const struct path *dir, struct dentry *dentry,
 	/* Inode guard fast path: O(1) hash lookup, no bpf_d_path needed */
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
 	const struct inode_guard_val *guard = NULL;
-	if (enforce_mode && te_pid_active(pid))
+	if (enforce_mode)
 		guard = te_inode_guarded(dir, dentry, TE_REF_PATH_DENTRY,
 					 INODE_GUARD_UNLINK, pid);
 	if (guard) {
@@ -3194,7 +3241,7 @@ int BPF_PROG(enforce_path_rmdir, const struct path *dir, struct dentry *dentry, 
 		return ret;
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
 	const struct inode_guard_val *guard = NULL;
-	if (enforce_mode && te_pid_active(pid))
+	if (enforce_mode)
 		guard = te_inode_guarded(dir, dentry, TE_REF_PATH_DENTRY, INODE_GUARD_UNLINK, pid);
 	if (guard) {
 		te_inode_guard_violation(pid, dentry, guard, TE_EVENT_OP_RMDIR);
@@ -3233,9 +3280,12 @@ int guard_rename_enter(struct trace_event_raw_sys_enter *ctx)
 {
 	__u64 tid = bpf_get_current_pid_tgid();
 	bpf_map_delete_elem(&te_rename_context, &tid);
-	pid_t pid = tid >> 32;
-	if (!enforce_mode || !te_pid_active(pid))
+	if (!enforce_mode)
 		return 0;
+#ifndef ACTPLANE_PID_TREE_ALLOC_PROBE
+	if (!te_pid_active(tid >> 32))
+		return 0;
+#endif
 	struct te_rename_context value = { .entered_ns = bpf_ktime_get_ns() };
 #if defined(__TARGET_ARCH_x86)
 	/* Native x86-64 only; compat/x32 numbers deliberately fail closed. */
@@ -3277,7 +3327,7 @@ static __always_inline int te_guard_rename(const struct path *old_dir,
 {
 	/* Inode guard fast path for both rename endpoints. */
 	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	if (enforce_mode && te_pid_active(pid)) {
+	if (enforce_mode && te_file_guard_domain(pid)) {
 		const struct inode_guard_val *guard = te_inode_guarded(old_dir, old_dentry,
 			TE_REF_PATH_DENTRY, INODE_GUARD_RENAME, pid);
 		if (guard) {
@@ -3413,7 +3463,7 @@ static __always_inline int te_protect_control_pid(struct task_struct *target)
 	pid_t caller = bpf_get_current_pid_tgid() >> 32;
 	pid_t target_tgid;
 
-	if (!te_pid_active(caller))
+	if (!te_file_guard_domain(caller))
 		return 0;
 	if (!target)
 		return 0;
@@ -3453,7 +3503,7 @@ int BPF_PROG(enforce_bpf_syscall, int cmd, union bpf_attr *attr,
 	(void)attr;
 	(void)size;
 	(void)privileged;
-	if (!te_pid_active(caller))
+	if (!te_file_guard_domain(caller))
 		return 0;
 
 	/* Runtime clients may need to open pinned maps while already managed.

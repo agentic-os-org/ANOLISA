@@ -306,6 +306,16 @@ Function Calling entries may be OpenAI `{"function": {...}}` wrappers, Gemini
 `{name, description, parameters}` declarations. Do not pass `--batch` for this
 shape; non-function tools and fields outside `tools` are preserved.
 
+If any number cannot retain its exact value during schema parsing (for example,
+`18446744073709551617`, `1.234567890123456789`, or `1e-400`), the CLI only removes
+formatting whitespace when that saves tokens. Every number and string literal,
+description, and batch item is retained. This also applies with `--no-stash` and
+in dry-run mode: no descriptions are stashed, and actual or predicted savings
+reflect only lossless compaction. Numeric text inside strings does not trigger
+this check. The Rust/Python `compress_schema` raw-string API returns the complete
+original bytes as `passthrough` without predicting savings. Neither entry can
+recover precision already lost before the caller supplies JSON.
+
 ```bash
 tokenless compress-schema -f request.json
 ```
@@ -333,6 +343,10 @@ Default processing rules:
 | Remove fenced and inline code, then collapse whitespace in descriptions | yes |
 | Maximum recursion depth | 32 |
 
+After normalization, descriptions at or below their character limit are kept
+without truncation or Stash writes. Longer descriptions are truncated so the
+emitted text, including any recovery instruction, fits within the limit.
+
 Example:
 
 ```bash
@@ -348,7 +362,7 @@ Compress a JSON response:
 tokenless compress-response -f response.json
 ```
 
-JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
+JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. A JSON response with repeated member names in any object passes through byte for byte. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -416,7 +430,7 @@ tokenless decompress-toon --file payload.toon
 `-f` is the short form of `--file`. Without it, the input is read from standard
 input, which is what the examples above use.
 
-`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
+`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, has repeated member names in an object, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
 
 ## `retrieve`
 
@@ -593,6 +607,8 @@ tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
 A missing session ID fails with a non-zero exit instead of a 0% comparison, matching `stats diff --session`. `stats summary --limit` must be a positive integer; `--limit 0` is rejected at parse time, matching `stats diff --limit`.
+
+If either session contains an unreadable record within the selected window, the command exits with a query error and prints no comparison. `--limit` selects the newest records in each session before decoding. Older records outside that window do not affect the comparison.
 
 The percentage fields in `stats summary --json` (`chars_saved_percent`, `tokens_saved_percent`) and in `--compare --json` (`saved_percent`) are all computed as a saved amount divided by the original, uncompressed amount; the summary and compare fields clamp the saved amount to zero while `stats diff --json` keeps negative values. See [Measuring savings → Saving-rate field definitions](measuring-savings.md#saving-rate-field-definitions).
 

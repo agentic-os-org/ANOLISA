@@ -29,7 +29,9 @@
       "lsp",
       "NotebookRead",
       "notebook_read",
-      "notebookread"
+      "notebookread",
+      "Write",
+      "Edit"
     ]
   },
 
@@ -50,7 +52,8 @@
       "run_in_terminal",
       "get_terminal_output",
       "execute_command",
-      "process"
+      "process",
+      "run_command"
     ],
     "thresholds": {
       "truncate_strings_at": 65536,
@@ -61,7 +64,7 @@
 
   "layer_3_api": {
     "_description": "Layer 3: Zero-truncation for API/structured tools (default for tools not in layer_1 or layer_2)",
-    "_tool_ready_categories": ["WebFetch", "Write"],
+    "_tool_ready_categories": ["WebFetch"],
     "_rationale": "API responses and structured data should not be truncated; tools in this layer are implicit — any tool not in layer_1_skip or layer_2_shell falls here",
     "thresholds": {
       "truncate_strings_at": 1048576,

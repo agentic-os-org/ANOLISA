@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -27,6 +28,7 @@ from swe_runner.agents.cosh.adapter import STEP_LIMIT_EXIT_CODE, CoshAdapter
 from swe_runner.agents.lifecycle import PreparedAgentRun
 from swe_runner.common.commands import CommandResult
 from swe_runner.common.models import AgentConfig, AgentResult, Settings, SWEInstance
+from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
 
 
 @pytest.fixture
@@ -78,6 +80,7 @@ def test_cosh_adapter_run_success(mock_run: MagicMock, agent: CoshAdapter) -> No
 
     assert isinstance(result, AgentResult)
     assert result.success is True
+    assert result.error is None
     assert "done output" in result.raw_output
     assert result.patch is None
     assert result.duration_seconds >= 0
@@ -142,6 +145,23 @@ def test_cosh_adapter_step_limit(mock_run: MagicMock, agent: CoshAdapter) -> Non
         agent.run(make_prepared())
 
 
+@patch("swe_runner.agents.cosh.adapter.run_command")
+def test_cosh_adapter_zero_exit_with_stderr_warnings_keeps_error_none(
+    mock_run: MagicMock, agent: CoshAdapter
+) -> None:
+    mock_run.return_value = CommandResult(
+        args=("cosh",),
+        stdout="done\n",
+        stderr="warning: deprecated option\n",
+        returncode=0,
+    )
+
+    result = agent.run(make_prepared())
+
+    assert result.success is True
+    assert result.error is None
+
+
 # -- Non-zero exit code --
 
 
@@ -153,8 +173,61 @@ def test_cosh_adapter_nonzero_exit(mock_run: MagicMock, agent: CoshAdapter) -> N
 
     assert isinstance(result, AgentResult)
     assert result.success is False
+    assert result.error == "cosh exited with return code 1: error msg"
     assert "some output" in result.raw_output
     assert "error msg" in result.raw_output
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "returncode", "expected_error"),
+    [
+        ("Error: auth failed\n", "   \n", 2, "cosh exited with return code 2: Error: auth failed"),
+        ("", "", 137, "cosh exited with return code 137"),
+        (" \t\n ", "\n", -9, "cosh exited with return code -9"),
+    ],
+)
+@patch("swe_runner.agents.cosh.adapter.run_command")
+def test_cosh_adapter_nonzero_exit_error_fallbacks(
+    mock_run: MagicMock,
+    agent: CoshAdapter,
+    stdout: str,
+    stderr: str,
+    returncode: int,
+    expected_error: str,
+) -> None:
+    mock_run.return_value = CommandResult(args=("cosh",), stdout=stdout, stderr=stderr, returncode=returncode)
+
+    result = agent.run(make_prepared())
+
+    assert result.success is False
+    assert result.error == expected_error
+
+
+def test_cosh_adapter_nonzero_exit_error_persists_in_result_summary(tmp_path: Path) -> None:
+    prepared = make_prepared()
+    output_dir = tmp_path / "run-out"
+    adapter = CoshAdapter()
+
+    with (
+        patch.object(adapter, "prepare", return_value=prepared),
+        patch(
+            "swe_runner.agents.cosh.adapter.run_command",
+            return_value=CommandResult(
+                args=("cosh",),
+                stdout="working...\n",
+                stderr="Error: invalid API key\n",
+                returncode=1,
+            ),
+        ),
+        patch("swe_runner.run.execution.finalization.patches.extract_patch", return_value=None),
+    ):
+        outcome = InstanceRunLifecycle(adapter, prepared.settings, output_dir).run(prepared.instance)
+
+    assert outcome.success is False
+    assert outcome.agent_result.error == "cosh exited with return code 1: Error: invalid API key"
+    saved = json.loads((output_dir / "results" / f"{prepared.instance.instance_id}.json").read_text(encoding="utf-8"))
+    assert saved["success"] is False
+    assert saved["error"] == "cosh exited with return code 1: Error: invalid API key"
 
 
 # -- Registry --

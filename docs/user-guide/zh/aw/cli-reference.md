@@ -8,7 +8,7 @@
 ## 语法与帮助
 
 - 大写占位符（`FILE`、`DIR`、`TARGET`）须替换为实际值；`ABS_FILE`、`ABS_DIR`、`ABS_PATH` 要求绝对路径。
-- 选项必须写在对应子命令之后，AW 不提供全局 `--config` 或 `--json`。除可重复的 `--template-var` 和位置参数外，每个选项只提供一次。
+- 选项必须写在对应子命令之后，AW 不提供全局 `--config` 或 `--json`。`--template-var`、`aw plan` 的 `--source` 和位置参数可重复使用。其他选项只提供一次。
 - 公开命令均支持 `-h` / `--help`，根命令支持 `-V` / `--version`；帮助或版本标志只能出现一次且放在末尾，不会加载配置或启动服务。
 - `--agent TARGET` 选择 `spec.agents` 下的目标名（如 `qoder`），不会安装该 Agent。AW 不展开 YAML 内的 Shell 变量；向命令传参时请由 Shell 先展开。
 
@@ -29,6 +29,7 @@ aw config init --help
 | `aw connect` | 注册持久原生 Hook，或挂接受支持的原生/SDK 应用 |
 | `aw disconnect` | 断开运行中原生/SDK 应用连接，保留进程 |
 | `aw config init` | 离线生成配置（`aw/v1alpha1` 或 `--short` `aw/v1alpha2`） |
+| `aw config profile` | 为一个工具函数生成自定义 SDK Profile |
 | `aw config descriptor` | 编译绑定配置的 SDK 部署提示（`aw-deployment/v1alpha1`） |
 | `aw config show` | 以 JSON 打印完整或筛选后的配置 |
 | `aw config validate` | 校验配置，可选 `--against` 检查策略更新范围 |
@@ -53,6 +54,7 @@ aw config init --help
 | `aw commands` | 枚举公开命令及可选机器可读元数据 |
 | `aw completion` | 打印 Shell 补全脚本 |
 | `aw instance setup` | 在指定私有目录安装启动组件 |
+| `aw instance exec` | 在同一进程中用配置指定的 SDK 应用替换 AW |
 | `aw instance prepare` | 准备调用方应用的原生工厂与实例登记 |
 | `aw instance release` | 释放 owner 的登记与临时资产 |
 | `aw instance list` | 发现已安装协作式 SDK 监听的应用 |
@@ -138,11 +140,11 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | `--openclaw ABS_FILE` | 未提供 `--qoder` 时必填 | 可读的 OpenClaw 入口脚本（需 `--node`） |
 | `--provider none\|command` | 默认 `none` | 空策略或布尔命令规则；与 `--template` 互斥 |
 | `--template ABS_FILE` | 可选 | 显式 Provider/发行模板 |
-| `--short` | 默认关闭 | 生成 `aw/v1alpha2` 短策略及同目录 `aw.deployment.json`（命令规则保持 `v1alpha1`） |
+| `--short` | 默认关闭 | 生成 `aw/v1alpha2` 短策略及同目录的 `<config-stem>.deployment.json` 文件。AW 使用部署绑定验证短策略时，将命令规则展开为 `aw/v1alpha1`。 |
 | `--template-var NAME=VALUE` | 配合 `--template` 可重复 | 字面模板替换（`NAME` 为 1–128 位 ASCII 大写字母/数字/`_`，`PREFIX` 与 `STATE` 为保留变量） |
 | `--check ABS_PROGRAM` | `--provider command` 必填 | 布尔规则可执行文件 |
 | `--effect block\|observe` | `--provider command` 必填 | `--check` 返回 `true` 时的动作 |
-| `--reason-code CODE` | `--provider command` 必填 | 1–128 位 ASCII 字母/数字/`_`/`.`/`-` |
+| `--reason-code CODE` | `--provider command` 必填 | 使用 1–128 个 ASCII 字母、数字、`_`、`.` 或 `-`，顺序不限。例如，两种格式都接受 `--reason-code=-x`。 |
 | `-- CHECK_ARGS...` | `--provider command` 可选 | 传给 `--check` 的字面参数 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
@@ -165,6 +167,38 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 - `policy update scope valid; runtime activation is not checked` 表示 `--against` 策略更新范围校验通过。
 
 校验失败时，命令退出码为 `1`。配置有误时，`--json` 报告 `invalid_configuration`。脚本用法见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)。
+
+### `aw config profile`
+
+在应用环境中生成 `aw-instrumentation-profile/v1alpha1` 文件。
+先安装匹配的 AW SDK 和目标包。仅使用可信代码。
+探针会导入模块并执行初始化代码。探针不调用工具，也不安装 Hook。
+Node.js 探针会清除 `NODE_OPTIONS`。如果 CommonJS 包支持 `import`，请使用可写的具名导出。
+如果 `import` 和 `require()` 加载不同的文件，两个文件都必须导出可写的目标函数，且函数指纹必须一致。
+
+下例假定应用使用的 `app-tools` 包导出了同步函数 `run(input)`。
+在应用目录中执行下列命令。输出路径须指向新文件。
+
+```sh
+aw config profile --runtime js --module app-tools --target run --output tools.json
+sha256sum tools.json
+```
+
+AW 创建权限为 `0600` 的文件，记录包版本和函数指纹。
+将文件的绝对路径和命令输出的文件摘要填入 [`sdk.profile_files`](configuration.md#固定应用工具函数)。
+升级后生成新文件并更新这两项。保留原文件和摘要以便回滚。
+
+| 选项 | 用法 |
+| --- | --- |
+| `--runtime`、`--module`、`--target` | 必填。依次指定 `python` 或 `js`、导入名或 npm 模块标识、以点分隔的函数或导出路径。 |
+| `--package` | 如果 Python 发行包名与顶层导入名不同，指定发行包名。 |
+| `--id` | 设置唯一的 Profile ID。默认使用目标路径。 |
+| `--call` | 选择 `sync`（默认）、`async`、`sync_iter` 或 `async_iter`。 |
+| `--event` | `tool.before`（默认）支持观察和阻断，`tool.after` 支持观察 JSON 结果。重复指定可同时启用两者。 |
+| `--tool-name`、`--tool-name-from` | 指定固定名称或从字段路径读取文本。默认使用目标路径的最后一段。 |
+| `--input-from` | 从字段路径读取 JSON 输入。默认为 `arg.0`。对于 `run(name, input)`，使用 `--tool-name-from arg.0 --input-from arg.1`。 |
+| `--resolve-from`、`--interpreter` | 指定应用目录或入口文件及解释器。默认使用当前目录和 `PATH` 中的 `python3` 或 `node`。 |
+| `--output` | 原子创建新文件。省略此选项时，将格式化的 JSON 写入标准输出。 |
 
 ### `aw config descriptor`
 
@@ -191,6 +225,22 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 
 不加筛选时输出完整 JSON 配置（短策略输出展开后的 `aw/v1alpha1`）。输出含 Provider 私有值，分享前请先检查。
 所有加载短策略的运行与查询命令（`run`、`plan`、`connect`、`instance setup`、`instance prepare`、`update`、`service`、`inspect`、`config descriptor`）均支持 `--binding FILE`（默认同目录 `.deployment.json`）。
+
+### `aw plan`
+
+在启动 Agent 前检查 Hook 静态覆盖情况。每个候选来源用一个 `--source FILE`
+传入 `SourceCapability` JSON 文件。使用短策略时，可以通过 `--binding FILE`
+指定部署绑定。
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+默认生成计划后退出码为 0。加上 `--require-complete` 后，若
+`hook_plan.coverage.gaps` 非空，或任一已覆盖的 Hook 存在跳过的可选步骤
+`unavailable_optional_steps`，AW 仍输出原有 JSON，退出码为 1。
+两种模式下，缺少必需 Hook 均报错。规划过程不会启动 Agent 或 Provider，
+`source_readiness` 保持为 `unknown`。
 
 ### 配置编辑命令
 
@@ -220,7 +270,10 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 
 ### `aw service status` 与 `aw service stop`
 
-在 `--config FILE` 与 `--socket ABS_PATH` 中二选一。两者均不启动服务且返回 JSON。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
+用 `--config FILE` 定位服务。使用短策略时，可加上 `--binding FILE` 指定部署绑定。仅指定 `--binding` 时，AW 读取当前目录的 `aw.yaml`。如果使用完整配置，或绑定指定的服务与已记录的连接不一致，AW 会拒绝该绑定。
+直接使用 socket 时，单独指定 `--socket ABS_PATH`，不同时传入 `--config` 或 `--binding`。
+
+两条命令均返回 JSON，且不会启动服务。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
 
 ### `aw update`
 
@@ -302,9 +355,44 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 
 隐藏内部命令（`aw hook`、`aw bridge`、`aw scope`）仅由 Adapter 配合同版本私有 binding 调用，不出现在 `aw commands` 与补全中。切勿手工拼接调用或跨 worker 复制 binding；应用集成请使用 [Agent 指南](../../../developer-guide/zh/aw/native-agents.md)中的托管工厂。
 
+## `aw instance exec`
+
+```text
+aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
+```
+
+选择已配置插桩 Profile 的 SDK 目标。默认配置文件为 `./aw.yaml`。
+使用 Python Profile 时，请在 `argv` 中指定 `python`、`python3` 或带版本号的解释器（如 `python3.12`）。
+可以指定解释器路径，也可以在解释器前加 `env`，例如 `[/usr/bin/env, python3, app.py]`。
+AW 会拒绝其他启动器、`env` 选项和变量赋值。
+预加载模块通过 `PYTHONPATH` 加载 `sitecustomize.py`。AW 会拒绝解释器选项 `-I`、`-E` 和 `-S`。
+这些值出现在脚本、模块或命令之后时，AW 会将它们原样传给应用。
+使用 `aw/v1alpha2` 短策略时，可用 `--binding` 指定部署绑定文件。
+每次启动时，指定一个归当前用户所有、权限为 `0700` 的新目录。
+目录不存在时，AW 会创建它。应用退出后，手动删除该目录及其中的文件。
+
+应用替换 AW，保留原 PID 和当前工作目录。
+AW 将 `--` 后的参数原样追加到配置中的 `argv`。
+SDK 预加载模块直接连接服务。启动器不会驻留，也不会检查就绪回执或 `.closed` 清理回执。
+
+请在同一 PID 命名空间内，以同一用户身份运行服务和应用。
+要按需启动 `on_demand` 服务，请让 init 进程作为 PID 1 回收孤儿进程，并在它之下运行 `aw instance exec`。
+当 `aw instance exec` 作为 PID 1 运行时，该命名空间内没有能回收孤儿进程的祖先进程，因此 AW 无法使用服务。
+当 `aw instance exec` 是子进程回收器（`PR_SET_CHILD_SUBREAPER`）时，只能复用其进程子树之外的服务。
+此时，无论使用 `on_demand` 还是 `external` 模式，都请用 `aw service serve` 单独启动配置匹配的服务。
+AW 会拒绝直接子进程和间接后代进程。
+当 AW 无法使用服务时，强制策略（`required`）会在 `exec` 前终止启动。
+如果策略允许 `native_fallback`，应用会跳过 Profile 预加载，按原生方式启动。
+
 ## `aw instance setup`、`prepare` 与 `release`
 
 一次接入后保留应用原生启动方式（`setup` 用于 Qoder TUI/print、OpenClaw Gateway、Hermes 本机 chat 与 QwenPaw App；`prepare`/`release` 用于 SDK 应用启停）。未准备的运行中进程须完成准备并重启后才能报告 Ready。
+
+为 Qoder 执行 `setup` 或 `setup --remove` 前，停止 Qoder 和其他写入 `$HOME/.qoder/settings.json` 的程序。
+关闭该文件的所有可写句柄。命令结束后，按路径重新打开当前文件。在线挂接、探测和解除挂接无需停机。
+
+目录锁只协调同一启动目录下的 AW 安装与移除操作。清理时，AW 会保护正式路径上的替换描述符。
+其他程序不得修改或替换 AW 的内部临时文件。AW 可能漏检并发写入。如果程序替换临时文件或通过旧句柄写入，AW 无法保证恢复全部修改。
 
 | 选项 | 命令 | 含义 |
 | --- | --- | --- |
@@ -317,6 +405,7 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 | `--binding FILE` | `release` | `prepare` 返回的精确私有 binding |
 
 - `setup` 输出含 `environment` 与新建 `files` 的 JSON，拒绝覆盖已有文件，保留 Python `sitecustomize`，不影响运行中进程；应用返回的环境变量并重启目标进程。
+- 发布 Qoder 设置前检测到冲突时，AW 拒绝发布。交换后，如果目录同步失败、无法安全读取旧文件或旧文件内容有变化，AW 会保留旧文件并报告路径。此时保持 Qoder 停止运行，按[恢复步骤](../../../developer-guide/zh/aw/agents/qoder.md#处理安装或移除错误)处理。
 - `prepare` 须由应用 owner 直接作为子进程启动（不经 Shell）；返回 JSON（`instance_id`、`environment`、`binding`、`command`、`state: pending_ready`）。设置环境并进入文档规定的工厂后，由原生确认建立 Ready。
 - 任务与清理完成后，直接调用 `aw instance release --binding FILE` 清理暂存目录，不影响兄弟实例或 daemon。详见[独立实例接入](../../../developer-guide/zh/aw/deployment/independent-instances.md)。
 

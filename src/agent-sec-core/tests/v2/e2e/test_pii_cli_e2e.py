@@ -10,17 +10,19 @@ from pathlib import Path
 
 import pytest
 
+CARD_CORPUS = json.loads(
+    (
+        Path(__file__).resolve().parents[3]
+        / "v2/crates/asc-capability-pii-scan/tests/fixtures/credit_cards.json"
+    ).read_text()
+)
+
 
 @pytest.mark.parametrize(
     "case",
     [
         case
-        for case in json.loads(
-            (
-                Path(__file__).resolve().parents[3]
-                / "v2/crates/asc-capability-pii-scan/tests/fixtures/credit_cards.json"
-            ).read_text()
-        )["cases"]
+        for case in CARD_CORPUS["cases"] + CARD_CORPUS["v2_cases"]
         if case["id"]
         in {
             "openclaw-B-tool-output",
@@ -28,6 +30,15 @@ import pytest
             "run-directory",
             "clean-text",
             "synthetic-card",
+            "adjacent-phone-space",
+            "adjacent-phone-hyphen-card",
+            "adjacent-order-id",
+            "adjacent-phone-trailing-hyphen",
+            "adjacent-space-grouped-phone",
+            "adjacent-space-grouped-order-id",
+            "adjacent-space-grouped-label",
+            "adjacent-space-grouped-reverse",
+            "prefix-label-number-adjacent-card",
         }
     ],
     ids=lambda case: case["id"],
@@ -97,7 +108,7 @@ def test_alibaba_cloud_assignment_keeps_full_mask_and_audit_metadata(
         input_text=f'{prefix}{key}"',
     )
     assert report["verdict"] == "deny"
-    assert report["summary"]["scanner_version"] == "2.2.0"
+    assert report["summary"]["scanner_version"] == "2.2.2"
     assert report["summary"]["total"] == 1
     assert report["redacted_text"] == f'{prefix}[REDACTED_API_KEY]"'
     [finding] = report["findings"]
@@ -138,7 +149,7 @@ def test_cjk_adjacent_key_is_redacted_in_all_input_channels(
             input_text=stdin,
         )
         assert report["verdict"] == "deny"
-        assert report["summary"]["scanner_version"] == "2.2.0"
+        assert report["summary"]["scanner_version"] == "2.2.2"
         assert report["summary"]["coverage"] == {"status": "complete", "reasons": []}
         [finding] = report["findings"]
         assert finding["type"] == "api_key"
@@ -166,7 +177,7 @@ def test_negative_context_words_and_sanitized_audit(
         "--raw-evidence",
         "--redact-output",
     )
-    assert report["summary"]["scanner_version"] == "2.2.0"
+    assert report["summary"]["scanner_version"] == "2.2.2"
     if confidence is None:
         assert report["findings"] == []
         assert report["verdict"] == "pass"
@@ -222,7 +233,7 @@ def test_input_modes_unicode_redaction_and_one_event_per_scan(
         }
         assert report["ok"] and report["verdict"] == "deny"
         assert report["summary"]["source"] == source
-        assert report["summary"]["scanner_version"] == "2.2.0"
+        assert report["summary"]["scanner_version"] == "2.2.2"
         assert report["summary"]["coverage"] == {"status": "complete", "reasons": []}
         assert not report["summary"].get("findings_truncated", False)
         assert not report["summary"].get("redacted_text_omitted", False)
@@ -242,7 +253,7 @@ def test_input_modes_unicode_redaction_and_one_event_per_scan(
     for event in events:
         assert event["result"] == "succeeded"
         assert event["details"]["request"]["text_length"] == len(text)
-        assert event["details"]["result"]["summary"]["scanner_version"] == "2.2.0"
+        assert event["details"]["result"]["summary"]["scanner_version"] == "2.2.2"
         assert event["details"]["result"]["summary"]["source"] == source
     audit = json.dumps(events)
     for forbidden in [
@@ -272,6 +283,38 @@ def test_empty_warning_low_confidence_and_text_output(pii_daemon):
     )
     assert text.returncode == 0 and "Verdict: warn" in text.stdout
     assert "Redacted text:" in text.stdout and "alice@company.cn" not in text.stdout
+
+
+def test_text_output_surfaces_max_bytes_input_truncation(pii_daemon):
+    complete = pii_daemon.cli(
+        "scan-pii",
+        "--text",
+        "alice@company.cn",
+        "--format",
+        "text",
+        "--source",
+        "manual",
+        "--redact-output",
+    )
+    truncated = pii_daemon.cli(
+        "scan-pii",
+        "--text",
+        "alice@company.cnXYZ",
+        "--max-bytes",
+        "16",
+        "--format",
+        "text",
+        "--source",
+        "manual",
+        "--redact-output",
+    )
+    assert complete.returncode == 0 and truncated.returncode == 0
+    assert complete.stderr == truncated.stderr == ""
+    assert "Truncated:" not in complete.stdout
+    assert "Coverage:" not in complete.stdout
+    assert complete.stdout != truncated.stdout
+    assert "Truncated: true" in truncated.stdout
+    assert "Coverage: partial (input_truncated)" in truncated.stdout
 
 
 def test_dense_report_retains_complete_verdict_and_one_terminal_event(
@@ -489,7 +532,7 @@ def test_trace_usage_and_absent_daemon_fail_without_fallback(
     [
         ({}, "invalid_request"),
         ({"text": 3}, "invalid_request"),
-        ({"text": "", "source": "other"}, "invalid_argument"),
+        ({"text": "", "source": None}, "invalid_request"),
         ({"text": "", "rawEvidence": "yes"}, "invalid_request"),
         ({"text": "", "maxBytes": 0}, "invalid_argument"),
         ({"text": "", "maxBytes": -1}, "invalid_request"),
@@ -529,6 +572,42 @@ def test_authorized_parameter_rejection_finalizes_once(
     assert event["trace_id"] == "rejected-trace"
     assert event["session_id"] == "rejected-session"
     assert "UNTRUSTED_VALUE" not in json.dumps(event)
+
+
+def test_null_text_and_unknown_source_normalize(pii_daemon, pii_environment):
+    response = _rpc(pii_daemon, {"method": "action.pii_scan", "params": {"text": None}})
+    result = response["result"]
+    assert result["ok"] is True and result["verdict"] == "pass"
+    assert result["summary"]["source"] == "unknown"
+    assert result["summary"]["bytes_scanned"] == 0
+    assert result["findings"] == []
+    unknown = _rpc(
+        pii_daemon,
+        {
+            "method": "action.pii_scan",
+            "params": {"text": "hello", "source": "other"},
+        },
+    )["result"]
+    assert unknown["ok"] is True and unknown["verdict"] == "pass"
+    assert unknown["summary"]["source"] == "unknown"
+    assert "other" not in json.dumps(unknown)
+    known = _rpc(
+        pii_daemon,
+        {
+            "method": "action.pii_scan",
+            "params": {"text": "hello", "source": "manual"},
+        },
+    )["result"]
+    assert known["ok"] is True and known["verdict"] == "pass"
+    assert known["summary"]["source"] == "manual"
+    events = _events(pii_environment)
+    assert len(events) == 3
+    assert [event["details"]["request"]["source"] for event in events] == [
+        "unknown",
+        "unknown",
+        "manual",
+    ]
+    assert all(event["result"] == "succeeded" for event in events)
 
 
 def test_envelope_and_method_rejections_are_outside_pii_finalization(

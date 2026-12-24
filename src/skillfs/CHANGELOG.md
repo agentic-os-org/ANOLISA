@@ -9,6 +9,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+### Upgrading from 0.7.0
+
+1. Correct unknown keys in `skillfs-views.toml`. Invalid or unreadable views
+   now stop the mount. Without a views file, all Skills stay in the default view.
+2. Use regular files for mount configuration, logs and PID files. SkillFS
+   rejects named pipes at startup. Set `--audit-queue-capacity` to at most
+   65536 events. Use `0` for the default of 1024.
+3. For file-based activation, use `.skill-meta/versions/<version>.snapshot`
+   as the snapshot target. Extra slashes or dot segments hide the Skill.
+4. Give the session report exporter write access to the output directory
+   so it can replace a completed report safely.
+
+### Fixed
+
+- If a foreground mount still runs five seconds after a shutdown signal,
+  it reports a failure. A new mount can recover a disconnected foreground mount.
+- Flat mounts reject Skill names that start with a dot on creation and
+  rename. In the Hermes layout, ordinary callers cannot look up the root
+  `.skill-meta` directory.
+- Notification counters update after SkillFS finishes processing reloads
+  and schedules any retries.
+- The sidecar passes all lines of `SKILLFS_EXTRA_ARGS` to the mount.
+  The mount probe recognizes paths with spaces and rejects missing values.
+- On managed package mounts, `skillfs explain --mountpoint DIR --skill NAME`
+  shows which package supplied the Skill at startup. Readers can finish
+  an open package document if its source becomes an external link.
+  New opens still fail.
+- Package validation reports recursive links and missing `SKILL.md` files
+  in empty Skill directories. `skillfs mount` and `skillfs explain` show why
+  SkillFS rejected a package even when a warning comes first.
+- `skillfs tools-stdio` resolves a relative `--data-dir` from the caller's
+  working directory before the server changes directories.
+- Command rewriting keeps npm for `npm run` and `npm test` with options or
+  `--`. Rewritten Python environment commands reuse existing environments
+  unless the caller specifies `--clear`.
+- Session exports reject output paths that point to input logs or
+  configuration files. A failed write preserves the previous report for
+  regular files with one link. Chat reports count fully read sessions,
+  list skipped files and exit with status 1 on read errors.
+
+## [0.7.0] - 2026-12-18
+
+### Upgrading from 0.6.1
+
+1. Update mount commands and configs to pass `--security` whenever using
+   `--decision-command`, keep source directories outside the mountpoint, and
+   use a separate mountpoint (not `--in-place`) for categorized sources with
+   decision commands.
+2. Check custom OS adapter rule files for conflicting mappings in either
+   direction; use one-way rules for non-canonical alternatives.
+3. If `RUST_LOG` is set in your environment, the CLI now applies it directly
+   (default remains `info`; `--verbose` selects `debug`).
+
+### Added
+
+- **Agent Plugins 1.0 support (experimental)**: validate plugin packages
+  offline (`skillfs validate --package`), mount read-only packages under
+  `/plugins/<id>` via `[[packages]]`, and project selected package Skills into
+  `/skills` with source attribution in `skillfs explain`.
+- **Shell access to plugin MCP tools (experimental)**: expose a trusted
+  package's stdio MCP server to shell agents with
+  `skillfs tools PACKAGE SERVER MOUNTPOINT --data-dir DIR` (requires optional
+  `mcpfs-fusefs`).
+- **Improved Skill usage reports**: count native OpenClaw `read` calls on
+  `skills/<name>/SKILL.md` in session reports, and break chat-report ties
+  deterministically by name.
+
+### Changed
+
+- **Stronger FUSE mount isolation**: enforce `nosuid`/`nodev` and owner-only
+  permission changes on mounts, preventing privilege escalation and cross-user
+  file tampering.
+- **Cleaner Hermes views**: hide secondary-only Skills and `.skill-meta` from
+  Hermes root listings while keeping direct access to known secondary paths
+  and reserving `skill-discover`.
+- **Stricter startup validation and logging**: require `--security` for
+  decision commands, reject mounts placed above their source directory,
+  validate OS adapter rules in both directions, and honor `RUST_LOG`.
+
+### Fixed
+
+- Serve approved activation snapshots accurately for categorized flat mounts
+  and `skill-discover`, and release managed mount locks promptly after client
+  exit.
+- Preserve `pip` inside shell command substitutions and multi-directory
+  `python -m venv` calls when `uv` is installed.
+- Handle large package scans in `skillfs explain --config` without exhausting
+  open-file limits, and keep existing empty directories if `ledger-init.py`
+  seeding fails.
+- Count Cosh `name`-keyed skill invocations separately from `list` actions in
+  chat usage reports (previously missed named invocations), use the configured
+  agent workspace when session headers omit `cwd`, and skip undecodable JSONL
+  lines instead of aborting.
+
 ## [0.6.1] - 2026-12-08
 
 ### Fixed

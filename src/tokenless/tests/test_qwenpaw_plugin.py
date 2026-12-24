@@ -566,6 +566,49 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.content, [_TextBlock(text="first"), _TextBlock(text="second")])
         self.assertEqual(self.middleware.post_tool_failures, 1)
 
+    async def test_recovery_after_invalid_arguments(self) -> None:
+        requests = []
+        pre_calls = []
+
+        async def pre(request):
+            pre_calls.append(request)
+            return core.PreToolResponse(
+                arguments=request.arguments,
+                action=core.PreToolAction.PASSTHROUGH,
+                output_optimization=core.OutputOptimization.NONE,
+            )
+
+        async def post(request):
+            requests.append(request)
+            return _post_response("small")
+
+        self.middleware.sdk.pre_tool = pre
+        self.middleware.sdk.post_tool = post
+        for index, (payload, state) in enumerate([
+            ("{'command':'echo hi'}", _ResultState.SUCCESS),
+            ("[]", _ResultState.SUCCESS),
+            ("[]", _ResultState.ERROR),
+            ('{"command":"echo hi"}', _ResultState.SUCCESS),
+        ]):
+            call = _Call(str(index), "execute_shell_command", payload)
+
+            forwarded = []
+
+            async def forward(_state=state, _seen=forwarded, **kwargs):
+                _seen.append(kwargs["tool_call"].input)
+                yield _ToolResponse([_TextBlock("big")], _state)
+
+            await _collect(self.middleware.on_acting(self.agent, {"tool_call": call}, forward))
+            if index < 3:
+                self.assertEqual(forwarded, [payload])
+                self.assertFalse(pre_calls)
+                self.assertIsNone(requests[-1].command)
+
+        self.assertEqual(
+            [r.capabilities.recovery.kind for r in requests],
+            ["none", "none", "none", "tool"],
+        )
+
     async def test_non_object_shell_arguments_fail_open(self) -> None:
         """Non-object args are forwarded untransformed instead of raising.
 
@@ -977,9 +1020,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         async def post_tool(request):
             seen.append(request)
             if request.exit_code == 127:
-                return _post_response(
-                    request.content, additional_context="ENV_DEPENDENCY_MISSING"
-                )
+                return _post_response(request.content)
             return _post_response("E1-summary")
 
         self.sdk.pre_tool = pre_tool
@@ -1032,10 +1073,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0].exit_code, 127)
         self.assertEqual(
             items_127[0].content,
-            [
-                _TextBlock(text=raw_127),
-                _TextBlock(text="ENV_DEPENDENCY_MISSING"),
-            ],
+            [_TextBlock(text=raw_127)],
         )
 
     async def test_shell_exit_zero_framing_unwraps_primary_stream_and_reattaches_stderr(

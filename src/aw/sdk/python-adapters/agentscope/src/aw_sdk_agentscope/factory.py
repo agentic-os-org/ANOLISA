@@ -356,6 +356,8 @@ async def approval_agent(
         endpoint=config["endpoint"],
         target=config["target"],
         availability="required",
+        # Registration waits for Provider discovery and configuration validation.
+        timeout_ms=5000,
         capabilities={
             **_PROFILE,
             "events": {e: ["observe", "block", "ask"] for e in _EVENTS},

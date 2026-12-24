@@ -19,7 +19,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
+import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,13 +37,65 @@ _PREDICTIONS_FILE = "preds.json"
 _RESULTS_DIR = "results"
 _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
+_run_metadata_lock = threading.Lock()
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
-    """Replace *path* with *payload* without leaving a truncated file behind."""
-    tmp_path = path.with_name(f"{path.name}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    """Replace *path* with *payload* without leaving a truncated or temp file behind."""
+    serialized = json.dumps(payload, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    previous_mode: int | None = None
+    with suppress(OSError):
+        previous_mode = stat.S_IMODE(path.stat().st_mode)
+    fd, raw_tmp = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    fd_closed = False
+    try:
+        tmp_path = Path(raw_tmp)
+        os.close(fd)
+        fd_closed = True
+        # Keep Path.write_text() so tests patching Path.write_text still intercept staging writes.
+        tmp_path.write_text(serialized, encoding="utf-8")
+        if previous_mode is not None:
+            os.chmod(tmp_path, previous_mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if not fd_closed:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            os.unlink(raw_tmp)
+        raise
+
+
+class ResultScanError(OSError):
+    """The resume scan could not establish which instances already ran."""
+
+
+def _result_files(root: Path) -> Iterator[Path]:
+    """Do not let a failed directory listing turn a saved case into a new one."""
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            try:
+                entries = os.scandir(directory)
+            except FileNotFoundError:
+                if directory == root:
+                    return  # First run, before the results directory exists.
+                raise
+            with entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif path.match("*.json"):
+                        yield path
+        except OSError as exc:
+            raise ResultScanError(f"Cannot scan saved results in {directory}: {exc}") from exc
 
 
 class RunOutputStore:
@@ -78,9 +134,7 @@ class RunOutputStore:
         except FileNotFoundError:
             return {}
         except ValueError as exc:
-            logger.warning(
-                "OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc
-            )
+            logger.warning("OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc)
             return {}
         if not isinstance(loaded, dict):
             logger.warning(
@@ -94,8 +148,9 @@ class RunOutputStore:
     def write_run_metadata(self, snapshot: RunMetadataSnapshot) -> Path:
         """Write batch-level run timing metadata for later trace export."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        payload = merge_run_metadata(self._load_existing_run_metadata(), snapshot.to_payload())
-        self.run_metadata_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with _run_metadata_lock:
+            payload = merge_run_metadata(self._load_existing_run_metadata(), snapshot.to_payload())
+            _write_json_atomic(self.run_metadata_path, payload)
         logger.info(
             "OUTPUT_WRITE_RUN_METADATA file=%s started_at_ns=%s ended_at_ns=%s instances=%s runs=%s",
             self.run_metadata_path,
@@ -111,7 +166,7 @@ class RunOutputStore:
         self.results_dir.mkdir(parents=True, exist_ok=True)
         summary = build_instance_result_summary(result)
         result_file = self.results_dir / f"{result.instance.instance_id}.json"
-        result_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        _write_json_atomic(result_file, summary)
 
         logger.info(
             "OUTPUT_WRITE_INSTANCE_RESULT instance=%s success=%s patch_produced=%s file=%s",
@@ -123,19 +178,20 @@ class RunOutputStore:
 
     def load_attempted_instance_ids(self, *, successful_only: bool = False) -> set[str]:
         """Load saved result IDs, optionally restricted to explicitly successful runs."""
-        if not self.results_dir.exists():
-            logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=0 output_dir=%s", self.output_dir)
-            return set()
-
         ids: set[str] = set()
-        for result_file in self.results_dir.glob("*.json"):
+        for result_file in _result_files(self.results_dir):
             try:
                 data = json.loads(result_file.read_text(encoding="utf-8"))
                 if successful_only and (not isinstance(data, dict) or data.get("success") is not True):
                     continue
                 instance_id = data.get("instance_id") if isinstance(data, dict) else None
-                if isinstance(instance_id, str) and instance_id:
-                    ids.add(instance_id)
+                if not isinstance(instance_id, str) or not instance_id:
+                    continue
+                # Namespaced IDs are written under their own subdirectories.
+                # Only count nested files at the exact path the writer uses.
+                if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
+                    continue
+                ids.add(instance_id)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 # UnicodeDecodeError keeps the read strict: a results/*.json
                 # file that is not valid UTF-8 is skipped (and left byte-for-
@@ -165,21 +221,19 @@ class RunOutputStore:
     def _remove_prediction(self, instance_id: str) -> None:
         """Remove an obsolete prediction when the latest saved attempt has none."""
         with _predictions_lock:
-            if not self.predictions_path.exists():
-                return
-            predictions = json.loads(self.predictions_path.read_text(encoding="utf-8"))
+            predictions = self._load_predictions()
             if instance_id not in predictions:
                 return
             del predictions[instance_id]
-            self.predictions_path.write_text(json.dumps(predictions, indent=2), encoding="utf-8")
+            _write_json_atomic(self.predictions_path, predictions)
         logger.info("OUTPUT_REMOVE_PREDICTION instance=%s preds_file=%s", instance_id, self.predictions_path)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
-        if not self.run_metadata_path.exists():
-            return None
         try:
             payload = load_run_metadata(self.run_metadata_path)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
             logger.warning("RUN_METADATA_LOAD_EXISTING_FAILED file=%s error=%s", self.run_metadata_path, exc)
             return None
         return payload

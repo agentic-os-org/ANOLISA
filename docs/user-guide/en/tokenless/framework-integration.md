@@ -96,15 +96,38 @@ skip obvious non-JSON skill files only to avoid an unnecessary subprocess.
 
 Native shell envelopes expose their dominant `stdout` or `stderr` text from 200 characters
 onward, so short logs reach the same domain compressors as plain text. Qoder's native Bash
-selects only string `stdout`, including short or empty values. If `stdout` is missing or is
-not a string, the original result is not replaced. `stderr` and other fields stay unchanged.
-Qoder's native Bash stdout and Claude Code keep object replacements. QwenWork forwards
-`exit_code` on shell results, composes any local `[stderr]`, `[stdout]`, and `[exit code: N]`
-into a single text string only when net benefit holds and no unrecognized metadata, interruption,
-or image is present, passes through non-replaceable envelopes untouched, and keeps object and array types for structured non-shell MCP results. Cosh-NG
-unwraps shell JSON carried in `llmContent` and serializes the updated envelope into its required
-string replacement; OpenCode keeps its string output contract and forwards integer `metadata.exit`
-as `exit_code`.
+selects string `stdout` (including short or empty values) and keeps an object replacement
+only when `kind` is absent or `"completed"`, `stderr` is empty, and no auxiliary or failure
+field (`returnCodeInterpretation`, `staleReadFileStateHint`, `persistedOutput`,
+`persistedOutputPath`, `persistedOutputSize`, `backgroundTaskId`, `errorMessage`,
+`signal`, `error`, `interrupted`, `timedOut`, `isError`, `isImage`, or multimodal blocks) is set:
+`qodercli` extracts only `stdout` from an object replacement, while CodeMode expects
+`toolUseResult` to stay a completed object. Otherwise Qoder leaves the Bash result unreplaced.
+Qoder's `PowerShell` formats eligible replacements as plain text (`stdout:`, `stderr:`, and any
+`returnCodeInterpretation`) when net benefit holds, skipping nonzero exit codes (across recognized
+exit-code aliases, nested `process`, or payload metadata), `errorMessage`, `staleReadFileStateHint`,
+backgrounded, persisted, interrupted, timed-out, signal-terminated, or error-flagged output; when `qodercli` omits `staleReadFileStateHint` from
+`PowerShell`'s `tool_response`, that host-side hint cannot be preserved across a replacement. Both Qoder and QwenWork omit `suppressOutput` from `PostToolUse` responses because
+`qodercli` and `qoderclicn` overwrite `returnDisplay` with `"[Output suppressed by hook]"` when
+it is `true`.
+Claude Code's Bash selects a non-empty string `stdout` at any length when `stderr` is empty: the
+envelope then carries that single stream, whether the command succeeded or failed. When both are
+empty, the envelope keeps its usual route. Qoder's clean native Bash stdout and
+Claude Code keep object replacements. QwenWork skips shell objects that omit both `stdout` and
+`stderr` (and carry no `process`, `error`, or `isError` field) without invoking `tokenless compress`,
+forwards `exit_code` on shell results, composes
+any local `[stderr]`, `[stdout]`, and `[exit code: N]` into a single text string only when net
+benefit holds and no unrecognized metadata, interruption, or image is present, passes through
+non-replaceable envelopes untouched, and keeps object and array types for structured non-shell
+MCP results. Cosh-NG unwraps shell JSON carried in `llmContent` and serializes the updated
+envelope into its required string replacement; shell text that carries host framing is split
+around it at any length, so only the primary stream goes to Core and the framing — status
+lines for an incomplete capture, the `[stderr]` section, the host's output-truncation notice,
+and the retained or not-retained line behind a truncation notice — is restored verbatim around
+the replacement. A trailing `[exit code: N]` line is framing only for `run_command`; `shell`
+prints one only for an incomplete capture. The exit status the host printed is forwarded as
+`exit_code`, and the peeled stream is handled as text even when it parses as JSON. OpenCode keeps its
+string output contract and forwards integer `metadata.exit` as `exit_code`.
 
 The Common BeforeModel hook likewise has no marker-authorized recovery path. Current schema
 transformations are lossy, so Core passes the tools through unchanged, including OpenCode's V1
@@ -117,7 +140,7 @@ For JSON response cleanup, adapters map host tools to Core's content origins as 
 
 | Class | Default adapter behavior |
 |-------|--------------------------|
-| Content retrieval, including Read/Glob/Grep/LSP/NotebookRead aliases | Skip response compression |
+| Content retrieval and file edits, including Read/Glob/Grep/LSP/NotebookRead aliases plus `Write`/`Edit` | Skip response compression |
 | Shell/exec | 65,536-character strings, 128 retained array items, depth 8 |
 | Other structured tools | 1,048,576-character strings, 65,536 retained array items, depth 32 |
 
@@ -137,7 +160,7 @@ missing or modified commands retain the bypass, as does changed or unconfirmed o
 `recovery: none` for RTK output before receipt lookup, so fallback accepts only lossless candidates;
 it does not enable Stash/retrieve recovery for these calls.
 
-Claude Code requires version 2.1.121 or later for `updatedToolOutput`. On older or unknown versions, response compression is disabled to avoid duplicating the original. Structured tool outputs preserve their host schema and do not switch to textual TOON; JSON carried as a string can use TOON when it is smaller.
+Claude Code requires version 2.1.121 or later for `updatedToolOutput`. On older or unknown versions, response compression is disabled to avoid duplicating the original. `Write` and `Edit` are excluded from the `PostToolUse` matcher and routed as `file_content` so their confirmations stay intact. Structured tool outputs preserve their host schema and do not switch to textual TOON; JSON carried as a string can use TOON when it is smaller. Multimodal MCP content-block results pass through unchanged. For text-only MCP content-block arrays (and `content` arrays inside MCP result objects), bare omission-notice strings emitted by Core are wrapped as `{"type": "text", "text": "..."}` blocks and applied only when serialized size—and, when a notice is wrapped, visible text—strictly decreases in both characters and estimated tokens.
 
 For an MCP `browser_snapshot` result with one text block, the Claude Code adapter sends its text to Core. When Core accepts compression, `updatedToolOutput` retains the MCP array and block metadata and replaces the text in that block.
 
@@ -184,7 +207,9 @@ The `qwenwork` adapter targets QwenWorkCN (千问办公), independently of Qoder
 Qwen Code, and QwenPaw. QwenWorkCN 1.2.5 macOS local sessions have been tested for
 Bash output compression, full MCP response replacement, JSON-to-TOON output, and Read
 passthrough. The adapter also accepts the macOS workspace Shell contract observed
-in QwenWorkCN 1.3.2. Linux VM execution remains unsupported; the hook dispatcher
+in QwenWorkCN 1.3.2. The adapter manifest declares `compatibleVersions`
+`1.2.5 || 1.3.2 || 2.6.2`; `anolisa` and `lifecycle.py` version warnings still
+target `1.2.5` and `1.3.2`. Linux VM execution remains unsupported; the hook dispatcher
 passes through outside macOS.
 
 The adapter uses `PreToolUse` only for standalone `tokenless retrieve <hash>`
@@ -199,8 +224,26 @@ code in text so text slots can use TOON without serializing the shell envelope,
 while passing through interrupted, signal-terminated, image, error-flagged, or
 multimodal shell results), while structured non-shell MCP objects and arrays
 retain their types when the delivered replacement decreases both characters and
-estimated tokens. File-content protection and unsupported-content passthrough apply.
+estimated tokens (for text-only content-block arrays and `content` arrays inside
+result objects, bare omission-notice strings are wrapped as
+`{"type": "text", "text": "..."}` with a leading newline when the preceding text
+block does not end with one, and wrapped results also require net savings in
+visible text). Two host-runtime limits observed in QwenWorkCN 2.6.2 are left as
+documented constraints: `flash-cli` truncates hook `stdout` at 64 KiB before
+`JSON.parse` (falling back to `{}`), and non-plugin `UserSettings` / `Profile`
+hooks require `updatedToolOutput` to be a string; Tokenless does not apply a
+global 64 KiB cap or unconditional string coercion because the hook payload does
+not distinguish those modes from plugin-mode `qoderclicn` / `qwencode`. File-content protection and unsupported-content passthrough apply.
 Statistics use the separate Agent ID `qwenwork`.
+
+On macOS, native `Bash` results pass through unchanged without creating a
+compression record when their output reaches 16 KiB in UTF-8 or 2,000 lines.
+The adapter counts `stdout` and `stderr` together and applies the same limits
+to plain-text results.
+Because the desktop `PostToolUse` payload omits the truncation flag and
+saved-output path, keeping the original result preserves any host-rendered
+`Full output saved to: …` reference; shorter native `Bash` outputs and
+workspace Shell results still use normal compression.
 
 A workspace Shell result containing exactly one plain MCP text block enters the
 text slot, enabling JSON-to-TOON compression. Multi-block, multimodal, or annotated
@@ -291,9 +334,20 @@ disable the CLI-managed adapter first, then use the standalone installer.
 
 ### DeepSeek Harness native processing
 
-The DSH bundle requires Node.js 22 or later and a compatible DSH profile. Pass
-all desired profile names in the same enable command, then start DSH with one
-of those names:
+The source bundle supports DSH 0.1 from `0.1.0-rc.2` and DSH 0.3 from
+`0.3.0-rc.3`. Versions in the range `>=0.2.0 <0.3.0-rc.3` are unsupported.
+DSH includes prereleases in its checks, so `0.2.0-rc.1`
+still matches the older range. For a packaged bundle, check the DSH
+peer dependencies in `adapters/dsh/package.json`.
+
+Use a Node.js version that satisfies both the plugin (22 or later) and
+the `engines.node` field of `@deepseek-ai/dsh` for your
+[DSH release](https://github.com/deepseek-ai/deepseek-harness/releases).
+The tested DSH 0.3 builds require Node.js 24.x from 24.22.3 or Node.js
+26.13.1 and later.
+
+Pass all desired profile names in one enable command, then start DSH with
+one of those names.
 
 ```bash
 anolisa adapter enable tokenless dsh \
@@ -319,7 +373,14 @@ repeated compression.
 
 The plugin runs on DSH's `tools/post-execute` waterfall and sends replaceable
 root results containing one text block — as well as replaceable non-`isError`, non-signaled,
-non-timed-out structured command failures — to `tokenless compress`, forwarding `exit_code`. Core owns
+non-timed-out structured command failures — to `tokenless compress`, forwarding `exit_code`. A
+successful foreground shell result whose structured `result.value` holds `stdout` beside non-empty
+`stderr` sends only the longer stream when the rendered text starts with the host's frame for those
+streams — stdout on equal lengths, so stderr alone when stdout is empty. The replacement keeps the
+other stream and whatever the host rendered after it, such as `[exit code: N]`, and is applied only
+when the whole model-visible text shrinks in UTF-8 bytes. A truncated stream is never sent: a truncated stdout, or a truncated
+stderr that is the longer stream, keeps the rendered text. Every other result sends the rendered
+text. Core owns
 content detection, JSON, Build Log, and diagnostic error compression, TOON selection, size gates,
 tool-origin thresholds, and final acceptance (`additional_context` attribution is retired). Unsupported content domains and
 file-content results pass through. When bare `tokenless` resolves on DSH's shell `PATH` to the same
@@ -526,6 +587,21 @@ Extensions are discovered at startup. Restart Cosh-NG, run a shell-tool task, an
 
 ### OpenClaw
 
+If the OpenClaw CLI is unavailable, Tokenless checks `plugins/tokenless` and
+`extensions/tokenless` under the state directory and looks for Tokenless in
+`openclaw.json` (or `OPENCLAW_CONFIG_PATH`). If either path exists, the config
+still mentions the plugin or the file cannot be read, the standalone uninstaller
+stops with a nonzero status and keeps the adapter and install receipt for retry.
+
+Inspect and back up the profile first. Restore the CLI and retry uninstall, or
+move the remaining plugin paths aside and clear stale Tokenless registrations
+from `plugins.allow` and `plugins.entries` before retrying. Without the CLI,
+the check scans the entire file. Even a note such as `see tokenless docs`
+can stop cleanup. Restore the CLI to retry without changing unrelated settings.
+
+RPM erase warns and continues if plugin removal fails. After checking the
+affected profile, you can run `openclaw plugins uninstall tokenless` there.
+
 The install script uses OpenClaw's unsafe-install override on legacy hosts, as described above. Restart the gateway after accepting and installing the plugin. OpenClaw 2026.6.6 or later is required. Explicitly enable the Tokenless plugin so its declared tool-result middleware can replace text before the same-turn model request. Response compression and RTK rewriting default to enabled; PreTool declares `post_tool_replacement` (`full_retrievable`, `lossless_only`, or `none`) so Core can coordinate native command handling and RTK exemption, while PostTool forwards integer `exit_code` for error-log compression. Core selects eligible lossless TOON candidates. The plugin's Tool Ready option currently has no effect because the underlying check is hard-disabled.
 
 The plugin declares `tokenless_retrieve` in its manifest; the host tool policy must
@@ -610,6 +686,42 @@ boundary does not cover later summarization or
 assembly failures, other lifecycle calls, or earlier committed messages. No schema
 migration is required.
 
+#### selective-claw recall window
+
+`expand_turn` uses the turn numbers of the last successfully assembled context window.
+Each `assemble` replaces both the in-memory recall window and its SQLite mapping to the
+original archived turns. `afterTurn` continues archiving messages and generating summaries
+without changing that published window. A complete turn whose archived messages match its
+published roles and content can be recovered after cache eviction or a restart. Its saved
+message boundary excludes rows later appended to the same archive turn. If the boundary
+or published representation cannot be recovered, the turn is missing after cache loss.
+This includes partial or rewritten turns, mismatched tool role spellings, and older
+mappings saved without a message boundary. Numbers outside the window use the existing
+direct archive lookup and return the stored role and content. A label retained from an older
+window is resolved against the latest successful window: if that number now identifies a
+different turn, `expand_turn` returns that turn's content without indicating the remap,
+rather than reporting the stale label as missing. For example, label `1` can change from
+archive turn 3 to turn 6 after a later assembly. Calls in one session have no window or
+run identifier to distinguish those labels; concurrent runs share this same limitation.
+
+Each assembly reads the session's saved mapping. An exactly matching mapping is reused
+without an alias write transaction, so an already published window does not need a writer
+lock merely to republish unchanged aliases. First publication or any mapping change still
+requires a write. Earlier message imports and summary updates may also write; this does
+not make the whole assembly read-only or coordinate concurrent runs in one session.
+
+Saving a new or changed mapping is required: a SQLite write failure rejects `assemble` before new recall-cache
+entries or a context result are published, retaining the previous complete mapping. The host
+receives a context-assembly error; the plugin does not silently fall back or retry the write.
+An operator must repair the archive's write access, available space, or other reported SQLite
+problem before retrying the operation. Message imports that happened earlier in the call are
+not rolled back. If savepoint cleanup also fails, the plugin logs that secondary error
+while propagating the original alias-write error. A warning does not establish that the
+connection has recovered; reopen the plugin's database connection before reuse.
+`afterTurn` does not write recall aliases. The additive `recall_aliases` table
+does not rewrite archived messages; older versions ignore it and reverting restores the
+previous recall behavior.
+
 ### Hermes
 
 The plugin takes effect in a new Hermes session. Restart Hermes and run a JSON-returning or noisy
@@ -618,17 +730,52 @@ and activates only when `TOKENLESS_HERMES_PRETOOL_RTK=1` is set in the Hermes en
 `tokenless` resolves on the shell `PATH`, a Marker can ask Hermes to run `tokenless retrieve`; the
 successful recovery result is returned without another compression pass. For failing shell commands
 without a separate host `error` envelope field, Hermes forwards `exit_code`
-so Core can compress large diagnostic output while preserving facts cleanly.
+so Core can compress large diagnostic output while preserving facts cleanly. A `terminal` call that
+exits non-zero or times out counts as failed even when Hermes labels it `ok`.
+
+JSON returned by other Hermes tools stays valid JSON with its top-level fields, because Hermes reads
+values such as `bytes_written` and `success` from it. These results do not use TOON or another text
+form. `todo` results are never shortened, because Hermes restores its todo list from them. Diagnostics
+for a failed JSON object result are added as an `additional_context` field.
+
+Uninstall disables the plugin and removes the installed `plugin.yaml` and
+`__init__.py` links. Other files in the plugin directory are preserved.
+If either entry has been replaced, or a broken link points to a different
+installation prefix, the adapter stops before disabling the plugin. Inspect the
+reported path and move any local customization aside before retrying. Hermes
+may keep `tokenless` in `plugins.disabled` until the next enable.
 
 ### Qoder
 
 Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE after enabling or upgrading. If an old hook path is reported, see [Qoder plugin cache issue](troubleshooting.md#qoder-plugin-cache-issue).
+
+For lazy-loaded MCP calls (`tool_name: "mcp_call"`), the Qoder adapter resolves the target tool name from `mcp_context` (`server_name` and `tool_name`) and falls back to `tool_input.toolName` (plus optional `serverName`/`server_name`), keeping bare names under the `mcp__` namespace so they never collide with native file or shell tool categories and always stay on the `api_response` route, while skipping telemetry-only `mcp_list`, `mcp_get`, and `mcp_call` callbacks (`mcp_operation` + `mcp_invocation_path`). Multimodal MCP content-block results pass through unchanged. Text-only MCP content-block arrays wrap bare omission-notice strings as `{"type": "text", "text": "..."}` (with a leading newline when the preceding block lacks one) and return a raw JSON array when net savings hold, while generic structured objects remain serialized as JSON strings.
 
 ### Claude Code
 
 The marketplace plugin takes effect after restarting Claude Code. The install script may also offer a plugin refresh command.
 
 ### Codex
+
+The bundled Codex `install.sh` and `uninstall.sh` scripts use
+`anolisa/codex-marketplace` under `XDG_DATA_HOME` (default `~/.local/share`).
+Back up and move conflicting files aside before retrying installation.
+When the installer creates `marketplace.json`, it records ownership with a
+hard link named `.tokenless-manifest` beside it. After deregistration the
+uninstaller removes the matching plugin link. It removes the manifest only
+if it is unchanged and still shares the same file with the ownership record.
+Older, copied or unmarked manifests are kept, including on file systems
+without hard links.
+
+When the standalone scripts uninstall an older adapter or switch from npm
+to a source build, they preserve the old marketplace directory. Check any
+remaining `tokenless` link before reinstalling. Back up local files before
+moving an obsolete directory aside.
+
+The managed `anolisa adapter enable tokenless codex` command uses
+`anolisa/codex-marketplaces/<marketplace>/`. Disabling the adapter removes
+the entire directory recorded in its receipt, which can be the old
+`anolisa/codex-marketplace` path. Keep personal files outside both locations.
 
 Codex lifecycle and detection scripts use `HOME` for user-local Codex and Tokenless CLI discovery only when it is an absolute path. An unset, empty or relative `HOME` adds no user-local candidate. Absolute paths containing spaces remain supported. Explicit `CODEX_BIN`, `PATH`, and system CLI discovery retain their existing priority. This rule applies only to CLI discovery.
 
@@ -704,11 +851,46 @@ their actions and do not invoke the Qwen CLI.
 
 The extension loads in a new Qwen Code session. Restart and run one tool call to verify it.
 
+Without the Qwen CLI, cleanup of an existing `~/.qwen/extensions/tokenless`
+directory requires Python 3. The uninstaller can remove an empty directory
+or one containing only legacy registration files whose top-level name is
+`tokenless`. It stops for linked registrations, additional files or unverifiable
+records. Back up local changes, restore the Qwen CLI and retry. After RPM
+removal, run `qwen extensions uninstall tokenless` to finish cleanup.
+
 ### QwenPaw
 
-The adapter is a QwenPaw plugin: `anolisa adapter enable tokenless qwenpaw` and the bundled install script both run `qwenpaw plugin install <bundle> --force`, so QwenPaw copies the plugin into `<working dir>/plugins/tokenless/` and installs its `requirements.txt` into QwenPaw's own Python environment. That requirement is the `anolisa_tokenless` wheel from the matching GitHub Release, so the first install needs network access. QwenPaw only runs pip when `anolisa_tokenless` is missing from its interpreter's package metadata, so on an offline host `pip install` the wheel into QwenPaw's Python environment first; the same rule means an already installed older wheel is never upgraded by `plugin install`. The install script therefore checks, through the interpreter behind the `qwenpaw` command, that `anolisa_tokenless` imports and carries the SDK surface the plugin needs, and fails when no wheel matched the platform (`requirements.txt` lists Linux x86_64 and aarch64, plus macOS arm64 and x86_64). The plugin itself refuses to register against an older wheel and logs the required release instead of failing at the first model call. The plugin requires the recovery entry points and `PostToolRequest.exit_code` surface introduced through Tokenless 0.9.8. Install the SDK wheel matching the plugin release into QwenPaw's Python environment; older wheels (such as 0.7.14 or 0.8.0) do not provide these APIs. The working directory is resolved like QwenPaw itself: `QWENPAW_WORKING_DIR`, else `COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`. Without a `qwenpaw` command the install script prints a hint and exits 0 so `make setup` completes on hosts without QwenPaw.
+The adapter is a QwenPaw plugin. The bundled install script, also used by
+`make qwenpaw-install`, asks QwenPaw to prepare the bundle in an isolated
+profile before publishing it to `<working dir>/plugins/tokenless/`.
+Publication requires Python 3 and a filesystem that supports exclusive rename.
+The separate `anolisa adapter enable tokenless qwenpaw` command uses ANOLISA's
+built-in driver. It checks its own ownership receipt and backs up the previous
+directory on managed upgrades. The driver and the script use different
+ownership markers, so use the same installer for subsequent upgrades.
+
+That requirement is the `anolisa_tokenless` wheel from the matching GitHub Release, so the first install needs network access. QwenPaw only runs pip when `anolisa_tokenless` is missing from its interpreter's package metadata, so on an offline host `pip install` the wheel into QwenPaw's Python environment first; the same rule means an already installed older wheel is never upgraded by `plugin install`. The install script therefore checks, through the interpreter behind the `qwenpaw` command, that `anolisa_tokenless` imports and carries the SDK surface the plugin needs, and fails when no wheel matched the platform (`requirements.txt` lists Linux x86_64 and aarch64, plus macOS arm64 and x86_64). The plugin itself refuses to register against an older wheel and logs the required release instead of failing at the first model call. The plugin requires the recovery entry points and `PostToolRequest.exit_code` surface introduced through Tokenless 0.9.8. Install the SDK wheel matching the plugin release into QwenPaw's Python environment; older wheels (such as 0.7.14 or 0.8.0) do not provide these APIs. The working directory is resolved like QwenPaw itself: `QWENPAW_WORKING_DIR`, else `COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`. Without a `qwenpaw` command the install script prints a hint and exits 0 so `make setup` completes on hosts without QwenPaw.
 
 A running QwenPaw hot-loads the plugin; otherwise start QwenPaw. Schema compression and the `tokenless_retrieve` tool apply from the next model call, and command rewriting runs after QwenPaw's approval step, so an approved `execute_shell_command` executes the rewritten command. Tool classification matches the other Tokenless host adapters: `execute_shell_command` is command output (with PreTool RTK rewriting; non-zero failures parse QwenPaw's exit-code header and forward `exit_code` into Core's error branch), explicit file-reading, media-viewing, and context-recall built-ins (`read_file`, `migration_compat_read_file`, `recall_context`, `recall_history`, `recall_history_python`, `view_image`, `view_video`, and `view_audio`) pass through untouched as file content, `tokenless_retrieve` bypasses PostTool compression, and every other tool — remaining built-ins, MCP tools, skills, custom plugin tools, and tools added by later QwenPaw releases — defaults to API response compression without PreTool RTK rewriting (plain text and source code still pass through Core untouched). QwenPaw's own tool-result pruning runs after Tokenless and keeps the head of each result (50000 bytes for the two most recent tool results, 3000 bytes for older ones, overflow written to `tool_results/`), so a recovery instruction at the end of a compressed result survives only while the result fits that budget; the omitted content stays retrievable from the stash with `tokenless retrieve`. Records land under `<workspace>/.tokenless` by default. Set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override that location; relative paths are rejected. Point `tokenless stats list --data-dir` to the effective directory.
+
+New installations carry a `.tokenless-owner` marker. On upgrade, the installer preserves the complete old directory under `<working dir>/plugins/.anolisa-tokenless-backup.<random>/tokenless` and prints its location; extra user files remain in that backup and are not copied into the new bundle. If the three bundle files already match, the directory and extra files remain untouched; no dependencies are reinstalled on this path. An older installation without the marker, or a foreign directory, is left unchanged when its files differ. To explicitly replace such a directory while retaining it as a backup, set `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1` for the install command. A destination symlink or regular file is always refused. If publication fails, the installer attempts to restore the previous directory and reports the backup location if another path prevents restoration. Preserve anything needed before uninstalling.
+
+When upgrading from 0.9.10 or earlier, an unmarked directory with different
+files stops `make setup` at the QwenPaw step with `ownership is unverified`.
+Check the path and contents. If you originally used the bundled Tokenless
+script, retry just this step once from `src/tokenless` with the same install
+settings. For a default installation, run
+
+```bash
+ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install
+```
+
+Note the backup path and restart QwenPaw to load the new plugin. If you used
+`anolisa adapter enable tokenless qwenpaw`, keep using that command for upgrades.
+
+Frozen QwenPaw desktop builds have not
+been validated: versions that install dependencies inside the temporary profile
+could lose them when that profile is removed.
 
 The uninstall script preserves same-name plugins from other authors. It uses
 Python to read the installed manifest before removing an ANOLISA bundle,

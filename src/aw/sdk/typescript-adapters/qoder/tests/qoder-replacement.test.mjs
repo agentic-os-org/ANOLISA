@@ -73,7 +73,7 @@ test("replacement policy admits input and stops a denied tool before Post", asyn
   await assert.rejects(observeResults(f.root), { code: "ENOENT" });
 });
 
-test("a preinstalled native wrapper uses the acknowledged Admission replacement routes", async (t) => {
+async function admittedPost(t) {
   const f = await fixture();
   await f.configureReplacement();
   const cwd = f.root + "/work";
@@ -98,6 +98,13 @@ test("a preinstalled native wrapper uses the acknowledged Admission replacement 
     }
   });
   const integration = qoderOptions(admission);
+  instance.listen();
+  await f.attach();
+  return { f, cwd, admission, integration };
+}
+
+test("a preinstalled native wrapper uses the acknowledged Admission replacement routes", async (t) => {
+  const { f, cwd, admission, integration } = await admittedPost(t);
   const run = integration.options.hooks.PostToolUse[0].hooks[0];
   const payload = {
     ...before,
@@ -105,8 +112,6 @@ test("a preinstalled native wrapper uses the acknowledged Admission replacement 
     cwd,
     tool_response: { stdout: rawResult, metadata: "retained" },
   };
-  instance.listen();
-  await f.attach();
   assert.deepEqual(await run(payload, "call"), {
     hookSpecificOutput: {
       hookEventName: "PostToolUse",
@@ -117,6 +122,33 @@ test("a preinstalled native wrapper uses the acknowledged Admission replacement 
   assert.equal(admission.routes.hooks.find((h) => h.step === "replace").replace_result, true);
   const records = await observeResults(f.root);
   assert.deepEqual(records.map(({ operation }) => operation), ["record", "scan"]);
+});
+
+test("a protected Bash exit with a failed check leaves the same Admission usable", async (t) => {
+  const { f, cwd, integration } = await admittedPost(t);
+  const { PostToolUseFailure, PostToolUse } = integration.options.hooks;
+  const failed = PostToolUseFailure[0].hooks[0];
+  const post = PostToolUse[0].hooks[0];
+  const native = { ...before, cwd, hook_event_name: "PostToolUseFailure", is_interrupt: false };
+  await writeFile(f.root + "/fail", "");
+  const error = `Exit code 23\n${rawResult}`;
+  const expected = {
+    decision: "block",
+    reason: "Exit code 23\nAW could not check the tool output. The tool already ran. Its result was withheld.",
+  };
+  assert.deepEqual(await failed({ ...native, error }, "call"), expected);
+  assert.equal(integration.failure, undefined);
+  await unlink(f.root + "/fail");
+  const clipped = error.padEnd(10_000, "a") + "\n[truncated]";
+  assert.deepEqual(await failed({ ...native, tool_use_id: "clip", error: clipped }, "clip"), expected);
+  assert.equal(integration.failure, undefined);
+  assert.deepEqual(await post({
+    ...before, cwd, tool_use_id: "next", hook_event_name: "PostToolUse", tool_response: rawResult,
+  }, "next"), replacementOutput);
+  assert.equal(integration.failure, undefined);
+  assert.deepEqual((await observeResults(f.root)).map(r => [r.operation, r.tool.call_id]), [
+    ["record", "call"], ["scan", "call"], ["record", "clip"], ["record", "next"], ["scan", "next"],
+  ]);
 });
 
 test("a returned Bash exit uses the reviewed reason and keeps application cleanup", async (t) => {

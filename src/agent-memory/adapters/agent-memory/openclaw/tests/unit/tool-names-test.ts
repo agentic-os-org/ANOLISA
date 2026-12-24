@@ -1,5 +1,5 @@
 /** Pin the OpenClaw names independently of the internal MCP operations. */
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -110,9 +110,9 @@ it("registers distinct tools and routes ANOLISA reads to the existing MCP backen
   assert.deepEqual(calls.at(-1), { name: "memory_observe", params: args });
 });
 
-it("treats empty JSON array memory_search results as zero hits rather than non-JSON suppression", async (t) => {
+function registerTools(t: TestContext, callTool: () => Promise<string>) {
   const sessionDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), "memory-empty-search-"),
+    path.join(os.tmpdir(), "memory-tool-results-"),
   );
   t.after(() => fs.rmSync(sessionDir, { recursive: true, force: true }));
 
@@ -128,14 +128,7 @@ it("treats empty JSON array memory_search results as zero hits rather than non-J
   };
   const tools = new Map<string, Tool>();
   const warnings: string[] = [];
-  const replies = ["[]", "debug noise on stdout", '{"unexpected":true}'];
-  let idx = 0;
-
-  t.mock.method(
-    McpStdioClient.prototype,
-    "callTool",
-    async () => replies[idx++],
-  );
+  t.mock.method(McpStdioClient.prototype, "callTool", callTool);
   plugin.register({
     pluginConfig: { binaryPath: process.execPath, userId: "1000", sessionDir },
     resolvePath: (p: string) => p,
@@ -155,9 +148,39 @@ it("treats empty JSON array memory_search results as zero hits rather than non-J
     registerMemoryCorpusSupplement() {},
   } as never);
 
-  const searchTool = tools.get("anolisa_memory_search")!;
   // Ignore any registration-time warnings (e.g. retiring the previous test's client).
   warnings.length = 0;
+  return { tools, warnings };
+}
+
+it("marks rejected memory calls as tool errors for OpenClaw", async (t) => {
+  const { tools } = registerTools(t, async () => {
+    throw new Error("request refused");
+  });
+  for (const [name, params, label] of [
+    ["anolisa_memory_search", { query: "seed", mode: "hybrid" }, "Search"],
+    ["anolisa_memory_get", { path: "notes/seed.md" }, "Read"],
+    ["memory_observe", { content: "seed" }, "Observe"],
+    ["memory_get_context", { max_tokens: 128 }, "Context"],
+  ] as const) {
+    const result = await tools.get(name)!.execute(name, params);
+    assert.equal(result.details?.status, "error", name);
+    assert.equal(result.details?.error, "request refused");
+    assert.equal(result.content[0].text, `${label} error: request refused`);
+    if (name === "anolisa_memory_search") {
+      assert.deepEqual(result.details?.debug, {
+        backend: "agent-memory",
+        effectiveMode: "hybrid",
+      });
+    }
+  }
+});
+
+it("treats empty JSON array memory_search results as zero hits rather than non-JSON suppression", async (t) => {
+  const replies = ["[]", "debug noise on stdout", '{"unexpected":true}'];
+  let idx = 0;
+  const { tools, warnings } = registerTools(t, async () => replies[idx++]);
+  const searchTool = tools.get("anolisa_memory_search")!;
 
   // 1. Valid zero-hit JSON array "[]" must NOT be suppressed as non-JSON
   const emptyResult = await searchTool.execute("empty-1", {

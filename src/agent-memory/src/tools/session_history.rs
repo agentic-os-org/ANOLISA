@@ -4,6 +4,14 @@
 //! - `memory_sessions`: list historical session summaries from facts/summary/
 //! - `memory_timeline`: show tool call log from a specific session
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
@@ -41,16 +49,74 @@ pub struct TimelineEntry {
     pub error: Option<String>,
 }
 
+// Display order puts the worst retained session at the top of the max-heap.
+struct RankedSession {
+    time: Option<DateTime<Utc>>,
+    path: PathBuf,
+    summary: SessionSummary,
+}
+
+impl RankedSession {
+    fn compare_key(
+        &self,
+        time: &Option<DateTime<Utc>>,
+        created_at: &str,
+        session_id: &str,
+        path: &Path,
+    ) -> Ordering {
+        compare_created_at_descending(
+            (
+                &self.time,
+                &self.summary.created_at,
+                &self.summary.session_id,
+            ),
+            (time, created_at, session_id),
+        )
+        .then_with(|| self.path.as_path().cmp(path))
+    }
+}
+
+impl Ord for RankedSession {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare_key(
+            &other.time,
+            &other.summary.created_at,
+            &other.summary.session_id,
+            &other.path,
+        )
+    }
+}
+
+impl PartialOrd for RankedSession {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedSession {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedSession {}
+
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
+    const EMPTY: &str = "(no historical sessions found)";
     let summary_dir = svc.mount.root.join("facts").join("summary");
-    let mut sessions = Vec::new();
-
     if !summary_dir.exists() {
-        return Ok("(no historical sessions found)".to_string());
+        return Ok(EMPTY.to_string());
     }
 
-    for entry in std::fs::read_dir(&summary_dir)? {
+    // Opening the directory can still fail, even when no summaries are requested.
+    let entries = std::fs::read_dir(&summary_dir)?;
+    if limit == 0 {
+        return Ok(EMPTY.to_string());
+    }
+
+    let mut sessions = BinaryHeap::<RankedSession>::new();
+    for entry in entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -64,54 +130,46 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
             Err(_) => continue,
         };
 
-        let fm = parse_frontmatter_flat(&content);
+        let (session_id, created_at) = session_fields(&content);
+        let session_id = session_id
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy());
+        let time = parse_created_at(created_at);
+
+        // Keep at most limit summaries. Skip body parsing for entries outside the cutoff.
+        if sessions.len() == limit {
+            if sessions.peek().is_some_and(|last| {
+                last.compare_key(&time, created_at, &session_id, &path)
+                    .is_le()
+            }) {
+                continue;
+            }
+            sessions.pop();
+        }
+
         let body = extract_body(&content);
-
-        let session_id = fm.get("session_id").cloned().unwrap_or_else(|| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
-        });
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-
-        // Parse tool_calls count from content
-        let tool_calls = parse_count_from_body(&body);
-        let tools_used = parse_list_from_body(&body, "tools:");
-        let files_modified = parse_list_from_body(&body, "files:");
-
-        sessions.push((
-            parse_created_at(&created_at),
-            path,
-            SessionSummary {
-                session_id,
-                created_at,
-                tool_calls,
-                tools_used,
-                files_modified,
+        sessions.push(RankedSession {
+            time,
+            summary: SessionSummary {
+                session_id: session_id.into_owned(),
+                created_at: created_at.to_owned(),
+                tool_calls: parse_count_from_body(body),
+                tools_used: parse_list_from_body(body, "tools:"),
+                files_modified: parse_list_from_body(body, "files:"),
                 description: body.chars().take(200).collect(),
             },
-        ));
+            path,
+        });
     }
-
-    sessions.sort_by(
-        |(left_time, left_path, left), (right_time, right_path, right)| {
-            compare_created_at_descending(
-                (left_time, &left.created_at, &left.session_id),
-                (right_time, &right.created_at, &right.session_id),
-            )
-            .then_with(|| left_path.cmp(right_path))
-        },
-    );
-    let sessions: Vec<_> = sessions
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, summary)| summary)
-        .collect();
 
     if sessions.is_empty() {
-        return Ok("(no historical sessions found)".to_string());
+        return Ok(EMPTY.to_string());
     }
+    let sessions: Vec<_> = sessions
+        .into_sorted_vec()
+        .into_iter()
+        .map(|item| item.summary)
+        .collect();
 
     svc.audit_log(
         AuditEntry::new("memory_sessions")
@@ -150,26 +208,30 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
         )));
     }
 
-    let content = std::fs::read_to_string(&log_path)?;
-    let mut entries: Vec<TimelineEntry> = Vec::new();
+    let mut reader = BufReader::new(File::open(&log_path)?);
+    let mut line = String::new();
+    let mut entries = VecDeque::new();
+    let mut total: u64 = 0;
 
-    for line in content.lines() {
-        if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-            entries.push(TimelineEntry {
-                timestamp: entry["ts"].as_str().unwrap_or("").to_string(),
-                tool: entry["tool"].as_str().unwrap_or("").to_string(),
-                path: entry["path"].as_str().unwrap_or("").to_string(),
-                ok: entry["ok"].as_bool().unwrap_or(false),
-                bytes: entry["bytes"].as_u64(),
-                error: entry["error"].as_str().map(|s| s.to_string()),
-            });
+    // Count every valid line, but retain only the tail in file order.
+    while reader.read_line(&mut line)? != 0 {
+        if let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) {
+            total += 1;
+            if limit != 0 {
+                if entries.len() == limit {
+                    entries.pop_front();
+                }
+                entries.push_back(TimelineEntry {
+                    timestamp: entry["ts"].as_str().unwrap_or("").to_string(),
+                    tool: entry["tool"].as_str().unwrap_or("").to_string(),
+                    path: entry["path"].as_str().unwrap_or("").to_string(),
+                    ok: entry["ok"].as_bool().unwrap_or(false),
+                    bytes: entry["bytes"].as_u64(),
+                    error: entry["error"].as_str().map(|s| s.to_string()),
+                });
+            }
         }
-    }
-
-    // Take the most recent entries
-    let total = entries.len();
-    if entries.len() > limit {
-        entries = entries[entries.len() - limit..].to_vec();
+        line.clear();
     }
 
     svc.audit_log(
@@ -198,31 +260,37 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
 
 // ── Helpers ─────────────────────────────────────────────────────
 
-fn parse_frontmatter_flat(content: &str) -> std::collections::HashMap<String, String> {
-    let mut fm = std::collections::HashMap::new();
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
+// Keep the flat reader's fence and last-value rules, but borrow only the ranking keys.
+fn session_fields(content: &str) -> (Option<&str>, &str) {
+    let Some((header, _)) = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---"))
+    else {
+        return (None, "");
+    };
+    let mut session_id = None;
+    let mut created_at = "";
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "session_id" => session_id = Some(value),
+            "created_at" => created_at = value,
+            _ => {}
         }
     }
-    fm
+    (session_id, created_at)
 }
 
-fn extract_body(content: &str) -> String {
+fn extract_body(content: &str) -> &str {
     // Same fence rule as the canonical key reader, so a file that ends at its
     // closing fence yields an empty body instead of the raw fence block
     // (GH-3580).
     match super::frontmatter::split(content) {
-        Some((_, body)) => body.trim().to_string(),
-        None => content.trim().to_string(),
+        Some((_, body)) => body.trim(),
+        None => content.trim(),
     }
 }
 
@@ -766,6 +834,62 @@ mod tests {
     use crate::config::ConsolidationConfig;
     use crate::consolidation::{FactCategory, OwnedAuditEntry, run_consolidation_owned};
 
+    fn timeline_service(log: &[u8]) -> (tempfile::TempDir, MemoryService) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().into_owned();
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.consolidation.enabled = false;
+        let svc = MemoryService::new(config).unwrap();
+        let logs = svc.mount.meta_dir.join("session-logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("timeline-test.jsonl"), log).unwrap();
+        (tmp, svc)
+    }
+
+    #[test]
+    fn timeline_retains_last_valid_entries_in_file_order() {
+        let (_tmp, svc) = timeline_service(
+            concat!(
+                r#"{"ts":"newest","tool":"mem_write","path":"first.md","ok":true}"#,
+                "\r\nnot JSON\n\n",
+                "null\n",
+                r#"{"ts":"older","tool":"mem_read","path":"\u793a\u4f8b.md","ok":true}"#,
+                "\n",
+                r#"{"ts":"oldest","tool":"mem_read","path":"last.md","error":"missing"}"#,
+            )
+            .as_bytes(),
+        );
+        let tail =
+            "[older] ✓ mem_read 示例.md\n[oldest] ✗ mem_read last.md\n       error: missing\n";
+        assert_eq!(
+            memory_timeline(&svc, "timeline-test", 2).unwrap(),
+            format!("Timeline for session timeline-test (4 total entries, showing 2):\n\n{tail}")
+        );
+        assert_eq!(
+            memory_timeline(&svc, "timeline-test", 0).unwrap(),
+            "Timeline for session timeline-test (4 total entries, showing 0):\n\n"
+        );
+        assert_eq!(
+            memory_timeline(&svc, "timeline-test", u32::MAX as usize).unwrap(),
+            format!(
+                "Timeline for session timeline-test (4 total entries, showing 4):\n\n[newest] ✓ mem_write first.md\n[] ✗  \n{tail}"
+            )
+        );
+    }
+
+    #[test]
+    fn timeline_rejects_invalid_utf8_even_after_a_valid_entry() {
+        let (_tmp, svc) = timeline_service(b"{\"tool\":\"mem_read\"}\n\xff\n");
+        let error = memory_timeline(&svc, "timeline-test", 0).unwrap_err();
+        assert!(
+            matches!(error, MemoryError::Io(err) if err.kind() == std::io::ErrorKind::InvalidData)
+        );
+    }
+
     fn generated_summary(last_timestamp: &str) -> String {
         let entries: Vec<_> = ["mem_write", "mem_read", "mem_edit"]
             .into_iter()
@@ -861,8 +985,9 @@ mod tests {
     #[test]
     fn parse_frontmatter_basic() {
         let content = "---\nsession_id: ses_abc\ncreated_at: 2026-06-11T10:00:00Z\n---\nBody";
-        let fm = parse_frontmatter_flat(content);
-        assert_eq!(fm.get("session_id").unwrap(), "ses_abc");
+        let (session_id, created_at) = session_fields(content);
+        assert_eq!(session_id, Some("ses_abc"));
+        assert_eq!(created_at, "2026-06-11T10:00:00Z");
     }
 
     #[test]
@@ -1391,6 +1516,6 @@ mod tests {
             .expect("rule_session_summary always emits one summary fact");
 
         let md = summary.to_markdown(); // exactly what writer.rs puts on disk
-        assert_eq!(parse_count_from_body(&extract_body(&md)), entries.len());
+        assert_eq!(parse_count_from_body(extract_body(&md)), entries.len());
     }
 }

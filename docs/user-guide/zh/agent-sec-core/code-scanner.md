@@ -34,7 +34,8 @@ agent-sec-cli --socket /run/agent-sec-core/daemon.sock \
 ```
 
 V2 默认引擎使用内嵌 regex 规则。`--mode llm` 会将扫描发送到 daemon 的本地
-Ollama 兼容模型服务。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
+Ollama 兼容模型服务。`--mode` 只接受 `regex` 或 `llm`；其它值会在联系 daemon 前
+由 CLI 本地以用法错误拒绝。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
 这些能力的 Agent hook 会在完成迁移前保持延期状态。
 
 ### 输入来源通道
@@ -56,10 +57,10 @@ cat ./large.py | agent-sec-cli scan-code --stdin --language python
 报错。省略或为空的 `--code` 视为未提供，因此 `--code "" --code-file <path>` 会读取
 文件。解析出的源码仍写入 `CodeScanParams.code`，daemon 请求契约保持不变。
 
-文件和 stdin 输入必须是合法 UTF-8，并受 daemon 4 MiB 业务帧上限
-（4194304 字节）约束。该上限约束的是原始读取字节：JSON 转义和请求 envelope 还会
-增加开销，因此未超过 4 MiB 的源码在序列化后仍可能无法投递。CLI 会在连接前于本地
-拒绝这些情况并以非零状态退出：
+文件和 stdin 输入必须是合法 UTF-8。daemon 的 4 MiB 业务帧上限（4194304 字节）约束的是
+编码后的请求，而非原始源码：JSON 转义和请求 envelope 还会增加开销，因此未超过 4 MiB 的
+源码在序列化后仍可能无法投递。CLI 按传输层同样的方式度量请求，并在连接前于本地拒绝这些
+情况并以非零状态退出：
 
 | 情况 | 消息 |
 |---|---|
@@ -67,7 +68,7 @@ cat ./large.py | agent-sec-cli scan-code --stdin --language python
 | 提供了多个来源渠道 | `Error: --code cannot be combined with --code-file or --stdin` |
 | 文件或 stdin 无法读取 | `agent-sec-cli: cannot read scan-code input: <reason>` |
 | 输入不是合法 UTF-8 | `agent-sec-cli: scan-code input must be valid UTF-8` |
-| 原始输入超过 4 MiB | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
+| 编码后请求超过 4 MiB 业务帧 | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
 
 ## LLM 模式
 

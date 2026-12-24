@@ -13,7 +13,9 @@ asc-file-policy.workspace = true
 asc-policy-types = { workspace = true }
 cedar-policy = { workspace = true }
 miette = { workspace = true }
+once_cell = { workspace = true }
 thiserror = { workspace = true }
+unicode-width = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

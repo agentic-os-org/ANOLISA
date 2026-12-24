@@ -72,6 +72,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+If the Service rejects an SDK callback with `event_size_limit` or
+`native_input_limit`, the Python SDK raises `AwError` with `code` set to
+`input_limit`. For `tool.before`, the instrumented tool does not run.
+Reduce the input size before you try again.
+
 For resident Claude Agent SDK workers (`anolisa-aw-sdk-claude`,
 `ResidentClaude.from_config`, `--profile claude-resident-hooks`, and
 `aw connect --sdk-pid`), see the [Claude SDK guide](../agents/claude-sdk.md).
@@ -82,10 +87,10 @@ For resident Claude Agent SDK workers (`anolisa-aw-sdk-claude`,
    application uses:
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.1-py3-none-any.whl
 # Optional framework adapters (install only when needed):
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.0-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.1-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.1-py3-none-any.whl
 ```
 
 Importing `aw_sdk` loads no Agent framework, and the core wheel contains no
@@ -94,6 +99,44 @@ integration, construct `Instance` with an absolute `endpoint`, configured
 `target`, native `capabilities`, explicit `availability`, and an
 `install(routes)` callback (optional: `cwd`, `environment`, `config`,
 `timeout_ms`, `reconnect_ms`). Match `cwd` to the native Agent's directory.
+
+Each Python `Instance` can run up to four synchronous `on_approval_requested`
+callbacks at a time. Return promptly when the cancellation event is set.
+A cancelled callback keeps its slot until it returns, even after a restart
+with `stop()` and `start()` or a reconnect. If all four slots are in use,
+new prompts wait for a free slot.
+
+### Mark a synchronous profile tool
+
+For an admitted `call: "sync"` tool, use
+`ProfileSource.probe(profile, thread_carrier=carrier, session_epoch=epoch)`.
+The host owns the `SessionCarrier` or `TidCarrier`. Set `epoch` to the dispatch
+epoch or a synchronous function of the session ID. Return a completed result.
+Python rejects awaitables and iterators with `source_target_call_shape_mismatch`
+after it restores the thread marker. Native fallback and asynchronous or
+iterator targets skip marking. See the [profile tool contract](native-sdk.md#mark-synchronous-profile-tools).
+
+### Run file operations on a dedicated Python thread
+
+Copy [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py)
+into your application. Configure [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools)
+and verify that the session policy is active. Use an acknowledged SDK `task`,
+the original dispatch `session_id` and `epoch`, and an authorized `Path` named
+`path`. Keep the same worker for successive calls.
+
+```python
+from tool_worker import tool_worker
+
+with tool_worker(carrier.run_tool) as run:
+    text = await run(task, session_id, epoch, path.read_text, encoding="utf-8")
+```
+
+The worker copies the caller's context and sets the marker on the thread that
+opens and reads the file. Pass a bounded synchronous operation. Include any
+private path checks in that operation. Keep the Task and locks until the call
+returns or raises. Cancellation removes queued work and waits for active work
+to finish. If the carrier fails, the worker stops and cancels queued calls.
+Check the carrier and policy before you start a new worker.
 
 ### QwenPaw plugin setup
 
@@ -176,7 +219,9 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
 
 Enable the
 [sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
-and run the trusted Linux process in the host PID namespace.
+and run the trusted Linux process in the host PID namespace for a host-ID
+consumer. For delegated maps, follow the [descriptor ownership and local PID
+requirements](../providers/sec-core.md#attribute-custom-sdk-tools).
 
 > [!IMPORTANT]
 > - `AW_TID_CARRIER_MAP` must point to a writable, initially zeroed
@@ -257,15 +302,17 @@ finally:
 | --- | --- |
 | `await instance.connect()` | Runs one connection attempt. |
 | `instance.start()` | Starts one background reconnect loop (`state` and `last_error` report status). |
-| `await instance.stop()` | Stops background reconnection. |
-| `await instance.close()` | Releases owned tasks and registration without stopping the native App or Service. |
+| `await instance.stop()` | Stops reconnection, pauses background retries and waits for the current release. Pending releases stay queued. Call `instance.start()` or `instance.listen()` to resume retries. |
+| `await instance.retry_release()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
+| `await instance.close()` | Stops background work and attempts to release all remaining tasks and the registration. The application and shared Service keep running. |
 | `await instance.task()` / `await task.invoke_native(hook, payload)` | Opens a Task and invokes a native route, returning `(code, stdout_bytes, stderr_bytes)`. Always close in `finally` or `async with`. |
 
 - **Availability and timeouts**: Modes and policy rules match the
   [TypeScript SDK](native-sdk.md#availability-and-task-ownership).
-  `native_fallback` requires `required: false` on every enabled event for the
-  target; missing or lost transport fixes active tasks in fallback after one
-  bounded check, and recovery applies to new tasks. `required` transport loss
+  Use `native_fallback` only if the target has no
+  [required events](../configuration.md#document-fields). If the transport is
+  unavailable, active tasks stay in fallback after one bounded check.
+  Recovery applies to new tasks. `required` transport loss
   retires the connection and fails existing tasks while background reconnection
   prepares new tasks. Lifecycle RPCs default to 1000 ms; callback RPCs allow at
   least the event budget plus 1000 ms transport time. AW never replays uncertain
@@ -286,6 +333,84 @@ finally:
   after activation to renew the Service lease during waits, latch bridge
   failures, and stop cleanly when the Task closes. The configured QwenPaw plugin
   uses this capability.
+
+### Share a tool between native and Python callbacks
+
+When both callbacks see the same tool, let the Service choose one owner for
+each phase. Use matching SDK and Service builds with a fixed, required
+`sdk/application` registration.
+Use explicit calls for these tools. In this mode, `wrap_tool` (including
+streams) and `instrument` with tool methods raise `sdk_tool_sources_unsupported`
+before installing a wrapper, even when the policy checks only results.
+Input-only instrumentation remains available. Keep automatic tool wrapping,
+reloadable sessions and optional fallback on the single-source path.
+
+Use a target without instrumentation profiles. The declaration describes
+capabilities. The application installs and verifies the actual callbacks.
+After admission, the SDK skips a tool phase locally when no step selects
+the tool. An implicit observer still requires a callback. If both phases
+are empty, a single-source wrapper passes the original arguments through.
+
+For a local skip, `before_tool` and `after_tool` report `coverage="checked"`
+when the phase has a Hook and the caller owns that phase. The SDK checked
+the tool selector locally. An absent phase or an unassigned caller gets
+`coverage="not_configured"`. If a step matches, the SDK rejects a missing
+or incorrect source ID before dispatch.
+
+This example models a native input check around a Python wrapper. Both
+phases are configured. Native code can block, and only Python can adopt input
+changes or filter the result. Pass your Service endpoint to `connect_tools`.
+Inside `async with connect_tools(endpoint) as source` and
+`async with source.session() as session`, call `await invoke(session, run, data, call_id)`
+with the async tool, its input dictionary and a unique call ID.
+
+```python
+from aw_sdk.sources import LanguageSource
+
+
+def connect_tools(endpoint):
+    return LanguageSource.create(
+        endpoint=endpoint, target="app", availability="required",
+        replace_input=True, replace_result=True, withhold_result=True,
+        native_tool_hooks={
+            "tool.before": {
+                "mode": "control", "effects": ["observe", "block"], "failure_actions": [],
+            },
+        },
+    )
+
+
+async def invoke(session, run, data, call_id):
+    owners = session.tool_owners
+
+    async def wrapped(args):
+        if owners["tool.before"] == "python":
+            _, args, _ = await session.before_tool(
+                "run", args, call_id=call_id, tool_source="python"
+            )
+        result = await run(args)
+        reply = await session.after_tool(
+            "run", args, result, call_id=call_id, tool_source="python"
+        )
+        return reply.get("replaced_result", result)
+
+    if owners["tool.before"] == "native":
+        _, data, _ = await session.before_tool(
+            "run", data, call_id=call_id, tool_source="native"
+        )
+    return await wrapped(data)
+```
+
+Read `session.tool_owners` on entry, or after `await session.prepare()` outside
+a context manager. The mapping is read-only. A blocking check selects
+`native` here. An input rewrite selects `python` for the entire before phase.
+Only Python declares the after phase. Pass each callback's own fixed ID and
+carry the same call ID and effective input across phases. Propagate every
+denial or failure without retrying the tool. Missing assignments prevent
+session entry, and a missing or wrong callback ID prevents dispatch.
+
+To restore single-source use, drain and close the source, remove
+`native_tool_hooks` and `tool_source`, then reconnect with one callback path.
 
 ## Cooperative control
 

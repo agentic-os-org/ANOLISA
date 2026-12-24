@@ -117,37 +117,55 @@ def _wait_healthy(url: str, timeout: float = 30.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            r = httpx.get(url, timeout=3)
-            if r.status_code < 500:
+            r = httpx.get(url, timeout=3, trust_env=False)
+            if 200 <= r.status_code < 400:
                 return
         except Exception:
             pass
-        time.sleep(0.5)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
     raise TimeoutError(f"Sandbox not healthy at {url} within {timeout}s")
 
 
-def _probe_exec(sandbox_url: str, max_attempts: int = 5):
+def _exec_probe_succeeded(body: object) -> bool:
+    if not isinstance(body, dict):
+        return False
+    stdout = body.get("stdout")
+    # Preserve stdout-only replies, but honor an explicit command failure.
+    code = body.get("exit_code", 0)
+    return (
+        isinstance(stdout, str)
+        and stdout.strip() == "ok"
+        and isinstance(code, int)
+        and not isinstance(code, bool)
+        and code == 0
+    )
+
+
+def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
     """Verify the container can actually execute commands (not just serve HTTP).
 
-    After /health returns 200 the HTTP listener is up, but internal processes
+    After /health returns 2xx/3xx the HTTP listener is up, but internal processes
     (e.g. the shell executor) may still be initializing. Send a trivial Bash
     command and retry with exponential backoff until it succeeds.
     """
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
     endpoint = f"{sandbox_url}/exec"
     payload = {"command": "echo ok", "timeout_seconds": 5}
-    backoff = [1, 2, 4, 4, 4]  # seconds between retries
+    backoff = (1, 2, 4, 4, 4)  # seconds between retries
 
     for attempt in range(max_attempts):
         try:
-            r = httpx.post(endpoint, json=payload, timeout=10)
-            if r.status_code == 200:
-                body = r.json()
-                if "ok" in body.get("stdout", ""):
-                    return
-        except Exception:
+            r = httpx.post(endpoint, json=payload, timeout=10, trust_env=False)
+            if r.status_code == 200 and _exec_probe_succeeded(r.json()):
+                return
+        except (httpx.HTTPError, ValueError):
             pass
         if attempt < max_attempts - 1:
-            wait = backoff[attempt]
+            wait = backoff[min(attempt, len(backoff) - 1)]
             log(
                 f"  [sandbox] probe /exec attempt {attempt + 1}/{max_attempts} "
                 f"failed, retrying in {wait}s"

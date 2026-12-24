@@ -111,6 +111,33 @@ struct EventStep {
     value: Value,
 }
 
+// The shared flag must never require a target that only has best-effort steps.
+// Projection still enforces each applicable step on mixed targets.
+fn required_for_all_targets(steps: &[EventStep], agents: &Value) -> Result<bool, Error> {
+    if !steps.iter().any(|step| step.order != Order::BestEffort) {
+        return Ok(false);
+    }
+    let event_tools = ["*".to_owned()];
+    'targets: for (target, agent) in agents.as_object().ok_or(Error::InvalidSchema)? {
+        let adapter = agent["adapter"].as_str().ok_or(Error::InvalidSchema)?;
+        let mut applies = false;
+        for step in steps {
+            if crate::requirements::matching_step_tools(&step.value, target, adapter, &event_tools)?
+                .is_some()
+            {
+                if step.order != Order::BestEffort {
+                    continue 'targets;
+                }
+                applies = true;
+            }
+        }
+        if applies {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn insert(
     events: &mut BTreeMap<String, Vec<EventStep>>,
     event: &str,
@@ -399,7 +426,7 @@ pub(super) fn compile(
                 }
             }
         }
-        let required = steps.iter().any(|s| s.order != Order::BestEffort);
+        let required = required_for_all_targets(&steps, &effective["spec"]["agents"])?;
         effective["spec"]["events"][event] = json!({"enabled":true,"required":required,"steps":steps.into_iter().map(|s|s.value).collect::<Vec<_>>()});
     }
     Ok(())

@@ -59,6 +59,91 @@ class TransportValidationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_nul_in_stdio_command_or_argument_prevents_the_whole_merge(self) -> None:
+        for field, config in (
+            ("command", {"command": "node\x00extra"}),
+            ("args", {"command": "node", "args": ["ok.js", "bad\x00arg"]}),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                servers = {"extra": {"command": "local"}, "demo": config}
+                check = self.run_check(servers)
+                self.assertEqual(check.returncode, 1)
+                self.assertIn(f"[demo] {field}", check.stderr)
+                self.assertIn("NUL", check.stderr)
+
+                path = Path(directory) / "settings.json"
+                original = b'{"mcpServers":{"demo":{"command":"working"}}}\n'
+                path.write_bytes(original)
+                result = self.run_cli(
+                    json.dumps({"mcpServers": servers}), "--merge", str(path)
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, check.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_bad_remote_addresses_do_not_replace_working_servers(self) -> None:
+        servers = {
+            "docs": {"httpUrl": "https://example.com:bad/mcp?token=$KEY"},
+            "events": {"url": "/sse"},
+            "missing": {"url": "https:///sse"},
+            "invalid": {"httpUrl": "http://[::1/mcp"},
+            "port": {"url": "http://localhost:65536/"},
+            "scheme": {"httpUrl": "ftp://example.com/data"},
+            "space": {"url": "https://example .com/sse"},
+            "control": {"httpUrl": "https://example.com/\npath"},
+            "bad_var_port": {"httpUrl": "http://$HOST:bad/mcp"},
+            "invalid_var": {"url": "$"},
+        }
+        check = self.run_check(servers)
+        self.assertEqual(check.returncode, 1, check.stdout)
+        for name, config in servers.items():
+            (field,) = config
+            self.assertIn(f"ERROR: [{name}] {field}", check.stderr)
+            self.assertNotIn(config[field], check.stderr)
+        self.assertNotIn("Traceback", check.stderr)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original = b'{"mcpServers":{"docs":{"httpUrl":"https://example.com"}}}\n'
+            path.write_bytes(original)
+            servers["extra"] = {"command": "node"}
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, check.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_remote_addresses_and_runtime_templates_round_trip(self) -> None:
+        servers = {
+            "local": {"url": "http://localhost:8080/sse"},
+            "ipv6": {"httpUrl": "http://[::1]:3000/mcp"},
+            "remote": {"httpUrl": "HTTPS://example.com/path?q=1%202"},
+            "base": {"url": "$BASE_URL/sse"},
+            "braced": {"url": "${EVENTS_URL}"},
+            "bind": {"httpUrl": "http://[${IPV6}]:${PORT}/mcp"},
+            "template": {"httpUrl": "https://${HOST}:$PORT/mcp"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8"))["mcpServers"], servers
+            )
+            check = self.run_cli("--check", str(path))
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_empty_arguments_and_literal_backslashes_are_valid(self) -> None:
+        result = self.run_check({"demo": {"command": "node", "args": ["", r"\u0000"]}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_invalid_merge_precedes_directory_creation_and_backup(self) -> None:
         payload = '{"mcpServers":{"demo":{"url":""}}}'
         with tempfile.TemporaryDirectory() as directory:
@@ -151,6 +236,98 @@ class TransportValidationTests(unittest.TestCase):
         self.assertIn("ERROR: [remote] httpUrl must be a non-empty string", result.stderr)
         self.assertNotIn("[working]", result.stderr)
         self.assertNotIn("OK:", result.stdout)
+
+    def test_invalid_ipv4_hosts_do_not_replace_working_servers(self) -> None:
+        for address in (
+            "http://192.168.1.10.8080/private",
+            "http://192.168.1.300:8080/private",
+            "http://192.168.1.%33%30%30/private",
+            "https://%30%58%31%30%30.1/private",
+            "http://127%2e0%2e65536/private",
+            "http://localhost.8080/private",
+            "https://user:private@127.0.0.999/",
+            "http://$USER:private@192.168.1.300:$PORT/",
+            "http://192..168.1/private",
+            "http://192.168.1.08/private",
+            "http://0x100.0.0.1/private",
+            "http://1.2.3.4.5./private",
+            "http://127.0.65536/private",
+            "http://4294967296/private",
+            "http://" + "9" * 5000 + "/private",
+        ):
+            for field in ("httpUrl", "url"):
+                servers = {"good": {"command": "node"}, "demo": {field: address}}
+                with self.subTest(
+                    address=address[:50], field=field
+                ), tempfile.TemporaryDirectory() as directory:
+                    check = self.run_check(servers)
+                    self.assertEqual(check.returncode, 1, check.stdout)
+                    self.assertIn(
+                        f"ERROR: [demo] {field} has an invalid IPv4 address",
+                        check.stderr,
+                    )
+                    self.assertEqual(len(check.stderr.splitlines()), 1)
+                    self.assertNotIn("private", check.stderr)
+
+                    # The bad entry also keeps the good one from being merged.
+                    path = Path(directory) / "settings.json"
+                    backup = Path(directory) / "settings.json.bak"
+                    original = b'{"mcpServers":{"demo":{"command":"working"}}}\n'
+                    path.write_bytes(original)
+                    backup.write_bytes(b"older backup")
+                    merge = self.run_cli(
+                        json.dumps({"mcpServers": servers}), "--merge", str(path)
+                    )
+                    self.assertEqual(merge.returncode, 1)
+                    self.assertEqual(merge.stderr, check.stderr)
+                    self.assertEqual(merge.stdout, "")
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(backup.read_bytes(), b"older backup")
+                    self.assertEqual(set(path.parent.iterdir()), {path, backup})
+
+    def test_usable_and_undecided_hosts_round_trip(self) -> None:
+        addresses = (
+            "http://192.168.1.10:8080/mcp",
+            "http://255.255.255.255./mcp",
+            # Short, octal and hexadecimal forms that URL parsers accept.
+            "http://127.1/mcp",
+            "http://127%2e0%2e0%2e1/mcp",
+            "http://%30%58%37f.1/mcp",
+            "https://%65xample.com/mcp",
+            "http://127.0.65535/mcp",
+            "http://2130706433/mcp",
+            "http://0177.0.0.0x1/mcp",
+            "http://[::ffff:192.168.1.10]:8080/mcp",
+            # Names with digits, and numbers outside the host.
+            "https://example.com/v1.300?ip=1.2.3.400",
+            "https://1.300@example.com/mcp",
+            "https://10.example.com/mcp",
+            "https://mcp-300.internal:8080/mcp",
+            "https://1.2.3.4.5.nip.io/mcp",
+            "https://server.v2/mcp",
+            # The real host is known only at runtime, or needs IDNA mapping.
+            "http://192.168.1.$LAST:8080/mcp",
+            "http://$SUBNET.300/mcp",
+            "http://192.168.1.300$SUFFIX/mcp",
+            "http://[fe80::${LAST}]:8080/mcp",
+            "http://192\u3002168.300/mcp",
+        )
+        servers = {
+            f"{field}-{index}": {field: address}
+            for field in ("httpUrl", "url")
+            for index, address in enumerate(addresses)
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8"))["mcpServers"], servers
+            )
+            check = self.run_cli("--check", str(path))
+            self.assertEqual(check.returncode, 0, check.stderr)
 
 
 if __name__ == "__main__":

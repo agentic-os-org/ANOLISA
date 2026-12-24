@@ -175,3 +175,59 @@ def test_equal_fresh_timestamps_have_deterministic_filename_order(prompt_session
 
     actions.append(created)
     assert module._send_prompt("prompt", "agent", 10) == str(last)
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [
+        ([], ""),
+        ([("assistant", [{"type": "toolCall"}]), ("toolResult", "done")], ""),
+        (
+            [
+                ("assistant", [{"type": "toolCall"}]),
+                ("toolResult", "done"),
+                ("assistant", "current answer"),
+            ],
+            "current answer",
+        ),
+        ([("assistant", [{"type": "text", "text": "new reply"}])], "new reply"),
+    ],
+)
+def test_reused_session_only_answers_the_latest_prompt(prompt_session, tail, expected):
+    module, sessions, actions, _, _ = prompt_session
+    path = sessions / "existing.jsonl"
+
+    def append(messages):
+        with path.open("a", encoding="utf-8") as stream:
+            for role, content in messages:
+                message = {"role": role, "content": content}
+                print(json.dumps({"type": "message", "message": message}), file=stream)
+
+    append([("user", "first"), ("assistant", "previous answer")])
+    actions.append(lambda: append([("user", "second"), *tail]))
+
+    selected = module._send_prompt("second", "agent", 10)
+    assert selected == str(path)
+    assert module._parse_assistant_response(selected) == expected
+
+
+@pytest.mark.parametrize("reason", ["aborted", "error"])
+@pytest.mark.parametrize("recovered", [False, True])
+def test_prompt_ignores_failed_replies(
+    prompt_session: tuple, reason: str, recovered: bool
+) -> None:
+    module, sessions, actions, _, _ = prompt_session
+    path = sessions / "requested.jsonl"
+
+    def reply(text: str, stop: str) -> str:
+        msg = {"role": "assistant", "content": text, "stopReason": stop}
+        event = {"type": "message", "timestamp": "2026-07-03T12:00:00Z", "message": msg}
+        return json.dumps(event) + "\n"
+
+    rows = reply("Partial answer", reason)
+    if recovered:
+        rows += reply("Booked", "stop")
+    actions.append(lambda: path.write_text(rows, encoding="utf-8"))
+    session = module._send_prompt("Book a meeting", "agent", 10)
+    assert session == str(path)
+    assert module._parse_assistant_response(session) == ("Booked" if recovered else "")

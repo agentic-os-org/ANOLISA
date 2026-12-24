@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import re
+import stat
 from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import closing
@@ -33,15 +34,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
 
-# OpenClaw 2026.8.2 keeps transcripts in SQLite and writes no session JSONL at
-# all. A profile that has the SQLite store but no JSONL is not an empty run --
-# it is a run this extractor cannot read, and reporting zero traces for it was
-# indistinguishable from an agent that did nothing.
-_AGENT_SQLITE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
-
-
 _LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DECODER = json.JSONDecoder()
+_NS_FIELDS = ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs")
+_TIME_FIELDS = (*_NS_FIELDS, "timestamp", "created_at", "createdAt", "time")
 
 
 def _logical_records(physical_line: str) -> Iterable[str]:
@@ -63,7 +59,7 @@ def _logical_records(physical_line: str) -> Iterable[str]:
             pos += 1
         try:
             _, end = _DECODER.raw_decode(text, pos)
-        except ValueError:
+        except (ValueError, RecursionError):
             end = start
         if end > boundary.start():
             boundary = _LEGACY_BREAK.search(text, end)
@@ -77,7 +73,7 @@ def _logical_records(physical_line: str) -> Iterable[str]:
 def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
     """Yield decoded records without retaining the entire raw transcript."""
     line_number = 0
-    with path.open("r", encoding="utf-8", errors="surrogateescape") as handle:
+    with path.open("r", encoding="utf-8-sig", errors="surrogateescape") as handle:
         for physical_line in handle:
             for raw_line in _logical_records(physical_line):
                 line_number += 1
@@ -86,7 +82,7 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
                     if not line:
                         continue
                     entry = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (ValueError, RecursionError) as exc:
                     logger.warning(
                         "Skipping malformed OpenClaw JSONL line file=%s line=%s error=%s", path, line_number, exc
                     )
@@ -96,14 +92,29 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
 
 
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
-    for key in ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs"):
+    for key in _TIME_FIELDS:
         value = entry.get(key)
-        if isinstance(value, int):
-            return value
-    for key in ("timestamp", "created_at", "createdAt", "time"):
-        value = entry.get(key)
-        if isinstance(value, str) and value.strip():
-            return parse_time_value(value)
+        if value is None:
+            continue
+        try:
+            if isinstance(value, bool):
+                raise ValueError("expected a timestamp, got a boolean")
+            if key in _NS_FIELDS:
+                if not isinstance(value, int):
+                    continue
+                instant = value
+            elif isinstance(value, int) and value >= 0:
+                instant = parse_time_value(str(value))
+            elif isinstance(value, str) and value.strip():
+                instant = parse_time_value(value)
+            else:
+                continue
+            # Even a valid ISO fraction can round past year 9999. Check before
+            # this value can displace a usable fallback or affect the window.
+            ns_to_iso(instant)
+            return instant
+        except (ExtractionError, ValueError, OverflowError) as exc:
+            logger.warning("Skipping malformed OpenClaw timestamp field=%s value=%r error=%s", key, value, exc)
     return None
 
 
@@ -159,6 +170,10 @@ def _format_assistant_part(part: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _normalize_parts(parts: list[Any]) -> list[dict[str, Any]]:
+    return [_normalize_part(part) for part in parts if isinstance(part, dict)]
+
+
 def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
     parts = entry.get("parts")
     if not isinstance(parts, list):
@@ -168,9 +183,14 @@ def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(parts, list):
                 parts = message.get("content")
     if isinstance(parts, list):
-        return [_normalize_part(part) for part in parts if isinstance(part, dict)]
+        return _normalize_parts(parts)
 
     content = entry.get("content")
+    if isinstance(content, list):
+        # Flat messages may also carry fallback text when the list is empty.
+        blocks = _normalize_parts(content)
+        if blocks:
+            return blocks
     if isinstance(content, str) and content:
         return [{"type": "text", "content": content}]
 
@@ -476,6 +496,11 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
                 tool_result_lines += response_text_metrics["tool_response_lines"]
                 tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]
 
+            # Older usage records may omit the role. Tool results must stay
+            # pending until the next model turn, even if they carry usage.
+            if role is not None and role != "assistant":
+                continue
+
             raw_usage = _entry_usage(entry)
             usage = _normalize_usage(raw_usage)
             if not usage:
@@ -609,19 +634,46 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
     }
 
 
+def _profile_path_mode(path: Path) -> int:
+    """Treat absent optional paths as missing, not inaccessible ones."""
+    try:
+        return path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError as exc:
+        raise ExtractionError(f"Cannot inspect OpenClaw path {path}: {exc}") from exc
+
+
+def _profile_entries(directory: Path, *, optional: bool = True) -> list[Path]:
+    # Path.glob suppresses scan errors. Once a directory is present, even
+    # an error midway through enumeration must abort the whole collection.
+    if optional and not stat.S_ISDIR(_profile_path_mode(directory)):
+        return []
+    try:
+        return sorted(directory.iterdir())
+    except OSError as exc:
+        raise ExtractionError(f"Cannot scan OpenClaw directory {directory}: {exc}") from exc
+
+
 def _session_files_in_profile(profile_dir: Path) -> list[Path]:
-    return sorted(profile_dir.glob("agents/*/sessions/*.jsonl"))
+    agents = _profile_entries(profile_dir / "agents")
+    # OpenClaw writes <id>.trajectory.jsonl beside the transcript. Counting
+    # that sidecar as a session also masks the SQLite-only diagnostic.
+    sessions = [
+        path
+        for agent in agents
+        for path in _profile_entries(agent / "sessions")
+        if path.match("*.jsonl") and not path.match("*.trajectory.jsonl")
+    ]
+    if not sessions:
+        _reject_sqlite_only_profile(profile_dir, agents)
+    return sessions
 
 
-def _reject_sqlite_only_profile(profile_dir: Path) -> None:
-    """Fail when a profile stores its transcript somewhere this reader cannot see.
-
-    Raises:
-        ExtractionError: The profile holds an agent SQLite store but no session
-            JSONL, so a silently empty trace set could be mistaken for a run
-            with nothing to record.
-    """
-    stores = sorted(profile_dir.glob(_AGENT_SQLITE_GLOB))
+def _reject_sqlite_only_profile(profile_dir: Path, agents: list[Path]) -> None:
+    """Don't mistake SQLite-only transcripts for an empty run."""
+    candidates = (agent / "agent/openclaw-agent.sqlite" for agent in agents)
+    stores = [store for store in candidates if _profile_path_mode(store)]
     if not stores:
         return
     raise ExtractionError(
@@ -636,32 +688,35 @@ def _iter_session_files(
     profiles_root: Path | None,
     profile_dirs: Iterable[str | Path] | None,
 ) -> list[Path]:
+    if profile_dirs is None:
+        if profiles_root is None:
+            return []
+        profiles_root = profiles_root.expanduser()
+        if not _profile_path_mode(profiles_root):
+            logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
+            return []
+        candidates: Iterable[Path] = _profile_entries(profiles_root, optional=False)
+    else:
+        candidates = (Path(path).expanduser() for path in profile_dirs)
+
     session_files: list[Path] = []
-
-    if profile_dirs is not None:
-        for raw_profile_dir in profile_dirs:
-            profile_dir = Path(raw_profile_dir).expanduser()
-            if not profile_dir.exists():
-                logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
-                continue
-            found = _session_files_in_profile(profile_dir)
-            if not found:
-                _reject_sqlite_only_profile(profile_dir)
-            session_files.extend(found)
-        return sorted(dict.fromkeys(session_files))
-
-    if profiles_root is None:
-        return []
-
-    profiles_root = profiles_root.expanduser()
-    if not profiles_root.exists():
-        logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
-        return []
-    for profile_dir in sorted(path for path in profiles_root.iterdir() if path.is_dir()):
-        found = _session_files_in_profile(profile_dir)
-        if not found:
-            _reject_sqlite_only_profile(profile_dir)
-        session_files.extend(found)
+    seen_profiles: set[Path] = set()
+    for profile_dir in candidates:
+        mode = _profile_path_mode(profile_dir)
+        if not mode:
+            logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
+            continue
+        if not stat.S_ISDIR(mode):
+            continue
+        # Use the resolved path for identity but retain the selected path in each trace.
+        try:
+            resolved = profile_dir.resolve()
+        except OSError as exc:
+            raise ExtractionError(f"Cannot resolve OpenClaw profile {profile_dir}: {exc}") from exc
+        if resolved in seen_profiles:
+            continue
+        seen_profiles.add(resolved)
+        session_files.extend(_session_files_in_profile(profile_dir))
     return sorted(session_files)
 
 

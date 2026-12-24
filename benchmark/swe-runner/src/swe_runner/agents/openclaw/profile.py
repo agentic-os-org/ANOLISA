@@ -27,7 +27,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from swe_runner.agents import AgentEnvironmentError
-from swe_runner.agents.openclaw.config import resolve_openclaw_config_path
+from swe_runner.agents.openclaw.config import (
+    resolve_openclaw_config_path,
+    resolve_openclaw_config_path_from_env,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -167,19 +170,28 @@ class OpenClawCaseProfileManager:
     def _copy_base_config(self, target_config_path: Path) -> None:
         source_config_path = resolve_openclaw_config_path(self._base_config_path)
         if source_config_path.exists():
+            if not source_config_path.is_file():
+                raise AgentEnvironmentError(f"OpenClaw base config is not a file: {source_config_path}")
             shutil.copy2(source_config_path, target_config_path)
             return
 
-        # An explicitly requested base config carries the run's provider and plugin
-        # wiring, so falling back to an empty config would silently measure a
-        # different setup than the caller asked for.
-        if self._base_config_path is not None:
+        if source_config_path.is_symlink():
+            raise AgentEnvironmentError(f"OpenClaw base config is a broken symlink: {source_config_path}")
+
+        # An explicitly requested base config (--base-config or OPENCLAW_CONFIG_PATH)
+        # carries the run's provider and plugin wiring, so falling back to an empty
+        # config would silently measure a different setup than the caller asked for.
+        env_config_path = resolve_openclaw_config_path_from_env() if self._base_config_path is None else None
+        if self._base_config_path is not None or (
+            env_config_path is not None and source_config_path == env_config_path
+        ):
             raise AgentEnvironmentError(f"OpenClaw base config not found: {source_config_path}")
 
         target_config_path.write_text(json.dumps({}, indent=2), encoding="utf-8")
         logger.warning("OPENCLAW_BASE_CONFIG_MISSING path=%s using_empty_config=true", source_config_path)
 
     def _ensure_profile_link(self, link_path: Path, profile_dir: Path) -> bool:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
         if link_path.is_symlink():
             if link_path.resolve(strict=False) == profile_dir.resolve(strict=False):
                 return False

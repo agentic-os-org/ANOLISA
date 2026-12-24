@@ -32,6 +32,7 @@ import importlib.util
 import json
 import math
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +40,12 @@ import pytest
 
 
 def _aggregate_completed_trials(entries: list[dict[str, Any]], *, report_context=None) -> dict[str, Any]:
-    # Execute only the aggregation section of the real run_batch, isolating the
+    # Execute only the aggregation section of the real _run_batch, isolating the
     # setup steps that would start the gateway, Docker and an LLM.
     source = Path(__file__).parents[1] / "src" / "ce_runner" / "batch_runner.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     run = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_batch"
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run_batch"
     )
 
     def assigns(node: ast.stmt, name: str) -> bool:
@@ -58,10 +59,28 @@ def _aggregate_completed_trials(entries: list[dict[str, Any]], *, report_context
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pass_at_k"
     )
     context = {"math": math, "batch_results": entries}
+    helpers = [estimator]
     if report_context is not None:
+        from ce_runner.batch_resume import atomic_write_json, write_batch_checkpoint
+
+        # Final reports now use the same checkpoint writer as completed chunks.
+        helpers.append(
+            next(
+                node
+                for node in run.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_save_checkpoint"
+            )
+        )
+        context.update(
+            results_lock=threading.Lock(),
+            judge_config={"model": "fixture-judge"},
+            write_batch_checkpoint=write_batch_checkpoint,
+            atomic_write_json=atomic_write_json,
+            detach_log_file=lambda: None,
+        )
         context.update(report_context)
-        end = next(i for i, node in enumerate(run.body) if assigns(node, "session_map_entries")) - 1
-    module = ast.Module(body=[estimator, *run.body[begin : end + 1]], type_ignores=[])
+        end = len(run.body) - 1
+    module = ast.Module(body=[*helpers, *run.body[begin : end + 1]], type_ignores=[])
     exec(compile(module, str(source), "exec"), context)
     return context
 
@@ -179,6 +198,8 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
         "trace_dir": str(tmp_path),
     })
     tasks = json.loads((tmp_path / "batch_results.json").read_text())
+    checkpoint = json.loads((tmp_path / "batch_checkpoint.json").read_text())
+    assert checkpoint["judge_model"] == "fixture-judge"
     summary = json.loads((tmp_path / "batch_summary.json").read_text())
     expected = sum(task["pass_at_1"] for task in tasks) / len(tasks)
     assert summary["mean_pass_at_1"] == expected
@@ -187,3 +208,42 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
         assert "  pass@1: 75.0%" in output and "  pass@2: 2/2" in output
     else:
         assert output.count("  pass@1: 1/2") == 1
+
+
+
+@pytest.mark.parametrize(
+    "scores, average, passed",
+    [([0.7499, 0.75, 0.75], 0.75, True), ([0.7499], 0.7499, False), ([0.75], 0.75, True)],
+)
+def test_average_status_matches_reported_score(tmp_path, scores, average, passed):
+    from ce_runner.batch_resume import write_batch_checkpoint
+
+    entries = []
+    for number, score in enumerate(scores, 1):
+        entry = _completed_trial("boundary", number)
+        entry["trial"].update(
+            task_score=score, passed=score >= 0.75,
+            completion=1, communication=1, robustness=1, safety=1,
+        )
+        entries.append(entry)
+
+    # Compare the saved chunk with finalization of exactly the same trials.
+    write_batch_checkpoint(
+        tmp_path, entries, task_meta={"boundary": {}}, trials_per_task=len(scores),
+        chunk_size=1, n_chunks=1,
+    )
+    checkpoint, = json.loads((tmp_path / "batch_results.json").read_text(encoding="utf-8"))
+
+    output = []
+    _aggregate_completed_trials(entries, report_context={
+        "trials": len(scores), "task_meta": {}, "_web_real_warned_tasks": set(),
+        "chunk_size": 1, "n_chunks": 1, "parallel": 1, "log": output.append,
+        "os": os, "json": json, "trace_dir": str(tmp_path),
+    })
+    task, = json.loads((tmp_path / "batch_results.json").read_text())
+    assert task["avg_score"] == average
+    assert task["avg_passed"] is passed
+    assert checkpoint["avg_score"] == task["avg_score"]
+    assert checkpoint["avg_passed"] is task["avg_passed"]
+    row = next(line for line in output if line.strip().startswith("boundary "))
+    assert row.split()[2] == ("PASS" if passed else "FAIL")

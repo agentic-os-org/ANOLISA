@@ -22,6 +22,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -133,6 +134,46 @@ def test_collect_env_snapshot_handles_invalid_timeout_and_nullable_sections(
     assert snap["cmd:echo hi"] == {"exit_code": 0, "stdout": "ok"}
 
 
+@pytest.mark.parametrize(
+    "failure", ["timeout", "invalid_json", "glob", "match", "missing", "empty"]
+)
+def test_snapshot_read_distinguishes_collection_failure_from_missing_output(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from ce_runner import sandbox
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/glob":
+            if failure == "empty":
+                return httpx.Response(200, json={"files": []})
+            if failure == "glob":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"files": [{"path": "/frame.png"}]})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("", request=request)
+        if failure == "invalid_json":
+            return httpx.Response(200, content=b'{"frames":')
+        if failure == "missing":
+            return httpx.Response(200, json={"error": "File not found: /frame.png"})
+        return httpx.Response(503, json={"detail": "unavailable"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(sandbox.httpx, "Client", lambda **kw: client)
+    pattern = "/*.png" if failure in {"glob", "match", "empty"} else "/frame.png"
+    snap = sandbox.collect_env_snapshot(
+        "http://sandbox.local", {"env_snapshot_files": [pattern]}
+    )
+    if failure == "empty":
+        assert snap == {}
+        return
+    entry = snap["file:/*.png" if failure == "glob" else "file:/frame.png"]
+    if failure == "missing":
+        assert entry == {"error": "File not found: /frame.png"}
+    else:
+        assert entry["capture_failed"] is True
+        assert entry["error"]
+
+
 def test_collect_env_snapshot_isolates_http_errors_and_malformed_glob_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -208,6 +249,8 @@ def test_collect_env_snapshot_isolates_http_errors_and_malformed_glob_entries(
     assert "sandbox crashed" in snap["cmd:err_500"]["error"]
     assert snap["cmd:good_cmd"] == {"exit_code": 0, "stdout": "fine"}
 
+    assert snap["file:/null/*"]["capture_failed"] is True
+    assert snap["file:/mixed/*"]["capture_failed"] is True
     assert "HTTP 503" in snap["file:/err/*"]["error"]
     assert snap["file:/mixed/ok.png"] == {
         "content": base64.b64encode(b"PNG").decode(),
@@ -282,6 +325,53 @@ def test_save_env_snapshot_preserves_json_and_disambiguates_duplicate_names(
 
 
 # ── execute_task_sandbox teardown & dynamic OPENCLAW_CONFIG ───────────────────
+
+
+@pytest.mark.parametrize("reset_status", [204, 503])
+def test_single_task_clears_probe_before_gateway_start(
+    tmp_path, monkeypatch, reset_status
+):
+    from ce_runner import infra, sandbox
+
+    task = tmp_path / "task.yaml"
+    task.write_text(
+        "task_id: T_PROBE\nservices:\n  - name: contacts\n    port: 9103\n"
+        "    health_check: http://localhost:9103/contacts/search\n"
+        "    reset_endpoint: http://localhost:9103/contacts/reset\n",
+        encoding="utf-8",
+    )
+    definition = SimpleNamespace(task_id="T_PROBE", sandbox_files=[])
+    runner = Mock()
+    runner.start_container.return_value = SimpleNamespace(sandbox_url="unused")
+    runner.inject_files.return_value = 0
+    _install_fake_claw_eval(monkeypatch, definition, Mock(return_value=runner))
+    monkeypatch.setattr(
+        infra, "configure_tools", Mock(return_value=("agent", None, None))
+    )
+    monkeypatch.setattr(infra, "cleanup_mock_services", Mock())
+    monkeypatch.setattr(infra, "kill_mcp_bridges", Mock())
+    gateway = Mock(return_value=False)
+    monkeypatch.setattr(infra, "restart_gateway", gateway)
+
+    audit = []
+
+    def post(url, **kwargs):
+        if url.endswith("/search"):
+            audit.append("search")
+            return httpx.Response(200)
+        if reset_status == 204:
+            audit.clear()
+        return httpx.Response(reset_status)
+
+    monkeypatch.setattr(httpx, "post", post)
+    result = sandbox.execute_task_sandbox(str(task), str(tmp_path), str(tmp_path), {})
+    runner.stop_container.assert_called_once()
+    if reset_status == 204:
+        gateway.assert_called_once()
+        assert audit == []
+    else:
+        gateway.assert_not_called()
+        assert "reset contacts returned HTTP 503" in result["error"]
 
 
 def test_execute_task_sandbox_stops_container_and_cleans_resources_on_teardown_failure(
@@ -585,9 +675,11 @@ def test_run_single_phase1_error_respects_skip_cleanup_dirs_and_dynamic_config(
     assert len(cleanup_calls) == 1
 
 
+@pytest.mark.parametrize("skip_cleanup_agent_dirs", [None, True])
 def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    skip_cleanup_agent_dirs: bool | None,
 ) -> None:
     from ce_runner import run_task
 
@@ -595,6 +687,15 @@ def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     task_yaml.write_text("task_id: T_CRASH\n", encoding="utf-8")
     dynamic_openclaw_cfg = str(tmp_path / "state" / "openclaw.json")
     monkeypatch.setenv("OPENCLAW_CONFIG", dynamic_openclaw_cfg)
+
+    config_path = None
+    if skip_cleanup_agent_dirs is not None:
+        cfg_yaml = tmp_path / "config.yaml"
+        cfg_yaml.write_text(
+            "runner:\n  skip_cleanup_agent_dirs: true\njudge: null\nmodel: null\n",
+            encoding="utf-8",
+        )
+        config_path = str(cfg_yaml)
 
     registered_callbacks: list = []
     monkeypatch.setattr(atexit, "register", lambda fn: registered_callbacks.append(fn) or fn)
@@ -629,7 +730,7 @@ def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     args = SimpleNamespace(
         task=str(task_yaml),
         timeout=30,
-        config=None,
+        config=config_path,
         sandbox_image=None,
         trace_prefix="test",
     )
@@ -641,5 +742,11 @@ def test_run_single_emergency_cleanup_reaps_mcp_bridges_and_uses_dynamic_config(
     assert events == [
         ("cleanup_mock_services", None),
         ("kill_mcp_bridges", str(task_yaml.resolve())),
-        ("cleanup_config", {"config_path": dynamic_openclaw_cfg, "skip_dirs": False}),
+        (
+            "cleanup_config",
+            {
+                "config_path": dynamic_openclaw_cfg,
+                "skip_dirs": bool(skip_cleanup_agent_dirs),
+            },
+        ),
     ]

@@ -42,6 +42,9 @@ QWENPAW_WORKING_DIR=/absolute/qwenpaw-home target/debug/aw run \
 - **执行顺序、Offload 与租约**：Before 正序执行、After 逆序展开。Offload 工具保留 Scope 直至生成器、Hook 与后台完成回调全部结束；
   后台 HTTP 输出与下一轮提示在必要回调全部成功后发布。应用凭据扩展每轮提供一份带幂等脱敏器的
   [私有执行租约](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)。原生权限在 AW Hook 之前运行。
+- **原生工具拒绝**。Coordinator 的 `before` 回调可抛出不带系统错误码的 `PermissionError`，拒绝单次工具调用。
+  QwenPaw 跳过工具执行。AW 将固定错误交给已配置的 `tool.after` 检查。Agent 可以继续当前回复。
+  带系统错误码的权限异常和 `after` 回调异常仍按 Hook 故障处理。
 - **结果替换与扣留**：`on_error: report` 下，已确认回调完成的替换 Provider 故障返回不含原文的固定错误，Agent 可继续调用其他工具。
   结构化 Provider 与布尔 Hook 的 `withhold_result`（仅普通 resident 启动）以及私有执行会暂扣匹配工具的流式分片，待检查和清理完成后交付单个审核分片
   （未命中工具保持原生流式）。托管启动下原生 Hook 或生命周期故障会封锁 Agent（清理超时或状态不明会全进程封锁直至重启；停机共享 10 秒排空预算）。

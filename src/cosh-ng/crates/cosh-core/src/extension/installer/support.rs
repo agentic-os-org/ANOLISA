@@ -366,6 +366,19 @@ pub(super) fn create_directory_link(
     ))
 }
 
+pub(super) fn expected_desired_state(state_dir: Option<&Path>, name: &str) -> String {
+    state::load(state_dir)
+        .map(|loaded| {
+            if loaded.state.disabled.contains(name) {
+                "disabled"
+            } else {
+                "enabled"
+            }
+        })
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 pub(super) fn validate_operation_id(operation_id: &str) -> Result<(), InstallerError> {
     Uuid::parse_str(operation_id).map_err(|_| {
         InstallerError::new(

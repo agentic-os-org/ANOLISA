@@ -31,7 +31,9 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         if not WRAPPER_SH.is_file():
             raise unittest.SkipTest(f"missing wrapper: {WRAPPER_SH}")
 
-    def _run_with_stub_python(self, argv: list[str]) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
+    def _run_with_stub_python(
+        self, argv: list[str], locale: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_json = root / "captured_argv.json"
@@ -50,6 +52,9 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             env = dict(os.environ)
             env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
             env["CAPTURE_ARGV_PATH"] = str(out_json)
+            if locale is not None:
+                env["LC_ALL"] = locale
+                env["LANG"] = locale
 
             proc = subprocess.run(
                 [self.bash, str(WRAPPER_SH), *argv],
@@ -73,6 +78,14 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             (["--apikey=sk-eq-2", "--provider=coding-plan"], ["--api-key", "sk-eq-2", "--billing", "coding"]),
             (["--apikey=sk-eq-3", "--provider=token"], ["--api-key", "sk-eq-3", "--billing", "token"]),
             (["--apikey=sk-eq-4", "--provider=custom-gw"], ["--api-key", "sk-eq-4", "--provider-id", "custom-gw"]),
+            (["--apikey=sk-eq-5", "--provider=standard"], ["--api-key", "sk-eq-5", "--billing", "payg"]),
+            (["--apikey=sk-eq-6", "--provider=postpaid"], ["--api-key", "sk-eq-6", "--billing", "payg"]),
+            (["--apikey=sk-eq-7", "--provider=  PAYG  "], ["--api-key", "sk-eq-7", "--billing", "payg"]),
+            (["--apikey=sk-eq-8", "--provider=Coding-Plan"], ["--api-key", "sk-eq-8", "--billing", "coding"]),
+            (["--apikey=sk-eq-9", "--provider=TOKEN-PLAN"], ["--api-key", "sk-eq-9", "--billing", "token"]),
+            (["--apikey=sk-eq-10", "--provider=MyCustomGW"], ["--api-key", "sk-eq-10", "--provider-id", "MyCustomGW"]),
+            (["--apikey=sk-sp-eq-11", "--provider=bailian-coding-plan"], ["--api-key", "sk-sp-eq-11", "--billing", "coding"]),
+            (["--apikey=sk-sp-eq-12", "--provider=bailian-token-plan"], ["--api-key", "sk-sp-eq-12", "--billing", "token"]),
         ]
         for raw_args, expected_tail in cases:
             with self.subTest(raw_args=raw_args):
@@ -152,6 +165,172 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("--billing", proc.stdout)
+
+
+    def _run_real_wrapper(self, provider: str, api_key: str, locale: str | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "openclaw.json"
+            env = dict(os.environ)
+            env["HOME"] = str(root)
+            if locale is not None:
+                env["LC_ALL"] = locale
+                env["LANG"] = locale
+            proc = subprocess.run(
+                [
+                    self.bash, str(WRAPPER_SH),
+                    "--provider", provider,
+                    "--apikey", api_key,
+                    "--config", str(config),
+                    "--skip-preflight", "--skip-gateway", "--skip-install-openclaw",
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            return json.loads(config.read_text(encoding="utf-8"))
+
+    def test_bailian_plan_provider_ids_keep_their_plan_base_url(self) -> None:
+        """Documented provider ids must not fall back to the pay-as-you-go URL."""
+        cases = [
+            ("bailian-coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", "https://coding.dashscope.aliyuncs.com/apps/anthropic"),
+            ("bailian-token-plan", "sk-sp-{{SECRET_9uap2tx6}}", "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic"),
+        ]
+        for provider, api_key, expected_base_url in cases:
+            with self.subTest(provider=provider):
+                config = self._run_real_wrapper(provider, api_key)
+                providers = config["models"]["providers"]
+                self.assertEqual(list(providers), [provider])
+                self.assertEqual(providers[provider]["baseUrl"], expected_base_url)
+
+
+    def test_unicode_space_padded_aliases_classify_in_the_c_locale(self) -> None:
+        """bash [:space:] is ASCII-only under LC_ALL=C; the Python side is not."""
+        cases = [
+            ("\u00a0coding-plan", ["--api-key", "sk-ws-1", "--billing", "coding"]),
+            ("\u3000token-plan", ["--api-key", "sk-ws-2", "--billing", "token"]),
+            ("bailian-coding-plan\u00a0", ["--api-key", "sk-ws-3", "--billing", "coding"]),
+        ]
+        for provider, expected_tail in cases:
+            for locale in ("C", "en_US.UTF-8"):
+                with self.subTest(provider=provider, locale=locale):
+                    proc, captured = self._run_with_stub_python(
+                        ["--apikey", expected_tail[1], f"--provider={provider}"], locale=locale
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    self.assertEqual(captured[1:], expected_tail)
+
+    def test_mixed_ascii_and_unicode_padding_classifies_in_the_c_locale(self) -> None:
+        """Peeling must mix ASCII and Unicode whitespace, not run one pass of each."""
+        cases = [
+            ("\u00a0 coding-plan", ["--api-key", "sk-mix-1", "--billing", "coding"]),
+            ("token-plan \u3000", ["--api-key", "sk-mix-2", "--billing", "token"]),
+            (" \u3000bailian-coding-plan\u00a0 ", ["--api-key", "sk-mix-3", "--billing", "coding"]),
+        ]
+        for provider, expected_tail in cases:
+            for locale in ("C", "en_US.UTF-8"):
+                with self.subTest(provider=provider, locale=locale):
+                    proc, captured = self._run_with_stub_python(
+                        ["--apikey", expected_tail[1], f"--provider={provider}"], locale=locale
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    self.assertEqual(captured[1:], expected_tail)
+
+    def test_whitespace_only_provider_value_is_rejected(self) -> None:
+        for value in ("\u3000", "\u00a0", " \t ", "\u001c\u001d", "\u00a0 \u3000", "\u001c \u00a0"):
+            with self.subTest(value=value):
+                proc, captured = self._run_with_stub_python(
+                    [f"--provider={value}", "--apikey", "sk-ws-4"], locale="C"
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertIn("missing value for --provider", proc.stderr)
+                self.assertIsNone(captured)
+
+    def test_unicode_space_padded_alias_keeps_its_plan_endpoint_in_the_c_locale(self) -> None:
+        config = self._run_real_wrapper("\u00a0coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", locale="C")
+        providers = config["models"]["providers"]
+        self.assertEqual(list(providers), ["bailian-coding-plan"])
+        self.assertEqual(
+            providers["bailian-coding-plan"]["baseUrl"],
+            "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+        )
+
+
+class TestInstallOpenclawWrapperMissingValueMessages(unittest.TestCase):
+    """A missing --apikey/--provider value prints the same clean message as --flag=."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bash = shutil.which("bash")
+        if not cls.bash:
+            raise unittest.SkipTest("bash not available")
+
+    def _run(self, argv: list[str]) -> tuple[subprocess.CompletedProcess[str], bool]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "python-invoked"
+            bindir = root / "bin"
+            bindir.mkdir()
+            stub = bindir / "python3"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import os\n"
+                "open(os.environ['WRAPPER_MARKER'], 'w').close()\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+            env["WRAPPER_MARKER"] = str(marker)
+            proc = subprocess.run(
+                [self.bash, str(WRAPPER_SH), *argv],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            return proc, marker.exists()
+
+    def test_missing_separate_value_matches_empty_equals_message(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                separate, invoked_sep = self._run([flag])
+                equals, invoked_eq = self._run([flag + "="])
+                self.assertEqual(separate.returncode, 1, separate.stderr)
+                self.assertEqual(equals.returncode, 1, equals.stderr)
+                self.assertEqual(separate.stderr.strip(), f"missing value for {flag}")
+                self.assertEqual(separate.stderr, equals.stderr)
+                self.assertFalse(invoked_sep)
+                self.assertFalse(invoked_eq)
+
+    def test_missing_value_has_no_shell_line_diagnostic(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                proc, invoked = self._run(["--skip-install-openclaw", flag])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertNotIn("install-openclaw.sh: line", proc.stderr)
+                self.assertNotIn("parameter null", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertFalse(invoked)
+
+    def test_empty_separate_value_is_rejected_like_a_missing_one(self) -> None:
+        for flag in ("--apikey", "--provider"):
+            with self.subTest(flag=flag):
+                proc, invoked = self._run([flag, ""])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stderr.strip(), f"missing value for {flag}")
+                self.assertFalse(invoked)
+
+    def test_present_separate_values_still_reach_python(self) -> None:
+        proc, invoked = self._run(["--apikey", "sk-test-value", "--provider", "aliyun"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(invoked)
 
 
 if __name__ == "__main__":

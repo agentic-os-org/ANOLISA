@@ -145,7 +145,15 @@ External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机�
 
 External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
 只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
-OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
+OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL
+普通文件，跳过稍后写入的 `*.trajectory.jsonl` 轨迹文件。如果选中的
+会话没有可用轮次，运行器会省略用量，不会借用旧会话的统计。
+
+运行器统计助手消息的 token 用量，同时兼容缺少 `message.role` 字段的旧记录。
+损坏的记录和其他角色的消息不影响总量和输入增量。每轮的
+`totalTokens` 须为正整数，`input` 和 `output` 须为非负整数，缺省按零计算。
+总量为所有有效轮次的输入和输出之和，输入增量按相邻有效轮次计算。
+没有有效轮次时，试验元数据中不写入 `session_tokens`。
 
 ### Installed mode（harbor 内置）
 
@@ -172,13 +180,34 @@ harbor run \
 5. 将结果反馈给 OpenClaw 进入下一轮迭代
 6. 当 OpenClaw 输出 `TASK_COMPLETE` 或达到 `OPENCLAW_MAX_ITERATIONS` 时停止
 
+状态字段为 `TASK_COMPLETE: 0`、`TASK_COMPLETE: null` 或 `TASK_COMPLETE = no` 时，试验会继续。
+
+如果 CLI 正常退出，但标准输出和标准错误都没有返回 JSON 回复，试验会报错并停止。无输出超时仍允许重试一次。收到不含命令的有效回复时，运行器仍可继续下一轮。
+
+即使 CLI 退出码为 0，当前轮次也可能失败。如果响应中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `error` 或 `aborted`，或 `meta.error.kind` 为非空字符串，外部 Agent 会将试验标为失败。试验元数据会保留该轮响应和此前的命令结果。Agent 不会执行该轮响应中的命令，也不会接受其中的 `TASK_COMPLETE`。
+
 OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout 和 stderr 均到达 EOF，并始终检查原有超时和 stdout 大小守卫。因此，后代进程保持管道打开时，等待仍受限制；限制允许范围内的尾部输出会被保留。总超时守卫为 `max(OPENCLAW_TIMEOUT, 600)` 秒；无输出守卫仅在从未收到 stdout 时生效。
 
-守卫触发时，runner 停止收集输出、关闭自身的管道读端，并在直接子进程仍运行时终止它；它不会终止整个后代进程组。守卫会记录到 runner 日志中；直接子进程若已经退出，即使剩余输出被截断，也保留其原有退出码。
+守卫触发时，运行器会记录原因、停止收集输出并关闭管道读端。运行器会终止仍在运行的 OpenClaw 进程，在 POSIX 系统上还会尝试终止它的独立进程组。达到总超时或超过输出上限时，即使直接子进程已成功退出，本轮也会失败。运行器会保留已收集的输出供排查，跳过本轮命令，并保留原有的非零退出码。
+
+如果 Harbor 在 OpenClaw 首次调用或重试期间取消试验，外部代理会终止本次调用，等工作线程完成清理后再向调用方返回取消状态。仍在排队等待工作线程的调用会被跳过。
+
+### 命令反馈长度限制
+
+运行器用一个 `--message` 参数发送命令结果，最多 131,071 个 UTF-8 字节。如果 OpenClaw
+在 `meta.finalPromptText` 中回传提示词，运行器会计算 JSON 转义后的长度，并根据回复
+所在的输出流使用 `OPENCLAW_MAX_STDOUT_BYTES` 或 `OPENCLAW_MAX_STDERR_BYTES`
+作为限额。运行器先扣除上一轮回复中提示词以外的字节数，再将剩余空间的至多八分之七
+用于反馈，为下一轮回复增长留出余量。回复增长过多时仍可能触发输出上限。
+
+运行器会保留缩短字段的首尾，用 `[truncated]` 标记省略部分。若命令数量过多，连标签都
+难以容纳，则保留整批结果的首尾。`harbor_executions` 中的执行记录沿用原有限制。
 
 ### 每次试验隔离
 
 每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
+
+运行器为每次代理调用设置 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH`，覆盖宿主机和 Harbor 传入的同名路径，确保重试使用同一份试验文件。
 
 ### 自动 skill 提示
 
@@ -188,7 +217,11 @@ Skill 提示按优先级从高到低加载：
 2. **`dataset/<task>/solution/solve.sh`** — 自动解析为分步提示。**默认禁用**，设置 `SKILL_FROM_SOLUTION=1` 启用。
 
 数据集目录通过 `DATASET_DIR` 环境变量解析（默认 `dataset`，相对于 `harbor run` 的工作目录）。
+
+通过 Harbor `--agent-env` 设置的 `DATASET_DIR` 和 `SKILL_FROM_SOLUTION` 仅在当前试验中优先于宿主机设置。即使宿主机已启用参考解法提示，也可以用 `--agent-env SKILL_FROM_SOLUTION=0` 关闭。手动提示仍然优先。
+
 设置 `SKILL_FROM_SOLUTION=1` 时，自动解析会移除未加引号的行尾 shell 注释，并保留引号内或转义命令文本中的 `#`。
+仅当整行与结束标记完全匹配时，heredoc 才会结束。使用 `<<-` 时，解析器会移除正文和结束标记行开头的制表符，保留空格。
 
 ---
 
@@ -206,6 +239,10 @@ Skill 提示按优先级从高到低加载：
 | `DOCKER_EXEC_TIMEOUT` | `600` | 单条命令 `environment.exec()` 超时（秒）。 |
 | `DATASET_DIR` | `dataset` | 任务数据集目录路径（用于定位 `skill.md` / `solution/solve.sh`）。 |
 | `SKILL_FROM_SOLUTION` | `0` | 设为 `1` 启用从 `solution/solve.sh` 自动生成 skill 提示。 |
+
+Harbor 的 `--agent-env` 可覆盖宿主机的 `OPENCLAW_AGENT_ID` 和 `OPENCLAW_THINKING`。代理 ID 不区分大小写，以字母或数字开头，最多包含 64 个 ASCII 字母、数字、下划线或连字符。
+
+数值限制优先使用 Harbor 通过 `--agent-env` 传入的有效值，仅影响当前试验。无效值会回退到宿主机设置。
 
 ---
 

@@ -1,9 +1,12 @@
 /** The synchronous JS surface blocks the application thread while AW RPC runs here. */
 import { once } from "node:events";
+import { AwError } from "./transport.mjs";
+import { admittedTaskId } from "./execution-context.mjs";
 import { MessageChannel, parentPort, workerData } from "node:worker_threads";
 import {
   openProfileConnection,
   packProfileError,
+  profileStatus,
   unpackProfileError,
 } from "./profile-connection.mjs";
 
@@ -31,14 +34,26 @@ async function checkInstalled() {
 const opening = openProfileConnection(options, startup.signal, checkInstalled);
 opening.catch(() => {});
 const requests = new Map();
-const status = (session) => session && {
-  sessionId: session.sessionId,
-  routes: session.task?.routes,
-  fallback: session.fallback,
-};
+let cleanupFailure;
+
+async function release(key) {
+  const session = requests.get(key);
+  requests.delete(key);
+  await session?.close();
+}
+
 parentPort.on("message", async ({ operation, args, port, wait }) => {
+  let active;
+  function respond(reply) {
+    if (active && !admittedTaskId(active.task)) reply.fallback = active.fallback;
+    port.postMessage(reply);
+  }
   const cancel = new AbortController();
-  port.on("message", () => cancel.abort());
+  port.once("message", () => {
+    cancel.abort();
+    if (wait && operation === "acquire")
+      release(args[0]).catch((error) => { cleanupFailure ??= error; });
+  });
   try {
     let value;
     if (operation === "close") {
@@ -47,29 +62,44 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
         if (error.code === "source_cleanup_unconfirmed") throw error;
       });
       await binding?.source.close(...args);
+      if (cleanupFailure) throw cleanupFailure;
     } else {
       const { session, acquire } = await opening;
       if (operation === "prepare") {
-        value = status(session);
+        value = profileStatus(session);
       } else if (operation === "acquire") {
         const active = await acquire(cancel.signal);
         requests.set(args[0], active);
-        value = status(active);
+        value = profileStatus(active);
+      } else if (operation === "threadBinding") {
+        // Only the worker owns the live Task. Check it again even for after-only tools.
+        active = session ?? requests.get(args.shift());
+        const task = active?.task;
+        if (!active?.fallback) {
+          if (active?.closed || !args[0] || admittedTaskId(task) !== args[0])
+            throw new AwError("tid_carrier_session_unacknowledged");
+          task.signal?.throwIfAborted();
+          value = {
+            cwd: task.cwd,
+            adapter: task.instance.options.capabilities.adapter,
+            binding_id: task.instance.options.target,
+            instance_id: task.connection.handle.binding.instance_id,
+          };
+        }
       } else if (operation === "release") {
-        const active = requests.get(args[0]);
-        requests.delete(args[0]);
-        await active?.close();
+        await release(args[0]);
       } else {
-        const active = session ?? requests.get(args.shift());
+        active = session ?? requests.get(args.shift());
         const options = { ...args.at(-1), signal: cancel.signal };
         value = await active[operation](...args.slice(0, -1), options);
       }
     }
-    port.postMessage({ value });
+    respond({ value });
   } catch (error) {
-    port.postMessage({ error: packProfileError(error) });
+    respond({ error: packProfileError(error) });
   } finally {
     if (wait) notify();
-    port.close();
+    // The caller closes its end after reading the reply or posting a late cancel.
+    if (!wait || operation !== "acquire") port.close();
   }
 });

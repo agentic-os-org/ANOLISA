@@ -58,11 +58,13 @@ def _load_yaml_simple(path: Path) -> dict:
     import re
 
     result = {}
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.rstrip()
             if not line or line.startswith("#"):
                 continue
+            # Normalize quoted top-level keys without touching nested mappings.
+            line = re.sub(r"""^(['"])(\w+)\1[ \t]*:""", r"\2:", line)
             # Stop at nested structures (prompt:, tools:, services:, etc.)
             if re.match(r"^\w", line) and ":" in line:
                 key, _, value = line.partition(":")
@@ -73,7 +75,19 @@ def _load_yaml_simple(path: Path) -> dict:
                     value = value.strip()
                 # Remove only the matching outer quote delimiters.
                 if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
-                    value = value[1:-1]
+                    if value[0] == "'":
+                        value = value[1:-1].replace("''", "'")
+                    elif "\\" in value and key in ("task_id", "task_name", "difficulty", "category"):
+                        # Decode JSON-compatible YAML escapes without requiring PyYAML.
+                        try:
+                            decoded = json.loads(value)
+                            decoded.encode("utf-8")
+                        except (json.JSONDecodeError, UnicodeEncodeError):
+                            value = value[1:-1]
+                        else:
+                            value = decoded
+                    else:
+                        value = value[1:-1]
                 result[key] = value
             elif not line.startswith(" ") and not line.startswith("\t"):
                 # Top-level key with nested value (e.g. "prompt:")
@@ -120,7 +134,7 @@ def scan_tasks(prefix_filter: str | None = None,
         if not d.is_dir():
             continue
         task_yaml = d / "task.yaml"
-        if not task_yaml.exists():
+        if not task_yaml.is_file():
             continue
 
         meta = _load_yaml_simple(task_yaml)

@@ -16,18 +16,25 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
+import math
 import os
 import shutil
+import stat
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from swe_runner.agents.openclaw.config import load_openclaw_config
-from swe_runner.common.commands import run_command
+from swe_runner.agents.openclaw.config import (
+    load_openclaw_config,
+    resolve_openclaw_state_dir_from_env,
+)
+from swe_runner.common.commands import CommandResult, run_command
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +82,20 @@ _DEFAULT_TEMPERATURE = 0
 _DEFAULT_SEED = 42
 
 
+def _validate_sampling_overrides(temperature: float | None, seed: int | None) -> None:
+    if temperature is not None:
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature):
+            raise RuntimeError(f"Invalid OpenClaw config: temperature must be a finite number, got {temperature!r}")
+        if temperature < 0:
+            raise RuntimeError(
+                f"Invalid OpenClaw config: temperature must be a non-negative finite number, got {temperature!r}"
+            )
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise RuntimeError(f"Invalid OpenClaw config: seed must be an integer, got {seed!r}")
+
+
 def _openclaw_stability_params(temperature: float | None, seed: int | None) -> dict[str, object]:
+    _validate_sampling_overrides(temperature, seed)
     return {
         "temperature": _DEFAULT_TEMPERATURE if temperature is None else temperature,
         "top_p": 1,
@@ -127,12 +147,118 @@ class OpenClawSandboxSpec:
     agents_text: str | None = None
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_access_exec(path: Path) -> bool:
+    try:
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    preserve_mode: bool = False,
+    default_mode: int = 0o644,
+) -> None:
+    """Atomically write UTF-8 text without following an existing symlink at *path*."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = default_mode
+    if preserve_mode and os.name != "nt":
+        try:
+            if not path.is_symlink() and path.exists():
+                target_mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, target_mode)
+        tmp_path.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _copy_binary_atomically(source: Path, target: Path) -> None:
+    """Copy *source* into *target* via a staged temp file without following target symlinks."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with source.open("rb") as src_handle, os.fdopen(fd, "wb") as dst_handle:
+            shutil.copyfileobj(src_handle, dst_handle)
+            dst_handle.flush()
+            os.fsync(dst_handle.fileno())
+        try:
+            shutil.copystat(source, tmp_path)
+        except OSError:
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o755)
+        tmp_path.replace(target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _write_agents(workspace: Path, agents_text: str | None) -> Path | None:
     if agents_text is None:
         return None
     agents_path = workspace / _AGENTS_FILE
-    agents_path.write_text(f"{agents_text.rstrip()}\n", encoding="utf-8")
+    _atomic_write_text(agents_path, f"{agents_text.rstrip()}\n", default_mode=0o644)
     return agents_path
+
+
+def _host_openclaw_extensions_dirs() -> tuple[Path, ...]:
+    """Extension roots to search: env-selected state dir first, then the default."""
+    dirs: list[Path] = []
+    env_state_dir = resolve_openclaw_state_dir_from_env()
+    if env_state_dir is not None:
+        dirs.append(env_state_dir / "extensions")
+    if _HOST_OPENCLAW_EXTENSIONS_DIR not in dirs:
+        dirs.append(_HOST_OPENCLAW_EXTENSIONS_DIR)
+    return tuple(dirs)
+
+
+def _host_tokenless_extra_bin_dirs() -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    env_state_dir = resolve_openclaw_state_dir_from_env()
+    if env_state_dir is not None:
+        extensions_dir = env_state_dir / "extensions"
+        dirs.extend((extensions_dir / _TOKENLESS_PLUGIN_ID / "bin", extensions_dir / _TOKENLESS_PLUGIN_ID))
+    for candidate in _HOST_TOKENLESS_EXTRA_BIN_DIRS:
+        if candidate not in dirs:
+            dirs.append(candidate)
+    return tuple(dirs)
 
 
 def _iter_host_tokenless_binary_candidates(binary_name: str) -> Iterator[Path]:
@@ -144,28 +270,34 @@ def _iter_host_tokenless_binary_candidates(binary_name: str) -> Iterator[Path]:
         seen.add(candidate)
         yield candidate
 
-    for candidate_dir in (_HOST_TOKENLESS_BIN_DIR, *_HOST_TOKENLESS_EXTRA_BIN_DIRS):
+    for candidate_dir in (_HOST_TOKENLESS_BIN_DIR, *_host_tokenless_extra_bin_dirs()):
         candidate = candidate_dir / binary_name
         if candidate not in seen:
             seen.add(candidate)
             yield candidate
 
-    if not _HOST_OPENCLAW_EXTENSIONS_DIR.is_dir():
-        return
-
-    for plugin_dir in sorted(_HOST_OPENCLAW_EXTENSIONS_DIR.iterdir()):
-        if not plugin_dir.is_dir():
+    for extensions_dir in _host_openclaw_extensions_dirs():
+        if not _safe_is_dir(extensions_dir):
             continue
-        for candidate in (plugin_dir / "bin" / binary_name, plugin_dir / binary_name):
-            if candidate not in seen:
-                seen.add(candidate)
-                yield candidate
+
+        try:
+            extension_entries = sorted(extensions_dir.iterdir())
+        except OSError:
+            continue
+
+        for plugin_dir in extension_entries:
+            if not _safe_is_dir(plugin_dir):
+                continue
+            for candidate in (plugin_dir / "bin" / binary_name, plugin_dir / binary_name):
+                if candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
 
 
 def _resolve_host_tokenless_binary(binary_name: str) -> Path:
     candidates = list(_iter_host_tokenless_binary_candidates(binary_name))
     for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        if _safe_is_file(candidate) and _safe_access_exec(candidate):
             return candidate
 
     searched = ", ".join(str(candidate) for candidate in candidates) or "<none>"
@@ -176,12 +308,14 @@ def _resolve_host_tokenless_binary(binary_name: str) -> Path:
 
 
 def _resolve_host_plugin_extension(plugin_id: str, cli_flag: str) -> Path:
-    extension_dir = _HOST_OPENCLAW_EXTENSIONS_DIR / plugin_id
-    if (extension_dir / "openclaw.plugin.json").is_file() or (extension_dir / "package.json").is_file():
-        return extension_dir
+    extension_dirs = [extensions_dir / plugin_id for extensions_dir in _host_openclaw_extensions_dirs()]
+    for extension_dir in extension_dirs:
+        if _safe_is_file(extension_dir / "openclaw.plugin.json") or _safe_is_file(extension_dir / "package.json"):
+            return extension_dir
 
+    searched = ", ".join(str(extension_dir) for extension_dir in extension_dirs)
     raise RuntimeError(
-        f"OpenClaw plugin extension {plugin_id!r} not found on host: {extension_dir}. "
+        f"OpenClaw plugin extension {plugin_id!r} not found on host: {searched}. "
         f"Install it before running with {cli_flag}."
     )
 
@@ -193,18 +327,28 @@ def _expose_plugin_extension(profile_dir: Path, plugin_id: str, cli_flag: str) -
     to be linked in explicitly. That is also what keeps the arms isolated: a
     profile without the link cannot load the plugin regardless of config leftovers.
     """
-    source = _resolve_host_plugin_extension(plugin_id, cli_flag).resolve(strict=False)
+    source = _safe_resolve(_resolve_host_plugin_extension(plugin_id, cli_flag))
+    if source is None:
+        raise RuntimeError(f"OpenClaw {plugin_id} extension path could not be resolved")
     target = profile_dir / "extensions" / plugin_id
-    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot prepare OpenClaw extensions directory {target.parent}: {exc}") from exc
 
     if target.is_symlink():
-        if target.resolve(strict=False) == source:
+        if _safe_resolve(target) == source:
             return
         raise RuntimeError(f"OpenClaw {plugin_id} extension link already points elsewhere: {target}")
-    if target.exists():
+    if os.path.lexists(target):
         raise RuntimeError(f"OpenClaw {plugin_id} extension path already exists and is not a symlink: {target}")
 
-    target.symlink_to(source, target_is_directory=True)
+    try:
+        target.symlink_to(source, target_is_directory=True)
+    except FileExistsError as exc:
+        if target.is_symlink() and _safe_resolve(target) == source:
+            return
+        raise RuntimeError(f"OpenClaw {plugin_id} extension path already exists: {target}") from exc
     logger.info("OPENCLAW_EXTENSION_LINKED plugin=%s source=%s target=%s", plugin_id, source, target)
 
 
@@ -212,13 +356,13 @@ def _tokenless_binary_record(binary_name: str, source: Path, target: Path) -> di
     return {
         "name": binary_name,
         "source": str(source),
-        "source_exists": source.is_file(),
+        "source_exists": _safe_is_file(source),
         "source_is_symlink": source.is_symlink(),
-        "source_realpath": str(source.resolve(strict=False)),
+        "source_realpath": str(_safe_resolve(source) or source),
         "copied": str(target),
-        "copied_exists": target.is_file(),
+        "copied_exists": _safe_is_file(target),
         "copied_is_symlink": target.is_symlink(),
-        "copied_size": target.stat().st_size if target.is_file() else None,
+        "copied_size": target.stat().st_size if _safe_is_file(target) else None,
     }
 
 
@@ -232,13 +376,35 @@ def _inject_tokenless_binaries(workspace: Path) -> None:
     for binary_name, source in sources.items():
         logger.info("OPENCLAW_TOKENLESS_BINARY_RESOLVED name=%s path=%s", binary_name, source)
         target = tokenless_target / binary_name
-        shutil.copy2(source, target)
+        _copy_binary_atomically(source, target)
         records.append(_tokenless_binary_record(binary_name, source, target))
 
-    (tokenless_root / "injection.json").write_text(
-        json.dumps({"schema_version": 1, "binaries": records}, indent=2),
-        encoding="utf-8",
+    _write_json_atomic(
+        tokenless_root / "injection.json",
+        {"schema_version": 1, "binaries": records},
+        context="OpenClaw tokenless injection manifest",
+        default_mode=0o644,
     )
+
+
+def _serialize_strict_json(payload: dict[str, object], *, context: str) -> str:
+    try:
+        return json.dumps(payload, indent=2, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid {context}: non-JSON-compliant value: {exc}") from exc
+
+
+def _write_json_atomic(
+    path: Path,
+    payload: dict[str, object],
+    *,
+    context: str = "OpenClaw config",
+    preserve_mode: bool = False,
+    default_mode: int = 0o644,
+) -> None:
+    """Serialize strict JSON and replace ``path`` atomically via a unique sibling temp file."""
+    serialized = _serialize_strict_json(payload, context=context)
+    _atomic_write_text(path, serialized, preserve_mode=preserve_mode, default_mode=default_mode)
 
 
 def _plugins_section(config: dict[str, object]) -> dict[str, object]:
@@ -265,6 +431,12 @@ def _enable_plugin(config: dict[str, object], plugin_id: str) -> dict[str, objec
             raise RuntimeError("Invalid OpenClaw config: plugins.allow must be an array")
         if plugin_id not in allowed_plugins:
             allowed_plugins.append(plugin_id)
+
+    if "deny" in plugins:
+        denied_plugins = plugins["deny"]
+        if not isinstance(denied_plugins, list):
+            raise RuntimeError("Invalid OpenClaw config: plugins.deny must be an array")
+        denied_plugins[:] = [item for item in denied_plugins if item != plugin_id]
     return entry
 
 
@@ -297,14 +469,36 @@ def _release_context_engine_slot(config: dict[str, object]) -> None:
     baseline or tokenless run inherit a context engine and invalidate the comparison.
     """
     plugins = config.get("plugins")
+    if plugins is None:
+        return
     if not isinstance(plugins, dict):
-        return
+        raise RuntimeError("Invalid OpenClaw config: plugins must be an object")
     slots = plugins.get("slots")
-    if not isinstance(slots, dict):
+    if slots is None:
         return
+    if not isinstance(slots, dict):
+        raise RuntimeError("Invalid OpenClaw config: plugins.slots must be an object")
     released = slots.pop(_CONTEXT_ENGINE_SLOT, None)
     if released is not None:
         logger.info("OPENCLAW_CONTEXT_ENGINE_SLOT_RELEASED inherited=%s", released)
+
+
+def _validate_sandbox_spec(spec: OpenClawSandboxSpec) -> None:
+    if (
+        not isinstance(spec.agent_id, str)
+        or not spec.agent_id.strip()
+        or spec.agent_id.strip() != spec.agent_id
+        or any(ch.isspace() or ch in ":\x00" for ch in spec.agent_id)
+    ):
+        raise RuntimeError(f"Invalid OpenClaw sandbox agent_id: {spec.agent_id!r}")
+    if (
+        not isinstance(spec.image_name, str)
+        or not spec.image_name.strip()
+        or any(ch in "\r\n\x00" for ch in spec.image_name)
+    ):
+        raise RuntimeError(f"Invalid OpenClaw sandbox image_name: {spec.image_name!r}")
+    if not _safe_is_dir(spec.testbed_dir):
+        raise RuntimeError(f"OpenClaw testbed bind source does not exist: {spec.testbed_dir}")
 
 
 def _ensure_agent_list(config: dict[str, object]) -> list[object]:
@@ -329,8 +523,6 @@ def validate_staged_openclaw_profile(
     config = copy.deepcopy(load_openclaw_config(staged_dir / "openclaw.json"))
     _ensure_agent_list(config)
     _apply_openclaw_stability_defaults(config, temperature=temperature, seed=seed)
-    if "plugins" in config and not isinstance(config["plugins"], dict):
-        raise RuntimeError("Invalid OpenClaw config: plugins must be an object")
     if tokenless:
         _request_verbose_markers(_enable_plugin(config, _TOKENLESS_PLUGIN_ID))
     if headroom:
@@ -338,6 +530,7 @@ def validate_staged_openclaw_profile(
         _claim_context_engine_slot(config, _HEADROOM_PLUGIN_ID)
     else:
         _release_context_engine_slot(config)
+    _serialize_strict_json(config, context="OpenClaw config")
 
     if tokenless:
         _resolve_host_plugin_extension(_TOKENLESS_PLUGIN_ID, "--tokenless")
@@ -355,6 +548,13 @@ def validate_staged_openclaw_profile(
 _SANDBOX_DOCKER_TIMEOUT_SECONDS = 30
 _SANDBOX_RECREATE_TIMEOUT_SECONDS = 120
 _SANDBOX_EXPLAIN_TIMEOUT_SECONDS = 60
+
+
+def _format_sandbox_command_error(subcommand: str, agent_id: str, result: CommandResult) -> str:
+    """Build a concise failure diagnostic for a nonzero OpenClaw sandbox CLI exit."""
+    detail = result.stderr.strip() or result.stdout.strip()
+    prefix = f"OpenClaw sandbox {subcommand} failed for {agent_id} (exit code {result.returncode})"
+    return f"{prefix}: {detail}" if detail else prefix
 
 
 class OpenClawSandboxManager:
@@ -381,20 +581,9 @@ class OpenClawSandboxManager:
 
     def configure(self, spec: OpenClawSandboxSpec) -> None:
         """Write one sandbox agent entry for this profile and recreate that sandbox."""
-        spec.workspace_root.mkdir(parents=True, exist_ok=True)
-        if not spec.testbed_dir.is_dir():
-            raise RuntimeError(f"OpenClaw testbed bind source does not exist: {spec.testbed_dir}")
+        _validate_sandbox_spec(spec)
 
-        config = load_openclaw_config(self._config_path)
-        _write_agents(spec.workspace_root, spec.agents_text)
-        if self._tokenless:
-            _expose_plugin_extension(self._config_path.parent, _TOKENLESS_PLUGIN_ID, "--tokenless")
-            _inject_tokenless_binaries(spec.workspace_root)
-        if self._headroom:
-            # Headroom is a host-side context engine; unlike tokenless it needs no
-            # in-sandbox binaries, so linking the extension is the whole injection.
-            _expose_plugin_extension(self._config_path.parent, _HEADROOM_PLUGIN_ID, "--headroom")
-
+        config = copy.deepcopy(load_openclaw_config(self._config_path))
         agent_list = self._ensure_agent_list(config)
         _apply_openclaw_stability_defaults(config, temperature=self._temperature, seed=self._seed)
         if self._tokenless:
@@ -404,6 +593,25 @@ class OpenClawSandboxManager:
             _claim_context_engine_slot(config, _HEADROOM_PLUGIN_ID)
         else:
             _release_context_engine_slot(config)
+        _serialize_strict_json(config, context="OpenClaw config")
+
+        # Pre-validate all host prerequisites before mutating the workspace or profile.
+        if self._tokenless:
+            _resolve_host_plugin_extension(_TOKENLESS_PLUGIN_ID, "--tokenless")
+            for binary_name in _TOKENLESS_BINARY_NAMES:
+                _resolve_host_tokenless_binary(binary_name)
+        if self._headroom:
+            _resolve_host_plugin_extension(_HEADROOM_PLUGIN_ID, "--headroom")
+
+        spec.workspace_root.mkdir(parents=True, exist_ok=True)
+        _write_agents(spec.workspace_root, spec.agents_text)
+        if self._tokenless:
+            _expose_plugin_extension(self._config_path.parent, _TOKENLESS_PLUGIN_ID, "--tokenless")
+            _inject_tokenless_binaries(spec.workspace_root)
+        if self._headroom:
+            # Headroom is a host-side context engine; unlike tokenless it needs no
+            # in-sandbox binaries, so linking the extension is the whole injection.
+            _expose_plugin_extension(self._config_path.parent, _HEADROOM_PLUGIN_ID, "--headroom")
 
         agent_entry = next(
             (item for item in agent_list if isinstance(item, dict) and item.get("id") == spec.agent_id),
@@ -428,15 +636,19 @@ class OpenClawSandboxManager:
 
     def remove_agent_containers(self, agent_id: str) -> None:
         try:
-            run_command(
+            result = run_command(
                 [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
-                check=True,
                 timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
             )
+            if result.returncode != 0:
+                raise RuntimeError(_format_sandbox_command_error("recreate", agent_id, result))
         finally:
             self.remove_stale_agent_containers(agent_id)
 
     def remove_stale_agent_containers(self, agent_id: str) -> None:
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            logger.warning("OPENCLAW_STALE_SANDBOX_SKIPPED invalid_agent_id=%r", agent_id)
+            return
         scope_key = build_openclaw_agent_scope_key(agent_id)
         try:
             result = run_command(
@@ -458,7 +670,14 @@ class OpenClawSandboxManager:
             )
             return
 
-        container_ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        seen_ids: set[str] = set()
+        container_ids: list[str] = []
+        for raw_line in result.stdout.splitlines():
+            cid = raw_line.strip()
+            if not cid or cid.startswith("-") or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            container_ids.append(cid)
         if not container_ids:
             return
 
@@ -533,20 +752,18 @@ class OpenClawSandboxManager:
         }
 
     def _write_config(self, config: dict[str, object]) -> None:
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self._config_path.with_suffix(f"{self._config_path.suffix}.tmp")
-        temp_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        temp_path.replace(self._config_path)
+        _write_json_atomic(self._config_path, config, preserve_mode=True, default_mode=0o600)
 
     def _check_agent_config(self, spec: OpenClawSandboxSpec) -> None:
         result = run_command(
             [self._cli_path, "--profile", self._profile, "sandbox", "explain", "--agent", spec.agent_id, "--json"],
-            check=True,
             timeout=_SANDBOX_EXPLAIN_TIMEOUT_SECONDS,
         )
+        if result.returncode != 0:
+            raise RuntimeError(_format_sandbox_command_error("explain", spec.agent_id, result))
         try:
             data = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise RuntimeError(f"OpenClaw sandbox explain returned invalid JSON for {spec.agent_id}") from exc
         # 合法 JSON 但非对象（CLI 出错/警告路径的合理输出）同样走既有错误路径
         if not isinstance(data, dict):
@@ -554,7 +771,16 @@ class OpenClawSandboxManager:
 
         sandbox = data.get("sandbox")
         workspace_root = sandbox.get("workspaceRoot") if isinstance(sandbox, dict) else None
-        if workspace_root != str(spec.workspace_root):
+        expected_str = str(spec.workspace_root)
+        matches_workspace = False
+        if isinstance(workspace_root, str) and workspace_root.strip() and "\x00" not in workspace_root:
+            if workspace_root == expected_str:
+                matches_workspace = True
+            else:
+                resolved_actual = _safe_resolve(Path(workspace_root))
+                resolved_expected = _safe_resolve(spec.workspace_root)
+                matches_workspace = resolved_actual is not None and resolved_actual == resolved_expected
+        if not matches_workspace:
             raise RuntimeError(
                 "OpenClaw sandbox explain does not reference the expected workspaceRoot "
                 f"for {spec.agent_id}: {spec.workspace_root}"

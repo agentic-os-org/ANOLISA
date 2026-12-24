@@ -33,7 +33,7 @@ if [ -z "$HERMES_BIN" ]; then
 fi
 
 line "${AGENT} detect"
-if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
+if [ -n "$HERMES_BIN" ] && [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
     field "hermes CLI" "present (${HERMES_BIN})"
 else
     field "hermes CLI" "missing"
@@ -49,9 +49,15 @@ fi
 
 # Plugin link under HERMES_HOME/plugins/ws-ckpt (preferred install path).
 plugin_dst="${HERMES_HOME%/}/plugins/${PLUGIN_ID}"
-if [ -L "$plugin_dst" ] || [ -d "$plugin_dst" ]; then
+if [ -d "$plugin_dst" ] && [ -f "$plugin_dst/plugin.yaml" ] && [ -f "$plugin_dst/__init__.py" ]; then
     field "${PLUGIN_ID} plugin" "installed (${plugin_dst})"
     PLUGIN_INSTALLED=1
+elif [ -L "$plugin_dst" ] && [ ! -e "$plugin_dst" ]; then
+    field "${PLUGIN_ID} plugin" "broken symlink (${plugin_dst})"
+    PLUGIN_INSTALLED=0
+elif [ -e "$plugin_dst" ] || [ -L "$plugin_dst" ]; then
+    field "${PLUGIN_ID} plugin" "incomplete (${plugin_dst})"
+    PLUGIN_INSTALLED=0
 else
     field "${PLUGIN_ID} plugin" "missing (${plugin_dst})"
     PLUGIN_INSTALLED=0
@@ -67,13 +73,9 @@ else
     SKILL_INSTALLED=0
 fi
 
-if [ "$PLUGIN_INSTALLED" = "0" ] && [ "$SKILL_INSTALLED" = "0" ]; then
-    note_install_missing "${PLUGIN_ID} plugin or skill"
-fi
-
 # Runtime binary — ws-ckpt CLI used by the plugin's snapshot operations.
 runtime_bin="$(command -v ws-ckpt 2>/dev/null || true)"
-if [ -n "$runtime_bin" ]; then
+if [ -n "$runtime_bin" ] && [ -f "$runtime_bin" ] && [ -x "$runtime_bin" ]; then
     field "ws-ckpt binary" "present (${runtime_bin})"
 else
     field "ws-ckpt binary" "missing"
@@ -87,6 +89,14 @@ skill_src="$(find_skill_src 2>/dev/null || true)"
 field "skill resource" "${skill_src:--}"
 if [ -z "$plugin_src" ] && [ -z "$skill_src" ]; then
     note_prereq_missing "plugin or skill resource"
+fi
+
+if [ "$PLUGIN_INSTALLED" = "0" ]; then
+    if [ -n "$plugin_src" ]; then
+        note_install_missing "${PLUGIN_ID} plugin"
+    elif [ "$SKILL_INSTALLED" = "0" ]; then
+        note_install_missing "${PLUGIN_ID} plugin or skill"
+    fi
 fi
 
 if [ ${#PREREQ_MISSING[@]} -gt 0 ]; then

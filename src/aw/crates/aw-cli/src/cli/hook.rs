@@ -10,6 +10,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The outer command must not turn a delivery failure into a neutral reply.
+#[derive(Debug)]
+pub(super) struct DeliveryError(pub(super) aw_adapter::Error);
+
+impl std::fmt::Display for DeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DeliveryError {}
+
+// Rejected native output and ordinary command failures use the active action.
+// StepDelivery already handles optional timeouts. Other optional failures must propagate.
+pub(super) fn can_report_failure(output: &serde_json::Value) -> bool {
+    if output["kind"] == "native" {
+        return output["status"] == "ok"
+            || (output["status"] == "error" && output["assurance"] != "best_effort");
+    }
+    aw_adapter::callback::recoverable_provider_fault(output)
+}
+
+pub(super) fn failure_reply(adapter: &dyn Adapter, blocked: bool) -> HookOutput {
+    let mut output = adapter.reply(blocked);
+    output
+        .stderr
+        .extend_from_slice(b"AW step failed; query instance audit for metadata\n");
+    output
+}
+
 pub(super) fn callback(args: &Arguments) -> Exit {
     let selected = args
         .required("--adapter")
@@ -30,7 +60,8 @@ pub(super) fn callback(args: &Arguments) -> Exit {
             // Only the native bridge knows which tool selectors matched when
             // transport fails. A synthetic decision could deny an unrelated tool
             // or release an unchecked result.
-            if aw_adapter::callback::propagate_failure(dialect, event)
+            if error.is::<DeliveryError>()
+                || aw_adapter::callback::propagate_failure(dialect, event)
                 || args.flags.contains_key("--close-event")
                 || args.flags.contains_key("--event-receipt")
                 || args
@@ -225,9 +256,18 @@ pub(super) fn invoke_bound(
     let mut complete =
         invoked.is_ok() && (replayed || handle.steps.last().map(String::as_str) == Some(step));
     let result: Result<HookOutput> = invoked.map_err(Into::into).and_then(|output| {
+        let can_report = can_report_failure(&output);
+        let replaces_result = route.replacement_step.as_deref() == Some(step);
+        // InvokeStep confirmed selection. Apply the command's action before
+        // the outer transport handler defers unknown results to the bridge.
+        let native_command = output["kind"] == "native"
+            && !replaces_result
+            && matches!(on_error, "block" | "report")
+            && !receipt
+            && !args.flags.contains_key("--action"); // Scope invocations retain errors.
         aw_adapter::callback::StepDelivery {
             on_error,
-            replaces_result: route.replacement_step.as_deref() == Some(step),
+            replaces_result,
             has_projection,
             report_observer: false,
         }
@@ -239,7 +279,15 @@ pub(super) fn invoke_bound(
             output,
             &mut std::io::stderr(),
         )
-        .map_err(Into::into)
+        .or_else(|error| {
+            if on_error == "report" && !can_report {
+                Err(DeliveryError(error).into())
+            } else if native_command {
+                Ok(failure_reply(adapter, on_error == "block"))
+            } else {
+                Err(error.into())
+            }
+        })
     });
     // SDK loops stop on vetoes or fail-closed errors; unvisited steps cannot complete the event.
     if !replayed

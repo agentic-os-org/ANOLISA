@@ -187,11 +187,11 @@ redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len
 redis-cli --raw SLOWLOG GET 10
 ```
 
-If the slowlog is disabled (`slowlog-log-slower-than = 0` means off; a
-negative value logs everything - check before interpreting), do not flip it
-silently - enabling it is a server change (propose the `CONFIG SET` with
-its cost and let the user decide). Prefer read-only alternatives while it
-is off: `INFO commandstats` for aggregate command costs.
+A negative `slowlog-log-slower-than` stops new entries; `0` logs every
+eligible command. A positive value sets the threshold in microseconds.
+Do not enable slow logging silently: explain the cost of changing the
+setting and let the user decide. While it is off, use `INFO commandstats`
+for aggregate command costs.
 
 ```bash
 redis-cli --raw INFO commandstats | head -30

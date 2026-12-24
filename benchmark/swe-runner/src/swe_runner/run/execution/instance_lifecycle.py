@@ -45,7 +45,7 @@ class InstanceRunLifecycle:
         self._agent = agent
         self._settings = settings
         self._output_dir = output_dir
-        self._output_store = output_store or RunOutputStore(output_dir)
+        self._output_store = output_store if output_store is not None else RunOutputStore(output_dir)
 
     def run(self, instance: SWEInstance) -> InstanceResult:
         """Execute the full lifecycle for one instance."""
@@ -80,6 +80,7 @@ class InstanceRunLifecycle:
             prepared=prepared,
             agent_result=agent_result,
             output_dir=self._output_dir,
+            output_store=self._output_store,
         )
         self._log_end(result, thread_name)
         return result
@@ -89,7 +90,7 @@ class InstanceRunLifecycle:
             return self._agent.prepare(instance, self._settings), ""
         except Exception as exc:
             logger.exception("AGENT_PREPARE_FAILED instance=%s agent=%s", instance.instance_id, self._agent.name)
-            return None, f"Prepare error: {exc}"
+            return None, f"Prepare error: {_format_exception(exc)}"
 
     def _write_input_manifest(self, prepared: PreparedAgentRun) -> str | None:
         try:
@@ -98,7 +99,7 @@ class InstanceRunLifecycle:
             logger.exception(
                 "INPUT_MANIFEST_FAILED instance=%s agent=%s", prepared.instance.instance_id, self._agent.name
             )
-            return f"Input manifest error: {exc}"
+            return f"Input manifest error: {_format_exception(exc)}"
 
         prepared.metadata = (
             RunArtifacts.from_metadata(prepared.metadata)
@@ -128,12 +129,13 @@ class InstanceRunLifecycle:
                 thread_name,
                 duration,
             )
+            message = _format_exception(exc)
             return AgentResult(
-                raw_output=str(exc),
+                raw_output=message,
                 patch=None,
                 success=False,
                 duration_seconds=duration,
-                error=str(exc),
+                error=message,
                 metadata=prepared.metadata,
             )
 
@@ -161,8 +163,8 @@ class InstanceRunLifecycle:
         return result
 
     def _finish_failed_manifest(self, prepared: PreparedAgentRun, error: str) -> InstanceResult:
+        result = _failed_result(prepared.instance, error, metadata=prepared.metadata)
         prepared.cleanup()
-        result = _failed_result(prepared.instance, error)
         self._output_store.save_instance_result(result)
         return result
 
@@ -177,7 +179,20 @@ class InstanceRunLifecycle:
         )
 
 
-def _failed_result(instance: SWEInstance, error: str, *, raw_output: str = "", duration: float = 0.0) -> InstanceResult:
+def _format_exception(exc: Exception) -> str:
+    """Return a non-empty diagnostic message for an exception."""
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
+
+
+def _failed_result(
+    instance: SWEInstance,
+    error: str,
+    *,
+    raw_output: str = "",
+    duration: float = 0.0,
+    metadata: dict[str, str] | None = None,
+) -> InstanceResult:
     return InstanceResult(
         instance=instance,
         prediction=None,
@@ -187,6 +202,7 @@ def _failed_result(instance: SWEInstance, error: str, *, raw_output: str = "", d
             success=False,
             duration_seconds=duration,
             error=error,
+            metadata=metadata if metadata is not None else {},
         ),
         success=False,
     )

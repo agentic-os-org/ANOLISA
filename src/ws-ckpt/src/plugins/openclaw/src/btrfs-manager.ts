@@ -7,7 +7,7 @@
  */
 
 import { CommandExecutor, extractTiming, isWorkspacePathSelector } from "./commands.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import { SnapshotStore, sortNewestFirst } from "./snapshot-store.js";
 import type {
   CheckpointResult,
   CleanupResult,
@@ -286,7 +286,9 @@ export class BtrfsManager {
         this.replaceSnapshotCache(parsed);
         return this.store.getAll();
       }
-      return parsed;
+      // A newer cache update won; leave it alone, but answer in the order
+      // the cached path uses so parallel lists of the same rows match.
+      return sortNewestFirst(parsed);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[ws-ckpt] List error: ${message}`);
@@ -404,12 +406,15 @@ export class BtrfsManager {
         };
       }
 
-      // Refresh cache after cleanup
+      // The cache may never have seen all snapshots removed by the daemon.
+      const summary = output.stdout
+        .replace(/\x1b\[[0-9;]*m/g, "")
+        .match(/^(?:✓ )?Cleaned up (\d+) snapshot\(s\):$/m);
       await this.refreshSnapshotCache(workspacePath, generation);
 
       return {
         success: true,
-        removedCount: 0, // Exact count would come from CLI output parsing
+        removedCount: summary ? Number(summary[1]) : 0,
         remainingCount: generation === this.workspaceGeneration ? this.store.count : 0,
         message: output.stdout || `Cleanup completed, keeping ${keepCount} snapshots`,
       };
@@ -566,7 +571,11 @@ export class BtrfsManager {
       // Fields live under item.meta in the current CLI format;
       // fall back to top-level for backward compatibility.
       const meta = (item.meta ?? {}) as Record<string, unknown>;
+      const missing = meta.missing ?? item.missing;
+      const pinned = meta.pinned ?? item.pinned;
       return {
+        missing: typeof missing === "boolean" ? missing : undefined,
+        pinned: typeof pinned === "boolean" ? pinned : undefined,
         snapshot: String(item.snapshot ?? item.id ?? ""),
         message: (meta.message ?? item.message) ? String(meta.message ?? item.message) : undefined,
         metadata: (meta.metadata ?? item.metadata) as Record<string, unknown> | undefined,

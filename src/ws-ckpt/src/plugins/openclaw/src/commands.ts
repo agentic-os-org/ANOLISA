@@ -31,6 +31,27 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
 
+/**
+ * Usage error synthesized when neither an explicit workspace nor a
+ * configured default exists. The daemon is never queried in this case,
+ * so consumers must report it as a configuration problem, not a
+ * connectivity failure. Exported so the config view quotes the exact
+ * same guidance the update path surfaces via stderr.
+ */
+export const NO_WORKSPACE_SPECIFIED_MSG =
+  "No workspace specified: pass workspace explicitly or set plugins.entries.ws-ckpt.config.workspace.";
+
+function pushOption(args: string[], flag: string, value: string): void {
+  // Attach leading-dash values (e.g. "-dir", "--help", "-V", "-1") to their
+  // flag with "=" so clap always binds them as the option's value instead of
+  // parsing them as standalone flags. Keep `[flag, value]` otherwise.
+  if (value.startsWith("-")) {
+    args.push(`${flag}=${value}`);
+  } else {
+    args.push(flag, value);
+  }
+}
+
 function formatExecError(error: unknown, command: string): CommandOutput {
   const err = (typeof error === "object" && error !== null ? error : {}) as {
     code?: number | string | null;
@@ -107,7 +128,9 @@ export class CommandExecutor {
    * @param workspace - Workspace directory path.
    */
   public async init(workspace: string): Promise<CommandOutput> {
-    return this.run(["init", "--workspace", workspace]);
+    const args = ["init"];
+    pushOption(args, "--workspace", workspace);
+    return this.run(args);
   }
 
   /**
@@ -127,24 +150,16 @@ export class CommandExecutor {
     id: string,
     options?: { message?: string; metadata?: string },
   ): Promise<CommandOutput> {
-    const args = [
-      "checkpoint",
-      "--workspace", workspace,
-      "--snapshot", id,
-    ];
+    const args = ["checkpoint"];
+    pushOption(args, "--workspace", workspace);
+    pushOption(args, "--snapshot", id);
 
     if (options?.message) {
-      // A separate value starting with a dash (e.g. a Markdown bullet)
-      // would be parsed as another CLI option.
-      if (options.message.startsWith("-")) {
-        args.push(`--message=${options.message}`);
-      } else {
-        args.push("--message", options.message);
-      }
+      pushOption(args, "--message", options.message);
     }
 
     if (options?.metadata) {
-      args.push("--metadata", options.metadata);
+      pushOption(args, "--metadata", options.metadata);
     }
 
     return this.run(args);
@@ -164,14 +179,18 @@ export class CommandExecutor {
     numAncestors?: number,
     preview: boolean = false,
   ): Promise<CommandOutput> {
+    if (target && numAncestors !== undefined) {
+      throw new Error("'target' and 'numAncestors' are mutually exclusive");
+    }
     if (!target && numAncestors === undefined) {
       throw new Error("Either 'target' or 'numAncestors' is required");
     }
-    const args = ["rollback", "--workspace", workspace];
+    const args = ["rollback"];
+    pushOption(args, "--workspace", workspace);
     if (numAncestors !== undefined) {
-      args.push("--num-ancestors", String(numAncestors));
+      pushOption(args, "--num-ancestors", String(numAncestors));
     } else if (target) {
-      args.push("--snapshot", target);
+      pushOption(args, "--snapshot", target);
     }
     if (preview) {
       args.push("--preview");
@@ -194,10 +213,10 @@ export class CommandExecutor {
     const args = ["delete"];
 
     if (options?.workspace) {
-      args.push("--workspace", options.workspace);
+      pushOption(args, "--workspace", options.workspace);
     }
 
-    args.push("--snapshot", snapshot);
+    pushOption(args, "--snapshot", snapshot);
 
     if (options?.force) {
       args.push("--force");
@@ -219,7 +238,10 @@ export class CommandExecutor {
    * @param format    - Output format: "table" or "json" (default "json").
    */
   public async list(workspace: string, format: "table" | "json" = "json"): Promise<CommandOutput> {
-    return this.run(["list", "--workspace", workspace, "--format", format]);
+    const args = ["list"];
+    pushOption(args, "--workspace", workspace);
+    pushOption(args, "--format", format);
+    return this.run(args);
   }
 
   /**
@@ -232,9 +254,11 @@ export class CommandExecutor {
    * @param to        - Target snapshot identifier or name. Omit to diff against current workspace.
    */
   public async diff(workspace: string, from: string, to?: string): Promise<CommandOutput> {
-    const args = ["diff", "--workspace", workspace, "--from", from];
+    const args = ["diff"];
+    pushOption(args, "--workspace", workspace);
+    pushOption(args, "--from", from);
     if (to) {
-      args.push("--to", to);
+      pushOption(args, "--to", to);
     }
     return this.run(args);
   }
@@ -249,29 +273,46 @@ export class CommandExecutor {
   public async status(workspace?: string, format?: "json"): Promise<CommandOutput> {
     const args = ["status"];
     if (workspace) {
-      args.push("--workspace", workspace);
+      pushOption(args, "--workspace", workspace);
     }
-    if (format) args.push("--format", format);
+    if (format) {
+      pushOption(args, "--format", format);
+    }
     return this.run(args);
   }
 
   /** Resolve a bare workspace selector using the daemon's registered path. */
-  public async resolveWorkspacePath(workspace: string): Promise<string> {
+  public async resolveWorkspacePath(
+    workspace: string,
+    { requireAbsolutePathOrId = false } = {},
+  ): Promise<string> {
+    const configHint = "Use an absolute path or a registered workspace ID.";
     // Mirror the CLI's ID-or-path distinction; a local directory with the
     // same name must not override the daemon's ID lookup. Dot entries are paths.
-    if (isWorkspacePathSelector(workspace)) return workspace;
+    if (isWorkspacePathSelector(workspace)) {
+      if (requireAbsolutePathOrId && !isAbsolute(workspace)) throw new Error(configHint);
+      return workspace;
+    }
     try {
       const output = await this.status(workspace, "json");
       if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
       const report = JSON.parse(output.stdout);
       const entries = report?.workspaces;
-      if (!Array.isArray(entries) || entries.length !== 1
-          || typeof entries[0]?.path !== "string" || !isAbsolute(entries[0].path)) {
+      const entry = Array.isArray(entries) && entries.length === 1 ? entries[0] : undefined;
+      if (typeof entry?.path !== "string" || !isAbsolute(entry.path)) {
         throw new Error("expected one registered workspace with an absolute path");
       }
-      return entries[0].path;
+      // Status can resolve a bare relative directory as well as an ID.
+      if (requireAbsolutePathOrId && entry.ws_id !== workspace) {
+        throw new Error("selector does not match the registered workspace ID");
+      }
+      return entry.path;
     } catch (error) {
-      throw new Error(`Cannot resolve workspace ${JSON.stringify(workspace)}: ${error instanceof Error ? error.message : String(error)}. Check daemon status or use the registered absolute path.`);
+      const detail = error instanceof Error ? error.message : String(error);
+      const hint = requireAbsolutePathOrId
+        ? configHint
+        : "Check daemon status or use the registered absolute path.";
+      throw new Error(`Cannot resolve workspace ${JSON.stringify(workspace)}: ${detail}. ${hint}`);
     }
   }
 
@@ -284,9 +325,10 @@ export class CommandExecutor {
    * @param keep      - Number of snapshots to keep.
    */
   public async cleanup(workspace: string, keep?: number): Promise<CommandOutput> {
-    const args = ["cleanup", "--workspace", workspace];
+    const args = ["cleanup"];
+    pushOption(args, "--workspace", workspace);
     if (keep !== undefined) {
-      args.push("--keep", String(keep));
+      pushOption(args, "--keep", String(keep));
     }
     return this.run(args);
   }
@@ -318,18 +360,19 @@ export class CommandExecutor {
       return {
         exitCode: 2,
         stdout: "",
-        stderr:
-          "No workspace specified: pass workspace explicitly or set plugins.entries.ws-ckpt.config.workspace.",
+        stderr: NO_WORKSPACE_SPECIFIED_MSG,
       };
     }
-    const args = ["config", "-w", ws, "--format", "json"];
+    const args = ["config"];
+    pushOption(args, "-w", ws);
+    args.push("--format", "json");
     if (options?.reset) {
       args.push("--reset");
     } else {
       if (options?.enableAutoCleanup) args.push("--enable-auto-cleanup");
       if (options?.disableAutoCleanup) args.push("--disable-auto-cleanup");
       if (options?.autoCleanupKeep !== undefined) {
-        args.push("--auto-cleanup-keep", options.autoCleanupKeep);
+        pushOption(args, "--auto-cleanup-keep", options.autoCleanupKeep);
       }
     }
     const out = await this.run(args);

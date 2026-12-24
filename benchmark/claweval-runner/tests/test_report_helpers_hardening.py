@@ -1,0 +1,300 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for ClawEval standalone report helper validation."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import report_configuration  # noqa: E402
+import report_evidence  # noqa: E402
+import report_paths  # noqa: E402
+
+
+def _run_under_c_locale(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
+    return subprocess.run(
+        [sys.executable, "-c", code, str(SCRIPTS), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+
+
+def test_utf8_task_trace_and_config_load_under_c_locale(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / "tasks"
+    task_dir = tasks_dir / "t1"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text(
+        "task_id: t1\ntask_name: \u4e2d\u6587\u4efb\u52a1\nprompt:\n  text: \u8bc1\u636e\u68c0\u67e5\n",
+        encoding="utf-8",
+    )
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(
+        json.dumps(
+            {
+                "type": "grading_result",
+                "task_id": "t1",
+                "passed": True,
+                "note": "\u901a\u8fc7",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "judge:\n  model_id: \u8bc4\u5ba1\u6a21\u578b\ndefaults:\n  trace_dir: \u8f68\u8ff9\n",
+        encoding="utf-8",
+    )
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from pathlib import Path; "
+        "import report_evidence, report_configuration; "
+        "info = report_evidence.load_task_info('t1', sys.argv[2]); "
+        "assert info['task_name'] == '\\u4e2d\\u6587\\u4efb\\u52a1'; "
+        "grading, _ = report_evidence.load_grading_result(sys.argv[3]); "
+        "assert grading['note'] == '\\u901a\\u8fc7'; "
+        "cfg = report_configuration.resolve_report_configuration(sys.argv[4], repository_dir=Path(sys.argv[2])); "
+        "assert cfg['judge_model_id'] == '\\u8bc4\\u5ba1\\u6a21\\u578b'; "
+        "assert cfg['trace_dir'].endswith('\\u8f68\\u8ff9')"
+    )
+    proc = _run_under_c_locale(script, str(tasks_dir), str(trace), str(config))
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "   ",
+        " lead",
+        "trail ",
+        ".",
+        "..",
+        "../secret",
+        "a/b",
+        "a\\b",
+        "bad\x00id",
+        "/etc/passwd",
+    ],
+)
+def test_load_task_info_rejects_invalid_or_escaping_task_ids(
+    tmp_path: Path, bad_id: str
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    secret_dir = tmp_path / "secret"
+    secret_dir.mkdir()
+    (secret_dir / "task.yaml").write_text("task_name: LEAKED\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        report_evidence.load_task_info(bad_id, str(tasks_dir))
+
+
+def test_load_task_info_rejects_symlinks_escaping_tasks_dir(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_yaml = outside / "task.yaml"
+    outside_yaml.write_text("task_name: LEAKED\n", encoding="utf-8")
+
+    linked_dir = tasks_dir / "linked_dir"
+    linked_dir.symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes tasks directory"):
+        report_evidence.load_task_info("linked_dir", str(tasks_dir))
+
+    task_dir = tasks_dir / "linked_file"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").symlink_to(outside_yaml)
+    with pytest.raises(ValueError, match="escapes task directory"):
+        report_evidence.load_task_info("linked_file", str(tasks_dir))
+
+
+@pytest.mark.parametrize("content", ["", "null\n", "- a\n- b\n", "42\n"])
+def test_load_task_info_handles_non_mapping_yaml(
+    tmp_path: Path, content: str
+) -> None:
+    task_dir = tmp_path / "t1"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text(content, encoding="utf-8")
+    result = report_evidence.load_task_info("t1", str(tmp_path))
+    assert result == {"task_id": "t1", "error": "task.yaml must contain a mapping"}
+
+
+def test_load_task_info_preserves_yaml_error_and_dotted_task_id(
+    tmp_path: Path,
+) -> None:
+    dotted = tmp_path / "invoice.jsonl"
+    dotted.mkdir()
+    (dotted / "task.yaml").write_text("task_name: Dotted\n", encoding="utf-8")
+    assert report_evidence.load_task_info("invoice.jsonl", str(tmp_path))["task_name"] == "Dotted"
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "task.yaml").write_text("task_name: [\n", encoding="utf-8")
+    with pytest.raises(yaml.YAMLError):
+        report_evidence.load_task_info("broken", str(tmp_path))
+
+
+def test_project_task_handles_null_and_nonstring_fields() -> None:
+    assert report_evidence.project_task(
+        "t1",
+        {"prompt": None, "reference_solution": None},
+    )["prompt"] == ""
+    assert report_evidence.project_task(
+        "t1",
+        {"prompt": {"text": None}, "reference_solution": 123},
+    ) == {
+        "task_id": "t1",
+        "task_name": "",
+        "category": "",
+        "difficulty": "",
+        "prompt": "",
+        "scoring_components": [],
+        "judge_rubric": "",
+        "reference_solution": "",
+        "primary_dimensions": [],
+    }
+    assert report_evidence.project_task("t1", {"prompt": "raw"})["prompt"] == ""
+
+
+def test_load_grading_result_skips_non_object_jsonl_lines(tmp_path: Path) -> None:
+    trace = tmp_path / "trace.jsonl"
+    grading = {"type": "grading_result", "task_id": "t1", "passed": True}
+    trace.write_text(
+        "null\n42\n[]\n\"text\"\n" + json.dumps(grading) + "\n",
+        encoding="utf-8",
+    )
+    assert report_evidence.load_grading_result(str(trace)) == (grading, None)
+
+    malformed = tmp_path / "bad.jsonl"
+    malformed.write_text("not JSON\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        report_evidence.load_grading_result(str(malformed))
+
+
+def test_index_report_tasks_handles_oserror_by_selection(tmp_path: Path) -> None:
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "task.yaml").write_text("task_id: keep\ntask_name: Good\n", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    other_yaml = other / "task.yaml"
+    other_yaml.write_text("task_id: skip\n", encoding="utf-8")
+
+    real_open = Path.open
+
+    def fail_other(self: Path, *args: object, **kwargs: object):
+        if self == other_yaml:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, *args, **kwargs)
+
+    with patch.object(Path, "open", fail_other):
+        indexed = report_evidence.index_report_tasks(str(tmp_path), {"keep"})
+        assert indexed["keep"]["task_name"] == "Good"
+        with pytest.raises(PermissionError):
+            report_evidence.index_report_tasks(str(tmp_path), {"other"})
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "judge:\n  api_key: 12345\n",
+        "judge:\n  base_url: ['https://example.invalid']\n",
+        "judge:\n  model_id: true\n",
+    ],
+)
+def test_resolve_report_configuration_rejects_nonstring_judge_fields(
+    tmp_path: Path, section: str
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(section, encoding="utf-8")
+    with pytest.raises(TypeError, match="string or null") as exc:
+        report_configuration.resolve_report_configuration(
+            str(config), repository_dir=tmp_path
+        )
+    assert str(config) in str(exc.value)
+
+
+def test_resolve_report_configuration_ignores_whitespace_only_dirs(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        'defaults:\n  trace_dir: "   "\n  tasks_dir: "\\t\\n"\n',
+        encoding="utf-8",
+    )
+    resolved = report_configuration.resolve_report_configuration(
+        str(config),
+        repository_dir=tmp_path,
+        trace_dir="   ",
+        tasks_dir="\t",
+        output_dir=" \n ",
+        include_output_dir=True,
+    )
+    assert resolved["trace_dir"] == str(tmp_path / "traces")
+    assert resolved["tasks_dir"] == str(tmp_path / "tasks")
+    assert resolved["output_dir"] == str(tmp_path / "reports")
+
+
+def test_find_latest_batch_dir_skips_unreadable_entries(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    root.mkdir()
+    good = root / "good-batch"
+    good.mkdir()
+    (good / "batch_results.json").write_text("[]", encoding="utf-8")
+    os.utime(good, (100, 100))
+    bad = root / "bad-batch"
+    bad.mkdir()
+    (bad / "batch_results.json").write_text("[]", encoding="utf-8")
+
+    real_is_file = Path.is_file
+
+    def fail_bad(self: Path) -> bool:
+        if self == bad / "batch_results.json":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self)
+
+    with patch.object(Path, "is_file", fail_bad):
+        assert report_paths.find_latest_batch_dir(root) == good
+
+    with patch.object(Path, "is_file", side_effect=PermissionError(13, "denied")):
+        assert report_paths.find_latest_batch_dir(root) is None
+
+    real_stat = Path.stat
+
+    def fail_bad_stat(self: Path, *args: object, **kwargs: object):
+        if self == bad:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    with patch.object(Path, "stat", fail_bad_stat):
+        assert report_paths.find_latest_batch_dir(root) == good

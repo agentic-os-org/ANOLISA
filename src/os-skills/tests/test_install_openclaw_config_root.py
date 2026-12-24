@@ -11,12 +11,14 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from codecs import BOM_UTF8
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -116,6 +118,85 @@ class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
             self.ioc.apply_config(self.new_config, self.config_path, dry_run=True)
         self.assertEqual(self.config_path.read_text(encoding="utf-8"), "[1, 2]")
         self.assertFalse(self.backup_path.exists())
+
+    def test_build_and_apply_config_trims_api_key_and_preserves_existing_root(self) -> None:
+        original = '{"gateway": {"port": 18789}}'
+        self.config_path.write_text(original, encoding="utf-8")
+        argv = ["install_openclaw.py", "--api-key", "  trimmed-key-fixture \r\n"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True):
+            generated, metadata = self.ioc.build_config(self.ioc.parse_args())
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(generated, self.config_path)
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["gateway"]["port"], 18789)
+        self.assertEqual(merged["models"]["providers"]["bailian"]["apiKey"], "trimmed-key-fixture")
+        self.assertEqual(metadata["api_key"], "trimmed-key-fixture")
+        self.assertEqual(self.backup_path.read_text(encoding="utf-8"), original)
+
+    def test_invalid_control_char_api_key_fails_before_touching_existing_config(self) -> None:
+        original = '{"gateway": {"port": 18789}}'
+        self.config_path.write_text(original, encoding="utf-8")
+        argv = ["install_openclaw.py", "--api-key", "bad-secret\x00tail"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as raised:
+            self.ioc.build_config(self.ioc.parse_args())
+        self.assertNotIn("bad-secret", str(raised.exception))
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+        self.assertFalse(self.backup_path.exists())
+
+    def test_invalid_token_bounds_fail_before_touching_existing_config(self) -> None:
+        original = '{"gateway": {"port": 18789}}'
+        self.config_path.write_text(original, encoding="utf-8")
+        for extra_flags, expected_flag in (
+            (["--context-window", "0"], "--context-window"), (["--max-tokens", "-1"], "--max-tokens"),
+            (["--model-id", "custom-lab", "--context-window", "32768"], "--max-tokens"),
+        ):
+            argv = ["install_openclaw.py", "--api-key", "test-placeholder-key", *extra_flags]
+            with self.subTest(extra_flags=extra_flags), patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as raised:
+                self.ioc.build_config(self.ioc.parse_args())
+            self.assertIn(expected_flag, str(raised.exception))
+            self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+            self.assertFalse(self.backup_path.exists())
+        builtin_argv = ["install_openclaw.py", "--api-key", "test-placeholder-key", "--context-window", "32768"]
+        with patch.object(sys, "argv", builtin_argv), patch.dict(os.environ, {}, clear=True):
+            generated, _metadata = self.ioc.build_config(self.ioc.parse_args())
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(generated, self.config_path)
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["gateway"]["port"], 18789)
+        self.assertEqual(merged["models"]["providers"]["bailian"]["models"][0]["contextWindow"], 1000000)
+
+    def test_deeply_nested_existing_config_rejected_without_touching_files(self) -> None:
+        secret = "root-test-secret-placeholder"
+        cases = (
+            ('{"token": "' + secret + '", "deep": ' + '{"a":' * 1500 + "{}" + "}" * 1500 + "}").encode("utf-8"),
+            BOM_UTF8 + ('{"token": "' + secret + '", "deep": ' + "[" * 1500 + "]" * 1500 + "}").encode("utf-8"),
+        )
+        for raw in cases:
+            with self.subTest(prefix=raw[:40]):
+                self.config_path.write_bytes(raw)
+                self.backup_path.unlink(missing_ok=True)
+                with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                    self.ioc.apply_config(self.new_config, self.config_path)
+                self.assertIn(str(self.config_path), str(raised.exception))
+                self.assertIn("nesting is too deep", str(raised.exception))
+                self.assertNotIn(secret, str(raised.exception))
+                self.assertEqual(self.config_path.read_bytes(), raw)
+                self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.config_path])
+
+    def test_deeply_nested_write_payload_preserves_existing_config_and_backup(self) -> None:
+        original, old_backup = b'{"gateway": {"port": 18789}}', b'{"gateway": {"port": 18788}}'
+        self.config_path.write_bytes(original)
+        self.backup_path.write_bytes(old_backup)
+        deep_value = {}
+        for _ in range(sys.getrecursionlimit() + 50):
+            deep_value = {"node": deep_value}
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            self.ioc.apply_config({"deep": deep_value}, self.config_path)
+        self.assertIn(f"Cannot write OpenClaw config {self.config_path}", str(raised.exception))
+        self.assertIn("config nesting is too deep", str(raised.exception))
+        self.assertEqual(self.config_path.read_bytes(), original)
+        self.assertEqual(self.backup_path.read_bytes(), old_backup)
+        self.assertEqual(set(Path(self.tmp.name).iterdir()), {self.config_path, self.backup_path})
 
 
 if __name__ == "__main__":

@@ -48,6 +48,36 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.crawl_docs = _load_crawl_docs()
 
+    def test_numbered_list_after_paragraph(self) -> None:
+        for start in (3, 10):
+            with self.subTest(start=start):
+                doc = f"Continue here.\n\n{start}. Install"
+                self.assertEqual(self.crawl_docs.post_process_markdown(doc), doc)
+
+    def test_html_list_start_survives_commonmark(self) -> None:
+        try:
+            for package in ('markdownify', 'requests', 'bs4'):
+                importlib.import_module(package)
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("Requires crawler dependencies and markdown-it-py")
+
+        crawler = _load_crawl_docs()
+        for start in (1, 3, 10):
+            with self.subTest(start=start):
+                html = (
+                    '<div class="markdown-body"><p>Continue here.</p>'
+                    f'<ol start="{start}"><li>Install</li><li>Run</li></ol>'
+                    "<ul><li>Check</li></ul></div>"
+                )
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                tokens = MarkdownIt().parse(content)
+                lists = [t for t in tokens if t.type == "ordered_list_open"]
+                self.assertEqual(len(lists), 1)
+                self.assertEqual(lists[0].attrGet("start") or 1, start)
+                self.assertIn("bullet_list_open", [t.type for t in tokens])
+
+
     def test_fenced_shell_and_json_brackets_and_spacing_stay_intact(self) -> None:
         doc = (
             "## **示例**\n\n"
@@ -98,6 +128,53 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
     def test_tilde_fence_allows_backticks_in_info(self) -> None:
         block = "~~~example `tag`\n# **literal**\n~~~"
         self.assertEqual(self.crawl_docs.post_process_markdown(block), block)
+
+    def test_prose_preserves_escaped_brackets_and_backslash_terminated_labels(self) -> None:
+        raw = (
+            r"Escaped literal \[bar ](https://help.aliyun.com/zh/alinux/faq) and "
+            r"backslash label [foo\ ](https://help.aliyun.com/zh/alinux/agentic-os) "
+            r"stay intact, while [foo\\ ](https://help.aliyun.com/zh/alinux/tokenless) "
+            r"and \\[baz ](https://help.aliyun.com/zh/alinux/agentsight) normalize."
+            "\n\n```bash\n"
+            r"printf '%s\n' '[keep\ ](https://example.com)' '\[lit ](https://example.com)'"
+            "\n```\n"
+        )
+        expected = (
+            r"Escaped literal \[bar ](https://help.aliyun.com/zh/alinux/faq) and "
+            r"backslash label [foo\ ](https://help.aliyun.com/zh/alinux/agentic-os) "
+            r"stay intact, while [foo\\](https://help.aliyun.com/zh/alinux/tokenless) "
+            r"and \\[baz](https://help.aliyun.com/zh/alinux/agentsight) normalize."
+            "\n\n```bash\n"
+            r"printf '%s\n' '[keep\ ](https://example.com)' '\[lit ](https://example.com)'"
+            "\n```\n"
+        )
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_mixed_inline_code_and_escaped_links_keep_trailing_spaces_accurate(self) -> None:
+        raw = r"See `[code ](https://example.com/code)`, \[escaped ](https://example.com/esc), [path\\\ ](https://example.com/p), and [normal ](https://example.com/n)."
+        expected = r"See `[code ](https://example.com/code)`, \[escaped ](https://example.com/esc), [path\\\ ](https://example.com/p), and [normal](https://example.com/n)."
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_multiline_inline_code_protects_links_across_soft_breaks_and_fences(self) -> None:
+        raw = (
+            "Example `first line\n"
+            "[keep inside code ](https://help.aliyun.com/zh/alinux/faq)` and [trim prose ](https://help.aliyun.com/zh/alinux/agentic-os).\n\n"
+            "Unmatched `opener before collapsed list\n\n"
+            "- [normalize list item ](https://help.aliyun.com/zh/alinux/tokenless) with `tail`\n\n"
+            "```bash\n"
+            "echo '[keep fenced ](https://help.aliyun.com/zh/alinux/agentsight)'\n"
+            "```\n"
+        )
+        expected = (
+            "Example `first line\n"
+            "[keep inside code ](https://help.aliyun.com/zh/alinux/faq)` and [trim prose](https://help.aliyun.com/zh/alinux/agentic-os).\n\n"
+            "Unmatched `opener before collapsed list\n"
+            "- [normalize list item](https://help.aliyun.com/zh/alinux/tokenless) with `tail`\n\n"
+            "```bash\n"
+            "echo '[keep fenced ](https://help.aliyun.com/zh/alinux/agentsight)'\n"
+            "```\n"
+        )
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
 
 if __name__ == "__main__":

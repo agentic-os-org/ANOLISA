@@ -65,6 +65,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+如果 Service 以 `event_size_limit` 或 `native_input_limit` 拒绝 SDK 回调，
+Python SDK 会抛出 `AwError`，其 `code` 为 `input_limit`。
+如果拒绝发生在 `tool.before`，插桩的工具不会执行。请缩小输入后再试。
+
 如需通过 `anolisa-aw-sdk-claude`（`ResidentClaude.from_config`、`--profile claude-resident-hooks`
 与 `aw connect --sdk-pid`）接入常驻 Claude Worker，见 [Claude SDK 指南](../agents/claude-sdk.md)。
 
@@ -73,16 +77,48 @@ asyncio.run(main())
 1. 在应用环境安装核心 wheel，并按需安装所用的可选框架适配 wheel：
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.1-py3-none-any.whl
 # 可选框架适配包（按需安装）：
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.0-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.1-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.1-py3-none-any.whl
 ```
 
 顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不含二进制、策略引擎或框架私有适配源码。
 直接集成时，构造 `Instance` 传入绝对 `endpoint`、`target`、原生 `capabilities`、显式 `availability`
 和 `install(routes)` 回调（可选：`cwd`、`environment`、`config`、`timeout_ms`、`reconnect_ms`），
 确保 `cwd` 与原生 Agent 工作目录一致。
+
+每个 Python `Instance` 最多同时执行 4 个同步 `on_approval_requested` 回调。
+收到取消信号后，请让回调尽快返回。回调返回前会一直占用名额，即使调用
+`stop()` 和 `start()` 重启实例或实例自动重连也是如此。4 个名额都被占用时，新审批请求会等待空闲名额。
+
+### 标记同步工具的执行线程
+
+对已准入的 `call: "sync"` 工具，调用
+`ProfileSource.probe(profile, thread_carrier=carrier, session_epoch=epoch)`。
+宿主持有 `SessionCarrier` 或 `TidCarrier`。将 `epoch` 设为派发时的会话代次，或传入按会话 ID
+查询代次的同步函数。请让工具返回已完成的结果。若返回可等待对象或迭代器，Python 会在恢复线程标记后
+抛出 `source_target_call_shape_mismatch`。原生回退、异步目标和迭代器目标均跳过标记。
+详见[同步工具的线程标记约定](native-sdk.md#标记同步工具的执行线程)。
+
+### 在专用 Python 线程执行文件操作
+
+将 [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py) 复制到应用。
+配置 [TidCarrier](../providers/sec-core.md#自定义-sdk-工具的线程归属) 并确认会话策略已生效。
+使用已确认的 SDK `task`、派发时的 `session_id` 和 `epoch`，以及已获授权的 `Path` 对象 `path`。
+连续调用可复用同一个工作线程。
+
+```python
+from tool_worker import tool_worker
+
+with tool_worker(carrier.run_tool) as run:
+    text = await run(task, session_id, epoch, path.read_text, encoding="utf-8")
+```
+
+工作线程复制调用方上下文，在实际打开和读取文件的线程上设置标记。
+传入有时限的同步操作，并在操作内执行私有路径检查。调用返回或抛出异常后再释放 Task 和锁。
+取消时移除排队任务，等待已开始的操作结束。载体失败时，工作线程停用并取消排队任务。
+启动新工作线程前先检查载体和策略。
 
 ### QwenPaw 插件配置步骤
 
@@ -141,7 +177,8 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
 
 ### 发布原生工具线程归属
 
-先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，并让受信任的 Linux 应用运行在宿主 PID 命名空间。
+先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，如果消费者使用宿主机 ID，请让受信任的 Linux 应用运行在宿主机 PID 命名空间。
+使用启动器传入的映射时，请遵循[描述符归属与本地 PID 要求](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 > [!IMPORTANT]
 > - `AW_TID_CARRIER_MAP` 须指向已清零、可写的 `BPF_F_MMAPABLE` 数组（1024 项，4 字节键，16 字节值）；
@@ -200,13 +237,14 @@ finally:
 | --- | --- |
 | `await instance.connect()` | 执行一次连接尝试。 |
 | `instance.start()` | 启动单一后台重连循环（通过 `state`、`last_error` 查看状态）。 |
-| `await instance.stop()` | 停止后台重连。 |
-| `await instance.close()` | 释放持有的任务与登记，不影响原生 App 与共享 Service。 |
+| `await instance.stop()` | 停止重连，暂停后台重试，等待当前释放操作结束。其余待释放任务留在队列中。调用 `instance.start()` 或 `instance.listen()` 恢复后台重试。 |
+| `await instance.retry_release()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
+| `await instance.close()` | 停止后台工作，尝试释放所有剩余任务和实例登记。应用和共享 Service 继续运行。 |
 | `await instance.task()` / `await task.invoke_native(hook, payload)` | 打开 Task 并调用原生路由，返回 `(code, stdout_bytes, stderr_bytes)`；务必在 `finally` 或 `async with` 中关闭。 |
 
 - **可用性与超时**：模式与策略约束同 [TypeScript SDK](native-sdk.md#可用性与任务归属)。
-  `native_fallback` 要求目标下所有已启用事件设 `required: false`，传输丢失经首次有界检测后固定当前任务回退，
-  恢复仅作用于新任务。`required` 传输失联退休当前连接并使已有任务失败，后台重连供新任务使用。
+  只有目标没有[必需事件](../configuration.md#配置字段)时，才能选择 `native_fallback`。
+  传输不可用时，首次有界检测后，当前任务保持回退状态。恢复仅作用于新任务。`required` 传输失联退休当前连接并使已有任务失败，后台重连供新任务使用。
   生命周期 RPC 默认 1000 ms；回调 RPC 至少覆盖事件预算加 1000 ms 传输余量。AW 不重放结果未知的回调或工具。
 - **错误、取消与清理**：`asyncio.CancelledError` 保留取消语义。配置、协议、Provider 错误与明确拒绝不会降级为传输回退。
   before 拒绝阻止工具进入；post 处理错误沿原生任务传播（公开中间件不含 resident Coordinator 流式结果扣留或托管
@@ -215,6 +253,78 @@ finally:
 - **Scope 续租监视**：使用 `required` 可用性与调用账本的原生 Source 可在激活后调用
   `await task.watch_scope(probe=..., on_failure=...)`，在等待期间自动续租、锁存桥接故障并在 Task 关闭时停止汇合。
   配置式 QwenPaw 插件已复用该能力。
+
+### 原生回调与 Python 包装共用一个工具
+
+两个回调都能收到同一次工具调用时，可由 Service 为每个阶段选择一个执行方。
+使用版本匹配的 SDK 和 Service，注册固定策略的 `sdk/application` 并指定
+`availability="required"`。对这些工具显式调用
+SDK。双来源模式下调用 `wrap_tool`（含流式工具）或使用带工具方法的
+`instrument`，都会在安装包装前报 `sdk_tool_sources_unsupported`，即使策略只检查
+工具结果也一样。仅对输入方法插桩仍可用。自动工具包装、可重载会话和可选降级
+沿用单来源接入。
+
+选择未配置插桩 Profile 的目标。声明描述回调能力，应用负责安装并验证回调。
+准入后，如果当前阶段没有步骤选中该工具，SDK 在本地跳过该阶段。
+隐式观察仍需回调。如果两个阶段都没有匹配步骤，单来源包装器会传递原始参数。
+
+本地跳过时，若该阶段已配置 Hook 且调用方负责该阶段，`before_tool` 和
+`after_tool` 返回 `coverage="checked"`，表示 SDK 已在本地检查工具选择器。
+若该阶段未配置 Hook 或调用方未获分配，则返回 `coverage="not_configured"`。
+有步骤匹配时，SDK 会在派发前拒绝缺少来源 ID 或来源 ID 错误的调用。
+
+下例用原生输入检查包住 Python 函数，策略已配置工具前后两个阶段。原生回调
+支持阻断，只有 Python 能采纳输入改写或过滤结果。将 Service 端点传给
+`connect_tools`，在 `async with connect_tools(endpoint) as source` 和
+`async with source.session() as session` 中调用
+`await invoke(session, run, data, call_id)`，传入异步工具、输入字典和唯一调用 ID。
+
+```python
+from aw_sdk.sources import LanguageSource
+
+
+def connect_tools(endpoint):
+    return LanguageSource.create(
+        endpoint=endpoint, target="app", availability="required",
+        replace_input=True, replace_result=True, withhold_result=True,
+        native_tool_hooks={
+            "tool.before": {
+                "mode": "control", "effects": ["observe", "block"], "failure_actions": [],
+            },
+        },
+    )
+
+
+async def invoke(session, run, data, call_id):
+    owners = session.tool_owners
+
+    async def wrapped(args):
+        if owners["tool.before"] == "python":
+            _, args, _ = await session.before_tool(
+                "run", args, call_id=call_id, tool_source="python"
+            )
+        result = await run(args)
+        reply = await session.after_tool(
+            "run", args, result, call_id=call_id, tool_source="python"
+        )
+        return reply.get("replaced_result", result)
+
+    if owners["tool.before"] == "native":
+        _, data, _ = await session.before_tool(
+            "run", data, call_id=call_id, tool_source="native"
+        )
+    return await wrapped(data)
+```
+
+进入会话后即可读取只读映射 `session.tool_owners`。在上下文管理器之外使用时，
+先执行 `await session.prepare()`。上例中，阻断检查会选中 `native`。策略要求输入
+改写时，整个工具前阶段都交给 `python`。只有 Python 声明了工具后阶段。
+每个回调传入自己的固定 ID，两个阶段共用同一调用 ID 和实际执行的输入。
+拒绝和错误向上传递，避免重复执行工具。分配缺失会阻止进入会话，来源 ID 缺失
+或不匹配时不会派发。
+
+恢复单来源接入时，等待在途任务结束并关闭 Source，移除 `native_tool_hooks` 和
+`tool_source`，仅保留一条回调路径并重新连接。
 
 ## 协作式控制
 

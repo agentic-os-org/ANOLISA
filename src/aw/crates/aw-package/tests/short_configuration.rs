@@ -111,6 +111,7 @@ fn short_init_writes_provider_selections_and_a_validated_binding() {
     );
     let binding_bytes = fs::read(root.path().join("aw.deployment.json")).unwrap();
     let deployment = Deployment::parse(&binding_bytes).unwrap();
+    assert_eq!(deployment.policy_file(), Some("aw.yaml"));
     assert_eq!(
         deployment.as_value()["configuration"]["spec"]["events"],
         json!({})
@@ -125,6 +126,24 @@ fn short_init_writes_provider_selections_and_a_validated_binding() {
         "post_tool"
     );
     assert!(!serde_json::to_string(value).unwrap().contains("pre_tool"));
+}
+
+#[test]
+fn short_init_rejects_a_non_utf8_policy_filename_before_publication() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = private_root();
+    let config = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"aw\xff.yaml"));
+    let result = aw_package::configure_short(&settings(
+        &root.path().join("prefix"),
+        &config,
+        &root.path().join("state"),
+        Policy::None,
+    ));
+    assert!(result.unwrap_err().to_string().contains("UTF-8 filename"));
+    assert!(!config.exists());
+    assert!(!aw_config::default_binding(&config).exists());
 }
 
 #[test]

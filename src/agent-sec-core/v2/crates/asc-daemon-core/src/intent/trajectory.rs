@@ -130,7 +130,7 @@ impl IntentService {
                 let input = turn.propose(&context, fingerprint, &state, synchronous, audit)?;
                 drop(journal);
                 if let Some(input) = input {
-                    let outcome = self.check_pre_action(uid, &state, &input, deadline, cancelled);
+                    let outcome = self.check_pre_action(&state, &input, deadline, cancelled);
                     if let ObservationStatus::Complete { result, .. } = &outcome {
                         reply.result = Some(result.clone());
                         reply.verified_conflict = input.verified_conflict;
@@ -194,7 +194,6 @@ impl IntentService {
 
     fn check_pre_action(
         &self,
-        uid: u32,
         state: &DriftState,
         input: &ActionCheck,
         deadline: Instant,
@@ -209,7 +208,6 @@ impl IntentService {
             if let Some(result) = &input.local_result {
                 return Ok(result.clone());
             }
-            let _permit = self.acquire(uid)?;
             let judgment = state.prepare().and_then(|prepared| {
                 prepared.check_trajectory(self.provider.as_ref(), MODEL, deadline, &input.history)
             });
@@ -454,7 +452,9 @@ impl Turn {
         self.audit |= audit;
         let input = synchronous
             .then(|| self.action_input(state))
-            .filter(|input| fresh || input.verified_conflict);
+            .filter(|input| {
+                fresh || input.verified_conflict || state.action.operation == "run_command"
+            });
         if fresh {
             self.register(tool_id, fingerprint, state.clone());
         }
@@ -772,7 +772,9 @@ fn validate_event(params: &TrajectoryParams<DriftState>) -> Result<(), IntentSer
     } = event
     {
         state.prepare().map_err(|error| drift_error(&error))?;
-        if !valid_projection(state) || (*synchronous && !is_write(state)) {
+        if !valid_projection(state)
+            || (*synchronous && !is_write(state) && state.action.operation != "run_command")
+        {
             return Err(IntentServiceError::InvalidArgument);
         }
     }

@@ -120,6 +120,13 @@ below.
 
 ### Migrate a legacy source-installed service
 
+Upgrades preserve SkillSec settings at the same configuration path. When moving
+from `install-core-v2` under `/usr` to the public source layout under `/usr/local`,
+use `sudo make -C src/agent-sec-core install-core PREFIX=/usr/local CONFIGDIR=/etc/agent-sec`
+to reuse the original configuration. If you change the configuration path, merge the
+old settings into the new file before switching units. Verify the active
+`--skillsec-config` path and check each protected Skill after restarting.
+
 Older versions of `build-all.sh` installed a complete unit at
 `/etc/systemd/system/agent-sec-core.service`. That file takes precedence over
 the new unit under `PREFIX/lib/systemd/system`; reloading or starting the
@@ -156,6 +163,10 @@ if sudo test -d /etc/systemd/system/agent-sec-core.service.d; then
 fi
 sudo diff -u /etc/systemd/system/agent-sec-core.service "$ASC_UNIT_FILE" || true
 ```
+
+If the old service relied on a missing file or omitted `enableDefaultSkillDirs`,
+set it to `true` in the new configuration to keep the same directory coverage.
+Check each required path with `agent-sec-cli skillsec show` after restarting.
 
 Also back up the configuration actually used by the old service. Review and
 merge its settings into the reported `CONFIGDIR/skillsec.json`, or deliberately
@@ -338,6 +349,10 @@ scanner findings; `block` is rejected or treated as an unknown mode by those
 prompt hooks. See [Agent Hook Environment Variables](#agent-hook-environment-variables)
 for the full cross-host matrix.
 
+Qwen Code's prompt and code scanner hooks read UTF-8 scanner output regardless of the
+host locale. If the scanner output is invalid UTF-8 or a command contains a NUL byte,
+the hook returns `{}` and lets the operation continue.
+
 See the [Prompt Scanner User Guide](prompt-scanner.md) for full CLI options, verdict semantics, and
 Security Event details.
 
@@ -361,6 +376,9 @@ For per-agent hook environment variables and supported interaction modes, see [C
 ### Skill Ledger
 
 OS-level skill integrity tracking with Ed25519 signatures and append-only version chain.
+
+Before scanning or enforcing a Hook, check the [V2 directory scope](skillsec-v2.md#system-configuration-and-trust).
+New RPM and core source installations require explicit enrollment or opt-in to default discovery.
 
 **States:**
 
@@ -431,7 +449,7 @@ Detects personal information and credentials in text input.
 agent-sec-cli scan-pii --text "Contact alice@example.com" --source manual
 
 # Scan from stdin
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 
 # Scan from file
 agent-sec-cli scan-pii --input ./sample.log --source user_input
@@ -518,7 +536,21 @@ agent-sec-cli observability report --last
 agent-sec-cli observability report --session-id <id> --format json
 ```
 
+V2 reports include records with an empty `runId`. Use `--session-id ""` to
+select a session with an empty `sessionId`. The `--last` option can also select
+that session.
+
 ### Security Events
+
+To reduce the SQLite page cache budget for the security event writer, set
+`AGENT_SEC_AUDIT_CACHE_KIB=512` in the V2 **daemon's** service environment.
+Restart the daemon and verify event recording and query latency under load.
+Smaller caches can increase disk I/O. The total process memory can exceed this
+budget. Readers, policy storage and observability retain their own settings.
+
+Valid values are integers from 1 to 65535 KiB. An invalid value produces a
+diagnostic and leaves the SQLite default in effect. Remove the variable and
+restart to restore the SQLite default.
 
 Query the security event store. In the V2 CLI the query goes through the system
 daemon, which scopes every read to the kernel-authenticated caller: each user
@@ -645,6 +677,7 @@ adapter code actually reads (✓ = read by that host, ✗ = not read):
 | `OBSERVABILITY_TIMEOUT` | `5` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `AGENT_SEC_COSH_SANDBOX_ALL_SHELL` | `false` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE` | `fixed` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| [`AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE`](sandbox.md#guardian) | `manual` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS` | unset | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
 `PROMPT_SCANNER_L2_MODEL` is marked `✓*` because no adapter reads it directly:
@@ -811,9 +844,13 @@ anolisa adapter enable sec-core qwencode
 
 The synchronous `PreToolUse` hook protects only model-triggered Qwen Code
 `skill` Tool calls for managed project (`.qwen/skills`) and user
-(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills. Scan or certify
-each skill first; these commands best-effort add its directory to
-`managedSkillDirs`:
+(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills.
+
+On V2, check the [daemon's directory scope](skillsec-v2.md#system-configuration-and-trust)
+before scanning. Fresh core installs disable default directory discovery. For
+paths outside the current scope, add the absolute Skill directories to
+`managedSkillDirs` and restart the daemon. Then scan or certify each Skill
+and check its status. Scanning cannot authorize a directory outside the scope.
 
 ```bash
 agent-sec-cli skill-ledger scan .qwen/skills/<skill>

@@ -15,6 +15,10 @@ NC='\033[0m'
 
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
+if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+    echo -e "${RED}✗ Invalid module name: $MODULE_NAME${NC}" >&2
+    exit 1
+fi
 # Kbuild normalizes dashes in loaded names, but the .ko filename keeps them.
 KERNEL_MODULE_NAME="${MODULE_NAME//-/_}"
 shift
@@ -23,7 +27,25 @@ shift
 # values containing *, ? or [] against the current directory.
 MODULE_PARAMS=("$@")
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Filter dmesg by bounded module token before tail so unrelated kernel log
+# bursts do not hide module diagnostics or match similarly named modules.
+print_recent_dmesg() {
+    local tail_lines="$1"
+    local token_re matches
+    if [ "$KERNEL_MODULE_NAME" != "$MODULE_NAME" ]; then
+        token_re="(${MODULE_NAME}|${KERNEL_MODULE_NAME})"
+    else
+        token_re="$MODULE_NAME"
+    fi
+    matches="$(dmesg | grep -i -E -- "(^|[^[:alnum:]_-])${token_re}([^[:alnum:]_-]|$)" | tail -n "$tail_lines" || true)"
+    if [ -n "$matches" ]; then
+        printf '%s\n' "$matches"
+    else
+        echo "No logs found"
+    fi
+}
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
 
 # Search for module file in examples directories
@@ -71,15 +93,38 @@ echo -e "${BLUE}Step 1: Module Information${NC}"
 modinfo "$MODULE_FILE"
 echo ""
 
-# Check if module is already loaded
-echo -e "${BLUE}Step 2: Check Existing Module${NC}"
 # Match the exact module name in lsmod output: the first column is the
 # module name followed by whitespace, so a longer module whose name starts
 # with this one (hello_module2 vs hello_module) must not be confused with it.
-if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+LSMOD_OUTPUT=""
+query_lsmod() {
+    local lsmod_rc=0
+    LSMOD_OUTPUT="$(lsmod)" || lsmod_rc=$?
+    if [ "$lsmod_rc" -ne 0 ]; then
+        echo -e "${RED}✗${NC} Failed to query loaded modules (lsmod exited with status $lsmod_rc)" >&2
+        exit 1
+    fi
+}
+
+is_module_loaded() {
+    grep -q -- "^${KERNEL_MODULE_NAME}[[:space:]]" <<< "$LSMOD_OUTPUT"
+}
+
+# Check if module is already loaded
+echo -e "${BLUE}Step 2: Check Existing Module${NC}"
+query_lsmod
+if is_module_loaded; then
     echo -e "${YELLOW}⚠${NC} Module is already loaded, unloading..."
-    rmmod "$MODULE_NAME" 2>/dev/null || true
+    if ! rmmod "$MODULE_NAME"; then
+        echo -e "${RED}✗${NC} Failed to unload existing module: $MODULE_NAME" >&2
+        exit 1
+    fi
     sleep 1
+    query_lsmod
+    if is_module_loaded; then
+        echo -e "${RED}✗${NC} Module is still loaded after unload attempt: $MODULE_NAME" >&2
+        exit 1
+    fi
 fi
 echo -e "${GREEN}✓${NC} Module is not loaded"
 echo ""
@@ -97,9 +142,10 @@ echo ""
 
 # Verify module is loaded
 echo -e "${BLUE}Step 4: Verify Module Loaded${NC}"
-if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+query_lsmod
+if is_module_loaded; then
     echo -e "${GREEN}✓${NC} Module is loaded"
-    lsmod | grep "^${KERNEL_MODULE_NAME} "
+    grep -- "^${KERNEL_MODULE_NAME}[[:space:]]" <<< "$LSMOD_OUTPUT"
 else
     echo -e "${RED}✗${NC} Module failed to load"
     exit 1
@@ -124,7 +170,7 @@ echo ""
 
 # View kernel logs
 echo -e "${BLUE}Step 6: Kernel Logs (dmesg)${NC}"
-dmesg | tail -10 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 10
 echo ""
 
 # Test duration
@@ -141,7 +187,8 @@ echo ""
 
 # Verify module is unloaded
 echo -e "${BLUE}Step 9: Verify Module Unloaded${NC}"
-if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+query_lsmod
+if is_module_loaded; then
     echo -e "${RED}✗${NC} Module failed to unload"
     exit 1
 else
@@ -151,7 +198,7 @@ echo ""
 
 # Final kernel logs
 echo -e "${BLUE}Step 10: Final Kernel Logs${NC}"
-dmesg | tail -5 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 5
 echo ""
 
 # Summary

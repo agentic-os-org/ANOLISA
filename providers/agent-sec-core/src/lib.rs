@@ -13,6 +13,7 @@ mod startup;
 mod tool_pii;
 mod trace_context;
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -183,6 +184,9 @@ fn dispatch(
         }
         if !cli.as_os_str().is_empty() {
             operations.push(json!({
+                "name":"sandbox_bash_approval", "events":["tool.before"], "effects":["ask","block"]
+            }));
+            operations.push(json!({
                 "name":"sandbox_bash", "events":["tool.before"], "effects":["replace_input","block"]
             }));
         }
@@ -199,13 +203,30 @@ fn dispatch(
         return Ok(serde_json::Map::new());
     }
     remaining_budget(value, timeout, started)?;
+    let output_grace = Cell::new(Duration::from_millis(200));
     let backend_budget = || {
         if wait_for_backend {
             startup::wait(socket, remaining_budget(value, timeout, started)?)?;
+        } else if transport == Transport::Daemon && value["operation"] == "scan_tool_output" {
+            startup::wait_for_output(
+                socket,
+                remaining_budget(value, timeout, started)?,
+                &output_grace,
+            )?;
         }
         remaining_budget(value, timeout, started)
     };
     let event = &value["event"];
+    if value["operation"] == "sandbox_bash_approval" && event["name"] == "tool.before" {
+        if !config.bash_sandbox_approval {
+            return Err("bash_sandbox_approval_not_configured");
+        }
+        let sandbox = config
+            .bash_sandbox
+            .as_ref()
+            .ok_or("bash_sandbox_not_configured")?;
+        return sandbox::confirm(value, sandbox, cli, socket, backend_budget()?);
+    }
     if value["operation"] == "sandbox_bash" && event["name"] == "tool.before" {
         if !admitted(value, "replace_input") {
             return Err("replacement_not_admitted");
@@ -214,7 +235,10 @@ fn dispatch(
             .bash_sandbox
             .as_ref()
             .ok_or("bash_sandbox_not_configured")?;
-        return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+        if config.bash_sandbox_approval {
+            return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+        }
+        return sandbox::single(value, sandbox, cli, socket, backend_budget()?);
     }
     if matches!(
         value["operation"].as_str(),

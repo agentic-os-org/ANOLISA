@@ -22,7 +22,9 @@ import {
 } from "../handlers.js";
 import { pluginState, UNAVAILABLE_MSG, takeRollbackWorkspaces } from "../state.js";
 import { CrontabManager } from "../cron.js";
+import { registerTools } from "../tool-registry.js";
 import type { BtrfsManager } from "../btrfs-manager.js";
+import type { OpenClawPluginApi } from "../../types-shim.js";
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -246,6 +248,25 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("page two failed");
   });
 
+  it.each(["full", "summary"])("shows snapshot state in %s rows", async (detail) => {
+    const base = { createdAt: "today", detail, omittedFields: ["message"] };
+    mockManager.listCheckpoints.mockResolvedValue([
+      { ...base, snapshot: "plain", missing: false, pinned: false },
+      { ...base, snapshot: "lost", missing: true, pinned: false },
+      { ...base, snapshot: "keep", missing: false, pinned: true },
+      { ...base, snapshot: "both", missing: true, pinned: true },
+      { ...base, snapshot: "old" },
+    ]);
+    const { text } = await handleListCheckpoints();
+    expect(text).toMatch(/Missing +Pinned/);
+    expect(text).toMatch(/^plain +today +no +no/m);
+    expect(text).toMatch(/^lost +today +yes +no/m);
+    expect(text).toMatch(/^keep +today +no +yes/m);
+    expect(text).toMatch(/^both +today +yes +yes/m);
+    expect(text).toMatch(/^old +today +\? +\?/m);
+    if (detail === "summary") expect(text).toContain("summary (omitted: message)");
+  });
+
   it("handleListCheckpoints with data", async () => {
     mockManager.listCheckpoints.mockResolvedValue([
       { snapshot: "s1", createdAt: "2024-01-01T00:00:00Z", message: "first" },
@@ -255,6 +276,40 @@ describe("handlers — validation", () => {
     expect(r.isError).toBe(false);
     expect(r.text).toContain("s1");
     expect(r.text).toContain("s2");
+  });
+
+  it("renders a list larger than the argument limit of a single function call", async () => {
+    const count = 140_000;
+    const row = { snapshot: "middle", createdAt: "2024-01-01T00:00:00Z" };
+    const rows = Array(count).fill(row);
+    rows[0] = { ...row, snapshot: "first" };
+    rows[count - 1] = { ...row, snapshot: "last" };
+    mockManager.listCheckpoints.mockResolvedValue(rows);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    expect(result.text.split("\n")).toHaveLength(count + 4);
+    expect(result.text).toContain("\nfirst  ");
+    expect(result.text).toMatch(/\nlast  [^\n]+$/);
+  });
+
+  it("keeps wide metadata intact without widening every short row to match", async () => {
+    const metadata = { note: "x".repeat(4096) };
+    const createdAt = "2024-01-01T00:00:00Z";
+    mockManager.listCheckpoints.mockResolvedValue([
+      { snapshot: "wide", createdAt, metadata },
+      { snapshot: "short", createdAt, message: "next" },
+    ]);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    const lines = result.text.split("\n");
+    expect(lines[4]).toContain(JSON.stringify(metadata));
+    expect(lines[4]).toContain("  full");
+    expect(lines[5]).toContain("next");
+    for (const index of [2, 3, 5]) {
+      expect(lines[index].length).toBeLessThan(512);
+    }
   });
 
   it("handleDelete requires snapshot", async () => {
@@ -662,14 +717,59 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
-  it("update workspace", async () => {
+  it.each(["/new/path", "ws-abc123"])("updates workspace to %s", async (workspace) => {
     const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
-    const r = await handleConfig("update", "workspace", "/new/path");
-    expect(r.isError).toBe(false);
-    expect(pluginState.resolvedConfig!.workspace).toBe("/new/path");
-    migrateSpy.mockRestore();
-    persistSpy.mockRestore();
+    promisifiedMock.mockResolvedValue({
+      stdout: JSON.stringify({ workspaces: [{ ws_id: "ws-abc123", path: "/new/path" }] }),
+      stderr: "",
+    });
+    const schedules = ["0 * * * *"];
+    pluginState.resolvedConfig!.cronSchedules = schedules;
+    try {
+      const r = await handleConfig("update", "workspace", workspace);
+      expect(r.isError).toBe(false);
+      expect(pluginState.resolvedConfig!.workspace).toBe(workspace);
+      expect(persistSpy).toHaveBeenCalledExactlyOnceWith({ workspace });
+      expect(migrateSpy).toHaveBeenCalledExactlyOnceWith("/ws", workspace, schedules);
+      if (workspace === "/new/path") {
+        expect(promisifiedMock).not.toHaveBeenCalled();
+      } else {
+        expect(promisifiedMock).toHaveBeenCalledExactlyOnceWith(
+          "ws-ckpt", ["status", "--workspace", workspace, "--format", "json"], expect.any(Object),
+        );
+      }
+    } finally {
+      migrateSpy.mockRestore();
+      persistSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["relative/sub", []],
+    ["./sub", []],
+    ["../sub", []],
+    ["project", [{ ws_id: "ws-abc123", path: "/outside/project" }]],
+    ["ws-000000", []],
+  ])("rejects workspace %s before changing the default or cron schedules", async (workspace, workspaces) => {
+    const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+    const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
+    promisifiedMock.mockResolvedValue({ stdout: JSON.stringify({ workspaces }), stderr: "" });
+    const schedules = ["0 * * * *"];
+    pluginState.resolvedConfig!.cronSchedules = schedules;
+    try {
+      const r = await handleConfig("update", "workspace", workspace);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("absolute path or a registered workspace ID");
+      expect(pluginState.resolvedConfig!.workspace).toBe("/ws");
+      expect(pluginState.resolvedConfig!.cronSchedules).toEqual(["0 * * * *"]);
+      expect(pluginState.workspaceSetup).toBeNull();
+      expect(persistSpy).not.toHaveBeenCalled();
+      expect(migrateSpy).not.toHaveBeenCalled();
+    } finally {
+      migrateSpy.mockRestore();
+      persistSpy.mockRestore();
+    }
   });
 
   it("update workspace refuses when cwd is inside the new workspace", async () => {
@@ -746,9 +846,11 @@ describe("handleConfig", () => {
 
   it("update maxSnapshotsNum success", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsNum", "10");
+    const r = await handleConfig("update", "maxSnapshotsNum", "7");
     expect(r.isError).toBe(false);
-    expect(r.text).toContain("10");
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7",
+    ]);
   });
 
   it("update maxSnapshotsNum CLI failure", async () => {
@@ -778,22 +880,74 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
+  it.each(["", "   "])("update maxSnapshotsNum blank value %j returns error", async (value) => {
+    const r = await handleConfig("update", "maxSnapshotsNum", value);
+    expect(r.isError).toBe(true);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsNum padded unset resets", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsNum", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
+  });
+
+  it.each(["", "   "])("update maxSnapshotsDuration blank value %j returns error", async (value) => {
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsDuration padded unset resets", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
+  });
+
   it("update maxSnapshotsDuration without value returns error", async () => {
     const r = await handleConfig("update", "maxSnapshotsDuration");
     expect(r.isError).toBe(true);
   });
 
-  it("update maxSnapshotsDuration success", async () => {
+  it.each(["7", "+7", "0", " 7 ", "07"])("rejects unitless retention %j", async (value) => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
-    expect(r.isError).toBe(false);
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("maxSnapshotsDuration");
+    expect(r.text).toContain("s/m/h/d/w");
     expect(r.text).toContain("7d");
+    expect(r.text).toContain("maxSnapshotsNum");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a numeric retention value from the registered config tool", async () => {
+    const registerTool = vi.fn<OpenClawPluginApi["registerTool"]>();
+    registerTools({ registerTool } as unknown as OpenClawPluginApi);
+    const tool = registerTool.mock.calls.find(([, options]) => options?.name === "ws-ckpt-config")?.[0];
+    if (typeof tool !== "object") throw new Error("Expected a registered ws-ckpt-config tool");
+
+    const result = await tool.execute("config-call", { action: "update", key: "maxSnapshotsDuration", value: 7 });
+    expect(result.details).toEqual({ status: "failed" });
+    expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("requires a duration unit") }]);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["7d", "24h", "1s", "5m", "2w", "7D", " 7d "])("forwards retention duration %j", async (value) => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", value.trim(),
+    ]);
   });
 
   it("update maxSnapshotsDuration unset", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsDuration", "unset");
     expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
   });
 
   it("update maxSnapshotsDuration unset failure", async () => {
@@ -871,6 +1025,29 @@ describe("handleConfig", () => {
     const r = await handleConfig("view");
     expect(r.isError).toBe(false);
     expect(r.text).toContain("daemon unreachable");
+  });
+
+  it("view without workspace reports configuration error, not daemon unreachable", async () => {
+    pluginState.resolvedConfig = { workspace: "", autoCheckpoint: false, cronSchedules: [] };
+    const r = await handleConfig("view");
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("autoCheckpoint: false");
+    expect(r.text).toContain("no workspace configured");
+    expect(r.text).toContain("workspace: (not set)");
+    expect(r.text).toContain("plugins.entries.ws-ckpt.config.workspace");
+    expect(r.text).not.toContain("daemon unreachable");
+    expect(r.text).not.toContain("could not query daemon");
+    // The daemon must never be queried when no workspace is configured.
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("view default action without workspace reports configuration error", async () => {
+    pluginState.resolvedConfig = { workspace: "", autoCheckpoint: true };
+    const r = await handleConfig();
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("no workspace configured");
+    expect(r.text).not.toContain("daemon unreachable");
+    expect(promisifiedMock).not.toHaveBeenCalled();
   });
 
   it("view with unparseable daemon response", async () => {
@@ -952,6 +1129,22 @@ describe("handleConfig", () => {
 
     persistSpy.mockRestore();
     syncSpy.mockRestore();
+  });
+
+  it.each(["", "disk full"])("warns when removing the last schedule fails (persist error: %s)", async (err) => {
+    const persist = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue(err);
+    const sync = vi.spyOn(CrontabManager, "syncWithRetry").mockResolvedValue(false);
+    try {
+      const r = await handleConfig("update", "cronSchedules", "set []");
+      expect(r.text).toContain("cron jobs may still be active");
+      expect(r.text).toContain("crontab -l");
+      expect(r.text).toContain("does not retry removal");
+      expect(r.text).not.toContain("Config saved");
+      if (err) expect(r.text).toContain(err);
+    } finally {
+      persist.mockRestore();
+      sync.mockRestore();
+    }
   });
 
   it("cronSchedules persist failure shows warning", async () => {

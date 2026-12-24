@@ -30,6 +30,7 @@ Exit codes:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -40,31 +41,57 @@ import subprocess
 import sys
 import tempfile
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 _DEFAULT_OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
 
 
 def _initial_openclaw_config() -> Path:
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return Path(env_config).expanduser()
+    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"))
+    if env_config is not None:
+        return env_config
     return _DEFAULT_OPENCLAW_CONFIG
+
+
+def _normalize_path_arg(path: str | Path | None) -> Path | None:
+    """Return an expanded Path for *path*, or None when blank/unset."""
+    if path is None:
+        return None
+    raw = os.fspath(path)
+    if not str(raw).strip():
+        return None
+    return Path(raw).expanduser()
 
 
 _INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
 OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
 
 
+def _configure_output_streams() -> None:
+    """Prevent UnicodeEncodeError on ASCII/non-UTF-8 locales (e.g. LC_ALL=C)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
-    if config_path:
-        return Path(config_path).expanduser()
+    normalized = _normalize_path_arg(config_path)
+    if normalized is not None:
+        return normalized
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return Path(OPENCLAW_CONFIG).expanduser()
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return Path(env_config).expanduser()
+        patched = _normalize_path_arg(OPENCLAW_CONFIG)
+        if patched is not None:
+            return patched
+    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"))
+    if env_config is not None:
+        return env_config
     return Path.home() / ".openclaw" / "openclaw.json"
 
 
@@ -74,6 +101,23 @@ def _is_claweval_agent(agent: object) -> bool:
         return False
     agent_id = agent.get("id")
     return isinstance(agent_id, str) and agent_id.lower().startswith("claweval-")
+
+
+def _write_fd_utf8(fd: int, data: str) -> None:
+    """Write UTF-8 text + trailing newline to *fd*, fsync, and always close *fd*."""
+    try:
+        f_obj = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    with f_obj as f:
+        f.write(data)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def atomic_write_config(config_path: str | Path, config: dict) -> None:
@@ -86,11 +130,21 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     file so the gateway's size-drop guard cannot restore stale ``claweval-*``
     entries after cleanup.
     """
-    link_path = Path(config_path).expanduser()
-    target = link_path.resolve()
+    if not isinstance(config, dict):
+        raise ValueError("OpenClaw config must be a JSON object")
+    link_path = _normalize_path_arg(config_path)
+    if link_path is None:
+        raise ValueError("config_path must not be empty")
+    try:
+        target = link_path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise OSError(f"Cannot resolve config path {link_path}: {exc}") from exc
+    if target.is_dir():
+        raise IsADirectoryError(f"Config path is a directory: {target}")
+
+    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
     target_str = str(target)
     config_dir = str(target.parent)
-    data = json.dumps(config, indent=2, ensure_ascii=False)
 
     existing_mode: int | None = None
     try:
@@ -102,11 +156,7 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
         prefix=".openclaw-cfg-", suffix=".tmp", dir=config_dir
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
+        _write_fd_utf8(fd, data)
 
         # Sync .last-good and .bak at 0o600 before applying existing_mode to
         # tmp_path so backups never experience a permission-widening window.
@@ -114,9 +164,13 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
         for suffix in (".last-good", ".bak"):
             backup_targets.append((target_str + suffix, config_dir))
             if link_path.is_symlink():
-                link_backup = str(link_path) + suffix
-                if link_backup != target_str + suffix and os.path.exists(link_backup):
-                    backup_targets.append((link_backup, str(link_path.parent)))
+                link_backup = Path(str(link_path) + suffix)
+                if (
+                    str(link_backup) != target_str + suffix
+                    and link_backup.exists()
+                    and not link_backup.is_symlink()
+                ):
+                    backup_targets.append((str(link_backup), str(link_path.parent)))
 
         for backup_path, backup_dir in backup_targets:
             bak_tmp: str | None = None
@@ -124,11 +178,7 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
                 bak_fd, bak_tmp = tempfile.mkstemp(
                     prefix=".openclaw-cfg-", suffix=".bak.tmp", dir=backup_dir
                 )
-                with os.fdopen(bak_fd, "w", encoding="utf-8") as bf:
-                    bf.write(data)
-                    bf.write("\n")
-                    bf.flush()
-                    os.fsync(bf.fileno())
+                _write_fd_utf8(bak_fd, data)
                 os.chmod(bak_tmp, 0o600)
                 os.replace(bak_tmp, backup_path)
                 bak_tmp = None
@@ -158,38 +208,125 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
 # Examples:
 #   python mock_services/contacts/server.py
 #   /usr/bin/python3.11 mock_services/web_real/server.py
-_MOCK_PROC_RE = re.compile(r"mock_services/[\w_]+/server\.py")
+_MOCK_PROC_RE = re.compile(r"mock_services[/\\][\w-]+[/\\]server\.py")
+
+
+def _load_json_noting_numbers(stream: Any, number_problems: list[str]) -> Any:
+    """Parse JSON, noting each number that would change when written back.
+
+    A read-only check does not need exact numbers, so they never fail the load.
+    The rule is the one in ``configure_openclaw.py``; both scripts run
+    standalone. The notes do not repeat the number.
+    """
+
+    def parse_float(token: str) -> float:
+        value = float(token)
+        try:
+            # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
+            exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
+        except InvalidOperation:
+            exact = False
+        if not exact:
+            number_problems.append(
+                "it contains a number that cannot be rewritten without changing its value"
+            )
+        return value
+
+    def parse_int(token: str) -> int | float:
+        try:
+            return int(token)
+        except ValueError:  # beyond Python's limit on integer digits
+            number_problems.append("it contains an integer that is too long to rewrite")
+            return float(token)
+
+    def parse_constant(token: str) -> float:
+        number_problems.append(
+            "it contains NaN or Infinity, which standard JSON does not allow"
+        )
+        return float(token)
+
+    return json.load(
+        stream, parse_float=parse_float, parse_int=parse_int, parse_constant=parse_constant
+    )
+
+
+def _load_config(
+    resolved_config: Path, number_problems: list[str] | None = None
+) -> tuple[dict | None, str | None]:
+    """Load openclaw.json as a dict; returns ``(None, None)`` if absent or ``(None, err)`` if invalid.
+
+    Numbers that a rewrite would change are added to *number_problems*.
+    """
+    try:
+        is_symlink, exists = resolved_config.is_symlink(), resolved_config.exists()
+    except OSError as exc:
+        return None, f"cannot inspect config {resolved_config}: {exc}"
+    if is_symlink and not exists:
+        return None, f"config symlink is broken: {resolved_config}"
+    if not exists:
+        return None, None
+    if resolved_config.is_dir():
+        return None, f"config path is a directory: {resolved_config}"
+    try:
+        with open(resolved_config, encoding="utf-8") as f:
+            config = _load_json_noting_numbers(
+                f, [] if number_problems is None else number_problems
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+        kind = (
+            "not valid UTF-8" if isinstance(exc, UnicodeDecodeError)
+            else "invalid JSON" if isinstance(exc, json.JSONDecodeError)
+            else "unreadable"
+        )
+        return None, f"config is {kind} ({resolved_config}): {exc}"
+    if not isinstance(config, dict):
+        return None, f"config root must be a JSON object ({resolved_config}), got {type(config).__name__}"
+    return config, None
+
+
+def _expect_section(parent: dict, key: str, expected: type, label: str, issues: list[str]):
+    """Return ``parent.get(key)`` when it matches *expected*, else record an issue and return empty."""
+    value = parent.get(key)
+    if value is None:
+        return expected()
+    if not isinstance(value, expected):
+        kind = "object" if expected is dict else "list"
+        issues.append(f"invalid config section '{label}': expected {kind}, got {type(value).__name__}")
+        return expected()
+    return value
 
 
 def check_config(config_path: str | Path | None = None) -> list[str]:
     """Check openclaw.json for ce-runner artifacts."""
-    issues = []
+    issues: list[str] = []
     resolved_config = resolve_openclaw_config_path(config_path)
 
-    if not resolved_config.exists():
+    config, load_error = _load_config(resolved_config)
+    if load_error is not None:
+        return [load_error]
+    if config is None:
         # A machine that never ran openclaw has no config to pollute, and
         # fix_env() already tolerates this state ("skipping config cleanup").
         # Reporting it as an issue made check-only exit 1 and --fix exit 2 on
         # clean environments, breaking the documented exit-code contract.
         return []
 
-    with open(resolved_config, encoding="utf-8") as f:
-        config = json.load(f)
-
     # Check agents
-    agents = config.get("agents", {}).get("list", [])
+    agents_section = _expect_section(config, "agents", dict, "agents", issues)
+    agents = _expect_section(agents_section, "list", list, "agents.list", issues)
     claweval_agents = [a["id"] for a in agents if _is_claweval_agent(a)]
     if claweval_agents:
         issues.append(f"claweval agents in config: {claweval_agents}")
 
     # Check mcp.servers
-    servers = config.get("mcp", {}).get("servers", {})
+    mcp_section = _expect_section(config, "mcp", dict, "mcp", issues)
+    servers = _expect_section(mcp_section, "servers", dict, "mcp.servers", issues)
     for key in servers:
-        if key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
+        if isinstance(key, str) and key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
             issues.append(f"mcp.server '{key}' still present")
 
     # Check tools config
-    tools = config.get("tools", {})
+    tools = _expect_section(config, "tools", dict, "tools", issues)
     if tools.get("profile") == "minimal":
         issues.append(f"tools.profile is 'minimal' (should be 'coding')")
     if "alsoAllow" in tools:
@@ -198,17 +335,35 @@ def check_config(config_path: str | Path | None = None) -> list[str]:
     return issues
 
 
-def _find_mock_processes() -> list[tuple[int, str]]:
-    """Return [(pid, cmdline)] of leftover mock_services worker processes.
+def _scan_mock_processes() -> tuple[list[tuple[int, str]], str | None]:
+    """Return ``([(pid, cmdline)], error)`` for leftover mock_services workers.
 
     Excludes the current process and any ``grep``/``ps`` helpers.
     """
-    result = subprocess.run(
-        ["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=10
-    )
+    try:
+        result = subprocess.run(
+            ["ps", "-eo", "pid,args"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except FileNotFoundError:
+        return [], None
+    except subprocess.TimeoutExpired:
+        return [], "ps timed out while checking mock_services processes"
+    except OSError as exc:
+        return [], f"failed to inspect mock_services processes: {exc}"
+
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()
+        suffix = f": {detail}" if detail else ""
+        return [], f"ps exited with status {result.returncode}{suffix}"
+
     my_pid = os.getpid()
     found: list[tuple[int, str]] = []
-    for line in result.stdout.splitlines()[1:]:  # skip header
+    for line in (result.stdout or "").splitlines()[1:]:  # skip header
         line = line.strip()
         if not line:
             continue
@@ -219,20 +374,28 @@ def _find_mock_processes() -> list[tuple[int, str]]:
             pid = int(parts[0])
         except ValueError:
             continue
-        cmd = parts[1]
-        if pid == my_pid:
+        if pid <= 0 or pid == my_pid:
             continue
+        cmd = parts[1]
         if " grep " in cmd or cmd.startswith("grep "):
             continue
         if _MOCK_PROC_RE.search(cmd):
             found.append((pid, cmd))
+    return found, None
+
+
+def _find_mock_processes() -> list[tuple[int, str]]:
+    """Return [(pid, cmdline)] of leftover mock_services worker processes."""
+    found, _ = _scan_mock_processes()
     return found
 
 
 def check_processes() -> list[str]:
     """Check for leftover mock_services processes occupying ports 9100-9116."""
-    return [f"mock_services process pid={pid}: {cmd}"
-            for pid, cmd in _find_mock_processes()]
+    found, error = _scan_mock_processes()
+    if error is not None:
+        return [error]
+    return [f"mock_services process pid={pid}: {cmd}" for pid, cmd in found]
 
 
 def check_docker_containers() -> list[str]:
@@ -242,47 +405,72 @@ def check_docker_containers() -> list[str]:
             ["docker", "container", "ls", "-a",
              "--filter", "label=app=claw-eval",
              "--format", "{{.ID}} {{.Names}} {{.Status}}"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
         )
     except FileNotFoundError:
         return []
     except subprocess.TimeoutExpired:
         return ["docker container ls timed out"]
+    except OSError as exc:
+        return [f"docker container ls failed: {exc}"]
 
     if result.returncode != 0:
-        return []
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        detail = detail.splitlines()[-1][:300] if detail else f"exit code {result.returncode}"
+        return [f"docker container ls failed (status {result.returncode}): {detail}"]
 
     containers = []
-    for line in result.stdout.strip().splitlines():
+    for line in (result.stdout or "").strip().splitlines():
         if line.strip():
             containers.append(line.strip())
     return [f"stale container: {c}" for c in containers]
 
 
+def _iterdir_safe(directory: Path) -> tuple[list[Path], str | None]:
+    """Return sorted child paths or an error string when listing fails."""
+    try:
+        return sorted(directory.iterdir()), None
+    except OSError as exc:
+        return [], f"cannot inspect directory {directory}: {exc}"
+
+
 def check_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Check filesystem for ce-runner artifacts."""
-    issues = []
+    issues: list[str] = []
     openclaw_dir = resolve_openclaw_config_path(config_path).parent
 
     if not openclaw_dir.is_dir():
         return []
 
     # Check workspace-claweval-* directories
-    for d in sorted(openclaw_dir.iterdir()):
+    entries, err = _iterdir_safe(openclaw_dir)
+    if err is not None:
+        issues.append(err)
+    for d in entries:
         if d.name.lower().startswith("workspace-claweval-"):
             issues.append(f"workspace dir exists: {d}")
 
     # Check agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
-        for d in sorted(agents_dir.iterdir()):
+        agent_entries, err = _iterdir_safe(agents_dir)
+        if err is not None:
+            issues.append(err)
+        for d in agent_entries:
             if d.name.lower().startswith("claweval-"):
                 issues.append(f"agent dir exists: {d}")
 
     # Check mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
     if mcporter_dir.is_dir():
-        for f in sorted(mcporter_dir.iterdir()):
+        mcporter_entries, err = _iterdir_safe(mcporter_dir)
+        if err is not None:
+            issues.append(err)
+        for f in mcporter_entries:
             name_lower = f.name.lower()
             if name_lower.startswith("claw-eval-") and name_lower.endswith(".json"):
                 issues.append(f"mcporter config exists: {f}")
@@ -296,12 +484,17 @@ def _fix_agents(config: dict) -> list[str]:
     Mutates *config* in place (does not call openclaw CLI) to avoid the
     size-drop gate that rejects writes shrinking the file by >50%.
     """
-    removed = []
-    agents = config.get("agents", {}).get("list", [])
+    removed: list[str] = []
+    agents_section = config.get("agents")
+    if not isinstance(agents_section, dict):
+        return removed
+    agents = agents_section.get("list")
+    if not isinstance(agents, list):
+        return removed
     claweval_agents = [a for a in agents if _is_claweval_agent(a)]
 
     if claweval_agents:
-        config.setdefault("agents", {})["list"] = [
+        agents_section["list"] = [
             a for a in agents if not _is_claweval_agent(a)
         ]
         removed = [a["id"] for a in claweval_agents]
@@ -311,19 +504,26 @@ def _fix_agents(config: dict) -> list[str]:
 
 def _fix_mcp_servers(config: dict) -> list[str]:
     """Remove ce-runner MCP servers from config."""
-    removed = []
-    servers = config.get("mcp", {}).get("servers", {})
+    removed: list[str] = []
+    mcp_section = config.get("mcp")
+    if not isinstance(mcp_section, dict):
+        return removed
+    servers = mcp_section.get("servers")
+    if not isinstance(servers, dict):
+        return removed
     for key in list(servers):
-        if key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
-            del config["mcp"]["servers"][key]
+        if isinstance(key, str) and key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
+            del servers[key]
             removed.append(key)
     return removed
 
 
 def _fix_tools(config: dict) -> list[str]:
     """Fix tools config: restore profile to 'coding', remove alsoAllow."""
-    fixed = []
-    tools = config.get("tools", {})
+    fixed: list[str] = []
+    tools = config.get("tools")
+    if not isinstance(tools, dict):
+        return fixed
     if tools.get("profile") == "minimal":
         tools["profile"] = "coding"
         fixed.append("tools.profile → 'coding'")
@@ -340,33 +540,43 @@ def _fix_processes() -> list[str]:
     if not procs:
         return killed
 
+    target_pids = {pid for pid, _ in procs}
+    recorded_pids: set[int] = set()
+
     # First pass: graceful SIGTERM
     for pid, cmd in procs:
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             killed.append(f"already exited pid={pid}")
+            recorded_pids.add(pid)
         except Exception as e:
             print(f"  ⚠️  Failed to SIGTERM {pid}: {e}")
 
     # Give them a moment to exit
     time.sleep(0.5)
 
-    # Second pass: SIGKILL anything still alive
+    # Second pass: SIGKILL only originally targeted processes still alive
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
     for pid, cmd in _find_mock_processes():
+        if pid not in target_pids:
+            continue
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, sigkill)
             killed.append(f"killed pid={pid}: {cmd[:60]}")
+            recorded_pids.add(pid)
         except ProcessLookupError:
             killed.append(f"already exited pid={pid}")
+            recorded_pids.add(pid)
         except Exception as e:
             print(f"  ⚠️  Failed to SIGKILL {pid}: {e}")
 
-    # Record gracefully-terminated ones too
+    # Record gracefully-terminated ones too (exact PID tracking, not substring match)
     surviving_pids = {p for p, _ in _find_mock_processes()}
     for pid, cmd in procs:
-        if pid not in surviving_pids and not any(str(pid) in k for k in killed):
+        if pid not in surviving_pids and pid not in recorded_pids:
             killed.append(f"terminated pid={pid}: {cmd[:60]}")
+            recorded_pids.add(pid)
 
     return killed
 
@@ -378,44 +588,122 @@ def _fix_docker_containers() -> list[str]:
         result = subprocess.run(
             ["docker", "container", "ls", "-a", "-q",
              "--filter", "label=app=claw-eval"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return removed
 
-    if result.returncode != 0 or not result.stdout.strip():
+    if result.returncode != 0:
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        detail = detail.splitlines()[-1][:300] if detail else f"exit code {result.returncode}"
+        print(f"  ⚠️  docker container ls failed (status {result.returncode}): {detail}")
+        return removed
+    if not (result.stdout or "").strip():
         return removed
 
-    container_ids = result.stdout.strip().split()
+    seen: set[str] = set()
+    container_ids: list[str] = []
+    for raw_cid in result.stdout.strip().split():
+        if not raw_cid or raw_cid.startswith("-") or raw_cid in seen:
+            continue
+        seen.add(raw_cid)
+        container_ids.append(raw_cid)
+
     for cid in container_ids:
         try:
             rm_result = subprocess.run(
-                ["docker", "rm", "-f", cid],
-                capture_output=True, text=True, timeout=15,
+                ["docker", "rm", "-f", "--", cid],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
             )
             if rm_result.returncode == 0:
                 removed.append(f"removed container {cid}")
             else:
-                print(f"  ⚠️  Failed to remove container {cid}: {rm_result.stderr.strip()}")
+                print(
+                    f"  ⚠️  Failed to remove container {cid}: {(rm_result.stderr or '').strip()}"
+                )
         except Exception as e:
             print(f"  ⚠️  Failed to remove container {cid}: {e}")
 
     return removed
 
 
+_REMOVAL_FUNCS = (os.unlink, os.remove, os.rmdir)
+
+
+def _handle_readonly_remove(func, path: str, exc: BaseException) -> None:
+    """Make read-only non-symlink paths writable before retrying removal."""
+    if not isinstance(exc, PermissionError) or func not in _REMOVAL_FUNCS:
+        raise exc
+    target = Path(path)
+    if target.is_symlink():
+        raise exc
+    try:
+        parent = target.parent
+        if parent.exists() and not parent.is_symlink():
+            os.chmod(parent, stat.S_IMODE(parent.stat().st_mode) | stat.S_IWUSR | stat.S_IXUSR)
+        mode = stat.S_IMODE(target.stat().st_mode)
+        extra = stat.S_IWUSR | (stat.S_IXUSR if target.is_dir() else 0)
+        os.chmod(target, mode | extra)
+    except OSError:
+        raise exc
+    func(path)
+
+
+def _remove_file_artifact(path: Path) -> None:
+    """Unlink a regular file or symlink without deleting a real directory."""
+    if not path.is_symlink() and path.is_dir():
+        raise IsADirectoryError(f"Refusing to recursively remove directory: {path}")
+    try:
+        path.unlink()
+    except PermissionError:
+        if path.is_symlink():
+            raise
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            os.chmod(path, mode | stat.S_IWUSR)
+        except OSError:
+            pass
+        path.unlink()
+
+
+def _remove_artifact_path(path: Path) -> None:
+    """Remove a ce-runner artifact whether it is a directory, file, or symlink."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_handle_readonly_remove)
+    else:
+        shutil.rmtree(
+            path,
+            onerror=lambda func, p, exc_info: _handle_readonly_remove(func, p, exc_info[1]),
+        )
+
+
 def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Remove leftover ce-runner directories and files."""
-    removed = []
+    removed: list[str] = []
     openclaw_dir = resolve_openclaw_config_path(config_path).parent
 
     if not openclaw_dir.is_dir():
         return []
 
     # Remove workspace-claweval-* directories
-    for d in sorted(openclaw_dir.iterdir()):
+    entries, err = _iterdir_safe(openclaw_dir)
+    if err is not None:
+        print(f"  ⚠️  {err}")
+    for d in entries:
         if d.name.lower().startswith("workspace-claweval-"):
             try:
-                shutil.rmtree(d)
+                _remove_artifact_path(d)
                 removed.append(f"removed {d}")
             except OSError as e:
                 print(f"  ⚠️  Failed to remove {d}: {e}")
@@ -423,10 +711,13 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Remove agents/claweval-* directories
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
-        for d in sorted(agents_dir.iterdir()):
+        agent_entries, err = _iterdir_safe(agents_dir)
+        if err is not None:
+            print(f"  ⚠️  {err}")
+        for d in agent_entries:
             if d.name.lower().startswith("claweval-"):
                 try:
-                    shutil.rmtree(d)
+                    _remove_artifact_path(d)
                     removed.append(f"removed {d}")
                 except OSError as e:
                     print(f"  ⚠️  Failed to remove {d}: {e}")
@@ -434,11 +725,14 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     # Remove mcporter/claw-eval-*.json files
     mcporter_dir = openclaw_dir / "mcporter"
     if mcporter_dir.is_dir():
-        for f in sorted(mcporter_dir.iterdir()):
+        mcporter_entries, err = _iterdir_safe(mcporter_dir)
+        if err is not None:
+            print(f"  ⚠️  {err}")
+        for f in mcporter_entries:
             name_lower = f.name.lower()
             if name_lower.startswith("claw-eval-") and name_lower.endswith(".json"):
                 try:
-                    f.unlink()
+                    _remove_file_artifact(f)
                     removed.append(f"removed {f}")
                 except OSError as e:
                     print(f"  ⚠️  Failed to remove {f}: {e}")
@@ -448,34 +742,32 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
 
 def fix_env(config_path: str | Path | None = None) -> bool:
     """Perform cleanup of all ce-runner artifacts. Returns True on success."""
+    _configure_output_streams()
     actions: list[str] = []
     resolved_config = resolve_openclaw_config_path(config_path)
 
-    if not resolved_config.exists():
+    number_problems: list[str] = []
+    config, config_error = _load_config(resolved_config, number_problems)
+    if config_error is not None:
+        print(f"  ⚠️  {config_error}, skipping config cleanup")
+    elif config is None:
         print(f"  Config not found: {resolved_config}, skipping config cleanup")
     else:
-        with open(resolved_config, encoding="utf-8") as f:
-            config = json.load(f)
-
-        # Remove claweval- agents from config (in-place mutation)
-        removed_agents = _fix_agents(config)
-        for aid in removed_agents:
-            actions.append(f"deleted agent: {aid}")
-
-        # Remove claw-eval- MCP servers from config
-        removed_servers = _fix_mcp_servers(config)
-        for key in removed_servers:
-            actions.append(f"removed mcp.server: {key}")
-
-        # Fix tools config
-        fixed_tools = _fix_tools(config)
-        for fix in fixed_tools:
-            actions.append(f"fixed {fix}")
+        # These change only the loaded copy until the config is written.
+        config_actions = [f"deleted agent: {aid}" for aid in _fix_agents(config)]
+        config_actions += [f"removed mcp.server: {key}" for key in _fix_mcp_servers(config)]
+        config_actions += [f"fixed {fix}" for fix in _fix_tools(config)]
 
         # Write back if config changed
-        if removed_agents or removed_servers or fixed_tools:
-            atomic_write_config(resolved_config, config)
-            actions.append(f"wrote updated config: {resolved_config}")
+        if config_actions:
+            try:
+                if number_problems:
+                    raise ValueError(number_problems[0])
+                atomic_write_config(resolved_config, config)
+                actions += config_actions
+                actions.append(f"wrote updated config: {resolved_config}")
+            except (OSError, ValueError) as exc:
+                print(f"  ⚠️  Failed to write config {resolved_config}: {exc}")
 
     # Kill leftover mock_services processes (must precede fs cleanup,
     # otherwise stale processes keep recreating sockets)
@@ -518,6 +810,8 @@ def fix_env(config_path: str | Path | None = None) -> bool:
 def main():
     import argparse
 
+    _configure_output_streams()
+
     parser = argparse.ArgumentParser(
         description="Check (and optionally fix) openclaw environment for ce-runner artifacts",
     )
@@ -528,7 +822,12 @@ def main():
         help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
     )
     args = parser.parse_args()
-    resolved_config = resolve_openclaw_config_path(args.config)
+    effective_config = (
+        args.config
+        if isinstance(args.config, str) and args.config.strip()
+        else None
+    )
+    resolved_config = resolve_openclaw_config_path(effective_config)
 
     if args.fix:
         print("Checking and fixing openclaw environment...")
@@ -537,8 +836,8 @@ def main():
     print(f"Config: {resolved_config}")
     print()
 
-    config_issues = check_config(args.config) if args.config else check_config()
-    fs_issues = check_filesystem(args.config) if args.config else check_filesystem()
+    config_issues = check_config(effective_config) if effective_config else check_config()
+    fs_issues = check_filesystem(effective_config) if effective_config else check_filesystem()
     proc_issues = check_processes()
     docker_issues = check_docker_containers()
     all_issues = config_issues + fs_issues + proc_issues + docker_issues
@@ -574,7 +873,7 @@ def main():
     if args.fix:
         print(f"\n❌ Found {len(all_issues)} issue(s). Running cleanup...")
         print()
-        success = fix_env(args.config) if args.config else fix_env()
+        success = fix_env(effective_config) if effective_config else fix_env()
         if success:
             print("\n✅ Environment is now clean")
             sys.exit(0)
@@ -587,7 +886,7 @@ def main():
         quoted_dir = shlex.quote(str(openclaw_dir))
         print(f"❌ Found {len(all_issues)} issue(s)")
         print("\nCleanup with:")
-        if args.config:
+        if effective_config:
             print(f"  python scripts/check_openclaw_env.py --config {quoted_cfg} --fix")
         else:
             print("  python scripts/check_openclaw_env.py --fix")

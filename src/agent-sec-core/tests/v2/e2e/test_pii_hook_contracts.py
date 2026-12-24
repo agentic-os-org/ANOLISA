@@ -124,6 +124,16 @@ def _payload(event, text=TEXT):
     }
 
 
+def _all_keys(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield key
+            yield from _all_keys(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _all_keys(child)
+
+
 def _audit(environment, source, verdict=None):
     audit, directory = environment
     events = _lines(audit / "security-events.jsonl")
@@ -144,7 +154,8 @@ def _audit(environment, source, verdict=None):
             assert event["details"]["result"]["verdict"] == verdict
     serialized = json.dumps(events)
     assert SECRET not in serialized
-    assert "raw_evidence" not in serialized and "redacted_text" not in serialized
+    keys = set(_all_keys(events))
+    assert "raw_evidence" not in keys and "redacted_text" not in keys
     return events
 
 
@@ -217,6 +228,78 @@ def test_standalone_scanner_failure_preserves_fail_open(
     )
     assert output in ({}, {"decision": "allow"})
     assert not _lines(hook_environment[0] / "security-events.jsonl")
+
+
+def test_qwen_oversized_benign_input_scans_prefix_and_reports_truncation(
+    hook_environment, monkeypatch
+):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    limit = 1024 * 1024
+    benign_text = "ordinary benign text " * ((limit // 20) + 2)
+    payload = _payload("UserPromptSubmit", benign_text)
+    result = subprocess.run(
+        [sys.executable, str(_asset("qwen") / "pii_checker_hook.py")],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=os.environ.copy(),
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert SECRET not in result.stdout + result.stderr
+    assert "ordinary benign text" not in result.stdout + result.stderr
+    output = json.loads(result.stdout)
+    assert f"truncated to the first {limit} bytes" in result.stderr
+    assert "remaining content was not scanned" in result.stderr
+    assert f"truncated to the first {limit} bytes" in output["systemMessage"]
+    assert "warning only" in output["systemMessage"]
+    [event] = _audit(hook_environment, "user_input", "pass")
+    summary = event["details"]["result"]["summary"]
+    assert summary["truncated"] is True
+    assert summary["bytes_scanned"] == limit
+    assert summary["scanned_bytes"] == limit
+    assert summary["coverage"] == {
+        "status": "partial",
+        "reasons": ["input_truncated"],
+    }
+
+
+def test_qwen_oversized_multibyte_input_reports_actual_utf8_scan_boundary(
+    hook_environment, monkeypatch
+):
+    monkeypatch.setenv("PII_CHECKER_MODE", "block")
+    limit = 1024 * 1024
+    benign_text = "a" * (limit - 1) + "🙂" + "tail"
+    payload = _payload("UserPromptSubmit", benign_text)
+    result = subprocess.run(
+        [sys.executable, str(_asset("qwen") / "pii_checker_hook.py")],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=os.environ.copy(),
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert SECRET not in result.stdout + result.stderr
+    assert "🙂" not in result.stdout + result.stderr
+    output = json.loads(result.stdout)
+    assert f"truncated to the first {limit - 1} bytes" in result.stderr
+    assert f"truncated to the first {limit} bytes" not in result.stderr
+    assert "remaining content was not scanned" in result.stderr
+    assert f"truncated to the first {limit - 1} bytes" in output["systemMessage"]
+    assert f"truncated to the first {limit} bytes" not in output["systemMessage"]
+    assert "warning only" in output["systemMessage"]
+    [event] = _audit(hook_environment, "user_input", "pass")
+    summary = event["details"]["result"]["summary"]
+    assert summary["truncated"] is True
+    assert summary["bytes_scanned"] == limit
+    assert summary["scanned_bytes"] == limit - 1
+    assert summary["coverage"] == {
+        "status": "partial",
+        "reasons": ["input_truncated"],
+    }
 
 
 def _hermes(hook, event):

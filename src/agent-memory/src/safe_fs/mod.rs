@@ -277,6 +277,105 @@ pub fn assert_no_symlink_traversal(root: BorrowedFd<'_>, rel: &Path) -> Result<(
     Ok(())
 }
 
+/// Anchor a relative path's parent directory via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
+/// and unlink the final component via `unlinkat`, preventing TOCTOU symlink swaps
+/// on the parent or leaf.
+fn unlink_in_root(
+    root: BorrowedFd<'_>,
+    rel: &Path,
+    flags: nix::unistd::UnlinkatFlags,
+) -> Result<()> {
+    use nix::errno::Errno;
+    use nix::fcntl::AtFlags;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+
+    let parent_path = rel
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = rel.file_name().ok_or_else(|| {
+        MemoryError::InvalidArgument(format!("'{}' has no leaf name", rel.display()))
+    })?;
+    let parent = open_in_root(
+        root,
+        parent_path,
+        OFlag::O_PATH | OFlag::O_DIRECTORY,
+        Mode::empty(),
+    )?;
+    if matches!(flags, UnlinkatFlags::NoRemoveDir) {
+        let stat =
+            nix::sys::stat::fstatat(Some(parent.as_raw_fd()), name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                .map_err(|e| match e {
+                Errno::ENOENT => MemoryError::NotFound(rel.display().to_string()),
+                other => MemoryError::Other(format!("fstatat {}: {other}", rel.display())),
+            })?;
+        if (stat.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFLNK {
+            return Err(MemoryError::PathOutsideMount(rel.display().to_string()));
+        }
+    }
+    unlinkat(Some(parent.as_raw_fd()), name, flags).map_err(|e| match e {
+        Errno::ENOENT => MemoryError::NotFound(rel.display().to_string()),
+        other => MemoryError::Io(std::io::Error::from(other)),
+    })
+}
+
+/// Remove a single file anchored to `root`, refusing symlink traversal on any
+/// parent component or a symlink leaf.
+pub fn remove_file_safe(root: BorrowedFd<'_>, rel: &Path) -> Result<()> {
+    unlink_in_root(root, rel, nix::unistd::UnlinkatFlags::NoRemoveDir)
+}
+
+/// Create `rel` and any missing parent directories anchored to `root` via
+/// `mkdirat` + `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+///
+/// Unlike `std::fs::create_dir_all`, this never resolves through an unanchored
+/// pathname or traverses symlinks even under concurrent directory swaps.
+pub fn create_dir_all_safe(root: BorrowedFd<'_>, rel: &Path) -> Result<()> {
+    use nix::errno::Errno;
+    use std::path::Component;
+
+    let mut cur: Option<OwnedFd> = None;
+    let mut traversed = std::path::PathBuf::new();
+    for comp in rel.components() {
+        let seg = match comp {
+            Component::Normal(s) => s,
+            _ => return Err(MemoryError::PathOutsideMount(rel.display().to_string())),
+        };
+        traversed.push(seg);
+        let dir_fd = match cur.as_ref() {
+            Some(fd) => fd.as_fd(),
+            None => root,
+        };
+        let c_seg =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(seg)).map_err(|_| {
+                MemoryError::InvalidArgument(format!("interior NUL in '{}'", rel.display()))
+            })?;
+        let rc = unsafe { nix::libc::mkdirat(dir_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(nix::libc::EEXIST) {
+                return Err(MemoryError::Io(err));
+            }
+        }
+        let how = OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+            .resolve(safe_resolve());
+        match openat2(dir_fd.as_raw_fd(), Path::new(seg), how) {
+            Ok(raw_fd) => {
+                cur = Some(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            }
+            Err(Errno::ENOTDIR) => {
+                return Err(MemoryError::InvalidArgument(format!(
+                    "'{}' is a regular file",
+                    traversed.display()
+                )));
+            }
+            Err(e) => return Err(translate_open_error(&traversed, e)),
+        }
+    }
+    Ok(())
+}
+
 /// Recursively remove a directory, refusing to follow any symlink found
 /// inside it. `std::fs::remove_dir_all` follows symlinks, which means a
 /// symlink inside the target dir pointing outside the mount would destroy
@@ -284,13 +383,12 @@ pub fn assert_no_symlink_traversal(root: BorrowedFd<'_>, rel: &Path) -> Result<(
 /// 1. Walks directory contents using `openat2` (RESOLVE_BENEATH) to open
 ///    each entry, so symlink traversal is blocked at kernel level.
 /// 2. For each entry, checks if it's a symlink → reject with `PathOutsideMount`.
-/// 3. For files, deletes via `std::fs::remove_file` on the resolved path.
-/// 4. For directories, recurses.
-/// 5. Finally removes the now-empty top-level directory.
+/// 3. Removes files and subdirectories via `unlinkat` anchored to the held
+///    parent directory descriptor.
+/// 4. Finally removes the now-empty top-level directory via anchored `unlinkat`.
 pub fn remove_dir_all_safe(root: BorrowedFd<'_>, rel: &Path, abs: &Path) -> Result<()> {
     remove_dir_all_recursive(root, rel, abs, false)?;
-    std::fs::remove_dir(abs)?;
-    Ok(())
+    unlink_in_root(root, rel, nix::unistd::UnlinkatFlags::RemoveDir)
 }
 
 /// Remove restore-owned staging, temporarily granting owner write/search on readable
@@ -298,8 +396,7 @@ pub fn remove_dir_all_safe(root: BorrowedFd<'_>, rel: &Path, abs: &Path) -> Resu
 /// user content. Restore directory modes even if recursive deletion fails.
 pub(crate) fn remove_restore_staging(root: BorrowedFd<'_>, rel: &Path, abs: &Path) -> Result<()> {
     remove_dir_all_recursive(root, rel, abs, true)?;
-    std::fs::remove_dir(abs)?;
-    Ok(())
+    unlink_in_root(root, rel, nix::unistd::UnlinkatFlags::RemoveDir)
 }
 
 /// Precondition invariant: no symlink should exist inside the mount at
@@ -577,5 +674,53 @@ mod tests {
                 "outside"
             );
         }
+    }
+
+    #[test]
+    fn create_dir_all_safe_handles_nested_idempotent_file_and_symlink() {
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let root = open_root(tmp.path()).unwrap();
+
+        create_dir_all_safe(root.as_fd(), Path::new("a/b/c")).unwrap();
+        assert!(tmp.path().join("a/b/c").is_dir());
+        // Idempotent when already existing.
+        create_dir_all_safe(root.as_fd(), Path::new("a/b/c")).unwrap();
+
+        // Regular file in the path returns InvalidArgument.
+        write(root.as_fd(), Path::new("a/file.md"), b"x").unwrap();
+        let err = create_dir_all_safe(root.as_fd(), Path::new("a/file.md/sub")).unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
+
+        // Symlink component returns PathOutsideMount without creating outside dirs.
+        symlink(outside.path(), tmp.path().join("link")).unwrap();
+        let err = create_dir_all_safe(root.as_fd(), Path::new("link/escaped")).unwrap_err();
+        assert!(matches!(err, MemoryError::PathOutsideMount(_)));
+        assert!(!outside.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn remove_file_safe_and_dir_all_safe_anchor_to_root() {
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "keep").unwrap();
+        let root = open_root(tmp.path()).unwrap();
+
+        create_dir_all_safe(root.as_fd(), Path::new("sub/deep")).unwrap();
+        write(root.as_fd(), Path::new("sub/deep/f.md"), b"data").unwrap();
+        remove_file_safe(root.as_fd(), Path::new("sub/deep/f.md")).unwrap();
+        assert!(!tmp.path().join("sub/deep/f.md").exists());
+
+        // Symlink leaf is rejected without touching target.
+        symlink(&secret, tmp.path().join("sub/link.md")).unwrap();
+        let err = remove_file_safe(root.as_fd(), Path::new("sub/link.md")).unwrap_err();
+        assert!(matches!(err, MemoryError::PathOutsideMount(_)));
+        assert!(secret.exists());
+        std::fs::remove_file(tmp.path().join("sub/link.md")).unwrap();
+
+        // Anchored recursive directory removal removes nested tree and top-level dir.
+        remove_dir_all_safe(root.as_fd(), Path::new("sub"), &tmp.path().join("sub")).unwrap();
+        assert!(!tmp.path().join("sub").exists());
     }
 }

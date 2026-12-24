@@ -1,12 +1,26 @@
 /** Share the SDK Scope and its route checks between the main and sync transport threads. */
 import { setTimeout as delay } from "node:timers/promises";
 import { Instance, AwError } from "./client.mjs";
+import { admittedTaskId } from "./execution-context.mjs";
 import {
   LanguageSource,
   SourceDenied,
   SourceResultWithheld,
   confirmSourceRoutes,
 } from "./sources.mjs";
+
+export function profileStatus(session) {
+  return session && {
+    sessionId: session.sessionId,
+    routes: session.task?.routes,
+    // On the application thread these accessors read the live Task. The
+    // worker sends a snapshot and revokes it on a later dispatch failure.
+    scope: {
+      get taskId() { return admittedTaskId(session.task); },
+      get fallback() { return session.fallback; },
+    },
+  };
+}
 
 export async function openProfileConnection(
   { capabilities, connection, session, cooperative, waitForAttach },
@@ -93,6 +107,6 @@ export function unpackProfileError(value) {
       })
     : new Error(value.message);
   if (!value.code && value.name) error.name = value.name;
-  if (value.toolExecuted) error.toolExecuted = true;
+  if (typeof value.toolExecuted === "boolean") error.toolExecuted = value.toolExecuted;
   return error;
 }

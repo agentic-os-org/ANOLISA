@@ -1,7 +1,7 @@
 ---
 name: linux-admin
 version: 1.0.0
-description: 此技能专为 Alibaba Cloud Linux 4 (ALinux 4) 设计，用于管理 Linux 服务器、编写 shell 脚本、配置 systemd 服务、管理网络。触发场景包括：bash 脚本编写、systemd 单元、SSH 配置、firewalld 防火墙配置、NetworkManager 网络管理、文件权限、进程管理、磁盘管理、文件系统操作，以及任何需要 ALinux 4 系统管理的任务。
+description: 管理 Alibaba Cloud Linux 4 (ALinux 4)、Debian 和 Ubuntu 服务器。用于编写 bash 脚本，配置 systemd、SSH、网络（NetworkManager、Netplan、systemd-networkd）和防火墙（firewalld、UFW、nftables），管理软件包（dnf、yum、APT、dpkg）、文件权限、进程、磁盘和文件系统。
 layer: system
 lifecycle: operations
 tags: [alinux, linux, sysadmin, shell, systemd, networking, filesystem]
@@ -16,10 +16,10 @@ maintainers:
 ---
 当此技能被激活时,始终以 🧢 表情符号开始你的第一条回复。
 
-# ALinux 4 系统管理
+# ALinux 4、Debian 和 Ubuntu 系统管理
 
-面向 Alibaba Cloud Linux 4 (ALinux 4) 生产环境的系统管理技能，涵盖 shell 脚本编写、服务管理、
-文件系统操作、网络配置（NetworkManager）、防火墙配置（firewalld）。
+面向 Alibaba Cloud Linux 4 (ALinux 4)、Debian 和 Ubuntu 生产环境的系统管理技能，涵盖 shell 脚本编写、服务管理、
+文件系统操作、软件包管理、网络配置和防火墙配置。
 本技能将每个系统视为生产资产——配置明确、变更可审计、运维规范从一开始就作为约束条件。
 专为需要在编写部署脚本和诊断生产事故之间自如切换的工程师设计。
 
@@ -33,14 +33,14 @@ maintainers:
 - 创建或修改 systemd 服务、定时器、套接字或目标单元
 - 配置 SSH 守护进程设置和访问控制
 - 调试网络问题(路由、DNS、端口连通性)
-- 配置 firewalld 防火墙规则
-- 使用 NetworkManager (nmcli/nmtui) 管理网络连接
+- 配置 firewalld、nftables 或 UFW 防火墙规则
+- 使用 NetworkManager、Netplan 或 systemd-networkd 管理网络连接
 - 管理文件权限、所有者、ACL 或 setuid/setgid 位
 - 监控或调查运行中的进程(CPU、内存、打开的文件、系统调用)
 - 设置 cron 任务或计划任务
 - 管理磁盘空间、日志轮转或文件系统挂载
 - 管理 LVM 卷、RAID 阵列或文件系统类型(ext4、XFS)
-- 使用 yum 管理软件包
+- 使用 dnf、yum 或 APT 管理软件包
 
 不要为此类任务触发此技能:
 
@@ -133,7 +133,7 @@ chmod 700 /root/.gnupg           # 目录:仅所有者可进入
 | `ip addr` / `ip link` | L2/L3 | 接口状态、IP 地址、路由        |
 | `ip route`              | L3    | 路由表检查和管理               |
 | `ss -tulpn`             | L4    | 监听端口、套接字状态、所属进程 |
-| `firewall-cmd`          | L3/L4 | 防火墙规则管理                 |
+| `firewall-cmd` / `nft` / `ufw` | L3/L4 | 防火墙规则管理          |
 | `dig` / `resolvectl`  | DNS   | 名称解析调试                   |
 | `traceroute` / `mtr`  | L3    | 路径追踪、逐跳延迟             |
 | `tcpdump`               | L2-L7 | 深度检查的数据包捕获           |
@@ -141,6 +141,19 @@ chmod 700 /root/.gnupg           # 目录:仅所有者可进入
 ---
 
 ## 常见任务
+
+管理软件包、网络或防火墙前，运行 `cat /etc/os-release` 确认发行版。用 `command -v` 逐一检查所需的工具。
+
+- **RPM 版**：用 `command -v rpm` 检查 rpm，再用 `command -v dnf || command -v yum` 查找包管理器。
+- **DEB 版（Debian/Ubuntu）**：用 `command -v apt-get && command -v dpkg-query` 检查 APT 和 dpkg 工具。
+
+如果两套工具都存在，分别运行 `rpm -qf /usr/bin/env` 和 `dpkg -S /usr/bin/env`。
+查不到所属软件包时，命令会返回非零退出码。仍需完成两次查询。
+只有一个命令查到所属软件包时，使用该命令对应的包管理器。
+若两者都查到或都未查到，报告两次查询的结果并暂停变更。
+
+网络和防火墙工具按实际管理接口和规则的服务选择。无法确认时，先报告检查结果，暂停变更。
+远程修改网络或防火墙前，确认新配置保留 SSH 访问，并确保能通过控制台恢复连接。
 
 ### 编写健壮的 bash 脚本
 
@@ -169,7 +182,7 @@ systemctl list-timers                  # 列出定时器
 
 ### 网络配置 (NetworkManager)
 
-ALinux 4 使用 NetworkManager 管理网络，主要工具为 `nmcli` 和 `nmtui`。
+**RPM 版**：用 `systemctl is-active NetworkManager` 检查服务。若目标接口由 NetworkManager 管理，使用 `nmcli` 或 `nmtui`。
 
 ```bash
 nmcli connection show              # 查看所有连接
@@ -179,9 +192,17 @@ sudo nmcli connection up "eth0"    # 启用连接
 
 > 静态 IP 配置、DNS 设置、SSH 密钥部署和网络调试工作流程请参见 `references/networking.md`。
 
+### 网络配置 (Netplan / systemd-networkd)
+
+**DEB 版（Debian/Ubuntu）**：先用 `ip addr` 和 `ip route` 检查接口和路由。按目标接口的配置来源选择操作。
+
+- 使用 Netplan 时，运行 `sudo netplan get` 查看配置。修改 YAML 文件后，运行 `sudo netplan try`。验证连通性后再确认变更。
+- 若 `systemctl is-active systemd-networkd` 返回 `active`，用 `networkctl status 接口名` 查看配置文件。若配置由 Netplan 生成，只修改 Netplan 源文件。
+- 直接使用 systemd-networkd 时，修改对应的 `.network` 文件，运行 `sudo networkctl reload`，再检查接口和路由。
+
 ### 防火墙配置 (firewalld)
 
-ALinux 4 使用 firewalld 作为默认防火墙管理工具。
+**RPM 版**：使用 firewalld 时，先确认 `firewall-cmd --state` 返回 `running`。
 
 ```bash
 sudo firewall-cmd --state                                    # 查看状态
@@ -193,6 +214,16 @@ sudo firewall-cmd --reload                                   # 重载配置
 
 > Zone 管理、富规则、端口转发和 NAT 配置请参见 `references/firewalld.md`。
 > 如需直接操作底层 iptables 规则，请参见 `references/iptables-guide.md`。
+
+### 防火墙配置 (UFW / nftables)
+
+**DEB 版（Debian/Ubuntu）**：只用当前管理规则的工具修改防火墙。
+
+- 使用 UFW 时，运行 `sudo ufw status verbose`。状态为 `active` 时，可用 `sudo ufw allow 80/tcp` 开放 HTTP 端口。再次查看状态，确认规则已生效。
+- 直接使用 nftables 时，运行 `sudo nft list ruleset` 查看现有表和输入链。
+  `nft -f` 会执行文件中的命令，重复加载追加规则的文件会产生重复规则。
+  确保文件可重复加载。若文件独占并完整定义了已有表，可在文件内先用 `flush table inet 表名` 清空该表的规则，再写入全部规则。将 `inet` 和 `表名` 替换为实际的地址族和表名。
+  运行 `sudo nft -c -f 规则文件` 检查整个文件。检查通过后，运行 `sudo nft -f 规则文件` 一次加载全部变更，再核对规则集。
 
 ### 管理磁盘空间
 
@@ -273,7 +304,7 @@ kill -TERM -"$(ps -o pgid= -p "$pid" | tr -d ' ')"
 
 ### 软件包管理 (yum)
 
-ALinux 4 使用 yum 作为默认软件包管理器。
+**RPM 版**：以下示例使用 yum。仅提供 dnf 时，使用对应的 `dnf install`、`dnf upgrade`、`dnf remove` 和 `dnf info` 等命令。
 
 **基本操作：**
 
@@ -349,6 +380,22 @@ sudo yum-config-manager --enable repo-name
 sudo yum-config-manager --disable repo-name
 ```
 
+### 软件包管理 (APT / dpkg)
+
+**DEB 版（Debian/Ubuntu）**：使用 APT 管理软件包，用 dpkg 查询本机安装记录。
+按任务选择命令，将 `package-name` 替换为实际的 DEB 包名。
+
+```bash
+sudo apt-get update                              # 更新软件包索引
+apt-cache search keyword                         # 搜索软件包
+apt-cache policy package-name                    # 查看已安装版本和候选版本
+sudo apt-get install package-name                # 安装软件包
+sudo apt-get install --only-upgrade package-name  # 升级已安装的软件包
+sudo apt-get remove package-name                 # 移除软件包
+dpkg-query -W package-name                       # 查询本机版本
+dpkg -S /path/to/file                            # 查询已安装文件所属的软件包
+```
+
 ### 文件系统操作
 
 **ALinux 4 支持的文件系统类型：**
@@ -386,7 +433,7 @@ mount -a                           # 重启前验证 fstab 是否有效
 | systemctl 中 `Unit not found`               | 单元文件不在搜索路径中或守护进程未重新加载 | 运行 `systemctl daemon-reload`,使用 `systemctl show -p FragmentPath` 验证单元文件路径 |
 | `Job for X failed. See journalctl -xe`      | 服务启动时退出非零                         | 运行 `journalctl -u service-name -n 50 --no-pager` 查看启动错误                         |
 | 添加路由时 `RTNETLINK answers: File exists` | 路由已存在于路由表中                       | 使用 `ip route show` 检查,使用 `ip route del` 删除冲突路由,然后重新添加               |
-| `firewall-cmd: FirewallD is not running`    | firewalld 服务未启动                       | 运行 `sudo systemctl start firewalld` 启动服务                                          |
+| `firewall-cmd: FirewallD is not running`    | firewalld 服务未启动                       | 确认主机使用 firewalld 后，运行 `sudo systemctl start firewalld` 启动服务 |
 | `ALREADY_ENABLED` 防火墙错误                | 端口或服务已在防火墙中开放                 | 检查现有规则 `firewall-cmd --list-all`，忽略此警告或先移除再添加                        |
 | 脚本意外退出且无错误消息                      | `set -e` 被返回非零的命令触发            | 添加 `\|\|` 逻辑或确保命令失败时不会退出,或使用 `set +e` 临时禁用错误退出               |
 | `No package <name> available`               | 软件包不存在或软件源未启用                 | 检查软件包名称，使用 `yum search` 搜索，检查软件源配置 `yum repolist`                 |

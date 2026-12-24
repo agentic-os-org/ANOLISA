@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("node:fs");
-vi.mock("node:os", () => ({ default: { homedir: () => "/home/test" } }));
+vi.mock("node:os", () => ({ default: { homedir: () => "/home/test" }, tmpdir: () => "/tmp" }));
 
 import fs from "node:fs";
 import path from "node:path";
 import { loadPersistedConfig, persistConfig } from "../persist.js";
+import { PluginConfigManager } from "../config.js";
 
 const mockExistsSync = fs.existsSync as ReturnType<typeof vi.fn>;
 const mockReadFileSync = fs.readFileSync as ReturnType<typeof vi.fn>;
@@ -20,6 +21,7 @@ beforeEach(() => {
   // earlier test must not leak into the next one.
   vi.resetAllMocks();
   vi.stubEnv("OPENCLAW_STATE_DIR", undefined);
+  vi.stubEnv("OPENCLAW_HOME", undefined);
   // Deletion guards: cleanup may only ever remove the temp file the write
   // just created. A delete of anything else — e.g. the final config in a
   // future "clean up the corrupt config" edit — must fail the test instead
@@ -81,12 +83,37 @@ describe("loadPersistedConfig", () => {
   });
 
   it("filters non-string cronSchedules entries", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockExistsSync.mockReturnValue(true);
     mockReadFileSync.mockReturnValue(
       JSON.stringify({ cronSchedules: ["0 * * * *", 123, null] })
     );
     const cfg = loadPersistedConfig();
     expect(cfg.cronSchedules).toEqual(["0 * * * *"]);
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining("cron jobs may still be active"));
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0][0]).toContain("[123]");
+    warnSpy.mockRestore();
+  });
+
+  it.each([
+    { raw: 42, diagnostic: "number" },
+    { raw: "bad", diagnostic: "string" },
+    { raw: [123], diagnostic: "[123]" },
+    { raw: [123, "   "], diagnostic: "[123]" },
+    { raw: [123, "bad"], diagnostic: "[123]" },
+  ])("warns once about stale jobs when persisted cronSchedules is $raw", ({ raw, diagnostic }) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockExistsSync.mockReturnValue(true);
+      mockReadFileSync.mockReturnValue(JSON.stringify({ cronSchedules: raw }));
+      const manager = new PluginConfigManager(loadPersistedConfig());
+      expect(manager.getConfig().cronSchedules).toEqual([]);
+      expect(warn.mock.calls[0][0]).toContain(diagnostic);
+      expect(warn.mock.calls.filter(([msg]) => msg.includes("cron jobs may still be active"))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("returns empty on read error", () => {

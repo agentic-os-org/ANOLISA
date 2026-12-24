@@ -27,7 +27,10 @@ pub(super) fn seed(repo: &dyn Repository) -> BindingStateSnapshot {
     })
     .unwrap();
     let intent = repo
-        .sync_scope_instances(&binding.scope.scope_id, &[binding.scope.process])
+        .sync_scope_instances(
+            &binding.scope.scope_id,
+            &[binding.scope.instance.process().unwrap().clone()],
+        )
         .unwrap()
         .remove(0);
     assert_eq!(intent.status_version, 1);

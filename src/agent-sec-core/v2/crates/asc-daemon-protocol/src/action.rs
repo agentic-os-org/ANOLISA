@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)] // Independent V1 response/input switches.
 pub struct PiiScanParams {
-    /// Exact supplied UTF-8 text; empty text is legal.
+    /// Exact supplied UTF-8 text; empty text and JSON null (normalized to empty) are legal.
+    #[serde(deserialize_with = "deserialize_pii_text")]
     pub text: String,
-    /// Caller-declared origin, validated by the capability adapter.
+    /// Caller-declared origin; unknown values normalize to `unknown` in the handler.
     #[serde(default = "unknown_source")]
     pub source: String,
     /// Retain findings below the default confidence threshold.
@@ -41,25 +42,41 @@ fn unknown_source() -> String {
     "unknown".to_owned()
 }
 
+fn deserialize_pii_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Parameters for `action.code_scan`.
 ///
-/// `rules`, when present, narrows the active rule set to the listed ids; a
-/// missing value runs the whole set for the language. `mode` selects the
-/// engine and defaults to `regex`; `llm` uses the configured local model and
-/// returns a completed error verdict when that model cannot serve the scan.
+/// `code` defaults to empty text, which the scanner reports as an error
+/// verdict, and `language` defaults to `bash`. `rules`, when present, narrows
+/// the active rule set to the listed ids; a missing value runs the whole set
+/// for the language. `mode` selects the engine and defaults to `regex`; `llm`
+/// uses the configured local model and returns a completed error verdict when
+/// that model cannot serve the scan. Any mode other than `regex` or `llm` is
+/// rejected as `invalid_argument`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeScanParams {
     /// Snippet to scan; empty input yields an error verdict, not a decode error.
+    #[serde(default)]
     pub code: String,
     /// Language name, validated by the handler against the supported set.
+    #[serde(default = "default_code_scan_language")]
     pub language: String,
     /// Optional allowlist of rule ids to run.
     #[serde(default)]
     pub rules: Option<Vec<String>>,
-    /// Engine mode; defaults to `regex` when absent.
+    /// Engine mode; defaults to `regex` when absent, and must be `regex` or `llm`.
     #[serde(default)]
     pub mode: Option<String>,
+}
+
+fn default_code_scan_language() -> String {
+    "bash".to_owned()
 }
 
 /// Parameters for `action.prompt_scan`.
@@ -118,6 +135,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pii_scan_null_text_normalizes_to_empty_and_source_defaults_unknown() {
+        let params: PiiScanParams =
+            serde_json::from_value(serde_json::json!({"text": null})).expect("null text decodes");
+        assert_eq!(params.text, "");
+        assert_eq!(params.source, "unknown");
+    }
+
+    #[test]
+    fn pii_scan_requires_text_and_passes_source_through() {
+        assert!(serde_json::from_value::<PiiScanParams>(serde_json::json!({})).is_err());
+        assert!(
+            serde_json::from_value::<PiiScanParams>(serde_json::json!({"text": 3})).is_err(),
+            "non-string text must be rejected"
+        );
+        let params: PiiScanParams = serde_json::from_value(serde_json::json!({
+            "text": "hello",
+            "source": "PRIVATE_SOURCE",
+        }))
+        .expect("unknown source strings decode for handler normalization");
+        assert_eq!(params.source, "PRIVATE_SOURCE");
+    }
+
+    #[test]
     fn minimal_params_default_rules_and_mode_to_none() {
         let params: CodeScanParams =
             serde_json::from_value(serde_json::json!({"code": "echo hi", "language": "bash"}))
@@ -126,6 +166,36 @@ mod tests {
         assert_eq!(params.language, "bash");
         assert_eq!(params.rules, None);
         assert_eq!(params.mode, None);
+    }
+
+    #[test]
+    fn omitted_code_and_language_fall_back_to_documented_defaults() {
+        let params: CodeScanParams =
+            serde_json::from_value(serde_json::json!({})).expect("empty params decode");
+        assert_eq!(params.code, "");
+        assert_eq!(params.language, "bash");
+        assert_eq!(params.rules, None);
+        assert_eq!(params.mode, None);
+    }
+
+    #[test]
+    fn omitted_code_keeps_an_explicit_language() {
+        let params: CodeScanParams = serde_json::from_value(serde_json::json!({
+            "language": "python",
+        }))
+        .expect("language-only params decode");
+        assert_eq!(params.code, "");
+        assert_eq!(params.language, "python");
+    }
+
+    #[test]
+    fn omitted_language_keeps_explicit_code() {
+        let params: CodeScanParams = serde_json::from_value(serde_json::json!({
+            "code": "rm -rf /",
+        }))
+        .expect("code-only params decode");
+        assert_eq!(params.code, "rm -rf /");
+        assert_eq!(params.language, "bash");
     }
 
     #[test]

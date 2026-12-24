@@ -17,21 +17,64 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-def load_config_workspaces(config_file: Path) -> dict:
+class _ExportInputs:
+    """Protect both the files read and any replacements at their paths."""
+
+    def __init__(self) -> None:
+        self.paths: list[Path] = []
+        self.opened: dict[tuple[int, int], Path] = {}
+
+    def remember(self, path: Path, fd: int) -> None:
+        # A log can be renamed while its descriptor is still being read.
+        info = os.fstat(fd)
+        self.opened[info.st_dev, info.st_ino] = path
+
+    def conflict(self, destination: os.stat_result) -> Path | None:
+        original = self.opened.get((destination.st_dev, destination.st_ino))
+        if original is not None:
+            return original
+        # Also protect a new log at a rotated path and unreadable inputs.
+        for path in self.paths:
+            try:
+                if os.path.samestat(destination, path.stat()):
+                    return path
+            except FileNotFoundError:
+                continue
+        return None
+
+
+def load_config_workspaces(
+    config_file: Path, sources: _ExportInputs | None = None
+) -> dict:
     """Read agent_id -> workspace mapping from openclaw.json."""
     workspaces = {}
     if config_file.exists():
         try:
             with open(config_file, encoding="utf-8") as f:
+                if sources is not None:
+                    sources.remember(config_file, f.fileno())
                 config = json.load(f)
+            if not isinstance(config, dict):
+                print(f"Warning: Ignoring non-object config {config_file}")
+                return workspaces
             agents = config.get("agents", {})
-            for agent in agents.get("list", []):
+            if not isinstance(agents, dict):
+                print(f"Warning: Ignoring invalid agents section in {config_file}")
+                return workspaces
+            agent_list = agents.get("list", [])
+            if not isinstance(agent_list, list):
+                print(f"Warning: Ignoring invalid agents.list in {config_file}")
+                return workspaces
+            for agent in agent_list:
                 if not isinstance(agent, dict):
                     continue
                 agent_id = agent.get("id", "")
@@ -45,17 +88,24 @@ def load_config_workspaces(config_file: Path) -> dict:
     return workspaces
 
 
-def get_workspace_from_session(session_file: Path) -> str | None:
+def get_workspace_from_session(
+    session_file: Path, sources: _ExportInputs | None = None
+) -> str | None:
     """Read cwd from the first event of a session file."""
     try:
-        # Binary readline keeps decoding confined to the header itself.
+        # Binary line reading keeps decoding confined to the first non-empty header.
         with open(session_file, "rb") as f:
-            first_line = f.readline()
-            if first_line.strip():
+            if sources is not None:
+                sources.remember(session_file, f.fileno())
+            for first_line in f:
+                if not first_line.strip():
+                    continue
                 data = json.loads(first_line.decode("utf-8"))
-                cwd = data.get("cwd", "")
-                if isinstance(cwd, str) and cwd:
-                    return cwd
+                if isinstance(data, dict):
+                    cwd = data.get("cwd", "")
+                    if isinstance(cwd, str) and cwd.strip():
+                        return cwd
+                break
     except Exception:
         pass
     return None
@@ -191,19 +241,35 @@ def _references_path(command: str, skill_path: str) -> bool:
         start = idx + 1
 
 
-def find_skill_in_command(command: str,
-                          skill_paths: dict | None = None) -> str | None:
-    """Identify which skill (if any) is referenced by a shell command."""
-    if not command:
-        return None
-
+def _sorted_skill_paths(skill_paths: dict | None) -> list[tuple[str, str]]:
     # Longest (most specific) path first. With the boundary check above a
     # command that references exactly one skill matches it no matter the
     # dict order; when a command genuinely references several skills, the
     # most specific path wins so the attribution stays deterministic
     # across readdir orders.
-    for skill_name, skill_path in sorted(
+    return sorted(
         (skill_paths or {}).items(), key=lambda item: (-len(item[1]), item[0])
+    )
+
+
+def find_skill_in_command(
+    command: str,
+    skill_paths: dict | None = None,
+    sorted_skill_paths: list[tuple[str, str]] | None = None,
+) -> str | None:
+    """Identify which skill (if any) is referenced by a shell command."""
+    if not command:
+        return None
+    # Every discovered skill directory lives under a skills/ segment; when
+    # the command has no such segment neither the path scan nor the fallback
+    # patterns can match, so avoid walking the whole catalog.
+    if "skills/" not in command and "skills\\" not in command:
+        return None
+
+    for skill_name, skill_path in (
+        sorted_skill_paths
+        if sorted_skill_paths is not None
+        else _sorted_skill_paths(skill_paths)
     ):
         if _references_path(command, skill_path):
             return skill_name
@@ -220,7 +286,11 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
-def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
+def _skill_from_tool_call(
+    item: dict,
+    skill_paths: dict | None,
+    sorted_skill_paths: list[tuple[str, str]] | None = None,
+) -> str | None:
     args = item.get("arguments")
     if not isinstance(args, dict):
         return None
@@ -228,7 +298,11 @@ def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
     if item.get("name") == "read":
         # A native read names one literal file, not a shell command. Only
         # the entry file is evidence of loading a skill from this path.
-        path = args.get("path", args.get("file_path"))
+        raw_path = args.get("path")
+        if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
+            path = args.get("file_path")
+        else:
+            path = raw_path
         if not isinstance(path, str) or "\0" in path:
             return None
         parts = path.rsplit("/", 3)
@@ -242,7 +316,7 @@ def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
     command = args.get("command")
     if not isinstance(command, str):
         return None
-    skill = find_skill_in_command(command, skill_paths)
+    skill = find_skill_in_command(command, skill_paths, sorted_skill_paths)
     return skill or extract_skill_from_command_direct(command, skill_paths)
 
 
@@ -261,12 +335,17 @@ def parse_timestamp(ts) -> str:
     return "unknown"
 
 
-def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
+def analyze_session_file(
+    session_file: Path,
+    configured_workspace: str | None = None,
+    *,
+    sources: _ExportInputs | None = None,
+) -> tuple[str, dict, dict]:
     by_skill = defaultdict(int)
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file)
+    workspace = get_workspace_from_session(session_file, sources) or configured_workspace
     # ``None`` means "discovery could not answer"; an empty dict means it
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
@@ -277,10 +356,13 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
         except (OSError, RuntimeError, ValueError):
             # A stale or malformed workspace must not discard the rest of a session.
             skill_paths = None
+    sorted_skill_paths = _sorted_skill_paths(skill_paths)
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
         with open(session_file, "rb") as f:
+            if sources is not None:
+                sources.remember(session_file, f.fileno())
             for line in f:
                 if not line.strip():
                     continue
@@ -299,7 +381,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                 ts = data.get("timestamp", "")
                 # Unix timestamp zero is a date, even though it is falsy; ignore booleans.
                 if not isinstance(ts, bool) and (ts or ts == 0):
-                    session_date = parse_timestamp(ts)
+                    parsed_date = parse_timestamp(ts)
+                    if parsed_date != "unknown":
+                        session_date = parsed_date
 
                 message = data.get("message", {})
                 if not isinstance(message, dict):
@@ -311,7 +395,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            skill_name = _skill_from_tool_call(item, skill_paths)
+                            skill_name = _skill_from_tool_call(
+                                item, skill_paths, sorted_skill_paths
+                            )
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1
@@ -322,16 +408,21 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
     return workspace or "unknown", dict(by_skill), {k: dict(v) for k, v in by_date.items()}
 
 
-def analyze_all_sessions(logs_dir: Path) -> dict:
+def analyze_all_sessions(
+    logs_dir: Path, *, sources: _ExportInputs | None = None
+) -> dict:
     """Walk every agent's session files under logs_dir/agents/*."""
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
+    if sources is not None and config_file.is_file():
+        sources.paths.append(config_file)
 
+    configured = load_config_workspaces(config_file, sources)
     results = {
         "by_agent": defaultdict(lambda: defaultdict(int)),
         "by_date": defaultdict(lambda: defaultdict(int)),
         "by_session": [],
-        "workspaces": load_config_workspaces(config_file),
+        "workspaces": configured.copy(),
     }
 
     if not agents_dir.exists():
@@ -349,10 +440,15 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
             continue
 
         session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
+        if sources is not None:
+            # Sessions without skill calls are absent from the report but still inputs.
+            sources.paths.extend(session_files)
         print(f"Analyzing agent '{agent_id}': {len(session_files)} session files")
 
         for session_file in session_files:
-            workspace, by_skill, by_date = analyze_session_file(session_file)
+            workspace, by_skill, by_date = analyze_session_file(
+                session_file, configured.get(agent_id), sources=sources
+            )
 
             if workspace != "unknown" and agent_id not in results["workspaces"]:
                 results["workspaces"][agent_id] = workspace
@@ -397,7 +493,9 @@ def print_report(results: dict, mode: str = "summary"):
             if not agent_stats:
                 continue
             print(f"\n  Agent: {agent_id}")
-            for skill_name in sorted(agent_stats.keys(), key=lambda x: agent_stats[x], reverse=True):
+            for skill_name in sorted(
+                agent_stats.keys(), key=lambda x: (-agent_stats[x], x)
+            ):
                 count = agent_stats[skill_name]
                 print(f"    {skill_name}: {count}")
 
@@ -409,18 +507,25 @@ def print_report(results: dict, mode: str = "summary"):
             if not date_stats:
                 continue
             print(f"\n  {date}")
-            for skill_name in sorted(date_stats.keys(), key=lambda x: date_stats[x], reverse=True):
+            for skill_name in sorted(
+                date_stats.keys(), key=lambda x: (-date_stats[x], x)
+            ):
                 count = date_stats[skill_name]
                 print(f"    {skill_name}: {count}")
 
     if mode in ("session", "all"):
         print("\nBy session:")
         print("-" * 40)
-        for session in sorted(results["by_session"], key=lambda x: x["calls"], reverse=True):
+        for session in sorted(
+            results["by_session"],
+            key=lambda x: (-x["calls"], x["agent"], x["session"]),
+        ):
             print(f"\n  {session['agent']}/{session['session']}")
             print(f"    Workspace: {session['workspace']}")
             print(f"    Calls: {session['calls']}")
-            for skill_name, count in sorted(session["skills"].items(), key=lambda x: x[1], reverse=True):
+            for skill_name, count in sorted(
+                session["skills"].items(), key=lambda x: (-x[1], x[0])
+            ):
                 print(f"      {skill_name}: {count}")
 
     total_calls = sum(
@@ -430,6 +535,62 @@ def print_report(results: dict, mode: str = "summary"):
     print("\n" + "=" * 60)
     print(f"Total skill calls: {total_calls}")
     print("=" * 60)
+
+
+def _write_report(
+    path: str, report: dict, sources: _ExportInputs, parser: argparse.ArgumentParser
+) -> None:
+    """Publish a regular report only after the complete JSON has been written."""
+    def check_input(destination: os.stat_result) -> None:
+        if stat.S_ISREG(destination.st_mode):
+            source = sources.conflict(destination)
+            if source is not None:
+                parser.error(f"--output would overwrite input file {source}")
+
+    def checked_stat() -> os.stat_result | None:
+        try:
+            destination = os.stat(path)
+        except FileNotFoundError:
+            return None
+        check_input(destination)
+        return destination
+
+    current = checked_stat()
+    if current:
+        # Check writability without truncating, then inspect the actual open file.
+        flags = os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "w", encoding="utf-8") as stream:
+            current = os.fstat(stream.fileno())
+            check_input(current)
+            # Replacing a stream or one name of a hard-linked file breaks its identity.
+            if not stat.S_ISREG(current.st_mode) or current.st_nlink > 1:
+                if stat.S_ISREG(current.st_mode):
+                    stream.truncate(0)
+                json.dump(report, stream, indent=2, ensure_ascii=False)
+                return
+
+    if os.path.islink(path):
+        path = os.path.realpath(path)
+
+    # A private directory on the same filesystem lets a new report use the
+    # caller's umask and removes the staged file on write or rename failure.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or ".") as directory:
+        staged = Path(directory) / "report.json"
+        with staged.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if current:
+            staged.chmod(current.st_mode & 0o777)
+        # Do not publish over an input or a changed destination after staging.
+        latest = checked_stat()
+        if latest is not None and (
+            current is None
+            or not os.path.samestat(current, latest)
+            or latest.st_nlink > 1
+        ):
+            raise OSError(f"Output changed while writing: {path}")
+        os.replace(staged, path)
 
 
 def main():
@@ -447,22 +608,23 @@ def main():
                         choices=["summary", "date", "session", "all"],
                         default="summary",
                         help="Report mode")
-    parser.add_argument("--output", "-o",
-                        help="Output file (JSON)")
+    parser.add_argument(
+        "--output", "-o", help="JSON report file, separate from config and session logs"
+    )
     args = parser.parse_args()
 
     print(f"Analyzing session logs under: {args.logs_dir}")
-    results = analyze_all_sessions(args.logs_dir)
+    sources = _ExportInputs() if args.output else None
+    results = analyze_all_sessions(args.logs_dir, sources=sources)
 
-    if args.output:
+    if sources is not None:
         output = {
             "workspaces": results["workspaces"],
             "by_agent": {k: dict(v) for k, v in results["by_agent"].items()},
             "by_date": {k: dict(v) for k, v in results["by_date"].items()},
             "by_session": results["by_session"],
         }
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(output, f, indent=2, ensure_ascii=False)
+        _write_report(args.output, output, sources, parser)
         print(f"Report saved to: {args.output}")
 
     print_report(results, args.mode)

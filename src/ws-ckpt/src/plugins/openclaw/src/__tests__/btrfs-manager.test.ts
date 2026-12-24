@@ -395,6 +395,30 @@ describe("BtrfsManager with mocked executor", () => {
     expect(list[0].snapshot).toBe("s1");
   });
 
+  it("preserves snapshot flags and prefers nested false over legacy true", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok(JSON.stringify([
+      { id: "daily", missing: true, meta: { missing: false, pinned: true } },
+      { id: "brief", detail: "summary", meta: { missing: true, pinned: false } },
+      { id: "legacy", missing: true, pinned: true },
+      { id: "unknown", pinned: "false" },
+    ])));
+    await mgr.initialize("/ws");
+    const list = await mgr.listCheckpoints();
+    expect(list).toHaveLength(4);
+    const flags = Object.fromEntries(
+      list.map(({ snapshot, missing, pinned }) => [snapshot, [missing, pinned]]),
+    );
+    expect(flags).toStrictEqual({
+      daily: [false, true],
+      brief: [true, false],
+      legacy: [true, true],
+      unknown: [undefined, undefined],
+    });
+  });
+
   it("listCheckpoints preserves summary markers", async () => {
     const mgr = new BtrfsManager(cfg);
     const exec = (mgr as any).executor;
@@ -591,16 +615,23 @@ describe("BtrfsManager with mocked executor", () => {
     expect(r.success).toBe(false);
   });
 
-  it("cleanup success", async () => {
+  it.each([
+    ["✓ Cleaned up 2 snapshot(s):\n  - old-a\n  - old-b\n", 2],
+    ["\x1b[32m✓ Cleaned up 12 snapshot(s):\x1b[0m\n  - old-a\n", 12],
+    ["✓ No snapshots needed cleanup.\n", 0],
+    ["cleaned", 0],
+  ] as const)("reads the removal count from cleanup output %s", async (stdout, count) => {
     const mgr = new BtrfsManager(cfg);
     const exec = (mgr as any).executor;
     exec.init = vi.fn().mockResolvedValue(ok());
     exec.list = vi.fn().mockResolvedValue(ok("[]"));
     await mgr.initialize("/ws");
 
-    exec.cleanup = vi.fn().mockResolvedValue(ok("cleaned"));
+    exec.list.mockClear();
+    exec.cleanup = vi.fn().mockResolvedValue(ok(stdout));
     const r = await mgr.cleanup(5);
-    expect(r.success).toBe(true);
+    expect(r).toEqual({ success: true, removedCount: count, remainingCount: 0, message: stdout });
+    expect(exec.list).toHaveBeenCalledOnce();
   });
 
   it("cleanup failure", async () => {
@@ -613,6 +644,7 @@ describe("BtrfsManager with mocked executor", () => {
     exec.cleanup = vi.fn().mockResolvedValue(fail("error"));
     const r = await mgr.cleanup();
     expect(r.success).toBe(false);
+    expect(r.removedCount).toBe(0);
   });
 
   it("cleanup exception", async () => {

@@ -29,6 +29,11 @@ fn transition_pending_runtime_input_request(
             "runtime input request state, revision, actor, or deadline is stale",
         ));
     }
+    require_not_before(
+        command.committed_at_ms,
+        record.updated_at_ms,
+        "runtime input request",
+    )?;
     if require_expired {
         append_internal_task_event(
             &transaction,

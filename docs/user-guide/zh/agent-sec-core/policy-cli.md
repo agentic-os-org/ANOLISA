@@ -76,37 +76,61 @@ ready 条件、响应改写限制及部分失败恢复见
 
 ## Policy 数据库位置
 
-未设置非空 `AGENT_SEC_DATA_DIR` 时，daemon 检查两处 Policy 数据库：
-A 为 `/var/log/agent-sec/policy-state.db`，B 为
-`/var/lib/agent-sec/policy/policy-state.db`。A 的目录安全时选择 A，
-仅在 A 的祖先不安全且 B 的目录安全时选择 B。这兼容 Ubuntu `/var/log` 等组可写祖先，
-不修改系统目录权限。仅 Policy 存储可回退，安全事件和可观测存储路径保持原状。
+daemon 默认在 `/var/lib/agent-sec/policy/policy-state.db` 创建新 Policy 库。
+systemd 单元创建权限为 `0700` 的 Policy 目录。安全事件和可观测数据沿用原路径。
+CLI 通过套接字查询 daemon。
 
-创建任何文件前，daemon 检查两处是否已有数据库：
+`AGENT_SEC_DATA_DIR` 未设置或为空时，daemon 在打开数据库前检查新路径和旧路径
+`/var/log/agent-sec/policy-state.db`。
 
-- 两处都有数据库时拒绝启动，不自动选择或合并。
-- 目录检查的选址会绕过另一处已有数据库时拒绝启动，包括使用 B 后 A 又恢复安全的情况。
-- 其余情况打开所选位置的已有数据库或初始化新库。坏库、未知 schema、锁占用和 I/O 错误
-  不会触发换库。
+- 只有旧库时，daemon 继续使用路径安全的旧库。路径不安全时拒绝启动，例如
+  `/var/log` 的权限为 `0775`，允许组写入。
+- 两处都有库时，停止服务。备份两组文件。确认权威副本后，将另一组文件归档到两处路径之外。
+- 旧库不存在时，daemon 使用新路径。`/var/log` 的权限变化不会改变这个选择。
 
-祖先检查通过后，daemon 会先把自己拥有的已有叶目录权限修复为 `0700`，再完成选址。
-例如 `/var/log/agent-sec` 为 `0755` 时修复并继续使用 A；`/var/log` 为 `0775` 时才允许回退 B。
-不修改祖先目录权限。叶目录属主错误或权限修复失败均报错，不作为回退理由。
+非空的 `AGENT_SEC_DATA_DIR` 只选用 `$AGENT_SEC_DATA_DIR/policy-state.db`。
+例如，`AGENT_SEC_DATA_DIR=/var/lib/agent-sec` 选用 `/var/lib/agent-sec/policy-state.db`，
+也会更改审计目录。使用默认 Policy 目录时，请保持该变量未设置。
 
-目录诊断包含失败路径、实际 UID/GID/mode 和权限要求；冲突诊断列出两处数据库路径，
-要求恢复原目录配置或显式执行离线迁移。不自动移动、删除或重建已有状态。
-路径不可读取或仅剩 SQLite sidecar 均报错，不能当成数据库不存在。孤儿 sidecar 指主库缺失时
-同目录残留的 `-wal`、`-shm` 或 `-journal`：任一处默认候选出现时，daemon 在修复叶目录权限、
-取得 Policy 锁和创建数据库之前就拒绝启动并保留 sidecar。主库存在时其 `-journal` 属于正常
-回滚材料，由 SQLite 恢复流程处理，不按孤儿拒绝。
+祖先目录必须归 root 或 daemon UID 所有。仅 root 拥有的 sticky 目录允许组或其他用户写入。
+daemon 拒绝符号链接。祖先校验通过后，daemon 将自有数据库目录的权限修复为 `0700`。
+数据库和辅助文件的权限必须为 `0600`。属主错误、权限修复失败、读取错误、schema 不兼容、
+锁冲突或库损坏时，daemon 拒绝启动，不切换数据库。
 
-在 daemon 环境中显式设置非空 `AGENT_SEC_DATA_DIR` 时，使用该固定数据目录，
-不参与默认 A/B 发现或回退。数据目录必须由 daemon UID 拥有且为 `0700`，
-数据库及辅助文件为 `0600`。祖先必须归 root 或 daemon UID 所有且不可组写或其他用户写，
-root 所有的 sticky 目录除外。路径中的目录不能是 symlink。
-显式路径没有回退候选，但主库缺失而 `-wal`/`-shm`/`-journal` 存在时同样在目录修复、加锁和
-初始化前拒绝启动，不会用新库覆盖中断写入仅存的 sidecar；主库存在时的 `-journal` 仍交给
-SQLite 回滚恢复。
+任一待检查路径存在 `-wal`、`-shm` 或 `-journal` 文件且主库缺失时，
+daemon 在修复目录权限、加锁和初始化前拒绝启动。请保留这些文件用于恢复。
+主库存在时，SQLite 负责处理回滚日志。
+
+### 离线迁移旧库
+
+仅当旧库是唯一副本且 daemon 报告路径不安全时，以 root 身份执行下列步骤。
+保持 `/var/log` 的权限不变。
+
+1. 停止服务和其他所有写入进程。
+
+   ```bash
+   systemctl stop agent-sec-core.service
+   ```
+
+2. 确保其他用户无法更改源文件。核实源文件的属主和完整性。若来源不可信，请从已验证的备份恢复。
+   一起备份数据库及其所有 SQLite 辅助文件。
+3. 确认目标目录不存在或为空，并检查祖先目录是否安全。创建私有目录并移动数据库。
+
+   ```bash
+   install -d -m 0700 -o root -g root /var/lib/agent-sec/policy
+   mv -n -- /var/log/agent-sec/policy-state.db /var/lib/agent-sec/policy/policy-state.db
+   ```
+
+4. 将现有的 `policy-state.db-wal`、`policy-state.db-shm` 和 `policy-state.db-journal`
+   逐一移到同一目录。保留原文件名。重启前核对文件是否齐全、权限是否正确。
+5. 清除重启限制并启动服务。等待服务启动完成。确认健康检查成功退出，且 CLI 列出了预期的策略。
+
+   ```bash
+   systemctl reset-failed agent-sec-core.service
+   systemctl start agent-sec-core.service
+   agent-sec-daemon-health
+   agent-sec-cli policy list
+   ```
 
 ## 关联本地日志
 
@@ -160,6 +184,9 @@ Cedar 检查。默认 API base 为 `https://dashscope.aliyuncs.com/compatible-mo
 `ASC_INTENT_BASE_URL` 可切换其它 OpenAI-compatible HTTPS 服务；虽然变量沿用历史名称，
 `DASHSCOPE_API_KEY` 此时应配置为所选服务的 API key。服务须接受 JSON chat-completions
 请求参数，并在输出预算和期限内返回完整 policy/unresolved 响应。
+
+同一 UID 的多个会话可以并发生成任务和命令策略、检查意图漂移，以及由 Guardian 复核不同的审批请求。
+daemon 的连接数限制和请求超时仍然生效。
 
 `ASC_INTENT_THINKING` 接受 `disabled`（默认，发送 DashScope 扩展
 `enable_thinking: false`）或 `provider`（省略该扩展）。服务不支持此扩展时应使用
@@ -347,8 +374,20 @@ Hook 使用 Cosh 现有的 `UserPromptSubmit` 事件在本地处理这些消息�
 `observe` 和 `block` 都会在 Cosh 的原生 `write_file`、`edit` 执行前等待
 同一次检查。检查读取本地已登记的任务、拟调用和本轮最多三条已观察到的相关工具结果。
 模型调用最多等待 3.2 秒。`observe` 记录判定并继续宿主授权流程。`block`
-还会在本地核验到明确任务限制时拒绝该次写入。模型给出的语义发现、证据不足及检查
-超时都继续走宿主授权流程。
+还会在本地核验到明确任务限制时拒绝该次写入。对于这两个文件工具，模型给出的语义发现、
+证据不足及检查超时都继续走宿主授权流程。
+
+在 Cosh 的 [command 模式沙箱](sandbox.md#guardian) 下，`block` 还会在授权前检查
+`shell` 和 `run_shell_command`。需设置 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` 和
+`AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command`。即使策略没有 advice，模型也可能收到
+经过筛查的命令和会话任务。若模型判断存在冲突，必须引用当前命令中能匹配的片段。
+请保留 `sandbox-guard` Hook，它在申请命令权限前调用一次漂移检查。漂移检查核对任务版本后，
+若返回退出码 2，Hook 会在生成策略前阻断本次调用。模型可能误判。缺少依据、检查不可用
+或超时仍交由宿主处理。此检查不审查追加权限。
+
+使用 `/hooks disable intent-drift` 可以跳过 Shell 漂移检查，沙箱授权仍然生效。
+使用 `/hooks enable intent-drift` 恢复检查。如果漂移检查的标准输出和标准错误合计
+超过 64 KiB，Hook 会提示检查不可用，并继续执行沙箱授权。
 
 验证拦截时，用以下配置启动 Cosh，再在新会话中发送下面两行用户消息。
 
@@ -480,11 +519,103 @@ Cedar。`--format cedar` 把 `caveats` 写成 `// Not covered:` 注释；澄清�
 空候选不授予权限，保留 `caveats`。CLI 在渲染前重新执行一次 Cedar 校验。
 两种结果退出码均为 `0`；daemon 会拒绝的输入在本地退出 `2`，不发出请求。
 
+申请目录树权限时，同一动作应同时覆盖目录本身与后代。简单授权只覆盖后代时，
+生成器会让模型修正一次，仍不匹配则要求澄清。请按项目实际布局核对 Git 元数据和构建输出目录。
+
 `--format cedar` 输出未审批候选原文，审批与执行不在本子命令范围内。候选只含命令自身需求，
 program、cwd 与 loader 路径不在其中，需执行侧显式补齐；CLI 不做隐式补齐。PDP 将请求限制在
 PAP 管理的 Cedar 策略授权范围内：`effective = 请求 ∩ PAP 策略授权`，匹配的 forbid 优先。
 
 本路径不读取或改写 base policy，不在本地计算 `effective`，也不执行命令。
+
+## 交互式需求确认与策略验证（未发布 V2）
+
+在任意目录运行本地向导，只需 CLI。选择 **2** 分析日志并生成报告，依次输入 `/logs/` 和 `/out/report.txt`。
+向导里输入 `/logs/` 等同于 `/logs/**`，包括目录和所有子目录中的文件。输入 `/logs` 只匹配该路径本身。
+相对路径需要显式提供绝对基准目录。CLI 不扫描工作区。
+
+当草稿包含读取输入和写入结果时，本地向导和模型预填向导都会询问如何保护原件、能否联网。
+如果只有一处输入，且多个原件保护规则缺少路径，可选 `1` 复用这一路径，或选 `2` 分别填写。
+没有保护和联网规则时，两次直接回车分别表示禁止所有原件改动、禁止联网。选 `3` 表示该项不新增规则。
+如果只禁止了修改内容，向导会单独追问删除权限。选 `1` 禁止所有改动、`2` 补充禁止删除、`3` 保留原规则。
+这一问没有默认值。明确禁止删除或禁止所有改动后，不再重复询问。
+如果输入与输出范围重叠，可以更换输出路径，或保留重叠范围且不为这项输入新增保护。
+
+核对编号规则和适用范围，输入选项后按回车。只按回车不会确认。
+
+| 输入 | 结果 |
+| --- | --- |
+| `1`、`y` 或 `yes` | 规则有效时生成未批准的预览。 |
+| `2` 或 `n` | 调整规则。选 `1` 修改、`2` 移除、`3` 添加、`5` 只改一条规则的路径、`0` 返回。未指定 `--agent-type` 时还可选 `4` 设置智能体类型。 |
+| `3` | 清空本轮回答，重新填写。 |
+| `q` | 在任意提示处退出，不生成策略。 |
+
+原有的 `确认`、`添加`、`修改 2`、`移除 2`、`范围 cosh`、`重新填写`、`取消` 仍然可用。
+任务含汉字或终端使用中文区域设置时，向导显示中文。
+标准输入和标准错误必须连接终端，标准输出可以重定向。示例用 `jq` 提取原始 Cedar 字节。
+
+```bash
+umask 077
+agent-sec-cli intent init --interactive --format json > review.json
+jq -j '.policy' review.json > candidate.cedar
+agent-sec-cli intent verify --requirements review.json --policy candidate.cedar
+```
+
+也可以按上文配置同版本 daemon 的 Intent 能力，用一句话预填需求。CLI 默认发起一次模型请求，发送带行号的
+任务文本。检查每行对应的规则和未映射的行，尤其留意同一行里的例外条件。行号只能帮助定位，无法保证模型理解
+了每个子句。后续问答留在本机，重新填写会复用草稿，无需再次调用模型。遇到按域名放行等无法表达的约束会停止导出。
+显式的 `--ttl` 和 `--include-policy` 仅适用于原有直接生成模式。
+
+如果模型标出“禁止数据外传”，向导会询问是否改为全面禁网。选 `1` 会同时阻断内网，选 `2` 停止生成。
+禁网无法防止其他渠道的数据外传。如果任务还需要联网，请拆分任务或另行配置数据保护措施。
+遇到请求限额，可等待后输入 `1` 重试（可能计费），或按 `q` 退出。只按回车不会重试。
+
+```bash
+agent-sec-cli intent propose --interactive --task '分析日志并生成报告' \
+  --agent-type cosh --format json > draft.json
+```
+
+脚本可将下例保存为 `rules.json`。省略 `agent_type` 时适用于所有主体。支持 1 至 64 条规则。
+动作包括 `read`、`exec`、`write`（含创建、删除、重命名和属性变更）、`modify`（普通写入）、
+`delete` 和 `network`（整个网络，不填路径）。文件目标使用绝对路径，后缀 `/**` 包括目录自身及所有后代。
+效果可选 `allow`、`deny` 或按命令确认的 `confirm`。`modify` 和 `delete` 不支持逐操作确认。
+可用更窄的禁令排除例外，禁令完全覆盖某项授权时会报冲突。
+
+```json
+{
+  "format_version": "asc.intent.requirements.v1",
+  "agent_type": "cosh",
+  "rules": [
+    {"action": "read", "effect": "allow", "path": "/logs/**"},
+    {"action": "write", "effect": "allow", "path": "/out/report.txt"},
+    {"action": "delete", "effect": "deny", "path": "/logs/**"},
+    {"action": "network", "effect": "deny"}
+  ]
+}
+```
+
+```bash
+agent-sec-cli intent init --requirements rules.json > proposed.cedar
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --symcc
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --active
+```
+
+- 向导 JSON 包含经审阅的 `requirements`、`policy`、各需求对应的语句编号（从 1 开始）和本地验证报告。
+  `verify` 只从预览中读取需求，独立验证传入的 Cedar，也可以验证手工修改的版本。请保留可信需求副本。
+  摘要只用于标识输入。上述命令均不批准或发布策略。
+- 有限检查用独立的需求解释器对照 Cedar 决策，按路径边界、主体类型、五种写操作、读、执行及整网请求划分。
+  可发现漏授权、额外授权、显式禁令或确认注解缺失。无法分析的条件或超过 8192 个请求的检查不会通过。
+  发现差异时返回具体请求和命中的语句编号。
+- `--symcc` 将候选与需求编译的参考策略做双向蕴含检查，覆盖 schema 中的请求环境，并用 Cedar 重放求解器反例。
+  将可信的 `cvc5` 放入 PATH，或用 `CVC5` 指向可执行文件。缺少求解器、超时或不支持的输入会使该项无法判定。
+  此项只比较允许和拒绝决策，无法验证审批注解，也无法发现用户需求本身的遗漏。
+- `--active` 需要本机 daemon 的策略管理员权限。它从 PAP 读取一个带版本的策略快照，追加候选后检查 Sandbox
+  选中的语句。指定主体时仅检查该主体。此视图只覆盖普通写入，反例的 `before` 字段记录追加前的决定。
+  策略变化后要重新检查。此检查不模拟替换发布，不证明部署、内核执行或实际审批结果。
+- `verify` 在终端显示结论和差异，重定向或通过管道输出时默认使用 JSON。可指定 `--format text` 或 `--format json`。
+  例如，明确禁止删除和未授权删除都可能返回拒绝，`--symcc` 的决策比较会通过，但缺少明确禁令仍会导致总体验证失败。
+  退出码 0 表示所请求的检查在上述范围内通过，3 表示发现违反需求的反例，
+  4 表示无法判定。参数或服务错误返回 1 或 2。中断问答不会输出半份策略。
 
 ## Intent init：从显式规则本地生成 Cedar
 
@@ -649,6 +780,7 @@ PAP 按每条语句的主体条件决定部署位置。
 |---|---|
 | 文件规则使用裸 `principal`，条件中也没有主体谓词 | 向匹配进程部署时，须给规则补充精确的 Agent 类别。 |
 | ActPlane 支持的文件规则包含 `principal has agentType && principal.agentType == "qoder"` | 自动绑定匹配的 Qoder 进程。可再用精确的 `ownerUid` 限定范围。Sandbox 收到请求时按原始条件求值。 |
+| `principal is SecCore::Cgroup` 的文件规则（预览） | 按本机 cgroup ID 或部署指定的 Kubernetes 容器发现目标，仅交给 AgentSight 处理。 |
 | HTTP 凭据授权 | 自动下发要求同一条授权写明精确 Agent 类别和非 root UID。 |
 | `process.spawn` 或整网权限 `network.use` | 由 Sandbox 按请求求值。 |
 
@@ -658,6 +790,23 @@ PAP 按每条语句的主体条件决定部署位置。
 文件 `forbid` 语句可以带非空的 `@id("label")`。标签保留在源策略中，不影响文件保护。
 
 混合策略可同时下发给文件后端和 Gateway。每个 ActPlane enforcer 同时支持一条生效的 Binding。
+
+**容器文件防护预览。** 使用上面的 `policy create` 发布以下规则，限制当前 Pod 中 `agent` 容器及其子 cgroup 读取指定文件。
+
+```cedar
+forbid(principal is SecCore::Cgroup,
+       action == SecCore::Action::"file.read", resource is SecCore::File)
+when { principal has kubernetes && principal.kubernetes.containerName == "agent"
+       && resource.path == "/workspace/secret" };
+```
+
+容器名须与防护侧配置一致。Pod UID 由部署注入。若要限定到一个 Pod 实例，再加上
+`principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`。
+单机选择器改用 `principal has cgroupId && principal.cgroupId == "5690"`，不能同时指定容器。
+单机下发需执行端支持，当前 Sight 预览版仅验证了 Kubernetes 的免挂载拦截。
+同一容器的多份 Policy 共用 Scope，各有独立 Binding。当前每个登记只能有一条活动 Binding。
+创建成功后，核对当前容器实例和策略修订对应的 Binding 是否为 `READY`。
+详见[部署条件与限制](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies)。
 
 相同进程目标的自动文件策略共用一个 Scope。daemon 按 Policy ID 独立检查文件规则。
 新修订已保存但编译失败时，daemon 在协调时撤销旧修订。同一 Scope 中的其他策略仍可下发、
@@ -680,10 +829,10 @@ Sandbox 请求通过 `context.agent.agentType` 提供已知的 Agent 类别，�
 超过 4096 条或合计超过 16 MiB 时，daemon 启动失败，升级事务回滚。
 用旧版本打开原数据库。条数超限时删除策略，大小超限时删除策略或缩短策略内容，再重试升级。
 
-**Cosh-NG 升级。** 内置的 `cosh` 映射现在匹配 RPM 安装的交互入口进程 `cosh`。
-自动文件策略和符合条件的已有 Gateway 凭据授权都覆盖该进程树，包括交互 Shell。
-Linux raw 安装的交互前端进程名为 `cosh-shell`，`cosh --headless` 运行时的进程名为 `cosh-core`。
-这两种入口都需要显式配置选择器才能自动下发。
+**Cosh-NG 升级。** 内置的 `cosh` 映射同时匹配交互入口进程 `cosh` 和 `cosh-shell`。
+Linux raw 安装使用 `cosh-shell`。自动文件策略和符合条件的 Gateway 凭据授权覆盖这两种进程树。
+对于每种适用的后端和所有者 UID 组合，两个进程名各有一个 Scope。
+单独运行 `cosh --headless` 时，进程名为 `cosh-core`，需要显式配置选择器。
 
 如果要为两个后端保留原先仅覆盖 Agent 后端的范围，请在升级 daemon 前，将以下条目合并到
 root 拥有的 `/etc/agent-sec/agent-types.json` 中。
@@ -692,8 +841,8 @@ root 拥有的 `/etc/agent-sec/agent-types.json` 中。
 {"cosh": {"processName": "cosh-core"}}
 ```
 
-如果要覆盖整个 Linux raw 交互会话，将 `processName` 设为 `cosh-shell`。
-`cosh` 条目中的一个选择器同时用于 ActPlane 和 Gateway。重启 daemon 后，用 `binding list`
+显式配置的 `cosh` 条目会同时替换 ActPlane 和 Gateway 的两个默认匹配条件。
+要恢复两个默认匹配条件，只需删除文件中的 `cosh` 条目。重启 daemon 后，用 `binding list`
 和 `binding get` 核对实际根 PID 和 `READY` 状态。对于文件策略，在测试文件上验证预期行为。
 如果使用 Gateway 凭据授权，用 `gateway status` 确认正在服务的 Scope。
 
@@ -707,13 +856,19 @@ root 拥有的 `/etc/agent-sec/agent-types.json` 中。
 或绝对路径参数 `cmdlineArg`。进程名和命令行参数用于发现进程，同 UID 的其他进程也可能
 匹配。凭据工作负载若需要和其他用户进程隔离，请使用独立的非 root UID。类别尚未配置
 时，可先保存 Policy，查询分配原因后再补上映射。文件缺失时使用内置映射。
-文件格式错误或无法读取时，自动下发暂停，新启动的根进程无法获得自动文件 Binding，自动凭据路由保持
-停用。修复文件后重启 daemon。Sandbox 请求仍可用。
+文件格式错误或无法读取时，针对进程的自动下发暂停，新启动的根进程无法获得自动文件 Binding，
+自动凭据路由保持停用。修复文件后重启 daemon。以 Kubernetes 容器或 `cgroupId` 为目标的
+文件策略仍可独立下发。Sandbox 请求仍可用。
 
 `policy get` 有自动分配结果时会返回 `automaticDiagnostics`，按策略修订列出规划状态、
 原因和可用的 `scopeId`。用 Scope ID 查询 Binding，可以查看每个进程的实际安装结果。
 进程发现无法验证主体条件时，诊断会标出相应语句和后端。更新凭据策略后，
 用 `gateway status` 核对正在服务的修订。若新修订准入失败，Gateway 撤下依赖旧修订的 Scope 路由，待当前计划通过准入后恢复。
+
+对于 Kubernetes 容器，选择条件与配置的 Pod 或容器不匹配时显示 `unassigned`，等待实例时显示
+`waitingForCgroup`。发现出错时显示 `failed` 和原因 `reason`，成功同步后清除错误。
+分配未变时，暂时无法确认实例会保留已有 Binding。确认新实例后会单独创建 Binding，旧实例同时清理。
+请检查新实例的 Binding 是否达到 `READY`。
 
 JSON 源码封装在文件内指定 schema，使用 `--language json` 导入：
 
@@ -740,8 +895,8 @@ HTTP 请求，凭据注入只是其中一项能力。当前混合部署支持独
 HTTP 凭据注入 `permit` 规则。凭据管理要求
 root。降级到不支持混合策略的版本前，先删除混合 Policy 并确认其部署已撤回，再恢复旧策略及分配。
 
-策略创建成功不代表目标 PEP 支持该策略。当前 PEP Translator 支持限制删除、普通写入和文件禁读的
-Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
+策略创建成功不代表目标 PEP 支持该策略。对于 PID 进程树绑定，AgentSight Translator 支持通过
+Cedar `forbid` 子集限制删除、普通写入和文件读取。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
 目录树目标要求 `directory_tree_read_protection`。参见 [AgentSight 禁读边界](../agentsight/integrations.md#禁止读取目录树)。
 使用 AgentSight 文件后端时，`policy get` 的 `automaticDiagnostics` 会列出自动部署中跳过的每条文件 `permit`，
 包括源语句 ID 和原因 `UNSUPPORTED_EFFECT`。如果一份策略的文件规则全是 `permit`，
@@ -760,6 +915,24 @@ Sandbox 运行时授权复用同一组 Cedar Policy。OS 授权 PDP 支持 Agent
 PDP 装载 Sandbox 选中的 Cedar 语句或片段。PAP 策略集版本不变时，
 PDP 复用已装载的规则，由 Cedar 根据每次请求的属性求值。使用
 `principal is SecCore::Subject` 和可选的 `agentType` 属性匹配请求。
+
+要说明 Sandbox 拒绝的原因，可以在 PAP 管理的 `forbid` 上添加静态 `@message`。
+例如，在已有本地操作授权的策略中增加以下限制。
+
+```cedar
+@id("R4")
+@message("This task is limited to local data.")
+forbid(principal is SecCore::Subject,
+       action == SecCore::Action::"network.use", resource);
+```
+
+文案须为单行文本，最多 512 个 UTF-8 字节，且至少包含一个显示宽度大于零的非空白字符。
+文案不能含控制字符或双向文本控制符。
+用户和模型都可能看到文案，请勿写入敏感信息。PDP 去除首尾空白后对文案去重、排序，
+最多展示三条，超出时追加省略号。未提供文案时，PDP 会说明禁止的操作。
+注解不改变授权结果，也不会把权限收窄变成拒绝。请仅在托管策略中使用。
+回退到不支持 `@message` 的旧版 daemon 时，请恢复兼容的升级前备份。
+即使已从当前策略移除注解，Scope 和 Binding 快照中仍可能保留该注解。
 
 更新和删除对后续请求生效。策略集为空时拒绝授权，读取或校验失败时停止新授权。
 已有 Scope/Binding 快照和已经接收的决定保留各自绑定的版本。操作方式见 [Sandbox 指南](sandbox.md#接入策略授权)。
@@ -797,7 +970,7 @@ agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 Binding 和各路由的 `error.code` 由 1 至 96 个 ASCII 大写字母、数字或下划线组成。
 格式不符的错误码显示为 `RECONCILE_INTERNAL_ERROR`，`error.kind` 保留原值。
 
-升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库升到版本 3，需要回退时请保留升级前的一致备份。
+升级 daemon 时，请同步升级使用旧版 `BindingView` 严格解码响应的客户端。这类客户端遇到含部署明细的 `binding get` 响应会解码失败，`binding list` 一页中只要有一项含明细，整页就会解码失败。首次启动会将策略数据库的 SQLite schema 升到版本 4，请提前做好一致性备份。回退到只支持版本 3 的 daemon 时，先恢复升级前的备份，再启动旧版服务。
 
 应用从 `PENDING_APPLY` 经 `APPLYING` 到 `READY`。永久或预算耗尽的失败显示为
 `APPLY_FAILED`/`DELETE_FAILED`，原因在 `status.error`；查询命令仍成功退出。

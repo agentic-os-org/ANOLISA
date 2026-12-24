@@ -4,13 +4,16 @@
  * Covers:
  * - `resolveMcpToolName` (the real TOOL_NAME_MAP via its exported wrapper)
  * - `buildChildEnv` allowlist behaviour
+ * - Failed-handshake cleanup, retry framing and crash-loop accounting
  * - `McpStdioClient.stop()` safety on an unstarted client
  * - `callTool` rejection when the binary can't spawn
+ * - Request-timer release on responses, write failures, exit and shutdown
  */
 
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +61,39 @@ describe("buildChildEnv", () => {
     assert.equal(env.RUST_LOG, "debug");
     assert.equal(env.USER_ID, "alice");
     assert.equal(env.AWS_SECRET_KEY, undefined);
+  });
+
+  it("keeps the generic OpenAI key isolated while forwarding the prefixed key", () => {
+    const env = buildChildEnv(
+      {
+        MEMORY_EMBEDDING_BACKEND: "openai",
+        MEMORY_OPENAI_API_KEY: "synthetic-embedding-key",
+        OPENAI_API_KEY: "unrelated-secret",
+        OPENAI_API_KEY_BACKUP: "unrelated-secret",
+        OPENAI_API_KEY_2: "unrelated-secret",
+        MY_OPENAI_API_KEY: "unrelated-secret",
+        ANTHROPIC_API_KEY: "unrelated-secret",
+        AWS_SECRET_ACCESS_KEY: "unrelated-secret",
+      },
+      {},
+    );
+    assert.equal(env.MEMORY_EMBEDDING_BACKEND, "openai");
+    assert.equal(env.MEMORY_OPENAI_API_KEY, "synthetic-embedding-key");
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    assert.equal(env.OPENAI_API_KEY_BACKUP, undefined);
+    assert.equal(env.OPENAI_API_KEY_2, undefined);
+    assert.equal(env.MY_OPENAI_API_KEY, undefined);
+    assert.equal(env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+  });
+
+  it("allows an explicit prefixed OpenAI key to override the parent", () => {
+    const env = buildChildEnv(
+      { OPENAI_API_KEY: "unrelated-secret", MEMORY_OPENAI_API_KEY: "parent-key" },
+      { MEMORY_OPENAI_API_KEY: "explicit-key" },
+    );
+    assert.equal(env.MEMORY_OPENAI_API_KEY, "explicit-key");
+    assert.equal(env.OPENAI_API_KEY, undefined);
   });
 
   it("does NOT leak USER_ID-prefixed look-alikes (regression for R6-2)", () => {
@@ -140,6 +176,55 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await assert.rejects(client.callTool("memory_get_context", { crash: true }), /process exited/);
     assert.equal(await client.callTool("memory_get_context", {}), "replacement");
   });
+
+  for (const phase of ["initialize", "tool"]) {
+    it(`recovers when the worker closes stdin during ${phase}`, {
+      timeout: 10_000,
+    }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-stdin-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const log = join(directory, "requests");
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      context.after(async () => {
+        await client.stop();
+        await rm(directory, { recursive: true, force: true });
+      });
+      // Close the read end before replying. The host's next write then
+      // hits a real broken pipe while the child is still alive.
+      await writeFile(binaryPath, `#!${process.execPath}
+const fs = require("node:fs");
+const log = ${JSON.stringify(log)};
+const first = !fs.existsSync(log);
+setTimeout(() => process.exit(1), 15_000);
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  const init = request.method === "initialize";
+  const op = init ? "initialize" : request.params.arguments.op;
+  fs.appendFileSync(log, op + "\\n");
+  if (op === "pending") return;
+  if (first && op === "${phase}") fs.closeSync(0);
+  const result = init ? {} : { content: [{ type: "text", text: op }] };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+});
+`, { mode: 0o700 });
+
+      const call = (op: string) => client.callTool("memory_get_context", { op });
+      let pending: Promise<void> | undefined;
+      if (phase === "tool") {
+        pending = assert.rejects(call("pending"), /exited|stdin/);
+        assert.equal(await call("tool"), "tool");
+      }
+      await assert.rejects(call("failed"), /stdin|EPIPE/);
+      assert.equal(await call("retry"), "retry");
+      await pending;
+      const before = phase === "tool" ? ["initialize", "pending", "tool"] : ["initialize"];
+      assert.deepEqual(
+        (await readFile(log, "utf8")).trim().split("\n"),
+        [...before, "initialize", "retry"],
+      );
+    });
+  }
 
   for (const ignoreEof of [false, true]) {
     it(`stop() waits for ${ignoreEof ? "SIGKILL" : "stdin EOF"} before returning`, {
@@ -285,6 +370,84 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       await client.stop();
       for (const pid of pids) assertGone(pid);
       await client.stop();
+    });
+  }
+
+  for (const firstResult of ["error", "empty", "fragment", "cleanup-error", "exit"] as const) {
+    it(`releases a failed initialize worker (${firstResult})`, { timeout: 30_000 }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-mcp-init-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const marker = join(directory, "workers");
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      const stop = client.stop.bind(client);
+      let retiring: ChildProcess | undefined;
+      context.after(async () => {
+        await stop().catch(() => {});
+        if (retiring && retiring.exitCode === null && retiring.signalCode === null) {
+          retiring.kill("SIGKILL");
+        }
+        await rm(directory, { recursive: true, force: true });
+      });
+      if (firstResult === "cleanup-error") {
+        context.mock.method(client, "stop", async () => {
+          retiring = Reflect.get(client, "proc") as ChildProcess;
+          await stop();
+          throw new Error("cleanup failed");
+        });
+      }
+      await writeFile(binaryPath, `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const marker = ${JSON.stringify(marker)};
+const first = !fs.existsSync(marker);
+const mode = ${JSON.stringify(firstResult)};
+fs.appendFileSync(marker, String(process.pid) + "\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  if (mode === "exit") process.exit(1);
+  let response;
+  if (request.method === "initialize" && first) {
+    if (mode === "fragment") {
+      process.stdout.write('{"jsonrpc":"2.0","id":');
+      return;
+    }
+    response = mode === "empty" ? { result: null }
+      : { error: { code: -32001, message: "initialization failed" } };
+  } else {
+    response = { result: request.method === "initialize" ? {}
+      : { content: [{ type: "text", text: "reinitialized" }] } };
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...response }) + "\\n");
+});
+`, { mode: 0o700 });
+      if (firstResult === "exit") {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await assert.rejects(client.callTool("memory_get_context", {}), /code=1/);
+        }
+        await assert.rejects(client.callTool("memory_get_context", {}), /gave up after 3/);
+        assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 3);
+        return;
+      }
+      const expected = firstResult === "empty" ? /initialize handshake returned no result/
+        : firstResult === "fragment" ? /initialize.*timed out/
+        : /JSON-RPC error -32001: initialization failed/;
+      await assert.rejects(client.callTool("memory_get_context", {}), expected);
+      const firstPid = Number((await readFile(marker, "utf8")).trim());
+      assert.ok(Number.isSafeInteger(firstPid) && firstPid > 0);
+      assert.throws(() => process.kill(firstPid, 0), { code: "ESRCH" },
+        "failed worker must exit before startup rejects");
+      assert.equal(await client.callTool("memory_get_context", {}), "reinitialized");
+      if (firstResult === "cleanup-error") {
+        assert.ok(retiring);
+        const current = Reflect.get(client, "proc") as ChildProcess;
+        assert.notEqual(current, retiring);
+        // A delayed event from the retired worker must not detach the replacement.
+        retiring.emit("error", new Error("late worker error"));
+        assert.equal(Reflect.get(client, "proc"), current);
+        assert.equal(await client.callTool("memory_get_context", {}), "reinitialized");
+      }
+      assert.equal((await readFile(marker, "utf8")).trim().split("\n").length, 2);
     });
   }
 
@@ -616,6 +779,133 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await assert.rejects(client.stop(), (error) => error === failure);
     assert.doesNotThrow(() => process.kill(pid, 0), "a failed kill is not reported as successful exit");
   });
+
+  for (const retry of ["succeeds", "fails"] as const) {
+    it(`preserves the initialize error when the termination retry ${retry}`, {
+      timeout: 15_000,
+    }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-init-retry-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      let child: ChildProcess | undefined;
+      context.after(async () => {
+        context.mock.restoreAll();
+        if (child && child.exitCode === null && child.signalCode === null) {
+          const exited = once(child, "exit");
+          child.kill("SIGKILL");
+          await exited;
+        }
+        await rm(directory, { recursive: true, force: true });
+      });
+      await writeFile(binaryPath, `#!${process.execPath}
+const readline = require("node:readline");
+// Keep the failed worker alive across both SIGTERM and stdin EOF.
+setInterval(() => {}, 1000);
+process.on("SIGTERM", () => {});
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method !== "initialize") return;
+  const error = { code: -32000, message: "fixture init failure" };
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error }) + "\\n");
+});
+`, { mode: 0o700 });
+
+      const call = client.callTool("memory_get_context", {});
+      child = Reflect.get(client, "proc") as ChildProcess;
+      const pid = child.pid;
+      assert.ok(pid);
+      const kill = child.kill.bind(child);
+      let attempts = 0;
+      context.mock.method(child, "kill", (signal?: NodeJS.Signals | number) => {
+        if (signal === "SIGKILL") {
+          attempts++;
+          if (attempts === 1 || retry === "fails") {
+            throw new Error("fixture kill failure");
+          }
+        }
+        return kill(signal);
+      });
+      await assert.rejects(call, /JSON-RPC error -32000: fixture init failure/);
+      assert.equal(attempts, 2);
+      if (retry === "succeeds") {
+        assert.equal(child.signalCode, "SIGKILL");
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      } else {
+        assert.equal(Reflect.get(client, "proc"), child, "stop can still reach the live worker");
+      }
+    });
+  }
+
+  for (const resultMode of ["success", "error", "exit", "stop", "write-error"] as const) {
+    it(`releases request timers after worker ${resultMode}`, { timeout: 10_000 }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-mcp-timers-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const timers = new Set<ReturnType<typeof setTimeout>>();
+      const realTimeout = globalThis.setTimeout;
+      const realClear = globalThis.clearTimeout;
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      context.after(async () => {
+        try { await client.stop(); } finally {
+          for (const timer of timers) realClear(timer);
+          context.mock.restoreAll();
+          await rm(directory, { recursive: true, force: true });
+        }
+      });
+      await writeFile(binaryPath, `#!${process.execPath}
+const readline = require("node:readline");
+const mode = ${JSON.stringify(resultMode)};
+process.stderr.write("fixture diagnostic\\n");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  if (request.method !== "initialize" && mode === "exit") process.exit(9);
+  if (mode === "stop" && request.params?.arguments?.wait) return;
+  const reply = request.method === "initialize" ? { result: {} }
+    : mode === "error" ? { error: { code: -32000, message: "test failure" } }
+    : { result: { content: [{ type: "text", text: "memory result" }] } };
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply }) + "\\n");
+});
+`, { mode: 0o700 });
+      context.mock.method(globalThis, "setTimeout", (
+        callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]
+      ) => {
+        const timer = realTimeout(callback, delay, ...args);
+        // Only initialize and memory_get_context deadlines, not stderr or
+        // shutdown watchdog timers (the fixture intentionally emits stderr).
+        if (delay === 10_000 || delay === 120_000) timers.add(timer);
+        return timer;
+      });
+      context.mock.method(globalThis, "clearTimeout", (timer: ReturnType<typeof setTimeout>) => {
+        timers.delete(timer);
+        realClear(timer);
+      });
+      if (resultMode === "error" || resultMode === "exit") {
+        await assert.rejects(client.callTool("memory_get_context", {}),
+          resultMode === "error" ? /test failure/ : /code=9/);
+      } else {
+        for (let index = 0; index < 10; index++) {
+          assert.equal(await client.callTool("memory_get_context", {}), "memory result");
+          assert.equal(timers.size, 0, "completed calls release request timers");
+        }
+        if (resultMode === "stop") {
+          const rejected = assert.rejects(client.callTool("memory_get_context", { wait: true }), Error);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(timers.size, 1, "one call is outstanding before stop");
+          await client.stop();
+          await rejected;
+        } else if (resultMode === "write-error") {
+          const child = Reflect.get(client, "proc") as ChildProcess;
+          assert.ok(child.stdin);
+          context.mock.method(child.stdin, "write", (_payload: string, callback: (error: Error) => void) => {
+            queueMicrotask(() => callback(new Error("fixture write failure")));
+            return false;
+          });
+          await assert.rejects(client.callTool("memory_get_context", {}), /Failed to write.*fixture write failure/);
+        }
+      }
+      assert.equal(timers.size, 0, "terminal paths release request timers");
+    });
+  }
 
   it("callTool rejects with a real error when the binary cannot spawn", async () => {
     const client = new McpStdioClient(cfg);

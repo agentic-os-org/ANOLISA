@@ -16,16 +16,21 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from pathlib import Path
 
 from swe_runner.common.models import SWEInstance
 
+_DOMAIN_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z")
+
 
 def safe_docker_name(name: str) -> str:
-    """Sanitize *name* so it is a valid Docker container name."""
+    """Sanitize *name* so it is a valid non-empty Docker container name."""
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", name)
-    if safe and not safe[0].isalnum():
+    if not safe:
+        return "s"
+    if not safe[0].isalnum():
         safe = "s" + safe
     return safe
 
@@ -43,25 +48,99 @@ def default_workspace_root(instance_id: str) -> Path:
 
 def get_docker_image_name(instance: SWEInstance) -> str:
     """Derive the Docker image name for a SWE-bench instance."""
-    if instance.image_name:
-        return instance.image_name
-    if instance.docker_image:
-        return instance.docker_image
+    if instance.image_name and instance.image_name.strip():
+        return instance.image_name.strip()
+    if instance.docker_image and instance.docker_image.strip():
+        return instance.docker_image.strip()
     docker_compatible_id = instance.instance_id.replace("__", "_1776_")
     return f"swebench/sweb.eval.x86_64.{docker_compatible_id}:latest".lower()
 
 
+def _is_valid_port(port_part: str) -> bool:
+    """Return whether *port_part* is a canonical ASCII decimal TCP port (1..65535)."""
+    return (
+        1 <= len(port_part) <= 5
+        and not port_part.startswith("0")
+        and port_part.isascii()
+        and port_part.isdigit()
+        and 1 <= int(port_part) <= 65535
+    )
+
+
+def _is_valid_registry_host(host: str) -> bool:
+    if not host or host in (".", ".."):
+        return False
+    if host == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        inner = host[1:-1]
+        if not inner or "%" in inner:
+            return False
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+        return True
+    if "." not in host:
+        return bool(_DOMAIN_LABEL_RE.match(host))
+    labels = host.split(".")
+    return all(bool(_DOMAIN_LABEL_RE.match(label)) for label in labels)
+
+
 def image_has_registry(image_name: str) -> bool:
-    """Return whether an image name starts with an explicit registry component."""
-    first_component = image_name.split("/", 1)[0]
-    return "." in first_component or ":" in first_component or first_component == "localhost"
+    """Return whether an image name starts with a valid explicit registry component."""
+    stripped = image_name.strip()
+    if "/" not in stripped:
+        return False
+    first_component, remainder = stripped.split("/", 1)
+    if not first_component or not remainder.strip("/") or first_component in (".", ".."):
+        return False
+
+    if first_component.startswith("["):
+        bracket_end = first_component.find("]")
+        if bracket_end == -1:
+            return False
+        host_part = first_component[: bracket_end + 1]
+        rest = first_component[bracket_end + 1 :]
+        if not rest:
+            return _is_valid_registry_host(host_part)
+        if not rest.startswith(":"):
+            return False
+        port_part = rest[1:]
+        return _is_valid_registry_host(host_part) and _is_valid_port(port_part)
+
+    if ":" in first_component:
+        if first_component.count(":") != 1:
+            return False
+        host_part, port_part = first_component.split(":", 1)
+        if not _is_valid_port(port_part):
+            return False
+        return _is_valid_registry_host(host_part)
+
+    if first_component == "localhost":
+        return True
+    if "." in first_component:
+        return _is_valid_registry_host(first_component)
+    return False
 
 
 def build_pull_image_name(image_name: str, pull_registry: str | None) -> str:
     """Return the image reference used for docker pull."""
-    if not pull_registry:
-        return image_name
+    image = image_name.strip()
+    if not image or not pull_registry:
+        return image
 
-    normalized_registry = pull_registry.rstrip("/")
-    repository = image_name.split("/", 1)[1] if image_has_registry(image_name) and "/" in image_name else image_name
+    normalized_registry = pull_registry.strip().strip("/")
+    if not normalized_registry:
+        return image
+
+    if image.startswith(f"{normalized_registry}/"):
+        return image
+
+    repository = image.split("/", 1)[1] if image_has_registry(image) else image
+    registry_parts = normalized_registry.split("/", 1)
+    if len(registry_parts) == 2:
+        registry_host, registry_prefix = registry_parts
+        if repository == registry_prefix or repository.startswith(f"{registry_prefix}/"):
+            return f"{registry_host}/{repository}"
     return f"{normalized_registry}/{repository}"

@@ -318,6 +318,7 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 		'python3 tests/test_hermes_lifecycle.py' \
 		'python3 tests/test_compress_schema_hook.py' \
 		'python3 tests/test_hook_payload_shapes.py' \
+		'python3 tests/test_hook_result_status.py' \
 		'python3 tests/test_hermes_plugin_import.py' \
 		'python3 tests/test_hook_utils_categories.py' \
 		'python3 tests/test_agentscope_middleware.py' \
@@ -453,6 +454,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'node --test tests/test-adapter-core-integration.mjs' \
 		'bash tests/test-dsh-adapter.sh' \
 		'bash tests/test-hermes-adapter-install.sh' \
+		'bash tests/test-hermes-adapter-detect.sh' \
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \
