@@ -78,11 +78,17 @@ def find_latest_trace_dir(base: Path) -> Path | None:
 
 def resolve_input(args) -> Path:
     """Resolve the batch_results.json path from args."""
-    if args.input:
+    if args.input is not None:
+        if not args.input.strip():
+            print("Error: --input must not be empty.", file=sys.stderr)
+            sys.exit(1)
         return Path(args.input)
 
     traces = DEFAULT_BASE_DIR / "claw-eval" / "traces"
-    if args.config:
+    if args.config is not None:
+        if not args.config.strip():
+            print("Error: --config must not be empty.", file=sys.stderr)
+            sys.exit(1)
         config_path = Path(args.config)
         if yaml is None:
             print("Error: pyyaml is required for --config. Install with: pip install pyyaml", file=sys.stderr)
@@ -232,6 +238,9 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    if args.output is not None and not args.output.strip():
+        sys.exit("Error: --output must not be empty.")
+
     input_file = resolve_input(args)
     print(f"Reading: {input_file}", file=sys.stderr)
 
@@ -245,7 +254,7 @@ def main():
     try:
         data = load_data(input_file)
         validate_pass_flags(data)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         sys.exit(f"Error: batch_results.json: {error}")
     rows = build_table(data, reports)
 
@@ -283,4 +292,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OSError as error:
+        sys.exit(f"Error: {error}")
