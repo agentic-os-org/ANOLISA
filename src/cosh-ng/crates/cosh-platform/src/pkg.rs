@@ -33,6 +33,9 @@ pub fn pkg_install(
 ) -> Result<PkgInstallResult, CoshError> {
     validate_pkg_name(package)?;
     let mgr = distro.pkg_manager();
+    if mgr == PkgManager::Apt {
+        require_literal_apt_name(package)?;
+    }
 
     // Brew has no native dry-run flag; validate existence via `brew info`.
     if dry_run && mgr == PkgManager::Brew {
@@ -338,6 +341,9 @@ pub fn pkg_remove(
 ) -> Result<PkgRemoveResult, CoshError> {
     validate_pkg_name(package)?;
     let mgr = distro.pkg_manager();
+    if mgr == PkgManager::Apt {
+        require_literal_apt_name(package)?;
+    }
 
     // Brew has no native dry-run flag; check if the package is installed.
     if dry_run && mgr == PkgManager::Brew {
@@ -458,6 +464,52 @@ fn classify_remove_output(
 }
 
 // --- Backend invocation ---
+
+/// apt-get reinterprets an argument that is not an exact package name: a
+/// trailing `-` or `+` flips install and remove, and `.` or `+` make it a regex.
+/// Require an exact match for names that can be rewritten this way.
+fn require_literal_apt_name(package: &str) -> Result<(), CoshError> {
+    if !(package.ends_with('-') || package.contains(['.', '+'])) {
+        return Ok(());
+    }
+    let not_found = || {
+        CoshError::new(
+            ErrorCode::PkgNotFound,
+            format!("no package is named exactly '{package}'"),
+            "pkg",
+        )
+        .with_hint(pkg_search_hint(package))
+    };
+    let (name, arch) = package.split_once(':').unwrap_or((package, ""));
+    // No architecture name ends in `-` or `+`, so here it is apt's action suffix.
+    if arch.ends_with(['-', '+']) {
+        return Err(not_found());
+    }
+    let output = run_command(
+        Command::new("apt-cache").args(["--all-names", "pkgnames", "--", name]),
+        PKG_TIMEOUT,
+        "pkg",
+    )?;
+    if !output.status.success() {
+        return Err(CoshError::new(
+            ErrorCode::PkgBackendError,
+            format!(
+                "apt-cache pkgnames failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            "pkg",
+        )
+        .recoverable(true));
+    }
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line == name)
+    {
+        Ok(())
+    } else {
+        Err(not_found())
+    }
+}
 
 /// Build a package-manager invocation.
 ///
