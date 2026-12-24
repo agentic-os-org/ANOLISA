@@ -391,6 +391,31 @@ class TestVerifyEnvFailures(unittest.TestCase):
             child.communicate(timeout=10)
             self.assertEqual(list(sig_tmp.iterdir()), [])
 
+    def test_compilation_subshell_uses_absolute_tmpdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "reltmp").mkdir()
+            recorded = root / "compile-env.txt"
+            make_stub = (
+                "#!/bin/sh\n"
+                '[ "$1" = "--version" ] && { echo "GNU Make 4.3"; exit 0; }\n'
+                f"printf '%s\\n%s\\n' \"$PWD\" \"$TMPDIR\" > {shlex.quote(str(recorded))}\n"
+                ": > test_module.ko\n"
+                "exit 0\n"
+            )
+            proc = run_verify(
+                root,
+                self.bash,
+                cwd=root,
+                extra_env={"TMPDIR": "reltmp"},
+                stub_overrides={"make": make_stub},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            cwd, tmpdir = recorded.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(Path(tmpdir).is_absolute(), tmpdir)
+            self.assertEqual(tmpdir, cwd)
+            self.assertEqual(list((root / "reltmp").iterdir()), [])
+
 
 @unittest.skipIf(os.name == "nt", "POSIX shell script regression tests require Linux/macOS")
 class TestInstallDepsFailures(unittest.TestCase):
