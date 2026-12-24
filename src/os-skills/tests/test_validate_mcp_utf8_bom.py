@@ -51,6 +51,14 @@ class TestValidateMcpUtf8Bom(unittest.TestCase):
         self.assertNotIn("removeprefix", attributes)
         self.assertNotIn("removesuffix", attributes)
 
+    def test_script_avoids_python37_only_string_methods(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SCRIPT), feature_version=(3, 6))
+        attributes = {
+            node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+        }
+        self.assertNotIn("isascii", attributes)
+
     def test_merge_preserves_existing_settings_with_utf8_bom(self) -> None:
         existing = {
             "theme": "dark",
