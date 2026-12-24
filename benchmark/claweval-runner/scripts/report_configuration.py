@@ -105,12 +105,19 @@ def resolve_report_configuration(
     }
     if include_output_dir:
         overrides["output_dir"] = output_dir
+    judge_override_keys = {"judge_model_id", "judge_base_url", "judge_api_key"}
     normalized_overrides = {}
     for key, value in overrides.items():
+        if not value:
+            continue
         if isinstance(value, str):
-            value = value.strip()
-        if value:
-            normalized_overrides[key] = value
+            if key in judge_override_keys:
+                value = value.strip()
+                if not value:
+                    continue
+            elif not value.strip():
+                continue
+        normalized_overrides[key] = value
     result.update(normalized_overrides)
 
     for key, directory in (

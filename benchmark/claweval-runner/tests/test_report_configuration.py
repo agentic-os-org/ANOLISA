@@ -187,6 +187,17 @@ def test_judge_whitespace_is_normalized_in_yaml_and_overrides(reporter, tmp_path
     assert result["judge_base_url"] == "https://override.invalid/v1"
     assert result["judge_model_id"] == "padded-model"
 
+    result = module.load_config(
+        str(path),
+        overrides(
+            trace_dir="  bench space  ",
+            tasks_dir="   ",
+            judge_api_key="   ",
+        ),
+    )
+    assert result["trace_dir"] == "  bench space  "
+    assert result["judge_api_key"] == ""
+
 
 def test_absolute_yaml_paths_remain_absolute(reporter, tmp_path):
     _, module = reporter
