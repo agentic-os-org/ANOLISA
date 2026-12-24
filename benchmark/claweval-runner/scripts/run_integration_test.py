@@ -267,11 +267,15 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     print(f"\n🔍 运行: {' '.join(cmd)}")
     print(f"📂 工作目录: {_REPO_ROOT}")
 
-    result = subprocess.run(
-        cmd,
-        cwd=str(_REPO_ROOT),
-        timeout=300,  # 5-minute timeout
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(_REPO_ROOT),
+            timeout=300,  # 5-minute timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        print(f"❌ pytest 超时（{error.timeout:g} 秒）", file=sys.stderr)
+        return False
 
     return result.returncode == 0
 
