@@ -183,6 +183,7 @@ harbor run \
 6. 当 OpenClaw 输出 `TASK_COMPLETE` 或达到 `OPENCLAW_MAX_ITERATIONS` 时停止
 
 状态字段为 `TASK_COMPLETE: 0`、`TASK_COMPLETE: null` 或 `TASK_COMPLETE = no` 时，试验会继续。
+零值后跟英文句号时，试验也会继续，例如 `TASK_COMPLETE: 0. Still testing.`。
 
 如果 CLI 正常退出，但标准输出和标准错误都没有返回 JSON 回复，试验会报错并停止。无输出超时仍允许重试一次。收到不含命令的有效回复时，运行器仍可继续下一轮。
 

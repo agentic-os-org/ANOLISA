@@ -117,7 +117,8 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
     r"""\bTASK_COMPLETE\b["']?\*{0,3}[ \t\r\n]*[:=]\*{0,3}[ \t\r\n]*\*{0,3}["']?"""
-    r"(?:false\b|null\b|no\b|-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?![\w.]))",
+    # A period before whitespace or the end of the reply can end a sentence.
+    r"(?:false\b|null\b|no\b|-?0(?:\.0+)?(?:e[+-]?[0-9]+)?(?!\w|\.\S))",
     re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
