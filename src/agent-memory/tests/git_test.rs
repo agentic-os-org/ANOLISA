@@ -70,6 +70,24 @@ fn auto_commit_records_writes() {
 }
 
 #[test]
+fn snapshot_restore_keeps_post_snapshot_commits_in_history() {
+    let (_tmp, svc) = setup(true, true);
+    svc.write("doc.md", "v1", false).unwrap();
+    let snapshot = svc.mem_snapshot(None).unwrap();
+    svc.write("doc.md", "v2", true).unwrap();
+    let repo = git2::Repository::open(&svc.mount.root).unwrap();
+    let latest = repo.head().unwrap().target().unwrap();
+
+    svc.mem_snapshot_restore(&snapshot.id).unwrap();
+
+    assert_eq!(svc.read("doc.md").unwrap(), "v1");
+    let restored = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(restored.parent_id(0).unwrap(), latest);
+    let log = svc.mem_log(10, None).unwrap();
+    assert!(log.iter().any(|entry| entry.hash == latest.to_string()));
+}
+
+#[test]
 fn read_does_not_create_commits() {
     let (_tmp, svc) = setup(true, true);
     svc.write("a.md", "alpha", false).unwrap();

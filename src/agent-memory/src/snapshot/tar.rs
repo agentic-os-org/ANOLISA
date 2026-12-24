@@ -3,12 +3,12 @@
 //! Layout: `<mount>/.anolisa/snapshots/<id>.tar.gz`, with a parallel
 //! `<id>.json` sidecar holding metadata (name, created_at, ...).
 //!
-//! - Create: walks the mount root EXCLUDING `.anolisa/`, writes a gzipped
+//! - Create: skips the mount's `.anolisa` and `.git` entries, writes a gzipped
 //!   tarball, then atomically renames into place.
 //! - List: scans for sidecars backed by regular archive files and returns
 //!   them oldest → newest, without a full integrity check.
 //! - Restore: extracts into a sibling staging dir, then atomically swaps
-//!   the user-visible content (everything except `.anolisa/`) so a crash
+//!   the user-visible content (everything except `.anolisa` and `.git`) so a crash
 //!   mid-restore can never leave a half-extracted tree.
 
 use std::fs::{File, OpenOptions};
@@ -282,12 +282,12 @@ pub fn create_tarball(mount: &MountPoint, id: &str, name: &str) -> Result<Snapsh
         // mount invariant ("no symlinks ever") is enforced at create.
         tar.follow_symlinks(false);
 
-        let meta_dir = mount.meta_dir.clone();
+        let git_dir = mount.root.join(".git");
         for entry in WalkDir::new(&mount.root)
             .min_depth(1)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.path().starts_with(&meta_dir))
+            .filter_entry(|e| e.path() != mount.meta_dir && e.path() != git_dir)
         {
             let entry = entry.map_err(|e| MemoryError::Other(format!("walk: {e}")))?;
             let path = entry.path();
@@ -573,7 +573,7 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         for entry in std::fs::read_dir(&mount.root)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == mount.meta_dir_name() {
+            if name == mount.meta_dir_name() || name == ".git" {
                 continue;
             }
             // Skip any leftover rollback / staging artefacts from a crashed
@@ -590,6 +590,11 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         // 2b. Move staging entries into the mount root.
         for entry in std::fs::read_dir(&staging)? {
             let entry = entry?;
+            // Older snapshots included the repository. Leave it in staging
+            // for cleanup even when the live mount has no Git history.
+            if entry.file_name() == ".git" {
+                continue;
+            }
             let from = entry.path();
             let to = mount.root.join(entry.file_name());
             rename_preserving_directory_mode(&from, &to)?;
