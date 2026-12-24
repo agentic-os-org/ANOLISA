@@ -17,13 +17,13 @@ LEGACY_PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 # for example, the root moved after install — keep the original relative
 # value so the later source check reports it, and remember that it is
 # unresolved so is_managed_link can fall back to an exact lexical match below.
-adapter_dir_resolved=1
+ADAPTER_DIR_RESOLVED=1
 if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
-    resolved_adapter_dir="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || resolved_adapter_dir=""
-    if [ -n "$resolved_adapter_dir" ]; then
-        ADAPTER_DIR="$resolved_adapter_dir"
+    RESOLVED_ADAPTER_DIR="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || RESOLVED_ADAPTER_DIR=""
+    if [ -n "$RESOLVED_ADAPTER_DIR" ]; then
+        ADAPTER_DIR="$RESOLVED_ADAPTER_DIR"
     else
-        adapter_dir_resolved=0
+        ADAPTER_DIR_RESOLVED=0
     fi
 fi
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
@@ -74,7 +74,7 @@ is_managed_link() {
         [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ] ||
             [ "$(readlink "$PLUGIN_LINK")" = "$PLUGIN_SOURCE" ] ||
             [ "$(readlink "$PLUGIN_LINK")" = "$LEGACY_PLUGIN_SOURCE" ] ||
-            { [ "$adapter_dir_resolved" = 0 ] && is_unresolved_root_match; }
+            { [ "$ADAPTER_DIR_RESOLVED" = 0 ] && is_unresolved_root_match; }
     }
 }
 

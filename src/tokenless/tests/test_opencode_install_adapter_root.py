@@ -257,6 +257,25 @@ class OpenCodeAdapterRootTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(link.is_symlink(), "foreign link must be kept")
 
+    def test_uninstall_after_move_with_the_other_root_spelling(self) -> None:
+        # Installing with one spelling of the physical root and uninstalling
+        # with the other must still remove the link once the source is gone.
+        for first in ("relative", "absolute"):
+            with self.subTest(install_with=first), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                _, cli, config = self._fixture(root, "adapter root")
+                spellings = {"relative": "./adapter root", "absolute": str(root / "adapter root")}
+                second = "absolute" if first == "relative" else "relative"
+                env = self._env(root, spellings[first], cli, config)
+                result = self._run("install.sh", root, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                link = config / "plugins" / "tokenless.js"
+                (root / "adapter root").rename(root / "moved")
+                env = self._env(root, spellings[second], cli, config)
+                result = self._run("uninstall.sh", root, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(link.is_symlink(), "managed link must be removed")
+
 
 if __name__ == "__main__":
     unittest.main()
