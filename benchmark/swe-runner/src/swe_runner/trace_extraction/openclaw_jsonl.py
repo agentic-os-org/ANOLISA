@@ -71,6 +71,14 @@ def _logical_records(physical_line: str) -> Iterable[str]:
         start = boundary.end()
 
 
+def _unique_session_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject a turn before a repeated role or usage field can replace the first."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field in OpenClaw record")
+    return fields
+
+
 def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
     """Yield decoded records without retaining the entire raw transcript."""
     line_number = 0
@@ -82,7 +90,7 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
                     line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
                     if not line:
                         continue
-                    entry = json.loads(line)
+                    entry = json.loads(line, object_pairs_hook=_unique_session_fields)
                 except (ValueError, RecursionError) as exc:
                     logger.warning(
                         "Skipping malformed OpenClaw JSONL line file=%s line=%s error=%s", path, line_number, exc
