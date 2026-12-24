@@ -44,6 +44,13 @@ impl Runtime {
         let final_reply = Mutex::new(None);
         let completed_mask = AtomicU64::new(0);
         let callbacks = event.callback_steps();
+        // Some native completion observers arrive after result delivery.
+        // Only writers depend on earlier writers on those entrypoints.
+        let writers = callbacks
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.execution.replaces_result())
+            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));
         let native_prompt = original["name"] == "permission.request" && approval_timeout.is_some();
         let permission_metadata = Mutex::new(Value::Null);
         let approval_denied = AtomicBool::new(false);
@@ -289,6 +296,14 @@ impl Runtime {
                         }
                         // Admission caps events at 64 steps, so every step has a bit.
                         let bit = 1u64 << index;
+                        let writer = writers & bit != 0;
+                        let predecessors = if ordered {
+                            bit - 1
+                        } else if writer {
+                            writers & (bit - 1)
+                        } else {
+                            0
+                        };
                         let overload = |reply| {
                             approval_denied.store(true, Ordering::Release);
                             if let Ok(mut state) = rewrite.lock() {
@@ -322,8 +337,7 @@ impl Runtime {
                                 if replaces_input && !automatic {
                                     return Err(rejected("native_input_replacement_required"));
                                 }
-                                while ordered
-                                    && completed_mask.load(Ordering::Acquire) & (bit - 1) != bit - 1
+                                while completed_mask.load(Ordering::Acquire) & predecessors != predecessors
                                 {
                                     if Instant::now() >= event.deadline()
                                         || cancelled.load(Ordering::Acquire)
@@ -404,7 +418,10 @@ impl Runtime {
                                 self.audit.append(key, record)?;
                                 // Retained expiry replies and adoption errors have no audited
                                 // execution failure to acknowledge to a resident client.
-                                if execution_failed {
+                                if writer && writers.count_ones() > 1 {
+                                    result = result_reply(event, result, index + 1 == step_count as usize)?;
+                                }
+                                if execution_failed && result["status"] == "error" {
                                     result["execution_failed"] = json!(true);
                                 }
                                 if let Some(timeout) = approval_timeout {
@@ -534,4 +551,55 @@ impl Drop for CallGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn clear_fault(reply: &mut Value) {
+    reply["kind"] = json!("provider");
+    reply["status"] = json!("ok");
+    for key in ["failure", "failure_detail", "failure_action"] {
+        reply[key] = Value::Null;
+    }
+}
+
+// Keep the actual per-step outcome in the journal. Only the last native
+// callback may publish a replacement or deferred withholding across a skip.
+fn result_reply(event: &aw_host::Event<'_>, mut reply: Value, last: bool) -> Result<Value> {
+    let recoverable_report = reply["failure_action"] == "report"
+        && aw_adapter::callback::recoverable_provider_fault(&reply);
+    if reply["status"] != "ok" && !recoverable_report {
+        return Ok(reply);
+    }
+    if !last && !recoverable_report {
+        reply["effects"]
+            .as_array_mut()
+            .ok_or_else(|| rejected("result_view_invalid"))?
+            .retain(|effect| effect["type"] != "replace_result");
+        return Ok(reply);
+    }
+    match event
+        .result_state()
+        .map_err(|_| rejected("result_view_invalid"))?
+    {
+        aw_host::ResultState::Deferred(reason) => {
+            clear_fault(&mut reply);
+            reply["effects"] = json!([]);
+            if last {
+                reply["withheld"] = json!(reason);
+            }
+        }
+        aw_host::ResultState::Checked(replacement) if last => {
+            if let Some(effect) = replacement {
+                let effects = reply["effects"]
+                    .as_array_mut()
+                    .ok_or_else(|| rejected("result_view_invalid"))?;
+                if !effects.iter().any(|e| e["type"] == "replace_result") {
+                    effects.push(effect);
+                    clear_fault(&mut reply);
+                }
+            }
+            reply["checked"] = json!(true);
+        }
+        _ => {}
+    }
+    Ok(reply)
 }

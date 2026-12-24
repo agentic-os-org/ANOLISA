@@ -32,7 +32,7 @@ fn check_optional_results(caps: &AdapterCapabilities) {
     for (steps, expected) in [
         (json!([observe]), Ok(0)),
         (json!([replace]), Ok(0)),
-        (json!([replace, second]), Err(RESULT_ORDER)),
+        (json!([replace, second]), Ok(0)),
         (json!([replace, observe]), Err(RESULT_ORDER)),
     ] {
         enable_event(&mut doc, "tool.after", false, steps);

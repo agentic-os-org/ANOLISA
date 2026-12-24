@@ -180,11 +180,9 @@ function* before(context) {
           matchesTool(hook.event_tools, context.name) &&
           matchesTool(hook.step_tools, context.name),
       );
-      context.withholdOnError = after.some(
-        (hook) => hook.on_error === "withhold_result",
-      );
-      context.strictAfter =
-        context.withholdOnError || after.some((hook) => hook.replace_result && hook.assurance !== "best_effort");
+      context.withholdOnError = after.some((hook) => hook.on_error === "withhold_result");
+      context.strictAfter = context.withholdOnError ||
+        after.some((hook) => hook.protects_result === true || (hook.replace_result && hook.assurance !== "best_effort"));
     }
     const binding = fields.input;
     const checked = hooks.has("tool.before") || hooks.has("permission.request")

@@ -237,6 +237,15 @@ pub(super) fn invoke_bound(
         )?)?;
         let mut outputs = Vec::new();
         let mut blocked = false;
+        let mandatory_result = |candidate: &Step| {
+            selected(candidate)
+                && (candidate.on_error == "withhold_result"
+                    || candidate
+                        .result_policy
+                        .as_ref()
+                        .map_or(plan.replacement, |p| p.replaces_result && !p.best_effort))
+        };
+        let any_mandatory_result = plan.groups.iter().flatten().any(mandatory_result);
         let mut groups = plan.groups.into_iter().peekable();
         while let Some(group) = groups.next() {
             let results = std::thread::scope(|scope| {
@@ -260,13 +269,11 @@ pub(super) fn invoke_bound(
                             }
                             let block = matches!(event, "input.submit" | "tool.before")
                                 && step.on_error == "block";
+                            let final_step =
+                                handle.steps.last().map(String::as_str) == Some(step.id.as_str());
                             let withhold = binding.adapter == "hermes"
                                 && event == "tool.after"
-                                && selected(step)
-                                && (step.on_error == "withhold_result"
-                                    || step.result_policy.as_ref().map_or(plan.replacement, |p| {
-                                        p.replaces_result && !p.best_effort
-                                    }));
+                                && (mandatory_result(step) || (final_step && any_mandatory_result));
                             // A delivery error forbids a neutral reply, but a selected
                             // veto or result guard must still take effect.
                             if !block && !withhold {
@@ -432,9 +439,12 @@ fn step_output(
         .result_policy
         .as_ref()
         .is_some_and(|p| p.replaces_result);
-    let checked = value["kind"] == "provider"
-        && (value["status"] == "ok"
-            || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))
+    let final_writer =
+        replaces && handle.steps.last().map(String::as_str) == Some(step.id.as_str());
+    let checked = (value["checked"] == true
+        || (value["kind"] == "provider"
+            && (value["status"] == "ok"
+                || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))))
         && has_projection;
     let reply = aw_adapter::callback::StepDelivery {
         on_error: &step.on_error,
@@ -452,9 +462,9 @@ fn step_output(
     )
     .and_then(|mut output| {
         if adapter_id == "qwenpaw" && event == "tool.after" {
-            // Only the replacement Provider can release a held result. A successful
+            // Only the final replacement callback can release a held result. A successful
             // no-op must be distinguishable from a skipped or unavailable callback.
-            if !replaces {
+            if !final_writer {
                 output.stdout.clear();
             } else if checked && output.stdout.is_empty() {
                 output.stdout = serde_json::to_vec(

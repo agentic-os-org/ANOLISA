@@ -142,7 +142,7 @@ Service 在每次向已授权的接收方发出请求前检查根进程。子任
 | `session.start`、`session.end`：`observe` | 双方均支持时通过（拒绝阻断、改写、工具选择器、原生步骤） |
 | `input.submit`、`turn.stop`：`observe`、`block` | 双方均支持时通过（拒绝工具选择器与原生步骤） |
 | `tool.before`：`observe`、`block`、`ask`、`replace_input` | 双方支持全部请求效果时通过 |
-| `tool.after`：`observe` / `replace_result` | `observe` 支持时通过；最多一个位于末位的结构化 `replace_result` |
+| `tool.after`：`observe` / `replace_result` | `observe` 支持时通过；末尾可串联一个或多个结构化 `replace_result` 步骤（其后不得再有非替换步骤） |
 | `security.violation`：`observe`、`block` | 已验证最终结果边界（如 DeepSeek Harness）通过 |
 | Adapter 不支持的启用事件（含 `required: false`） | 拒绝 |
 | `events.tool.before.guard` 或高于 `native_hook` 的保证 | 拒绝 |
@@ -171,9 +171,14 @@ printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config",
 
 ## PostTool 文本替换
 
-- 必须位于 `tool.after` 的**最后**一个启用步骤（前置观察、布尔/原生 Hook 照常保留；第二个替换或替换后仍有步骤均在准入时拒绝）。
-- 仅替换步骤接收 `event.tool.result_projection`（含 `text`、`status`、`content_origin`、可选 `command` 与可选 `text_paths` 双 JSON Pointer）。
-- `replace_result` 必填字符串 `text` 且要求存在输入投影；`block` 可选有界 `text`。替换保留原生 envelope 与失败状态（Qoder SDK 前台 Bash 失败例外，Worker 仅在正文中保留退出码并移除结构化 `exitCode`）。
+- 将所有结构化 `replace_result` 步骤连续放在 `tool.after` 的非影子步骤末尾。若后面还有未声明 `replace_result` 的非影子步骤，AW 会拒绝该配置。前面的观察器和原生 Hook 检查原始结果。
+- AW 按声明顺序执行匹配的替换步骤。每次替换后，AW 更新 `event.tool.result` 和 `event.tool.result_projection`，并将 `event.native` 置为 `{}`，防止后续 Provider 从中读取原文副本。
+- AW 只更新 Adapter 最终替换的文本槽。其他独立字段即使包含相同文本，也保留原值。若 Adapter 通过 `text_paths` 声明了成对路径，AW 会同时更新这两个位置。
+- 只有替换步骤接收投影。投影包含 `text`、`status` 和 `content_origin`。可选字段包括 `command` 和 `text_paths`（指向 `tool.result` 的两个不同 JSON Pointer）。
+- 每条 `invoke` 响应最多包含一个 `replace_result` 效果。该效果要求输入有投影，且响应提供字符串 `text`。`block` 效果可包含长度受限的 `text`。
+- 若步骤未匹配、返回空效果列表，或 `best_effort` Provider 发生可恢复的故障，AW 会保留最近一次检查通过的替换结果。此规则也适用于最后一步。使用通用 SDK 时，若步骤设置了 `on_error: report` 且省略了 `assurance`，发生可恢复的故障时也会保留替换结果。
+- 配置了 `on_error: withhold_result` 的步骤失败时，AW 会扣留输出并跳过后续替换。部分 Adapter 还会在其他故障下扣留输出，详见 [Codex 规则](../agents/codex.md)。
+- 替换会保留原生封装和失败状态。对于 Qoder SDK 前台 Bash 失败，Worker 在消息中保留退出码，并移除结构化字段 `exitCode`。
 - CLI、服务与 Provider 须同版配套部署：Host 在每条 `invoke` 中附加 `event.cwd`，旧版闭环 Schema Provider 会拒绝该字段。
 
 ### Tokenless 组合

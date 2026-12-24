@@ -169,6 +169,16 @@ impl Fixture {
     }
 }
 
+fn provider_details(page: &Value) -> &Value {
+    let completed = page["result"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["data"]["kind"] == "provider.completed")
+        .unwrap();
+    &completed["data"]["details"]
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop();
@@ -214,13 +224,9 @@ fn manual_completion_exports_provider_records_and_replays() {
                     json!({"algorithm":"sha256","value":digest})
                 );
                 assert_eq!(fact["association"]["status"], "unverified");
-                let records = page["result"]["records"].as_array().unwrap();
-                let completed = records
-                    .iter()
-                    .find(|r| r["data"]["kind"] == "provider.completed")
-                    .unwrap();
-                assert_eq!(completed["data"]["details"]["providerId"], "tokenless");
-                assert_eq!(completed["data"]["details"]["status"], "ok");
+                let completed = provider_details(&page);
+                assert_eq!(completed["providerId"], "tokenless");
+                assert_eq!(completed["status"], "ok");
                 assert!(!page.to_string().contains("private"));
                 let invoked =
                     fs::read_to_string(fixture.root.path().join("invocations.jsonl")).unwrap();
@@ -581,13 +587,8 @@ fn provider_failure_and_missing_tool_status_remain_distinct() {
         page["result"]["event"]["data"]["details"]["resultStatus"],
         "success"
     );
-    let completed = page["result"]["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|record| record["data"]["kind"] == "provider.completed")
-        .unwrap();
-    assert_eq!(completed["data"]["details"]["status"], "failed");
+    let completed = provider_details(&page);
+    assert_eq!(completed["status"], "failed");
 }
 
 #[test]
@@ -615,13 +616,9 @@ fn after_only_provider_failures_export_with_native_metadata() {
             page["result"]["event"]["data"]["details"]["resultStatus"],
             status
         );
-        let records = page["result"]["records"].as_array().unwrap();
-        let completed = records
-            .iter()
-            .find(|r| r["data"]["kind"] == "provider.completed")
-            .unwrap();
-        assert_eq!(completed["data"]["details"]["status"], "failed");
-        assert_eq!(completed["data"]["details"]["failureAction"], "report");
+        let completed = provider_details(&page);
+        assert_eq!(completed["status"], "failed");
+        assert_eq!(completed["failureAction"], "report");
         assert!(!page.to_string().contains("private result"));
     }
 }
@@ -658,13 +655,8 @@ fn minimal_posttool_reports_export_consistently_across_sdk_adapters() {
             event["details"]["resultDigest"],
             json!({"algorithm":"sha256","value":digest})
         );
-        let completed = page["result"]["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|record| record["data"]["kind"] == "provider.completed")
-            .unwrap();
-        assert_eq!(completed["data"]["details"]["status"], "ok");
-        assert_eq!(completed["data"]["details"]["providerId"], "tokenless");
+        let completed = provider_details(&page);
+        assert_eq!(completed["status"], "ok");
+        assert_eq!(completed["providerId"], "tokenless");
     }
 }

@@ -27,13 +27,17 @@ if r['method'] == 'describe':
         {'name': 'rewrite', 'events': ['tool.before'], 'effects': ['replace_input']},
         {'name': 'guard', 'events': ['input.submit', 'tool.before'], 'effects': ['observe', 'block']},
         {'name': 'filter', 'events': ['tool.after'], 'effects': ['observe', 'replace_result']},
+        {'name': 'verify', 'events': ['tool.after'], 'effects': ['replace_result']},
     ]
 elif r['method'] == 'invoke':
     ev = r['event']
     op = r['operation']
     out['input_digest'] = r['input_digest']
+    entry = {'event': ev['name'], 'op': op, 'tool': ev.get('tool', {}).get('name')}
+    if op == 'verify':
+        entry['result'] = ev['tool']['result']
     with LOG.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps({'event': ev['name'], 'op': op, 'tool': ev.get('tool', {}).get('name')}) + '\n')
+        fh.write(json.dumps(entry) + '\n')
     if op == 'approval':
         out['effects'] = [{'type':'ask','reason_code':'confirm_tool','text':'Review this call'}]
     elif op == 'rewrite':
@@ -53,6 +57,10 @@ elif r['method'] == 'invoke':
             or ev.get('tool', {}).get('input', {}).get('command') == 'blocked'
         )
         out['effects'] = [{'type': 'block', 'reason_code': 'policy_denied'}] if deny else []
+    elif op == 'verify':
+        if 'SECRET' in json.dumps(ev['tool']['result']) or ev['tool']['input'].get('fail'):
+            sys.exit(1)
+        out['effects'] = []
     elif op == 'filter':
         proj = ev['tool'].get('result_projection') or {}
         text = proj.get('text', '')
@@ -156,7 +164,8 @@ async def start_service(config: Path, document: dict) -> tuple[subprocess.Popen[
 
 async def start_aw_service(
     root: Path, *, provider_script: str = PROVIDER_SCRIPT,
-    approvals: bool = False, logical_rewrite: bool = False, observe_only: bool = False
+    approvals: bool = False, logical_rewrite: bool = False, observe_only: bool = False,
+    after_steps: list[dict] | None = None,
 ) -> tuple[subprocess.Popen[bytes], Path, Path]:
     provider = root / "provider.py"
     log_path = root / "provider.jsonl"
@@ -179,7 +188,7 @@ async def start_aw_service(
         for name, steps in {
             "input.submit": [guard],
             "tool.before": [rewrite, guard],
-            "tool.after": [redact],
+            "tool.after": [redact] if after_steps is None else after_steps,
         }.items()
     }
     config = configuration(root / "s", "layer1-mutation-py", providers, events)
@@ -193,9 +202,9 @@ async def start_aw_service(
 
 @asynccontextmanager
 async def mutation_service(
-    root: Path, *, provider_script: str = PROVIDER_SCRIPT
+    root: Path, *, provider_script: str = PROVIDER_SCRIPT, after_steps: list[dict] | None = None,
 ) -> AsyncIterator[tuple[Path, Path]]:
-    process, endpoint, log = await start_aw_service(root, provider_script=provider_script)
+    process, endpoint, log = await start_aw_service(root, provider_script=provider_script, after_steps=after_steps)
     try:
         yield endpoint, log
     finally:

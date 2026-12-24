@@ -51,11 +51,15 @@ def active_step(hook):
     return hook.get("step") != "$aw.observe" and not hook.get("shadow", {}).get("only")
 
 
-def enforces_tool(hook, name):
+def enforces_tool(hook, name, *, streaming=False):
+    if streaming and hook.get("replace_result") and hook.get("delivery_tools"):
+        hook = {**hook, "step_tools": hook["delivery_tools"]}
     return active_step(hook) and selects_tool(hook, name)
 
 
 def holds_output(hook, *, streaming):
+    if hook.get("protects_result") is True:
+        return True
     if hook.get("assurance") == "best_effort":
         return streaming and hook.get("replace_result", False)
     return hook.get("replace_result", False) or hook["on_error"] == "withhold_result"
@@ -229,13 +233,20 @@ class AwToolMiddleware(MiddlewareBase):
                 return None
             # Managed transport failures retain the configured action until the
             # Host confirms a skip. Public attachments isolate unrelated calls.
-            if self.config.get("deferred_plugin") and not selects_tool(self.hook, payload["tool_call"]["name"]):
+            tool_name = payload["tool_call"]["name"]
+            selected = not self.config.get("deferred_plugin") or selects_tool(self.hook, tool_name)
+            if self.hook["event"] == "tool.after":
+                if selected and self.hook["on_error"] == "withhold_result":
+                    raise CallbackFailure("strict_posttool_failed") from error
+                # A failed final callback also loses any earlier mandatory replacement.
+                earlier = self.hook.get("replace_result") and any(
+                    h.get("protects_result") and enforces_tool(h, tool_name)
+                    for h in self.config.get("hooks", ())
+                )
+                if earlier or (selected and holds_output(self.hook, streaming=False)):
+                    raise CallbackFailure("unconfirmed_result_replacement") from error
+            if not selected:
                 return None
-            if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
-                raise CallbackFailure("strict_posttool_failed") from error
-            if self.hook.get("replace_result") and self.hook.get("assurance") != "best_effort":
-                # An unconfirmed callback cannot authorize publication of the original.
-                raise CallbackFailure("unconfirmed_result_replacement") from error
             if self.hook["event"] == "tool.before" and self.hook["on_error"] == "block":
                 return ToolResponse(
                     state=ToolResultState.DENIED,

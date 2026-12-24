@@ -182,20 +182,19 @@ fn validate_checks_result_replacement_order_per_target() {
     later["id"] = json!("later");
     let mut duplicate = replace.clone();
     duplicate["id"] = json!("second");
-    for steps in [json!([replace, later]), json!([replace, duplicate])] {
-        check_replacement(
-            "tool.after",
-            provider(false),
-            steps,
-            Some("result replacement must be the last applicable enabled event step"),
-        );
-    }
+    check_replacement(
+        "tool.after",
+        provider(false),
+        json!([replace, later]),
+        Some("result replacement must be the last applicable enabled event step"),
+    );
     let mut shadow = later.clone();
     shadow["mode"] = json!("shadow");
     let mut foreign = later.clone();
     foreign["match"] = json!({"agents":["qoder"]});
     for steps in [
         json!([replace]),
+        json!([replace, duplicate]),
         json!([later, replace]),
         json!([replace, shadow]),
         json!([replace, foreign]),

@@ -492,7 +492,7 @@ fn command_and_provider_hooks_compose_in_delivery_order() {
         spec["providers"][local["provider"].as_str().unwrap()]["transport"]["argv"],
         json!(["/bin/check", "--quiet"])
     );
-    let conflicting = [
+    let chained = [
         POLICY,
         br#"hooks:
   tool.after:
@@ -500,10 +500,13 @@ fn command_and_provider_hooks_compose_in_delivery_order() {
 "#,
     ]
     .concat();
-    assert!(ShortPolicy::parse(&conflicting)
+    let expanded = ShortPolicy::parse(&chained)
         .unwrap()
         .expand(&deploy, &[QODER])
-        .is_err());
+        .unwrap();
+    let steps = &expanded.configuration().as_value()["spec"]["events"]["tool.after"]["steps"];
+    assert_eq!(steps[0]["id"], "summarizer.compact.compact");
+    assert_eq!(steps[1]["id"], "another");
 }
 
 #[test]
@@ -590,5 +593,79 @@ fn inactive_or_overridden_defaults_do_not_require_shell_bindings() {
             expanded.configuration().as_value()["spec"]["providers"]["summarizer"]["config"],
             expected
         );
+    }
+}
+
+#[test]
+fn result_writers_follow_yaml_and_json_order_with_one_shared_budget() {
+    let mut bound = deployment(base("qoder"));
+    let mut cap = bound["capabilities"]["summarizer"]["capabilities"]["compact"].clone();
+    cap["modes"] = json!(["enforce", "best_effort"]);
+    bound["capabilities"]["reviewer"]["capabilities"] = json!({"z": cap, "a": cap});
+    let deploy = parse_deployment(bound.clone());
+    for (source, expected, budget) in [
+        (
+            r#"apiVersion: aw/v1alpha2
+providers:
+  summarizer: {compact: best_effort}
+  reviewer: {z: best_effort, a: enforce}
+hooks:
+  tool.after:
+    - {id: z, provider: reviewer, operation: last, effects: [replace_result], mode: best_effort}
+    - {id: a, provider: reviewer, operation: last, effects: [replace_result], mode: enforce}
+    - {id: observe, command: [/bin/check], timeout_ms: 1250, mode: best_effort}
+"#,
+            vec![
+                "observe",
+                "summarizer.compact.compact",
+                "reviewer.z.compact",
+                "reviewer.a.compact",
+                "z",
+                "a",
+            ],
+            11250,
+        ),
+        (
+            r#"{"apiVersion":"aw/v1alpha2","providers":{"summarizer":{"compact":"best_effort"},"reviewer":{"z":"best_effort","a":"enforce"}}}"#,
+            vec![
+                "summarizer.compact.compact",
+                "reviewer.z.compact",
+                "reviewer.a.compact",
+            ],
+            6000,
+        ),
+        (
+            r#"{"apiVersion":"aw/v1alpha2","providers":{"reviewer":{"a":"enforce","z":"best_effort"},"summarizer":{"compact":"best_effort"}}}"#,
+            vec![
+                "reviewer.a.compact",
+                "reviewer.z.compact",
+                "summarizer.compact.compact",
+            ],
+            6000,
+        ),
+    ] {
+        let policy = ShortPolicy::parse(source.as_bytes()).unwrap();
+        let expanded = policy.expand(&deploy, &[QODER]).unwrap();
+        let after = &expanded.configuration().as_value()["spec"]["events"]["tool.after"];
+        let ids: Vec<_> = after["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(after["budget_ms"], budget);
+    }
+    let policy = ShortPolicy::parse(
+        b"apiVersion: aw/v1alpha2\nproviders: {reviewer: {z: enforce, a: enforce}}",
+    )
+    .unwrap();
+    for (timeout, expected) in [(2500., None), (2501., Some(5002)), (40000., Some(55000))] {
+        bound["configuration"]["spec"]["providers"]["reviewer"]["timeout_ms"] = json!(timeout);
+        let expanded = policy
+            .expand(&parse_deployment(bound.clone()), &[QODER])
+            .unwrap();
+        let after = &expanded.configuration().as_value()["spec"]["events"]["tool.after"];
+        assert_eq!(after.get("budget_ms"), expected.map(|v| json!(v)).as_ref());
     }
 }

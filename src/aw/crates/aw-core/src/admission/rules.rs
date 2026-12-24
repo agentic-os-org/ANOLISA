@@ -89,25 +89,19 @@ fn replacement_order<'a>(
 ) -> Result<(EventGate, Option<&'a str>), AdmissionError> {
     let gate = EventGate::for_event(requirement.event)
         .ok_or(AdmissionError::Rejected("enabled event is not supported"))?;
-    let enforcing: Vec<_> = requirement
+    let enforcing = requirement
         .steps
         .iter()
-        .filter(|step| step.configuration()["mode"] != "shadow")
-        .collect();
-    if let Some(index) = enforcing
-        .iter()
-        .position(|step| step.effects.contains(&"replace_result"))
-    {
-        require(
-            gate.mutation_slot() == Some(MutationSlot::PostToolResult)
-                && index + 1 == enforcing.len(),
-            "result replacement must be the last applicable enabled event step",
-        )?;
-    }
-    let handoff = input_handoff(
+        .filter(|step| step.configuration()["mode"] != "shadow");
+    aw_contracts::hook_plan::result_order(
+        gate.mutation_slot() == Some(MutationSlot::PostToolResult),
         enforcing
-            .iter()
-            .map(|s| (s.step_id, s.effects.iter().copied(), s.on_error == "block")),
+            .clone()
+            .map(|step| step.effects.contains(&"replace_result")),
+    )
+    .map_err(AdmissionError::Rejected)?;
+    let handoff = input_handoff(
+        enforcing.map(|s| (s.step_id, s.effects.iter().copied(), s.on_error == "block")),
     )
     .map_err(AdmissionError::Rejected)?;
     Ok((gate, handoff))

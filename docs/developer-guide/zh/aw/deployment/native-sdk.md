@@ -109,7 +109,7 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   若超出订阅范围（例如给仅工具前部署新增工具后压缩），AW 报告
   `qoder_bridge_reinstall_required`，需关闭桥接、更新配置与 Descriptor 后重建。AW 从不重放工具。
 - **效果与故障处理**：`qoder-public-hooks` 支持输入和工具前的 `observe`/`block`，以及工具后的
-  `observe` 与 `replace_result`。替换步骤使用 `on_error: report` 且在最后执行，各步骤均看到原始回调结果。
+  `observe` 与 `replace_result`。替换步骤使用 `on_error: report` 且在末尾执行；观察步骤看到原始回调结果，串联的替换步骤依次接收最新通过检查的输出。
   Adapter 通过 `PostToolUse` 的 `hookSpecificOutput.updatedToolOutput` 替换受支持文本槽并保留其他字段。
   对于受保护的成功结果，若 Service 确认并审计了可恢复的 Provider 故障，AW 用固定错误提示替换整份结果
   （含元数据）；工具已经执行，当前 Query 仍可调用其他工具。仅观察且为 `report` 的步骤失败不影响后续检查。

@@ -194,7 +194,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
           if (!rewrite || hook !== routes.at(-1)) throw new Error("invalid_pi_input_replacement");
           return { input: directive.aw_updated_input, wireInput: directive.wireInput };
         }
-        if (directive.aw_withheld) { withhold ||= hook.assurance !== "best_effort"; continue; }
+        if (directive.aw_withheld) { withhold = true; continue; }
         if (Object.hasOwn(directive, "aw_replacement"))
           return withhold ? { withhold: true } : { replacement: directive.aw_replacement, paired: directive.paired };
         if (directive.block)
@@ -208,7 +208,9 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         scope?.checkExecution();
         if (hook.event === "tool.after") {
           // Finish the ordered event even after one callback failed.
-          if (protects(hook, payload.tool_call.name)) withhold = true;
+          if (protects(hook, payload.tool_call.name) ||
+              (hook.step === config.replacement_step && protectsTool(payload.tool_call.name)))
+            withhold = true;
           continue;
         }
         // An unmatched callback may only be opening the event for a shadow

@@ -77,24 +77,24 @@ impl Reload {
             }
     }
 
+    fn associated_process(&self) -> Result<&Process> {
+        self.process
+            .as_ref()
+            .ok_or_else(|| rejected("process_not_associated"))
+    }
+
     pub(super) fn admit_scope(&self, pid: u32) -> Result<()> {
         if !self.resident || !self.ready || (!self.scope_only && self.requests.is_empty()) {
             return Err(rejected("request_not_admitted"));
         }
-        self.process
-            .as_ref()
-            .ok_or_else(|| rejected("process_not_associated"))?
-            .corroborate(pid)
+        self.associated_process()?.corroborate(pid)
     }
 
     pub(super) fn admit_gateway_scope(&self, pid: u32) -> Result<()> {
         if !self.ready {
             return Err(rejected("bridge_not_ready"));
         }
-        self.process
-            .as_ref()
-            .ok_or_else(|| rejected("process_not_associated"))?
-            .matches(pid)
+        self.associated_process()?.matches(pid)
     }
 }
 
@@ -189,11 +189,7 @@ impl Runtime {
             state.pending_bridge = Some(pid);
             return Ok(json!({"ready":false}));
         }
-        state
-            .process
-            .as_ref()
-            .ok_or_else(|| rejected("process_not_associated"))?
-            .corroborate(pid)?;
+        state.associated_process()?.corroborate(pid)?;
         match phase {
             LifecyclePhase::Ready => {
                 if !key.is_empty() || (state.ready && !state.resident) {
@@ -248,14 +244,13 @@ impl Runtime {
             && aw_adapter::reload::selects_at_tool_start(&instance.host.capabilities().adapter)
         {
             // The live tool claim pins this revision until native delivery finishes.
-            reply["result_policy"] = json!(instance
-                .host
-                .steps()
-                .iter()
-                .find(|step| step.event == "tool.after"
-                    && step.execution.replaces_result()
-                    && !aw_core::routes::is_shadow(instance.host.configuration().as_value(), step))
-                .map(aw_adapter::reload::ResultPolicy::from));
+            let host = &instance.host;
+            let steps = aw_core::routes::callback_steps(
+                host.configuration().as_value(),
+                host.steps(),
+                "tool.after",
+            );
+            reply["result_policy"] = json!(aw_adapter::reload::ResultPolicy::for_writers(&steps));
         }
         Ok(reply)
     }
@@ -286,11 +281,7 @@ impl Runtime {
                 .as_mut()
                 .filter(|s| s.ready)
                 .ok_or_else(|| rejected("bridge_not_ready"))?;
-            state
-                .process
-                .as_ref()
-                .ok_or_else(|| rejected("process_not_associated"))?
-                .caller(peer)?;
+            state.associated_process()?.caller(peer)?;
             if finish {
                 let lease = state
                     .session_hooks
@@ -339,11 +330,7 @@ impl Runtime {
                 .reload
                 .as_ref()
                 .ok_or_else(|| rejected("request_not_admitted"))?;
-            state
-                .process
-                .as_ref()
-                .ok_or_else(|| rejected("process_not_associated"))?
-                .check()?;
+            state.associated_process()?.check()?;
             if !state.admits_callback(session_hook) {
                 return Err(rejected("request_not_admitted"));
             }
@@ -367,11 +354,7 @@ impl Runtime {
             if !state.admits_callback(session_hook) {
                 return Err(rejected("request_not_admitted"));
             }
-            state
-                .process
-                .as_ref()
-                .ok_or_else(|| rejected("process_not_associated"))?
-                .check()?;
+            state.associated_process()?.check()?;
         }
         let plan = aw_adapter::reload::plan(
             instance.host.configuration().as_value(),
@@ -411,11 +394,7 @@ impl Runtime {
             .reload
             .as_mut()
             .ok_or_else(|| rejected("unsupported"))?;
-        state
-            .process
-            .as_ref()
-            .ok_or_else(|| rejected("process_not_associated"))?
-            .check()?;
+        state.associated_process()?.check()?;
         if state.resident || self.native_root(id)? {
             self.check_scope_cleanup(id)?;
         }

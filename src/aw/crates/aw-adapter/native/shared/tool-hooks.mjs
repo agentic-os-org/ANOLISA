@@ -24,6 +24,13 @@ export function enforcesTool(hook, name, adapter, normalized = name) {
     selectsTool(hook, name, adapter, normalized);
 }
 
+/** The final reply may carry a replacement from an earlier matching writer. */
+export function acceptsToolReply(hook, name, adapter, normalized = name) {
+  const route = hook.replace_result && hook.delivery_tools
+    ? { ...hook, step_tools: hook.delivery_tools } : hook;
+  return enforcesTool(route, name, adapter, normalized);
+}
+
 /** Only mandatory checks need a local refusal when the Service cannot decide. */
 export function requiresBefore(hook, name, adapter, normalized = name) {
   return hook.event === "tool.before" &&
@@ -33,9 +40,10 @@ export function requiresBefore(hook, name, adapter, normalized = name) {
 
 /** Protect only the selected result, including replacement steps configured to report errors. */
 export function protectsResult(hook, name, adapter, replacementStep, normalized = name) {
-  return hook.assurance !== "best_effort" && hook.event === "tool.after" &&
-    (hook.on_error === "withhold_result" || hook.replace_result ||
-      (replacementStep != null && hook.step === replacementStep)) &&
+  return hook.event === "tool.after" && (hook.protects_result === true ||
+    (hook.assurance !== "best_effort" &&
+      (hook.on_error === "withhold_result" || hook.replace_result ||
+        (replacementStep != null && hook.step === replacementStep)))) &&
     enforcesTool(hook, name, adapter, normalized);
 }
 

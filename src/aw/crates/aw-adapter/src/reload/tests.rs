@@ -595,3 +595,19 @@ fn scope_routes_match_scope_policy_and_reject_mismatched_targets() {
         "invalid event budget"
     );
 }
+
+#[test]
+fn stream_selection_covers_each_writer_and_excludes_observers() {
+    let mut selected = steps("tool.after", true);
+    selected[1].execution = selected[2].execution.clone();
+    selected[1].step_tools = vec!["read".into()];
+    selected[1].assurance = Some("best_effort".into());
+    selected[2].step_tools = vec!["write".into()];
+    let selected = selected.iter().collect::<Vec<_>>();
+    let policy = ResultPolicy::for_writers(&selected).unwrap();
+    assert!(policy.selects("hermes", "read"));
+    assert!(policy.selects("hermes", "write"));
+    assert!(!policy.selects("hermes", "other"));
+    assert!(!policy.best_effort);
+    assert!(ResultPolicy::for_writers(&selected[..1]).is_none());
+}

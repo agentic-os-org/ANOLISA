@@ -93,10 +93,13 @@ aw service stop --config aw.yaml
   rejects other native `PreToolUse` Hooks at launch so peer Hooks cannot rewrite
   arguments after AW inspects them (without `required`, AW attests only to
   original input). Verified `scan_tool_output` (`pii.output_mode: replace_result`)
-  replaces detected PII in ordinary model text with a fixed message (failed
-  replacement returns `AW result withheld` under both `report` and
-  `withhold_result`; `withhold_result` also withholds selected results lacking a
-  supported text projection). `PostToolUse` accepts up to 4 MiB to identify
+  replaces detected PII in ordinary model text with a fixed message.
+  A failed replacement returns `AW result withheld` under `withhold_result`
+  or under `report` without `best_effort`. With `withhold_result`, AW also
+  withholds a matching result that lacks a supported text projection.
+  A later step cannot release a withheld result. If the final step skips
+  the tool, Codex still receives the last checked replacement.
+  `PostToolUse` accepts up to 4 MiB to identify
   unselected tools (passed through); selected results keep the 1 MiB limit;
   unidentified results or callbacks over 4 MiB are withheld. Admission rejects
   Code Mode and peer `PostToolUse` Hooks when replacement is active. Replacement

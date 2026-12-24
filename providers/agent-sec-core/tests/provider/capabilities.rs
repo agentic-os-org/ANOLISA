@@ -104,7 +104,7 @@ fn output_capabilities_select_scope_action_and_threshold() {
 const MODES: [&str; 2] = ["enforce", "best_effort"];
 
 #[test]
-fn session_directory_modes_compose_with_scanning_and_one_output_owner() {
+fn session_directory_modes_compose_with_scanning_and_output_masks() {
     let manifest = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
     let binding = deployment(&manifest, "qoder", json!(["/security"]));
     let optional = [None, Some("enforce"), Some("best_effort")];
@@ -122,21 +122,9 @@ fn session_directory_modes_compose_with_scanning_and_one_output_owner() {
                             selected[key] = json!(value);
                         }
                     }
-                    let result = expand(&binding, selected.clone());
-                    if shell.is_some() && all.is_some() {
-                        let Err(error) = result else {
-                            panic!("two output owners: {selected}")
-                        };
-                        assert!(
-                            error
-                                .to_string()
-                                .contains("multiple result replacement owners"),
-                            "{error}"
-                        );
-                        continue;
-                    }
-                    let policy = result.unwrap_or_else(|e| panic!("{selected}: {e}"));
-                    check_composition(&policy, mode, scan, shell.or(all));
+                    let policy = expand(&binding, selected.clone())
+                        .unwrap_or_else(|e| panic!("{selected}: {e}"));
+                    check_composition(&policy, mode, scan, shell, all);
                 }
             }
         }
@@ -147,7 +135,8 @@ fn check_composition(
     policy: &aw_config::ExpandedPolicy,
     mode: &str,
     scan: Option<&str>,
-    mask: Option<&str>,
+    shell: Option<&str>,
+    all: Option<&str>,
 ) {
     let spec = &policy.configuration().as_value()["spec"];
     let config = &spec["providers"]["security"]["config"];
@@ -155,12 +144,24 @@ fn check_composition(
     assert_eq!(config["mode"], expected(scan == Some("enforce")));
     assert_eq!(config["session_dir"]["mode"], expected(mode == "enforce"));
     assert_eq!(config.get("tools").is_some(), scan.is_some());
-    if let Some(mask) = mask {
+    if shell.is_some() || all.is_some() {
         assert_eq!(
             config["pii"],
             json!({"input_mode":"observe","output_mode":"mask"})
         );
-        assert_eq!(spec["events"]["tool.after"]["steps"][0]["assurance"], mask);
+        let steps = spec["events"]["tool.after"]["steps"].as_array().unwrap();
+        let mut masks = steps.iter();
+        if let Some(mode) = shell {
+            let step = masks.next().unwrap();
+            assert_eq!(step["match"]["tools"], json!(["native:qoder:Bash"]));
+            assert_eq!(step["assurance"], mode);
+        }
+        if let Some(mode) = all {
+            let step = masks.next().unwrap();
+            assert!(step.get("match").is_none());
+            assert_eq!(step["assurance"], mode);
+        }
+        assert!(masks.next().is_none());
     } else {
         assert!(config.get("pii").is_none());
     }

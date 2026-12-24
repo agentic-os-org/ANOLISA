@@ -307,7 +307,7 @@ fn native(selector: &str) -> Option<(&str, &str)> {
         .and_then(|value| value.split_once(':'))
 }
 
-fn positive(value: &Value) -> Result<u64, Error> {
+pub(crate) fn positive(value: &Value) -> Result<u64, Error> {
     // JSON Schema integers include integral decimal and exponent forms. The
     // configured u32 range is exactly representable as f64, as in Host budgets.
     value

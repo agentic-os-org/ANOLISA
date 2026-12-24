@@ -43,6 +43,8 @@ pub const MAX_DECISION_BYTES: usize = 64 * 1024;
 pub const PROVIDER_PROTOCOL: &str = "aw-provider/v1alpha2";
 /// Maximum input and expanded JSON size in bytes.
 pub const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for automatically derived event budgets and standard routes.
+pub const DEFAULT_MAX_BUDGET_MS: u64 = 55_000;
 /// Maximum nesting depth, including Provider-owned configuration.
 pub const MAX_DEPTH: usize = 32;
 

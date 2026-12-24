@@ -76,8 +76,9 @@ def opens(hook, name):
 
 def protects_result(hooks, name):
     return any(hook["event"] == "tool.after"
-               and hook.get("assurance") != "best_effort"
-               and (hook.get("replace_result") or hook.get("on_error") == "withhold_result")
+               and (hook.get("protects_result") is True
+                    or (hook.get("assurance") != "best_effort"
+                        and (hook.get("replace_result") or hook.get("on_error") == "withhold_result")))
                and enforces(hook, name) for hook in hooks)
 
 
@@ -174,7 +175,7 @@ def replacement(reply, *, best_effort=False):
         return None
     if isinstance(reply, dict):
         if reply.get("aw_withheld") is True:
-            return None if best_effort else WITHHELD
+            return WITHHELD
         if set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
             return reply["aw_replacement"]
     raise ValueError("invalid Hermes result directive")
@@ -189,14 +190,18 @@ def select_result(hooks, payload, invoke, *, managed=False):
     if not managed and not any(opens(hook, name) for hook in hooks):
         return result
     withheld = False
+    any_strict = protects_result(hooks, name)
     for hook in hooks:
-        strict = protects_result([hook], name)
+        strict = protects_result([hook], name) or (hook is hooks[-1] and any_strict)
         try:
             reply = json.loads(invoke(hook))
             value = replacement(reply, best_effort=hook.get("assurance") == "best_effort")
-            if not managed and not enforces(hook, name):
-                continue
             if value is None:
+                continue
+            delivery = hook
+            if hook.get("replace_result") and hook.get("delivery_tools"):
+                delivery = {**hook, "step_tools": hook["delivery_tools"]}
+            if not managed and not enforces(delivery, name):
                 continue
             if reply.get("aw_withheld") is True:
                 withheld = True
@@ -205,7 +210,7 @@ def select_result(hooks, payload, invoke, *, managed=False):
         except Exception as error:
             LOG.warning("AW Hermes result check failed (%s), action=%s",
                         type(error).__name__, hook["on_error"])
-            withheld |= strict and enforces(hook, name)
+            withheld |= strict
     return WITHHELD if withheld else result
 
 

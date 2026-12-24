@@ -44,7 +44,6 @@ const ERR_ACT_SURF: &str = "Adapter evidence exceeds the supported failure actio
 const ERR_VER_EP: &str = "Adapter evidence requires a version and entrypoint";
 const ERR_TARGET_MISMATCH: &str = "Adapter evidence does not match the configured target";
 const ERR_SRC_ADAPTER: &str = "candidate source adapter does not match target adapter";
-const ERR_REPLACE_RES: &str = "result replacement must be the last applicable enabled event step";
 
 /// Pure Hook Source resolution failures without configuration values in diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -535,14 +534,13 @@ fn check_step_ordering(
     sources: &[SourceCapability],
 ) -> Result<bool, ResolveError> {
     let enforcing = steps.iter().filter(|step| !step.shadow);
-    if enforcing
-        .clone()
-        .rev()
-        .skip(1)
-        .any(|step| step.effects.contains(&HookEffect::ReplaceResult))
-    {
-        return Err(BadReq(ERR_REPLACE_RES));
-    }
+    aw_contracts::hook_plan::result_order(
+        event == "tool.after",
+        enforcing
+            .clone()
+            .map(|step| step.effects.contains(&HookEffect::ReplaceResult)),
+    )
+    .map_err(BadReq)?;
     let any_replace_input = sources.iter().any(|s| {
         s.hook(event)
             .is_some_and(|c| c.supports_effect(HookEffect::ReplaceInput))

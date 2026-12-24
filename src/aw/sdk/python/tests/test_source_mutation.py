@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from copy import deepcopy
 from enum import IntEnum, StrEnum
 import inspect
@@ -63,6 +64,62 @@ class CapabilityTests(unittest.TestCase):
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
 class LanguageSourceMutationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chained_result_adoption(self) -> None:
+        writer = {"provider": "p", "effects": ["replace_result"]}
+        mandatory = {"assurance": "enforce", "on_error": "withhold_result"}
+        for mask, check in [
+            ({"assurance": "best_effort", "on_error": "report"}, mandatory),
+            (mandatory, {"on_error": "report"}),
+        ]:
+            steps = [
+                {**writer, "id": "mask", "operation": "filter", **mask},
+                {**writer, "id": "check", "operation": "verify", **check},
+            ]
+            with self.subTest(check=check), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                async with mutation_service(Path(tmp), after_steps=steps) as (endpoint, log):
+                    async with LanguageSource.create(
+                        endpoint=str(endpoint), target="app", availability="required",
+                        replace_input=True, replace_result=True, withhold_result=True,
+                    ) as source, source.session() as session:
+                        if check["on_error"] == "report":
+                            read = session.wrap_tool(lambda _: "SECRET", name="read")
+                            expected = "[REDACTED]"
+                            self.assertEqual(await read({"fail": True}), expected)
+                        else:
+                            read = session.wrap_tool(
+                                lambda _: {"stdout": "SECRET", "output": "SECRET"}, name="read"
+                            )
+                            expected = {"stdout": "[REDACTED]", "output": "SECRET"}
+                            with self.assertRaises(SourceResultWithheld):
+                                await read({})
+                        calls = [e for e in read_provider_log(log) if e["event"] == "tool.after"]
+                        self.assertEqual([e["op"] for e in calls], ["filter", "verify"])
+                        self.assertEqual(calls[-1]["result"], expected)
+
+    async def test_stream_buffering_follows_each_writer_in_either_order(self) -> None:
+        writer = {"provider": "p", "operation": "filter", "effects": ["replace_result"]}
+        read = {**writer, "id": "read", "match": {"tools": ["native:sdk:read"]},
+                "assurance": "best_effort", "on_error": "report"}
+        write = {**writer, "id": "write", "match": {"tools": ["native:sdk:write"]},
+                 "assurance": "enforce", "on_error": "withhold_result"}
+
+        def stream(_: dict) -> Iterator[str]:
+            yield "data"
+
+        for steps in ([read, write], [write, read]):
+            with self.subTest(first=steps[0]["id"]), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                async with mutation_service(Path(tmp), after_steps=steps) as (endpoint, _):
+                    async with LanguageSource.create(
+                        endpoint=str(endpoint), target="app", availability="required",
+                        replace_input=True, replace_result=True, withhold_result=True,
+                    ) as source, source.session() as session:
+                        result = await session.wrap_tool(stream, name="read")({})
+                        self.assertEqual(list(result), ["data"])
+                        read_text = session.wrap_tool(lambda _: "SECRET", name="read")
+                        self.assertEqual(await read_text({}), "[REDACTED]")
+                        with self.assertRaisesRegex(AwError, "^source_stream_withhold_requires_buffering$"):
+                            await session.wrap_tool(stream, name="write")({})
+
     async def test_rewritten_input_matches_json_projection(self) -> None:
         class Level(IntEnum):
             ONE = 1
