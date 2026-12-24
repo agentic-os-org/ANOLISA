@@ -4,6 +4,16 @@
 
 set -e
 
+if (( $# > 0 )); then
+    if (( $# == 1 )) && [[ $1 == -h || $1 == --help ]]; then
+        printf 'Usage: %s [-h|--help]\n' "${0##*/}"
+        exit 0
+    fi
+    printf 'Error: expected no arguments or a single help flag.\n' >&2
+    printf 'Usage: %s [-h|--help]\n' "${0##*/}" >&2
+    exit 2
+fi
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
