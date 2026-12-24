@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
@@ -25,32 +25,19 @@ pub(super) fn descriptor(path: &Path) -> Result<(File, Value)> {
 }
 
 fn private_json(path: &Path) -> Result<(File, Value)> {
-    let file = open_record(path)?;
+    let file = super::open_record(path)?;
     let value = read_record(&file, &file.metadata()?)?;
     Ok((file, value))
 }
 
-fn open_record(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
 fn read_record(file: &File, metadata: &fs::Metadata) -> Result<Value> {
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
+    if !super::private_regular_file(metadata)
         || metadata.nlink() != 1
         || metadata.len() > 1024 * 1024
     {
         return Err("unsafe Qoder startup record".into());
     }
-    let mut bytes = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("oversized Qoder startup record".into());
-    }
+    let bytes = super::read_bounded(file, 1024 * 1024, "oversized Qoder startup record")?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -213,7 +200,7 @@ fn invoke(args: &Arguments) -> Result<Exit> {
         }
         return result;
     }
-    let locator_file = match open_record(&locator) {
+    let locator_file = match super::open_record(&locator) {
         // Print mode can close another native session after releasing the bound one.
         Err(error) if event == "SessionEnd" && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Exit::Code(0));

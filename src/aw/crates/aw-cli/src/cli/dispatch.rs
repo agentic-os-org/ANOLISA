@@ -204,29 +204,8 @@ pub(super) fn invoke_bound(
         if plan.groups.is_empty() {
             // An empty policy still consumes the native correlation. A replay
             // after adding steps must not acquire a new execution budget.
-            let close = if event == "input.submit" {
-                Operation::CloseInputEvent {
-                    instance_id: id.clone(),
-                    session_id: normalized["session_id"]
-                        .as_str()
-                        .ok_or("missing session")?
-                        .into(),
-                    turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
-                }
-            } else {
-                Operation::CloseHookEvent {
-                    instance_id: id.clone(),
-                    event: event.into(),
-                    session_id: normalized["session_id"]
-                        .as_str()
-                        .ok_or("missing session")?
-                        .into(),
-                    call_id: normalized["tool"]["call_id"]
-                        .as_str()
-                        .ok_or("missing tool call")?
-                        .into(),
-                }
-            };
+            let close =
+                super::hook::close_operation(id.clone(), event, &normalized, "missing tool call")?;
             client.call(close, deadline)?;
             let mut output = adapter.reply(false);
             if plan.observe

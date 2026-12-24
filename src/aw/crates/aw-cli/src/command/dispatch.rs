@@ -2,7 +2,6 @@
 
 use super::{Command, Config, Endpoint, Native, Service};
 use crate::cli::{Arguments, Exit, Result};
-use std::collections::BTreeMap;
 
 pub(super) fn options<const N: usize>(entries: [(&str, Option<String>); N]) -> Arguments {
     Arguments {
@@ -83,21 +82,16 @@ pub(super) fn run(command: Command) -> Result<Exit> {
         Command::Config(value) => config(value),
         Command::Service(value) => service(value),
         Command::Update(value) => {
-            let mut args = options([
+            let args = options([
                 ("config", value.socket.is_none().then_some(value.config)),
                 ("socket", value.socket),
+                ("agent", value.agent),
+                ("instance", value.instance),
+                ("pid", value.pid.map(|pid| pid.to_string())),
+                ("policy", value.policy),
+                ("binding", value.binding),
+                ("expected-revision", value.expected_revision),
             ]);
-            args.flags.extend(
-                options([
-                    ("agent", value.agent),
-                    ("instance", value.instance),
-                    ("pid", value.pid.map(|pid| pid.to_string())),
-                    ("policy", value.policy),
-                    ("binding", value.binding),
-                    ("expected-revision", value.expected_revision),
-                ])
-                .flags,
-            );
             crate::runtime("update", &args)
         }
         Command::Inspect(value) => crate::runtime(
@@ -161,7 +155,15 @@ fn configure(args: Arguments, output: crate::output::Options) -> Result<Exit> {
 }
 
 fn config(command: Config) -> Result<Exit> {
-    let (action, flags, output): (_, BTreeMap<_, _>, _) = match command {
+    let event_flags = |action, value: super::package::Event| {
+        let args = options([
+            ("config", Some(value.configuration.config)),
+            ("event", Some(value.event)),
+            ("definition", Some(value.definition)),
+        ]);
+        (action, args.flags, value.output)
+    };
+    let (action, flags, output) = match command {
         Config::Profile(value) => return super::profile::run(*value),
         Config::Descriptor(value) => return super::descriptor::run(value),
         Config::Validate(value) => return super::validation::run(value),
@@ -257,26 +259,8 @@ fn config(command: Config) -> Result<Exit> {
             .flags,
             value.output,
         ),
-        Config::AddEvent(value) => (
-            "add-event",
-            options([
-                ("config", Some(value.configuration.config)),
-                ("event", Some(value.event)),
-                ("definition", Some(value.definition)),
-            ])
-            .flags,
-            value.output,
-        ),
-        Config::AddHook(value) => (
-            "add-hook",
-            options([
-                ("config", Some(value.configuration.config)),
-                ("event", Some(value.event)),
-                ("definition", Some(value.definition)),
-            ])
-            .flags,
-            value.output,
-        ),
+        Config::AddEvent(value) => event_flags("add-event", value),
+        Config::AddHook(value) => event_flags("add-hook", value),
         Config::RemoveHook(value) => (
             "remove-hook",
             options([

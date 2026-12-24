@@ -152,20 +152,16 @@ impl OwnedChild {
     }
 
     pub(super) fn signal(&self, signal: i32) -> io::Result<()> {
-        // SAFETY: the unreaped group leader reserves the PGID until the final
-        // group signal. Exclusive child reaping is required by the public API.
-        if unsafe { libc::kill(-(self.id() as i32), signal) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
-            }
-        }
-        Ok(())
+        Self::send_signal(-(self.id() as i32), signal)
     }
 
     pub(super) fn signal_leader(&self, signal: i32) -> io::Result<()> {
-        // SAFETY: exclusive reaping keeps the worker PID reserved until cleanup.
-        if unsafe { libc::kill(self.id() as i32, signal) } < 0 {
+        Self::send_signal(self.id() as i32, signal)
+    }
+
+    fn send_signal(target: i32, signal: i32) -> io::Result<()> {
+        // SAFETY: exclusive reaping reserves both PID and PGID until the last signal.
+        if unsafe { libc::kill(target, signal) } < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(error);

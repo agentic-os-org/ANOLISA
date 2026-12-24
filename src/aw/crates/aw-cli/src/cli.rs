@@ -20,7 +20,14 @@ mod sdk_control;
 pub(crate) mod state_paths;
 mod update;
 
-use std::{collections::BTreeMap, io::Read, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs::{File, Metadata},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -97,13 +104,38 @@ pub(crate) fn finish(exit: Exit) -> ! {
     }
 }
 
+fn lease_executable() -> Result<(PathBuf, aw_exec::PackageLeases)> {
+    let executable = std::env::current_exe()?;
+    let leases = aw_exec::PackageLeases::for_paths([executable.clone()])?;
+    if !executable.metadata()?.is_file() {
+        return Err("current AW executable is no longer available".into());
+    }
+    Ok((executable, leases))
+}
+
+fn private_regular_file(metadata: &Metadata) -> bool {
+    // SAFETY: geteuid only reads the process identity.
+    metadata.is_file()
+        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o7777 == 0o600
+}
+
+pub(crate) fn open_record(path: &Path) -> std::io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
 pub(crate) fn read_file(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
+    read_bounded(File::open(path)?, limit, "file exceeds byte limit")
+}
+
+fn read_bounded(reader: impl Read, limit: usize, oversized: &'static str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err("file exceeds byte limit".into());
+        return Err(oversized.into());
     }
     Ok(bytes)
 }

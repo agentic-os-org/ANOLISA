@@ -4,9 +4,9 @@ use aw_provider::{EventGate, GateKind, MutationSlot, Protocol, Reply, VERSION};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn bytes(value: &Value) -> Vec<u8> {
-    serde_json::to_vec(value).unwrap()
-}
+#[path = "support/wire.rs"]
+mod wire;
+use wire::{bytes, describe, invocation_reply, outcome};
 
 fn envelope(event: Value, allowed_effects: Value) -> Value {
     json!({
@@ -22,14 +22,20 @@ fn envelope(event: Value, allowed_effects: Value) -> Value {
     })
 }
 
-fn response(digest: &Value, effects: Value) -> Value {
-    json!({
-        "api_version": VERSION,
-        "request_id": "req-gate-1",
-        "status": "ok",
-        "input_digest": digest,
-        "effects": effects,
-    })
+fn bind_both(protocol: &Protocol, event: &Value, effects: Value) -> aw_provider::Request {
+    protocol.validate_event(event).unwrap();
+    let wire = envelope(event.clone(), effects);
+    let req = protocol.bind_invocation(wire.clone()).unwrap();
+    let hook = protocol.bind_hook_invocation(wire).unwrap();
+    assert_eq!(
+        req.as_value()["input_digest"],
+        hook.as_value()["input_digest"]
+    );
+    req
+}
+
+fn model_vectors() -> Vec<Value> {
+    serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap()
 }
 
 fn session_event(name: &str) -> Value {
@@ -54,94 +60,67 @@ fn turn_stop_event() -> Value {
 #[test]
 fn gate_classification_covers_implemented_hooks_and_matches_config_rules() {
     assert_eq!(EventGate::ALL.len(), 11);
-    for (event, kind, has_tool, native_hook, effects, actions) in [
-        (
-            "session.start",
-            GateKind::Lifecycle,
-            false,
-            false,
-            &["observe"][..],
-            &["report"][..],
-        ),
-        (
-            "session.end",
-            GateKind::Lifecycle,
-            false,
-            false,
-            &["observe"][..],
-            &["report"][..],
-        ),
-        (
-            "input.submit",
-            GateKind::Decision,
-            false,
-            false,
-            &["observe", "block"][..],
-            &["report", "block"][..],
-        ),
-        (
-            "compact.before",
-            GateKind::Decision,
-            false,
-            false,
-            &["observe", "block"][..],
-            &["report", "block"][..],
-        ),
-        (
-            "compact.after",
-            GateKind::Lifecycle,
-            false,
-            false,
-            &["observe"][..],
-            &["report"][..],
-        ),
-        (
-            "model.before_request",
-            GateKind::Decision,
-            false,
-            false,
-            &["observe", "block"][..],
-            &["report", "block"][..],
-        ),
-        (
-            "turn.stop",
-            GateKind::Decision,
-            false,
-            false,
-            &["observe", "block"][..],
-            &["report", "block"][..],
-        ),
+    let lifecycle = (
+        GateKind::Lifecycle,
+        false,
+        false,
+        &["observe"][..],
+        &["report"][..],
+    );
+    let decision = (
+        GateKind::Decision,
+        false,
+        false,
+        &["observe", "block"][..],
+        &["report", "block"][..],
+    );
+    for (event, (kind, has_tool, native_hook, effects, actions)) in [
+        ("session.start", lifecycle),
+        ("session.end", lifecycle),
+        ("input.submit", decision),
+        ("compact.before", decision),
+        ("compact.after", lifecycle),
+        ("model.before_request", decision),
+        ("turn.stop", decision),
         (
             "security.violation",
-            GateKind::Decision,
-            true,
-            false,
-            &["observe", "block"][..],
-            &["report", "block"][..],
+            (
+                GateKind::Decision,
+                true,
+                false,
+                &["observe", "block"][..],
+                &["report", "block"][..],
+            ),
         ),
         (
             "permission.request",
-            GateKind::Decision,
-            true,
-            false,
-            &["observe", "block", "ask"][..],
-            &["report", "block"][..],
+            (
+                GateKind::Decision,
+                true,
+                false,
+                &["observe", "block", "ask"][..],
+                &["report", "block"][..],
+            ),
         ),
         (
             "tool.before",
-            GateKind::Mutation(MutationSlot::PreToolInput),
-            true,
-            true,
-            &["observe", "block", "ask", "replace_input"][..],
-            &["report", "block"][..],
+            (
+                GateKind::Mutation(MutationSlot::PreToolInput),
+                true,
+                true,
+                &["observe", "block", "ask", "replace_input"][..],
+                &["report", "block"][..],
+            ),
         ),
         (
             "tool.after",
-            GateKind::Mutation(MutationSlot::PostToolResult),
-            true,
-            true,
-            &["observe", "replace_result"][..],
-            &["report", "withhold_result"][..],
+            (
+                GateKind::Mutation(MutationSlot::PostToolResult),
+                true,
+                true,
+                &["observe", "replace_result"][..],
+                &["report", "withhold_result"][..],
+            ),
         ),
     ] {
         let gate = EventGate::for_event(event).unwrap();
@@ -224,29 +203,15 @@ fn lifecycle_events_enforce_session_identity_and_forbid_control_effects() {
     let protocol = Protocol::new().unwrap();
     for name in ["session.start", "session.end"] {
         let ev = session_event(name);
-        protocol.validate_event(&ev).unwrap();
-        let req = protocol
-            .bind_invocation(envelope(ev.clone(), json!(["observe"])))
-            .unwrap();
-        let hook = protocol
-            .bind_hook_invocation(envelope(ev.clone(), json!(["observe"])))
-            .unwrap();
-        assert_eq!(
-            req.as_value()["input_digest"],
-            hook.as_value()["input_digest"]
-        );
+        let req = bind_both(&protocol, &ev, json!(["observe"]));
 
         for effects in [
             json!([]),
             json!([{"type": "observe"}]),
             json!([{"type": "observe", "reason_code": "session_recorded"}]),
         ] {
-            let reply = response(&req.as_value()["input_digest"], effects);
-            let Reply::Invocation(outcome) = protocol.check_response(&req, &bytes(&reply)).unwrap()
-            else {
-                panic!("expected invocation outcome")
-            };
-            assert!(!outcome.requests_block());
+            let reply = invocation_reply(&req, effects);
+            assert!(!outcome(&protocol, &req, &reply).requests_block());
         }
 
         for disallowed in ["block", "replace_input", "replace_result", "ask"] {
@@ -270,48 +235,29 @@ fn lifecycle_events_enforce_session_identity_and_forbid_control_effects() {
             json!([{"type": "replace_result", "text": "forged"}]),
             json!([{"type": "observe", "text": "hidden"}]),
         ] {
-            let reply = response(&req.as_value()["input_digest"], forged.clone());
+            let reply = invocation_reply(&req, forged.clone());
             assert!(
                 protocol.check_response(&req, &bytes(&reply)).is_err(),
                 "{name} response {forged}"
             );
         }
 
-        for invalid in [
-            {
-                let mut v = ev.clone();
-                v["session_id"] = Value::Null;
-                v
-            },
-            {
-                let mut v = ev.clone();
-                v["session_id"] = json!("");
-                v
-            },
-            {
-                let mut v = ev.clone();
-                v["turn_id"] = json!("turn-1");
-                v
-            },
-            {
-                let mut v = ev.clone();
-                v["input"] = json!({"text": "unexpected"});
-                v
-            },
-            {
-                let mut v = ev.clone();
-                v["tool"] = json!({
+        for (key, value) in [
+            ("session_id", Value::Null),
+            ("session_id", json!("")),
+            ("turn_id", json!("turn-1")),
+            ("input", json!({"text": "unexpected"})),
+            (
+                "tool",
+                json!({
                     "name": "bash", "native_name": "Bash", "call_id": null,
                     "input": {}, "result": null
-                });
-                v
-            },
-            {
-                let mut v = ev.clone();
-                v["unknown"] = json!(true);
-                v
-            },
+                }),
+            ),
+            ("unknown", json!(true)),
         ] {
+            let mut invalid = ev.clone();
+            invalid[key] = value;
             assert!(protocol.validate_event(&invalid).is_err(), "{invalid}");
             assert!(protocol
                 .bind_invocation(envelope(invalid, json!(["observe"])))
@@ -324,17 +270,7 @@ fn lifecycle_events_enforce_session_identity_and_forbid_control_effects() {
 fn turn_stop_decision_gate_binds_session_and_turn_and_rejects_mutations() {
     let protocol = Protocol::new().unwrap();
     let ev = turn_stop_event();
-    protocol.validate_event(&ev).unwrap();
-    let req = protocol
-        .bind_invocation(envelope(ev.clone(), json!(["observe", "block"])))
-        .unwrap();
-    let hook = protocol
-        .bind_hook_invocation(envelope(ev.clone(), json!(["observe", "block"])))
-        .unwrap();
-    assert_eq!(
-        req.as_value()["input_digest"],
-        hook.as_value()["input_digest"]
-    );
+    let req = bind_both(&protocol, &ev, json!(["observe", "block"]));
 
     for field in ["session_id", "turn_id"] {
         let mut tampered = req.as_value().clone();
@@ -345,22 +281,14 @@ fn turn_stop_decision_gate_binds_session_and_turn_and_rejects_mutations() {
         );
     }
 
-    let block_reply = response(
-        &req.as_value()["input_digest"],
+    let block_reply = invocation_reply(
+        &req,
         json!([{"type": "block", "reason_code": "incomplete_verification", "text": "Run tests before stopping"}]),
     );
-    let Reply::Invocation(outcome) = protocol.check_response(&req, &bytes(&block_reply)).unwrap()
-    else {
-        panic!("expected block outcome")
-    };
-    assert!(outcome.requests_block());
+    assert!(outcome(&protocol, &req, &block_reply).requests_block());
 
-    let allow_reply = response(&req.as_value()["input_digest"], json!([]));
-    let Reply::Invocation(outcome) = protocol.check_response(&req, &bytes(&allow_reply)).unwrap()
-    else {
-        panic!("expected neutral outcome")
-    };
-    assert!(!outcome.requests_block());
+    let allow_reply = invocation_reply(&req, json!([]));
+    assert!(!outcome(&protocol, &req, &allow_reply).requests_block());
 
     for disallowed in ["replace_input", "replace_result", "ask"] {
         assert!(protocol
@@ -371,40 +299,30 @@ fn turn_stop_decision_gate_binds_session_and_turn_and_rejects_mutations() {
         json!([{"type": "replace_input", "input": {}}]),
         json!([{"type": "replace_result", "text": "forged"}]),
     ] {
-        let reply = response(&req.as_value()["input_digest"], forged);
+        let reply = invocation_reply(&req, forged);
         assert!(protocol.check_response(&req, &bytes(&reply)).is_err());
     }
 
-    for invalid in [
-        {
-            let mut v = ev.clone();
-            v["session_id"] = Value::Null;
-            v
-        },
-        {
-            let mut v = ev.clone();
-            v.as_object_mut().unwrap().remove("turn_id");
-            v
-        },
-        {
-            let mut v = ev.clone();
-            v["turn_id"] = json!("");
-            v
-        },
-        {
-            let mut v = ev.clone();
-            v["input"] = json!({"text": "not-an-input-event"});
-            v
-        },
-        {
-            let mut v = ev;
-            v["tool"] = json!({
+    let mut missing_turn = ev.clone();
+    missing_turn.as_object_mut().unwrap().remove("turn_id");
+    assert!(
+        protocol.validate_event(&missing_turn).is_err(),
+        "{missing_turn}"
+    );
+    for (key, value) in [
+        ("session_id", Value::Null),
+        ("turn_id", json!("")),
+        ("input", json!({"text": "not-an-input-event"})),
+        (
+            "tool",
+            json!({
                 "name": "bash", "native_name": "Bash", "call_id": null,
                 "input": {}, "result": null
-            });
-            v
-        },
+            }),
+        ),
     ] {
+        let mut invalid = ev.clone();
+        invalid[key] = value;
         assert!(protocol.validate_event(&invalid).is_err(), "{invalid}");
     }
 }
@@ -412,11 +330,7 @@ fn turn_stop_decision_gate_binds_session_and_turn_and_rejects_mutations() {
 #[test]
 fn unimplemented_vocabulary_events_remain_describable_but_not_invocable() {
     let protocol = Protocol::new().unwrap();
-    let describe = protocol
-        .parse_request(&bytes(&json!({
-            "api_version": VERSION, "method": "describe", "request_id": "d-1"
-        })))
-        .unwrap();
+    let describe = describe(&protocol, "d-1");
     let reply = json!({
         "api_version": VERSION,
         "request_id": "d-1",
@@ -449,8 +363,7 @@ fn unimplemented_vocabulary_events_remain_describable_but_not_invocable() {
 #[test]
 fn model_api_families_are_canonical_on_both_sides_of_the_wire() {
     let protocol = Protocol::new().unwrap();
-    let vectors: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap();
+    let vectors = model_vectors();
     let mut event = vectors[0].clone();
     for (api, admitted) in [
         ("responses", true),
@@ -485,8 +398,7 @@ fn model_api_families_are_canonical_on_both_sides_of_the_wire() {
 #[test]
 fn only_pre_compaction_accepts_a_bounded_context() {
     let protocol = Protocol::new().unwrap();
-    let vectors: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap();
+    let vectors = model_vectors();
     let snapshot = json!({"scope":"selected","messages":[{"role":"user","content":"hello"}]});
     for mut event in vectors {
         event["compaction_context"] = snapshot.clone();
@@ -516,8 +428,7 @@ fn only_pre_compaction_accepts_a_bounded_context() {
 #[test]
 fn model_and_compaction_metadata_bind_identity_and_limit_authority() {
     let protocol = Protocol::new().unwrap();
-    let vectors: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap();
+    let vectors = model_vectors();
 
     for event in &vectors {
         protocol.validate_event(event).unwrap();
@@ -531,10 +442,7 @@ fn model_and_compaction_metadata_bind_identity_and_limit_authority() {
             .bind_invocation(envelope(event.clone(), effects))
             .unwrap();
         protocol.parse_request(&bytes(request.as_value())).unwrap();
-        let reply = response(
-            &request.as_value()["input_digest"],
-            json!([{"type":"block"}]),
-        );
+        let reply = invocation_reply(&request, json!([{"type":"block"}]));
         assert_eq!(
             protocol.check_response(&request, &bytes(&reply)).is_ok(),
             permits_block

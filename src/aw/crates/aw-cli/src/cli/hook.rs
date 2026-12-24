@@ -10,6 +10,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn close_operation(
+    instance_id: String,
+    event: &str,
+    normalized: &serde_json::Value,
+    missing_call: &'static str,
+) -> Result<Operation> {
+    let session_id = normalized["session_id"]
+        .as_str()
+        .ok_or("missing session")?
+        .into();
+    let operation = if event == "input.submit" {
+        Operation::CloseInputEvent {
+            instance_id,
+            session_id,
+            turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
+        }
+    } else {
+        Operation::CloseHookEvent {
+            instance_id,
+            event: event.into(),
+            session_id,
+            call_id: normalized["tool"]["call_id"]
+                .as_str()
+                .ok_or(missing_call)?
+                .into(),
+        }
+    };
+    Ok(operation)
+}
+
 // The outer command must not turn a delivery failure into a neutral reply.
 #[derive(Debug)]
 pub(super) struct DeliveryError(pub(super) aw_adapter::Error);
@@ -193,27 +223,12 @@ pub(super) fn invoke_bound(
     )?;
     let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
     if close {
-        let session_id = normalized["session_id"]
-            .as_str()
-            .ok_or("missing session")?
-            .into();
-        let operation = if event == "input.submit" {
-            Operation::CloseInputEvent {
-                instance_id: binding.binding.instance_id,
-                session_id,
-                turn_id: normalized["turn_id"].as_str().ok_or("missing turn")?.into(),
-            }
-        } else {
-            Operation::CloseHookEvent {
-                instance_id: binding.binding.instance_id,
-                event: event.into(),
-                session_id,
-                call_id: normalized["tool"]["call_id"]
-                    .as_str()
-                    .ok_or("missing call")?
-                    .into(),
-            }
-        };
+        let operation = close_operation(
+            binding.binding.instance_id,
+            event,
+            &normalized,
+            "missing call",
+        )?;
         client.call(operation, deadline)?;
         return Ok(Exit::Code(0));
     }

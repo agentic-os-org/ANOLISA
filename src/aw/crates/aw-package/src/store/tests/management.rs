@@ -1,14 +1,14 @@
 //! Local package plans and durable execution without Provider processes or remote resolution.
 
+use super::{snapshot, stage_tool};
 use crate::store::{
     database::{DatabasePaths, Inventory, InventorySource, RegistrationPointer},
     digest, plan,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
     fs,
-    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -34,15 +34,18 @@ impl Fixture {
 
     fn bundle(&self, id: &str, version: &str, name: &str, requires: &[(&str, &str)]) -> PathBuf {
         let bundle = self.directory.path().join(format!("bundle-{id}"));
-        let file = bundle.join("payload").join(name);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, format!("ordinary tool {id}\n")).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut description = stage_tool(
+            &bundle,
+            id,
+            version,
+            name,
+            format!("ordinary tool {id}\n").as_bytes(),
+        );
         let dependencies = requires
             .iter()
             .map(|(id, version)| json!({"package_id":id,"version":version}))
             .collect::<Vec<_>>();
-        let description = json!({"schema_version":1,"package_id":id,"version":version,"os":"linux","arch":std::env::consts::ARCH,"files":{name:{"sha256":digest(&file).unwrap(),"mode":493}},"dependencies":dependencies});
+        description["dependencies"] = Value::Array(dependencies);
         fs::write(
             bundle.join("package.json"),
             serde_json::to_vec_pretty(&description).unwrap(),
@@ -51,30 +54,23 @@ impl Fixture {
         bundle
     }
 
+    fn edit_database(&self, edit: impl FnOnce(&mut Value)) {
+        let path = self.paths.installed();
+        let mut database = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        edit(&mut database);
+        fs::write(path, serde_json::to_vec(&database).unwrap()).unwrap();
+    }
+
+    fn plan_install(&self, bundle: &Path) -> plan::PackagePlan {
+        plan::install(&self.paths, bundle, &self.prefix).unwrap()
+    }
+
     fn install(&self, bundle: &Path) {
-        let plan = plan::install(&self.paths, bundle, &self.prefix).unwrap();
+        let plan = self.plan_install(bundle);
         assert!(plan.ready(), "{:?}", plan.problems);
         let report = plan::execute(&self.paths, &plan, &AtomicBool::new(false)).unwrap();
         assert!(report.committed);
     }
-}
-
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Vec<u8>)> {
-    let mut result = BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        let metadata = fs::symlink_metadata(&path).unwrap();
-        let bytes = if metadata.is_file() {
-            fs::read(&path).unwrap()
-        } else {
-            Vec::new()
-        };
-        result.insert(path.clone(), (metadata.mode(), metadata.ino(), bytes));
-        if metadata.is_dir() {
-            result.extend(snapshot(&path));
-        }
-    }
-    result
 }
 
 #[test]
@@ -82,7 +78,7 @@ fn generic_install_plan_is_read_only_and_does_not_require_aw_core() {
     let fixture = Fixture::new();
     let bundle = fixture.bundle("example.base", "2.1.0", "bin/base", &[]);
     let before = snapshot(fixture.directory.path());
-    let plan = plan::install(&fixture.paths, &bundle, &fixture.prefix).unwrap();
+    let plan = fixture.plan_install(&bundle);
     assert!(plan.ready(), "{:?}", plan.problems);
     assert_eq!(plan.added[0].package_id, "example.base");
     assert_eq!(plan.files[0].path, "bin/base");
@@ -152,7 +148,7 @@ fn exact_dependencies_and_duplicate_packages_block_install_without_writes() {
         &[("example.base", "2.0.0")],
     );
     let before = snapshot(fixture.directory.path());
-    let missing = plan::install(&fixture.paths, &mant, &fixture.prefix).unwrap();
+    let missing = fixture.plan_install(&mant);
     assert!(missing
         .problems
         .iter()
@@ -161,13 +157,13 @@ fn exact_dependencies_and_duplicate_packages_block_install_without_writes() {
     assert_eq!(before, snapshot(fixture.directory.path()));
     fixture.install(&base);
     let before = snapshot(fixture.directory.path());
-    let mismatch = plan::install(&fixture.paths, &mant, &fixture.prefix).unwrap();
+    let mismatch = fixture.plan_install(&mant);
     assert!(mismatch
         .problems
         .iter()
         .any(|problem| problem.code == "dependency"));
     assert!(mismatch.dependencies[0].installation_id.is_some());
-    let duplicate = plan::install(&fixture.paths, &base, &fixture.prefix).unwrap();
+    let duplicate = fixture.plan_install(&base);
     assert!(duplicate
         .problems
         .iter()
@@ -182,7 +178,7 @@ fn existing_unknown_files_owned_paths_and_symlink_parents_are_never_replaced() {
     fixture.install(&base);
     let overlap = fixture.bundle("example.other", "1.0.0", "bin/base", &[]);
     let before = snapshot(fixture.directory.path());
-    let blocked = plan::install(&fixture.paths, &overlap, &fixture.prefix).unwrap();
+    let blocked = fixture.plan_install(&overlap);
     assert!(blocked
         .problems
         .iter()
@@ -190,7 +186,7 @@ fn existing_unknown_files_owned_paths_and_symlink_parents_are_never_replaced() {
     assert_eq!(before, snapshot(fixture.directory.path()));
     let tool = fixture.bundle("example.tool", "1.0.0", "bin/tool", &[]);
     fs::write(fixture.prefix.join("bin/tool"), b"mine").unwrap();
-    let blocked = plan::install(&fixture.paths, &tool, &fixture.prefix).unwrap();
+    let blocked = fixture.plan_install(&tool);
     assert!(blocked
         .problems
         .iter()
@@ -217,13 +213,13 @@ fn stale_database_or_changed_bundle_is_rejected_before_payload_publication() {
     let base = fixture.bundle("example.base", "2.1.0", "bin/base", &[]);
     fixture.install(&base);
     let mant = fixture.bundle("example.mant", "7.4.2", "bin/mant", &[]);
-    let stale = plan::install(&fixture.paths, &mant, &fixture.prefix).unwrap();
+    let stale = fixture.plan_install(&mant);
     let other = fixture.bundle("example.other", "1.0.0", "bin/other", &[]);
     fixture.install(&other);
     let error = plan::execute(&fixture.paths, &stale, &AtomicBool::new(false)).unwrap_err();
     assert!(error.error.to_string().contains("changed after planning"));
     assert!(!fixture.prefix.join("bin/mant").exists());
-    let stale = plan::install(&fixture.paths, &mant, &fixture.prefix).unwrap();
+    let stale = fixture.plan_install(&mant);
     fs::write(mant.join("payload/bin/mant"), b"changed source").unwrap();
     assert!(plan::execute(&fixture.paths, &stale, &AtomicBool::new(false)).is_err());
     assert!(!fixture.prefix.join("bin/mant").exists());
@@ -246,15 +242,10 @@ fn registered_reverse_dependencies_in_other_prefixes_prevent_removal() {
     let other = fixture.bundle("example.other", "1.0.0", "bin/other", &[]);
     let second = plan::install(&fixture.paths, &other, &other_prefix).unwrap();
     plan::execute(&fixture.paths, &second, &AtomicBool::new(false)).unwrap();
-    let mut database: Value =
-        serde_json::from_slice(&fs::read(fixture.paths.installed()).unwrap()).unwrap();
-    database["installations"][1]["packages"][0]["dependencies"] =
-        json!([{"installation_id":id,"package_id":"example.base","version":"2.1.0"}]);
-    fs::write(
-        fixture.paths.installed(),
-        serde_json::to_vec(&database).unwrap(),
-    )
-    .unwrap();
+    fixture.edit_database(|database| {
+        database["installations"][1]["packages"][0]["dependencies"] =
+            json!([{"installation_id":id,"package_id":"example.base","version":"2.1.0"}]);
+    });
     let before = snapshot(fixture.directory.path());
     let removal = plan::uninstall(&fixture.paths, &fixture.prefix, &[]).unwrap();
     assert!(removal.problems.iter().any(
@@ -282,7 +273,7 @@ fn malformed_or_competing_bundle_descriptions_and_unsafe_sources_are_rejected() 
 fn a_cancelled_plan_does_not_create_database_or_prefix() {
     let fixture = Fixture::new();
     let bundle = fixture.bundle("example.base", "2.1.0", "bin/base", &[]);
-    let plan = plan::install(&fixture.paths, &bundle, &fixture.prefix).unwrap();
+    let plan = fixture.plan_install(&bundle);
     let before = snapshot(fixture.directory.path());
     let error = plan::execute(&fixture.paths, &plan, &AtomicBool::new(true)).unwrap_err();
     assert!(matches!(error.error, crate::store::Error::Cancelled));
@@ -297,20 +288,15 @@ fn externally_managed_installations_reject_raw_install_and_uninstall() {
             let fixture = Fixture::new();
             let base = fixture.bundle("example.base", "2.1.0", "bin/base", &[]);
             fixture.install(&base);
-            let mut database: Value =
-                serde_json::from_slice(&fs::read(fixture.paths.installed()).unwrap()).unwrap();
-            database["installations"][0]["manager"] = json!(manager);
-            if empty {
-                database["installations"][0]["packages"] = json!([]);
-            }
-            fs::write(
-                fixture.paths.installed(),
-                serde_json::to_vec(&database).unwrap(),
-            )
-            .unwrap();
+            fixture.edit_database(|database| {
+                database["installations"][0]["manager"] = json!(manager);
+                if empty {
+                    database["installations"][0]["packages"] = json!([]);
+                }
+            });
             let extra = fixture.bundle("example.extra", "1.0.0", "bin/extra", &[]);
             let before = snapshot(fixture.directory.path());
-            let addition = plan::install(&fixture.paths, &extra, &fixture.prefix).unwrap();
+            let addition = fixture.plan_install(&extra);
             let removal = plan::uninstall(&fixture.paths, &fixture.prefix, &[]).unwrap();
             let recovery = keep_changed(&fixture, &[]);
             for plan in [&addition, &removal, &recovery] {
@@ -411,12 +397,7 @@ fn recovery_removes_verified_files_and_records_while_retaining_changed_and_unkno
         let inventory = Inventory::read(&fixture.paths, None).unwrap();
         assert!(inventory.installations[0].packages.is_empty());
         drop(inventory);
-        let reinstall = plan::install(
-            &fixture.paths,
-            &fixture.directory.path().join("bundle-example.base"),
-            &fixture.prefix,
-        )
-        .unwrap();
+        let reinstall = fixture.plan_install(&fixture.directory.path().join("bundle-example.base"));
         assert_eq!(reinstall.ready(), drift == "missing");
     }
 }
@@ -549,21 +530,16 @@ fn recovery_retains_runtime_lock_and_cross_prefix_dependency_protection() {
     let bundle = fixture.bundle("example.other", "1.0.0", "bin/other", &[]);
     let second = plan::install(&fixture.paths, &bundle, &other_prefix).unwrap();
     plan::execute(&fixture.paths, &second, &AtomicBool::new(false)).unwrap();
-    let mut database: Value =
-        serde_json::from_slice(&fs::read(fixture.paths.installed()).unwrap()).unwrap();
-    let other = database["installations"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|item| item["prefix"] == other_prefix.to_str().unwrap())
-        .unwrap();
-    other["packages"][0]["dependencies"] =
-        json!([{"installation_id":id,"package_id":"example.base","version":"1.0.0"}]);
-    fs::write(
-        fixture.paths.installed(),
-        serde_json::to_vec(&database).unwrap(),
-    )
-    .unwrap();
+    fixture.edit_database(|database| {
+        let other = database["installations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["prefix"] == other_prefix.to_str().unwrap())
+            .unwrap();
+        other["packages"][0]["dependencies"] =
+            json!([{"installation_id":id,"package_id":"example.base","version":"1.0.0"}]);
+    });
     let blocked = keep_changed(&fixture, &[]);
     assert!(blocked.problems.iter().any(
         |problem| problem.code == "required_by" && problem.path.as_ref() == Some(&other_prefix)

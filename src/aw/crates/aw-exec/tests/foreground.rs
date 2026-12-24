@@ -19,7 +19,7 @@ use std::{
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
     thread,
     time::{Duration, Instant},
@@ -227,30 +227,13 @@ fn inherited_streams_context_and_native_exit_status_are_preserved() {
 fn atomic_signal_is_forwarded_and_stubborn_group_has_a_bounded_grace() {
     for scenario in ["signal", "stubborn"] {
         let directory = Directory::new();
-        let output = execute(
-            &helper_command(&directory, scenario),
-            b"",
-            limits(0, 4096, 4096),
-        )
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let (result, elapsed) = run_grace_case(&directory, &helper_command(&directory, scenario));
         let expected = if scenario == "signal" {
             "code=None signal=Some(15)"
         } else {
             "code=None signal=Some(9)"
         };
-        assert_eq!(
-            fs::read_to_string(directory.0.join("result")).unwrap(),
-            expected
-        );
-        let elapsed: u128 = fs::read_to_string(directory.0.join("elapsed"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        assert_eq!(result, expected);
         assert!(elapsed < 4500);
         if scenario == "stubborn" {
             assert!(elapsed >= 2000, "termination grace ended early: {elapsed}");
@@ -394,6 +377,15 @@ struct Pty {
     slave: File,
 }
 impl Pty {
+    fn attributes(&self) -> libc::termios {
+        let mut attributes = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut attributes) },
+            0
+        );
+        attributes
+    }
+
     fn new() -> Self {
         let mut master = -1;
         let mut slave = -1;
@@ -447,11 +439,16 @@ impl Running {
         }
         Self(command.spawn().unwrap())
     }
-    fn wait(&mut self) -> ExitStatus {
+    fn assert_success(&mut self, directory: &Directory) {
         let deadline = Instant::now() + NORMAL_TIMEOUT + Duration::from_secs(2);
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
-                return status;
+                assert!(
+                    status.success(),
+                    "{}",
+                    fs::read_to_string(directory.0.join("helper.stderr")).unwrap()
+                );
+                return;
             }
             assert!(Instant::now() < deadline, "foreground helper did not exit");
             thread::sleep(Duration::from_millis(5));
@@ -472,27 +469,15 @@ fn terminal_foreground_is_transferred_for_input_and_restored_after_exit() {
     for scenario in ["tty", "tty-stubborn"] {
         let directory = Directory::new();
         let mut pty = Pty::new();
-        let mut before = unsafe { std::mem::zeroed::<libc::termios>() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), &mut before) },
-            0
-        );
+        let before = pty.attributes();
         let mut helper = Running::start(&directory, scenario, &pty, true);
         assert!(wait_until_exists(
             &directory.0.join("leader.pid"),
             Instant::now() + NORMAL_TIMEOUT
         ));
         pty.master.write_all(b"x\n").unwrap();
-        assert!(
-            helper.wait().success(),
-            "{}",
-            fs::read_to_string(directory.0.join("helper.stderr")).unwrap()
-        );
-        let mut after = unsafe { std::mem::zeroed::<libc::termios>() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(pty.slave.as_raw_fd(), &mut after) },
-            0
-        );
+        helper.assert_success(&directory);
+        let after = pty.attributes();
         assert_eq!(
             before.c_lflag, after.c_lflag,
             "{scenario}: terminal local modes leaked"
@@ -526,11 +511,7 @@ fn background_caller_does_not_take_another_groups_terminal() {
     let directory = Directory::new();
     let pty = Pty::new();
     let mut helper = Running::start(&directory, "background", &pty, true);
-    assert!(
-        helper.wait().success(),
-        "{}",
-        fs::read_to_string(directory.0.join("helper.stderr")).unwrap()
-    );
+    helper.assert_success(&directory);
     let terminal = fs::read_to_string(directory.0.join("terminal")).unwrap();
     let groups: Vec<_> = terminal.split_whitespace().collect();
     assert_ne!(groups[0], groups[1]);
@@ -552,7 +533,7 @@ fn terminal_transfer_error_still_cleans_the_spawned_child() {
     let directory = Directory::new();
     let pty = Pty::new();
     let mut helper = Running::start(&directory, "signal", &pty, false);
-    assert!(helper.wait().success());
+    helper.assert_success(&directory);
     assert!(fs::read_to_string(directory.0.join("result"))
         .unwrap()
         .contains("terminal transfer"));

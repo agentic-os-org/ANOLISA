@@ -57,7 +57,7 @@ fn settings<'a>(
     }
 }
 
-fn configure(root: &std::path::Path, policy: Policy<'_>) {
+fn stage_manifests(root: &std::path::Path) {
     let prefix = root.join("prefix");
     for (name, source) in [("sec-core", "agent-sec-core"), ("tokenless", "tokenless")] {
         let dest = prefix.join("share/aw/providers").join(name);
@@ -71,16 +71,13 @@ fn configure(root: &std::path::Path, policy: Policy<'_>) {
         )
         .unwrap();
     }
-    let config = root.join("aw.yaml");
-    let state = root.join("state");
-    aw_package::configure_short(&settings(&prefix, &config, &state, policy)).unwrap();
 }
 
-fn try_configure(root: &std::path::Path, policy: Policy<'_>) -> bool {
+fn configure(root: &std::path::Path, policy: Policy<'_>) -> aw_package::Result<()> {
     let prefix = root.join("prefix");
     let config = root.join("aw.yaml");
     let state = root.join("state");
-    aw_package::configure_short(&settings(&prefix, &config, &state, policy)).is_ok()
+    aw_package::configure_short(&settings(&prefix, &config, &state, policy))
 }
 
 fn private_root() -> tempfile::TempDir {
@@ -103,7 +100,8 @@ fn short_init_writes_provider_selections_and_a_validated_binding() {
         })),
         variables: BTreeMap::new(),
     };
-    configure(root.path(), policy);
+    stage_manifests(root.path());
+    configure(root.path(), policy).unwrap();
     let bytes = fs::read(root.path().join("aw.yaml")).unwrap();
     assert_eq!(
         bytes,
@@ -163,19 +161,20 @@ fn short_init_reads_namespaced_provider_data() {
         ),
         variables: BTreeMap::from([("CAPABILITIES_DIR".into(), data.display().to_string())]),
     };
-    assert!(try_configure(root.path(), policy));
+    configure(root.path(), policy).unwrap();
 }
 
 #[test]
 fn short_init_rejects_an_unlabeled_template_without_writing_files() {
     let root = private_root();
-    assert!(!try_configure(
+    assert!(configure(
         root.path(),
         Policy::Template {
             definition: template(json!({})),
             variables: BTreeMap::new(),
         }
-    ));
+    )
+    .is_err());
     assert!(!root.path().join("aw.yaml").exists());
     assert!(!root.path().join("aw.deployment.json").exists());
 }
@@ -183,14 +182,15 @@ fn short_init_rejects_an_unlabeled_template_without_writing_files() {
 #[test]
 fn short_init_compiles_the_same_local_command_contract() {
     let root = private_root();
-    assert!(try_configure(
+    configure(
         root.path(),
         Policy::Command {
             argv: &["/bin/true".into()],
             effect: "block",
             reason_code: "test",
-        }
-    ));
+        },
+    )
+    .unwrap();
     let bytes = fs::read(root.path().join("aw.yaml")).unwrap();
     let binding_bytes = fs::read(root.path().join("aw.deployment.json")).unwrap();
     let expanded = ShortPolicy::parse(&bytes)
@@ -205,7 +205,8 @@ fn short_init_compiles_the_same_local_command_contract() {
 #[test]
 fn short_init_can_create_an_empty_policy_without_providers() {
     let root = private_root();
-    configure(root.path(), Policy::None);
+    stage_manifests(root.path());
+    configure(root.path(), Policy::None).unwrap();
     assert_eq!(
         fs::read(root.path().join("aw.yaml")).unwrap(),
         b"apiVersion: aw/v1alpha2\nproviders: {}\n"
