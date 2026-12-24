@@ -503,3 +503,23 @@ fn budget_limits_match_the_hosts_integral_u32_domain() {
         }
     }
 }
+
+#[test]
+fn only_structured_providers_can_receive_process_identity() {
+    let validator = Validator::new().unwrap();
+    let mut doc = document();
+    let check = &mut doc["spec"]["providers"]["check"];
+    check["include_process_identity"] = json!(true);
+    for protocol in ["aw-hook/v1alpha1", "native-hook/v1alpha1"] {
+        let mut candidate = doc.clone();
+        let provider = &mut candidate["spec"]["providers"]["check"];
+        provider["protocol"] = json!(protocol);
+        if protocol == "native-hook/v1alpha1" {
+            provider["config"] = json!({});
+        }
+        assert!(matches!(
+            validator.parse(&serde_json::to_vec(&candidate).unwrap()),
+            Err(aw_config::Error::Invariant { path, .. }) if path.ends_with("/include_process_identity")
+        ));
+    }
+}

@@ -295,7 +295,7 @@ impl Runtime {
             None
         };
         let execution = self.event_execution(instance, &instance_id, &value, peer)?;
-        let provider_identity = self.provider_identity(&instance_id, &instances)?;
+        let (provider_identity, root_process) = self.provider_identity(&instance_id, &instances)?;
         let lifecycle = value["name"]
             .as_str()
             .is_some_and(aw_adapter::callback::uses_receipt);
@@ -420,7 +420,9 @@ impl Runtime {
             });
             match event {
                 Ok(event) => {
+                    let process = || root_process.as_ref()?.provider_reference();
                     let event = event
+                        .with_process_identity(&process)
                         .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))
                         .with_obligation_audit(&obligation_audit);
                     let seed = runtime.contexts.seed(json!({

@@ -510,6 +510,7 @@
           "type": "object"
         },
         "include_compaction_context": { "const": true },
+        "include_process_identity": { "const": true },
         "view": {
           "type": "object",
           "additionalProperties": false,

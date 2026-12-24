@@ -230,6 +230,9 @@ def invoke(socket, identity, directory, multiple_peers, ready=lambda _: None):
         }
         rejection(socket, identity, "sdk_input_invalid", "sdk_callback", **forged)
         forged["native_input"].pop("identity")
+        forged["native_input"]["managed_target"] = {"kind": "linux_process", "reference": {"pid": 1}}
+        rejection(socket, identity, "sdk_input_invalid", "sdk_callback", **forged)
+        forged["native_input"].pop("managed_target")
         forged["native_input"]["instance_id"] = instance
         rejection(socket, identity, "sdk_input_invalid", "sdk_callback", **forged)
         assert call(socket, identity, "sdk_callback", **callback(directory, scope)) == FIXTURE["neutral_callback"]
@@ -293,7 +296,18 @@ def check_calls(directory, selected, instance, count, revision):
         assert configuration == {"config_revision": revision, "deployment_id": None,
                                  "provenance": "platform_confirmed"}
         assert agent["target"] == "app" and agent["provenance"] == "peer_verified"
-        assert agent["managed_target"] is None
+        if selected == "provider-b":
+            assert agent["managed_target"] == {
+                "kind": "linux_process", "provenance": "peer_verified",
+                "reference": {
+                    "pid": os.getpid(),
+                    "start_ticks": int(registration(directory)["key"]["owner"]["start_ticks"]),
+                    "pid_namespace": os.readlink("/proc/self/ns/pid"),
+                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                },
+            }
+        else:
+            assert agent["managed_target"] is None
         assert session["native_session_id"] == "shared-session" and session["provenance"] == "application_reported"
         assert session["instance_id"] == agent["instance_id"]
         assert invocation["call_id"] == "same-call" and invocation["tool_name"] == "bash"
@@ -319,6 +333,9 @@ def run(binary):
     with tempfile.TemporaryDirectory(prefix="aw-trusted-identity-") as temporary:
         directory = Path(temporary)
         config = document(directory)
+        providers = config["spec"]["providers"]
+        providers["provider-a"]["config"]["include_process_identity"] = True
+        providers["provider-b"]["include_process_identity"] = True
         step = config["spec"]["events"]["tool.before"]["steps"][0]
         for provider, count in (("provider-a", 2), ("provider-b", 1), ("legacy-reply", 0), ("legacy-exit", 0)):
             step["provider"] = provider

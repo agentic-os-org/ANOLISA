@@ -50,7 +50,12 @@ fn start_time_and_namespace_changes_invalidate_process_association() {
         process.check().unwrap();
         process.corroborate(std::process::id()).unwrap();
         let start = process.start.clone();
+        assert_eq!(
+            process.provider_reference().unwrap().pid,
+            std::process::id()
+        );
         process.start.push('0');
+        assert!(process.provider_reference().is_none());
         assert!(process.check().is_err());
         process.start = start;
         let namespace = process.namespace.clone();
@@ -83,6 +88,8 @@ fn cloned_watches_check_concurrently_and_fallback_observes_exit() {
     child.0.wait().unwrap();
     assert!(watched.check().is_err());
     assert!(fallback.check().is_err());
+    assert!(watched.provider_reference().is_none());
+    assert!(fallback.provider_reference().is_none());
     use std::os::fd::AsRawFd;
     let exit = watched.exit_notification().unwrap();
     let mut poll = libc::pollfd {
@@ -132,5 +139,7 @@ fn retained_descriptors_do_not_hide_procfs_access_revocation() {
     output.read_line(&mut line).unwrap();
     assert_eq!(line, "changed\n");
     assert!(fallback.check().is_err());
+    assert!(watched.provider_reference().is_none());
+    assert!(fallback.provider_reference().is_none());
     assert!(watched.check().is_err());
 }

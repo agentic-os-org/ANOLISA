@@ -133,6 +133,10 @@ Pass `--prefix` with the Provider installation prefix and supply backend paths, 
 4. Confirm that validation prints `configuration valid` and verify the rule with a real tool call.
 5. To roll back, exit the Agent, stop the service, restore `$AW_HOME/aw.yaml.bak` over `$AW_HOME/aw.yaml`, and relaunch.
 
+### Share the Agent process identity
+
+For a trusted Provider that supports [root process identity](../../../developer-guide/en/aw/providers/protocol.md#root-process-identity), set `include_process_identity: true` under `spec.providers.<name>` in the full configuration. The Provider can then receive the verified root PID, start time, PID namespace and boot ID. Remove this setting to stop sharing the reference.
+
 ## Select tools for a Hook step
 
 Add `match` to a step in `tool.before.steps` or `tool.after.steps` to narrow which tools run that step. For example, to target Shell tools across both Qoder and OpenClaw:

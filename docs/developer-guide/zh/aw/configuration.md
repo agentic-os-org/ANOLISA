@@ -95,6 +95,7 @@ hooks:
 | `providers.<id>.timeout_ms` | 单次调用正整数上限（受事件剩余预算共同约束） |
 | `providers.<id>.max_output_bytes` | stdout 正整数上限 |
 | `providers.<id>.config` | 结构化 Provider 必填私有 JSON 对象；原生 Hook 必填 `{}`；布尔 Hook 省略或 `{}` |
+| `providers.<id>.include_process_identity` | 设为 `true` 向该结构化 Provider 共享已核验的[根进程身份](providers/protocol.md#根进程身份)。省略时关闭。 |
 | `events.<name>.enabled` | 已声明事件必填布尔值（省略即关闭） |
 | `events.<name>.required` | 默认为 `false`。已关闭的事件不能设为必需。AW 按目标检查适用的已启用事件。该字段为 `true` 或任一适用步骤声明了 `assurance: enforce` 时，该事件为必需。 |
 | `events.<name>.budget_ms` | 可选正整数，覆盖默认事件预算 |
