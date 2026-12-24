@@ -127,6 +127,17 @@ subprocess.run(
 )
 ```
 
+If all applicable events are optional and all steps use `best_effort`,
+the registered worker can continue when Service fails. A failed tool
+registration or cleanup leaves the native result available. AW skips the
+remaining tool checks for that reply. A later reply can use AW again if
+the same Service recovers. Private execution still requires its lease.
+
+To add required checks, release the optional instance and prepare a new
+one. An idle update that adds required checks fails with
+`native_fallback_policy_conflict`. If Service has exited, release removes
+the local binding files and reports that Service could not confirm cleanup.
+
 ## Check user input before a reply
 
 Enable `input.submit` in the

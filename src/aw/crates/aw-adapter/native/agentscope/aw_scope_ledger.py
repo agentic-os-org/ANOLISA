@@ -110,7 +110,8 @@ async def _ensure_task_scope(config: dict[str, Any]) -> "AwTaskScope":
     global _task_scope, _task_scope_pid, _task_scope_lock, _task_scope_lock_pid, _atexit_registered
     scope = turn_scope.get()
     if scope is not None:
-        scope._check()
+        if not (scope.failed and scope.native_fallback):
+            scope._check()
         return scope
     scope = _active_scope()
     if scope is not None:
@@ -241,6 +242,11 @@ class AwTaskScope:
         # next sequence, so concurrent register/finish subprocesses must not
         # reorder or interleave their sequence bookkeeping.
         self.lock = asyncio.Lock()
+
+    @property
+    def native_fallback(self) -> bool:
+        # Private execution always requires an acquired and revocable lease.
+        return self.execution is None and self.config.get("native_fallback") is True
 
     def _check(self) -> None:
         if self.handle is None or self.closed or self.failed or self.pid != os.getpid():

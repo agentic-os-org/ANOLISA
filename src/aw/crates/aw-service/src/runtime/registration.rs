@@ -365,6 +365,14 @@ impl Runtime {
                 return Err(rejected("source_profile_binding_mismatch"));
             }
             super::sdk::validate_availability(&document, &target, sdk)?;
+            // Only an admitted, entirely best-effort policy can outlive Service.
+            // Pin this decision across updates: callbacks cannot query a dead generation.
+            let native_fallback = sdk.is_none()
+                && matches!(capabilities.adapter.as_str(), "agentscope" | "qoder")
+                && aw_core::descriptor::availability(
+                    &aw_config::requirements::project(&document, &target)?,
+                    true,
+                ) == aw_contracts::deployment::Availability::NativeFallback;
             // Use the ordinary factory's route projection, including native input,
             // Skill and result handling constraints; no restricted reload profile.
             let (routes, tool_sources) = if native {
@@ -481,6 +489,7 @@ impl Runtime {
                 &record.id,
                 json!({"process":process.metadata(),"request_id":handle.key.request_id}),
             )?;
+            owner.native_fallback = native_fallback;
             owner.tool_sources = tool_sources;
             owner.acknowledge_by = Some(Instant::now() + CONFIRMATION_WINDOW);
             *record
@@ -490,7 +499,8 @@ impl Runtime {
                 "state":"pending_ready", "handle":handle, "routes":routes,
                 "policy_revision":instance.host.revision(),
                 "confirmation_timeout_ms":CONFIRMATION_WINDOW.as_millis() as u64,
-                "sdk_protocol":sdk.map(|_| crate::SDK_VERSION), "availability":sdk
+                "sdk_protocol":sdk.map(|_| crate::SDK_VERSION), "availability":sdk,
+                "native_fallback":native_fallback
             });
             Ok(())
         })();

@@ -23,6 +23,8 @@ use std::{
 pub(super) struct Registration {
     handle: RegistrationHandle,
     policy_revision: String,
+    #[serde(default)]
+    pub(super) native_fallback: bool,
 }
 
 struct Files {
@@ -56,7 +58,7 @@ pub(super) fn prepare(args: &Arguments) -> Result<Exit> {
 
 pub(super) fn prepare_with(
     args: &Arguments,
-    command_override: Option<CommandSpec>,
+    command_override: Option<(CommandSpec, &[u8])>,
     publish: &mut dyn FnMut(&serde_json::Value) -> Result<()>,
 ) -> Result<Exit> {
     args.check(
@@ -116,8 +118,12 @@ pub(super) fn prepare_with(
         environment: environment.clone(),
     };
     if name == "qoder" {
-        command = command_override
+        let (native, expected) = command_override
             .ok_or("Qoder preparation requires its installed native startup Hook")?;
+        if bytes != expected {
+            return Err("Qoder startup configuration changed during preparation".into());
+        }
+        command = native;
     } else if command_override.is_some() {
         return Err("native command override is Qoder-only".into());
     }
@@ -233,6 +239,7 @@ pub(super) fn prepare_with(
     };
     let snapshot = client.call(Operation::Registration { command }, deadline)?;
     let registration = Registration {
+        native_fallback: snapshot["native_fallback"] == true,
         handle: serde_json::from_value(snapshot["handle"].clone())?,
         policy_revision: snapshot["policy_revision"]
             .as_str()
@@ -392,14 +399,29 @@ pub(super) fn release(args: &Arguments) -> Result<Exit> {
         .ok_or("not an application-owned binding")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let client = Client::from_identity(&root.socket, root.binding.identity.clone());
-    client.call(
+    if let Err(error) = client.call(
         Operation::Registration {
             command: RegistrationCommand::Release {
                 handle: registration.handle.clone(),
             },
         },
         deadline,
-    )?;
+    ) {
+        // The original generation cannot acknowledge release after a crash.
+        // Do not discard live assets on a timeout or a rejected owner check.
+        let gone = match &error {
+            aw_service::Error::Io(io) => matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ),
+            aw_service::Error::Rejected(code) => code == "stale_service",
+            _ => false,
+        };
+        if !registration.native_fallback || !gone {
+            return Err(error.into());
+        }
+        eprintln!("AW optional service unavailable. Removing local assets only.");
+    }
     fs::remove_dir_all(directory)?;
     Ok(Exit::Code(0))
 }

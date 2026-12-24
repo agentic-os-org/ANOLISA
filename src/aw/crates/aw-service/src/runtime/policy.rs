@@ -576,13 +576,20 @@ impl Runtime {
         validator
             .parse(&baseline)?
             .validate_policy_update(&candidate)?;
-        let sdk = self
+        let (sdk, fallback) = self
             .owners
             .lock()
             .map_err(|_| rejected("state_poisoned"))?
             .get(id)
-            .and_then(|owner| owner.sdk);
+            .map_or((None, false), |owner| (owner.sdk, owner.native_fallback));
         super::sdk::validate_availability(&candidate, &target, sdk)?;
+        if fallback
+            && aw_config::requirements::project(&candidate, &target)?
+                .iter()
+                .any(|event| !event.best_effort_only())
+        {
+            return Err(rejected("native_fallback_policy_conflict"));
+        }
         if resident {
             let routes =
                 aw_adapter::reload::resident_candidate_routes(&candidate, &target, &capabilities)

@@ -99,6 +99,13 @@ subprocess.run(
 )
 ```
 
+如果所有适用事件均为可选，且所有步骤都使用 `best_effort`，已注册的 worker 在 Service 失联后可继续运行。
+工具登记或收尾失败时，原生结果仍可用。AW 跳过本轮回复的后续工具检查。
+同一 Service 恢复后，下一轮回复可重新使用 AW。私有执行仍需有效租约。
+
+如需添加强制检查，先释放可选实例，再准备新实例。直接热更新会返回 `native_fallback_policy_conflict`。
+如果 Service 已退出，释放命令会移除本地绑定文件，并提示 Service 未确认清理。
+
 ## 在回复前检查用户输入
 
 启用 [生命周期配置](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)

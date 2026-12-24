@@ -112,6 +112,11 @@ qoder -p 'Review this harmless prompt.'
 
    原生 `SessionStart` 回调为每个进程独立准备并确认绑定（多 Qoder 进程可共享目录）。启动绑定缺失或过期会阻断输入与工具前回调。
 
+   如果所有适用事件均为可选，且所有步骤都使用 `best_effort`，准备期间版本探测超时或 Service 连接失败时，
+   已核验的会话继续按原生方式运行。重新启动 Qoder 可再次接入 AW。
+   注册成功后，AW 回调故障时 Qoder 继续执行原生权限检查并交付原生结果。
+   如需添加强制检查，启动新实例。直接热更新会返回 `native_fallback_policy_conflict`。
+
 2. 实例空闲时，编辑允许更新的策略字段并执行：
 
 ```bash
