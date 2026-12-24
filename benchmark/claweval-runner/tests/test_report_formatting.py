@@ -462,6 +462,26 @@ def test_load_reports_isolates_unreadable_json(
     assert "good.json" not in warning
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"trace_file":"ok.jsonl","trace_file":"other.jsonl"}',
+        '{"trace_file":"bad.jsonl","failure_classification":'
+        '{"category":"other","category":"tool_error"}}',
+    ],
+)
+def test_ambiguous_trial_does_not_override_evidence(
+    entrypoint: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], payload: str
+) -> None:
+    valid = {"trace_file": "ok.jsonl", "status": "succ"}
+    (tmp_path / "ok.json").write_text(json.dumps(valid), encoding="utf-8")
+    (tmp_path / "broken.json").write_text(payload, encoding="utf-8")
+
+    assert entrypoint.load_reports(str(tmp_path)) == {"ok.jsonl": valid}
+    warning = capsys.readouterr().err
+    assert "broken.json" in warning and "duplicate field" in warning
+
+
 def test_load_reports_skips_non_object_json(
     entrypoint: ModuleType, tmp_path: Path
 ) -> None:
