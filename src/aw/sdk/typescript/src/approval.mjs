@@ -5,6 +5,51 @@ import { AwError, rpc, parseExactJson } from "./transport.mjs";
 
 const version = "aw-approval/v1alpha1";
 const invalid = () => new AwError("invalid_acp_permission");
+const isPlainObject = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** Serialize JSON with lexically sorted own keys at every depth without PropertyList pruning. */
+function formatSortedJson(value, depth = 0, seen = new Set()) {
+  if (value !== null && typeof value === "object" && typeof value.toJSON === "function") {
+    value = value.toJSON();
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof Boolean
+  ) {
+    return JSON.stringify(value);
+  }
+  if (seen.has(value)) {
+    throw new TypeError("Converting circular structure to JSON");
+  }
+  seen.add(value);
+  try {
+    const pad = "  ".repeat(depth);
+    const childPad = "  ".repeat(depth + 1);
+    if (Array.isArray(value)) {
+      if (!value.length) return "[]";
+      const items = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const encoded = formatSortedJson(value[i], depth + 1, seen);
+        items.push(childPad + (encoded === undefined ? "null" : encoded));
+      }
+      return `[\n${items.join(",\n")}\n${pad}]`;
+    }
+    const entries = [];
+    for (const key of Object.keys(value).sort()) {
+      const encoded = formatSortedJson(value[key], depth + 1, seen);
+      if (encoded !== undefined) {
+        entries.push(`${childPad}${JSON.stringify(key)}: ${encoded}`);
+      }
+    }
+    return entries.length ? `{\n${entries.join(",\n")}\n${pad}}` : "{}";
+  } finally {
+    seen.delete(value);
+  }
+}
 
 export { parseExactJson as parseApprovalInput } from "./transport.mjs";
 
@@ -34,16 +79,9 @@ export function toAcpPermissionRequest(request) {
   ]) {
     if (Object.hasOwn(source, key)) scope[key] = source[key];
   }
-  // A JSON property list also orders numeric-looking permission categories lexically.
-  const displayKeys = [
-    ...new Set([
-      ...Object.keys(scope),
-      ...Object.keys(scope.requestedPermissions ?? {}),
-    ]),
-  ].sort();
   const text =
     "Approval scope\n" +
-    JSON.stringify(scope, displayKeys, 2) +
+    formatSortedJson(scope) +
     "\n\nTool input (JSON)\n" +
     call.rawInputJson;
   const rawInput = parseExactJson(call.rawInputJson);
@@ -74,7 +112,10 @@ export class SingleUseAcpOptions {
       choices = new Map();
     for (const option of options) {
       if (
-        !option ||
+        !isPlainObject(option) ||
+        !Object.hasOwn(option, "optionId") ||
+        !Object.hasOwn(option, "name") ||
+        !Object.hasOwn(option, "kind") ||
         typeof option.optionId !== "string" ||
         typeof option.name !== "string" ||
         seen.has(option.optionId)
@@ -117,21 +158,22 @@ export function resolveAcpPermissionResponse(
   )
     throw invalid();
   const options = SingleUseAcpOptions.fromNative(offeredOptions);
-  const body = response.outcome;
   if (
-    !body ||
-    typeof body !== "object" ||
-    Array.isArray(body) ||
+    !Object.hasOwn(response, "outcome") ||
     Object.keys(response).some((k) => !["outcome", "_meta"].includes(k))
   )
     throw invalid();
+  const body = response.outcome;
+  if (!isPlainObject(body)) throw invalid();
   for (const decision of ["cancelled", "allow_once", "reject_once"]) {
     const expected = options.response(decision).outcome;
     if (
       Object.keys(body).every(
         (k) => k === "_meta" || Object.hasOwn(expected, k),
       ) &&
-      Object.entries(expected).every(([k, v]) => body[k] === v)
+      Object.entries(expected).every(
+        ([k, v]) => Object.hasOwn(body, k) && body[k] === v,
+      )
     )
       return { version, requestId, decision };
   }
