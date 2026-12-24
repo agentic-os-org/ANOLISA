@@ -458,6 +458,11 @@ A score without a reason keeps its full numeric value. For example,
 grading and preserves the previous grade. Finite numeric strings and
 genuine zero scores remain valid.
 
+Use the top-level `score` for the overall verdict. A nested rubric score
+cannot stand in for a missing or invalid overall score. Literal braces
+in the judge's explanation, such as `{name}`, stay in the call log and
+no longer cause retries.
+
 If a judge uses a completion marked `length` or `content_filter`, grading
 fails even when the partial reply contains a parseable score. The previous
 trace stays intact. A completed retry within the same evaluation can still
