@@ -523,20 +523,41 @@ def _configure_arm_plugins(config: dict[str, object], *, tokenless: bool, headro
         plugins["slots"] = slots
 
 
+_MAX_AGENT_ID_BYTES = 255
+
+
+def _has_control_char(value: str) -> bool:
+    """Return True when *value* contains an ASCII control character."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_agent_id(agent_id: object) -> None:
+    if not isinstance(agent_id, str):
+        raise RuntimeError(f"Invalid OpenClaw sandbox agent_id: {agent_id!r}")
+    if (
+        not agent_id.strip()
+        or agent_id.strip() != agent_id
+        or any(ch.isspace() or ch in ":/\\" for ch in agent_id)
+        or _has_control_char(agent_id)
+        or len(agent_id.encode("utf-8")) > _MAX_AGENT_ID_BYTES
+    ):
+        raise RuntimeError(f"Invalid OpenClaw sandbox agent_id: {agent_id!r}")
+
+
+def _validate_image_name(image_name: object) -> None:
+    if not isinstance(image_name, str):
+        raise RuntimeError(f"Invalid OpenClaw sandbox image_name: {image_name!r}")
+    if (
+        not image_name.strip()
+        or any(ch.isspace() for ch in image_name)
+        or _has_control_char(image_name)
+    ):
+        raise RuntimeError(f"Invalid OpenClaw sandbox image_name: {image_name!r}")
+
+
 def _validate_sandbox_spec(spec: OpenClawSandboxSpec) -> None:
-    if (
-        not isinstance(spec.agent_id, str)
-        or not spec.agent_id.strip()
-        or spec.agent_id.strip() != spec.agent_id
-        or any(ch.isspace() or ch in ":\x00" for ch in spec.agent_id)
-    ):
-        raise RuntimeError(f"Invalid OpenClaw sandbox agent_id: {spec.agent_id!r}")
-    if (
-        not isinstance(spec.image_name, str)
-        or not spec.image_name.strip()
-        or any(ch in "\r\n\x00" for ch in spec.image_name)
-    ):
-        raise RuntimeError(f"Invalid OpenClaw sandbox image_name: {spec.image_name!r}")
+    _validate_agent_id(spec.agent_id)
+    _validate_image_name(spec.image_name)
     if not _safe_is_dir(spec.testbed_dir):
         raise RuntimeError(f"OpenClaw testbed bind source does not exist: {spec.testbed_dir}")
 
