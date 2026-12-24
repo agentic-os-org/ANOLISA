@@ -508,3 +508,179 @@ def test_duplicate_fields_cannot_hide_token_mismatches(
     assert not result["has_usage_evidence"]
     assert (result["assistants"], result["input"], result["output"]) == (1, 3, 2)
     assert f"{path}:1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("records", "expected_evidence", "expected_counts"),
+    [
+        # Matching trace_id across header, message, and trace_end stays valid.
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "A"},
+                {
+                    "type": "trace_end",
+                    "trace_id": "A",
+                    "model_input_tokens": 3,
+                    "model_output_tokens": 2,
+                    "total_tokens": 5,
+                },
+            ],
+            True,
+            (1, 3, 2),
+        ),
+        # Legacy records without trace_id (or partial omission) remain valid.
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                _record("trace_totals"),
+            ],
+            True,
+            (1, 3, 2),
+        ),
+        # Header and message from different traces (#15922).
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        # Conflicting trace_id on trace_end or intermediate non-message event.
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {"type": "tool_call", "trace_id": "B"},
+                {**_record("trace_totals"), "trace_id": "A"},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "A"},
+                {
+                    "type": "trace_end",
+                    "trace_id": "B",
+                    "model_input_tokens": 3,
+                    "model_output_tokens": 2,
+                    "total_tokens": 5,
+                },
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        # Distinct types that compare equal in Python (1 vs True) or None vs str.
+        (
+            [
+                {"type": "trace_start", "trace_id": 1},
+                {**_record("trace_totals"), "trace_id": True},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        (
+            [
+                {"type": "trace_start", "trace_id": None},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        # Header omits trace_id; two later records disagree.
+        (
+            [
+                {"type": "trace_start"},
+                {**_record("trace_totals"), "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+            False,
+            (2, 6, 4),
+        ),
+    ],
+)
+def test_trace_totals_rejects_conflicting_trace_ids_without_dropping_counts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    records: list[dict[str, Any]],
+    expected_evidence: bool,
+    expected_counts: tuple[int, int, int],
+) -> None:
+    path = tmp_path / "spliced.jsonl"
+    path.write_text("\n".join(map(json.dumps, records)) + "\n", encoding="utf-8")
+    result = MODULE.trace_totals(path)
+    assert result["has_usage_evidence"] is expected_evidence
+    assert (result["assistants"], result["input"], result["output"]) == expected_counts
+    stderr = capsys.readouterr().err
+    if expected_evidence:
+        assert stderr == ""
+    else:
+        assert f"{path}: conflicting trace_id" in stderr
+
+
+def test_cli_marks_spliced_trace_pair_as_insufficient_evidence(tmp_path: Path) -> None:
+    run = tmp_path / "run-one"
+    sessions = run / "sessions"
+    sessions.mkdir(parents=True)
+
+    session_turn = {
+        "message": {
+            "role": "assistant",
+            "usage": {"input": 3, "output": 2, "totalTokens": 5},
+        }
+    }
+    for stem, trace_records in (
+        (
+            "a-spliced",
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+        ),
+        (
+            "b-clean",
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "A"},
+            ],
+        ),
+    ):
+        (sessions / f"{stem}.session.jsonl").write_text(
+            json.dumps(session_turn) + "\n", encoding="utf-8"
+        )
+        (run / f"{stem}.jsonl").write_text(
+            "\n".join(map(json.dumps, trace_records)) + "\n", encoding="utf-8"
+        )
+
+    output = tmp_path / "audit.csv"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(tmp_path),
+            "--detail",
+            "--csv",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "  total_pairs: 2\n" in result.stdout
+    assert "  matched: 1\n" in result.stdout
+    assert "  insufficient_evidence: 1\n" in result.stdout
+    with output.open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    assert [
+        (row["trial"], row["status"], row["trace_assistants"], row["trace_input"], row["trace_output"])
+        for row in rows
+    ] == [
+        ("a-spliced", "insufficient_evidence", "1", "3", "2"),
+        ("b-clean", "ok", "1", "3", "2"),
+    ]
