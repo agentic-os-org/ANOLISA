@@ -11,9 +11,12 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 INSTALLER = (
     Path(__file__).resolve().parents[1]
@@ -112,6 +115,31 @@ class BashrcAppendTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(bashrc.read_text(encoding="utf-8"), content)
                 self.assertIn("Could not update", result.stdout + result.stderr)
+
+    def test_home_relative_path_entries_are_not_duplicated(self):
+        cases = (
+            ("double_quoted", 'export PATH="$HOME/.local/bin:$PATH"\n'),
+            ("braced", 'export PATH="${{HOME}}/.local/bin:$PATH"\n'),
+            ("unquoted", "export PATH=$HOME/.local/bin:$PATH\n"),
+            ("tilde", "export PATH=~/.local/bin:$PATH\n"),
+        )
+        for label, template in cases:
+            with self.subTest(case=label):
+                result, home, bashrc = self.run_install(template)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    bashrc.read_text(encoding="utf-8"),
+                    template.format(home=home),
+                )
+
+    def test_quoted_home_literal_still_gets_literal_export(self):
+        template = "export PATH='$HOME/.local/bin:$PATH'\n"
+        result, home, bashrc = self.run_install(template)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            bashrc.read_text(encoding="utf-8"),
+            template + f'export PATH="{home}/.local/bin:$PATH"\n',
+        )
 
 
 if __name__ == "__main__":
