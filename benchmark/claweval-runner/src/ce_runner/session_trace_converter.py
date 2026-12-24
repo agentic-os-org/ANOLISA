@@ -69,6 +69,7 @@ if __package__:
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .session_order import (
+        FAILED_STOP_REASONS,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -80,6 +81,7 @@ else:  # Also support running session_trace_converter.py directly.
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from session_order import (
+        FAILED_STOP_REASONS,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -1045,7 +1047,7 @@ def convert_session_to_trace(
         del messages, calls_by_message
 
     # The model still owes a final reply after receiving a tool result.
-    if last_stop_reason in ("aborted", "error", "toolUse"):
+    if last_stop_reason in FAILED_STOP_REASONS or last_stop_reason == "toolUse":
         raise ValueError(
             f"Final assistant turn ended with stopReason={last_stop_reason}"
         )

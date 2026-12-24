@@ -105,6 +105,7 @@ def test_dialogue_returns_only_completed_cli_trials(
     [
         ({"aborted": True}, "cli_turn_aborted"),
         ({"stopReason": "aborted"}, "cli_turn_aborted"),
+        ({"stopReason": "length"}, "cli_turn_length"),
         ({"stopReason": "error"}, "cli_turn_error"),
         ({"error": {"kind": "context_overflow"}}, "cli_turn_error"),
         ({"aborted": False, "stopReason": "stop", "error": None}, ""),

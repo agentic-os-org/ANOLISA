@@ -877,7 +877,9 @@ def test_tool_result_does_not_finish_an_assistant_turn(tmp_path: Path) -> None:
         assert trace.read_bytes() == saved
 
 
-@pytest.mark.parametrize(("reason", "text"), [("aborted", ""), ("error", "partial")])
+@pytest.mark.parametrize(
+    ("reason", "text"), [("aborted", ""), ("error", "partial"), ("length", "cut off")]
+)
 def test_terminal_assistant_failure_stops_conversion_but_allows_retries(
     tmp_path, reason, text
 ):
@@ -1034,7 +1036,7 @@ def test_follow_up_uses_trace_order_and_ignores_tool_results(tmp_path: Path) -> 
     )
 
 
-@pytest.mark.parametrize("reason", ["error", "aborted", "toolUse"])
+@pytest.mark.parametrize("reason", ["error", "aborted", "length", "toolUse"])
 def test_undated_turns_use_one_order_for_reply_and_stop_reason(
     tmp_path: Path, reason: str
 ) -> None:

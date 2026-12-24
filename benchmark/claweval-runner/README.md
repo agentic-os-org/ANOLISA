@@ -199,9 +199,9 @@ ID (or the requested ID if none is returned). A missing or unchanged
 transcript stops the dialogue with `session_file_missing` before grading.
 The runner never substitutes another recently written file on a follow-up.
 
-On initial and follow-up CLI turns, an explicit abort or error in OpenClaw's
-JSON result fails the trial even if the process exits with code zero. The
-runner skips grading the partial transcript and reports `cli_turn_aborted`
+On initial and follow-up CLI turns, OpenClaw can report a length limit,
+abort or error in its JSON result even when the process exits with code zero.
+The runner skips grading and reports `cli_turn_length`, `cli_turn_aborted`
 or `cli_turn_error`. Diagnostic lines around the JSON reply do not hide
 its outcome or session ID. If the CLI emits no usable JSON, the runner
 still checks the transcript for changes.
@@ -235,8 +235,9 @@ the first turn and each follow-up, including the last allowed round.
 It skips grading so `--retry-failed` can rerun the trial.
 
 If the latest assistant reply in the transcript ends with `stopReason`
-`error` or `aborted`, the live dialogue stops before another simulated
-user turn. Retry the trial on `dialogue_turn_error` or `dialogue_turn_aborted`.
+`length`, `error` or `aborted`, the live dialogue stops before another
+simulated user turn. Retry the trial on `dialogue_turn_length`,
+`dialogue_turn_error` or `dialogue_turn_aborted`.
 `scripts/prompt_task.py` reports no response for that turn. A later
 successful reply already in the transcript still counts.
 
@@ -477,8 +478,9 @@ do not start a new turn. If any dialogue timestamp is missing or
 invalid, sessions with assistant turns use file order for the messages
 sent to the grader, the final answer and the stop reason.
 
-If the last assistant turn in trace order has `stopReason` set to `aborted`,
-`error` or `toolUse`, conversion stops without replacing the trace. A tool
+If the last assistant turn in trace order has `stopReason` set to `length`,
+`aborted`, `error` or `toolUse`, conversion stops without replacing the trace.
+A reply cut off at the length limit can still contain text. A tool
 result alone leaves the assistant turn unfinished. Restore the complete
 session or retry the trial with `--retry-failed`. A later completed reply
 counts even when timestamped session rows arrive out of order.
