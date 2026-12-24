@@ -50,6 +50,13 @@ check_warn() {
     ((WARN++))
 }
 
+# Keep caller make flags such as -n, -t or -e out of the probe build.
+# MAKE_TERMOUT/MAKE_TERMERR are cleared so probe output stays local.
+clear_make_environment() {
+    unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
+    unset MAKE_TERMOUT MAKE_TERMERR
+}
+
 is_valid_kernel_ver() {
     local ver="$1"
     [ -n "$ver" ] || return 1
@@ -345,7 +352,7 @@ echo ""
 echo -e "${BLUE}Step 6: Build Tools${NC}"
 if command -v make &>/dev/null; then
     make_banner='^(GNU )?Make[[:space:]]+([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
-    if ! MAKE_VERSION=$(version_line make); then
+    if ! MAKE_VERSION=$(clear_make_environment; version_line make); then
         check_fail "make --version failed"
     elif [[ $MAKE_VERSION =~ $make_banner ]] && [ "${BASH_REMATCH[2]}" -ge 4 ]; then
         check_pass "Make: $MAKE_VERSION"
@@ -430,6 +437,7 @@ else
         trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 143' TERM
         trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 130' INT
         trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 129' HUP
+        clear_make_environment
         export TMPDIR="$TEST_DIR"
         CDPATH= cd -- "$TEST_DIR" || exit 1
         cat > test_module.c << 'EOF' || exit 1

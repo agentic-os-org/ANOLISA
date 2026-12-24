@@ -238,6 +238,34 @@ class TestBuildKernelScript(unittest.TestCase):
                 self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
                 self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
+    def test_install_kernel_clears_caller_make_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            record = root / "make-env.txt"
+            _write_exe(
+                fake_bin / "make",
+                f'#!/bin/sh\nprintf "%s\\n" "${{MAKEFLAGS-}}" "${{GNUMAKEFLAGS-}}" '
+                f'"${{MAKEFILES-}}" "${{MAKE-}}" > "{record}"\nexit 0\n',
+            )
+            (root / "upstream-kernel" / "linux-6.6.0").mkdir(parents=True)
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "MAKEFLAGS": "-n",
+                "GNUMAKEFLAGS": "-n",
+                "MAKEFILES": "/nonexistent/extra.mk",
+                "MAKE": "/nonexistent/make",
+            }
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "upstream", "6.6.0"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(record.read_text(encoding="utf-8").splitlines(), ["", "", "", ""])
+
     def test_status_reads_srpm_log_from_configured_log_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

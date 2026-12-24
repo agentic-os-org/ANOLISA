@@ -12,6 +12,13 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# Caller make flags such as -n or -e must not change kernel builds.
+# MAKE_TERMOUT/MAKE_TERMERR are cleared so build output stays local.
+clear_make_environment() {
+    unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
+    unset MAKE_TERMOUT MAKE_TERMERR
+}
+
 # Detect default parallel jobs without aborting when nproc is unavailable or invalid.
 detect_parallel_jobs() {
     local detected=""
@@ -193,6 +200,7 @@ validate_srpm_version() {
 
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
+    clear_make_environment
     validate_log_file
     validate_parallel_jobs
     
@@ -339,6 +347,7 @@ prepare_upstream_source() (
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
+    clear_make_environment
     validate_config_type
     validate_log_file
     validate_parallel_jobs
@@ -428,6 +437,7 @@ build_upstream() {
 # Install compiled kernel
 install_kernel() {
     step "Installing Kernel"
+    clear_make_environment
     
     local method="${1:-}"
     validate_log_file
