@@ -83,6 +83,26 @@ def write_events(path: Path, rows: list[dict], ending: str = "\n") -> None:
     path.write_bytes((ending.join(json.dumps(row, ensure_ascii=False) for row in rows) + ending).encode("utf-8"))
 
 
+@pytest.mark.parametrize("blank_role", ["", " \t"])
+@pytest.mark.parametrize("index", [1, 2, 3, 4])
+def test_blank_envelope_role_preserves_nested_message(tmp_path: Path, blank_role: str, index: int) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("first")
+    write_events(path, rows)
+    expected = reconstruct_openclaw_jsonl_session(path)
+    assert expected is not None
+    rows[index]["role"] = blank_role
+    write_events(path, rows)
+    assert reconstruct_openclaw_jsonl_session(path) == expected
+
+
+@pytest.mark.parametrize("outer, nested", [("user", "assistant"), (" ", None)])
+def test_non_assistant_envelope_does_not_add_usage(tmp_path: Path, outer: str, nested: str | None) -> None:
+    path = tmp_path / "session.jsonl"
+    write_events(path, [{"role": outer, "message": {"role": nested, "usage": {"input": 31, "output": 12}}}])
+    assert reconstruct_openclaw_jsonl_session(path) is None
+
+
 def test_flat_content_blocks_preserve_the_selected_trace(tmp_path: Path) -> None:
     path = tmp_path / "agents/main/sessions/trial.jsonl"
     path.parent.mkdir(parents=True)
