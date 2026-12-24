@@ -265,11 +265,32 @@ def load_task_yaml(task_yaml: str) -> dict:
     return _load_yaml_mapping(task_yaml)
 
 
-def load_config(config_path: str | None) -> dict:
+def resolve_config_file_path(config_path: str | Path | None) -> str | None:
+    """Trim whitespace and expand ``~`` for an optional ``--config`` path."""
+    if config_path is None:
+        return None
+    if not isinstance(config_path, (str, os.PathLike)):
+        raise ValueError("config path must be a non-empty file path")
+    raw = os.fsdecode(os.fspath(config_path))
+    if "\x00" in raw:
+        raise ValueError("config path must not contain NUL bytes")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("config path must not be blank")
+    return os.path.expanduser(cleaned)
+
+
+def load_config(config_path: str | Path | None) -> dict:
     """Load judge/model config from yaml file."""
-    if not config_path or not os.path.exists(config_path):
+    if config_path is None:
         return {}
-    return _load_yaml_mapping(config_path, allow_empty=True)
+    resolved = resolve_config_file_path(config_path)
+    assert resolved is not None
+    if not os.path.exists(resolved):
+        return {}
+    if os.path.isdir(resolved):
+        raise ValueError(f"Config path is a directory, not a file: {resolved}")
+    return _load_yaml_mapping(resolved, allow_empty=True)
 
 
 def clean_config_value(value: object) -> str:
@@ -294,7 +315,7 @@ def first_nonblank_config(*values: object) -> str:
     return ""
 
 
-def require_valid_config(config_path: str | None,
+def require_valid_config(config_path: str | Path | None,
                          judge_config: dict,
                          model_config: dict) -> None:
     """Fail-fast guard against silently running with an incomplete config.
@@ -305,11 +326,21 @@ def require_valid_config(config_path: str | None,
     scores, ...). This helper aborts early with an actionable message.
     """
     errors: list[str] = []
+    resolved_config: str | None = None
 
-    if config_path and not os.path.exists(config_path):
-        errors.append(f"Config file not found: {config_path}")
+    if config_path is not None:
+        try:
+            resolved_config = resolve_config_file_path(config_path)
+        except ValueError as exc:
+            errors.append(f"Invalid --config path: {exc}")
+        else:
+            assert resolved_config is not None
+            if not os.path.exists(resolved_config):
+                errors.append(f"Config file not found: {resolved_config}")
+            elif not os.path.isfile(resolved_config):
+                errors.append(f"Config path is not a file: {resolved_config}")
 
-    if not config_path and not (
+    if config_path is None and not (
         clean_config_value(os.environ.get("JUDGE_API_KEY"))
         and clean_config_value(os.environ.get("MODEL_API_KEY"))
     ):
@@ -325,7 +356,7 @@ def require_valid_config(config_path: str | None,
     if judge_missing:
         errors.append(
             f"Judge config missing: {', '.join(judge_missing)} "
-            f"(set in {config_path or 'config.yaml'} or env "
+            f"(set in {resolved_config or 'config.yaml'} or env "
             f"JUDGE_API_KEY/JUDGE_BASE_URL/JUDGE_MODEL_ID)"
         )
 
@@ -337,7 +368,7 @@ def require_valid_config(config_path: str | None,
     if model_missing:
         errors.append(
             f"Model config missing: {', '.join(model_missing)} "
-            f"(set in {config_path or 'config.yaml'} or env "
+            f"(set in {resolved_config or 'config.yaml'} or env "
             f"MODEL_API_KEY/MODEL_BASE_URL/MODEL_ID)"
         )
 
