@@ -710,6 +710,12 @@ an audit object for every service with a required action. A missing or
 invalid object stops the operation before the output is replaced. An empty
 action list in a captured object still counts as evidence.
 
+For tasks that declare `gmail.sent`, the grader reads the Gmail mock's
+`sent_messages` list when `sent` is absent. The converter uses the same
+list to check required sends against discarded branches. An explicit
+`sent` list wins even when empty. Neither step rewrites the audit.
+Regrade existing traces to include previously missed sends.
+
 ### Batch Cross-Task Isolation
 
 In batch mode, each task's deny list also includes other tasks' MCP server names (`claw-eval-mock-<other_task>__*`), preventing one agent from calling another task's mock services.

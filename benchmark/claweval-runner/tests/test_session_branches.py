@@ -92,6 +92,49 @@ def test_discarded_creation_cannot_credit_a_new_answer(
     assert trace.read_bytes() == b"previous"
 
 
+@pytest.mark.parametrize("saved", [True, False])
+def test_gmail_sent_messages_check_discarded_sends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool
+) -> None:
+    task = {
+        **TASK,
+        "services": [
+            {
+                "name": "gmail",
+                "reset_endpoint": "http://localhost:9100/gmail/reset",
+            }
+        ],
+        "tool_endpoints": [
+            {"tool_name": "create", "url": "http://localhost:9100/gmail/send"}
+        ],
+        "expected_actions": [{"service": "gmail", "action_key": "sent"}],
+    }
+    mail = {"to": "ops@company.com", "subject": "JOB-007"}
+    call = {
+        "endpoint": "/gmail/send",
+        "response_body": {"status": "sent", "message": mail},
+    }
+    audit = {"gmail": {"sent_messages": [mail], "calls": [call]}}
+    monkeypatch.setattr(converter, "fetch_audit_data", lambda *a, **kw: audit)
+    trace = tmp_path / "trace.jsonl"
+
+    def convert(rewrite):
+        converter.convert_session_to_trace(
+            _session(tmp_path, rewrite=rewrite),
+            task,
+            str(trace),
+            preloaded_audit_data=audit if saved else None,
+        )
+
+    convert(True)
+    previous = trace.read_bytes()
+    assert json.loads(previous.splitlines()[-2])["audit_data"] == audit["gmail"]
+    assert "sent" not in audit["gmail"]
+    with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+        convert(False)
+    assert trace.read_bytes() == previous
+
+
 @pytest.mark.parametrize("case", ["empty", "unrelated", "other-service", "rewrite"])
 def test_branch_keeps_independent_audit_and_rewritten_results(
     tmp_path: Path, case: str
