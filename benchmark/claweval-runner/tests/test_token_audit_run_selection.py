@@ -325,3 +325,15 @@ def test_missing_session_after_unreadable_prefix(tmp_path: Path) -> None:
     assert collision.returncode == 2
     assert "--csv would overwrite input file" in collision.stderr
     assert trace.read_bytes() == original
+
+
+def test_csv_directory_dot_does_not_replace_a_regular_file(tmp_path: Path) -> None:
+    write_pair(tmp_path, "daily")
+    output = tmp_path / "report.csv"
+    output.write_bytes(b"previous")
+    result = invoke(tmp_path, "--csv", str(output) + "/.")
+    assert output.read_bytes() == b"previous"
+    assert result.returncode == 2 and "--csv" in result.stderr
+    missing = tmp_path / "new" / "report.csv"
+    assert invoke(tmp_path, "--csv", str(missing) + "/.").returncode == 2
+    assert not missing.parent.exists()
