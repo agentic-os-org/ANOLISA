@@ -196,6 +196,7 @@ harbor run \
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
+A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
 
 A successful CLI exit without a JSON reply on either stream stops the trial with an error. The no-output timeout still permits one retry. A valid reply with no command can still prompt another turn.
 
