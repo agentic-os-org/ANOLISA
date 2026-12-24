@@ -544,6 +544,7 @@ mod tests {
             let status = warmup.warmup(&PromptScanWarmupRequest {
                 mode: Some(literal.to_owned()),
                 model: None,
+                model_service_base_url: None,
             });
             assert_eq!(status, WarmupStatus::Ready);
             assert_eq!(
@@ -559,6 +560,7 @@ mod tests {
             let status = warmup.warmup(&PromptScanWarmupRequest {
                 mode: Some(literal.to_owned()),
                 model: None,
+                model_service_base_url: None,
             });
             assert!(matches!(status, WarmupStatus::InvalidParameter(_)));
         }
