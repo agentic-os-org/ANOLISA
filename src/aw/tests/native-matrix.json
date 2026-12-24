@@ -52,7 +52,7 @@
           ],
           "timeout_seconds": 120,
           "report": "unittest",
-          "tests": 49
+          "tests": 50
         },
         {
           "name": "native",

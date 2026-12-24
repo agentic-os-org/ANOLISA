@@ -35,9 +35,21 @@ turn_scope: ContextVar["AwTaskScope | None"] = ContextVar("aw_agentscope_turn_sc
 
 def _drop_closed_scopes() -> None:
     """Forget scopes that cannot hold a child binding."""
-    for scope in [s for s in _unclosed_scopes if (s.closed or s.handle is None) and s.reservation is None]:
-        _unclosed_scopes.discard(scope)
-        scope.invocations.clear()
+    for scope in list(_unclosed_scopes):
+        if ((scope.closed or scope.handle is None) and scope.reservation is None
+                and not any(not task.done() for task in scope.tasks)):
+            _unclosed_scopes.discard(scope)
+            scope.invocations.clear()
+
+
+def cleanup_blocks_native_reply() -> bool:
+    """Only optional AW bookkeeping may outlive the next native reply."""
+    return any(
+        scope.pid == os.getpid() and (
+            not scope.native_fallback or any(not task.done() for task in scope.tasks)
+        )
+        for scope in _unclosed_scopes
+    )
 
 
 def _active_scope() -> "AwTaskScope | None":
@@ -80,11 +92,7 @@ async def _retry_unclosed_scopes() -> None:
         else:
             await scope._close_binding(remaining)
     _drop_closed_scopes()
-    if any(
-        scope.pid == pid and ((scope.handle is not None and not scope.closed)
-                             or scope.reservation is not None)
-        for scope in _unclosed_scopes
-    ):
+    if any(scope.pid == pid for scope in _unclosed_scopes):
         raise CallbackFailure("aw_scope_cleanup_failed")
 
 

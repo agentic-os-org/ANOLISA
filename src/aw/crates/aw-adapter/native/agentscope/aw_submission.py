@@ -23,7 +23,7 @@ from agentscope.middleware import MiddlewareBase
 
 from aw_scope_ledger import (
     COMPACTION_CONTEXT_BYTES, AwTaskScope, CallbackFailure, close_turn_scope, open_turn_scope,
-    turn_scope, wait_owned,
+    cleanup_blocks_native_reply, turn_scope, wait_owned,
 )
 
 
@@ -331,7 +331,9 @@ class AwSubmissionAgent(Agent):
             try:
                 scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
             except (CallbackFailure, OSError, TimeoutError, ValueError):
-                if self._aw_execution_factory is not None or self._aw_config.get("native_fallback") is not True:
+                if (self._aw_execution_factory is not None
+                        or self._aw_config.get("native_fallback") is not True
+                        or cleanup_blocks_native_reply()):
                     raise
                 from aw_agentscope import AwToolMiddleware
 

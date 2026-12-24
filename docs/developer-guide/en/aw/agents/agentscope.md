@@ -135,8 +135,10 @@ the same Service recovers. Private execution still requires its lease.
 
 To add required checks, release the optional instance and prepare a new
 one. An idle update that adds required checks fails with
-`native_fallback_policy_conflict`. If Service has exited, release removes
-the local binding files and reports that Service could not confirm cleanup.
+`native_fallback_policy_conflict`. If Service cannot respond, the original
+worker can release its local binding files. AW reports that Service cleanup
+is unconfirmed. A live Service can reclaim the registration when the worker
+exits.
 
 ## Check user input before a reply
 
