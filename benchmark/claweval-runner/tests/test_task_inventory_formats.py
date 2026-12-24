@@ -367,3 +367,160 @@ def test_escaped_yaml_metadata_survives_difficulty_and_prefix_filters(
     assert rows[0]["difficulty"] == "hard"
     assert rows[0]["task_name"] == 'Open "A #1" ☃'
     assert rows[0]["category"] == r"a\nb"
+
+
+@pytest.mark.parametrize("bad_dir", ["", "   ", "\t\n", "tasks\x00bad"])
+def test_tasks_dir_rejects_blank_or_nul_without_scanning_cwd(
+    tasks: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_dir: str,
+) -> None:
+    monkeypatch.chdir(tasks)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["list_tasks.py", "--tasks-dir", bad_dir, "--format", "names"],
+    )
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--tasks-dir" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_tasks_dir_expands_tilde_and_preserves_spaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_tasks = tmp_path / "my tasks"
+    task = home_tasks / "T001_demo"
+    task.mkdir(parents=True)
+    (task / "task.yaml").write_text("task_id: T001\ndifficulty: easy\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["list_tasks.py", "--tasks-dir", "~/my tasks", "--format", "names"],
+    )
+    MODULE.main()
+    assert capsys.readouterr().out.splitlines() == ["T001_demo"]
+
+
+def test_scan_tasks_direct_validates_string_and_expands_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_tasks = tmp_path / "tasks"
+    task = home_tasks / "T009_home"
+    task.mkdir(parents=True)
+    (task / "task.yaml").write_text("task_id: T009\ndifficulty: hard\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    rows = MODULE.scan_tasks(tasks_dir="~/tasks")
+    assert [row["directory_name"] for row in rows] == ["T009_home"]
+
+    for bad_dir in ("", "   ", "bad\x00path"):
+        with pytest.raises(ValueError, match="--tasks-dir"):
+            MODULE.scan_tasks(tasks_dir=bad_dir)
+
+
+def test_tasks_dir_unexpandable_home_fails_cleanly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os.path, "expanduser", lambda path: path)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--tasks-dir", "~/tasks"])
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    assert "cannot expand home directory" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("tilde_path", ["~", "~/tasks"])
+def test_tasks_dir_blank_home_rejects_tilde_without_root_expansion(
+    tasks: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    blank_home: str,
+    tilde_path: str,
+) -> None:
+    monkeypatch.chdir(tasks)
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    with pytest.raises(ValueError, match="cannot expand home directory"):
+        MODULE.scan_tasks(tasks_dir=tilde_path)
+
+    monkeypatch.setattr(
+        sys, "argv", ["list_tasks.py", "--tasks-dir", tilde_path, "--format", "names"]
+    )
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot expand home directory" in captured.err
+
+    # Also reject blank HOME when Windows profile vars are absent.
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    with pytest.raises(ValueError, match="cannot expand home directory"):
+        MODULE.scan_tasks(tasks_dir=tilde_path)
+
+
+@pytest.mark.parametrize("home_mode", ["valid", "", "   "])
+@pytest.mark.parametrize(
+    ("rel_path", "expected_task"),
+    [("./~/tasks", "T001_cwd_nested"), ("./~", "T002_cwd_tilde")],
+)
+def test_tasks_dir_relative_dot_tilde_stays_in_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    home_mode: str,
+    rel_path: str,
+    expected_task: str,
+) -> None:
+    home_dir = tmp_path / "home"
+    for target, task_id in (
+        (home_dir / "T998_home_root", "T998"),
+        (home_dir / "tasks" / "T999_home_nested", "T999"),
+    ):
+        target.mkdir(parents=True)
+        (target / "task.yaml").write_text(
+            f"task_id: {task_id}\ndifficulty: easy\n", encoding="utf-8"
+        )
+
+    work_dir = tmp_path / "work"
+    for target, task_id in (
+        (work_dir / "~" / "T002_cwd_tilde", "T002"),
+        (work_dir / "~" / "tasks" / "T001_cwd_nested", "T001"),
+    ):
+        target.mkdir(parents=True)
+        (target / "task.yaml").write_text(
+            f"task_id: {task_id}\ndifficulty: easy\n", encoding="utf-8"
+        )
+
+    home_value = str(home_dir) if home_mode == "valid" else home_mode
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("HOME", home_value)
+    monkeypatch.setenv("USERPROFILE", home_value)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    rows = MODULE.scan_tasks(tasks_dir=rel_path)
+    assert [row["directory_name"] for row in rows] == [expected_task]
+
+    monkeypatch.setattr(
+        sys, "argv", ["list_tasks.py", "--tasks-dir", rel_path, "--format", "names"]
+    )
+    MODULE.main()
+    assert capsys.readouterr().out.splitlines() == [expected_task]
