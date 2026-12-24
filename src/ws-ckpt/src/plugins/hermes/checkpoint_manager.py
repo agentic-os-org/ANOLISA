@@ -63,6 +63,14 @@ def cli_option_args(flag: str, value: str) -> List[str]:
 
 def checkpoint_message_args(message: str) -> List[str]:
     """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
+    # On POSIX, subprocess converts str arguments with the filesystem codec.
+    # Round-trip the CLI's UTF-8 bytes even when that codec is ASCII.
+    if os.name == "posix" and not message.isascii():
+        try:
+            message = os.fsdecode(message.encode("utf-8"))
+        except UnicodeEncodeError:
+            # Leave malformed text to the existing subprocess error handlers.
+            pass
     return cli_option_args("--message", message)
 
 

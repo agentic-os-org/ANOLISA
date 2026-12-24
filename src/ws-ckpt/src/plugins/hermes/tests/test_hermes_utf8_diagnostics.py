@@ -34,6 +34,16 @@ def _write_stub(path: Path) -> Path:
     return path
 
 
+def _ascii_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX executable stub")
 def test_utf8_cli_output_decodes_under_ascii_locale(tmp_path: Path) -> None:
     stub = _write_stub(tmp_path / "ws-ckpt")
@@ -58,13 +68,7 @@ def test_utf8_cli_output_decodes_under_ascii_locale(tmp_path: Path) -> None:
         "  'tool_bad_ok': tool_bad_ok, 'tool_bad_output': tool_bad_output,\n"
         "}))\n"
     )
-    env = {
-        **os.environ,
-        "LC_ALL": "C",
-        "LANG": "C",
-        "PYTHONUTF8": "0",
-        "PYTHONCOERCECLOCALE": "0",
-    }
+    env = _ascii_env()
     proc = subprocess.run(
         [sys.executable, "-c", script, str(plugins_dir), str(stub)],
         capture_output=True,
@@ -81,6 +85,55 @@ def test_utf8_cli_output_decodes_under_ascii_locale(tmp_path: Path) -> None:
     assert "✓ Rolled back" in result["tool_output"]
     assert result["tool_bad_ok"] is False
     assert "Error: boom" in result["tool_bad_output"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX executable stub")
+def test_checkpoint_messages_reach_cli_as_utf8_under_ascii_locale(
+    tmp_path: Path,
+) -> None:
+    stub = tmp_path / "ws-ckpt"
+    stub.write_text(
+        '#!/bin/sh\nprintf \'%s\\0\' "$@" >> "$ARG_LOG"\n', encoding="ascii"
+    )
+    stub.chmod(0o755)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    log = tmp_path / "args"
+    script = r"""
+import json, sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import hermes
+from hermes import tools
+from hermes.checkpoint_manager import CheckpointManager
+from hermes.config import HermesPluginConfig
+
+workspace = sys.argv[2]
+manager = CheckpointManager(HermesPluginConfig(workspace=workspace, auto_checkpoint=True))
+note = "\u4fdd\u5b58 \U0001f600"
+with patch("hermes.get_manager", return_value=manager):
+    hermes._on_pre_llm_call(user_message=note, session_id="demo")
+    hermes._on_session_end(session_id="demo")
+result = tools.handle_ws_ckpt_checkpoint(
+    {"id": "manual", "workspace": workspace, "message": "- " + note}
+)
+assert json.loads(result)["success"], result
+"""
+    plugins_dir = Path(__file__).resolve().parents[2]
+    subprocess.run(
+        [sys.executable, "-c", script, str(plugins_dir), str(workspace)],
+        env={
+            **_ascii_env(),
+            "PATH": os.pathsep.join([str(tmp_path), os.environ["PATH"]]),
+            "ARG_LOG": str(log),
+        },
+        check=True,
+    )
+    args = log.read_bytes().split(b"\0")
+    note = "\u4fdd\u5b58 \U0001f600".encode("utf-8")
+    assert args.count(b"checkpoint") == 2
+    assert args[args.index(b"--message") + 1] == note
+    assert b"--message=- " + note in args
 
 
 def test_emit_diagnostic_replaces_unencodable_characters() -> None:
