@@ -163,6 +163,11 @@ swe-runner run \
   --split test
 ```
 
+For a single local file, pass its path directly, for example
+`--subset ./cases.jsonl`. The file supplies the requested split. Use a JSON
+array (`.json`), one object per line (`.jsonl`), or a Parquet table
+(`.parquet`). The usual ID, regex and slice filters still apply.
+
 Custom datasets must expose SWE-bench-compatible fields: `instance_id`, `repo`,
 `version`, `base_commit`, `problem_statement`, `patch`, and `test_patch`.
 `image_name` and `docker_image` are optional.

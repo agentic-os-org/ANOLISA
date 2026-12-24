@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import glob
 import logging
 import re
+from pathlib import Path
 
 import datasets as hf_datasets
 
@@ -37,7 +39,12 @@ def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
         path,
         config.split,
     )
-    ds = hf_datasets.load_dataset(path, split=config.split)
+    if path.endswith((".json", ".jsonl", ".parquet")) and Path(path).is_file():
+        # The file is the requested split. Datasets treats file paths as glob patterns.
+        reader = hf_datasets.Dataset.from_parquet if path.endswith(".parquet") else hf_datasets.Dataset.from_json
+        ds = reader(glob.escape(path), split=config.split)
+    else:
+        ds = hf_datasets.load_dataset(path, split=config.split)
     instances = [SWEInstance.from_dataset_row(row) for row in ds]
     logger.info("DATASET_LOAD_DONE instance=global raw_instances=%s path=%s", len(instances), path)
     filtered = filter_instances(instances, config)

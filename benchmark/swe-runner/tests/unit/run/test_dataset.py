@@ -20,6 +20,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
@@ -96,6 +98,32 @@ class TestGetDatasetName:
 
 
 class TestLoadDataset:
+    @pytest.mark.parametrize("name", ["cases.json", "cases[1].jsonl", "cases.parquet"])
+    def test_load_local_file(self, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+        path = tmp_path / name
+        if path.suffix == ".parquet":
+            pq.write_table(pa.Table.from_pylist(MOCK_DATASET_ROWS), path)
+        elif path.suffix == ".jsonl":
+            path.write_text("".join(json.dumps(row) + "\n" for row in MOCK_DATASET_ROWS), encoding="utf-8")
+            # A glob expansion would silently select a different shard.
+            (tmp_path / "cases1.jsonl").write_text(json.dumps(MOCK_DATASET_ROWS[0]) + "\n", encoding="utf-8")
+        else:
+            path.write_text(json.dumps(MOCK_DATASET_ROWS), encoding="utf-8")
+
+        config = DatasetConfig(subset=str(path), split="test", instance_ids=["flask__flask-4992"])
+        assert load_dataset(config) == [_mock_instances()[2]]
+
+    @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
+    def test_load_dataset_directory_with_file_suffix(self, mock_load, tmp_path: Path) -> None:
+        directory = tmp_path / "cases.json"
+        directory.mkdir()
+        mock_load.return_value = MOCK_DATASET_ROWS
+
+        load_dataset(DatasetConfig(subset=str(directory), split="validation"))
+
+        mock_load.assert_called_once_with(str(directory), split="validation")
+
     @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
     def test_load_dataset_uses_correct_path(self, mock_load):
         mock_load.return_value = MOCK_DATASET_ROWS
