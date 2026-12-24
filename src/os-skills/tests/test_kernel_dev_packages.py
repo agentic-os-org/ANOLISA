@@ -38,6 +38,8 @@ class KernelPackages(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        # dpkg-query 1.19 scans updates/ when opening the private database.
+        (self.root / "updates").mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for tool in ("dirname", "head", "grep", "readlink", "env", "cut", "tr"):
