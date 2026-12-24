@@ -66,6 +66,7 @@ except ImportError:
 
 if __package__:
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
+    from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .session_order import (
         _event_sort_key,
         _event_time,
@@ -75,6 +76,7 @@ if __package__:
     )
 else:  # Also support running session_trace_converter.py directly.
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
+    from mcp_names import mock_mcp_name, sandbox_mcp_name
     from session_order import (
         _event_sort_key,
         _event_time,
@@ -312,18 +314,30 @@ def parse_openclaw_arguments(args_value: Any) -> dict:
     return {}
 
 
-def _mock_error_status(details: Any, call_name: str) -> int | None:
-    """OpenClaw records MCP errors in details even when isError is false."""
-    if not isinstance(details, dict) or details.get("status") != "error":
+def _native_mcp_status(details: Any, call_name: str, task_id: str) -> int | None:
+    """Check task identity before dropping the server prefix from a dispatch."""
+    if not isinstance(details, dict):
         return None
     server = details.get("mcpServer")
     tool = details.get("mcpTool")
     if (
         not isinstance(server, str)
-        or not server.startswith("ce-mock-")
+        or not server.startswith(("ce-mock-", "ce-sb-"))
         or not isinstance(tool, str)
+        or not tool
         or call_name != f"{server}__{tool}"
     ):
+        return None
+    mock = server.startswith("ce-mock-")
+    if task_id:
+        expected = mock_mcp_name(task_id) if mock else sandbox_mcp_name(task_id)
+        # Older archives can contain the full key before the 30-character cap.
+        legacy = f"ce-mock-{task_id}" if mock else f"ce-sb-{task_id}"
+        if server not in (expected, legacy):
+            raise ValueError("MCP server does not match the task ID. Check the session and task YAML.")
+
+    # OpenClaw records mock errors in details even when isError is false.
+    if not mock or details.get("status") != "error":
         return None
     data = details.get("structuredContent")
     status = data.get("clawEvalStatus") if isinstance(data, dict) else None
@@ -540,6 +554,9 @@ def convert_session_to_trace(
     out_path = _trace_destination(Path(output_path), session_path)
     trace_id = str(uuid.uuid4())
     task_id = task.get("task_id", "unknown")
+    # ToolInjector strips the YAML ID before registering its servers.
+    raw_id = task.get("task_id")
+    server_task_id = raw_id.strip() if isinstance(raw_id, str) else ""
     model = "openclaw"
 
     # Read session events
@@ -827,7 +844,7 @@ def convert_session_to_trace(
                 else None
             )
             call_name = tc_info["name"] if tc_info else ""
-            mock_error = _mock_error_status(msg.get("details"), call_name)
+            mock_error = _native_mcp_status(msg.get("details"), call_name, server_task_id)
             is_error = msg.get("isError", False) or mock_error is not None
 
             result_content = [
