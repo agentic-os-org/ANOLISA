@@ -321,7 +321,7 @@ class TestFindMissingFixturesEdgeCases:
             td / "task.yaml",
             yaml.safe_dump({"task_id": "T_OSERR", "sandbox_files": ["fixtures/data.bin"]}),
         )
-        with patch.object(Path, "exists", side_effect=OSError("ELOOP")):
+        with patch.object(Path, "is_file", side_effect=OSError("ELOOP")):
             assert preflight.find_missing_fixtures([str(td)]) == {str(tyaml): ["fixtures/data.bin"]}
 
 

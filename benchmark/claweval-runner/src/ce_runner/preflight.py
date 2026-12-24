@@ -153,7 +153,10 @@ def _resolve_project_root(task_dir: Path) -> Path:
     (paths relative to the claw-eval root) resolve identically here. Falls
     back to the task dir's parent when no ``tasks/`` ancestor is found.
     """
-    resolved = task_dir.resolve()
+    try:
+        resolved = task_dir.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return task_dir.parent
     project_root = resolved.parent  # fallback
     cur = resolved
     while cur.parent != cur:
@@ -163,22 +166,39 @@ def _resolve_project_root(task_dir: Path) -> Path:
     return project_root
 
 
-def _fixture_exists_within_root(base: Path, rel_path: str, allowed_root: Path) -> bool:
-    """Return True if *base / rel_path* exists and stays within *allowed_root*."""
+def _resolve_fixture_path(base: Path, rel_path: str, allowed_root: Path) -> Path | None:
+    """Resolve *base / rel_path* to a regular file within *allowed_root*.
+
+    Returns ``None`` for blank or NUL-containing paths, absolute/drive/root
+    paths, paths escaping *allowed_root*, non-regular files (directories,
+    FIFOs, sockets), and paths that cannot be resolved (symlink loops,
+    permission errors). Matches the paths the runner's file injection can
+    read and the containment/regular-file rules used by the local grader
+    file loader.
+    """
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        return None
     try:
         rel = Path(rel_path)
     except (TypeError, ValueError):
-        return False
+        return None
     if rel.is_absolute() or rel.drive or rel.root:
-        return False
+        return None
     candidate = base / rel
     try:
         resolved = candidate.resolve(strict=False)
         if not resolved.is_relative_to(allowed_root):
-            return False
-        return candidate.exists()
-    except OSError:
-        return False
+            return None
+        if not resolved.is_file():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
+
+
+def _fixture_exists_within_root(base: Path, rel_path: str, allowed_root: Path) -> bool:
+    """Return True if *base / rel_path* is a regular file within *allowed_root*."""
+    return _resolve_fixture_path(base, rel_path, allowed_root) is not None
 
 
 def _extract_declared_fixtures(ty: object) -> list[object]:
@@ -208,7 +228,9 @@ def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
     honours the legacy ``environment.fixtures`` fallback.
 
     Returns a mapping ``{task_yaml_path: [missing_rel_paths]}`` containing
-    only tasks that have at least one unresolvable file. Binary fixtures such
+    only tasks that have at least one unresolvable file. Only regular files
+    inside the project root count as present; directories, FIFOs, escaping
+    paths, and unresolvable paths are reported missing. Binary fixtures such
     as videos are not shipped in git, so a missing entry typically means the
     fixture archive has not been downloaded.
     """
@@ -228,16 +250,24 @@ def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
 
         task_root = Path(td)
         project_root = _resolve_project_root(task_root)
-        allowed_root = project_root.resolve(strict=False)
+        try:
+            allowed_root = project_root.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            allowed_root = project_root
         not_found: list[str] = []
         for entry in file_list:
             if not isinstance(entry, str) or not entry.strip():
                 not_found.append(entry if isinstance(entry, str) else repr(entry))
                 continue
-            rel_path = entry.strip()
-            if _fixture_exists_within_root(task_root, rel_path, allowed_root):
-                continue
-            if _fixture_exists_within_root(project_root, rel_path, allowed_root):
+            candidates = [entry]
+            stripped = entry.strip()
+            if stripped != entry:
+                candidates.append(stripped)
+            if any(
+                _fixture_exists_within_root(task_root, rel_path, allowed_root)
+                or _fixture_exists_within_root(project_root, rel_path, allowed_root)
+                for rel_path in candidates
+            ):
                 continue
             not_found.append(entry)
 
@@ -251,10 +281,23 @@ def find_missing_fixtures_in_tasks_dir(tasks_dir: Path | str) -> dict[str, list[
     """Return ``{task_yaml: [missing_rel_paths]}`` for every task under *tasks_dir*.
 
     This keeps setup-time fixture scanning on the same manifest parsing,
-    whitespace handling, and path-containment rules as batch preflight.
+    whitespace handling, path-containment rules, and task-root validation as
+    batch discovery and preflight.
     """
+    from ._common import resolve_task_paths_within_root
+
     root = Path(tasks_dir)
-    task_dirs = sorted(
-        str(path.parent) for path in root.glob("*/task.yaml") if path.is_file()
-    )
+    try:
+        manifests = sorted(root.glob("*/task.yaml"))
+    except (OSError, ValueError):
+        return {}
+    task_dirs: list[str] = []
+    for path in manifests:
+        try:
+            if not path.is_file():
+                continue
+            resolve_task_paths_within_root(root, path.parent)
+        except (OSError, ValueError):
+            continue
+        task_dirs.append(str(path.parent))
     return find_missing_fixtures(task_dirs)
