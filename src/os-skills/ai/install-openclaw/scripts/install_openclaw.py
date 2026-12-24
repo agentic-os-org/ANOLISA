@@ -209,11 +209,20 @@ def validate_existing_extra_dirs(config: dict, source: str) -> None:
 
     ``extra_skill_dirs`` reads a malformed value as no directories, so a merge
     would drop the valid paths next to the bad entry. A null value holds no
-    paths. Parent sections of the wrong type are not checked here.
+    paths. Refuse to replace a non-object parent while appending paths.
     """
-    skills = config.get("skills")
-    load = skills.get("load") if isinstance(skills, dict) else None
-    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    section = config
+    for key, field in (("skills", "skills"), ("load", "skills.load")):
+        section = section.get(key)
+        if section is None:
+            return
+        if not isinstance(section, dict):
+            raise SystemExit(
+                f'Invalid OpenClaw config in {source}: "{field}" must be a JSON '
+                f"object, found {describe_json_shape(section)}. "
+                "Fix the value, then rerun the installer."
+            )
+    directories = section.get("extraDirs")
     if directories is None:
         return
     if not isinstance(directories, list):

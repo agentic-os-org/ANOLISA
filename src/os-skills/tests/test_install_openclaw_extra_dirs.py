@@ -161,6 +161,29 @@ class OpenClawExtraDirsPreservationTests(unittest.TestCase):
             for path in self.root.iterdir()
         }
 
+    def test_extra_dirs_cannot_replace_non_object_sections(self) -> None:
+        for skills, field in (
+            (["private"], "skills"),
+            ({"load": "private"}, "skills.load"),
+            ({"load": ["/private"]}, "skills.load"),
+        ):
+            with self.subTest(skills=skills):
+                self._seed_existing({"skills": skills})
+                self.backup_path.write_bytes(b"older backup")
+                before = self._snapshot()
+                result = self._run_cli("--skills-extra-dir", "/fixture/new")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(field, result.stderr)
+                self.assertNotIn("private", result.stderr)
+                self.assertEqual(self._snapshot(), before)
+
+    def test_extra_dirs_can_populate_null_sections(self) -> None:
+        for skills in (None, {"load": None}):
+            with self.subTest(skills=skills):
+                self._seed_existing({"skills": skills})
+                self._apply({"skills": {"load": {"extraDirs": ["/fixture/new"]}}})
+                self.assertEqual(self._read_load()["extraDirs"], ["/fixture/new"])
+
     def test_cli_refuses_to_append_to_malformed_existing_dirs(self) -> None:
         for existing_dirs, message in self.MALFORMED_EXISTING:
             for old_backup in (None, b"older backup"):
