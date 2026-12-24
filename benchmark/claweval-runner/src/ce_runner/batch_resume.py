@@ -176,6 +176,21 @@ def _read_json_file(path: Path) -> Any:
         raise ValueError(f"Failed to read {path}: {exc}") from exc
 
 
+def _read_optional_json(path: Path) -> Any:
+    """Read a companion JSON file, returning None when it is unusable.
+
+    Companion files (legacy summaries, search notes and session maps) are
+    advisory. A missing, unreadable or truncated companion must never block
+    recovery from the authoritative checkpoint or results file.
+    """
+    if not path.is_file():
+        return None
+    try:
+        return _read_json_file(path)
+    except ValueError:
+        return None
+
+
 def _warned_trials(results: Any) -> dict[str, list]:
     """Legacy results only record the search warning at task granularity."""
     if not isinstance(results, list):
@@ -197,10 +212,7 @@ def _relocate_evidence(
     """Keep retained evidence local when the entire batch directory moves."""
     if recorded_dir is None:
         # Older checkpoints and legacy results only record the root in the map.
-        try:
-            session_map = _read_json_file(root / "session_map.json")
-        except ValueError:
-            return
+        session_map = _read_optional_json(root / "session_map.json")
         if isinstance(session_map, dict):
             recorded_dir = session_map.get("trace_dir")
     if not isinstance(recorded_dir, str):
@@ -328,31 +340,26 @@ def load_resume_state(
             if "web_real_warned" in item:
                 entry["web_real_warned"] = item["web_real_warned"] is True
             raw_entries.append(entry)
-        if (
-            any("web_real_warned" not in e for e in raw_entries)
-            and results_path.is_file()
-        ):
+        if any("web_real_warned" not in e for e in raw_entries):
             # Old checkpoints lack notes. A missing or damaged companion must
             # never prevent recovery from the authoritative checkpoint.
-            try:
-                legacy_warnings = _warned_trials(_read_json_file(results_path))
-            except ValueError:
-                pass
+            legacy_warnings = _warned_trials(_read_optional_json(results_path))
     elif results_path.is_file():
         summary_path = root / "batch_summary.json"
-        if summary_path.is_file():
-            summary_data = _read_json_file(summary_path)
-            if isinstance(summary_data, dict) and "trials_per_task" in summary_data:
-                saved_trials = summary_data["trials_per_task"]
-                if (
-                    not isinstance(saved_trials, int)
-                    or isinstance(saved_trials, bool)
-                    or saved_trials != trials
-                ):
-                    raise ValueError(
-                        f"Resume trial count mismatch: {summary_path} recorded "
-                        f"trials_per_task={saved_trials!r}, requested --trials={trials}"
-                    )
+        # Legacy results are authoritative. A truncated or unreadable summary
+        # is only a companion and must not block resuming the recorded trials.
+        summary_data = _read_optional_json(summary_path)
+        if isinstance(summary_data, dict) and "trials_per_task" in summary_data:
+            saved_trials = summary_data["trials_per_task"]
+            if (
+                not isinstance(saved_trials, int)
+                or isinstance(saved_trials, bool)
+                or saved_trials != trials
+            ):
+                raise ValueError(
+                    f"Resume trial count mismatch: {summary_path} recorded "
+                    f"trials_per_task={saved_trials!r}, requested --trials={trials}"
+                )
         data = _read_json_file(results_path)
         if not isinstance(data, list):
             raise ValueError(f"{results_path}: expected JSON array of task results")
