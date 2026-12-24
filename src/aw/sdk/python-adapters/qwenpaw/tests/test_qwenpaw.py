@@ -139,6 +139,25 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                         if state != "ready":
                             owner.scope.register.assert_not_awaited()
 
+    async def test_stream_delivery_does_not_extend_the_final_failure_action(self) -> None:
+        with native_modules(), patch.dict(sys.modules, {
+            "agentscope._utils._common": SimpleNamespace(_json_loads_with_repair=json.loads),
+            "aw_sdk_qwenpaw._native.aw_scope": SimpleNamespace(Scope=Mock()),
+        }):
+            sys.modules["agentscope.tool"]._toolkit = Mock()
+            native = importlib.import_module("aw_sdk_qwenpaw._native.after_resident")
+            hooks = [
+                {"event": "tool.after", "step_tools": ["read"], "assurance": "best_effort", "on_error": "report"},
+                {"event": "tool.after", "step_tools": ["write"], "on_error": "withhold_result",
+                 "replace_result": True, "delivery_tools": ["read", "write"]},
+            ]
+            owner = native.DeferredResident({"deferred_plugin": Mock(), "hooks": hooks}, Mock(), None)
+            read = SimpleNamespace(name="read")
+            self.assertTrue(owner.withhold(read, streaming=True))
+            self.assertFalse(owner.withhold(read))
+            self.assertTrue(owner.withhold(SimpleNamespace(name="write")))
+            self.assertFalse(owner.withhold(SimpleNamespace(name="other"), streaming=True))
+
     async def test_public_attachment_preserves_text_when_tools_cannot_be_checked(self):
         with native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")

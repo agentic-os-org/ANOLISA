@@ -484,7 +484,7 @@ fn routes(
                 budget_ms: budget,
                 replacement_step: selected
                     .iter()
-                    .find(|step| step.replaces_result)
+                    .rfind(|step| step.replaces_result)
                     .map(|step| step.step_id.clone()),
                 steps: selected
                     .into_iter()

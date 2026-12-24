@@ -171,8 +171,8 @@ reconfiguration are unavailable in this profile.
    select the `claude` target, and replace all absolute executable, worker, and
    state paths. Keep your application's native permission policy. See the
    [Tokenless guide](../../../../user-guide/en/aw/tokenless.md).
-2. Place completion observers and custom steps before the single final
-   `replace_result` step so they inspect the original result.
+2. Place completion observers and custom steps before any trailing
+   `replace_result` steps so they inspect the original result.
 
 Runtime rules:
 

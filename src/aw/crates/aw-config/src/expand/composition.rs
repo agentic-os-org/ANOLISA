@@ -292,11 +292,10 @@ pub(super) fn compile(
         catalog,
         dialect: None,
     };
-    for (id, selections) in selected {
+    for (id, selections) in &policy.order {
         let manifest = specs.get(id).ok_or_else(|| {
             deployment_error(format!("/providers/{id}"), "missing Provider manifest")
         })?;
-        let selections = selections.as_object().ok_or(Error::InvalidSchema)?;
         if selections.is_empty() {
             continue;
         }
@@ -304,7 +303,8 @@ pub(super) fn compile(
         let version = manifest["version"].as_str().ok_or(Error::InvalidSchema)?;
         versions.insert(id.clone(), version.to_owned());
         let mut overrides = Map::new();
-        for (key, mode) in selections {
+        for key in selections {
+            let mode = &selected[id][key];
             let path = format!("/providers/{id}/{key}");
             let cap = &manifest["capabilities"][key];
             if !cap["modes"].as_array().is_some_and(|a| a.contains(mode)) {
@@ -401,36 +401,33 @@ pub(super) fn compile(
         );
     }
     for (event, mut steps) in events {
-        let replaces = |s: &EventStep| {
-            s.value["effects"]
+        // Stable sorting keeps all result writers in declaration order across modes.
+        steps.sort_by_key(|step| {
+            let replaces = step.value["effects"]
                 .as_array()
-                .is_some_and(|a| a.contains(&json!("replace_result")))
-        };
-        steps.sort_by_key(|s| (replaces(s), s.order));
-        if steps.iter().filter(|s| replaces(s)).count() > 1 {
-            // Shell dialect groups partition targets. Two replacements on one target conflict.
-            let mut owners = BTreeSet::new();
-            for s in steps.iter().filter(|s| replaces(s)) {
-                for target in effective["spec"]["agents"]
-                    .as_object()
-                    .ok_or(Error::InvalidSchema)?
-                    .keys()
-                {
-                    if s.value["match"]["agents"]
-                        .as_array()
-                        .is_none_or(|a| a.contains(&json!(target)))
-                        && !owners.insert(target)
-                    {
-                        return Err(deployment_error(
-                            &event,
-                            "multiple result replacement owners for one target",
-                        ));
-                    }
-                }
+                .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_result"));
+            (replaces, (!replaces).then_some(step.order))
+        });
+        let spec = &effective["spec"];
+        let required = required_for_all_targets(&steps, &spec["agents"])?;
+        let mut budget = 0;
+        for step in &steps {
+            let id = step.value["provider"]
+                .as_str()
+                .ok_or(Error::InvalidSchema)?;
+            if let Some(provider) = spec["providers"].get(id) {
+                budget += crate::requirements::positive(&provider["timeout_ms"])?;
             }
         }
-        let required = required_for_all_targets(&steps, &effective["spec"]["agents"])?;
-        effective["spec"]["events"][event] = json!({"enabled":true,"required":required,"steps":steps.into_iter().map(|s|s.value).collect::<Vec<_>>()});
+        let mut binding = json!({
+            "enabled":true, "required":required,
+            "steps":steps.into_iter().map(|s|s.value).collect::<Vec<_>>()
+        });
+        let budget = budget.min(crate::DEFAULT_MAX_BUDGET_MS);
+        if budget > crate::requirements::positive(&spec["execution"]["default_event_budget_ms"])? {
+            binding["budget_ms"] = json!(budget);
+        }
+        effective["spec"]["events"][event] = binding;
     }
     Ok(())
 }

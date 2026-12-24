@@ -162,7 +162,9 @@ class Invocation:
                 hook.get("on_error") == "withhold_result" for hook in after
             )
             self.strict_after = self.withhold_on_error or any(
-                hook.get("replace_result") and hook.get("assurance") != "best_effort" for hook in after
+                hook.get("protects_result") is True
+                or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
+                for hook in after
             )
         if gated:
             self.fields.isolate_input(self.bindings["input"])

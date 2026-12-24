@@ -142,7 +142,7 @@ Each event below requires a concrete instance and session (see [Model send check
 | `session.start`, `session.end`: `observe` | Accepted with Provider + Adapter support (blocking, mutations, tool selectors, native steps rejected) |
 | `input.submit`, `turn.stop`: `observe`, `block` | Accepted with Provider + Adapter support (tool selectors and native steps rejected) |
 | `tool.before`: `observe`, `block`, `ask`, `replace_input` | Accepted when both Provider and Adapter support every requested effect |
-| `tool.after`: `observe` / `replace_result` | `observe` when supported; at most one final structured `replace_result` step |
+| `tool.after`: `observe` / `replace_result` | `observe` when supported; one or more trailing structured `replace_result` steps (no non-replacement step after them) |
 | `security.violation`: `observe`, `block` | Accepted on verified final-result boundaries (e.g. DeepSeek Harness) |
 | Unsupported enabled event (even with `required: false`) | Rejected |
 | `events.tool.before.guard` or guarantee beyond `native_hook` | Rejected |
@@ -171,9 +171,14 @@ Confirm that the second command prints:
 
 ## PostTool text replacement
 
-- Must be the **last** enabled step on `tool.after` (earlier observers/boolean/native hooks stay; a second replacement or step after replacement fails admission).
-- Only the replacement step receives `event.tool.result_projection` (`text`, `status`, `content_origin`, optional `command`, optional `text_paths` pair of two distinct JSON Pointers into `tool.result`).
-- A `replace_result` effect requires string `text` (and requires an input projection); `block` may include bounded `text`. Native envelopes and failure status stay intact (except Qoder SDK foreground Bash failures, where Worker drops structured `exitCode` while keeping it in message text).
+- Put all structured `replace_result` steps together at the end of the enforcing `tool.after` steps. AW rejects a later enforcing step without `replace_result`. Earlier observers and native Hooks inspect the original result.
+- AW runs matching replacements in declaration order. After each replacement, AW updates `event.tool.result` and `event.tool.result_projection`. It sets `event.native` to `{}` so later Providers cannot read an original copy there.
+- AW updates only the text slot that the Adapter will replace. Independent fields keep their values even if they contain the same text. When the Adapter declares paired `text_paths`, AW updates both paths.
+- Only replacement steps receive the projection. It contains `text`, `status`, and `content_origin`. Optional fields are `command` and `text_paths` (two distinct JSON Pointers into `tool.result`).
+- Each `invoke` response can contain one `replace_result` effect at most. This effect requires an input projection and a string `text`. A `block` effect can include bounded `text`.
+- A skipped step, an empty effect list, or a recoverable `best_effort` Provider failure preserves the last checked replacement. This also applies to the final step. For the generic SDK, a recoverable `on_error: report` failure also preserves the replacement when you omit `assurance`.
+- A failure with `on_error: withhold_result` withholds the output and skips the remaining replacements. Some Adapters also withhold output for other failures. See the [Codex rules](../agents/codex.md).
+- Replacement preserves the native envelope and failure status. For foreground Bash failures in Qoder SDK, the Worker keeps the exit code in the message and removes the structured `exitCode`.
 - Deploy matching CLI, Service, and Providers together: Host includes `event.cwd` on every `invoke`, which older closed-schema Providers reject.
 
 ### Tokenless composition

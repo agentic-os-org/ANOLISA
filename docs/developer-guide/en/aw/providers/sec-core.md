@@ -74,7 +74,7 @@ paths computed by programs and later filesystem changes remain outside its scope
 Use [Bash sandboxing](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls)
 for runtime restrictions.
 
-You can combine this check with `shell_scan` and one output masking capability.
+You can combine this check with `shell_scan` and output masking.
 Keep the backend arguments for those operations. To disable the check, remove
 `session_dir_isolation` from the policy.
 
@@ -366,9 +366,10 @@ input.submit:
 
 ### Select an output capability
 
-For an [`aw/v1alpha2` short policy](../configuration.md), select one output capability under `providers.sec-core`.
+For an [`aw/v1alpha2` short policy](../configuration.md), select the output capabilities under `providers.sec-core`.
 For example, set `shell_output_mask: enforce` to mask results from the mapped Shell tools.
 Other tools, including MCP tools outside that mapping, skip this check.
+Use `tool_output_mask` for all tools. If you enable both masks, AW checks Shell results twice.
 Refresh the deployment binding if its manifest lacks the selected capability.
 
 | Shell tools only | All tools | Action | Minimum severity |
@@ -378,8 +379,14 @@ Refresh the deployment binding if its manifest lacks the selected capability.
 | `shell_output_withhold` | `tool_output_withhold` | Replace the entire text slot with a notice | `warn` |
 | `shell_secret_mask` | `tool_secret_mask` | Mask detected spans | `deny` |
 
-Use `best_effort` for observation. For masking or withholding, use `enforce` to withhold the result on failure or `best_effort` to keep the native result on failure.
-Only one step can replace results per target. You can also enable `shell_scan` to check commands before execution.
+Use `best_effort` for observation. For masking or withholding, use `enforce` to withhold the result if the check fails.
+With `best_effort`, a recoverable failure preserves the input to that step. This can expose unmasked text.
+You can also enable `shell_scan` to check commands before execution.
+
+To mask output before compression on the same target, list `sec-core` before `tokenless` under `providers`.
+Set `sec-core.tool_output_mask` to `enforce` and `tokenless.tool_output_compression` to `best_effort`.
+Check that `aw config show` lists `scan_tool_output` before `post_tool` under `tool.after`.
+If masking fails, AW skips compression. If compression fails with a recoverable Provider error, AW keeps the masked result.
 
 ### Set the PII threshold
 

@@ -396,7 +396,7 @@ export function register(api, sanitizeToolResult, getRunner) {
   for (const [group, hook] of [['before', 'before_tool_call'], ['after', 'after_tool_call']]) {
     const handlers = config.hooks[group];
     if (group === 'after' && handlers.some(handler => handler.replaceResult)) {
-      const replacement = handlers.find(handler => handler.replaceResult);
+      const replacements = handlers.filter(handler => handler.replaceResult);
       const observers = handlers.filter(handler => !handler.replaceResult);
       const snapshots = new Map();
       const key = (event, context) => JSON.stringify([context.sessionId, context.runId ?? event.runId, event.toolCallId]);
@@ -416,10 +416,15 @@ export function register(api, sanitizeToolResult, getRunner) {
             }
             const original = observers.length ? sanitizeToolResult(event.result) : undefined;
             if (observers.length) snapshots.set(key(event, context), { snapshot, original });
-            const reply = await invoke(api, replacement, false, normalized, context, completion);
+            // Every callback must bind the same snapshot. Only the final
+            // callback releases the result retained by the Service.
+            let reply;
+            for (const handler of replacements) {
+              reply = await invoke(api, handler, false, normalized, context, completion);
+            }
             if (reply && Object.hasOwn(reply, 'aw_replacement')) return { result: reply.aw_replacement };
             return undefined;
-          } catch (error) { return failure(api, replacement, 'after', error); }
+          } catch (error) { return failure(api, replacements.at(-1), 'after', error); }
         }, { runtimes: ['openclaw'] });
       } else {
         degraded = 'result_middleware_unavailable';

@@ -138,6 +138,7 @@ const names = {
 export function protectsResults(routes) {
   const after = routes.events["tool.after"];
   return !!after && (Object.values(after.steps ?? {}).includes("withhold_result") ||
+    routes.hooks?.some(hook => hook.event === "tool.after" && hook.protects_result === true) ||
     !!after.replacement_step && !routes.hooks?.some(hook => hook.event === "tool.after" &&
       hook.step === after.replacement_step && hook.assurance === "best_effort"));
 }

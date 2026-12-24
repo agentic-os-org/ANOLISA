@@ -421,6 +421,16 @@ impl Runtime {
             match event {
                 Ok(event) => {
                     let process = || root_process.as_ref()?.provider_reference();
+                    let event = if candidate["name"] == "tool.after" {
+                        let adapter = &host.capabilities().adapter;
+                        let (on_fault, unprojected) =
+                            aw_adapter::callback::result_withholding(adapter);
+                        event
+                            .with_result_pointers(aw_adapter::projection::replacement_paths(adapter, &candidate))
+                            .with_result_withholding(on_fault, unprojected)
+                    } else {
+                        event
+                    };
                     let event = event
                         .with_process_identity(&process)
                         .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))

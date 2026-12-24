@@ -131,7 +131,7 @@ try {
 1. 复制 [Tokenless 共享配置](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/tokenless/examples/aw.yaml)，
    选用 `claude` 目标并替换所有可执行文件、worker 与状态目录绝对路径，保留应用权限策略。详见
    [Tokenless 指南](../../../../user-guide/zh/aw/tokenless.md)。
-2. 将完成观察器和自定义步骤放在唯一最终 `replace_result` 步骤之前，确保它们看到原始结果。
+2. 将完成观察器和自定义步骤放在末尾的 `replace_result` 步骤之前，确保它们看到原始结果。
 
 运行规则：
 

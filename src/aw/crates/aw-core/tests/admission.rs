@@ -486,7 +486,8 @@ fn result_replacement_must_be_the_last_applicable_step() {
     assert_eq!(validate(&doc), Err(expected));
     let mut duplicate = doc.clone();
     duplicate["spec"]["events"]["tool.after"]["steps"][1]["effects"] = json!(["replace_result"]);
-    assert_eq!(validate(&duplicate), Err(expected));
+    assert_eq!(validate(&duplicate), Ok(()));
+    assert!(admit_policy(&duplicate, "qoder", &adapter, &providers).is_ok());
     duplicate["spec"]["events"]["tool.after"]["steps"][1]["mode"] = json!("shadow");
     assert_eq!(validate(&duplicate), Ok(()));
     // Disabled or projected-out later steps are not applicable.

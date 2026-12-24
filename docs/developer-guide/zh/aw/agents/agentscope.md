@@ -43,7 +43,7 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.y
 - **Tokenless PreTool 与 PostTool**：复制
   [SDK 生命周期示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)，
   替换路径并在 `sec-core` 映射 Toolkit 的准确工具名和参数指针。安全检查先于 Tokenless PreTool；
-  完成观察器和自定义 Hook 放在唯一最终 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
+  完成观察器和自定义 Hook 放在末尾的 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
   PreTool 拒绝原调用并返回完整重试参数，使新尝试重新经过原生权限与 `sec-core`；带 RTK 归属的重试不会重复压缩。
   无效替换指令报告故障并保留原结果。详见 [Tokenless 行为](../../../../user-guide/zh/aw/tokenless.md)。
 - **上下文压缩（`compact.before`）**：受管 `2.0.6` 工厂在 AgentScope 选出非空历史前缀、生成摘要前触发

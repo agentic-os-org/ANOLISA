@@ -162,7 +162,7 @@ export function toolRoutes(capabilities, routes, events) {
     if (hook.shadow) addRoute(index, hook.shadow);
     if (hook.shadow?.only) continue;
     addRoute(index, hook);
-    if (index === after && (hook.on_error === "withhold_result" ||
+    if (index === after && (hook.on_error === "withhold_result" || hook.protects_result === true ||
         (hook.replace_result && hook.assurance !== "best_effort"))) addRoute(strict, hook);
   }
   const selected = set => name => name === undefined ? set.size > 0 : set.has("*") || set.has(name);

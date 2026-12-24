@@ -206,6 +206,7 @@ class ToolRoutes:
             index.update(names)
             if event == "tool.after" and (
                 hook.get("on_error") == "withhold_result"
+                or hook.get("protects_result") is True
                 or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
             ):
                 self._strict.update(names)

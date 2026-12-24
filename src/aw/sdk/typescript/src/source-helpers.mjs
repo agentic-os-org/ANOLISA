@@ -3,7 +3,7 @@ import { addAbortListener } from "node:events";
 import { types } from "node:util";
 import { AwError } from "./transport.mjs";
 import { matchesTool as matchesSelector } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
-export { enforcesTool, eventHooks, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
+export { acceptsToolReply, enforcesTool, eventHooks, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
 
 const MAX_DEPTH = 32;
 

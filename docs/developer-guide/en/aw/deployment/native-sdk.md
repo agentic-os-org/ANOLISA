@@ -133,8 +133,9 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   and Descriptor, and recreate the bridge. AW never replays a tool.
 - **Effects and failure handling**: `qoder-public-hooks` supports configured
   input and tool-before `observe`/`block`, plus tool-after `observe` and
-  `replace_result`. Replacement runs last with `on_error: report`; each step
-  sees the original callback result. The adapter returns
+  `replace_result`. Replacement steps run last with `on_error: report`; observers
+  see the original callback result, and chained writers each receive the latest
+  checked output. The adapter returns
   `hookSpecificOutput.updatedToolOutput` on `PostToolUse` for supported text
   slots and preserves other result fields. On a protected success result, if the
   Service audits a recoverable Provider failure, AW replaces the entire result

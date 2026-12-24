@@ -535,7 +535,7 @@ class ResidentMiddleware(MiddlewareBase):
     def withhold(self, call, *, streaming=False):
         return self.private or any(
             holds_output(hook, streaming=streaming) for hook in self.config["hooks"]
-            if hook["event"] == "tool.after" and enforces_tool(hook, call.name)
+            if hook["event"] == "tool.after" and enforces_tool(hook, call.name, streaming=streaming)
         )
 
     async def hooks(self, invocation, event, response=None):

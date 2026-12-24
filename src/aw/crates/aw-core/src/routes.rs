@@ -15,8 +15,8 @@
 
 mod selection;
 use selection::eval_skill_check;
-pub use selection::shadow_tools;
 pub use selection::{callback_steps, is_shadow, matches_skill_tool, optional_tool_input};
+pub use selection::{result_tools, schedule_event, shadow_tools};
 
 use crate::admission::{matches_tool_selectors, AdapterCapabilities, AdmittedStep, StepExecution};
 use serde_json::{json, Map, Value};
@@ -28,8 +28,7 @@ pub const OBSERVE_STEP: &str = "$aw.observe";
 /// Synthetic native permission prompt following the configured checks.
 pub const PERMISSION_STEP: &str = "$aw.permission";
 
-/// Default inclusive upper bound in milliseconds for per-event budgets.
-pub const DEFAULT_MAX_BUDGET_MS: u64 = 55_000;
+pub use aw_config::DEFAULT_MAX_BUDGET_MS;
 
 /// Standard four-event projection order used by existing SDK tool/submission bridges.
 pub const STANDARD_EVENTS: &[&str] = &[
@@ -224,6 +223,8 @@ pub struct HookRoute {
     on_error: String,
     budget_ms: u64,
     replace_result: Option<bool>,
+    protects_result: bool,
+    delivery_tools: Option<Vec<String>>,
     replace_input: bool,
     post_permission: bool,
     skill_check: bool,
@@ -272,6 +273,12 @@ impl HookRoute {
         }
         if let Some(replace_result) = self.replace_result {
             hook["replace_result"] = json!(replace_result);
+        }
+        if self.protects_result {
+            hook["protects_result"] = json!(true);
+        }
+        if let Some(tools) = &self.delivery_tools {
+            hook["delivery_tools"] = json!(tools);
         }
         if self.replace_input {
             hook["replace_input"] = json!(true);
@@ -369,6 +376,8 @@ impl PreparedRoutes {
                     on_error: "block".into(),
                     budget_ms,
                     replace_result: None,
+                    protects_result: false,
+                    delivery_tools: None,
                     replace_input: false,
                     post_permission: false,
                     skill_check: false,
@@ -550,6 +559,8 @@ pub fn compile(
                     on_error: "report".into(),
                     budget_ms: budget,
                     replace_result: options.include_replace_result.then_some(false),
+                    protects_result: false,
+                    delivery_tools: None,
                     replace_input: false,
                     post_permission: false,
                     skill_check: false,
@@ -571,9 +582,14 @@ pub fn compile(
             }
             continue;
         }
-        let any_replacement = selected.iter().any(|s| s.execution.replaces_result());
+        // Bridges accept one final native directive. Intermediate writers only
+        // update the event seen by subsequent Providers.
+        let replacement = selected
+            .iter()
+            .rfind(|s| s.execution.replaces_result())
+            .map(|s| &s.step_id);
         let mut registration = selected.clone();
-        if options.reverse_on_result_replacement && any_replacement {
+        if options.reverse_on_result_replacement && replacement.is_some() {
             registration.reverse();
         }
         let mut shadow = options
@@ -587,6 +603,7 @@ pub fn compile(
                 continue;
             }
             let replace_input = options.include_replace_input && step.execution.replaces_input();
+            let final_writer = replacement == Some(&step.step_id);
             hooks.push(HookRoute {
                 include_compaction_context: event == "compact.before"
                     && aw_config::requirements::includes_compaction_context(document, &step.provider),
@@ -596,9 +613,16 @@ pub fn compile(
                 step: step.step_id.clone(),
                 on_error: step.on_error.clone(),
                 budget_ms: budget,
-                replace_result: options
-                    .include_replace_result
-                    .then(|| step.execution.replaces_result()),
+                replace_result: options.include_replace_result.then_some(final_writer),
+                // Delivery spans writers. Failure actions use each step's own selectors.
+                delivery_tools: (final_writer && options.include_tool_selectors && options.include_replace_result)
+                    .then(|| result_tools(&selected))
+                    .filter(|tools| *tools != step.step_tools),
+                protects_result: options.include_replace_result
+                    && !is_shadow(document, step)
+                    && step.execution.replaces_result()
+                    && !final_writer
+                    && step.assurance.as_deref() != Some("best_effort"),
                 replace_input,
                 post_permission: replace_input && step.post_permission,
                 skill_check,
@@ -619,10 +643,7 @@ pub fn compile(
                 EventRoute {
                     approval_timeout_ms: None,
                     budget_ms: budget,
-                    replacement_step: selected
-                        .iter()
-                        .find(|s| s.execution.replaces_result())
-                        .map(|s| s.step_id.clone()),
+                    replacement_step: replacement.cloned(),
                     steps: selected
                         .into_iter()
                         .map(|s| (s.step_id.clone(), s.on_error.clone()))
@@ -637,54 +658,5 @@ pub fn compile(
         hooks,
         native_argv: None,
         require_final_input: false,
-    })
-}
-
-/// Compiles step groups and budget metadata for one dynamic native reload event.
-///
-/// # Errors
-/// Rejects invalid/out-of-range budgets, parallel result replacement, and unsupported Skill checks.
-pub fn schedule_event(
-    document: &Value,
-    steps: &[AdmittedStep],
-    event: &str,
-    max_budget_ms: u64,
-    order: GroupOrder,
-    skill_check: SkillCheck<'_>,
-) -> Result<EventSchedule, RouteError> {
-    let selected = callback_steps(document, steps, event);
-    let replacement = selected.iter().any(|s| s.execution.replaces_result());
-    let budget_ms = event_budget_ms(document, event, max_budget_ms)?;
-    if replacement && order == GroupOrder::Parallel {
-        return Err(RouteError::UnorderedReplacement);
-    }
-    let mut ordered: Vec<ScheduledStep> = selected
-        .iter()
-        .map(|s| ScheduledStep {
-            id: s.step_id.clone(),
-            on_error: s.on_error.clone(),
-        })
-        .collect();
-    if order == GroupOrder::ReverseUnlessReplacement && !replacement {
-        ordered.reverse();
-    }
-    let groups = match order {
-        GroupOrder::Sequential | GroupOrder::ReverseUnlessReplacement => {
-            ordered.into_iter().map(|step| vec![step]).collect()
-        }
-        GroupOrder::Parallel if ordered.is_empty() => Vec::new(),
-        GroupOrder::Parallel => vec![ordered],
-    };
-    let mut resolved_skill = None;
-    for step in &selected {
-        if eval_skill_check(step, skill_check)? && resolved_skill.as_deref() != Some("block") {
-            resolved_skill = Some(step.on_error.clone());
-        }
-    }
-    Ok(EventSchedule {
-        budget_ms,
-        groups,
-        replacement,
-        skill_check: resolved_skill,
     })
 }

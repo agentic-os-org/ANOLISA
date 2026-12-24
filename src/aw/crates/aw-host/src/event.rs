@@ -18,6 +18,8 @@ use std::{
 };
 
 mod identity;
+mod result;
+pub use result::ResultState;
 
 type ResultProjection = fn(&mut Value) -> Result<(), aw_provider::Error>;
 
@@ -40,6 +42,7 @@ pub struct Event<'a> {
     value: Value,
     native_input: Option<Vec<u8>>,
     incomplete_result: bool,
+    results: result::Chain,
     pub(super) gate: EventGate,
     pub(super) id: String,
     deadline: Instant,
@@ -162,6 +165,7 @@ impl Host {
             value,
             native_input,
             incomplete_result: false,
+            results: result::Chain::default(),
             gate,
             id: identifier()?,
             deadline,
@@ -388,49 +392,6 @@ impl<'a> Event<'a> {
             .filter(move |step| step.event == name)
     }
 
-    /// Native callbacks needed to enforce this event or open a shadow-only event.
-    pub fn callback_steps(&self) -> Vec<&AdmittedStep> {
-        aw_core::routes::callback_steps(
-            self.host.configuration().as_value(),
-            self.host.steps(),
-            self.gate.event(),
-        )
-    }
-
-    /// Deferred steps over this event's final retained input or result.
-    pub fn shadow_steps(&self) -> impl Iterator<Item = &AdmittedStep> {
-        self.steps().filter(|step| self.is_shadow(step))
-    }
-
-    /// Whether the step uses deferred shadow evaluation.
-    pub fn is_shadow(&self, step: &AdmittedStep) -> bool {
-        aw_core::routes::is_shadow(self.host.configuration().as_value(), step)
-    }
-
-    /// Evaluate a shadow after the caller has completed the enforcing callbacks.
-    ///
-    /// The local deadline reserves child cleanup within the original event budget.
-    /// The native normalizer can add a bounded candidate result projection to
-    /// the private Provider request after the enforcing path settles.
-    /// # Errors
-    /// Rejects a non-shadow step, an unknown step or a duplicate invocation.
-    pub fn invoke_shadow(
-        &self,
-        step_id: &str,
-        deadline: Instant,
-        project_result: fn(&mut Value) -> Result<(), aw_provider::Error>,
-    ) -> Result<Invocation, Error> {
-        if !self.shadow_steps().any(|step| step.step_id == step_id) {
-            return Err(Error::Invalid("step is not admitted for shadow evaluation"));
-        }
-        self.invoke_with_environment(
-            step_id,
-            None,
-            deadline.min(self.deadline()),
-            Some(project_result),
-        )
-    }
-
     /// Execute one retained step, preserving failure details and its `on_error` action.
     ///
     /// Tool-selector misses retain their claim and return a neutral skipped result.
@@ -515,10 +476,11 @@ impl<'a> Event<'a> {
             .lock()
             .map_err(|_| Error::Invalid("callback view poisoned"))?
             .clone();
-        let value = callback.as_ref().map_or(&self.value, |(value, _)| value);
+        let value = callback.as_ref().map_or(&self.value, |(v, _)| v);
         // Missing identity is an invocation failure, never evidence of non-coverage.
         // Native hooks need the same normalized contract as structured Providers.
         let started = Instant::now();
+        let withheld = replaces_result && self.results.withheld()?;
         let selection = (|| -> Result<bool, Failure> {
             check(deadline, self.cancelled)?;
             if callback.is_some() {
@@ -528,6 +490,9 @@ impl<'a> Event<'a> {
                 let _ = self.validated.set(());
             }
             let selected = step.matches_tool(value);
+            if withheld {
+                return Ok(false);
+            }
             if selected && replaces_result && self.incomplete_result {
                 return Err(Failure::IncompleteInput);
             }
@@ -560,14 +525,17 @@ impl<'a> Event<'a> {
                             _ => "invoke",
                         };
                         let mut event = self.host.provider_event(value)?;
+                        if replaces_result || shadow {
+                            self.results.project(&mut event)?;
+                        }
                         if self.gate.event() == "compact.before"
                             && !aw_config::requirements::includes_compaction_context(
                                 self.host.configuration().as_value(),
                                 &step.provider,
                             )
                         {
-                            if let Some(fields) = event.as_object_mut() {
-                                fields.remove("compaction_context");
+                            if let Some(obj) = event.as_object_mut() {
+                                obj.remove("compaction_context");
                             }
                         }
                         if !replaces_result {
@@ -580,10 +548,8 @@ impl<'a> Event<'a> {
                             .binding
                             .as_ref()
                             .filter(|_| self.host.sends_binding(step))
-                            .map_or(Value::Null, |binding| {
-                                binding
-                                    .identity
-                                    .envelope(&self.id, &event, self.host.revision())
+                            .map_or(Value::Null, |b| {
+                                b.identity.envelope(&self.id, &event, self.host.revision())
                             });
                         let mut request_identity = Value::Null;
                         let build = |budget_ms| {
@@ -671,8 +637,19 @@ impl<'a> Event<'a> {
                     (_, "withhold_result") => FailureAction::WithholdResult,
                     _ => FailureAction::Report,
                 });
+        let best_effort = configured["assurance"] == "best_effort";
+        if replaces_result && !shadow {
+            let projected = value["tool"].get("result_projection").is_some();
+            self.results.settle(
+                best_effort,
+                projected,
+                &step.on_error,
+                &result,
+                failure_action,
+            )?;
+        }
         Ok(Invocation {
-            best_effort: configured["assurance"] == "best_effort",
+            best_effort,
             record,
             result,
             failure_action,

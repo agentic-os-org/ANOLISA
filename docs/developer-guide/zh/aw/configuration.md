@@ -69,8 +69,9 @@ hooks:
 - **大参数省略**适用于全部 `tool.after` 消费者均声明 `optional_tool_input: true`，且策略没有 `tool.before` 或 `permission.request` 步骤的情况。AW 保留精确参数快照（`raw_input_json`）用于校验。其他参数编码为 JSON 后超过 `256 KiB` 时，AW 将发给 Provider 的 `event.tool.input` 替换为 `{"aw_input_omitted":true}`。Hermes、Pi、DeepSeek Harness 和 Qoder SDK 还会在向 AW 发送回调前缩减参数投影。原生工具仍收到完整参数。
 - **能力绑定与执行顺序**
   - `shell_scan` 在 `tool.before` 调用 `scan_code`。在 `tool.after`，`sec-core.tool_output_mask` 调用 `scan_tool_output`，`tokenless.tool_output_compression` 调用 `post_tool`。压缩仅支持 `best_effort`。
-  - 两种输出处理能力都在 `tool.after` 声明 `replace_result`。AW 对每个目标只允许一个结果替换步骤。如果在同一目标上同时启用脱敏和压缩，`aw config validate` 读取部署绑定后会拒绝该策略，并报告 `multiple result replacement owners for one target`。
-  - AW 始终最后执行结果替换步骤。其余步骤的执行顺序为 Provider 强制步骤、自定义强制步骤、可选步骤。
+  - 同一目标可以同时启用脱敏和压缩。未声明 `replace_result` 的步骤检查原始结果。AW 依次执行强制 Provider 步骤、强制自定义步骤和可选步骤。
+  - AW 最后执行 `replace_result` 步骤，先按 `providers` 的声明顺序，再按 `hooks.tool.after` 的列表顺序。每个匹配的步骤都接收最近一次检查通过的结果。
+  - 若 `enforce` 替换步骤失败，AW 会扣留结果并跳过后续替换。若步骤未匹配、返回空效果列表，或 `best_effort` Provider 发生可恢复的故障，AW 会保留上一次替换结果。
 - AW 展开短策略时，只有事件含有强制步骤，且每个匹配到步骤的目标都匹配到至少一个强制步骤，才写入 **`required: true`**。例如，Pi 匹配到 `enforce` 步骤，OpenClaw 只匹配到 `best_effort` 步骤。此时共享标志为 `false`，该事件对 Pi 仍为必需。
 - **步骤 ID 与修订号**：默认步骤 ID 为 `<provider>.<capability>.<binding>`（歧义、超长或分组展开时使用摘要），可用 `aw config show --agent TARGET` 查询。存在绑定时，`aw config validate` 同时校验展开结果并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions` 与 `config_revision`。
 

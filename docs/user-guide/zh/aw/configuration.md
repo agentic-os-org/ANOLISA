@@ -78,11 +78,11 @@
 
 其他短策略能力：
 
-- **每个目标只选一种输出处理能力。** `sec-core.tool_output_mask` 和 `tokenless.tool_output_compression` 都使用 `replace_result` 在 `tool.after` 替换工具结果。
-  使用 `shell_scan` 时，可搭配 `tool_output_mask` 或 `tool_output_compression`。
-  要在上例中使用脱敏，请删除 `tokenless` 条目，并在 `sec-core` 下设置 `tool_output_mask: best_effort`。
-  在第 3 步中，启用脱敏时 `aw config show` 显示 `scan_tool_output`，启用压缩时显示 `post_tool`。
-  如果在同一目标上同时启用脱敏和压缩，`aw config validate` 读取部署绑定后会拒绝该策略，并报告 `multiple result replacement owners for one target`。
+- **先脱敏，再压缩。** 同一目标可以同时启用这两项能力。
+  在 `providers` 下，将 `sec-core` 写在 `tokenless` 前面。在 `sec-core` 下启用 `tool_output_mask`，在 `tokenless` 下设置 `tool_output_compression: best_effort`。
+  在第 3 步中，确认 `aw config show` 列出的 `scan_tool_output` 位于 `post_tool` 之前。
+  若 `enforce` 脱敏检查失败，AW 会扣留输出并跳过压缩。
+  若压缩步骤未匹配该工具，或压缩 Provider 发生可恢复的故障，AW 会保留脱敏结果。
 - **Qoder SDK `qoder-public-hooks` 输出脱敏**：设置 `providers.sec-core.tool_output_mask: best_effort`。AW 可脱敏受支持的成功输出以及以 `Exit code N` 开头的[前台 Bash 失败结果](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。若 Worker 截断诊断或检查失败，`best_effort` 可能交付原文。仅启用脱敏时，Descriptor 选择 `native_fallback`；由于该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 - **使用 Ask 逐次审批 Shell 调用**：单独安装 [Ask Provider](../../../../providers/ask/README_zh.md) 并注册审批回调后，设置 `providers.ask.shell_approval: enforce`。删除 `ask` 条目即可关闭，变更需在[会话间隙应用](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
 

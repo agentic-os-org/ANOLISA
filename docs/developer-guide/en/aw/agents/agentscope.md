@@ -55,7 +55,7 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.y
   [SDK lifecycle example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml),
   replace paths, and map your Toolkit's exact tool names and argument pointers
   in `sec-core`. Security runs before Tokenless PreTool; completion observers
-  and custom Hooks run before the single final `replace_result` step (in
+  and custom Hooks run before any trailing `replace_result` steps (in
   declared order when replacement is enabled; observe-only chains keep native
   reverse unwind order). PreTool denies the original call and returns full retry
   arguments so the retry passes native permissions and `sec-core` again;

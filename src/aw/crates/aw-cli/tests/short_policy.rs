@@ -435,19 +435,18 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
 }
 
 #[test]
-fn bound_short_policy_allows_only_one_result_replacement_per_target() {
+fn bound_short_policy_accepts_masking_and_compression_on_one_target() {
     let root = private_dir();
     let config = initialize(root.path(), true);
     let binding = config.with_extension("deployment.json");
     let scan = "    shell_scan: enforce\n";
     let mask = "    tool_output_mask: best_effort\n";
     let compress = "  tokenless:\n    tool_output_compression: best_effort\n";
-    let conflict = "multiple result replacement owners for one target";
-    for (capabilities, valid) in [
-        (format!("{scan}{mask}{compress}"), false),
-        (format!("{mask}{compress}"), false),
-        (format!("{scan}{mask}"), true),
-        (format!("{scan}{compress}"), true),
+    for capabilities in [
+        format!("{scan}{mask}{compress}"),
+        format!("{mask}{compress}"),
+        format!("{scan}{mask}"),
+        format!("{scan}{compress}"),
     ] {
         let policy = format!("apiVersion: aw/v1alpha2\nproviders:\n  sec-core:\n{capabilities}");
         fs::write(&config, &policy).unwrap();
@@ -459,10 +458,7 @@ fn bound_short_policy_allows_only_one_result_replacement_per_target() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.success(), valid, "{policy}\n{stderr}");
-        if !valid {
-            assert!(stderr.contains(conflict), "{policy}\n{stderr}");
-        }
+        assert!(output.status.success(), "{policy}\n{stderr}");
     }
 }
 

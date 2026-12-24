@@ -361,3 +361,84 @@ fn replacement_recovery_requires_a_matching_report_provider_fault() {
         ));
     }
 }
+
+#[test]
+fn deferred_withholding_overrides_a_best_effort_final_writer_for_every_result_owner() {
+    let native = json!({"hook_event_name": "PostToolUse"});
+    for (adapter_id, expected) in [
+        (
+            "codex",
+            json!({"continue": false, "reason": "AW result withheld"}),
+        ),
+        (
+            "qoder-sdk",
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": "AW could not check the tool output. The tool already ran. Its result was withheld."
+            }}),
+        ),
+        ("qwenpaw", json!({"aw_withheld": true})),
+        ("pi", json!({"aw_withheld": true})),
+        ("deepseek-harness", json!({"aw_withheld": true})),
+        ("hermes", json!({"aw_withheld": true})),
+    ] {
+        let adapter = adapter::select(adapter_id).unwrap();
+        let mut diagnostics = Vec::new();
+        let output = StepDelivery {
+            on_error: "report",
+            replaces_result: true,
+            has_projection: true,
+            report_observer: false,
+        }
+        .reply(
+            adapter,
+            adapter_id,
+            "tool.after",
+            &native,
+            json!({
+                "kind": "provider",
+                "status": "ok",
+                "assurance": "best_effort",
+                "effects": [],
+                "withheld": "fault"
+            }),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected,
+            "{adapter_id}"
+        );
+        assert!(String::from_utf8_lossy(&diagnostics).contains("withheld after replacement"));
+    }
+
+    let codex = adapter::select("codex").unwrap();
+    let mut diagnostics = Vec::new();
+    let unprojected = StepDelivery {
+        on_error: "report",
+        replaces_result: true,
+        has_projection: false,
+        report_observer: false,
+    }
+    .reply(
+        codex,
+        "codex",
+        "tool.after",
+        &native,
+        json!({
+            "kind": "provider",
+            "status": "ok",
+            "assurance": "best_effort",
+            "effects": [],
+            "withheld": "unprojected"
+        }),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unprojected.stdout).unwrap(),
+        json!({"continue": false, "reason": "AW result withheld"})
+    );
+    assert!(diagnostics.is_empty());
+}

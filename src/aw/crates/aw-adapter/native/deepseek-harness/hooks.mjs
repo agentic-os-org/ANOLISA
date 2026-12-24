@@ -105,13 +105,15 @@ export async function evaluate(binding, event, payload, signal) {
       const directive = await binding.invoke(hook, native, signal);
       checkCancellation(binding, signal);
       if (event === "tool.after" && directive.block) throw Error("invalid_native_directive");
-      if (directive.aw_withheld && hook.assurance !== "best_effort") withhold = true;
+      if (directive.aw_withheld) withhold = true;
       if (directive.block || directive.aw_replacement)
         return withhold ? { aw_withheld: true } : directive;
     } catch (error) {
       checkCancellation(binding, signal);
       process.stderr.write(`AW ${event}/${hook.step} failed; cause=${callbackFailure(error)}; on_error=${hook.on_error}\n`);
-      if (protectsResult(hook, name, "deepseek-harness", binding.replacement_step)) withhold = true;
+      if (protectsResult(hook, name, "deepseek-harness", binding.replacement_step) ||
+          (hook.step === binding.replacement_step && protects(binding, name)))
+        withhold = true;
       if (event !== "tool.after" && (event !== "tool.before" || !name || enforcesTool(hook, name, "deepseek-harness")) &&
           (hook.on_error === "block" || hook.ask && payload.raw_input_json !== undefined))
         return { block: true, reason: "AW hook failed; configured failure action blocked the event" };

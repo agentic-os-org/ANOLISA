@@ -68,7 +68,7 @@ Shell 设备例外包括 `/dev/null`、`/dev/stdout`、`/dev/stderr`、`/dev/zer
 检查仅覆盖执行前可见的参数。Shell 展开、程序动态计算的路径和后续文件系统变化超出检查范围。
 如需运行时限制，请使用 [Bash 沙箱](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
 
-可同时启用 `shell_scan` 和一项输出脱敏能力。保留这些操作所需的后端参数。
+可同时启用 `shell_scan` 和输出脱敏。保留这些操作所需的后端参数。
 要停用目录检查，从策略中删除 `session_dir_isolation`。
 
 ## 绑定 Linux 工具会话
@@ -333,9 +333,10 @@ input.submit:
 
 ### 选择输出能力
 
-使用 [`aw/v1alpha2` 短策略](../configuration.md) 时，在 `providers.sec-core` 下选择一项输出能力。
+使用 [`aw/v1alpha2` 短策略](../configuration.md) 时，在 `providers.sec-core` 下选择输出能力。
 例如，设置 `shell_output_mask: enforce` 可对已映射的 Shell 工具结果脱敏。
 其余工具（包括映射范围外的 MCP 工具）跳过此项检查。
+如需对所有工具的结果脱敏，请使用 `tool_output_mask`。若同时启用这两项能力，AW 会检查 Shell 工具的结果两次。
 如果部署绑定中的清单缺少所选能力，请更新部署绑定。
 
 | 仅 Shell 工具 | 全部工具 | 处置方式 | 最低严重度 |
@@ -345,8 +346,14 @@ input.submit:
 | `shell_output_withhold` | `tool_output_withhold` | 用提示语替换整个文本槽 | `warn` |
 | `shell_secret_mask` | `tool_secret_mask` | 遮盖命中片段 | `deny` |
 
-仅观察时使用 `best_effort`。脱敏或扣留时，选择 `enforce` 可在检查失败时扣留结果，选择 `best_effort` 可在检查失败时保留原始结果。
-每个目标只允许一个步骤替换结果。需要在执行前检查命令时，可同时启用 `shell_scan`。
+仅观察时使用 `best_effort`。若脱敏或扣留检查失败时必须扣留结果，请使用 `enforce`。
+使用 `best_effort` 时，若发生可恢复的故障，AW 会保留该步骤收到的结果，其中可能包含未脱敏的文本。
+如需在执行前检查命令，还可启用 `shell_scan`。
+
+要在同一目标上先脱敏再压缩，请在 `providers` 下将 `sec-core` 写在 `tokenless` 前面。
+将 `sec-core.tool_output_mask` 设为 `enforce`，将 `tokenless.tool_output_compression` 设为 `best_effort`。
+检查 `aw config show` 的输出，确认 `tool.after` 中的 `scan_tool_output` 位于 `post_tool` 之前。
+若脱敏失败，AW 会跳过压缩。若压缩 Provider 发生可恢复的故障，AW 会保留脱敏结果。
 
 ### 设置 PII 阈值
 

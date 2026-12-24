@@ -673,5 +673,7 @@ fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
     service.released(&f);
 }
 
+#[path = "codex/chained_results.rs"]
+mod chained_results;
 #[path = "codex/shadow.rs"]
 mod shadow;

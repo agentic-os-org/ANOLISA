@@ -135,11 +135,24 @@ fn invoke(
                 tool_name: String,
             }
             let name = serde_json::from_slice::<Identity>(&input)?.tool_name;
-            if chain
+            let mut selected = chain
                 .steps
                 .iter()
-                .any(|step| step.selects(adapter_id, &name))
-            {
+                .filter(|step| step.selects(adapter_id, &name))
+                .peekable();
+            if selected.peek().is_some() {
+                if event == "tool.after"
+                    && selected.all(|step| {
+                        step.result_policy
+                            .as_ref()
+                            .is_some_and(|policy| policy.best_effort)
+                    })
+                {
+                    eprintln!(
+                        "AW optional Codex callback unavailable: selected Codex callback exceeds size limit"
+                    );
+                    return Ok(None);
+                }
                 return Err("selected Codex callback exceeds size limit".into());
             }
             return Ok(None);
@@ -171,14 +184,23 @@ fn invoke(
         Err(error) => return Err(error),
     };
     let result = (|| {
+        let tool_name = normalized["tool"]["name"].as_str().unwrap_or_default();
+        let mut writer_selected = false;
+        let mut mandatory_selected = false;
         for step in &chain.steps {
-            let protects_result = event == "tool.after"
-                && (step.on_error == "withhold_result"
-                    || route.replacement_step.as_deref() == Some(step.id.as_str()))
-                && step.selects(
-                    adapter_id,
-                    normalized["tool"]["name"].as_str().unwrap_or_default(),
-                );
+            let policy = step.result_policy.as_ref();
+            let writer = policy.is_some_and(|p| p.replaces_result);
+            let selected = event == "tool.after"
+                && (writer || step.on_error == "withhold_result")
+                && step.selects(adapter_id, tool_name);
+            let mandatory = selected && policy.is_none_or(|p| !p.best_effort);
+            // The final callback carries the chain's decision even when its
+            // own Provider did not match this tool.
+            writer_selected |= selected && writer;
+            mandatory_selected |= mandatory;
+            let last = route.replacement_step.as_deref() == Some(step.id.as_str());
+            let accepts_result = selected || (last && writer_selected);
+            let must_withhold = mandatory || (last && mandatory_selected);
             let mut args: Vec<_> = ["hook", "--adapter", adapter_id, "--binding"]
                 .into_iter()
                 .map(Into::into)
@@ -234,7 +256,7 @@ fn invoke(
                     }
                     std::io::stderr().write_all(&reply.stderr)?;
                     if output.status.success() {
-                        if protects_result {
+                        if accepts_result {
                             let value: serde_json::Value = serde_json::from_slice(&reply.stdout)?;
                             if value["continue"] == false && value["reason"].is_string() {
                                 return Ok(reply);
@@ -259,7 +281,7 @@ fn invoke(
                 aw_adapter::block_reason(adapter_id, &mut reply, "AW policy callback unavailable")?;
                 return Ok(reply);
             }
-            if protects_result && step.result_policy.as_ref().is_none_or(|p| !p.best_effort) {
+            if must_withhold {
                 return Ok(aw_adapter::callback::codex_withheld());
             }
         }

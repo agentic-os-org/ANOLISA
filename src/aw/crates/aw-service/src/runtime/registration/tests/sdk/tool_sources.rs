@@ -224,3 +224,112 @@ fn scope_owners_follow_the_steps_left_after_provider_discovery() {
         assert_eq!(policy["tool_owners"], expected);
     }
 }
+
+#[test]
+fn sdk_chains_result_writers_and_only_releases_checked_text() {
+    for (first, second, strict, expected) in [
+        ("mask", "compact", 0, "short [REDACTED]"),
+        ("mask", "skip", 0, "[REDACTED]"),
+        ("mask", "none", 1, "[REDACTED]"),
+        ("mask", "fail", 1, "[REDACTED]"),
+        ("mask", "timeout", 1, "[REDACTED]"),
+        ("mask", "fail", 2, "withhold"),
+        ("fail", "compact", 1, "withhold"),
+    ] {
+        let (f, mut cmd) = with_policy(|spec| {
+            let mut steps = Vec::new();
+            for (i, mode) in [(1, first), (2, second)] {
+                let name = format!("writer-{i}");
+                let mut provider = spec["providers"]["policy"].clone();
+                provider["config"] = json!({"mode":mode});
+                if mode == "timeout" {
+                    provider["timeout_ms"] = json!(750);
+                }
+                spec["providers"][&name] = provider;
+                let mut step = json!({"id":name,"provider":name,"operation":"transform",
+                    "effects":["replace_result"],
+                    "on_error":if strict == i {"withhold_result"} else {"report"},
+                    "assurance":if strict == i {"enforce"} else {"best_effort"}});
+                if mode == "skip" {
+                    step["match"] = json!({"tools":["native:sdk:other"]});
+                }
+                steps.push(step);
+            }
+            spec["events"]["tool.after"]["steps"] = json!(steps);
+        });
+        cmd["capabilities"]["events"]["tool.after"] = json!(["observe", "replace_result"]);
+        cmd["capabilities"]["failure_actions"] = json!({"tool.after":["withhold_result"]});
+        cmd["tool_sources"][0]["hooks"]["tool.after"] = json!({
+            "mode":"control","effects":["observe","replace_result"],"failure_actions":["withhold_result"]
+        });
+        let (_, id) = registered_task(&f, serde_json::from_value(cmd).unwrap());
+        let payload = json!({"api_version":"aw-hook-source/v1","event":"tool.after",
+            "aw_tool_source":"js","session_id":"session","call_id":"call","name":"echo","input":{},
+            "result":{"text":"sensitive output","status":42}});
+        let invoke = |step| {
+            f.runtime
+                .sdk_callback(
+                    &id,
+                    "tool.after",
+                    step,
+                    payload.clone(),
+                    false,
+                    Instant::now() + Duration::from_secs(6),
+                    None,
+                )
+                .unwrap()
+        };
+        let reply = if first == "fail" {
+            invoke("writer-1")
+        } else if second == "compact" {
+            std::thread::scope(|threads| {
+                let last = threads.spawn(|| invoke("writer-2"));
+                std::thread::sleep(Duration::from_millis(40));
+                assert!(!last.is_finished());
+                assert!(invoke("writer-1").get("directive").is_none());
+                last.join().unwrap()
+            })
+        } else {
+            assert!(invoke("writer-1").get("directive").is_none());
+            invoke("writer-2")
+        };
+        if expected == "withhold" {
+            assert_eq!(reply["directive"], json!({"type":"withhold_result"}));
+        } else {
+            assert_eq!(
+                reply["directive"],
+                json!({"type":"replace_result","result":{"text":expected,"status":42}})
+            );
+        }
+        let log = fs::read_to_string(f.directory.path().join("transforms.jsonl")).unwrap();
+        let requests: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            requests.len(),
+            if first == "fail" || second == "skip" {
+                1
+            } else {
+                2
+            }
+        );
+        if requests.len() == 2 {
+            let next = &requests[1];
+            assert!(!next.to_string().contains("sensitive output"));
+            assert_eq!(
+                next["event"]["tool"]["result"],
+                json!({"text":"[REDACTED]","status":42})
+            );
+            assert_eq!(
+                next["event"]["tool"]["result_projection"]["text"],
+                "[REDACTED]"
+            );
+            assert_ne!(requests[0]["input_digest"], next["input_digest"]);
+            aw_provider::Protocol::new()
+                .unwrap()
+                .parse_request(&serde_json::to_vec(next).unwrap())
+                .unwrap();
+        }
+    }
+}

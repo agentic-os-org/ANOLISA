@@ -10,7 +10,7 @@ mod transport;
 
 pub use aw_core::admission::AdapterCapabilities;
 pub use decision::BindingContext;
-pub use event::Event;
+pub use event::{Event, ResultState};
 pub use report::{
     CallFailure, CallRecord, Failure, FailureAction, Invocation, Method, NativeOutput,
     ObligationRecord, ObligationUpdate, PreparationFailure, ProcessOutput, StepOutput, StepTrace,
