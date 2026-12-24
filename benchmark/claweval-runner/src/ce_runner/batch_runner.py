@@ -42,7 +42,7 @@ from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
                        make_trace_dir, require_valid_config, resolve_cli_path,
                        resolve_config_file_path, resolve_task_paths_within_root,
                        task_agent_id, validate_task_dir_name,
-                       validate_trace_prefix)
+                       validate_task_id, validate_trace_prefix)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
     atomic_write_json,
@@ -137,8 +137,10 @@ def _collect_task_inputs(
         if not isinstance(task, dict):
             raise ValueError(f"{task_yaml}: expected task YAML mapping")
         task_id = task.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ValueError(f"{task_yaml}: expected a nonempty string task_id")
+        try:
+            task_id = validate_task_id(task_id)
+        except ValueError as exc:
+            raise ValueError(f"{task_yaml}: {exc}") from None
         if task_id in seen_ids:
             raise ValueError(f"Duplicate task_id {task_id!r}: {seen_ids[task_id]} and {task_yaml}")
         seen_ids[task_id] = task_yaml
@@ -173,7 +175,7 @@ def _validate_chunk_worker_ids(
     """Reject worker-ID collisions among tasks registered in one chunk."""
     seen_worker_ids: dict[str, str] = {}
     for task_yaml in chunk_tasks:
-        worker_id = task_agent_id(yaml_to_task_id[task_yaml].strip())
+        worker_id = task_agent_id(yaml_to_task_id[task_yaml])
         if worker_id in seen_worker_ids:
             raise ValueError(
                 f"Duplicate ClawEval worker ID {worker_id!r}: "

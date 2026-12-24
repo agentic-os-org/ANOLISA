@@ -284,10 +284,13 @@ finishes, the runner prints the path to the original session JSONL. Copy it
 before running the task again. You can inspect the answer or retry conversion
 without repeating the agent run. No grade is produced for a failed conversion.
 
-Batch inputs must select each task YAML only once and declare unique, nonempty string
-`task_id` values. Duplicate selections (including directory aliases), conflicting IDs,
-and unreadable or invalid task YAMLs produce an error before gateway or worker setup.
-Use `--trials` to execute a task repeatedly.
+Single and batch inputs must declare nonempty, single-segment `task_id` values
+without leading/trailing whitespace, path separators, drive/colon prefixes,
+control characters, or leading dots; batch runs also require each task YAML and
+`task_id` to be unique. Duplicate selections (including directory aliases),
+invalid or path-escaping IDs, and unreadable or malformed task YAMLs fail before
+trace directory creation, gateway checks, or worker setup. Use `--trials` to
+execute a task repeatedly.
 
 Before each batch trial, every declared `reset_endpoint` must return HTTP 2xx.
 If a reset fails, the runner records a trial error in `batch_results.json`

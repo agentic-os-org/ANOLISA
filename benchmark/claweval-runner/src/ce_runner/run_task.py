@@ -56,7 +56,7 @@ from ._common import (DEFAULT_AGENT_TIMEOUT_S, first_nonblank_config,
                        load_config, load_task_yaml, log, make_trace_dir,
                        require_valid_config, resolve_cli_path,
                        resolve_config_file_path, resolve_task_paths_within_root,
-                       validate_trace_prefix)
+                       validate_task_id, validate_trace_prefix)
 
 from . import __version__ as VERSION  # single source of truth
 
@@ -232,8 +232,12 @@ def run_single(args):
     require_valid_config(config_path, judge_config, model_config)
 
     task_yaml, task_dir = resolve_task(task_path)
-    task = load_task_yaml(task_yaml)
-    task_id = task["task_id"]
+    try:
+        task = load_task_yaml(task_yaml)
+        task_id = validate_task_id(task.get("task_id"))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        log(f"[ERROR] Invalid task YAML {task_yaml}: {exc}")
+        sys.exit(1)
 
     log("=" * 42)
     log(f" Task: {task_id}")
