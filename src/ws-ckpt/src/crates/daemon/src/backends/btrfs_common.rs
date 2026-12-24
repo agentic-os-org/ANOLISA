@@ -414,21 +414,136 @@ pub(crate) async fn migrate_backup_fd_rsync(backup_fd: OwnedFd, subvol_path: &Pa
     Ok(())
 }
 
-/// Restore a backup only when no previous subvolume can contain newer data.
-/// Call before creating storage and outside cleanup for the current init.
-pub async fn recover_orphan_backup(original_path: &str, subvol_path: &Path) -> Result<()> {
-    let orig = original_path.to_string();
-    let backup_exists = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let pinned = PinnedParent::open_for_workspace(&orig)?;
+fn open_pinned_orphan(
+    raw_workspace: &str,
+    peer_uid: Option<u32>,
+    allow_missing_parent: bool,
+) -> Result<Option<(PinnedParent, Option<libc::stat>)>> {
+    let deny = |msg: String| -> anyhow::Error { InitPermissionDenied(msg).into() };
+    let trimmed = raw_workspace.trim_end_matches('/');
+    if let Some(uid) = peer_uid {
+        let path = Path::new(trimmed);
+        if trimmed.is_empty()
+            || !path.is_absolute()
+            || trimmed.ends_with("/.")
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(deny(format!(
+                "non-root caller uid {uid} may not use non-canonical workspace path {raw_workspace:?}"
+            )));
+        }
+    }
+    let pinned = match PinnedParent::open_for_workspace(raw_workspace) {
+        Ok(p) => p,
+        Err(e) if allow_missing_parent && e.downcast_ref::<Errno>() == Some(&Errno::ENOENT) => {
+            return Ok(None)
+        }
+        Err(e) if peer_uid.is_some() => return Err(deny(format!("{e:#}"))),
+        Err(e) => return Err(e),
+    };
+    if let Some(uid) = peer_uid {
+        let parent_st = fstat(pinned.fd.as_raw_fd()).map_err(|e| {
+            deny(format!(
+                "cannot inspect parent {:?}: {e}",
+                pinned.parent_path
+            ))
+        })?;
+        if parent_st.st_uid != uid {
+            return Err(deny(format!(
+                "caller uid {uid} does not own parent directory {:?}",
+                pinned.parent_path
+            )));
+        }
+        let raw_fd = Some(pinned.fd.as_raw_fd());
         match fstatat(
-            Some(pinned.fd.as_raw_fd()),
-            pinned.backup_name.as_os_str(),
+            raw_fd,
+            pinned.ws_name.as_os_str(),
             AtFlags::AT_SYMLINK_NOFOLLOW,
         ) {
-            Ok(_) => Ok(true),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(e) => Err(anyhow::Error::new(e)),
+            Ok(st) if SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFLNK) => {
+                return Err(deny(format!(
+                    "non-root caller uid {uid} may not use symlink workspace path {raw_workspace:?}"
+                )));
+            }
+            Ok(st) if st.st_uid != uid => {
+                return Err(deny(format!(
+                    "caller uid {uid} does not own workspace {raw_workspace:?}"
+                )));
+            }
+            Ok(_) | Err(Errno::ENOENT) => {}
+            Err(e) => return Err(deny(format!("cannot inspect {raw_workspace:?}: {e}"))),
         }
+    }
+    let backup_st = match fstatat(
+        Some(pinned.fd.as_raw_fd()),
+        pinned.backup_name.as_os_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => {
+            if let Some(uid) = peer_uid {
+                let ft = SFlag::from_bits_truncate(st.st_mode);
+                if st.st_uid != uid || ft.contains(SFlag::S_IFLNK) || !ft.contains(SFlag::S_IFDIR) {
+                    return Err(deny(format!(
+                        "caller uid {uid} is not authorized for orphan backup {:?}",
+                        pinned.backup_display
+                    )));
+                }
+            }
+            Some(st)
+        }
+        Err(Errno::ENOENT) => None,
+        Err(e) if peer_uid.is_some() => {
+            return Err(deny(format!(
+                "cannot inspect {:?}: {e}",
+                pinned.backup_display
+            )));
+        }
+        Err(e) => return Err(anyhow::Error::new(e)),
+    };
+    Ok(Some((pinned, backup_st)))
+}
+
+pub(crate) fn authorize_unregistered_path(
+    raw_workspace: &str,
+    peer_uid: u32,
+) -> std::result::Result<(), String> {
+    open_pinned_orphan(raw_workspace, Some(peer_uid), true)
+        .map(|_| ())
+        .map_err(|e| {
+            e.downcast_ref::<InitPermissionDenied>()
+                .map(|d| d.0.clone())
+                .unwrap_or_else(|| format!("{e:#}"))
+        })
+}
+
+pub(crate) async fn inspect_orphan_backup_entry(
+    original_path: &str,
+    peer_uid: Option<u32>,
+) -> Result<Option<(u64, u64)>> {
+    let orig = original_path.to_string();
+    tokio::task::spawn_blocking(move || -> Result<Option<(u64, u64)>> {
+        Ok(open_pinned_orphan(&orig, peer_uid, true)?
+            .and_then(|(_, st)| st)
+            .map(|st| (st.st_dev, st.st_ino)))
+    })
+    .await
+    .context("orphan backup inspect task failed")?
+}
+
+/// Restore a backup only when no previous subvolume can contain newer data.
+/// Call before creating storage and outside cleanup for the current init.
+pub async fn recover_orphan_backup(
+    original_path: &str,
+    subvol_path: &Path,
+    peer_uid: Option<u32>,
+) -> Result<()> {
+    let orig = original_path.to_string();
+    let backup_exists = tokio::task::spawn_blocking(move || -> Result<bool> {
+        Ok(open_pinned_orphan(&orig, peer_uid, peer_uid.is_some())?
+            .and_then(|(_, st)| st)
+            .is_some())
     })
     .await
     .context("orphan backup check task failed")??;
@@ -450,27 +565,26 @@ pub async fn recover_orphan_backup(original_path: &str, subvol_path: &Path) -> R
             original_path
         );
     }
-    restore_orphan_backup(original_path).await
+    restore_orphan_backup(original_path, peer_uid).await
 }
 
 /// Restore the complete pre-init backup without deleting any migrated storage.
 /// Refuse occupied destinations so both versions of user data survive.
-pub async fn restore_orphan_backup(original_path: &str) -> Result<()> {
+pub async fn restore_orphan_backup(original_path: &str, peer_uid: Option<u32>) -> Result<()> {
     let orig = original_path.to_string();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let pinned = PinnedParent::open_for_workspace(&orig)?;
-        let backup_st = fstatat(
-            Some(pinned.fd.as_raw_fd()),
-            pinned.backup_name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        )
-        .map_err(std::io::Error::from)?;
-        let backup_ft = SFlag::from_bits_truncate(backup_st.st_mode);
-        if backup_ft.contains(SFlag::S_IFLNK) || !backup_ft.contains(SFlag::S_IFDIR) {
-            bail!(
-                "orphan backup {:?} is not a regular directory",
-                pinned.backup_display
-            );
+        let (pinned, backup_st) =
+            open_pinned_orphan(&orig, peer_uid, false)?.expect("allow_missing_parent is false");
+        let backup_st =
+            backup_st.ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        if peer_uid.is_none() {
+            let backup_ft = SFlag::from_bits_truncate(backup_st.st_mode);
+            if backup_ft.contains(SFlag::S_IFLNK) || !backup_ft.contains(SFlag::S_IFDIR) {
+                bail!(
+                    "orphan backup {:?} is not a regular directory",
+                    pinned.backup_display
+                );
+            }
         }
         match fstatat(
             Some(pinned.fd.as_raw_fd()),
@@ -479,6 +593,15 @@ pub async fn restore_orphan_backup(original_path: &str) -> Result<()> {
         ) {
             Ok(st) => {
                 let ft = SFlag::from_bits_truncate(st.st_mode);
+                if let Some(uid) = peer_uid {
+                    if ft.contains(SFlag::S_IFLNK) || st.st_uid != uid {
+                        return Err(InitPermissionDenied(format!(
+                            "caller uid {uid} is not authorized to replace {:?}",
+                            orig
+                        ))
+                        .into());
+                    }
+                }
                 if ft.contains(SFlag::S_IFLNK) {
                     unlinkat(
                         Some(pinned.fd.as_raw_fd()),
@@ -5144,7 +5267,7 @@ set_xattr       ./s3/newcap                     name=security.capability data=\x
             .await
             .unwrap();
 
-        recover_orphan_backup(orig.to_str().unwrap(), &subvol)
+        recover_orphan_backup(orig.to_str().unwrap(), &subvol, None)
             .await
             .unwrap();
 
@@ -5169,7 +5292,7 @@ set_xattr       ./s3/newcap                     name=security.capability data=\x
             .await
             .unwrap();
 
-        recover_orphan_backup(orig.to_str().unwrap(), &subvol)
+        recover_orphan_backup(orig.to_str().unwrap(), &subvol, None)
             .await
             .unwrap();
 
@@ -5194,7 +5317,7 @@ set_xattr       ./s3/newcap                     name=security.capability data=\x
         // Simulate a test fixture's `rm -rf + mkdir -p` leaving an empty dir.
         tokio::fs::create_dir(&orig).await.unwrap();
 
-        recover_orphan_backup(orig.to_str().unwrap(), &subvol)
+        recover_orphan_backup(orig.to_str().unwrap(), &subvol, None)
             .await
             .unwrap();
 
@@ -5221,7 +5344,7 @@ set_xattr       ./s3/newcap                     name=security.capability data=\x
             .unwrap();
         tokio::fs::symlink(&ghost, &orig).await.unwrap(); // dangling symlink
 
-        recover_orphan_backup(orig.to_str().unwrap(), &subvol)
+        recover_orphan_backup(orig.to_str().unwrap(), &subvol, None)
             .await
             .unwrap();
 
@@ -5248,7 +5371,7 @@ set_xattr       ./s3/newcap                     name=security.capability data=\x
             .await
             .unwrap();
 
-        let err = recover_orphan_backup(orig.to_str().unwrap(), &subvol)
+        let err = recover_orphan_backup(orig.to_str().unwrap(), &subvol, None)
             .await
             .unwrap_err();
         let msg = format!("{:#}", err);
@@ -5278,7 +5401,7 @@ set_xattr       ./s3/newcap                     name=security.capability data=\x
             .await
             .unwrap();
 
-        let err = recover_orphan_backup(orig.to_str().unwrap(), &subvol)
+        let err = recover_orphan_backup(orig.to_str().unwrap(), &subvol, None)
             .await
             .unwrap_err();
         let msg = format!("{:#}", err);
@@ -6439,7 +6562,7 @@ rootfs / rootfs rw 0 0
         let link_parent = tmp.path().join("link");
         symlink(&outside, &link_parent).unwrap();
 
-        let err = restore_orphan_backup(link_parent.join("ws").to_str().unwrap())
+        let err = restore_orphan_backup(link_parent.join("ws").to_str().unwrap(), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err:#}");
@@ -6525,5 +6648,55 @@ rootfs / rootfs rw 0 0
                 .downcast_ref::<InitPermissionDenied>()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn orphan_helpers_enforce_pinned_peer_uid_and_reject_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("owned");
+        let ws = parent.join("ws");
+        let bak = parent.join("ws.pre-init-bak");
+        let subvol = tmp.path().join("subvol");
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(bak.join("data.txt"), b"keep").unwrap();
+        let owner_uid = std::fs::symlink_metadata(&parent).unwrap().uid();
+        let wrong_uid = if owner_uid == 65_534 { 65_533 } else { 65_534 };
+
+        assert!(authorize_unregistered_path(ws.to_str().unwrap(), wrong_uid).is_err());
+        assert!(authorize_unregistered_path("relative/ws", owner_uid).is_err());
+        let link_parent = tmp.path().join("link-parent");
+        symlink(&parent, &link_parent).unwrap();
+        assert!(
+            authorize_unregistered_path(link_parent.join("ws").to_str().unwrap(), owner_uid)
+                .is_err()
+        );
+        assert!(
+            recover_orphan_backup(ws.to_str().unwrap(), &subvol, Some(wrong_uid))
+                .await
+                .unwrap_err()
+                .downcast_ref::<InitPermissionDenied>()
+                .is_some()
+        );
+        assert!(restore_orphan_backup(ws.to_str().unwrap(), Some(wrong_uid))
+            .await
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+
+        symlink(tmp.path().join("dangling"), &ws).unwrap();
+        assert!(authorize_unregistered_path(ws.to_str().unwrap(), owner_uid).is_err());
+        assert!(restore_orphan_backup(ws.to_str().unwrap(), Some(owner_uid))
+            .await
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        std::fs::remove_file(&ws).unwrap();
+
+        recover_orphan_backup(ws.to_str().unwrap(), &subvol, Some(owner_uid))
+            .await
+            .unwrap();
+        assert!(ws.join("data.txt").is_file());
     }
 }

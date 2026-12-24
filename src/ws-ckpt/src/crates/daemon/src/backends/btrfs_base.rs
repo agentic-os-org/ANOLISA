@@ -298,7 +298,8 @@ impl StorageBackend for BtrfsBaseBackend {
         if let Some(expected) = verified {
             btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
         }
-        recover_orphan_backup(original_path, &self.data_root.join(ws_id)).await?;
+        let peer_uid = verified.map(|v| v.peer_uid);
+        recover_orphan_backup(original_path, &self.data_root.join(ws_id), peer_uid).await?;
 
         // Resolve symlink to real path to avoid copying the symlink itself
         let resolved = resolve_symlink_path(original_path).await?;

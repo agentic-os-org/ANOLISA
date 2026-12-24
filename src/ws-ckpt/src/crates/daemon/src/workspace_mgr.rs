@@ -182,13 +182,35 @@ async fn adopt_existing_subvol(
     })
 }
 
+pub(crate) fn map_orphan_error(result: anyhow::Result<Response>) -> anyhow::Result<Response> {
+    match result {
+        Err(err) => {
+            if let Some(denied) =
+                err.downcast_ref::<ws_ckpt_common::backend::InitPermissionDenied>()
+            {
+                return Ok(error_resp(
+                    ErrorCode::PermissionDenied,
+                    format!("permission denied: {denied}"),
+                ));
+            }
+            Err(err)
+        }
+        ok => ok,
+    }
+}
+
 // Resolve the parent only: an interrupted init may have removed the final
 // directory or left a dangling workspace symlink.
 pub(crate) async fn orphan_workspace_path(
     workspace: &str,
+    peer_uid: Option<u32>,
 ) -> anyhow::Result<Option<std::path::PathBuf>> {
-    let path = std::path::Path::new(strip_trailing_slashes(workspace));
-    let original = match normalize_registration_path(path) {
+    let trimmed = strip_trailing_slashes(workspace);
+    if let Some(uid) = peer_uid {
+        crate::backends::btrfs_common::authorize_unregistered_path(trimmed, uid)
+            .map_err(ws_ckpt_common::backend::InitPermissionDenied)?;
+    }
+    let original = match normalize_registration_path(std::path::Path::new(trimmed)) {
         Ok(path) => path,
         Err(error)
             if error
@@ -199,16 +221,20 @@ pub(crate) async fn orphan_workspace_path(
         }
         Err(error) => return Err(error),
     };
+    if original == std::path::Path::new("/") {
+        return Ok(tokio::fs::symlink_metadata("/.pre-init-bak")
+            .await
+            .ok()
+            .map(|_| original));
+    }
     let original_str = original
         .to_str()
         .context("workspace path is not valid UTF-8")?;
-    match tokio::fs::symlink_metadata(crate::backends::btrfs_common::backup_path_for(original_str))
-        .await
-    {
-        Ok(_) => Ok(Some(original)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    Ok(
+        crate::backends::btrfs_common::inspect_orphan_backup_entry(original_str, peer_uid)
+            .await?
+            .map(|_| original),
+    )
 }
 
 // A truncated path hash is not proof of ownership. Candidates block automatic
@@ -287,7 +313,10 @@ impl InitAuthorization {
 
     pub(crate) fn verify_target(&self, raw_workspace: &str) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
-        let raw_path = Path::new(raw_workspace);
+        let trimmed = strip_trailing_slashes(raw_workspace);
+        let peer_uid = self.peer_uid();
+        crate::backends::btrfs_common::authorize_unregistered_path(trimmed, peer_uid)?;
+        let raw_path = Path::new(trimmed);
         let raw_meta = match std::fs::symlink_metadata(raw_path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -391,7 +420,12 @@ pub(crate) async fn init_authorized(
             ));
         }
     }
-    if let Some(original) = orphan_workspace_path(workspace).await? {
+    let init_peer_uid = authorized.map(InitAuthorization::peer_uid);
+    let orphan = match orphan_workspace_path(workspace, init_peer_uid).await {
+        Ok(path) => path,
+        Err(e) => return map_orphan_error(Err(e)),
+    };
+    if let Some(original) = orphan {
         if state.registration_path_is_internal(&original)? || original == std::path::Path::new("/")
         {
             return Ok(error_resp(
@@ -413,7 +447,15 @@ pub(crate) async fn init_authorized(
                         .data_root()
                         .join(generate_ws_id_base(original_str))
                 });
-            crate::backends::btrfs_common::recover_orphan_backup(original_str, &subvol).await?;
+            if let Err(e) = crate::backends::btrfs_common::recover_orphan_backup(
+                original_str,
+                &subvol,
+                init_peer_uid,
+            )
+            .await
+            {
+                return map_orphan_error(Err(e));
+            }
         }
     }
     // 1. Canonicalize (resolves symlinks to real path)
@@ -1365,31 +1407,39 @@ async fn wipe_index_dir(state: &Arc<DaemonState>, ws_id: &str) {
 pub async fn recover_workspace(
     state: &Arc<DaemonState>,
     workspace: &str,
+    peer_uid: Option<u32>,
 ) -> anyhow::Result<Response> {
-    recover_workspace_inner(state, workspace, None).await
+    map_orphan_error(recover_workspace_inner(state, workspace, None, peer_uid).await)
 }
 
 pub async fn recover_workspace_confirmed(
     state: &Arc<DaemonState>,
     preview: &ws_ckpt_common::RecoveryPreview,
+    peer_uid: Option<u32>,
 ) -> anyhow::Result<Response> {
     let workspace = preview
         .ws_id
         .as_deref()
         .unwrap_or(&preview.registration_path);
-    recover_workspace_inner(state, workspace, Some(preview)).await
+    map_orphan_error(recover_workspace_inner(state, workspace, Some(preview), peer_uid).await)
 }
 
 async fn recover_workspace_inner(
     state: &Arc<DaemonState>,
     workspace: &str,
     expected: Option<&ws_ckpt_common::RecoveryPreview>,
+    peer_uid: Option<u32>,
 ) -> anyhow::Result<Response> {
     let _init_guard = state.init_lock.lock().await;
+    let expect_registered = expected.is_some_and(|preview| preview.ws_id.is_some());
     // 1. resolve workspace (by ID, path, or relative)
-    let mut resolved = state.resolve_workspace(workspace).await;
-    if resolved.is_none() {
-        if let Some(original) = orphan_workspace_path(workspace).await? {
+    let mut resolved = if expect_registered {
+        state.get_by_wsid(workspace)
+    } else {
+        state.resolve_workspace(workspace).await
+    };
+    if resolved.is_none() && !expect_registered {
+        if let Some(original) = orphan_workspace_path(workspace, peer_uid).await? {
             crate::workspace_actions::check_path(state, &original)?;
             // Parent aliases can hide a registered workspace from full-path
             // canonicalization, which follows the final managed symlink.
@@ -1407,13 +1457,15 @@ async fn recover_workspace_inner(
                     ));
                 }
                 if let Some(expected) = expected {
-                    let current = crate::recover_preview::orphan_preview(state, &original).await?;
+                    let current =
+                        crate::recover_preview::orphan_preview(state, &original, peer_uid).await?;
                     if &current != expected {
                         return Ok(recovery_preview_changed());
                     }
                 }
                 let retained = orphan_storage_paths(state, original_str).await?;
-                crate::backends::btrfs_common::restore_orphan_backup(original_str).await?;
+                crate::backends::btrfs_common::restore_orphan_backup(original_str, peer_uid)
+                    .await?;
                 return Ok(Response::RecoverWithWarning {
                     workspace: original_str.to_string(),
                     warning: format!(
@@ -1441,6 +1493,16 @@ async fn recover_workspace_inner(
             format!("workspace not found: {}", workspace),
         ));
     };
+    if let Some(uid) = peer_uid {
+        if crate::dispatcher::workspace_owner_uid(&ws_lock).await != Some(uid) {
+            return Ok(error_resp(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "permission denied: caller uid {uid} is not authorized for workspace {workspace:?}"
+                ),
+            ));
+        }
+    }
     let ws = ws_lock.read().await;
     if let Some(expected) = expected {
         let current = crate::recover_preview::registered_preview(state, &ws).await?;
@@ -2957,7 +3019,7 @@ mod tests {
                 .await
                 .is_err());
             assert!(subvol.join("partial").exists());
-            let response = recover_workspace(&state, original_str).await.unwrap();
+            let response = recover_workspace(&state, original_str, None).await.unwrap();
             match response {
                 Response::RecoverWithWarning { warning, .. } => {
                     assert!(warning.contains(subvol.to_str().unwrap()))
@@ -3054,7 +3116,7 @@ mod tests {
         ));
         assert!(state.get_by_wsid(ws_id).is_some());
         tokio::fs::remove_dir(&subvol).await.unwrap();
-        let error = recover_workspace(&state, ws_id).await.unwrap_err();
+        let error = recover_workspace(&state, ws_id, None).await.unwrap_err();
         assert!(format!("{error:#}").contains("ws-ckpt unregister"));
         assert!(
             tokio::fs::symlink_metadata(&original).await.is_ok(),
@@ -3230,7 +3292,7 @@ mod tests {
             } else {
                 original.clone()
             };
-            let response = recover_workspace(&state, input.to_str().unwrap())
+            let response = recover_workspace(&state, input.to_str().unwrap(), None)
                 .await
                 .unwrap();
             let archive = format!("{backup}.recovered-2");
@@ -3309,7 +3371,7 @@ mod tests {
             test_backend(),
             test_state_dir(),
         ));
-        let resp = recover_workspace(&state, "/nonexistent/path/12345")
+        let resp = recover_workspace(&state, "/nonexistent/path/12345", None)
             .await
             .unwrap();
         match resp {
@@ -3375,7 +3437,7 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = recover_workspace(&state, &canon.to_string_lossy())
+        let resp = recover_workspace(&state, &canon.to_string_lossy(), None)
             .await
             .unwrap();
         assert!(matches!(resp, Response::RecoverOk { .. }));
@@ -3428,7 +3490,7 @@ mod tests {
         let manifest = tokio::fs::read(&manifest_path).await.unwrap();
         ws_ckpt_common::persist::test_support::fail_next_atomic_rename(manifest_path.clone());
 
-        let response = recover_workspace(&state, ws_id).await.unwrap();
+        let response = recover_workspace(&state, ws_id, None).await.unwrap();
         assert!(
             matches!(response, Response::Error { code: ErrorCode::InternalError, ref message }
                 if message.contains("were restored") && message.contains("ws-ckpt unregister")),
@@ -3504,7 +3566,7 @@ mod tests {
             .unwrap();
 
         let Response::RecoverWithWarning { warning, .. } =
-            recover_workspace(&state, &canon.to_string_lossy())
+            recover_workspace(&state, &canon.to_string_lossy(), None)
                 .await
                 .unwrap()
         else {
@@ -3559,7 +3621,7 @@ mod tests {
             )
             .unwrap();
         let Response::RecoverPreviewOk { preview } =
-            crate::recover_preview::preview(&state, alias.to_str().unwrap())
+            crate::recover_preview::preview(&state, alias.to_str().unwrap(), None)
                 .await
                 .unwrap()
         else {
@@ -3572,7 +3634,9 @@ mod tests {
         let physical = backend.snapshots_root().join("ws-A/unindexed");
         std::fs::create_dir_all(&physical).unwrap();
         assert!(matches!(
-            recover_workspace_confirmed(&state, &preview).await.unwrap(),
+            recover_workspace_confirmed(&state, &preview, None)
+                .await
+                .unwrap(),
             Response::Error {
                 code: ErrorCode::ConfirmationRequired,
                 ..
@@ -3580,7 +3644,7 @@ mod tests {
         ));
         assert_eq!(backend.recover_call_count(), 0);
         let Response::RecoverPreviewOk { preview } =
-            crate::recover_preview::preview(&state, alias.to_str().unwrap())
+            crate::recover_preview::preview(&state, alias.to_str().unwrap(), None)
                 .await
                 .unwrap()
         else {
@@ -3597,7 +3661,7 @@ mod tests {
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(backend.data_root().join("ws-B"), &alias).unwrap();
         assert!(
-            matches!(recover_workspace_confirmed(&state, &preview).await.unwrap(), Response::RecoverOk { workspace } if workspace == owner.to_str().unwrap())
+            matches!(recover_workspace_confirmed(&state, &preview, None).await.unwrap(), Response::RecoverOk { workspace } if workspace == owner.to_str().unwrap())
         );
         assert_eq!(backend.recover_call_count(), 1);
         assert!(state.get_by_wsid("ws-A").is_none());
@@ -3642,7 +3706,7 @@ mod tests {
         let state_for_task = state.clone();
         let canon_str = canon.to_string_lossy().to_string();
         let handle = tokio::spawn(async move {
-            recover_workspace(&state_for_task, &canon_str)
+            recover_workspace(&state_for_task, &canon_str, None)
                 .await
                 .unwrap()
         });
@@ -3674,7 +3738,7 @@ mod tests {
             backend.clone() as Arc<dyn StorageBackend>,
             tempfile::tempdir().unwrap().path().to_path_buf(),
         ));
-        let resp = recover_workspace(&state, "/nonexistent/path/xyz")
+        let resp = recover_workspace(&state, "/nonexistent/path/xyz", None)
             .await
             .unwrap();
         match resp {
@@ -4227,12 +4291,16 @@ mod tests {
         let (source, b, b_id, c_id) = fork_chain(&temp, &state, &source_path).await;
 
         let Response::RecoverPreviewOk { preview } =
-            crate::recover_preview::preview(&state, &b).await.unwrap()
+            crate::recover_preview::preview(&state, &b, None)
+                .await
+                .unwrap()
         else {
             panic!("expected a recovery preview")
         };
         assert!(matches!(
-            recover_workspace_confirmed(&state, &preview).await.unwrap(),
+            recover_workspace_confirmed(&state, &preview, None)
+                .await
+                .unwrap(),
             Response::RecoverOk { .. }
         ));
         assert!(
@@ -4371,7 +4439,7 @@ mod tests {
                     state.index_dir(&children[1]).join(FORK_ORIGIN_FILE),
                 );
             }
-            let error = recover_workspace(&state, &b).await.unwrap_err();
+            let error = recover_workspace(&state, &b, None).await.unwrap_err();
             let expected = if backend_failure {
                 "backend refused"
             } else {
@@ -4498,7 +4566,7 @@ mod tests {
             let bad = if malformed_parent { &parent } else { &child };
             let file = state.index_dir(bad).join(FORK_ORIGIN_FILE);
             tokio::fs::write(&file, b"{").await.unwrap();
-            assert!(recover_workspace(&state, &b).await.is_err());
+            assert!(recover_workspace(&state, &b, None).await.is_err());
             assert_eq!(
                 backend
                     .recover_calls
@@ -5276,5 +5344,57 @@ mod tests {
             state.get_by_wsid(ws_id).is_none(),
             "workspace must not be registered when owner_uid backfill fails to persist"
         );
+    }
+
+    #[tokio::test]
+    async fn init_and_recover_enforce_peer_uid_under_init_lock() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            dir.path().join("state"),
+        ));
+
+        let parent = dir.path().join("victim");
+        let ws = parent.join("proj");
+        let bak = parent.join("proj.pre-init-bak");
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(bak.join("secret.txt"), "keep").unwrap();
+        let owner_uid = std::fs::symlink_metadata(&bak).unwrap().uid();
+        let wrong_uid = if owner_uid == 65_534 { 65_533 } else { 65_534 };
+
+        let unseen = InitAuthorization::NonRootUnseen {
+            peer_uid: wrong_uid,
+        };
+        assert!(matches!(
+            init_authorized(&state, &ws.to_string_lossy(), Some(&unseen))
+                .await
+                .unwrap(),
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+        assert!(bak.join("secret.txt").is_file());
+
+        // Registered & legacy workspaces recheck owner_uid under init_lock.
+        let reg_ws = dir.path().join("reg-ws");
+        std::fs::create_dir(&reg_ws).unwrap();
+        let mut idx = SnapshotIndex::new(reg_ws.clone());
+        idx.owner_uid = None;
+        state
+            .register_workspace("ws-legacy".to_string(), reg_ws, idx)
+            .unwrap();
+        assert!(matches!(
+            recover_workspace(&state, "ws-legacy", Some(wrong_uid))
+                .await
+                .unwrap(),
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                ..
+            }
+        ));
     }
 }
