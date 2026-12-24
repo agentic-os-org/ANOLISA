@@ -4,6 +4,7 @@ use ktuner_engine::{
     self as engine, category, detect, evaluate, rules, services, tuner, Recommendation,
 };
 use serde_json::json;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "ktuner", version, about = "Deterministic kernel-tuning engine")]
@@ -28,6 +29,8 @@ enum Commands {
         #[arg(long)]
         only: Vec<String>,
     },
+    /// Compare recommendations in two saved check reports without probing the host
+    Diff { before: PathBuf, after: PathBuf },
     /// Apply tuning recommendations
     Tune {
         #[arg(long)]
@@ -117,6 +120,7 @@ fn main() {
             exclude,
             only,
         } => cmd_check(cats, conservative, exclude, only),
+        Commands::Diff { before, after } => cmd_diff(&before, &after),
         Commands::Tune {
             dry_run,
             conservative,
@@ -188,6 +192,76 @@ fn print_error_json(body: &serde_json::Value) {
     let rendered = serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string());
     let mut stderr = std::io::stderr().lock();
     let _ = std::io::Write::write_fmt(&mut stderr, format_args!("{rendered}\n"));
+}
+
+// Project the stable part of a check row. Descriptive metadata, including the
+// reason, can change independently of the advice or its applicability.
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+struct SavedAdvice {
+    param: String,
+    current: String,
+    recommended: String,
+    writable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<String>,
+}
+
+fn saved_advice(path: &Path) -> Result<std::collections::BTreeMap<String, SavedAdvice>> {
+    use anyhow::{ensure, Context};
+    use serde::Deserialize;
+
+    let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let report: serde_json::Value =
+        serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?;
+    let rows = report["recommendations"]
+        .as_array()
+        .with_context(|| format!("{}: expected a recommendations array", path.display()))?;
+    let mut index = std::collections::BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let location = || format!("{}: recommendations[{i}]", path.display());
+        ensure!(row.is_object(), "{} must be an object", location());
+        let advice = SavedAdvice::deserialize(row).with_context(location)?;
+        ensure!(
+            !advice.param.trim().is_empty(),
+            "{} has a blank param",
+            location()
+        );
+        if let Some(reason) = row.get("skip_reason") {
+            ensure!(
+                reason.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{} has an invalid skip_reason",
+                location()
+            );
+        }
+        let name = advice.param.clone();
+        ensure!(
+            index.insert(name, advice).is_none(),
+            "{} repeats parameter {}",
+            location(),
+            row["param"]
+        );
+    }
+    Ok(index)
+}
+
+fn cmd_diff(before: &Path, after: &Path) -> Result<i32> {
+    let before = saved_advice(before)?;
+    let mut after = saved_advice(after)?;
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    // Exact keys keep similarly named parameters distinct. Both maps iterate
+    // in parameter order, including the additions left after matching.
+    for (param, old) in before {
+        match after.remove(&param) {
+            None => removed.push(old),
+            Some(new) if old != new => changed.push(json!({"before": old, "after": new})),
+            Some(_) => {}
+        }
+    }
+    let added: Vec<_> = after.into_values().collect();
+    let differs = !added.is_empty() || !removed.is_empty() || !changed.is_empty();
+    print_json(&json!({"added": added, "removed": removed, "changed": changed}))?;
+    Ok(i32::from(differs))
 }
 
 fn cmd_check(

@@ -17,6 +17,9 @@ ktuner check --conservative    # high-confidence only
 ktuner check --only vm.swappiness   # report only the named parameters
 ktuner check --exclude vm.dirty_ratio   # report everything but this one
 
+# Compare two saved reports offline, without root
+ktuner diff before.json after.json
+
 # Apply recommendations (requires root)
 sudo ktuner tune --dry-run     # preview, no changes
 sudo ktuner tune               # apply all
@@ -65,6 +68,25 @@ keeps its JSON counts on stdout and preserves the ledger for retry; a persisted
 file that survived the cleanup counts as a failure there, because it re-applies
 the tuned values on the next boot, and a ledger that survived keeps
 `rollback --list` reporting the entries of a restore that already ran.
+
+### Compare saved check reports
+
+Run `ktuner check > before.json` before maintenance and
+`ktuner check > after.json` afterwards, using the same options both times.
+`check` exits 1 when it finds recommendations, so keep that report too.
+Copy the files to any machine with ktuner and run
+`ktuner diff before.json after.json`. It reads only the two reports.
+
+The JSON arrays `added`, `removed` and `changed` are sorted by the exact
+`param` string. Each addition or removal shows the recorded `param`,
+`current`, `recommended`, `writable` and optional `skip_reason`.
+Changes contain both `before` and `after` records. Row order, explanations,
+host metadata and scores do not affect the comparison. A removed row can
+also result from a filter or workload change. It does not prove a fix.
+
+`diff` exits 0 for no differences, 1 for differences and 2 for an input
+or command error. An unreadable file, invalid recommendation or repeated
+parameter produces a JSON error on stderr and no partial comparison.
 
 ### check output
 
