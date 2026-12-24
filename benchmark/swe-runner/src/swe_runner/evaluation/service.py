@@ -161,7 +161,7 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
     if not stat.S_ISREG(info.st_mode):
         raise PredictionInputError(error)
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_evaluation_fields)
     except (OSError, ValueError) as exc:
         raise PredictionInputError(error) from exc
     if not isinstance(saved, dict):
@@ -218,11 +218,11 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str) -> No
         raise PredictionInputError(error) from exc
 
 
-def _unique_report_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Reject ambiguous instance IDs and verdicts before json drops an earlier value."""
+def _unique_evaluation_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous grading sources and verdicts before JSON drops an earlier value."""
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError("duplicate field in completed report")
+        raise ValueError("duplicate field in saved evaluation data")
     return fields
 
 
@@ -253,7 +253,7 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
         try:
             if not stat.S_ISREG(report_info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
                 raise PredictionInputError(report_error)
-            report = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_report_fields)
+            report = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_evaluation_fields)
         except (OSError, ValueError, RecursionError) as exc:
             raise PredictionInputError(report_error) from exc
         verdict = report.get(instance) if isinstance(report, dict) else None

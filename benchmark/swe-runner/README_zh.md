@@ -435,8 +435,8 @@ OpenClaw profile、session 和 sandbox agent。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
 
 复用 `--run-id` 时，请保持数据集和分区不变。如果 SWE-bench 已保存 `run.json`，
-工具会在发布预测前核对解析后的数据集和分区。评测来源不同或元数据无法读取时，
-请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
+工具会在发布预测前核对解析后的数据集和分区。评测来源变化、`run.json` 无法读取
+或含有重复字段时，请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
 
 使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
 SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
