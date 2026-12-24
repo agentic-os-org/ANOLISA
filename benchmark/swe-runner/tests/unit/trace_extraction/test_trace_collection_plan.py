@@ -57,6 +57,13 @@ class TestResolveWithStart:
         assert plan.start_ns == 1000 * 1_000_000_000
         assert plan.end_ns > 0
 
+    def test_start_with_openclaw_profiles_dir(self, tmp_path):
+        profiles_dir = tmp_path / "openclaw-profiles"
+        plan = TraceCollectionPlan.resolve(start="1000", end="2000", openclaw_profiles_dir=profiles_dir)
+        assert plan.should_collect is True
+        assert plan.profiles_root == profiles_dir
+        assert plan.profile_dirs is None
+
 
 class TestResolveWithMetadata:
     """Cases where --run-metadata is provided."""
@@ -147,6 +154,10 @@ class TestResolveErrors:
     def test_end_without_start_or_metadata_raises(self):
         with pytest.raises(ExtractionError, match="--end requires --start or --run-metadata"):
             TraceCollectionPlan.resolve(end="1000")
+
+    def test_openclaw_profiles_dir_without_start_or_metadata_raises(self, tmp_path):
+        with pytest.raises(ExtractionError, match="--openclaw-profiles-dir requires --start or --run-metadata"):
+            TraceCollectionPlan.resolve(openclaw_profiles_dir=tmp_path / "openclaw-profiles")
 
     def test_end_less_than_start_raises(self):
         with pytest.raises(ExtractionError, match="end must be greater than or equal to start"):

@@ -637,6 +637,10 @@ scans that directory instead of the `openclaw_profile_dirs` paths recorded in
 `run_metadata.json`, while keeping the recorded `session_ids` and instance
 bindings.
 
+`--openclaw-profiles-dir` and `--end` require `--start` or `--run-metadata`.
+Both normal and `--dry-run` invocations reject invalid collection options before
+creating output directories, writing logs, or analyzing existing traces.
+
 ### Analyze Options
 
 | Option | Default | Description |
@@ -644,9 +648,9 @@ bindings.
 | `--trace-root` | `<output>/analyze-traces/traces` | Trace JSON root directory |
 | `--output, -o` | `./output` | Output root |
 | `--trim-ratio` | `0.1` | Tail trim ratio in `[0, 0.5)`. Both normal and dry runs reject invalid values before writing logs or collecting traces. |
-| `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory |
+| `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory (requires `--start` or `--run-metadata`) |
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |
-| `--end` | `now` | Trace collection window end |
+| `--end` | `now` | Trace collection window end (requires `--start` or `--run-metadata`) |
 | `--run-metadata` | none | `run_metadata.json` produced by `run` |
 
 ## `swe-runner token-report`

@@ -333,8 +333,6 @@ def analyze_traces_command(
     expanded_run_metadata = run_metadata.expanduser() if run_metadata is not None else None
     analyze_output = command_output_dir(expanded_output, ANALYZE_TRACES_OUTPUT_SUBDIR)
     effective_trace_root = expanded_trace_root or analyze_output / "traces"
-    if not dry_run:
-        setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
 
     plan = TraceCollectionPlan.resolve(
         start=start,
@@ -344,6 +342,8 @@ def analyze_traces_command(
     )
     if dry_run:
         return build_trace_analysis_preview(trace_root=expanded_trace_root, output=expanded_output, plan=plan)
+
+    setup_logging(analyze_output, suffix=ANALYZE_TRACES_OUTPUT_SUBDIR)
 
     trace_files = plan.collect(effective_trace_root)
     detail_dir, summary_csv = write_trace_analysis_csvs(
