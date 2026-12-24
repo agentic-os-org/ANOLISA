@@ -270,7 +270,7 @@ def analyze_traces(
             dry_run=dry_run,
         )
     except ExtractionError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
