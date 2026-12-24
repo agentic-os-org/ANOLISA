@@ -219,7 +219,14 @@ def test_each_followup_needs_a_fresh_selected_transcript(
 
 @pytest.mark.parametrize(
     ("missing", "limit", "calls"),
-    [("empty", 2, 0), ("initial", 2, 0), ("followup", 2, 1), ("followup", 1, 1)],
+    [
+        ("empty", 2, 0),
+        ("initial", 2, 0),
+        ("blank", 2, 0),
+        ("followup", 2, 1),
+        ("followup", 1, 1),
+        ("blank-followup", 1, 1),
+    ],
 )
 def test_unanswered_turn_cannot_complete_dialogue(
     tmp_path, monkeypatch, missing, limit, calls
@@ -231,7 +238,9 @@ def test_unanswered_turn_cannot_complete_dialogue(
     path.touch()
     if missing != "empty":
         append_message(path, "user", "Estimate the sample size")
-    if missing == "followup":
+    if missing == "blank":
+        append_message(path, "assistant", "")
+    if missing in ("followup", "blank-followup"):
         append_message(path, "assistant", "Which baseline?")
     replies = Mock(side_effect=["Use 5 percent.", None])
     monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: str(path))
@@ -240,6 +249,8 @@ def test_unanswered_turn_cannot_complete_dialogue(
     def continue_run(session_id, message, *args, **kwargs):
         # This write passes the session freshness check even without an answer.
         append_message(path, "user", message)
+        if missing == "blank-followup":
+            append_message(path, "assistant", " \n ")
         return str(path)
 
     monkeypatch.setattr(agent, "_run_agent_continue", continue_run)
@@ -251,6 +262,33 @@ def test_unanswered_turn_cannot_complete_dialogue(
     assert agent.last_agent_error() == "dialogue_reply_missing"
     assert replies.call_count == calls
     assert not progress.done and progress.rounds == 0
+
+
+@pytest.mark.parametrize(
+    ("replies", "pending"),
+    [
+        ([""], None),
+        ([[]], None),
+        ([[{"type": "thinking", "thinking": "draft"}]], None),
+        (["Answer", []], False),
+        (["Answer", "  "], False),
+        ([[{"type": "toolCall", "id": "one", "name": "lookup"}], []], True),
+    ],
+)
+def test_empty_rows_do_not_answer_or_clear_the_current_turn(tmp_path, replies, pending):
+    path = tmp_path / "trial.jsonl"
+    append_message(path, "user", "Check the schedule")
+    with path.open("a", encoding="utf-8") as stream:
+        for content in replies:
+            row = {
+                "type": "message",
+                "message": {"role": "assistant", "content": content},
+            }
+            stream.write(json.dumps(row) + "\n")
+    assert agent._get_last_assistant_has_tool_calls(str(path)) is pending
+    if pending is False:
+        history = agent._build_conversation_for_user_agent(str(path))
+        assert history[-1]["text"] == "Answer"
 
 
 @pytest.mark.parametrize("answered", [False, True])
