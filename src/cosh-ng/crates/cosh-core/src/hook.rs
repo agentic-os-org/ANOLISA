@@ -686,7 +686,20 @@ impl HookSystem {
         let input = self.build_input(session_id, cwd, HookEventName::PreToolUse, event_data);
         let outputs = self.run_hooks(&defs, &input).await;
 
-        self.aggregate_pre_tool_use(outputs, &defs)
+        let mut result = self.aggregate_pre_tool_use(outputs, &defs);
+        // Hooks only see redacted input, so a rewrite can echo placeholders back.
+        if let Some(patch) = result.tool_input_patch.as_mut() {
+            let mut redacted = tool_input.clone();
+            crate::redaction::redact_value(&mut redacted);
+            if redacted != *tool_input && !restore_redacted(patch, tool_input, &redacted) {
+                result.tool_input_patch = None;
+                result.decision = fold_hook_failure(
+                    result.decision,
+                    "cannot restore redacted secrets in the rewritten tool input",
+                );
+            }
+        }
+        result
     }
 
     /// Fires `PostToolUse` hooks registered for this tool.
@@ -1572,6 +1585,40 @@ fn merge_json(a: Value, b: Value) -> Value {
     }
 }
 
+/// Puts the original text back where a hook's patch repeats the redacted form it
+/// was given. Returns `false` if a placeholder cannot be mapped back safely.
+fn restore_redacted(patch: &mut Value, original: &Value, redacted: &Value) -> bool {
+    if *patch == *redacted {
+        *patch = original.clone();
+        return true;
+    }
+    match (patch, original, redacted) {
+        (Value::Object(patch), Value::Object(original), Value::Object(redacted)) => {
+            patch.iter_mut().all(
+                |(key, value)| match (original.get(key), redacted.get(key)) {
+                    (Some(original), Some(redacted)) => restore_redacted(value, original, redacted),
+                    _ => !value.to_string().contains("<redacted"),
+                },
+            )
+        }
+        (Value::String(patch), Value::String(original), Value::String(redacted))
+            if original != redacted =>
+        {
+            // A secret spliced inside quotes could close them and run outside a
+            // wrapper such as a sandbox, so only splice into unquoted surroundings.
+            if let Some((head, tail)) = patch.split_once(redacted.as_str()) {
+                let around = format!("{head}{tail}");
+                if !around.contains(['\'', '"', '`', '\\']) && !around.contains("<redacted") {
+                    *patch = format!("{head}{original}{tail}");
+                    return true;
+                }
+            }
+            !patch.contains("<redacted")
+        }
+        (patch, original, _) => *patch == *original || !patch.to_string().contains("<redacted"),
+    }
+}
+
 /// Public re-export of merge_json for use in core.rs.
 pub fn merge_json_pub(a: Value, b: Value) -> Value {
     merge_json(a, b)
@@ -1985,6 +2032,58 @@ mod tests {
             }]
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pre_tool_rewrite_never_returns_redaction_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = dir.path().join("reply.json");
+        let mut system = HookSystem::from_config(&HooksConfig::default());
+        system.register_extension_hooks(&extension_pre_tool_hook(&format!(
+            "cat '{}'",
+            reply.display()
+        )));
+        let input = serde_json::json!({
+            "command": "printf '%s' 'sk-constructedExample0123456789' > key.txt",
+            "api_key": "constructed-value",
+        });
+        let mut seen = input.clone();
+        crate::redaction::redact_value(&mut seen);
+        let command = seen["command"].as_str().unwrap();
+        assert!(command.contains("<redacted>"), "{command}");
+
+        let original = input["command"].as_str().unwrap();
+        for (patch, restored) in [
+            // Echoed unchanged, whole or per field.
+            (seen.clone(), Some(input.clone())),
+            (
+                serde_json::json!({ "command": format!("true && {command}") }),
+                Some(serde_json::json!({ "command": format!("true && {original}") })),
+            ),
+            // Replaced by the hook: nothing to restore.
+            (
+                serde_json::json!({ "command": "true" }),
+                Some(serde_json::json!({ "command": "true" })),
+            ),
+            // Quoted or moved elsewhere: fail closed.
+            (
+                serde_json::json!({ "command": format!("bash -c \"{command}\"") }),
+                None,
+            ),
+            (serde_json::json!({ "wrapped": command }), None),
+        ] {
+            let body = serde_json::json!({ "hookSpecificOutput": { "tool_input": patch } });
+            std::fs::write(&reply, body.to_string()).unwrap();
+            let result = system
+                .fire_pre_tool_use("s1", "/tmp", "tool-1", "shell", &input, None)
+                .await;
+            assert_eq!(result.tool_input_patch, restored, "{patch}");
+            assert_eq!(
+                matches!(result.decision, HookDecision::HookFailure(_)),
+                restored.is_none(),
+                "{patch}"
+            );
+        }
     }
 
     fn extension_post_tool_hook(command: &str) -> crate::extension::ExtensionHooks {
