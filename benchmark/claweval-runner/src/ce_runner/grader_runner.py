@@ -220,37 +220,53 @@ class _TrialJudge:
 
 
 def _prepare_judge_score(choice: Any) -> str | None:
-    """Keep the pinned judge from losing a score's exponent or coercing a flag."""
+    """Keep the pinned judge's flat-object parser on the overall verdict."""
     message = getattr(choice, "message", None)
     content = getattr(message, "content", None)
     if not isinstance(content, str):
         return None
-    # All three evaluation methods select the first flat JSON object.
-    match = re.search(r"\{[^{}]*\}", content)
-    if not match:
+
+    # All three evaluation methods select this first brace-free object.
+    selected = re.search(r"\{[^{}]*\}", content)
+    if not selected:
         return None
+    start = content.index("{")
     try:
-        pairs = json.loads(match.group(), object_pairs_hook=list)
-        scores = [value for key, value in pairs if key == "score"]
-        if not scores:
+        pairs, end = json.JSONDecoder(object_pairs_hook=list).raw_decode(content, start)
+    except (ValueError, RecursionError):
+        # Keep the existing checks on flat replies embedded in malformed text.
+        try:
+            pairs = json.loads(selected.group(), object_pairs_hook=list)
+        except ValueError:
             return None
-        if len(scores) > 1:
-            return "duplicate score"
-        score = scores[0]
-        if isinstance(score, bool):
-            return "boolean score"
+        start, end = selected.span()
+
+    flatten = selected.span() != (start, end)
+    scores = [value for key, value in pairs if key == "score"]
+    if not scores:
+        return "missing overall score" if flatten else None
+    if len(scores) > 1:
+        return "duplicate score"
+    score = scores[0]
+    if isinstance(score, bool):
+        return "boolean score"
+    try:
         if not math.isfinite(float(score)):
             return "non-finite score"
     except OverflowError:
         return "non-finite score"
     except (TypeError, ValueError):
-        # Leave malformed replies to the judge's existing retry logic.
-        return None
+        return "invalid overall score" if flatten else None
 
-    if "reasoning" not in dict(pairs):
-        # A missing reason selects a decimal-only fallback that reads 1e-2
-        # as 1. Supply the same empty reason it would use, keeping the number.
-        message.content = json.dumps({"score": score, "reasoning": ""})
+    verdict = dict(pairs)
+    if flatten or "reasoning" not in verdict:
+        # Supply a missing reason to avoid the decimal-only fallback. Escape
+        # literal braces so the judge's regex sees one object and its JSON
+        # decoder restores the exact explanation for the call log.
+        reason = str(verdict.get("reasoning", ""))
+        raw = json.dumps({"score": score, "reasoning": reason})
+        body = raw[1:-1].replace("{", r"\u007b").replace("}", r"\u007d")
+        message.content = "{" + body + "}"
     return None
 
 

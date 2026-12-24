@@ -635,6 +635,13 @@ def test_email_judge_must_return_classifications(
         ('{"score":1e-2,"reasoning":"ok"}', 0.01),
         ('{"score":true,"reasoning":"ok"}', None),
         ('{"score":0,"score":1}', None),
+        ('{"score":0.1,"reasoning":"Missing {name}"}', 0.1),
+        ('{"score":1,"reasoning":"No trailing } expected"}', 1.0),
+        ('{"score":0.1,"reasoning":"Poor","format":{"score":1}}', 0.1),
+        ('```json\n{"format":{"score":0},"score":9e-1}\n```', 0.9),
+        ('{"format":{"score":1},"score":false}', None),
+        ('{"score":0,"format":{"score":1},"score":0}', None),
+        ('{"format":{"score":1}}', None),
     ],
 )
 def test_judge_preserves_the_selected_score(
@@ -658,7 +665,10 @@ def test_judge_preserves_the_selected_score(
     def evaluate(self: Any) -> SimpleNamespace:
         reply = self.client.chat.completions.create()
         text = reply.choices[0].message.content
-        raw = text[text.index("{") : text.index("}") + 1]
+        # Match the pinned judge's first flat object, even inside a rubric.
+        selected = re.search(r"\{[^{}]*\}", text)
+        assert selected
+        raw = selected.group()
         parsed = json.loads(raw)
         if "reasoning" in parsed:
             score = parsed["score"]
@@ -688,6 +698,17 @@ def test_judge_preserves_the_selected_score(
         result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
         assert result["completion"] == expected
     assert endpoint.create is create
+
+
+def test_judge_keeps_literal_braces_in_explanation(grader_env):
+    reason = 'The response quotes {"score":1} and leaves {name} unchanged.'
+    content = json.dumps({"score": 0, "reasoning": reason})
+    choice = SimpleNamespace(message=SimpleNamespace(content=content))
+
+    assert grader_env.module._prepare_judge_score(choice) is None
+    selected = re.search(r"\{[^{}]*\}", choice.message.content)
+    assert selected
+    assert json.loads(selected.group()) == {"score": 0, "reasoning": reason}
 
 
 def test_real_zero_judge_score_keeps_call_log(
