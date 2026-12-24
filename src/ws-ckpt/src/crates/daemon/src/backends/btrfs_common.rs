@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1818,52 +1818,44 @@ pub async fn diff_between_snapshots(snap_from: &Path, snap_to: &Path) -> Result<
 #[derive(Clone)]
 struct DiffCancellation {
     cancelled: Arc<AtomicBool>,
-    wake_reader: Arc<std::sync::Mutex<Option<OwnedFd>>>,
-    wake_writer: Arc<std::sync::Mutex<Option<OwnedFd>>>,
+    sender_pid: Arc<AtomicI32>,
+    receiver_pid: Arc<AtomicI32>,
 }
 
 impl DiffCancellation {
     fn new() -> Self {
-        let (wake_reader, wake_writer) = create_wake_pipe()
-            .map(|(reader, writer)| (Some(reader), Some(writer)))
-            .unwrap_or((None, None));
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            wake_reader: Arc::new(std::sync::Mutex::new(wake_reader)),
-            wake_writer: Arc::new(std::sync::Mutex::new(wake_writer)),
+            sender_pid: Arc::new(AtomicI32::new(0)),
+            receiver_pid: Arc::new(AtomicI32::new(0)),
         }
     }
 
-    /// Signal cancellation and wake any thread blocked in poll() on the
-    /// pipeline's wake pipe, so cancellation needs no polling.
+    /// Remember the current pipeline's child PIDs so cancellation can signal
+    /// them. PIDs are only meaningful while [`Self::clear_pids`] has not run.
+    fn record_pids(&self, sender: u32, receiver: u32) {
+        self.sender_pid.store(sender as i32, Ordering::SeqCst);
+        self.receiver_pid.store(receiver as i32, Ordering::SeqCst);
+    }
+
+    fn clear_pids(&self) {
+        self.sender_pid.store(0, Ordering::SeqCst);
+        self.receiver_pid.store(0, Ordering::SeqCst);
+    }
+
+    /// Signal cancellation and kill both pipeline children while they are
+    /// still unreaped. The blocking task wakes up on the closed pipes and
+    /// reaps them through its `Child` handles.
     fn cancel(&self) {
         if self.cancelled.swap(true, Ordering::SeqCst) {
             return;
         }
-        let writer = self.wake_writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fd) = writer.as_ref() {
-            let byte = [1u8];
-            // SAFETY: the pipe write end is valid and the buffer is one byte.
-            // A full pipe already means a wake byte is pending, so the result
-            // does not matter.
-            unsafe {
-                libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), byte.len());
-            }
-        }
+        kill_unreaped_child(self.sender_pid.load(Ordering::SeqCst));
+        kill_unreaped_child(self.receiver_pid.load(Ordering::SeqCst));
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
-    }
-
-    /// Raw descriptor of the wake pipe's read end, kept alive by `self` for
-    /// as long as any clone of the cancellation state exists.
-    fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.wake_reader
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|fd| fd.as_raw_fd())
     }
 
     fn guard(&self) -> DiffCancellationGuard {
@@ -1871,24 +1863,39 @@ impl DiffCancellation {
     }
 }
 
-/// Create a close-on-exec pipe used only to wake a blocked poll() when a diff
-/// is cancelled. Returns None if the kernel refuses the pipe; the pipeline
-/// then falls back to polling the cancellation flag with a short timeout.
-fn create_wake_pipe() -> Option<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` points to two valid c_int slots.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return None;
+/// Send `SIGKILL` to `pid` only if it is still an unreaped child of this
+/// process. `waitid(WNOHANG | WNOWAIT)` fails with `ECHILD` once the child has
+/// been reaped, so a recycled PID can never be signaled.
+fn kill_unreaped_child(pid: libc::pid_t) {
+    if pid <= 0 {
+        return;
     }
-    for fd in fds {
-        // SAFETY: both descriptors were just created by pipe().
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid siginfo_t and the flags only request a
+        // non-blocking status probe that leaves the child unreaped.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return;
         }
     }
-    // SAFETY: both descriptors are open and owned here.
-    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    Some((reader, writer))
+    // SAFETY: `pid` is a positive PID that currently refers to a child of
+    // this process (running or zombie), so signaling it cannot hit a
+    // recycled process.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
 }
 
 struct DiffCancellationGuard(DiffCancellation);
@@ -2397,11 +2404,10 @@ fn run_btrfs_diff_pipeline(
         }
     };
 
-    // Keep the pipe fd in blocking mode, but spawn the receiver explicitly and
-    // drain its pipes here with poll() instead of Child::output(), so the
-    // blocking task can notice cancellation and kill both children while they
-    // are still unreaped. The normal path stays single-threaded apart from the
-    // sender diagnostic reader, avoiding extra traced reader/wait threads.
+    // Keep the pipe fd in blocking mode. Spawn the receiver explicitly (rather
+    // than Command::output) only so its PID can be recorded for cancellation;
+    // the pipe draining and reaping stay inside `Child::wait_with_output`, so
+    // the blocking wait path adds no per-read work in this module.
     let mut receiver = match receiver
         .stdin(sender_stdout)
         .stdout(Stdio::piped())
@@ -2415,165 +2421,62 @@ fn run_btrfs_diff_pipeline(
             return Err(err).context("failed to run btrfs receive --dump");
         }
     };
-    let Some(mut receiver_stdout) = receiver.stdout.take() else {
+    let sender_pid = sender.id();
+    let receiver_pid = receiver.id();
+    cancel.record_pids(sender_pid, receiver_pid);
+    if cancel.is_cancelled() {
         terminate_and_reap(&mut sender);
         terminate_and_reap(&mut receiver);
+        cancel.clear_pids();
         let _ = diagnostic_reader.join();
-        bail!("Failed to capture btrfs receive stdout");
-    };
-    let Some(mut receiver_stderr) = receiver.stderr.take() else {
-        terminate_and_reap(&mut sender);
-        terminate_and_reap(&mut receiver);
-        let _ = diagnostic_reader.join();
-        bail!("Failed to capture btrfs receive stderr");
-    };
-
-    let wake_fd = cancel.wake_fd().unwrap_or(-1);
-    // With a wake pipe, poll blocks until data or cancellation, so the normal
-    // path does no periodic wakeups. Without one, fall back to a short timeout
-    // that still notices the cancellation flag.
-    let poll_timeout_ms: libc::c_int = if wake_fd >= 0 { -1 } else { 50 };
-    let mut receiver_stdout_bytes = Vec::new();
-    let mut receiver_stderr_bytes = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut stdout_open = true;
-    let mut stderr_open = true;
-    while stdout_open || stderr_open {
-        if cancel.is_cancelled() {
-            terminate_and_reap(&mut sender);
-            terminate_and_reap(&mut receiver);
-            let _ = diagnostic_reader.join();
-            bail!("snapshot diff cancelled");
-        }
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: if stdout_open {
-                    receiver_stdout.as_raw_fd()
-                } else {
-                    -1
-                },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if stderr_open {
-                    receiver_stderr.as_raw_fd()
-                } else {
-                    -1
-                },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let ready = unsafe {
-            libc::poll(
-                poll_fds.as_mut_ptr(),
-                poll_fds.len() as libc::nfds_t,
-                poll_timeout_ms,
-            )
-        };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            terminate_and_reap(&mut sender);
-            terminate_and_reap(&mut receiver);
-            let _ = diagnostic_reader.join();
-            return Err(err).context("failed to poll btrfs receive output");
-        }
-        if poll_fds[2].revents != 0 {
-            // Cancellation wake byte; the loop top checks the flag.
-            continue;
-        }
-        if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match receiver_stdout.read(&mut buffer) {
-                Ok(0) => stdout_open = false,
-                Ok(n) => receiver_stdout_bytes.extend_from_slice(&buffer[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => {
-                    terminate_and_reap(&mut sender);
-                    terminate_and_reap(&mut receiver);
-                    let _ = diagnostic_reader.join();
-                    return Err(err).context("failed to read btrfs receive stdout");
-                }
-            }
-        }
-        if poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match receiver_stderr.read(&mut buffer) {
-                Ok(0) => stderr_open = false,
-                Ok(n) => receiver_stderr_bytes.extend_from_slice(&buffer[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => {
-                    terminate_and_reap(&mut sender);
-                    terminate_and_reap(&mut receiver);
-                    let _ = diagnostic_reader.join();
-                    return Err(err).context("failed to read btrfs receive stderr");
-                }
-            }
-        }
+        bail!("snapshot diff cancelled");
     }
 
-    // Both receiver pipes reached EOF, so the receiver has normally exited
-    // already. Wait with a short sleep so cancellation is still observed if it
-    // closed its pipes but has not exited yet.
-    let receiver_status = loop {
-        if cancel.is_cancelled() {
+    let receiver_output = match receiver.wait_with_output() {
+        Ok(output) => output,
+        Err(err) => {
             terminate_and_reap(&mut sender);
-            terminate_and_reap(&mut receiver);
+            cancel.clear_pids();
             let _ = diagnostic_reader.join();
-            bail!("snapshot diff cancelled");
-        }
-        match receiver.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(err) => {
-                terminate_and_reap(&mut sender);
-                terminate_and_reap(&mut receiver);
-                let _ = diagnostic_reader.join();
-                return Err(err).context("failed to wait for btrfs receive --dump");
-            }
+            return Err(err).context("failed to run btrfs receive --dump");
         }
     };
 
     // A failing receiver will no longer consume the stream. Do not wait for
     // a sender that may still be running or blocked on that stream.
-    if !receiver_status.success() {
+    if !receiver_output.status.success() {
         let _ = sender.kill();
     }
 
-    let sender_status = loop {
-        if cancel.is_cancelled() {
+    let sender_status = match sender.wait() {
+        Ok(status) => status,
+        Err(err) => {
             terminate_and_reap(&mut sender);
+            cancel.clear_pids();
             let _ = diagnostic_reader.join();
-            bail!("snapshot diff cancelled");
-        }
-        match sender.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(err) => {
-                terminate_and_reap(&mut sender);
-                let _ = diagnostic_reader.join();
-                return Err(err).context("failed to wait for btrfs send");
-            }
+            return Err(err).context("failed to wait for btrfs send");
         }
     };
-
+    // If cancellation raced the natural exit, kill any remaining child (the
+    // guard may have run before the PID was recorded) before waiting for the
+    // diagnostic reader, which only sees EOF once the sender is gone.
+    if cancel.is_cancelled() {
+        let _ = sender.kill();
+    }
+    cancel.clear_pids();
     let (sender_stderr, truncated) = diagnostic_reader
         .join()
         .map_err(|_| anyhow::anyhow!("btrfs send diagnostic reader panicked"))?
         .context("failed to read btrfs send diagnostics")?;
+    if cancel.is_cancelled() {
+        bail!("snapshot diff cancelled");
+    }
     let sender_stderr = String::from_utf8_lossy(&sender_stderr);
     let sender_message = sender_stderr.trim();
     let truncation_note = if truncated { " [truncated]" } else { "" };
 
-    if !receiver_status.success() {
-        let stderr = String::from_utf8_lossy(&receiver_stderr_bytes);
+    if !receiver_output.status.success() {
+        let stderr = String::from_utf8_lossy(&receiver_output.stderr);
         error!("btrfs receive --dump failed: {}", stderr);
         if !sender_message.is_empty() {
             bail!(
@@ -2594,7 +2497,7 @@ fn run_btrfs_diff_pipeline(
         bail!("btrfs send failed: {}{}", sender_message, truncation_note);
     }
 
-    parse_btrfs_diff_bytes_detailed(&receiver_stdout_bytes)
+    parse_btrfs_diff_bytes_detailed(&receiver_output.stdout)
 }
 
 fn terminate_and_reap(child: &mut std::process::Child) {
