@@ -420,7 +420,10 @@ export async function handleConfig(
       lines.push(`  maxSnapshotsNum: (daemon unreachable)`);
       lines.push(`  maxSnapshotsDuration: (daemon unreachable)`);
       lines.push(`  workspace: ${cfg.workspace}`);
-      lines.push(`\n(could not query daemon: ${cfgResult.stderr.trim() || "no output"})`);
+      const daemonError = cfgResult.stderr.trim()
+        ? mapErrorToLLMMessage(cfgResult.stderr)
+        : "no output";
+      lines.push(`\n(could not query daemon: ${daemonError})`);
       return { text: lines.join("\n"), isError: false };
     }
     const parsed = parseWorkspaceCleanupJson(cfgResult.stdout);
@@ -479,7 +482,7 @@ export async function handleConfig(
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
-          return { text: `Failed to reset workspace policy: ${result.stderr}`, isError: true };
+          return { text: `Failed to reset workspace policy: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
         }
         return { text: `Cleared: maxSnapshotsNum unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
@@ -495,7 +498,7 @@ export async function handleConfig(
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: String(num) });
       if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
+        return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
       }
       return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsNum = ${num} (auto-cleanup enabled, keep ${num})`, isError: false };
     }
@@ -512,7 +515,7 @@ export async function handleConfig(
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
-          return { text: `Failed to reset workspace policy: ${result.stderr}`, isError: true };
+          return { text: `Failed to reset workspace policy: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
         }
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
@@ -528,7 +531,7 @@ export async function handleConfig(
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: duration });
       if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
+        return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
       }
       return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${duration} (auto-cleanup enabled, keep ${duration})`, isError: false };
     }

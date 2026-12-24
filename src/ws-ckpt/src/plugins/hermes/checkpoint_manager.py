@@ -66,18 +66,17 @@ def checkpoint_message_args(message: str) -> List[str]:
     return cli_option_args("--message", message)
 
 
-def _structured_not_found(
-    diagnostic: str,
-    lowered: str,
-    code: str,
-    pattern: str,
-) -> Optional[str]:
-    """Return the detail of a typed or colon-delimited NotFound diagnostic."""
-    if f"[{code.lower()}]" in lowered:
-        match = re.search(pattern, diagnostic, re.IGNORECASE)
-        return match.group(1) if match else ""
-    match = re.search(pattern, diagnostic, re.IGNORECASE)
-    return match.group(1) if match else None
+_SNAPSHOT_NOT_FOUND_RE = re.compile(
+    r"snapshot not found(?: in [^:\r\n]*)?: ([^\r\n]*)", re.IGNORECASE
+)
+
+
+def _is_snapshot_not_found_message(diagnostic: str) -> bool:
+    """True when the diagnostic itself says the snapshot was not found."""
+    return bool(
+        re.search(r"snapshot not found\b", diagnostic, re.IGNORECASE)
+        or re.search(r":\s*not found\s*$", diagnostic, re.IGNORECASE)
+    )
 
 
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
@@ -89,8 +88,8 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if context:
         ctx_str = f" (context: {json.dumps(context)})"
 
-    lowered = stderr.lower()
     diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", stderr)
+    lowered = diagnostic.lower()
 
     # A filename may itself contain words such as "timeout" or "active write".
     if "cannot be represented as utf-8" in lowered:
@@ -104,26 +103,31 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
 
     # Typed or structured NotFound errors take priority over generic substring
     # heuristics: snapshot IDs and workspace paths may contain words like
-    # "active write", "already exists", "snapshot", or " timeout ". Strip only
-    # the diagnostic separator through the regex and let [^\r\n]* drop line endings.
-    snapshot_not_found = _structured_not_found(
-        diagnostic,
-        lowered,
-        "SnapshotNotFound",
-        r"snapshot not found(?: in [^:\r\n]*)?: ([^\r\n]*)",
-    )
-    if snapshot_not_found is not None:
-        if snapshot_not_found:
-            return f"Snapshot '{snapshot_not_found}' not found.{ctx_str}"
+    # "active write", "already exists", "snapshot", or " timeout ". A typed
+    # WorkspaceNotFound wins over untyped snapshot patterns because the path
+    # itself may contain "snapshot not found: ...". Strip only the diagnostic
+    # separator through the regex and let [^\r\n]* drop line endings.
+    if "[workspacenotfound]" in lowered:
+        return f"Workspace not found.{ctx_str}"
+    snapshot_match = _SNAPSHOT_NOT_FOUND_RE.search(diagnostic)
+    if "[snapshotnotfound]" in lowered:
+        if snapshot_match is not None:
+            snapshot_id = snapshot_match.group(1)
+            if snapshot_id:
+                return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
+            return f"Snapshot not found.{ctx_str}"
+        if _is_snapshot_not_found_message(diagnostic):
+            return f"Snapshot not found.{ctx_str}"
+        # Other typed SnapshotNotFound variants (ambiguous prefix, missing
+        # subvolume, multiple workspaces, broken lineage) keep their actionable
+        # diagnostic instead of collapsing to a generic not-found message.
+        return f"{diagnostic.strip()}{ctx_str}"
+    if snapshot_match is not None:
+        snapshot_id = snapshot_match.group(1)
+        if snapshot_id:
+            return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
         return f"Snapshot not found.{ctx_str}"
-
-    workspace_not_found = _structured_not_found(
-        diagnostic,
-        lowered,
-        "WorkspaceNotFound",
-        r"workspace not found: ([^\r\n]*)",
-    )
-    if workspace_not_found is not None:
+    if re.search(r"workspace not found:", diagnostic, re.IGNORECASE):
         return f"Workspace not found.{ctx_str}"
 
     # CLI environment issues take priority over generic "not found" (snapshot)

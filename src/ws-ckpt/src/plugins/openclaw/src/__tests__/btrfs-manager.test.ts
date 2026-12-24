@@ -126,6 +126,41 @@ describe("mapErrorToLLMMessage", () => {
     expect(msg).toContain("Workspace not found.");
     expect(msg).not.toContain("\x1b");
   });
+
+  it("typed snapshot not found variants keep their actionable diagnostic", () => {
+    const cases = [
+      "Error [SnapshotNotFound]: ambiguous snapshot prefix 'snap': 2 matches",
+      "Error [SnapshotNotFound]: Snapshot 'snap1' is unavailable: subvolume is missing",
+      "Error [SnapshotNotFound]: snapshot 'snap1' matches in multiple workspaces, please specify --workspace/-w",
+      "Error [SnapshotNotFound]: snapshot subvolume is missing: snap1; record removed",
+      "Error [SnapshotNotFound]: no head set — no lineage available, use --snapshot instead",
+      "Error [SnapshotNotFound]: lineage chain broken at depth 2 (parent_id is None)",
+      "Error [SnapshotNotFound]: parent snapshot 'snap1' not found in index",
+      "Error [SnapshotNotFound]: lineage cycle detected at snapshot 'snap1'",
+    ];
+    for (const stderr of cases) {
+      const msg = mapErrorToLLMMessage(stderr, { id: "ancestors=5" });
+      expect(msg).toContain(stderr.replace("Error [SnapshotNotFound]: ", ""));
+      expect(msg).not.toContain("Snapshot 'ancestors=5' not found.");
+      expect(msg).not.toContain("Snapshot 'unknown' not found.");
+    }
+  });
+
+  it("typed snapshot not found variants strip ANSI before returning the diagnostic", () => {
+    const msg = mapErrorToLLMMessage(
+      "\x1b[31mError [SnapshotNotFound]: ambiguous snapshot prefix 'snap': 2 matches\x1b[0m",
+    );
+    expect(msg).toContain("ambiguous snapshot prefix 'snap': 2 matches");
+    expect(msg).not.toContain("\x1b");
+  });
+
+  it("typed workspace not found wins over an untyped snapshot pattern in the path", () => {
+    const msg = mapErrorToLLMMessage(
+      "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot not found: ws",
+    );
+    expect(msg).toContain("Workspace not found.");
+    expect(msg).not.toContain("Snapshot");
+  });
 });
 
 // ---------------------------------------------------------------------------
