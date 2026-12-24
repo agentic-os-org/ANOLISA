@@ -210,6 +210,35 @@ def test_empty_machine_inventory_has_no_human_message(
     assert capsys.readouterr().out == expected
 
 
+@pytest.mark.parametrize(
+    "name", [" T002", "T002 ", "T001\nT002", "T001\rT002"]
+)
+def test_names_rejects_lossy_selectors_before_writing(
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [{"directory_name": "T000"}, {"directory_name": name}]
+    monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "names"])
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--tasks-file" in captured.err and repr(name) in captured.err
+
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "json"])
+    MODULE.main()
+    assert json.loads(capsys.readouterr().out) == rows
+
+
+def test_names_keeps_internal_spaces_and_tabs(monkeypatch, capsys) -> None:
+    rows = [{"directory_name": "T001 part\t2"}]
+    monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "names"])
+    MODULE.main()
+    assert capsys.readouterr().out == "T001 part\t2\n"
+
+
 @pytest.mark.parametrize("format_name", ["json", "names"])
 def test_direct_script_runs_from_another_directory(
     tasks: Path, tmp_path: Path, format_name: str

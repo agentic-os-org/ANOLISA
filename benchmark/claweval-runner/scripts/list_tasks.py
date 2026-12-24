@@ -234,6 +234,12 @@ def main() -> None:
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return
     if args.format == "names":
+        # Batch reads one stripped name per line. Validate the entire selection
+        # before emitting anything that could select a different set of tasks.
+        for task in tasks:
+            name = task["directory_name"]
+            if name != name.strip() or "\r" in name or "\n" in name:
+                parser.error(f"cannot represent directory {name!r} in --tasks-file")
         for task in tasks:
             print(task["directory_name"])
         return
