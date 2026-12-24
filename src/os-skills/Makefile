@@ -11,10 +11,14 @@ REPLACE_UNOWNED ?=
 empty :=
 space := $(empty) $(empty)
 masked_space := |os-skills-space|
+collapse_slashes = $(if $(findstring //,$(1)),$(call collapse_slashes,$(subst //,/,$(1))),$(1))
 trim_slashes = $(if $(filter-out /,$(filter %/,$(1))),$(call trim_slashes,$(patsubst %/,%,$(1))),$(1))
-# Drops trailing slashes but keeps /. Spaces are masked first because patsubst
-# works on words and would otherwise rewrite or collapse paths with spaces.
-strip_slash = $(subst $(masked_space),$(space),$(call trim_slashes,$(subst $(space),$(masked_space),$(1))))
+# Collapses repeated slashes and drops trailing slashes but keeps /. Spaces are
+# masked first because patsubst works on words and would otherwise rewrite or
+# collapse paths with spaces.
+normalize_slashes = $(call trim_slashes,$(call collapse_slashes,$(1)))
+strip_slash = $(subst $(masked_space),$(space),$(call normalize_slashes,$(subst $(space),$(masked_space),$(1))))
+override DESTDIR := $(call strip_slash,$(DESTDIR))
 ifeq ($(INSTALL_PROFILE),user)
 # A trailing slash is cosmetic; dropping it keeps one collection on one receipt.
 HOME := $(call strip_slash,$(HOME))
@@ -58,6 +62,9 @@ check-layout:
 	@if [ "$(strip $(DESTDIR))" = / ]; then echo 'DESTDIR must be a package root other than /' >&2; exit 1; fi
 	@case "$(AWPRJ)" in ''|[a-zA-Z0-9]*) ;; *) echo 'AWPRJ must start with a letter or digit' >&2; exit 1 ;; esac
 	@case "$(AWPRJ)" in *[!a-zA-Z0-9_.-]*) echo 'AWPRJ must be a single namespace segment' >&2; exit 1 ;; esac
+	@for path in "$(call strip_slash,$(strip $(PREFIX)))" "$(call strip_slash,$(strip $(DATADIR)))" "$(strip $(SKILLS_DIR))" "$(call strip_slash,$(strip $(COMPONENT_DIR)))" "$(call strip_slash,$(strip $(MANIFEST)))"; do \
+		if [ "$$path" = / ]; then echo "Installation path must not name the root directory: $$path" >&2; exit 1; fi; \
+	done
 	@for path in "$(if $(PREFIX),$(PREFIX),/)" "$(DATADIR)" "$(SKILLS_DIR)" "$(COMPONENT_DIR)" "$(MANIFEST)" "$(if $(DESTDIR),$(DESTDIR),/)"; do \
 		case "$$path" in /*) ;; *) echo "Installation path must be absolute: $$path" >&2; exit 1 ;; esac; \
 		case "/$$path/" in */../*|*/./*) echo "Installation path contains a dot segment: $$path" >&2; exit 1 ;; esac; \

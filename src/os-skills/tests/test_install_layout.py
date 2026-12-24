@@ -220,6 +220,41 @@ class InstallLayoutTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("other than /", result.stderr)
 
+    def test_rejects_root_aliases_for_install_paths(self) -> None:
+        for name, value in (
+            ("DESTDIR", "//"),
+            ("DESTDIR", "///"),
+            ("PREFIX", "/"),
+            ("PREFIX", "//"),
+            ("PREFIX", "///"),
+            ("DATADIR", "/"),
+            ("DATADIR", "//"),
+            ("SKILLS_DIR", "/"),
+            ("SKILLS_DIR", "//"),
+            ("SKILLS_DIR", "///"),
+            ("COMPONENT_DIR", "/"),
+            ("COMPONENT_DIR", "//"),
+            ("MANIFEST", "/"),
+            ("MANIFEST", "//"),
+        ):
+            with self.subTest(name=name, value=value):
+                result = self.make("check-layout", **{name: value})
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("root", result.stderr)
+                self.assertFalse(self.stage.exists())
+
+    def test_accepts_non_root_paths_with_repeated_slashes(self) -> None:
+        result = self.make(
+            "check-layout",
+            destdir="//tmp//stage",
+            PREFIX="//usr//local",
+            DATADIR="//usr//local//share",
+            SKILLS_DIR="//opt//os-skills//skills",
+            COMPONENT_DIR="//usr//local//share//components//os-skills",
+            MANIFEST="//usr//local//share//components//os-skills//install-manifest",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_empty_namespace_selects_native_system_collection(self) -> None:
         self.assert_install("/usr/local/share/cosh-ng/skills", AWPRJ="")
 
