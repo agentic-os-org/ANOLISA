@@ -92,6 +92,16 @@ def main() -> None:
     if not mapping:
         print("No tasks found matching the filters.", file=sys.stderr)
         return
+    # Validate every row before emitting a partial two-column table.
+    for _, task_id in mapping:
+        if any(ch in task_id for ch in "\t\r\n"):
+            parser.error(f"cannot represent directory {task_id!r} in TSV")
+        try:
+            task_id.encode("utf-8")
+        except UnicodeEncodeError:
+            parser.error(f"cannot encode directory {task_id!r} as UTF-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     print_mapping(mapping)
 
 
