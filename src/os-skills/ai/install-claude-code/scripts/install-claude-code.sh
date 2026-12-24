@@ -106,6 +106,14 @@ node_version_ok() {
 
 ensure_path() {
   local dir="$1"
+  case "$dir" in
+    /*) ;;
+    *) warn "Refusing to add a non-absolute PATH entry to $HOME/.bashrc"; return 0 ;;
+  esac
+  if printf '%s' "$dir" | grep -q '["$`\\]' || [[ "$dir" == *$'\n'* ]]; then
+    warn "Refusing to add an unsafe PATH entry to $HOME/.bashrc"
+    return 0
+  fi
   if [[ ":$PATH:" != *":$dir:"* ]]; then
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
@@ -376,6 +384,10 @@ try_npm_install() {
     elif [[ "$npm_prefix" == "$custom_prefix" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
       # A rerun in a non-interactive shell may not have sourced .bashrc.
       export PATH="$npm_prefix/bin:$PATH"
+    elif [[ -n "$npm_prefix" && "$npm_prefix" != "/" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+      # A user-configured prefix such as ~/.local is not on PATH yet: persist
+      # it so new shells can run the claude binary just installed there.
+      ensure_path "$npm_prefix/bin"
     fi
     ok "Claude Code installed via npm."
     return 0
@@ -1071,6 +1083,7 @@ main() {
   local claude_path
   claude_path=$(command -v claude || true)
   if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+    ensure_path "$HOME/.local/bin"
     claude_path="$HOME/.local/bin/claude"
   fi
   if [[ -n "$claude_path" ]]; then
