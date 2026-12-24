@@ -23,6 +23,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -116,6 +117,29 @@ def _task_digest(task: dict) -> str:
     return hashlib.sha256(definition).hexdigest()
 
 
+def _prompt_file_digests(task: dict, task_yaml: str) -> list[str | None]:
+    """Match run_agent's task-relative files in the order declared in YAML."""
+    prompt = task.get("prompt")
+    if not isinstance(prompt, dict):
+        return []
+    files = prompt.get("attachments") or []
+    if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
+        raise ValueError(f"{task_yaml}: expected a list of prompt attachment paths")
+    digests: list[str | None] = []
+    for name in files:
+        path = Path(task_yaml).parent / name
+        try:
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ValueError(f"{task_yaml}: not a regular attachment file: {name}")
+            with path.open("rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+        except FileNotFoundError:
+            # The agent skips missing attachments. Adding one also changes
+            # what the agent sees, even if task.yaml stays byte-identical.
+            digests.append(None)
+    return digests
+
+
 def _collect_task_inputs(
     task_dirs: list[str],
     *,
@@ -165,6 +189,9 @@ def _collect_task_inputs(
         if isinstance(dialogue, dict) and dialogue.get("enabled"):
             metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
+            attachments = _prompt_file_digests(task, task_yaml)
+            if attachments:
+                metadata[task_id]["task_attachment_sha256"] = attachments
             # Match the pinned get_grader lookup, including renamed task folders.
             grader = Path(directory).parent / task_id / "grader.py"
             if not grader.exists():
@@ -461,6 +488,13 @@ def _run_batch(
             raise ValueError(
                 f"Task definition changed for {expected} after selection. "
                 f"Restore {path} before resuming or start a new batch."
+            )
+        if _prompt_file_digests(task, path) != task_meta[expected].get(
+            "task_attachment_sha256", []
+        ):
+            raise ValueError(
+                f"Prompt attachments changed for {expected} after selection. "
+                "Restore the original files or start a new batch."
             )
         return task
 
