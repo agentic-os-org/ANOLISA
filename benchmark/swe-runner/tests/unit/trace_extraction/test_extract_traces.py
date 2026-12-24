@@ -1156,3 +1156,54 @@ def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newlin
     assert trace is not None
     assert trace["issue_id"] == "django__django-12345"
     assert extract_issue_id(prompt) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('echo "run pytest here"', (0, 0, 0)),
+        ("printf '%s' 'example git diff now'", (0, 0, 0)),
+        ('echo "use rg foo"', (0, 0, 0)),
+        ('echo "example ; pytest -q" && git diff', (0, 1, 0)),
+        ("python -m pytest -q || printf 'try grep next'", (1, 0, 0)),
+        ("printf 'try git diff first'\nrg -n error", (0, 0, 1)),
+        ("printf '%s' <( git diff --stat )", (0, 1, 0)),
+        ("printf '%s' <(git diff)", (0, 1, 0)),
+        ("echo >(pytest -q) <(rg -n needle)", (1, 0, 1)),
+        ("printf '%s' '<( git diff --stat )'", (0, 0, 0)),
+        ('echo "example >( pytest -q )"', (0, 0, 0)),
+        ("printf '%s' <(echo 'try pytest'; git diff) 'try rg later'", (0, 1, 0)),
+        ("printf '%s' <(git diff) && grep needle", (0, 1, 1)),
+        ("cat <(git diff)", (0, 1, 0)),
+        ('cat <(pwd) "git diff"', (0, 0, 0)),
+        ("printf %s <(git diff)", (0, 1, 0)),
+        ("cat <(pwd) 'git diff --stat'", (0, 0, 0)),
+        ('cat <(pwd) "pytest -q" "rg file"', (0, 0, 0)),
+        ('cat <(pwd) "run git diff now" && pytest', (1, 0, 0)),
+        ('cat <(pwd) "git diff" && git diff', (0, 1, 0)),
+        ('cat <(pwd) "git" "diff"', (0, 0, 0)),
+        ('cat <(pwd) ";" "rg" foo', (0, 0, 0)),
+        ('cat <(pwd) "example ; grep needle" && printf %s <(git diff)', (0, 1, 0)),
+        (r"cat <(pwd) git\ diff", (0, 0, 0)),
+        ("cat <(sh -c 'pwd; git diff --stat')", (0, 1, 0)),
+        ('echo <(bash -lc "cd repo && pytest -q")', (1, 0, 0)),
+        ("cat >( /bin/sh -c 'pwd; grep needle' )", (0, 0, 1)),
+        ("cat <(sh -c 'git diff') <(bash -c 'pytest -q')", (1, 1, 0)),
+        ("cat <(bash -c 'echo example git diff now')", (0, 0, 0)),
+        ("cat <(pwd) 'sh -c git diff --stat'", (0, 0, 0)),
+        ("cat <(pwd) && sh -c 'pwd' 'example git diff now'", (0, 0, 0)),
+        ("cat <(pwd) && sh -c 'rg file' && printf 'try pytest'", (0, 0, 1)),
+        ("echo 'partial", (0, 0, 0)),
+    ],
+)
+def test_exec_metrics_exclude_printed_examples(tmp_path: Path, command: str, expected: tuple[int, ...]) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "case.jsonl"
+    call = {"type": "toolCall", "name": "exec", "arguments": {"command": command}}
+    message = {"role": "assistant", "content": [call], "usage": {"input": 1}}
+    path.write_text(json.dumps({"type": "message", "message": message}), encoding="utf-8")
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["exec_command_count"] == 1
+    assert (trace["pytest_command_count"], trace["git_diff_command_count"], trace["search_command_count"]) == expected

@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import re
+import shlex
 import stat
 from collections import Counter
 from collections.abc import Generator, Iterable
@@ -412,16 +413,63 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     return None
 
 
+def _matches_command(command: str, pattern: str) -> bool:
+    # A process substitution can have no spaces around its command.
+    # In that case the original regex cannot see either word boundary.
+    if "<(" not in command and ">(" not in command:
+        if "echo" not in command and "printf" not in command:
+            return bool(re.search(pattern, command))
+        if not re.search(pattern, command):
+            return False
+    # Retain the previous heuristic for command substitutions.
+    if "$(" in command or "`" in command:
+        return bool(re.search(pattern, command))
+    # Keep quoted arguments intact until we know whether one is a shell
+    # script. For other commands do not turn "git diff" into two words.
+    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
+    parents: list[str] = []
+    current = ""
+
+    def matches() -> bool:
+        if re.match(r"\s*(?:echo|printf)(?:\s|$)", current):
+            return False
+        shell = re.match(r"\s*(?:[^\s]*/)?(?:sh|bash|dash|zsh|ksh)\s+(?:-\w+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+", current)
+        if shell:
+            try:
+                args = shlex.split(current[shell.end():])
+            except ValueError:
+                return bool(re.search(pattern, current))
+            # Only the first word after -c is a script. The rest is data.
+            return bool(args) and _matches_command(args[0], pattern)
+        masked = re.sub(quoted, "_", current, flags=re.DOTALL)
+        if "'" in masked or '"' in masked:
+            return bool(re.search(pattern, current))
+        return bool(re.search(pattern, masked))
+
+    for part in re.split(rf"({quoted}|[;&|\n()])", command, flags=re.DOTALL):
+        if not part:
+            continue
+        if part not in (";", "&", "|", "\n", "(", ")"):
+            current += part
+            continue
+        if matches():
+            return True
+        if part == "(":
+            parents.append(current)
+        current = parents.pop() if part == ")" and parents else ""
+    return matches()
+
+
 def _is_pytest_command(command: str) -> bool:
-    return bool(re.search(r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)", command))
+    return _matches_command(command, r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)")
 
 
 def _is_git_diff_command(command: str) -> bool:
-    return bool(re.search(r"(^|[\s;&|])git\s+diff(\s|$)", command))
+    return _matches_command(command, r"(^|[\s;&|])git\s+diff(\s|$)")
 
 
 def _is_search_command(command: str) -> bool:
-    return bool(re.search(r"(^|[\s;&|])(?:rg|grep)(\s|$)", command))
+    return _matches_command(command, r"(^|[\s;&|])(?:rg|grep)(\s|$)")
 
 
 def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
