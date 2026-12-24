@@ -1230,14 +1230,49 @@ enum ScopeKind {
 /// misconfigured `MCP_CLIENT_NAME` can't widen the visibility domain.
 type AgentScope = Option<(ScopeKind, String)>;
 
+/// Validate an explicit `agent_scope` string without running a query.
+///
+/// Accepted forms:
+/// - `"shared"`: unscoped search (`Ok(None)`)
+/// - `"isolated:<agent_id>"`: only memories tagged with `<agent_id>`
+/// - `"filter:<agent_id>"`: `<agent_id>`'s memories plus unscoped (`NULL`) ones
+///
+/// Any other value (including bare `"isolated"` / `"filter"`, empty IDs,
+/// unknown prefixes, or invalid characters) fails closed with
+/// `MemoryError::InvalidArgument` rather than widening visibility to shared.
+pub(crate) fn validate_agent_scope(scope: &str) -> Result<Option<String>> {
+    match resolve_agent_scope(Some(scope))? {
+        None => Ok(None),
+        Some(_) => Ok(Some(scope.to_string())),
+    }
+}
+
 fn resolve_agent_scope(agent_scope: Option<&str>) -> Result<AgentScope> {
     let Some(scope) = agent_scope else {
         return Ok(None);
     };
-    if !scope.starts_with("isolated:") && !scope.starts_with("filter:") {
+    if scope == "shared" {
         return Ok(None);
     }
-    let agent_id = scope.split_once(':').map(|x| x.1).unwrap_or("");
+    let Some((prefix, agent_id)) = scope.split_once(':') else {
+        return Err(MemoryError::InvalidArgument(format!(
+            "invalid agent_scope {scope:?}: expected \"shared\", \"isolated:<agent_id>\", or \"filter:<agent_id>\""
+        )));
+    };
+    let kind = match prefix {
+        "isolated" => ScopeKind::Isolated,
+        "filter" => ScopeKind::Filter,
+        _ => {
+            return Err(MemoryError::InvalidArgument(format!(
+                "invalid agent_scope {scope:?}: expected \"shared\", \"isolated:<agent_id>\", or \"filter:<agent_id>\""
+            )));
+        }
+    };
+    if agent_id.trim().is_empty() {
+        return Err(MemoryError::InvalidArgument(format!(
+            "agent_scope {scope:?} requires a non-empty agent_id"
+        )));
+    }
     if agent_id.contains(|c: char| {
         c == '\''
             || c == '"'
@@ -1252,11 +1287,6 @@ fn resolve_agent_scope(agent_scope: Option<&str>) -> Result<AgentScope> {
             "agent_scope contains invalid characters: {agent_id:?}"
         )));
     }
-    let kind = if scope.starts_with("isolated:") {
-        ScopeKind::Isolated
-    } else {
-        ScopeKind::Filter
-    };
     Ok(Some((kind, agent_id.to_string())))
 }
 
@@ -3213,10 +3243,34 @@ mod tests {
 
     #[test]
     fn agent_scope_rejects_invalid_agent_id() {
-        let s = BM25Store::open_in_memory().unwrap();
-        // SQL-meta chars and path separators must be refused, not silently
-        // widened to shared mode.
-        for bad in ["isolated:foo'bar", "filter:a;b", "isolated:with/slash"] {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        s.upsert(
+            "b/other.md",
+            100,
+            10,
+            "agent alpha beta secret",
+            Some("beta"),
+        )
+        .unwrap();
+        // SQL-meta chars, path separators, bare prefixes, empty IDs, and
+        // unknown scope names must all be refused rather than silently
+        // widening visibility to shared mode (#15390).
+        for bad in [
+            "",
+            "   ",
+            "isolated",
+            "isolated:",
+            "isolated:   ",
+            "filter",
+            "filter:",
+            "filter:   ",
+            "unknown",
+            "unknown:alpha",
+            "strict:alpha",
+            "isolated:foo'bar",
+            "filter:a;b",
+            "isolated:with/slash",
+        ] {
             let err = s
                 .search_scoped("agent alpha", 10, true, Some(bad), None)
                 .unwrap_err();
@@ -3225,6 +3279,13 @@ mod tests {
                 "expected InvalidArgument for {bad:?}, got {err:?}"
             );
         }
+
+        // Explicit "shared" stays valid and returns unscoped results.
+        let shared = s
+            .search_scoped("agent alpha", 10, true, Some("shared"), None)
+            .unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].path, "b/other.md");
     }
 
     /// Open an on-disk store whose db sits at `<tmp>/.anolisa/index/bm25.db`,
