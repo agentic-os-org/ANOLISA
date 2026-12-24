@@ -391,7 +391,9 @@ pub fn list_tarballs(mount: &MountPoint) -> Result<Vec<SnapshotInfo>> {
             continue;
         }
         if let Ok(info) = read_sidecar(&path) {
-            if validate_snapshot_id(&info.id).is_err() {
+            if path.file_stem() != Some(std::ffi::OsStr::new(&info.id))
+                || validate_snapshot_id(&info.id).is_err()
+            {
                 continue;
             }
             let archive_rel = snapshots_rel.join(format!("{}.tar.gz", info.id));
