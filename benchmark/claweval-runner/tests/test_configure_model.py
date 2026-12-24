@@ -15,12 +15,13 @@
 """Regression tests for updating model configuration without discarding settings."""
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 import yaml
-
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "configure_model.py"
 
@@ -31,6 +32,60 @@ def load_configure_model() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["0.1234567890123456789", "9007199254740993.0", "1.0e-400", "1.0e+400"],
+)
+def test_model_update_keeps_float_literals(tmp_path: Path, number: str) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"model: &role {{temperature: {number}, model_id: old}}\n"
+        "judge: {<<: *role, enabled: false}\n"
+        f"defaults: {{weights: [{number}, '{number}']}}\n",
+        encoding="utf-8",
+    )
+    command = [
+        sys.executable,
+        str(SCRIPT_PATH),
+        "--config-dir",
+        str(tmp_path),
+        "--api-key",
+        "fixture",
+        "--model-id",
+        "updated",
+    ]
+    subprocess.run(command, check=True, timeout=30)
+    saved = config.read_text(encoding="utf-8")
+    data = yaml.safe_load(saved)
+    assert data["model"]["model_id"] == "updated"
+    assert data["judge"]["enabled"] is False
+    value, label = data["defaults"]["weights"]
+    assert isinstance(value, float)
+    assert label == number
+    # Loading both versions as Python floats would hide precision loss.
+    literals = yaml.load(saved, Loader=yaml.BaseLoader)
+    assert literals["model"]["temperature"] == number
+    assert literals["judge"]["temperature"] == number
+    assert literals["defaults"]["weights"][0] == number
+    subprocess.run(command, check=True, timeout=30)
+    assert config.read_text(encoding="utf-8") == saved
+
+
+@pytest.mark.parametrize("keys", ["1.0: a, 1: b", ".nan: a, .NaN: b"])
+def test_float_keys_keep_numeric_identity_without_global_hooks(
+    tmp_path: Path, keys: str
+) -> None:
+    constructors = yaml.SafeLoader.yaml_constructors.copy()
+    representers = yaml.SafeDumper.yaml_representers.copy()
+    module = load_configure_model()
+    config = tmp_path / "config.yaml"
+    config.write_text(f"weights: {{{keys}}}\n", encoding="utf-8")
+    with pytest.raises(module.ConfigFileError, match="duplicate key"):
+        module.load_yaml(config)
+    assert yaml.SafeLoader.yaml_constructors == constructors
+    assert yaml.SafeDumper.yaml_representers == representers
 
 
 def test_update_preserves_unrelated_settings_in_each_role(tmp_path: Path) -> None:
