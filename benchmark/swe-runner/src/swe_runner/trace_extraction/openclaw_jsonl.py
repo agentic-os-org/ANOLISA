@@ -385,6 +385,9 @@ def _is_failed_tool_response(response: dict[str, Any]) -> bool:
         return True
     details = response.get("details")
     if isinstance(details, dict):
+        # A tool can fail before an exit code exists, even with isError false.
+        if details.get("status") in ("failed", "error"):
+            return True
         exit_code = details.get("exitCode")
         if isinstance(exit_code, int):
             return exit_code != 0
