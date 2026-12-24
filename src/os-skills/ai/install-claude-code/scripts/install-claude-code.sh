@@ -114,11 +114,44 @@ ensure_path() {
     match_dir="${match_dir:-/}"
     local escaped_dir path_re
     escaped_dir="$(printf '%s' "$match_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+    local path_head='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'
+    local path_tail='/?($|\\$|[:;"'\''[:space:]&|)$])'
+    path_re="${path_head}${escaped_dir}${path_tail}"
+    # A PATH entry written as $HOME/..., ${HOME}/..., or an unquoted ~/...
+    # expands to the same directory as the literal path, so recognize those
+    # spellings too. Quoted $HOME or ~ is literal and must not suppress the
+    # export.
+    local home_dir="${HOME%/}"
+    home_dir="${home_dir:-/}"
+    local home_re="" escaped_suffix="" suffix
+    if [[ "$match_dir" == "$home_dir" ]]; then
+      home_re='(\$HOME|\$\{HOME\})'
+    elif [[ "$match_dir" == "$home_dir"/* ]]; then
+      suffix="${match_dir#"$home_dir"}"
+      while [[ "$suffix" == /* ]]; do
+        suffix="${suffix#/}"
+      done
+      escaped_suffix="$(printf '%s' "/$suffix" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+      home_re='(\$HOME|\$\{HOME\})'"${escaped_suffix}"
+    fi
+    local patterns=("$path_re")
+    if [[ -n "$home_re" ]]; then
+      local home_head="^([^#]*[[:space:];&|(])?PATH\\+?=([^#;&|=']*(\"|:))?"
+      local tilde_head="^([^#]*[[:space:];&|(])?PATH\\+?=([^#;&|=\"'=]*:)?"
+      patterns+=("${home_head}${home_re}${path_tail}")
+      patterns+=("${tilde_head}~${escaped_suffix}${path_tail}")
+    fi
     # Only an uncommented PATH= assignment containing this exact directory
     # counts as an existing entry: lookalike paths, unrelated *_PATH variables,
     # inline comments, or separate commands on the same line must not suppress it.
-    path_re='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'"${escaped_dir}"'/?($|\\$|[:;"'\''[:space:]&|)$])'
-    if ! grep -qE -- "$path_re" "$rc" 2>/dev/null; then
+    local pattern matched=false
+    for pattern in "${patterns[@]}"; do
+      if grep -qE -- "$pattern" "$rc" 2>/dev/null; then
+        matched=true
+        break
+      fi
+    done
+    if [[ "$matched" == false ]]; then
       # Appending with `echo >>` glues the export onto a last line that has no
       # trailing newline (for example an alias), breaking that command and the
       # PATH update. Read the file as-is to detect the missing newline.

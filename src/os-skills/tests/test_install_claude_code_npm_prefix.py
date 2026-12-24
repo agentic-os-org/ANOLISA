@@ -3,8 +3,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.dont_write_bytecode = True
 
 INSTALLER = Path(__file__).resolve().parents[1] / "ai/install-claude-code/scripts/install-claude-code.sh"
 
@@ -107,6 +110,32 @@ class NpmPrefixTests(unittest.TestCase):
         self.assertTrue(has_npmrc and has_bashrc)
         self.assertTrue(bashrc_text.startswith("alias ll='ls -l'\nexport PATH="), bashrc_text)
         self.assertEqual(bashrc_text.count("export PATH="), 1)
+
+    def test_system_prefix_respects_home_relative_bashrc_entry(self):
+        cases = (
+            ("double_quoted", 'export PATH="$HOME/.npm-global/bin:$PATH"\n'),
+            ("braced", 'export PATH="${HOME}/.npm-global/bin:$PATH"\n'),
+            ("tilde", "export PATH=~/.npm-global/bin:$PATH\n"),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                res, log, has_npmrc, has_bashrc, _, bashrc_text = self._run_system_prefix_case(
+                    "/usr", 0, bashrc_content=content
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertTrue(has_npmrc)
+                self.assertTrue(has_bashrc)
+                self.assertEqual(bashrc_text, content)
+
+    def test_system_prefix_appends_for_quoted_home_literal(self):
+        content = "export PATH='$HOME/.npm-global/bin:$PATH'\n"
+        res, log, has_npmrc, has_bashrc, _, bashrc_text = self._run_system_prefix_case(
+            "/usr", 0, bashrc_content=content
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(has_npmrc and has_bashrc)
+        self.assertTrue(bashrc_text.startswith(content), bashrc_text)
+        self.assertEqual(bashrc_text.count("export PATH="), 2)
 
 
 if __name__ == "__main__":

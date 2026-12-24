@@ -7,9 +7,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -169,6 +172,126 @@ class EnsurePathTests(unittest.TestCase):
         rerun = self.invoke(home, target)
         self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
         self.assertEqual(rc.read_text(encoding="utf-8"), expected)
+
+    def test_home_relative_path_entries_are_not_duplicated(self):
+        cases = (
+            ("double_quoted", 'export PATH="$HOME/.local/bin:$PATH"\n'),
+            ("braced", 'export PATH="${HOME}/.local/bin:$PATH"\n'),
+            ("unquoted", "export PATH=$HOME/.local/bin:$PATH\n"),
+            ("no_suffix", 'export PATH="$HOME/.local/bin"\n'),
+            ("trailing_slash", 'export PATH="$HOME/.local/bin/:$PATH"\n'),
+            ("middle", 'export PATH="/usr/bin:$HOME/.local/bin:$PATH"\n'),
+            ("after_var", 'export PATH="$PATH:$HOME/.local/bin"\n'),
+            ("plus_equals", 'PATH+=":$HOME/.local/bin"\n'),
+            (
+                "second_statement",
+                'export PATH="/usr/bin:$PATH"; export PATH="$HOME/.local/bin:$PATH"\n',
+            ),
+            (
+                "after_lookalike",
+                'export PATH="$HOME/.local/bin-custom:$HOME/.local/bin:$PATH"\n',
+            ),
+            ("inline_comment", 'export PATH="$HOME/.local/bin:$PATH" # claude\n'),
+            ("tilde_unquoted", "export PATH=~/.local/bin:$PATH\n"),
+            ("tilde_after_colon", "export PATH=/usr/bin:~/.local/bin\n"),
+            ("tilde_after_var", "export PATH=${PATH}:~/.local/bin\n"),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                home = self.make_home(content)
+                target = str(home / ".local" / "bin")
+                result = self.invoke(home, target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((home / ".bashrc").read_text(encoding="utf-8"), content)
+
+    def test_home_relative_npm_global_entry_is_not_duplicated(self):
+        content = 'export PATH="$HOME/.npm-global/bin:$PATH"\n'
+        home = self.make_home(content)
+        target = str(home / ".npm-global" / "bin")
+        result = self.invoke(home, target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((home / ".bashrc").read_text(encoding="utf-8"), content)
+
+    def test_quoted_home_and_tilde_literals_do_not_suppress_export(self):
+        cases = (
+            ("single_quoted_home", "export PATH='$HOME/.local/bin:$PATH'\n"),
+            ("single_quoted_braced", "export PATH='${HOME}/.local/bin:$PATH'\n"),
+            ("single_quoted_middle", "export PATH='/usr/bin:$HOME/.local/bin'\n"),
+            ("double_quoted_tilde", 'export PATH="~/.local/bin:$PATH"\n'),
+            ("single_quoted_tilde", "export PATH='~/.local/bin:$PATH'\n"),
+            ("quoted_tilde_after_var", 'export PATH="${PATH}:~/.local/bin"\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                home = self.make_home(content)
+                target = str(home / ".local" / "bin")
+                result = self.invoke(home, target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    (home / ".bashrc").read_text(encoding="utf-8"),
+                    content + f'export PATH="{target}:$PATH"\n',
+                )
+
+    def test_home_relative_lookalikes_do_not_suppress_export(self):
+        cases = (
+            ("suffix", 'export PATH="$HOME/.local/bin-custom:$PATH"\n'),
+            ("digit", 'export PATH="$HOME/.local/bin2:$PATH"\n'),
+            ("subdirectory", 'export PATH="$HOME/.local/bin/shims:$PATH"\n'),
+            ("other_var", 'export PATH="$HOME_OTHER/.local/bin:$PATH"\n'),
+            ("other_braced_var", 'export PATH="${HOME_OTHER}/.local/bin:$PATH"\n'),
+            ("other_home_var", 'export PATH="$HOME2/.local/bin:$PATH"\n'),
+            ("tilde_suffix", "export PATH=~/.local/bin2:$PATH\n"),
+            ("tilde_other_user", "export PATH=~other/.local/bin:$PATH\n"),
+            ("comment", '# export PATH="$HOME/.local/bin:$PATH"\n'),
+            ("inline_comment", 'export PATH="/usr/bin:$PATH" # $HOME/.local/bin\n'),
+            ("other_var_name", 'export MY_PATH="$HOME/.local/bin:$MY_PATH"\n'),
+        )
+        for label, content in cases:
+            with self.subTest(case=label):
+                home = self.make_home(content)
+                target = str(home / ".local" / "bin")
+                result = self.invoke(home, target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    (home / ".bashrc").read_text(encoding="utf-8"),
+                    content + f'export PATH="{target}:$PATH"\n',
+                )
+
+    def test_home_relative_entry_with_trailing_slash_home(self):
+        content = 'export PATH="$HOME/.local/bin:$PATH"\n'
+        home = self.make_home(content)
+        target = str(home / ".local" / "bin")
+        result = self.invoke(str(home) + "/", target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((home / ".bashrc").read_text(encoding="utf-8"), content)
+
+    def test_home_relative_entry_with_regex_metacharacters(self):
+        base = self.make_home()
+        special_home = base / "dir[1]+(a)"
+        special_home.mkdir()
+        rc = special_home / ".bashrc"
+        target = str(special_home / ".local" / "bin")
+
+        content = 'export PATH="$HOME/.local/bin:$PATH"\n'
+        rc.write_text(content, encoding="utf-8")
+        result = self.invoke(special_home, target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(rc.read_text(encoding="utf-8"), content)
+
+        literal = f'export PATH="{target}:$PATH"\n'
+        rc.write_text(literal, encoding="utf-8")
+        result = self.invoke(special_home, target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(rc.read_text(encoding="utf-8"), literal)
+
+        lookalike = f'export PATH="{special_home}X/.local/bin:$PATH"\n'
+        rc.write_text(lookalike, encoding="utf-8")
+        result = self.invoke(special_home, target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            rc.read_text(encoding="utf-8"),
+            lookalike + f'export PATH="{target}:$PATH"\n',
+        )
 
 
 if __name__ == "__main__":
