@@ -32,6 +32,31 @@ def _files(output: Path) -> dict[Path, bytes]:
     return {path.relative_to(output): path.read_bytes() for path in output.rglob("*") if path.is_file()}
 
 
+@pytest.mark.parametrize("key", ["[/bold]", "[red]count[/red]", ":rocket:"])
+def test_cli_reports_literal_duplicate_key_and_keeps_csvs(tmp_path: Path, key: str) -> None:
+    from typer.testing import CliRunner
+
+    from swe_runner.cli import app
+
+    root, output = tmp_path / "traces", tmp_path / "out"
+    _trace(root, "case", total_input_tokens=5)
+    reports = output / "analyze-traces"
+    write_trace_analysis_csvs(root, reports)
+    original = {path: path.read_bytes() for path in reports.rglob("*.csv")}
+    assert reports / "trace_summary.csv" in original
+
+    path = root / "case" / "trace.json"
+    path.write_text(f'{{"{key}": 1, "{key}": 2}}', encoding="utf-8")
+    result = CliRunner().invoke(app, ["analyze-traces", "--trace-root", str(root), "--output", str(output)])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    message = result.output.replace("\n", "")
+    assert str(path) in message
+    assert f"duplicate trace field {key!r}" in message
+    assert {path: path.read_bytes() for path in reports.rglob("*.csv")} == original
+
+
 @pytest.mark.parametrize("field", ["model", "tool_call_counts"])
 def test_failed_csv_encoding_keeps_the_previous_export(tmp_path: Path, field: str) -> None:
     root, output = tmp_path / "traces", tmp_path / "out"
