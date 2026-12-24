@@ -413,9 +413,9 @@ def main():
     )
 
     # Task selection
-    parser.add_argument("--type", choices=["T", "M", "C", "ALL"], default=DEFAULT_TYPE,
+    parser.add_argument("--type", choices=["T", "M", "C", "ALL"],
                         help=f"任务类型，ALL 表示全部类型 (默认: {DEFAULT_TYPE})")
-    parser.add_argument("--count", type=int, default=DEFAULT_COUNT,
+    parser.add_argument("--count", type=int,
                         help=f"该类型的任务数量（0=全部，默认: {DEFAULT_COUNT}）。与 --range 互斥")
     parser.add_argument("--range", dest="range_str", default=None,
                         help="按位置范围选取任务，格式 L-R（1-based 闭区间）或 L-R:S（带步长），"
@@ -462,7 +462,7 @@ def main():
     # Explicit empty selectors must never fall back to the default batch.
     if args.range_str is not None and not args.range_str.strip():
         parser.error("--range 不能为空")
-    if args.count < 0:
+    if args.count is not None and args.count < 0:
         parser.error("--count 必须为非负整数（0 表示全部）")
     if args.parallel < 1:
         parser.error("--parallel 必须为正整数")
@@ -472,14 +472,6 @@ def main():
         parser.error("--trials 必须为正整数")
     if args.keep_traces < 0:
         parser.error("--keep-traces 必须为非负整数")
-
-    # When --range is used alone without --type explicitly set, auto-switch to all-types mode
-    # argparse has no built-in way to detect "was this explicitly set", so check sys.argv
-    type_explicitly_set = any(a.startswith("--type") for a in sys.argv[1:])
-    if args.range_str and not type_explicitly_set:
-        args.type = "ALL"
-
-    task_type = None if args.type == "ALL" else args.type
 
     total_start = time.time()
 
@@ -492,9 +484,7 @@ def main():
 
     # Select tasks: --tasks-string takes priority, mutually exclusive with --type/--count/--range
     if args.tasks_string is not None:
-        type_explicitly = any(a.startswith("--type") for a in sys.argv[1:])
-        count_explicitly = any(a.startswith("--count") for a in sys.argv[1:])
-        if type_explicitly or count_explicitly or args.range_str:
+        if args.type is not None or args.count is not None or args.range_str:
             print("❌ --tasks-string 与 --type/--count/--range 互斥", file=sys.stderr)
             sys.exit(1)
         requested = [n.strip() for n in args.tasks_string.split(",") if n.strip()]
@@ -516,7 +506,12 @@ def main():
         # A tests-only checkout does not need the external task corpus.
         task_ids = []
     else:
-        task_ids = _select_tasks(task_type, args.count, range_str=args.range_str, mode=args.mode)
+        # A range spans all types only when the caller omitted --type.
+        task_type = args.type or ("ALL" if args.range_str else DEFAULT_TYPE)
+        count = DEFAULT_COUNT if args.count is None else args.count
+        task_ids = _select_tasks(
+            None if task_type == "ALL" else task_type, count, range_str=args.range_str, mode=args.mode
+        )
     if not args.pytest_only and not task_ids:
         print("❌ 未选择任何任务", file=sys.stderr)
         sys.exit(1)
