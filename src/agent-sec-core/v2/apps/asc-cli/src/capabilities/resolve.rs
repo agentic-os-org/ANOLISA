@@ -124,8 +124,17 @@ fn resolve_one(
             default,
             max,
             require_positive,
+            clamp_positive_overflow,
         } => (
-            resolve_int_timeout(spec.name, raw, default, max, require_positive, diagnostics),
+            resolve_int_timeout(
+                spec.name,
+                raw,
+                default,
+                max,
+                require_positive,
+                clamp_positive_overflow,
+                diagnostics,
+            ),
             EnvValue::text(default),
         ),
         EnvKind::FloatTimeout { default, max } => (
@@ -219,12 +228,19 @@ fn resolve_int_timeout(
     default: &str,
     max: Option<i64>,
     require_positive: bool,
+    clamp_positive_overflow: bool,
     diagnostics: &mut Vec<String>,
 ) -> EnvValue {
     let Some(raw) = raw else {
         return EnvValue::text(default);
     };
-    let Ok(mut value) = v1_strip(raw).parse::<i64>() else {
+    let stripped = v1_strip(raw);
+    let Ok(mut value) = stripped.parse::<i64>() else {
+        if clamp_positive_overflow && is_positive_decimal_overflow(stripped) {
+            if let Some(max) = max {
+                return EnvValue::Text(max.to_string());
+            }
+        }
         diagnostics.push(fallback(name, &EnvValue::text(default)));
         return EnvValue::text(default);
     };
@@ -243,6 +259,13 @@ fn resolve_int_timeout(
         value = value.min(max);
     }
     EnvValue::Text(value.to_string())
+}
+
+fn is_positive_decimal_overflow(raw: &str) -> bool {
+    let digits = raw.strip_prefix('+').unwrap_or(raw);
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && digits.bytes().any(|byte| byte != b'0')
 }
 
 fn resolve_float_timeout(
@@ -638,6 +661,38 @@ mod tests {
                 "0",
                 "5",
                 Some("SKILL_LEDGER_TIMEOUT has an invalid value; using '5'"),
+            ),
+            (
+                "codex",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "99999999999999999999",
+                "300",
+                None,
+            ),
+            (
+                "codex",
+                "skill-ledger",
+                "SKILL_LEDGER_TIMEOUT",
+                "99999999999999999999",
+                "300",
+                None,
+            ),
+            (
+                "codex",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "-99999999999999999999",
+                "10",
+                Some("PROMPT_SCANNER_TIMEOUT has an invalid value; using '10'"),
+            ),
+            (
+                "qoder",
+                "prompt-scan",
+                "PROMPT_SCANNER_TIMEOUT",
+                "99999999999999999999",
+                "10",
+                Some("PROMPT_SCANNER_TIMEOUT has an invalid value; using '10'"),
             ),
             (
                 "qoder",

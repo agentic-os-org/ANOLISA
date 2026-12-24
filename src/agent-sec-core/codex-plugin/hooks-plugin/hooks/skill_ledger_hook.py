@@ -196,7 +196,8 @@ def _codex_home_dir(home_dir: Path | None) -> Path | None:
     """Resolve CODEX_HOME, ignoring empty/whitespace overrides."""
     raw = os.environ.get("CODEX_HOME")
     if raw is not None and raw.strip():
-        return Path(raw.strip())
+        # Preserve the raw value: trailing spaces can be significant in a path.
+        return Path(raw)
     if home_dir is None:
         return None
     return home_dir / ".codex"

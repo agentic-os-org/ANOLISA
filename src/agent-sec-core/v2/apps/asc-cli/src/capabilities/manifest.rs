@@ -46,6 +46,7 @@ pub(crate) enum EnvKind {
         default: &'static str,
         max: Option<i64>,
         require_positive: bool,
+        clamp_positive_overflow: bool,
     },
     /// Fractional seconds, clamped to `max` when present.
     FloatTimeout {
@@ -132,6 +133,7 @@ const fn int_timeout(name: &'static str, default: &'static str) -> EnvSpec {
             default,
             max: None,
             require_positive: false,
+            clamp_positive_overflow: false,
         },
     }
 }
@@ -143,6 +145,7 @@ const fn bounded_int_timeout(name: &'static str, default: &'static str, max: i64
             default,
             max: Some(max),
             require_positive: true,
+            clamp_positive_overflow: true,
         },
     }
 }
@@ -162,6 +165,7 @@ const OBSERVABILITY_ENV: &[EnvSpec] = &[
             default: "5",
             max: Some(5),
             require_positive: true,
+            clamp_positive_overflow: false,
         },
     },
 ];
