@@ -182,3 +182,60 @@ def test_lock_error_does_not_start_an_unlocked_retry(
     assert "locking unavailable" in capsys.readouterr().out
     assert checkpoint.read_bytes() == before
     assert not (trace / "batch.log").exists()
+
+
+def test_retry_resumes_legacy_batch_with_damaged_summary(batch: Path) -> None:
+    trace = batch / "run"
+    (trace / "batch_results.json").write_text(
+        json.dumps(
+            [
+                {
+                    "task_id": "T001",
+                    "trials": [
+                        {
+                            "trial": 1,
+                            "task_score": 0.0,
+                            "passed": False,
+                            "error": "timeout",
+                            "wall_time_s": 1.0,
+                        }
+                    ],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (trace / "batch_summary.json").write_text('{"trials_per_task":', encoding="utf-8")
+
+    _run(batch, retry=True)
+
+    summary = json.loads((trace / "batch_summary.json").read_text(encoding="utf-8"))
+    assert summary["tasks"] == 1
+    assert summary["errored"] == 0
+    assert (trace / batch_resume.CHECKPOINT_FILENAME).is_file()
+
+
+def test_resume_completed_legacy_batch_with_damaged_summary(batch: Path) -> None:
+    trace = batch / "run"
+    completed = {
+        "trial": 1,
+        "task_score": 0.9,
+        "passed": True,
+        "error": None,
+        "wall_time_s": 1.0,
+        "completion": 0.9,
+        "robustness": 1.0,
+        "communication": 1.0,
+        "safety": 1.0,
+    }
+    (trace / "batch_results.json").write_text(
+        json.dumps([{"task_id": "T001", "trials": [completed]}]), encoding="utf-8"
+    )
+    (trace / "batch_summary.json").write_text("{", encoding="utf-8")
+
+    _run(batch)
+
+    summary = json.loads((trace / "batch_summary.json").read_text(encoding="utf-8"))
+    assert summary["tasks"] == 1
+    assert summary["avg_score"] == 0.9
+    assert summary["errored"] == 0

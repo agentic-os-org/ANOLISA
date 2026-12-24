@@ -128,3 +128,50 @@ def test_legacy_task_without_trials_still_needs_an_id(
 
     with pytest.raises(ValueError, match="task_id"):
         batch_resume.load_resume_state(tmp_path, ["T001"], 1)
+
+
+@pytest.mark.parametrize("selection", ["T001", "T001,T003"])
+def test_legacy_damaged_summary_still_rejects_omitted_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selection: str,
+) -> None:
+    trace = tmp_path / "run"
+    trace.mkdir()
+    completed = {"trial": 1, "passed": True, "task_score": 1.0}
+    results = [
+        {"task_id": "T001", "trials": [completed]},
+        {"task_id": "T002", "trials": [completed]},
+    ]
+    (trace / "batch_results.json").write_text(json.dumps(results), encoding="utf-8")
+    (trace / "batch_summary.json").write_text('{"trials_per_task":', encoding="utf-8")
+    for name in ("T001", "T002", "T003"):
+        task = tmp_path / name
+        task.mkdir()
+        (task / "task.yaml").write_text(f"task_id: {name}\n", encoding="utf-8")
+
+    before = {p.name: p.read_bytes() for p in trace.iterdir()}
+    argv = [
+        "ce-runner",
+        "batch",
+        "--tasks-dir",
+        str(tmp_path),
+        "--tasks-string",
+        selection,
+        "--resume-from",
+        str(trace),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *_: None)
+    setup = Mock(side_effect=AssertionError("started a truncated campaign"))
+    monkeypatch.setattr(batch_runner, "check_gateway", setup)
+    monkeypatch.setattr(batch_runner, "attach_log_file", setup)
+
+    with pytest.raises(SystemExit) as exc:
+        run_task.main()
+
+    assert exc.value.code == 1
+    assert "T002" in capsys.readouterr().out
+    setup.assert_not_called()
+    assert {p.name: p.read_bytes() for p in trace.iterdir()} == before
