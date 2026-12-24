@@ -305,6 +305,9 @@ def test_csv_rendering_preserves_quoting_and_newlines(entrypoint: ModuleType) ->
             "one; two",
         ),
         ({"failure_reason": ["unstructured"]}, "unknown"),
+        ({"failure_reason": 17}, "unknown"),
+        ({"failure_reason": True}, "unknown"),
+        ({"failure_reason": {"message": "not a list"}}, "unknown"),
     ],
 )
 def test_failure_fallbacks_remain_stable(

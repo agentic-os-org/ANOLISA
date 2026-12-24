@@ -98,7 +98,7 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
         result = reason
     else:
         reasons = report.get("failure_reason", [])
-        if reasons:
+        if isinstance(reasons, list) and reasons:
             snippets = []
             for r in reasons:
                 if isinstance(r, dict):
