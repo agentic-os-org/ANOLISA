@@ -594,6 +594,10 @@ Counts show each model's case coverage; means weight executions equally. A sessi
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
 
+If an object in a trace JSON file repeats a field, analysis stops and
+reports the file path and field name. Separate objects can use the same
+field names.
+
 Case and model summaries count every execution. When a trace JSON file
 contains a negative or unreadable count, the detail CSV keeps the value
 for diagnosis and the summaries exclude it from the affected statistics.

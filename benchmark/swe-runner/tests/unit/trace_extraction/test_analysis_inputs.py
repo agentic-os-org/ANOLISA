@@ -47,6 +47,38 @@ def test_decoding_and_syntax_errors_report_filename(tmp_path: Path, content: byt
     assert error.value.__cause__ is not None
 
 
+@pytest.mark.parametrize(
+    ("content", "key"),
+    [
+        (
+            '{"session_id":"fixture","total_input_tokens":14,"total_input_tokens":140,"total_output_tokens":2}',
+            "total_input_tokens",
+        ),
+        (r'{"tool_calls":{"read":1,"r\u0065ad":2}}', "read"),
+    ],
+)
+@pytest.mark.parametrize("selected", [False, True])
+def test_duplicate_trace_field_reports_path_and_key(tmp_path: Path, content: str, key: str, selected: bool) -> None:
+    path = tmp_path / "case" / "trace-original.json"
+    path.parent.mkdir()
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ExtractionError, match="duplicate") as error:
+        analyze_trace_files(tmp_path, trace_files=[path] if selected else None)
+
+    assert str(path) in str(error.value)
+    assert repr(key) in str(error.value)
+
+
+def test_same_field_in_distinct_objects_is_valid(tmp_path: Path) -> None:
+    path = tmp_path / "trace.json"
+    path.write_text('{"steps":[{"tokens":1},{"tokens":2}],"total_input_tokens":14}', encoding="utf-8")
+
+    details, _ = analyze_trace_files(tmp_path, trace_files=[path])
+
+    assert details[0]["total_input_tokens"] == 14
+
+
 def test_missing_selected_trace_reports_filename(tmp_path: Path) -> None:
     path = tmp_path / "missing.json"
     with pytest.raises(ExtractionError) as error:
