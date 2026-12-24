@@ -175,22 +175,15 @@ def _normalize_parts(parts: list[Any]) -> list[dict[str, Any]]:
 
 
 def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
-    parts = entry.get("parts")
-    if not isinstance(parts, list):
-        message = entry.get("message")
-        if isinstance(message, dict):
-            parts = message.get("parts")
-            if not isinstance(parts, list):
-                parts = message.get("content")
-    if isinstance(parts, list):
-        return _normalize_parts(parts)
-
+    # Empty placeholders should not mask another representation of the
+    # same message. Stop at the first usable list to avoid repeating calls.
+    message = _entry_message(entry)
     content = entry.get("content")
-    if isinstance(content, list):
-        # Flat messages may also carry fallback text when the list is empty.
-        blocks = _normalize_parts(content)
-        if blocks:
-            return blocks
+    for parts in (entry.get("parts"), message.get("parts"), message.get("content"), content):
+        if isinstance(parts, list):
+            blocks = _normalize_parts(parts)
+            if blocks:
+                return blocks
     if isinstance(content, str) and content:
         return [{"type": "text", "content": content}]
 
@@ -198,14 +191,12 @@ def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(text, str) and text:
         return [{"type": "text", "content": text}]
 
-    message = entry.get("message")
-    if isinstance(message, dict):
-        content = message.get("content")
-        if isinstance(content, str) and content:
-            return [{"type": "text", "content": content}]
-        text = message.get("text")
-        if isinstance(text, str) and text:
-            return [{"type": "text", "content": text}]
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        return [{"type": "text", "content": content}]
+    text = message.get("text")
+    if isinstance(text, str) and text:
+        return [{"type": "text", "content": text}]
 
     return []
 
