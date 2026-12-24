@@ -557,9 +557,10 @@ HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 两个启动器对本地 `/calendar/events` 发送不带请求体的 POST 请求，对
 `/contacts/search` 和 `/kb/search` 发送带查询词的 POST 请求。健康检查
 遵循固定版本的服务接口约定，仍须收到 HTTP 200 才会判定服务就绪。
-服务会记录成功的健康检查，因此 `ce-runner run` 在启动服务后、调用
-Agent 前重置服务。如果已通过健康检查的服务未响应其声明的重置请求，
-或返回非 2xx 状态码，任务会在评分前停止。
+服务会记录成功的健康检查，因此 `ce-runner run`、`scripts/debug_task.py` 与
+`scripts/prompt_task.py` 均在启动服务后（`after_start=True`）、调用 Agent 前重置服务。
+如果已通过健康检查的服务未响应其声明的重置请求，或返回非 2xx 状态码，任务会在评分前
+（或辅助脚本重启网关前）中止并清理已分配资源。
 
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
@@ -677,8 +678,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
 ```
 
-`prompt_task.py` 在提示请求成功后，只返回新增或变化的常规会话 JSONL 文件，
-依据选中 agent 目录内请求前后的文件标识、大小和时间戳快照判断。未变化的历史
+`prompt_task.py` 向本地回环网关发送提示请求时绕过环境变量 HTTP 代理
+（`trust_env=False`），并在提示请求成功后只返回新增或变化的常规会话 JSONL 文件，
+依据选中 agent 目录内请求前后的文件标识、大小和时间戳快照判断。退出或启动失败时，
+脚本会先终止任务 MCP 桥接进程再清理 OpenClaw 配置，且仅在进入 mock 服务启动阶段后
+才清理 mock 服务。未变化的历史
 文件及 trajectory 文件不会被当作响应；没有可读的新证据时会明确输出诊断。
 无法观察文件时仍会执行 HTTP 请求。这只验证文件新鲜度；共享同一 agent 目录的
 并发写入无法仅通过这些快照与某个请求唯一关联。

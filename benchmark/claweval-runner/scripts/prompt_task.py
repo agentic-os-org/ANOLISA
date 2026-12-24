@@ -47,9 +47,9 @@ if _CLAW_EVAL_SRC.is_dir():
 from ce_runner import session_order
 from ce_runner._common import (OPENCLAW_CONFIG, load_task_yaml, log, _REPO_DIR)
 from ce_runner.infra import (configure_tools, cleanup_mock_services,
-                              reset_services, start_mock_services,
-                              restart_gateway, cleanup_config,
-                              check_gateway)
+                              kill_mcp_bridges, reset_services,
+                              start_mock_services, restart_gateway,
+                              cleanup_config, check_gateway)
 
 DEFAULT_TASK = "T001zh_email_triage"
 DEFAULT_PROMPT = "查看邮件列表"
@@ -149,6 +149,7 @@ def _send_prompt(
                 "Content-Type": "application/json",
             },
             timeout=api_timeout,
+            trust_env=False,
         )
         resp.raise_for_status()
     except httpx.HTTPError as exc:
@@ -225,6 +226,7 @@ def main():
     runner = None
     handle = None
     ctx = None
+    services_started = False
     session_file = ""
     try:
         from claw_eval.config import SandboxConfig
@@ -253,9 +255,11 @@ def main():
         log(f"  Agent ID:   {agent_id}")
 
         # Phase 4: Start mock services
+        services_started = True
         cleanup_mock_services()
-        reset_services(task_yaml)
         start_mock_services(task_yaml, task_dir)
+        # The pinned services record successful health probes in their audit.
+        reset_services(task_yaml, after_start=True)
         log("  Mock services: started")
 
         # Phase 5: Restart gateway
@@ -293,13 +297,18 @@ def main():
                 log(f"  [warn] stop_container: {e}")
         if ctx is not None:
             try:
+                kill_mcp_bridges(task_yaml)
+            except Exception as e:
+                log(f"  [warn] kill_mcp_bridges: {e}")
+            try:
                 cleanup_config(context=ctx, config_path=resolved_config_str)
             except Exception as e:
                 log(f"  [warn] cleanup_config: {e}")
-        try:
-            cleanup_mock_services()
-        except Exception as e:
-            log(f"  [warn] cleanup_mock_services: {e}")
+        if services_started:
+            try:
+                cleanup_mock_services()
+            except Exception as e:
+                log(f"  [warn] cleanup_mock_services: {e}")
 
     # Print result
     print("\n" + "=" * 60)

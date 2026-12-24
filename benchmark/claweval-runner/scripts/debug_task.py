@@ -262,9 +262,14 @@ def _run_debug_session(
 
     # Phase 4: Start mock services
     state["services_started"] = True
-    cleanup_mock_services()
-    reset_services(task_yaml)
-    start_mock_services(task_yaml, task_dir)
+    try:
+        cleanup_mock_services()
+        start_mock_services(task_yaml, task_dir)
+        # The pinned services record successful health probes in their audit.
+        reset_services(task_yaml, after_start=True)
+    except Exception as e:
+        log(f"[ERROR] Mock service startup/reset failed: {e}")
+        sys.exit(1)
     log("  Mock services: started")
 
     # Phase 5: Restart gateway

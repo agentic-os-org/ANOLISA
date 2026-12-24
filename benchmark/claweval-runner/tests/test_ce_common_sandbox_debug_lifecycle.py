@@ -124,20 +124,25 @@ def test_sandbox_helpers_start_releases_container_when_health_fails(
     assert events == ["stop", "remove"]
 
 
-def test_debug_task_cleans_up_container_and_config_on_restart_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _wire_debug_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task_id: str,
+    run_id: str,
+    *,
+    fail_reset: bool = False,
+) -> tuple[ModuleType, Path, Path, Path, list[tuple[str, object]]]:
     mod = _load_debug_task()
-    task_dir = tmp_path / "T001_debug"
+    task_dir = tmp_path / task_id
     task_dir.mkdir()
     task_yaml = task_dir / "task.yaml"
-    task_yaml.write_text("task_id: T001_debug\nprompt:\n  text: hi\n", encoding="utf-8")
+    task_yaml.write_text(f"task_id: {task_id}\nprompt:\n  text: hi\n", encoding="utf-8")
 
     iso_cfg = tmp_path / "iso" / "openclaw.json"
     monkeypatch.setenv("OPENCLAW_CONFIG", str(iso_cfg))
 
     events: list[tuple[str, object]] = []
-    handle = SimpleNamespace(run_id="dbg-1", sandbox_url="http://127.0.0.1:19002")
+    handle = SimpleNamespace(run_id=run_id, sandbox_url="http://127.0.0.1:19002")
     runner = SimpleNamespace(
         start_container=lambda run_id: handle,
         inject_files=lambda _h, _td, task_dir: 0,
@@ -160,30 +165,66 @@ def test_debug_task_cleans_up_container_and_config_on_restart_failure(
 
     monkeypatch.setattr(mod, "check_gateway", lambda cp: (events.append(("check_gateway", cp)), 18789)[1])
     monkeypatch.setattr(
-        mod,
-        "configure_tools",
+        mod, "configure_tools",
         lambda ty, sandbox_url=None, config_path=None: (
             events.append(("configure_tools", config_path)),
-            ("claweval-t001_debug", None, SimpleNamespace(mcp_name="m", sandbox_mcp_name="s")),
+            (f"claweval-{task_id.lower()}", None, SimpleNamespace(mcp_name="m", sandbox_mcp_name="s")),
         )[1],
     )
     monkeypatch.setattr(mod, "cleanup_mock_services", lambda: events.append(("cleanup_mock_services", None)))
-    monkeypatch.setattr(mod, "reset_services", lambda _ty: None)
-    monkeypatch.setattr(mod, "start_mock_services", lambda _ty, _td: None)
-    monkeypatch.setattr(mod, "restart_gateway", lambda cp, port: (events.append(("restart_gateway", cp)), False)[1])
+    monkeypatch.setattr(mod, "start_mock_services", lambda ty, td: events.append(("start_mock_services", ty, td)))
+
+    def _reset(ty: str, after_start: bool = False) -> None:
+        events.append(("reset_services", ty, after_start))
+        if fail_reset:
+            raise RuntimeError("reset calendar returned HTTP 500")
+
+    monkeypatch.setattr(mod, "reset_services", _reset)
+    if fail_reset:
+        monkeypatch.setattr(mod, "restart_gateway", lambda *_a, **_kw: pytest.fail("must not restart gateway"))
+    else:
+        monkeypatch.setattr(mod, "restart_gateway", lambda cp, _p: (events.append(("restart_gateway", cp)), False)[1])
     monkeypatch.setattr(mod, "kill_mcp_bridges", lambda ty: events.append(("kill_mcp_bridges", ty)))
     monkeypatch.setattr(
-        mod,
-        "cleanup_config",
+        mod, "cleanup_config",
         lambda context=None, config_path=None: events.append(("cleanup_config", config_path)),
     )
+    return mod, task_dir, task_yaml, iso_cfg, events
 
+
+def test_debug_task_cleans_up_container_and_config_on_restart_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod, task_dir, task_yaml, iso_cfg, events = _wire_debug_lifecycle(
+        tmp_path, monkeypatch, "T001_debug", "dbg-1"
+    )
     with pytest.raises(SystemExit) as exc:
         mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image=None))
     assert exc.value.code == 1
     assert ("check_gateway", str(iso_cfg)) in events
     assert ("configure_tools", str(iso_cfg)) in events
+    start_idx = events.index(("start_mock_services", str(task_yaml), str(task_dir)))
+    reset_idx = events.index(("reset_services", str(task_yaml), True))
+    restart_idx = events.index(("restart_gateway", str(iso_cfg)))
+    assert events.index(("cleanup_mock_services", None)) < start_idx < reset_idx < restart_idx
     assert ("stop_container", "dbg-1") in events
     assert ("kill_mcp_bridges", str(task_yaml)) in events
     assert ("cleanup_config", str(iso_cfg)) in events
-    assert ("cleanup_mock_services", None) in events
+    assert events.count(("cleanup_mock_services", None)) == 2
+
+
+def test_debug_task_aborts_and_cleans_up_when_post_start_reset_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod, task_dir, task_yaml, iso_cfg, events = _wire_debug_lifecycle(
+        tmp_path, monkeypatch, "T002_reset_fail", "dbg-2", fail_reset=True
+    )
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image=None))
+    assert exc.value.code == 1
+    start_idx = events.index(("start_mock_services", str(task_yaml), str(task_dir)))
+    assert start_idx < events.index(("reset_services", str(task_yaml), True))
+    assert ("stop_container", "dbg-2") in events
+    assert ("kill_mcp_bridges", str(task_yaml)) in events
+    assert ("cleanup_config", str(iso_cfg)) in events
+    assert events.count(("cleanup_mock_services", None)) == 2
