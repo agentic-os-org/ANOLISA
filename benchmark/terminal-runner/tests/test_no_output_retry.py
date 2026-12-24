@@ -364,6 +364,8 @@ def test_ordinary_failure_is_not_retried(runner: Any) -> None:
     [
         ("fixture-session", "fixture-session.jsonl", 6),
         ("missing-session", None, None),
+        (" \t ", "fixture-session-extra.jsonl", 91),
+        (" fixture-session ", "fixture-session.jsonl", 6),
         (None, "fixture-session-extra.jsonl", 91),
     ],
 )
@@ -388,6 +390,13 @@ def test_completed_trial_attributes_tokens_to_its_session(
 
     assert result["returncode"] == 0
     assert len(commands) == 2
+    if session_id and session_id.strip():
+        assert commands[1][commands[1].index("--session-id") + 1] == session_id.strip()
+    else:
+        assert "--session-id" not in commands[1]
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert context.metadata["openclaw"]["session_id"] == ((session_id or "").strip() or None)
     if expected_file is None:
         assert "session_tokens" not in result
     else:
