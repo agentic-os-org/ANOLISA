@@ -33,6 +33,8 @@ from typing import Any
 
 import yaml
 
+from .mcp_names import mock_mcp_name, sandbox_mcp_name  # noqa: F401 (re-export)
+
 # ── Proxy bypass ─────────────────────────────────────────────────────────────
 # ce-runner only talks to localhost (gateway, mock services, sandbox bridge).
 # If ALL_PROXY / HTTP_PROXY point to a SOCKS proxy and ``socksio`` is not
@@ -123,36 +125,6 @@ def task_agent_id(task_id: str) -> str:
     lowercase directly to avoid duplicate entries in the config.
     """
     return f"claweval-{task_id}".lower()
-
-
-def _mcp_server_key(prefix: str, task_id: str) -> str:
-    """Return the MCP server key for a claw-eval task, ensuring ≤ 30 chars.
-
-    openclaw Gateway's ``sanitizeServerName`` truncates server keys longer
-    than 30 characters (TOOL_NAME_MAX_PREFIX = 30), which causes
-    ``tools.deny`` wildcard patterns like ``serverKey__*`` to fail matching
-    actual tool names, leading to cross-session tool leakage.
-
-    Short task_ids use a readable prefix; long ones fall back to MD5 hash.
-    """
-    key = f"{prefix}{task_id}"
-    if len(key) <= 30:
-        return key
-    # Hash fallback: prefix(≤8) + md5_hex[:remainder] = 30 chars
-    import hashlib
-    max_hash_len = 30 - len(prefix)
-    hashed = hashlib.md5(task_id.encode()).hexdigest()[:max_hash_len]
-    return f"{prefix}{hashed}"
-
-
-def mock_mcp_name(task_id: str) -> str:
-    """Return the mock MCP server name for a claw-eval task (≤ 30 chars)."""
-    return _mcp_server_key("ce-mock-", task_id)
-
-
-def sandbox_mcp_name(task_id: str) -> str:
-    """Return the sandbox MCP server name for a claw-eval task (≤ 30 chars)."""
-    return _mcp_server_key("ce-sb-", task_id)
 
 
 def _agent_sessions_dir(agent_id: str) -> str:

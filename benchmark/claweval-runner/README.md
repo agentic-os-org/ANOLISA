@@ -392,6 +392,11 @@ For standalone trace conversion, give `--output` a path separate from
 of these inputs and replaces an existing trace only after writing the
 complete JSONL file. A symlink to a separate destination keeps its target.
 
+Use the task YAML from the same run. If a native mock or sandbox call and
+its result identify a different task's MCP server, conversion stops before
+replacing the trace. Check the session and task pair before retrying.
+Older sessions without matching MCP metadata cannot be checked this way.
+
 Convert one session at a time. A second `"type": "session"` header stops
 conversion at that line and leaves the previous trace intact, even if both
 headers use the same ID. Split combined archives into separate files
