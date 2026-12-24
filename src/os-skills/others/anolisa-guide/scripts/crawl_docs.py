@@ -326,6 +326,14 @@ def extract_markdown(html, url, final_url=None):
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
 
+    # Consecutive Markdown delimiters form one backtick run. Keep a
+    # command split across adjacent code elements in a single span.
+    for code in markdown_body.find_all("code"):
+        previous = code.previous_sibling
+        if getattr(previous, "name", None) == "code" and not code.find_parent("pre"):
+            previous.extend(list(code.contents))
+            code.decompose()
+
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
