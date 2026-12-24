@@ -16,6 +16,7 @@
 
 import csv
 import io
+import ntpath
 import os
 import sys
 from typing import Any
@@ -131,13 +132,22 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
     return result
 
 
+def trace_filename(trace_field: str) -> str:
+    """Read archived drive and UNC paths independently of the reporting host."""
+    if ntpath.isabs(trace_field) and ntpath.splitdrive(trace_field)[0]:
+        basename = ntpath.basename(trace_field)
+        if basename or not trace_field.startswith("//"):
+            return basename
+    return os.path.basename(trace_field)
+
+
 def extract_trial_hash(trace_field: str) -> str:
     """Extract the hash part from a trace field.
 
     E.g. 'traces/.../M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     Or 'M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     """
-    base = os.path.basename(trace_field).replace(".jsonl", "")
+    base = trace_filename(trace_field).replace(".jsonl", "")
     parts = base.rsplit("_", 1)
     return parts[1] if len(parts) == 2 else ""
 
@@ -293,7 +303,7 @@ def build_table(
         ) and len(set(numbers)) == len(numbers)
         for i, trial in enumerate(trials, 1):
             trace_field = trial.get("trace", "")
-            trace_basename = os.path.basename(trace_field) if trace_field else ""
+            trace_basename = trace_filename(trace_field) if trace_field else ""
             trial_hash = extract_trial_hash(trace_field)
             # Look up report by basename (e.g. M001_clock_xxxx.jsonl)
             report = compatible_report(task_id, trial, reports.get(trace_basename)) if reports else None

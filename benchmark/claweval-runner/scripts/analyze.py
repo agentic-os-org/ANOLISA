@@ -62,6 +62,7 @@ from report_formatting import (
     render_csv as render_csv,
     render_table as render_table,
     reported_trial_pass,
+    trace_filename as archived_trace_filename,
     unique_batch_fields,
     validate_pass_flags,
 )
@@ -493,7 +494,7 @@ def build_structured_data(
 
         for trial in task.get("trials", []):
             trace_field = trial.get("trace", "")
-            trace_basename = os.path.basename(trace_field)
+            trace_basename = archived_trace_filename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
             report = compatible_report(task["task_id"], trial, reports.get(trace_basename)) if reports else None
 

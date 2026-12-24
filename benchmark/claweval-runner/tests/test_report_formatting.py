@@ -133,6 +133,27 @@ def test_task_only_archive_keeps_outcomes_in_summary(entrypoint: ModuleType) -> 
     assert all(not row["Trial"] and not row["Trial ID"] and not row["Passed"] for row in rows)
 
 
+@pytest.mark.parametrize("prefix", ["C:\\run\\", "\\\\server\\share\\run\\", "/run/", "//work/"])
+def test_archive_paths_retain_failure_evidence(entrypoint: ModuleType, prefix: str) -> None:
+    name = "T001_abc123.jsonl"
+    trial = {"trace": prefix + name, "passed": False}
+    data = [{"task_id": "T001", "trials": [trial]}]
+    reports = {
+        name: {
+            "status": "fail",
+            "failure_classification": {"category": "tool_error", "key_reason_zh": "timeout"},
+        }
+    }
+    builder = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    row = builder(data, reports)[1]
+    assert row[4] == "abc123"
+    assert row[-1] == "tool_error | timeout"
+    if hasattr(entrypoint, "build_structured_data"):
+        result = entrypoint.build_structured_data(data, reports, "archived")
+        assert result["failure_distribution"] == {"tool_error": 1}
+        assert result["tasks"][0]["trials"][0]["failure_reason"] == "timeout"
+
+
 @pytest.mark.parametrize("with_reports", [False, True])
 def test_trial_rows_keep_order_and_summary_cells(
     entrypoint: ModuleType, with_reports: bool
