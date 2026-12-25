@@ -124,14 +124,15 @@ fn incomplete_semantic_frames_leave_workers_for_management_status() {
             cancelled,
             socket: socket.clone(),
         };
-        // The listener accepts these connections in order. Keep each prefix incomplete.
-        let held: Vec<_> = (0..semantic_limit)
+        // Keep both incomplete prefixes and an incomplete body in flight.
+        let mut held: Vec<_> = (0..semantic_limit)
             .map(|_| {
                 let mut stream = UnixStream::connect(&semantic).unwrap();
                 stream.write_all(&[0]).unwrap();
                 stream
             })
             .collect();
+        held[0].write_all(&[0, 1, 0]).unwrap();
         let mut excess = UnixStream::connect(&semantic).unwrap();
         excess
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -142,9 +143,18 @@ fn incomplete_semantic_frames_leave_workers_for_management_status() {
         let resources = &status["resources"];
         assert_eq!(resources["usage"]["connections"], semantic_limit + 1);
         assert_eq!(resources["rejection_reasons"]["connection_limit"], 1);
+        cleanup.cancelled.store(true, Ordering::Release);
+        // Progress resets the idle timeout. Shutdown must still wake the reader.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < deadline {
+            let _ = held[0].write_all(&[0]);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let stopped = worker.is_finished();
         drop(held);
         drop(cleanup);
         worker.join().unwrap().unwrap();
+        assert!(stopped, "shutdown waited for the peer to finish its frame");
     });
 }
 

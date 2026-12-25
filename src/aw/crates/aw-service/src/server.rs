@@ -196,6 +196,7 @@ impl Server {
         })();
         // First cancel existing work, then join RPC handlers that might still be preparing.
         self.runtime.stopped.store(true, Ordering::Release);
+        let readers = self.runtime.resources.connections.stop_readers();
         let shutdown = self.runtime.maintain(true);
         let mut failed = false;
         for (_, worker) in workers {
@@ -203,6 +204,7 @@ impl Server {
         }
         let final_shutdown = self.runtime.maintain(true);
         result?;
+        readers?;
         shutdown?;
         final_shutdown?;
         if failed {

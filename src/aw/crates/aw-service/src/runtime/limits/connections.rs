@@ -14,8 +14,8 @@ use std::{
 
 #[derive(PartialEq, Eq)]
 enum Phase {
-    // Reading the frame or preparing an SDK callback before it can execute.
-    Pending,
+    Reading,
+    PreparingCallback,
     Handling,
     Callback {
         instance: String,
@@ -53,7 +53,12 @@ fn poll_hangups(peers: &mut [libc::pollfd]) -> io::Result<()> {
 fn reclaim_disconnected(sockets: &mut Sockets) -> io::Result<()> {
     let mut peers: Vec<_> = sockets
         .iter()
-        .filter(|(_, phase)| matches!(phase, Phase::Pending | Phase::Replying))
+        .filter(|(_, phase)| {
+            matches!(
+                phase,
+                Phase::Reading | Phase::PreparingCallback | Phase::Replying
+            )
+        })
         .map(|(&fd, _)| peer_fd(fd))
         .collect();
     poll_hangups(&mut peers)?;
@@ -80,11 +85,28 @@ impl Connections {
     }
 
     pub(crate) fn track(self: &Arc<Self>, stream: UnixStream) -> io::Result<Connection> {
-        self.lock()?.insert(stream.as_raw_fd(), Phase::Pending);
+        self.lock()?.insert(stream.as_raw_fd(), Phase::Reading);
         Ok(Connection {
             stream,
             connections: Arc::clone(self),
         })
+    }
+
+    pub(crate) fn stop_readers(&self) -> io::Result<()> {
+        let sockets = self.lock()?;
+        for (&fd, phase) in sockets.iter() {
+            if *phase == Phase::Reading {
+                // SAFETY: Connection removes its fd under this lock before closing it.
+                // A complete buffered request can still drain and receive its reply.
+                if unsafe { libc::shutdown(fd, libc::SHUT_RD) } != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ENOTCONN) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::runtime) fn wait_for_callback_replies(
@@ -143,8 +165,12 @@ impl Connection {
         let phase = sockets
             .get_mut(&fd)
             .ok_or_else(|| rejected("event_cancelled"))?;
-        if within_limit && matches!(kind, Admission::Ordinary) {
-            *phase = Phase::Handling;
+        if within_limit {
+            *phase = if matches!(kind, Admission::SdkCallback) {
+                Phase::PreparingCallback
+            } else {
+                Phase::Handling
+            };
         }
         Ok(within_limit)
     }
@@ -236,6 +262,31 @@ mod tests {
         assert_eq!(slots.count().unwrap(), 1);
         drop(old);
         assert_eq!(slots.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn stopping_readers_preserves_buffered_requests_and_admitted_callbacks() {
+        use std::io::{Read, Write};
+
+        let slots = Arc::new(Connections::default());
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let reading = slots.track(stream).unwrap();
+        peer.write_all(b"request").unwrap();
+        let (stream, mut caller) = UnixStream::pair().unwrap();
+        let callback = slots.track(stream).unwrap();
+        assert!(callback.admit(Admission::SdkCallback, 2).unwrap());
+
+        slots.stop_readers().unwrap();
+        let mut data = [0; 7];
+        reading.stream().read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"request");
+        assert!(reading.admit(Admission::Control, 2).unwrap());
+        reading.begin_reply().unwrap();
+        assert_eq!(reading.send_reply(b"ok").unwrap(), 2);
+        peer.read_exact(&mut data[..2]).unwrap();
+        assert_eq!(&data[..2], b"ok");
+        caller.write_all(b"live").unwrap();
+        callback.start_callback("scope", None).unwrap();
     }
 
     #[test]
