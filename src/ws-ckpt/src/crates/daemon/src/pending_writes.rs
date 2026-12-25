@@ -30,6 +30,21 @@ impl WriteDrain {
     }
 }
 
+/// Spawn cleanup that must outlive its cancelled caller. Capture the lifetime
+/// fence before spawning, exactly like `spawn_blocking`, so shutdown waits for
+/// both the async cleanup and any blocking work it starts.
+pub(crate) fn spawn<F, T>(task: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let receiver = WRITER.try_with(Clone::clone).ok();
+    tokio::spawn(async move {
+        let _receiver = receiver;
+        task.await
+    })
+}
+
 /// A dropped JoinHandle does not cancel a queued or running blocking operation.
 /// Move the receiver into the closure before submission. Startup and the final
 /// flush run outside a tracked producer and await their own writes directly.
@@ -51,6 +66,30 @@ mod tests {
     use crate::index_store;
     use std::{sync::mpsc, time::Duration};
     use ws_ckpt_common::SnapshotIndex;
+
+    #[tokio::test]
+    async fn aborting_a_handler_keeps_spawned_cleanup_in_shutdown_drain() {
+        let writes = WriteDrain::new();
+        let mut handlers = tokio::task::JoinSet::new();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        handlers.spawn(writes.track(async move {
+            spawn(async move {
+                started.send(()).unwrap();
+                gate.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }));
+        ready.await.unwrap();
+        handlers.abort_all();
+        assert!(handlers.join_next().await.unwrap().unwrap_err().is_cancelled());
+        assert!(tokio::time::timeout(Duration::from_millis(20), writes.wait()).await.is_err());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), writes.wait())
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn aborting_a_handler_cannot_release_a_running_write() {
