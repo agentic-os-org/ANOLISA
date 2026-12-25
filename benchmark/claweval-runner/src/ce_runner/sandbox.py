@@ -32,6 +32,7 @@ import httpx
 
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
+from .snapshot_images import sandbox_reference_paths
 
 if TYPE_CHECKING:
     from claw_eval.models.task import TaskDefinition
@@ -163,7 +164,7 @@ def _read_snapshot_file(client: httpx.Client, sandbox_url: str, path: str) -> di
 def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     """Collect environment data from sandbox container after agent loop.
 
-    Runs env_snapshot_commands and reads env_snapshot_files declared in task.yaml.
+    Runs env_snapshot_commands and reads declared outputs and grader PNGs.
     """
     task_data = task_data if isinstance(task_data, dict) else {}
     timeout = _resolve_snapshot_timeout(task_data)
@@ -253,6 +254,13 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                     trial_error_message(exc)
                 )
                 log(f"  [WARNING] env_snapshot file failed: {pattern}: {exc}")
+
+        # These files arrive after the agent exits. A declared output or
+        # glob may already have captured a reference under the same key.
+        for path in sandbox_reference_paths(task_data.get("sandbox_grader_files")):
+            key = f"file:{path}"
+            if key not in snapshot:
+                snapshot[key] = _read_snapshot_file(client, sandbox_url, path)
     finally:
         client.close()
 

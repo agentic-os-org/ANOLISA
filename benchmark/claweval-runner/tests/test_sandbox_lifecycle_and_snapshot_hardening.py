@@ -134,6 +134,34 @@ def test_collect_env_snapshot_handles_invalid_timeout_and_nullable_sections(
     assert snap["cmd:echo hi"] == {"exit_code": 0, "stdout": "ok"}
 
 
+def test_collects_injected_references_but_not_grader_scripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ce_runner import sandbox
+
+    reads = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/read"
+        reads.append(json.loads(request.content)["path"])
+        return httpx.Response(200, json={"frames": [{"image_b64": "UE5H"}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(sandbox.httpx, "Client", lambda **kw: client)
+    outputs = ["/workspace/meme.png", "/workspace/fixtures/gt.png"]
+    task = {
+        "env_snapshot_files": outputs.copy(),
+        "sandbox_grader_files": ["fixtures/gt.png", "verify.py", "fixtures/gt_2.png"],
+    }
+    snapshot = sandbox.collect_env_snapshot("http://sandbox.local", task)
+
+    assert reads == [*outputs, "/workspace/fixtures/gt_2.png"]
+    assert task["env_snapshot_files"] == outputs
+    reference = snapshot["file:/workspace/fixtures/gt_2.png"]
+    assert reference["encoding"] == "base64"
+    assert reference["content"] == "UE5H"
+
+
 @pytest.mark.parametrize(
     "failure", ["timeout", "invalid_json", "glob", "match", "missing", "empty"]
 )

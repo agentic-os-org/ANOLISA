@@ -62,9 +62,11 @@ from claw_eval.trace.reader import load_trace
 if __name__ == "__main__" and not __package__:
     from audit_actions import audit_for_action
     from session_order import decode_event
+    from snapshot_images import has_reference_image, sandbox_reference_paths
 else:
     from ce_runner.audit_actions import audit_for_action
     from ce_runner.session_order import decode_event
+    from ce_runner.snapshot_images import has_reference_image, sandbox_reference_paths
 
 
 def now_iso() -> str:
@@ -176,6 +178,14 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
             raise ValueError(
                 f"Missing snapshot file {index} result for {task.task_id}. "
                 "Pass this trial's env_snapshot.json with --env-snapshot."
+            )
+
+    references = sandbox_reference_paths(getattr(task, "sandbox_grader_files", ()))
+    for index, path in enumerate(references, start=1):
+        if not has_reference_image(entries.get(f"file:{path}")):
+            raise ValueError(
+                f"Missing or invalid sandbox reference image {index} for {task.task_id}. "
+                "Restore the complete env_snapshot.json or retry this trial."
             )
 
 

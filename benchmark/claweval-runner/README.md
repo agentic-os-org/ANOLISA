@@ -371,6 +371,12 @@ For `env_snapshot_files`, a failed request or unreadable response from
 An empty match list or a completed read reporting a missing file still
 goes to the task grader.
 
+M089, M092, M095 and M098 also need the PNGs listed in
+`sandbox_grader_files`. The runner captures them after the agent finishes.
+If a reference is missing, grading stops and preserves any previous score.
+Retry the trial if the old snapshot lacks these images. Missing agent
+outputs still go to the task grader.
+
 For webpage tasks using `take_recording.py`, only the numbered frames
 reported by the recorder go to the visual judge. Preview images stay in
 the saved snapshot. A failed recording supplies no frames. If a successful
