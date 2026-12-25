@@ -304,9 +304,15 @@ def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
 # treated as broken and rebuilt with --clear. PYTHONINSPECT would leave an
 # interactive prompt waiting on stdin for the venv/pip probes.
 ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT")
-ISOLATED_PIP_OVERRIDE_ENV_VARS = (
-    "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS",
-)
+ISOLATED_PIP_ENV_PREFIX = "PIP_"
+PRESERVED_PIP_ENV_VARS = ("PIP_INDEX_URL",)
+
+
+def _strip_pip_env_overrides(env: Dict[str, str]) -> None:
+    """Drop every PIP_* override except the preserved mirror index URL."""
+    for key in list(env):
+        if key.startswith(ISOLATED_PIP_ENV_PREFIX) and key not in PRESERVED_PIP_ENV_VARS:
+            env.pop(key)
 
 
 def _isolated_venv_env(strip_pip_overrides: bool = False) -> Dict[str, str]:
@@ -315,8 +321,7 @@ def _isolated_venv_env(strip_pip_overrides: bool = False) -> Dict[str, str]:
     for key in ISOLATED_PYTHON_ENV_VARS:
         env.pop(key, None)
     if strip_pip_overrides:
-        for key in ISOLATED_PIP_OVERRIDE_ENV_VARS:
-            env.pop(key, None)
+        _strip_pip_env_overrides(env)
     return env
 
 

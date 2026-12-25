@@ -21,7 +21,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 import check_docs
 import setup_env
 
-STRIPPED_PIP_OVERRIDE_VARS = ("PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS")
+STRIPPED_PIP_OVERRIDE_VARS = (
+    "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS",
+    "PIP_NO_INDEX", "PIP_CONFIG_FILE", "PIP_CONSTRAINT", "PIP_FIND_LINKS",
+    "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST", "PIP_REQUIRE_HASHES",
+    "PIP_REQUIRE_VIRTUALENV", "PIP_NO_BUILD_ISOLATION", "PIP_CACHE_DIR",
+    "PIP_BREAK_SYSTEM_PACKAGES", "PIP_DISABLE_PIP_VERSION_CHECK", "PIP_NO_INPUT",
+    "PIP_PROXY", "PIP_INDEX_URL_EXTRA",
+)
 
 
 class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
@@ -49,10 +56,20 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
     def test_isolated_venv_env_helper_strips_overrides_without_mutating_os_environ(self) -> None:
         baseline = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HTTPS_PROXY": "http://proxy.corp.internal:8080",
-            "HTTP_PROXY": "http://proxy.corp.internal:8080", "PIP_INDEX_URL": "https://mirror.corp.internal/pypi/simple",
+            "HTTP_PROXY": "http://proxy.corp.internal:8080", "NO_PROXY": "localhost,127.0.0.1",
+            "PIP_INDEX_URL": "https://mirror.corp.internal/pypi/simple",
+            "PIP_INDEX_URL_EXTRA": "https://leak.example.invalid/simple",
             "PYTHONHOME": str(self.root / "broken_pythonhome"), "PYTHONPATH": str(self.external_pypath),
             "PIP_USER": "1", "PIP_TARGET": str(self.root / "pip_target"), "PIP_PREFIX": str(self.root / "pip_prefix"),
             "PIP_ROOT": str(self.root / "pip_root"), "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": str(self.root / "pip.conf"),
+            "PIP_CONSTRAINT": str(self.root / "constraints.txt"), "PIP_FIND_LINKS": str(self.root / "wheels"),
+            "PIP_EXTRA_INDEX_URL": "https://extra.example.invalid/simple",
+            "PIP_TRUSTED_HOST": "extra.example.invalid", "PIP_REQUIRE_HASHES": "1",
+            "PIP_REQUIRE_VIRTUALENV": "1", "PIP_NO_BUILD_ISOLATION": "1",
+            "PIP_CACHE_DIR": str(self.root / "pip_cache"), "PIP_BREAK_SYSTEM_PACKAGES": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
+            "PIP_PROXY": "http://proxy.invalid:3128",
             "PYTHONWARNINGS": "error", "PYTHONINSPECT": "1",
         }
         with mock.patch.dict(os.environ, baseline, clear=True):
@@ -70,11 +87,14 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
         self.assertEqual(check_env["HTTPS_PROXY"], baseline["HTTPS_PROXY"])
         self.assertEqual(check_env["PATH"], baseline["PATH"])
         self.assertEqual(check_env["PIP_USER"], "1")
+        self.assertEqual(check_env["PIP_NO_INDEX"], "1")
+        self.assertEqual(check_env["PIP_INDEX_URL_EXTRA"], baseline["PIP_INDEX_URL_EXTRA"])
 
         for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT") + STRIPPED_PIP_OVERRIDE_VARS:
             self.assertNotIn(key, install_env, f"{key} must be stripped for pip install inside venv")
         self.assertEqual(install_env["HTTPS_PROXY"], baseline["HTTPS_PROXY"])
         self.assertEqual(install_env["HTTP_PROXY"], baseline["HTTP_PROXY"])
+        self.assertEqual(install_env["NO_PROXY"], baseline["NO_PROXY"])
         self.assertEqual(install_env["PIP_INDEX_URL"], baseline["PIP_INDEX_URL"])
         self.assertEqual(install_env["PATH"], baseline["PATH"])
 
@@ -118,11 +138,23 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
         os.chdir(self.caller_cwd)
 
         injected_env = {
-            "ANOLISA_PROBE_REPORT": str(report_file), "HTTPS_PROXY": "http://proxy.example.internal:8443",
-            "PIP_INDEX_URL": "https://mirror.example.internal/simple", "PYTHONHOME": str(broken_home),
-            "PYTHONPATH": str(self.external_pypath), "PIP_USER": "1", "PIP_TARGET": str(self.root / "outside_target"),
+            "ANOLISA_PROBE_REPORT": str(report_file), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HTTPS_PROXY": "http://proxy.example.internal:8443", "HTTP_PROXY": "http://proxy.example.internal:8443",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "PIP_INDEX_URL": "https://mirror.example.internal/simple",
+            "PIP_INDEX_URL_EXTRA": "https://leak.example.invalid/simple",
+            "PYTHONHOME": str(broken_home), "PYTHONPATH": str(self.external_pypath),
+            "PIP_USER": "1", "PIP_TARGET": str(self.root / "outside_target"),
             "PIP_PREFIX": str(self.root / "outside_prefix"), "PIP_ROOT": str(self.root / "outside_root"),
             "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": str(self.root / "pip.conf"),
+            "PIP_CONSTRAINT": str(self.root / "constraints.txt"), "PIP_FIND_LINKS": str(self.root / "wheels"),
+            "PIP_EXTRA_INDEX_URL": "https://extra.example.invalid/simple",
+            "PIP_TRUSTED_HOST": "extra.example.invalid", "PIP_REQUIRE_HASHES": "1",
+            "PIP_REQUIRE_VIRTUALENV": "1", "PIP_NO_BUILD_ISOLATION": "1",
+            "PIP_CACHE_DIR": str(self.root / "pip_cache"), "PIP_BREAK_SYSTEM_PACKAGES": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
+            "PIP_PROXY": "http://proxy.invalid:3128",
         }
         with mock.patch.dict(os.environ, injected_env), mock.patch.object(setup_env, "VENV_DIR", self.venv_dir):
             self.assertTrue(setup_env.install_dependencies(), "install_dependencies() must succeed using venv pip despite caller overrides")
@@ -134,8 +166,10 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
         for forbidden in ("PYTHONHOME", "PYTHONPATH") + STRIPPED_PIP_OVERRIDE_VARS:
             self.assertNotIn(forbidden, report["env"], f"leaked {forbidden} into pip subprocess environment")
         self.assertEqual(report["env"]["HTTPS_PROXY"], injected_env["HTTPS_PROXY"])
+        self.assertEqual(report["env"]["HTTP_PROXY"], injected_env["HTTP_PROXY"])
+        self.assertEqual(report["env"]["NO_PROXY"], injected_env["NO_PROXY"])
         self.assertEqual(report["env"]["PIP_INDEX_URL"], injected_env["PIP_INDEX_URL"])
-        self.assertIn("PATH", report["env"])
+        self.assertEqual(report["env"]["PATH"], injected_env["PATH"])
 
     def test_create_venv_ignores_stray_venv_py_in_caller_cwd_pythonpath_and_pythonhome(self) -> None:
         self._write_modules(self.caller_cwd, {"venv": "raise SystemExit('stray cwd venv.py must not run')\n"})
