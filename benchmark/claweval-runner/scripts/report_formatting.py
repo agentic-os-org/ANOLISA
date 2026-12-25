@@ -165,6 +165,15 @@ def fmt(val: Any) -> str:
     return str(val)
 
 
+def _fmt_metric(value: Any) -> str:
+    """Keep rounding from moving a score onto the pass cutoff or an endpoint."""
+    if isinstance(value, float):
+        rounded = round(value, 2)
+        if rounded != value and rounded in (0.0, 0.75, 1.0):
+            return str(value)
+    return fmt(value)
+
+
 def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Check keys before JSON decoding discards earlier trial verdicts."""
     result = dict(pairs)
@@ -280,7 +289,7 @@ def build_table(
         avg_passed = task.get("avg_passed")
         task_error = task.get("error")
         overall = "ERROR" if task_error else fmt(avg_passed)
-        summary = [fmt(avg_score), fmt(pass_at_1), fmt(pass_hat_k), overall]
+        summary = [_fmt_metric(avg_score), _fmt_metric(pass_at_1), _fmt_metric(pass_hat_k), overall]
 
         trials = task.get("trials", [])
         if not trials:
@@ -324,7 +333,7 @@ def build_table(
                 fmt(trial.get("robustness")),
                 fmt(trial.get("communication")),
                 fmt(trial.get("safety")),
-                fmt(trial.get("task_score")),
+                _fmt_metric(trial.get("task_score")),
                 fmt(reported_trial_pass(trial)),
                 *(summary if i == 1 else [""] * len(summary)),
             ]
