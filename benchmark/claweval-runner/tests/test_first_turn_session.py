@@ -173,3 +173,93 @@ def test_http_retry_cannot_grade_a_timed_out_attempt(first_turn, monkeypatch):
     assert run(write, "") == ""
     assert calls == 2
     assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_grades_custom_transcript_not_newer_sibling(first_turn):
+    sessions, run = first_turn
+
+    def write():
+        custom = sessions / "custom.jsonl"
+        custom.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "current"}) + "\n"
+        )
+        sibling = sessions / "sibling.jsonl"
+        sibling.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "sibling"}) + "\n"
+        )
+        os.utime(custom, (1, 1))
+        os.utime(sibling, (2, 2))
+
+    assert run(write, "current") == str(sessions / "custom.jsonl")
+    assert agent.last_agent_error() == ""
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_rejects_contradicting_direct_transcript(first_turn):
+    sessions, run = first_turn
+
+    def write():
+        current = sessions / "current.jsonl"
+        current.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "other"}) + "\n"
+        )
+
+    assert run(write, "current") == ""
+    assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_rejects_sibling_when_indexed_transcript_unchanged(
+    first_turn,
+):
+    sessions, run = first_turn
+    current = sessions / "current.jsonl"
+    current.write_text("previous turn\n")
+
+    def write():
+        sibling = sessions / "sibling.jsonl"
+        sibling.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "sibling"}) + "\n"
+        )
+
+    assert run(write, "current") == ""
+    assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_ignores_stale_index_for_new_custom_transcript(first_turn):
+    sessions, run = first_turn
+    (sessions / "sessions.json").write_text(
+        json.dumps(
+            {"agent:worker:openai:turn": {"sessionId": "old", "updatedAt": 42}}
+        )
+    )
+
+    def write():
+        custom = sessions / "custom.jsonl"
+        custom.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "current"}) + "\n"
+        )
+
+    assert run(write, "") == str(sessions / "custom.jsonl")
+    assert agent.last_agent_error() == ""
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_rejects_conflict_with_fresh_index_entry(first_turn):
+    sessions, run = first_turn
+    (sessions / "sessions.json").write_text(
+        json.dumps(
+            {"agent:worker:openai:turn": {"sessionId": "old", "updatedAt": 41}}
+        )
+    )
+
+    def write():
+        custom = sessions / "custom.jsonl"
+        custom.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "other"}) + "\n"
+        )
+
+    assert run(write, "current") == ""
+    assert agent.last_agent_error() == "session_file_missing"
