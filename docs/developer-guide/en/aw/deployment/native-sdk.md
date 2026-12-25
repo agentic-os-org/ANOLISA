@@ -1026,6 +1026,11 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `await instance.retryRelease()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
 | `await instance.close()` | Stops background work and attempts to release all remaining Scopes and the registration. The native daemon and shared Service keep running. |
 
+The Node.js SDK writes diagnostics to standard error on a best-effort basis.
+It can drop a message if a pipe is full or closed, a socket is blocking, or
+a Worker owns the stream. Check the SDK state and the result of explicit
+close to confirm cleanup.
+
 ## Availability and task ownership
 
 | Mode | Service absent or connection lost | Explicit error or denial |

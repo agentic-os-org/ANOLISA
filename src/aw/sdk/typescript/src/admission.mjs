@@ -1,7 +1,7 @@
 /** Bounded readiness and one immutable Task at an installed protection boundary. */
 import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { AwError } from "./transport.mjs";
+import { AwError, diagnostics } from "./transport.mjs";
 
 export function checkAttachTimeout(value, minimum = 100) {
   if (!Number.isInteger(value) || value < minimum || value > 60000)
@@ -19,7 +19,7 @@ export function reportAttachmentFault(instance, error) {
   const code = /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "attachment_failed";
   if (instance.reportedFault === code) return;
   instance.reportedFault = code;
-  process.stderr.write(`AW attachment degraded; cause=${code}\n`);
+  diagnostics.write(`AW attachment degraded; cause=${code}\n`);
 }
 
 /**
@@ -102,7 +102,7 @@ export class Admission {
       if (error instanceof AwError && error.unavailable ||
           this.readinessTimeout && error === this.readinessTimeout) {
         this.instance.attachmentUnavailable = true;
-        process.stderr.write("AW attachment unavailable for this task\n");
+        diagnostics.write("AW attachment unavailable for this task\n");
         return undefined;
       }
       // Deployment errors stay distinct from transport loss: they keep
@@ -186,7 +186,7 @@ export class Admission {
   /** Native work has its own outcome, including its own cancellation. */
   async closeAttached() {
     try { await this.close(); }
-    catch { process.stderr.write("AW attached task release failed\n"); }
+    catch { diagnostics.write("AW attached task release failed\n"); }
   }
   close() {
     this.closing ??= (async () => {

@@ -1,6 +1,7 @@
 /** Native Bridge requests keep running when AW faults; only unverifiable tools are refused. */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { diagnostics } from "../../../typescript/src/transport.mjs";
 import { listenRpc } from "../../../typescript/tests/rpc-fixture.mjs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -83,7 +84,7 @@ async function until(check) {
 }
 
 async function faultRuns(t, prepare) {
-  const output = t.mock.method(process.stderr, "write", () => true);
+  const output = t.mock.method(diagnostics, "write", () => true);
   const directory = await mkdtemp(join(tmpdir(), "aw-ds-faults-"));
   const fixture = await prepare(directory);
   const host = await bridge(directory, fixture.endpoint);

@@ -4,7 +4,7 @@ import net from "node:net";
 import { chmod, rename } from "node:fs/promises";
 import { rpcServer } from "./rpc-fixture.mjs";
 import { AwError, Instance, Task } from "../src/client.mjs";
-import { rpc } from "../src/transport.mjs";
+import { diagnostics, rpc } from "../src/transport.mjs";
 import { bindings, contract, makeClient, payload, setup } from "./cleanup-fixture.mjs";
 
 async function until(predicate, timeoutMs = 4000) {
@@ -41,7 +41,7 @@ function fixture({ stop, children = [], root }) {
 }
 
 test("cleanup reports cancellation first, then the earliest unresolved stage", async (t) => {
-  const reports = t.mock.method(process.stderr, "write", () => true);
+  const reports = t.mock.method(diagnostics, "write", () => true);
   const stop = new AwError("stop_failed");
   const child = new AwError("child_failed", { message: "private payload" });
   const root = new AwError("root_failed");

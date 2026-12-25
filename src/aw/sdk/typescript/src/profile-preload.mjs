@@ -1,5 +1,5 @@
 /** Private, bounded bootstrap for NODE_OPTIONS=--import @anolisa/aw-sdk/profile-preload. */
-import { constants, writeSync } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, open, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,7 +7,7 @@ import { PROFILE_MAX_BYTES, parseProfileJson } from "./profile-eval.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { SOURCE_PROTOCOL } from "./source-profile.mjs";
 import { ProfileSource } from "./profile-source.mjs";
-import { AwError } from "./transport.mjs";
+import { AwError, diagnostics } from "./transport.mjs";
 
 const sameFile = (a, b) =>
   ["dev", "ino", "uid", "mode", "size", "mtimeNs", "ctimeNs"].every(
@@ -179,11 +179,7 @@ async function bootstrap(path) {
       function warnCleanup() {
         if (warned) return;
         warned = true;
-        try {
-          writeSync(2, warning);
-        } catch {
-          // A closed stderr must not change the application's exit status.
-        }
+        diagnostics.write(warning);
       }
       process.once("beforeExit", async () => {
         // An unreferenced close can outlive the host.
