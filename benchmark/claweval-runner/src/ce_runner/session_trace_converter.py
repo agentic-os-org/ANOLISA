@@ -471,6 +471,9 @@ def _link_process_polls(
             launch = pending.get(session)
             if launch is None:
                 continue
+            target = launch.get("mcporter_transport_for")
+            if target and state in ("running", "completed", "failed"):
+                call["mcporter_transport_for"] = target
             if state == "running":
                 # OpenClaw polls return unread output. A diagnostic may
                 # already have been consumed before the final poll.
@@ -1015,8 +1018,7 @@ def convert_session_to_trace(
         tool_call_id: str, tc_info: dict, trace_id: str,
     ) -> dict | None:
         """If an exec call uses mcporter, return a virtual tool_dispatch for the actual tool."""
-        cmd = tc_info.get("input", {}).get("command", "")
-        parsed = _parse_mcporter_call(cmd, task_tools)
+        parsed = tc_info.get("mcporter")
         if parsed is None:
             return None
         tool_name, input_params, standalone = parsed
@@ -1100,7 +1102,10 @@ def convert_session_to_trace(
 
     def _append_tool_dispatch(tool_id: str, tc_info: dict[str, Any]) -> None:
         nonlocal tool_dispatches
-        body_events.append(_make_tool_dispatch(tool_id, tc_info))
+        dispatch = _make_tool_dispatch(tool_id, tc_info)
+        if "mcporter_transport_for" in tc_info:
+            dispatch["mcporter_transport_for"] = tc_info["mcporter_transport_for"]
+        body_events.append(dispatch)
         tool_dispatches += 1
         if tc_info.get("name") == "exec":
             virtual = _try_extract_mcporter_dispatch(tool_id, tc_info, trace_id)
@@ -1201,6 +1206,13 @@ def convert_session_to_trace(
                         "timestamp": timestamp,
                         "response_status": 500,  # Unanswered call.
                     }
+                    if tool_name == "exec" and isinstance(tool_input, dict):
+                        # Parse once so matching polls can use the same link.
+                        cmd = tool_input.get("command", "")
+                        parsed = _parse_mcporter_call(cmd, task_tools)
+                        call["mcporter"] = parsed
+                        if parsed and parsed[2]:  # Standalone command.
+                            call["mcporter_transport_for"] = f"mcporter_{tool_id}"
                     tool_call_map[tool_id].add(call, source_timestamp)
                     calls_by_message[len(body_events)].append((tool_id, call))
 
