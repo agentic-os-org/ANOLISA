@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -312,3 +314,230 @@ def test_nonstring_default_directories_are_rejected_with_filename(
     with pytest.raises(TypeError, match="string or null") as error:
         module.load_config(str(path), overrides())
     assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize("bad_config", ["", "   ", "\t\n", "cfg\x00.yaml"])
+def test_blank_or_nul_config_path_is_rejected(reporter, bad_config):
+    _, module = reporter
+    with pytest.raises(ValueError, match="empty|NUL"):
+        module.load_config(bad_config, overrides())
+
+
+def test_directory_config_path_is_rejected(reporter, tmp_path):
+    _, module = reporter
+    with pytest.raises(ValueError, match="directory"):
+        module.load_config(str(tmp_path), overrides())
+
+
+def test_tilde_paths_expand_in_config_defaults_and_overrides(
+    reporter, tmp_path, monkeypatch
+):
+    kind, module = reporter
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text(
+        "defaults:\n  trace_dir: ~/yaml-traces\n  tasks_dir: ~/yaml-tasks\n",
+        encoding="utf-8",
+    )
+    result = module.load_config("~/cfg/config.yaml", overrides())
+    assert Path(result["trace_dir"]) == tmp_path / "yaml-traces"
+    assert Path(result["tasks_dir"]) == tmp_path / "yaml-tasks"
+
+    overridden = module.load_config(
+        None,
+        overrides(
+            trace_dir="~/cli-traces",
+            tasks_dir="~/cli-tasks",
+            output_dir="~/cli-reports",
+        ),
+    )
+    assert Path(overridden["trace_dir"]) == tmp_path / "cli-traces"
+    assert Path(overridden["tasks_dir"]) == tmp_path / "cli-tasks"
+    if kind == "generate_trial_reports":
+        assert Path(overridden["output_dir"]) == tmp_path / "cli-reports"
+
+
+def test_dot_relative_tilde_paths_do_not_expand_home(
+    reporter, tmp_path, monkeypatch
+):
+    _, module = reporter
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    monkeypatch.setenv("HOME", str(other_home))
+    monkeypatch.setenv("USERPROFILE", str(other_home))
+
+    local_cfg_dir = tmp_path / "~" / "cfg"
+    local_cfg_dir.mkdir(parents=True)
+    (local_cfg_dir / "config.yaml").write_text(
+        "judge:\n  api_key: local-key\n"
+        "defaults:\n  trace_dir: ./~/yaml-traces\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    result = module.load_config("./~/cfg/config.yaml", overrides())
+    assert result["judge_api_key"] == "local-key"
+    assert Path(result["trace_dir"]).resolve() == local_cfg_dir / "~" / "yaml-traces"
+
+    overridden = module.load_config(
+        None, overrides(trace_dir="./~/cli-traces")
+    )
+    assert overridden["trace_dir"] == "./~/cli-traces"
+
+
+def test_config_path_with_leading_space_loads_original_path(
+    reporter, tmp_path, monkeypatch
+):
+    _, module = reporter
+    spaced_config = tmp_path / " config.yaml"
+    spaced_config.write_text(
+        "judge:\n  api_key: leading-space-key\n"
+        "defaults:\n  trace_dir: '  spaced-traces  '\n",
+        encoding="utf-8",
+    )
+    assert not (tmp_path / "config.yaml").exists()
+
+    result = module.load_config(str(spaced_config), overrides())
+    assert result["judge_api_key"] == "leading-space-key"
+    assert result["trace_dir"] == str(tmp_path / "  spaced-traces  ")
+
+    monkeypatch.chdir(tmp_path)
+    relative_result = module.load_config(" config.yaml", overrides())
+    assert relative_result["judge_api_key"] == "leading-space-key"
+
+
+def test_config_path_with_trailing_space_preserves_original_path(
+    reporter, tmp_path, monkeypatch
+):
+    _, module = reporter
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    expected_direct = str(tmp_path / "config.yaml ")
+    expected_tilde = str(tmp_path / "cfg" / "config.yaml ")
+    opened: list[str] = []
+    real_open = Path.open
+
+    def spy_open(self: Path, *args, **kwargs):
+        text_path = str(self)
+        if text_path in {expected_direct, expected_tilde}:
+            opened.append(text_path)
+            return io.StringIO(
+                "judge:\n  api_key: trailing-space-key\n"
+                "defaults:\n  trace_dir: 'spaced-traces '\n"
+            )
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    direct = module.load_config(expected_direct, overrides())
+    assert direct["judge_api_key"] == "trailing-space-key"
+    assert direct["trace_dir"] == str(tmp_path / "spaced-traces ")
+
+    tilde = module.load_config("~/cfg/config.yaml ", overrides())
+    assert tilde["judge_api_key"] == "trailing-space-key"
+    assert tilde["trace_dir"] == str(tmp_path / "cfg" / "spaced-traces ")
+    assert opened == [expected_direct, expected_tilde]
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows strips trailing spaces from filenames"
+)
+def test_config_path_with_trailing_space_loads_real_file(reporter, tmp_path):
+    _, module = reporter
+    spaced_config = tmp_path / "config.yaml "
+    spaced_config.write_text(
+        "judge:\n  api_key: trailing-real-key\n"
+        "defaults:\n  trace_dir: 'real-traces '\n",
+        encoding="utf-8",
+    )
+    assert spaced_config.name in os.listdir(tmp_path)
+    assert not (tmp_path / "config.yaml").exists()
+
+    result = module.load_config(str(spaced_config), overrides())
+    assert result["judge_api_key"] == "trailing-real-key"
+    assert result["trace_dir"] == str(tmp_path / "real-traces ")
+
+
+def test_nul_bytes_in_directory_settings_are_rejected(reporter, tmp_path):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text('defaults:\n  trace_dir: "bad\\0dir"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="NUL"):
+        module.load_config(str(path), overrides())
+    with pytest.raises(ValueError, match="NUL"):
+        module.load_config(None, overrides(trace_dir="bad\x00dir"))
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("tilde_suffix", ["", "/sub"])
+def test_blank_home_rejects_tilde_config_and_report_dirs(
+    reporter, tmp_path, monkeypatch, blank_home, tilde_suffix
+):
+    kind, module = reporter
+    tilde_path = f"~{tilde_suffix}"
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    def _assert_rejected() -> None:
+        with pytest.raises(ValueError, match="home directory is unavailable"):
+            module.load_config(tilde_path, overrides())
+
+        cfg_trace = tmp_path / "yaml_trace.yaml"
+        cfg_trace.write_text(
+            f"defaults:\n  trace_dir: '{tilde_path}'\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="home directory is unavailable"):
+            module.load_config(str(cfg_trace), overrides())
+
+        cfg_tasks = tmp_path / "yaml_tasks.yaml"
+        cfg_tasks.write_text(
+            f"defaults:\n  tasks_dir: '{tilde_path}'\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="home directory is unavailable"):
+            module.load_config(str(cfg_tasks), overrides())
+
+        with pytest.raises(ValueError, match="home directory is unavailable"):
+            module.load_config(None, overrides(trace_dir=tilde_path))
+        with pytest.raises(ValueError, match="home directory is unavailable"):
+            module.load_config(None, overrides(tasks_dir=tilde_path))
+        if kind == "generate_trial_reports":
+            with pytest.raises(ValueError, match="home directory is unavailable"):
+                module.load_config(None, overrides(output_dir=tilde_path))
+
+    _assert_rejected()
+
+    # Also verify rejection when only HOME is set blank (Windows profile vars absent).
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    _assert_rejected()
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+def test_dot_relative_tilde_paths_still_work_when_home_is_blank(
+    reporter, tmp_path, monkeypatch, blank_home
+):
+    _, module = reporter
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    local_cfg_dir = tmp_path / "~" / "cfg"
+    local_cfg_dir.mkdir(parents=True)
+    (local_cfg_dir / "config.yaml").write_text(
+        "judge:\n  api_key: local-blank-home\n"
+        "defaults:\n  trace_dir: ./~/yaml-traces\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    result = module.load_config("./~/cfg/config.yaml", overrides())
+    assert result["judge_api_key"] == "local-blank-home"
+    assert Path(result["trace_dir"]).resolve() == local_cfg_dir / "~" / "yaml-traces"
+
+    overridden = module.load_config(
+        None, overrides(trace_dir="./~/cli-traces", tasks_dir="./~/cli-tasks")
+    )
+    assert overridden["trace_dir"] == "./~/cli-traces"
+    assert overridden["tasks_dir"] == "./~/cli-tasks"

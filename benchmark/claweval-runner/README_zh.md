@@ -747,7 +747,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
-| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
+| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
 | `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
@@ -820,6 +820,13 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 `python scripts/generate_trial_reports.py --no-llm --trace-dir /path/to/traces --tasks-dir /path/to/tasks --output-dir /path/to/reports`。
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
+
+向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用时展开开头的
+`~` 并保留原始路径（不裁剪首尾空格）；若主目录不可用或为空白则直接拒绝，空白值、目录或包含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
+`defaults.trace_dir`、`defaults.tasks_dir` 以及显式 `--trace-dir`/`--tasks-dir`/`--output-dir`
+中以 `~` 开头的路径同样在主目录可用时正确展开（不可用或空白时拒绝），而不是拼接在配置文件目录之下。`generate_trial_reports.py`
+会在扫描轨迹和校验 `--task-id` 之前检查 `--trace-dir`，拒绝指向已有非目录文件的 `--output-dir`，
+并在配置或文件系统 I/O 出错时直接输出清晰错误而非抛出未捕获异常。
 
 两条报告命令都根据任务的 `primary_dimensions` 解释失败原因。例如，M016 的沟通得分
 为零时，报告会把它记在 `ignored_dimensions` 中，向分类器列举可能的低分原因时会排除它。
