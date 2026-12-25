@@ -259,6 +259,20 @@ swe-runner run \
   --docker-pull-registry registry.example.com
 ```
 
+### Docker image names
+
+Workspace APIs validate the image name before starting Docker or resetting the
+checkout. A name consisting only of whitespace raises
+`ValueError("Docker image name must not be empty")`. A nonblank name containing
+any Unicode control character (category `Cc`) raises `ValueError`, including a
+control character at the beginning or end. For example, `"org/image:v1\n"`
+fails, while `"  org/image:v1  "` pulls `org/image:v1`.
+
+The check applies to `pull_docker_image()`, `prepare_workspace_from_image()`,
+and `DockerManager`. The manager validates the name again at `start()` in case
+the caller changed it after construction. Registry and mirror rules remain in
+[`DOCKER_REFS.md`](DOCKER_REFS.md).
+
 ### Prompt Resource Directories
 
 `--use-skill` and `--per-case-prompt` are mutually exclusive. Both options load
