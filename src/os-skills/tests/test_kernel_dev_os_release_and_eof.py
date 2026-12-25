@@ -27,6 +27,7 @@ def _make_stub_env(tmp: Path, *, os_release_text: str) -> dict:
     os_rel = tmp / "os-release"
     os_rel.write_text(os_release_text, encoding="utf-8")
     _write_exec(fake_bin / "uname", '#!/bin/sh\n[ "$1" = "-m" ] && echo x86_64 || echo 6.6.102-test\n')
+    _write_exec(fake_bin / "apt-get", "#!/bin/sh\nexit 0\n")
     _write_exec(fake_bin / "yum", "#!/bin/sh\nexit 0\n")
     _write_exec(fake_bin / "dnf", "#!/bin/sh\nexit 0\n")
     _write_exec(fake_bin / "sudo", '#!/bin/sh\nexec "$@"\n')

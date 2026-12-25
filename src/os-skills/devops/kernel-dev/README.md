@@ -14,8 +14,7 @@
 
 ### 1. 准备开发环境
 
-Debian 和 Ubuntu 用户请按 [模块开发依赖安装步骤](SKILL.md#安装模块开发依赖) 操作。
-以下步骤适用于 Alinux4。
+以下步骤支持 Alinux4，并可在 Debian 和 Ubuntu 上使用 `apt-get`（运行 `setup.sh` 时按提示确认继续，或参见 [模块开发依赖安装步骤](SKILL.md#安装模块开发依赖)）。
 
 ```bash
 cd kernel-dev
@@ -65,7 +64,7 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 
 | 脚本 | 功能 | 使用场景 |
 |------|------|---------|
-| `scripts/setup.sh` | 一键搭建开发环境 | 首次配置（需 root） |
+| `scripts/setup.sh` | 一键搭建开发环境（支持 Alinux4/Debian/Ubuntu） | 首次配置（需 root） |
 | `scripts/check-env.sh` | 检查环境依赖 | 诊断缺失的依赖/工具链 |
 | `scripts/install-deps.sh` | 自动安装依赖 | 安装或补齐依赖（需 root） |
 | `scripts/verify-env.sh` | 全面验证环境（含测试编译，支持 Alinux4/Debian/Ubuntu） | 确认环境可编译模块 |
