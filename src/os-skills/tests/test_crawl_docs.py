@@ -262,6 +262,21 @@ CACHED_VALID_MD = (
 
 class CrawlDocsDestinationTests(unittest.TestCase):
 
+    def test_backslashes_in_link_and_image_destinations(self):
+        crawler = _load_crawl_docs()
+        page = (
+            '<div class="markdown-body">'
+            '<a href="part\\">Read</a>'
+            '<img src="/map(1)\\).png?from=%5C" alt="Map"></div>'
+        )
+        with mock.patch.object(crawler, "_convert_guide", return_value="ok") as convert:
+            crawler.extract_markdown(page, "/docs/index.html")
+        body = _simple_soup(convert.call_args.args[0])
+        self.assertEqual(body.find("a").get("href"), crawler.BASE_URL + "/docs/part%5C")
+        self.assertEqual(
+            body.find("img").get("src"), f"<{crawler.BASE_URL}/map(1)%5C).png?from=%5C>"
+        )
+
     def test_link_keeps_literal_entity_in_query(self):
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):

@@ -457,7 +457,7 @@ def extract_markdown(html, url, final_url=None):
             if not target:
                 continue
             try:
-                resolved = urljoin(link_base, target).replace(" ", "%20")
+                resolved = urljoin(link_base, target).replace(" ", "%20").replace("\\", "%5C")
             except ValueError:
                 # Keep malformed source targets rather than aborting the page.
                 continue
