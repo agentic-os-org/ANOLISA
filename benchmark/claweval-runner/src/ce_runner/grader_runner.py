@@ -61,8 +61,10 @@ from claw_eval.trace.reader import load_trace
 
 if __name__ == "__main__" and not __package__:
     from audit_actions import audit_for_action
+    from session_order import decode_event
 else:
     from ce_runner.audit_actions import audit_for_action
+    from ce_runner.session_order import decode_event
 
 
 def now_iso() -> str:
@@ -600,9 +602,13 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     # grading do not corrupt or fail post-grade publication reads.
     try:
         with open(trace_path, encoding="utf-8") as _f:
-            _existing = [json.loads(line) for line in _f if line.strip()]
+            _existing = [
+                decode_event(line, number)
+                for number, line in enumerate(_f, start=1)
+                if line.strip()
+            ]
         changed = _trace_version(trace_path) != version
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         try:
             changed = _trace_version(trace_path) != version
         except FileNotFoundError:

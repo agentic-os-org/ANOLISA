@@ -494,6 +494,11 @@ conversion reports its line number and preserves the previous trace. Restore
 the complete session and retry. Blank lines and plain diagnostic text are
 still ignored. A complete final record needs no trailing newline.
 
+Use each field name only once per JSON object, including nested objects.
+If a session or trace repeats a field, the runner reports the line and
+keeps the prior trace. Recover the original record before converting or
+grading again. Separate events can use the same field names.
+
 An unanswered follow-up stops conversion and leaves the previous trace
 intact. Restore the missing response or retry with `--retry-failed`.
 The final answer can only come from the latest user turn. Tool results
