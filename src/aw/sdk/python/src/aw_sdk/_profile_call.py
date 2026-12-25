@@ -10,6 +10,7 @@ from collections.abc import (
     Callable,
     Iterator,
 )
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -58,6 +59,10 @@ def _fallback_step(target: dict[str, Any]) -> Callable[[], AbstractContextManage
     return nullcontext
 
 
+class _BridgeTimeout(AwError):
+    """The caller stopped waiting for its local loop to reply."""
+
+
 class Invocation:
     """One logical call, with immutable identity and a single tool correlation ID."""
 
@@ -73,12 +78,24 @@ class Invocation:
         self.hooks = target["hooks"]
         self.identity_context = identity_context
         self.settled: asyncio.Future[None] | None = None
+        self.pending: Future | None = None
         self.session_id = session.session_id
         self.native_step: Callable[[], AbstractContextManager[None]] = nullcontext
         self.call_id = None
         self.tool_name = None
         self.tool_input: dict[str, Any] = {}
         self.audit_after = self.strict_after = self.withhold_on_error = False
+        self.after_hooks: list[dict] | None = None
+
+    def settle(self, _done: Future | None = None) -> None:
+        # A timed-out Hook can still be draining a cancelled RPC. The activation
+        # loop owns both the Hook completion and the original session slot.
+        if self.pending is not None and not self.pending.done():
+            self.pending.add_done_callback(self.settle)
+            return
+        if self.settled is not None:
+            self.session._active_calls.discard(self.settled)
+            self.settled.set_result(None)
 
     def _field(self, name: str, *, optional: bool = False) -> Any:
         return (
@@ -158,6 +175,7 @@ class Invocation:
                 and matches_tool(hook.get("event_tools", ["*"]), self.tool_name)
                 and matches_tool(hook.get("step_tools", ["*"]), self.tool_name)
             ]
+            self.after_hooks = after
             self.withhold_on_error = any(
                 hook.get("on_error") == "withhold_result" for hook in after
             )
@@ -230,6 +248,31 @@ class Invocation:
                 "max_bytes": DEFAULT_MAX_STREAM_BYTES,
             }
         return config, config is not None and config["buffer"], self.audit_after
+
+    def sync_after(self, source: ProfileSource, result: Any) -> Any:
+        try:
+            return source._sync(self.after(result), self, after=True)
+        except _BridgeTimeout as error:
+            # Only a confirmed observer may lose a local reply. This coroutine
+            # also owns deferred-value rejection and any session.end dispatch.
+            if source.availability != "native_fallback" or is_deferred(result):
+                raise
+            routes = self.after_hooks or []
+            if "session.end" in self.hooks:
+                routes = routes + [
+                    hook for hook in self.session.task.routes["hooks"]
+                    if hook["event"] == "session.end"
+                ]
+            if not routes or not all(
+                (hook.get("step") == "$aw.observe" or hook.get("assurance") == "best_effort")
+                and hook.get("on_error") == "report"
+                and not hook.get("protects_result") and not hook.get("replace_result")
+                and not hook.get("block") and not hook.get("ask")
+                for hook in routes
+            ):
+                raise
+            source.last_bridge_code = error.code
+            return result
 
     async def after(self, result: Any) -> Any:
         if is_deferred(result):
@@ -355,7 +398,7 @@ def _sync_stream(
         config = None
         buffer = retain = False
         if call is not None:
-            config, buffer, retain = source._sync(call.before_stream())
+            config, buffer, retain = source._sync(call.before_stream(), call)
         with tool_executed():
             captured = _StreamItems(config) if config is not None else None
         native_step = call.native_step if call is not None else _fallback_step(seam.target)
@@ -398,7 +441,7 @@ def _sync_stream(
             return terminal
         with tool_executed():
             items = captured.items if captured is not None else None
-            result = source._sync(call.after(items))
+            result = call.sync_after(source, items)
             deliver = (
                 _replay(result, config) if buffer and result is not items else result
             )
@@ -534,7 +577,7 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
             if call is None:
                 with _fallback_step(seam.target)():
                     return fn(*fields.args, **fields.kwargs)
-            source._sync(call.before())
+            source._sync(call.before(), call)
             failure = None
             with call.native_step():
                 if source._run_tool and call.tool_name is not None and not call.session.fallback:
@@ -553,12 +596,16 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
                         # Leave both scopes before propagating a read-only exception.
                         failure = error
                         if returned:
-                            dispose_after_failure(returned[0], error, source, request, admission)
+                            dispose_after_failure(returned[0], error, source, request, admission, call)
                 else:
                     result = fn(*fields.args, **fields.kwargs)
             if failure is None:
                 _reject_foreign_future(result, source, request, admission)
-                return source._sync(call.after(result))
+                # Plain results without a post-call Hook need no second loop handoff.
+                if not call.audit_after and "session.end" not in call.hooks and not is_deferred(result):
+                    return result
+                with tool_executed():
+                    return call.sync_after(source, result)
         raise failure
 
     def invoke(fields: CallFields) -> Any:

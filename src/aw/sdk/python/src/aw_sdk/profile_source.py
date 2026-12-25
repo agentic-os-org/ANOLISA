@@ -6,6 +6,7 @@ import asyncio
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -16,7 +17,7 @@ from types import ModuleType
 from typing import Any, Self, TypeVar
 
 from aw_sdk import _profile_carrier
-from aw_sdk._profile_call import Invocation, SessionIdentity, build_wrapper
+from aw_sdk._profile_call import Invocation, SessionIdentity, _BridgeTimeout, build_wrapper
 from aw_sdk._profile_eval import (
     CallFields,
     bind_release,
@@ -99,6 +100,7 @@ class ProfileSource:
         if availability not in ("required", "native_fallback"):
             raise AwError("availability_required")
         self._availability = availability
+        self.last_bridge_code: str | None = None
         self._session_id = None if session_id is None else validate_identity(session_id)
         self._session_id_context = session_id_context
         self._run_tool = _profile_carrier.bind(thread_carrier, session_epoch)
@@ -560,14 +562,8 @@ class ProfileSource:
         try:
             yield call
         finally:
-            if call is not None and call.settled is not None:
-                # A borrowed session can start draining in the same loop turn.
-                # Retire the call before gather can see an already done Future.
-                def settle() -> None:
-                    request.session._active_calls.discard(call.settled)
-                    call.settled.set_result(None)
-
-                self._loop.call_soon_threadsafe(settle)
+            if call is not None:
+                self._loop.call_soon_threadsafe(call.settle)
             with self._lock:
                 if current is not None:
                     request.calls -= 1
@@ -577,7 +573,9 @@ class ProfileSource:
         if request.ended and request.calls == 0 and not request.sync_streams:
             self._loop.call_soon_threadsafe(request.drained.set)
 
-    def _sync(self, hook: Coroutine[Any, Any, _Result]) -> _Result:
+    def _sync(
+        self, hook: Coroutine[Any, Any, _Result], call: Invocation, *, after: bool = False
+    ) -> _Result:
         loop = self._loop
         try:
             current = asyncio.get_running_loop()
@@ -589,12 +587,53 @@ class ProfileSource:
         if loop is None or not loop.is_running():
             hook.close()
             raise AwError("source_unavailable")
+        request = self._current_request()
+        budget = request.wait_budget(self._timeout_ms, call.hooks, after)
+        deadline = monotonic() + budget
+        task = None
+        pending: Future[_Result] = Future()
+
+        def completed(done: asyncio.Task[_Result]) -> None:
+            if done.cancelled():
+                hook.close()
+                pending.cancel()
+            elif (error := done.exception()) is not None:
+                pending.set_exception(error)
+            else:
+                pending.set_result(done.result())
+
+        async def start() -> _Result:
+            # A ready callback can stall the loop after create_task returns.
+            if call.pending is pending or monotonic() >= deadline:
+                hook.close()
+                raise _BridgeTimeout("source_unavailable")
+            return await hook
+
+        def dispatch() -> None:
+            nonlocal task
+            scheduled = start()
+            try:
+                task = loop.create_task(scheduled)
+                task.add_done_callback(completed)
+            except Exception as error:
+                scheduled.close()
+                hook.close()
+                pending.set_exception(error)
+
         try:
-            pending = asyncio.run_coroutine_threadsafe(hook, loop)
+            loop.call_soon_threadsafe(dispatch)
         except RuntimeError:
             hook.close()
             raise AwError("source_unavailable") from None
-        return pending.result()
+        try:
+            return pending.result(timeout=budget)
+        except TimeoutError:
+            if pending.done():
+                return pending.result()  # Preserve a TimeoutError from the Hook itself.
+            call.pending = pending
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(lambda: task and task.cancel())
+            raise _BridgeTimeout("source_unavailable") from None
 
     def _check_stream_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
