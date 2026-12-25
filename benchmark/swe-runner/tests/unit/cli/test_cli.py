@@ -1218,3 +1218,138 @@ def test_token_report_refuses_missing_billing_fields(tmp_path: Path, field: str,
     assert result.exit_code == 1
     assert "billing field" in result.output
     assert not output.exists()
+
+
+@pytest.mark.parametrize("bad_arm", ["", "   ", "\t", "a\nb", "a\x00b", "a\x7fb", "a\u0085b", "a\u009fb"])
+def test_token_report_rejects_invalid_arm_before_scanning(tmp_path: Path, bad_arm: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    previous = b'{"keep": true}\n'
+    output.write_bytes(previous)
+    with patch("swe_runner.cli.build_usage_report") as mock_build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", str(profiles), "--arm", bad_arm, "--output", str(output)]
+        )
+    assert result.exit_code == 1
+    assert "Invalid --arm:" in result.output
+    mock_build.assert_not_called()
+    assert output.read_bytes() == previous
+
+
+@pytest.mark.parametrize("arm_label", ["实验-A", "café-β", "arm-🚀"])
+def test_token_report_preserves_printable_unicode_arm(tmp_path: Path, arm_label: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    result = runner.invoke(
+        app, ["token-report", "--profiles-dir", str(profiles), "--arm", arm_label, "--output", str(output)]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text(encoding="utf-8"))["arm"] == arm_label
+
+
+@pytest.mark.parametrize(
+    ("profiles_arg", "output_arg", "expected_flag"),
+    [
+        ("", "report.json", "--profiles-dir"),
+        ("   ", "report.json", "--profiles-dir"),
+        ("profiles\x00bad", "report.json", "--profiles-dir"),
+        ("profiles", "", "--output"),
+        ("profiles", "   ", "--output"),
+        ("profiles", "report\x00.json", "--output"),
+    ],
+)
+def test_token_report_rejects_blank_or_nul_paths_before_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profiles_arg: str, output_arg: str, expected_flag: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_token_store(tmp_path / "profiles", "case", aggregate_input=100)
+    with patch("swe_runner.cli.build_usage_report") as mock_build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", profiles_arg, "--arm", "a-baseline", "--output", output_arg]
+        )
+    assert result.exit_code == 1
+    assert f"Invalid {expected_flag}:" in result.output
+    mock_build.assert_not_called()
+
+
+def test_token_report_rejects_directory_output_before_scanning(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output_dir = tmp_path / "existing-dir"
+    output_dir.mkdir()
+    with patch("swe_runner.cli.build_usage_report") as mock_build:
+        result = runner.invoke(
+            app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a-baseline", "--output", str(output_dir)]
+        )
+    assert result.exit_code == 1
+    assert "not a regular file" in result.output
+    mock_build.assert_not_called()
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+def test_token_report_rejects_tilde_paths_when_home_is_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank_home: str, platform_name: str
+) -> None:
+    import swe_runner.cli_commands as cli_commands
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_commands.os, "name", platform_name)
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    for args, flag in [
+        (["--profiles-dir", "~/profiles", "--arm", "a", "--output", str(tmp_path / "out.json")], "--profiles-dir"),
+        (["--profiles-dir", str(tmp_path / "profiles"), "--arm", "a", "--output", "~/out.json"], "--output"),
+    ]:
+        with patch("swe_runner.cli.build_usage_report") as mock_build:
+            result = runner.invoke(app, ["token-report", *args])
+        assert result.exit_code == 1
+        assert f"Invalid {flag}:" in result.output
+        assert "cannot expand home directory" in result.output
+        mock_build.assert_not_called()
+
+
+def test_token_report_preserves_dot_slash_tilde_and_literal_spaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as json_mod
+
+    from swe_runner.cli_commands import validate_token_report_inputs
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _write_token_store(tmp_path / "~" / "profiles", "case-a", aggregate_input=100)
+    result = runner.invoke(
+        app, ["token-report", "--profiles-dir", "./~/profiles", "--arm", "a-baseline", "--output", "./~/report.json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "~" / "report.json").is_file() and not (home / "report.json").exists()
+    assert json_mod.loads((tmp_path / "~" / "report.json").read_text(encoding="utf-8"))["arm"] == "a-baseline"
+
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("USERPROFILE", "")
+    blank_res = runner.invoke(
+        app, ["token-report", "--profiles-dir", "./~/profiles", "--arm", "a-baseline", "--output", "./~/report2.json"]
+    )
+    assert blank_res.exit_code == 0, blank_res.output
+    assert (tmp_path / "~" / "report2.json").is_file()
+
+    spaced_profiles, _, spaced_output = validate_token_report_inputs(
+        profiles_dir=" profiles ", arm="a-baseline", output=" report .json "
+    )
+    assert (spaced_profiles, spaced_output) == (Path(" profiles "), Path(" report .json "))
+
+
+def test_token_report_prints_markup_brackets_literally_in_errors(tmp_path: Path) -> None:
+    missing = tmp_path / "run[bold]1"
+    result = runner.invoke(
+        app, ["token-report", "--profiles-dir", str(missing), "--arm", "a-baseline", "--output", str(tmp_path / "r.json")]
+    )
+    assert result.exit_code == 1
+    assert "run[bold]1" in result.output

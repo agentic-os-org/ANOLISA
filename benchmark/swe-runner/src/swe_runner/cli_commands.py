@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import datetime
+import importlib
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +41,7 @@ from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
 from swe_runner.trace_extraction import TraceCollectionPlan, write_trace_analysis_csvs
 from swe_runner.trace_extraction.analysis import validate_trim_ratio
+from swe_runner.trace_extraction.openclaw_sqlite import validate_report_arm
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +383,78 @@ def analyze_traces_command(
         summary_csv=summary_csv,
         trace_metrics_csv=analyze_output / "trace_metrics" / "trace_metrics.csv",
     )
+
+
+def _has_available_home(raw: str) -> bool:
+    """Return True if the home directory referenced by a leading '~' is available."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if os.name == "nt":
+        if "USERPROFILE" in os.environ:
+            return bool(os.environ["USERPROFILE"].strip())
+        if "HOMEPATH" in os.environ:
+            return bool(os.environ["HOMEPATH"].strip())
+        return is_current_user and bool(os.environ.get("HOME", "").strip())
+    if is_current_user:
+        if "HOME" in os.environ:
+            return bool(os.environ["HOME"].strip())
+        try:
+            pwd = importlib.import_module("pwd")
+            getuid = getattr(os, "getuid", None)
+            if getuid is None:
+                return False
+            return bool(pwd.getpwuid(getuid()).pw_dir.strip())
+        except (ImportError, KeyError, AttributeError):
+            return False
+    sep_index = raw.find("/")
+    username = raw[1:] if sep_index < 0 else raw[1:sep_index]
+    try:
+        pwd = importlib.import_module("pwd")
+        return bool(pwd.getpwnam(username).pw_dir.strip())
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def _resolve_cli_path(value: str | Path, *, option: str) -> Path:
+    """Validate and expand a CLI path without trimming spaces or expanding './~/...'."""
+    raw = os.fspath(value)
+    if not raw.strip():
+        raise CommandUsageError(f"Invalid {option}: path must be non-empty")
+    if "\x00" in raw:
+        raise CommandUsageError(f"Invalid {option}: path must not contain NUL bytes")
+    if not raw.startswith("~"):
+        return Path(raw)
+    if not _has_available_home(raw):
+        raise CommandUsageError(f"Invalid {option}: cannot expand home directory in {raw!r}")
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        seps = ("/", "\\") if os.name == "nt" else ("/",)
+        if os.name == "nt" and home_env.strip() and (raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)):
+            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        raise CommandUsageError(f"Invalid {option}: cannot expand home directory in {raw!r}")
+    return Path(expanded)
+
+
+def validate_token_report_inputs(
+    *,
+    profiles_dir: str | Path,
+    arm: str,
+    output: str | Path,
+) -> tuple[Path, str, Path]:
+    """Validate and resolve token-report inputs before scanning SQLite stores."""
+    try:
+        validated_arm = validate_report_arm(arm)
+    except ValueError as exc:
+        raise CommandUsageError(f"Invalid --arm: {exc}") from exc
+
+    expanded_profiles_dir = _resolve_cli_path(profiles_dir, option="--profiles-dir")
+    expanded_output = _resolve_cli_path(output, option="--output")
+    destination = expanded_output.resolve()
+    if destination.exists() and not destination.is_file():
+        raise OSError(f"report output is not a regular file: {expanded_output}")
+    return expanded_profiles_dir, validated_arm, expanded_output
 
 
 def build_trace_analysis_preview(

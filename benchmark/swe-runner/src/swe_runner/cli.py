@@ -31,6 +31,7 @@ from swe_runner.cli_commands import (
     analyze_traces_command,
     evaluate_patches_command,
     run_instances_command,
+    validate_token_report_inputs,
 )
 from swe_runner.evaluation import PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
@@ -288,8 +289,8 @@ def analyze_traces(
 
 def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     """Publish a complete report without replacing any input transcript."""
-    # Follow an existing report symlink just as the original writer did.
-    destination = output.expanduser().resolve()
+    # Follow an existing report symlink without re-expanding relative './~/...' paths.
+    destination = output.resolve()
     previous_mode = None
     if destination.exists():
         from swe_runner.trace_extraction.openclaw_sqlite import AGENT_STORE_GLOB
@@ -323,9 +324,9 @@ def _write_token_report(output: Path, report: dict[str, Any]) -> None:
 
 @app.command("token-report")
 def token_report(
-    profiles_dir: Path = typer.Option(..., "--profiles-dir", help="OpenClaw profiles root of a finished run"),
+    profiles_dir: str = typer.Option(..., "--profiles-dir", help="OpenClaw profiles root of a finished run"),
     arm: str = typer.Option(..., "--arm", help="Arm label recorded in the report, e.g. a-baseline"),
-    output: Path = typer.Option(..., "--output", "-o", help="Path to write report.json"),
+    output: str = typer.Option(..., "--output", "-o", help="Path to write report.json"),
 ) -> None:
     """Write per-arm token totals read from OpenClaw's SQLite transcript stores.
 
@@ -337,18 +338,21 @@ def token_report(
     a report. Output must be a regular file distinct from every input store.
     Failed writes leave the previous report intact.
     """
-    expanded_profiles_dir = profiles_dir.expanduser()
-    expanded_output = output.expanduser()
     try:
-        report = build_usage_report(arm=arm, profiles_root=expanded_profiles_dir)
+        expanded_profiles_dir, validated_arm, expanded_output = validate_token_report_inputs(
+            profiles_dir=profiles_dir,
+            arm=arm,
+            output=output,
+        )
+        report = build_usage_report(arm=validated_arm, profiles_root=expanded_profiles_dir)
         _write_token_report(expanded_output, report)
-    except (SqliteUsageError, OSError) as e:
-        console.print(f"[red]Error:[/red] {e}")
+    except (CommandUsageError, SqliteUsageError, OSError) as e:
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
         raise typer.Exit(code=1) from None
 
     totals = report["totals"]
     assert isinstance(totals, dict)
-    console.print(f"[green]Token report:[/green] {expanded_output}")
+    console.print("[green]Token report:[/green]", Text(str(expanded_output)))
     console.print(
         f"instances={totals['instances']} requests={totals['requests']} prompt_tokens={totals['prompt_tokens']}"
     )
