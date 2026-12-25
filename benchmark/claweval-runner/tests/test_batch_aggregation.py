@@ -163,6 +163,17 @@ class TestPassAtK:
         # n=5, c=4, k=2 -> n-c=1 < k -> returns 1.0
         assert pass_at_k(5, 4, 2) == 1.0
 
+    def test_pass_at_k_zero_trials_or_zero_passes_returns_zero(self):
+        """Zero trials, zero passes (even when k > n), or non-positive k must not return 1.0."""
+        from ce_runner.batch_runner import pass_at_k
+
+        assert pass_at_k(0, 0, 1) == 0.0
+        assert pass_at_k(2, 0, 3) == 0.0
+        assert pass_at_k(3, 2, 0) == 0.0
+        assert pass_at_k(-1, 0, 1) == 0.0
+        assert pass_at_k(3, -1, 1) == 0.0
+        assert pass_at_k(3, 5, 1) == 1.0
+
 
 @pytest.mark.parametrize(
     "trials, outcomes", [(1, [[True], [False]]), (2, [[True, False], [True, True]])]
