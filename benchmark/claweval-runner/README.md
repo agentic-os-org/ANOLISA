@@ -842,6 +842,11 @@ exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
 can belong to another process, so the converter uses the existing diagnostics.
 
+A standalone background call reported as `running` needs a terminal
+`process` poll for the same session with a successful exit code of zero.
+Without that confirmation the virtual call counts as unanswered. Reconvert
+the recorded session before regrading. The original tool records stay intact.
+
 The standalone converter reads audits directly from these loopback workers,
 ignoring HTTPX proxy and certificate environment settings for those requests.
 A failing required audit stops conversion even when a proxy could return

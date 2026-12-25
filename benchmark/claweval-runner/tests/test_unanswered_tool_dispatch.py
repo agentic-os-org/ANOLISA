@@ -506,6 +506,85 @@ def test_sequential_id_reuse_still_matches_unnamed_replies(tmp_path: Path) -> No
     ] == [("list", "list"), ("lookup", "lookup")]
 
 
+def _background_call(rows, session_id, outcome=None, *, action="poll", text="waiting"):
+    key = str(len(rows))
+    if outcome is None:
+        tool = "exec"
+        args = {"command": f"mcporter call lookup query:{session_id}"}
+        details = {"status": "running", "sessionId": session_id}
+    else:
+        tool = "process"
+        args = {"action": action, "sessionId": session_id}
+        details = {"sessionId": session_id, **outcome}
+
+    call = {"type": "toolCall", "name": tool, "id": key, "arguments": args}
+    rows.append(_message("assistant", [call], len(rows)))
+    reply = _message("toolResult", [{"type": "text", "text": text}], len(rows))
+    reply["message"].update(toolCallId=key, toolName=tool, details=details)
+    rows.append(reply)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        None,
+        {"status": "running"},
+        {"status": "failed", "exitCode": 1},
+        {"status": "completed", "exitCode": 2},
+        {"status": "completed", "exitCode": False},
+        {"status": "completed", "exitSignal": "SIGTERM"},
+        {"status": "completed", "exitCode": 0, "sessionId": "other"},
+    ],
+)
+def test_background_lookup_needs_confirmed_success(tmp_path, outcome):
+    rows = []
+    _background_call(rows, "one")
+    if outcome:
+        _background_call(rows, "one", outcome)
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[0]["tool_name"] == "exec"
+    assert calls[0]["response_status"] == 200
+    assert calls[1]["tool_name"] == "lookup"
+    assert calls[1]["response_status"] == 500
+
+
+def test_background_polls_resolve_only_their_own_lookup(tmp_path):
+    rows = []
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one")
+    _background_call(rows, "two")
+    _background_call(rows, "two", {"status": "running"})
+    _background_call(rows, "two", done, text="found")
+    _background_call(rows, "one", done, action="kill")
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert [e["response_body"] for e in calls if e["tool_name"] == "exec"] == [
+        "waiting",
+        "waiting",
+    ]
+    assert [
+        (e["request_body"]["query"], e["response_status"], e["response_body"])
+        for e in calls
+        if e["tool_name"] == "lookup"
+    ] == [("one", 500, "waiting"), ("two", 200, "found")]
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_completed_background_lookup_keeps_tool_diagnostic(tmp_path, early):
+    rows = []
+    _background_call(rows, "one")
+    error = "Error: no reply"
+    if early:
+        _background_call(rows, "one", {"status": "running"}, text=error)
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one", done, text="finished" if early else error)
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[1]["response_status"] == 500
+    assert calls[-1]["response_status"] == 200
+
+
 def _message(role: str, content: list[dict[str, Any]], second: int) -> dict[str, Any]:
     return {
         "type": "message",
