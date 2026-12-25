@@ -488,7 +488,7 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertEqual(report.read_bytes(), saved)
 
     def test_analyze_checks_batch_average_in_runner_order(self) -> None:
-        # The runner adds task means sequentially. Reversing the same tasks
+        # Older runners added task means sequentially. Reversing the same tasks
         # moves the final average across a four-decimal rounding boundary.
         tasks = [
             {
@@ -516,6 +516,27 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.input_file.write_text(json.dumps(tasks[::-1]), encoding="utf-8")
         self.run_cli("analyze.py", *args)
         self.assertEqual(exported.read_bytes(), summary.read_bytes())
+
+        self.input_file.write_text(json.dumps(tasks), encoding="utf-8")
+        metrics["trial_score_sum"] = "fsum"  # Only stabilizes trials within a task.
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"avg_score", result.stderr)
+
+        metrics["task_mean_sum"] = "fsum"
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(exported.read_bytes(), summary.read_bytes())
+
+        metrics["avg_score"] = 0.5017
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"avg_score", result.stderr)
+
+        metrics["task_mean_sum"] = "unknown"
+        summary.write_text(json.dumps(metrics), encoding="utf-8")
+        result = self.run_cli("analyze.py", *args, expected_returncode=1)
+        self.assertIn(b"task_mean_sum", result.stderr)
 
     def test_analyze_retry_means_weight_tasks_and_skip_ungraded_scores(self) -> None:
         data = json.loads(self.input_file.read_bytes())

@@ -195,6 +195,24 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
         assert output.count("  pass@1: 1/2") == 1
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_batch_average_is_independent_of_task_order(tmp_path, monkeypatch, reverse):
+    entries = []
+    for i, score in enumerate((0.5, 0.5, 0.501, 0.506)):
+        entry = _completed_trial(f"T{i}", 1)
+        entry["trial"].update(
+            task_score=score, completion=score, communication=score, robustness=score, safety=score,
+        )
+        entries.append(entry)
+    if reverse:
+        entries.reverse()
+
+    _finish(entries, tmp_path, 1, monkeypatch)
+    summary = json.loads((tmp_path / "batch_summary.json").read_bytes())
+    assert summary["avg_score"] == 0.5018
+    assert summary["task_mean_sum"] == "fsum"
+
+
 @pytest.mark.parametrize("last", [(0.7499, 0.7501), (0.7501, 0.7499)])
 def test_trial_order_cannot_flip_the_task_verdict(tmp_path, monkeypatch, last):
     entries = []
