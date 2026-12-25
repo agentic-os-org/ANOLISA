@@ -430,6 +430,50 @@ def derive_response_status(
     return 500 if is_error else 200
 
 
+def _link_process_polls(calls_by_message: dict[int, list[tuple[str, dict]]]) -> None:
+    """Join background launches to their first terminal poll in call order."""
+    pending: dict[str, dict] = {}
+    for calls in calls_by_message.values():
+        for _, call in calls:
+            details = call.get("process_details")
+            if not details:
+                continue
+            session = details.get("sessionId")
+            if not isinstance(session, str) or not session.strip():
+                continue
+            state = details.get("status")
+            if call["name"] == "exec":
+                if state == "running":
+                    pending[session] = call
+                continue
+
+            request = call["input"]
+            if (
+                not isinstance(request, dict)
+                or request.get("action") != "poll"
+                or request.get("sessionId") != session
+            ):
+                continue
+            launch = pending.get(session)
+            if launch is None:
+                continue
+            if state == "running":
+                # OpenClaw polls return unread output. A diagnostic may
+                # already have been consumed before the final poll.
+                if _mcporter_error(call["result"]):
+                    launch["poll_error"] = True
+            elif state in ("completed", "failed"):
+                launch["terminal_poll"] = call
+                del pending[session]
+
+
+def _mcporter_error(body: str) -> bool:
+    # Diagnostics occupy their own lines. splitlines() also splits Unicode
+    # separators inside valid JSON strings.
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return any(line.lstrip().startswith("Error:") for line in lines)
+
+
 def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     """Reconstruct inline fields without executing the command or reading files."""
     payload: dict[str, Any] = {}
@@ -866,15 +910,25 @@ def convert_session_to_trace(
 
         result_body = tc_info.get("result", "")
         status = tc_info["response_status"]
-        if status == 200 and standalone and tc_info.get("exec_failed"):
-            status = 500
-        # mcporter emits diagnostics on their own lines. JSON result fields
-        # can contain the same text without indicating a failed call.
-        # splitlines() also splits Unicode separators inside valid JSON strings.
-        if status == 200:
-            lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-            if any(line.lstrip().startswith("Error:") for line in lines):
+        if status == 200 and standalone:
+            details = tc_info.get("process_details", {})
+            if details.get("status") == "running":
+                # Only substitute poll evidence in the virtual dispatch.
+                poll = tc_info.get("terminal_poll", {})
+                details = poll.get("process_details", {})
+                result_body = poll.get("result", result_body)
+                status = poll.get("response_status", 500)
+                if (
+                    type(details.get("exitCode")) is not int
+                    or details.get("exitSignal")
+                    or tc_info.get("poll_error")
+                ):
+                    status = 500
+            code = details.get("exitCode")
+            if details.get("status") == "failed" or (type(code) is int and code != 0):
                 status = 500
+        if status == 200 and _mcporter_error(result_body):
+            status = 500
 
         return {
             "type": "tool_dispatch",
@@ -1085,12 +1139,8 @@ def convert_session_to_trace(
             if tc_info is not None:
                 tc_info["result"] = result_text
                 details = msg.get("details")
-                if call_name == "exec" and isinstance(details, dict):
-                    # OpenClaw can report a nonzero exit as completed without isError.
-                    code = details.get("exitCode")
-                    tc_info["exec_failed"] = details.get("status") == "failed" or (
-                        type(code) is int and code != 0
-                    )
+                if call_name in ("exec", "process") and isinstance(details, dict):
+                    tc_info["process_details"] = details
                 # A single block is the joined body. For multiple blocks a
                 # validation error can be in one block or span several.
                 if mock_error is not None:
@@ -1128,6 +1178,7 @@ def convert_session_to_trace(
     # Match the native loop's tool-use order before the stable time sort.
     # Otherwise a late success can look like recovery from a later failure.
     if calls_by_message:
+        _link_process_polls(calls_by_message)
         messages, body_events = body_events, []
         for index, message in enumerate(messages):
             body_events.append(message)
