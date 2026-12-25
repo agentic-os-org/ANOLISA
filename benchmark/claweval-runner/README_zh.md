@@ -851,8 +851,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
-| `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
-| `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
+| `scripts/analyze.py` | 分析批量 trace 产物。在读取配置或扫描目录前先校验 `--config`、`--output-dir` 及非空目录参数（含 `~` 主目录检查、Unicode `Cc` 控制字符、`./~/...` 锚定与目标/父路径类型）。归档目录没有原始 JSONL trace 时，无需评判模型凭据即可重建汇总。 |
+| `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI I/O 错误不输出原始回溯。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
