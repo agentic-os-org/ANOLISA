@@ -606,6 +606,11 @@ An unnamed result recorded after both requests cannot answer the first
 just because the second request appears later in the file. A call
 without a matching result still counts as a failed dispatch.
 
+When several results share one request ID and only one names the requested
+tool, the converter uses that reply for the dispatch. Other results stay in
+the conversation. A reply stored before the request still needs timestamps
+that establish the order. A lone legacy reply can still match by ID.
+
 Calls with the same timestamp keep their request order, including
 unanswered calls. Reconvert the original session before regrading if
 replies arrived out of order. A late result could otherwise make an
