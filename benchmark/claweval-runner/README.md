@@ -789,6 +789,9 @@ For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.
 An HTTP 200 response with an `error` field alone remains a successful dispatch.
+For `web_fetch`, grading and regrading also read the page's `status_code`
+from the JSON result text. A missing page no longer earns credit for a
+successful fetch. The trace keeps the original text and HTTP status.
 
 Declared task services start even when `health_check` is omitted or empty.
 Without a health URL, readiness is not probed; include one when the evaluation
