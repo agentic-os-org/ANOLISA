@@ -57,3 +57,14 @@ still passes `task_name`/`difficulty` through unchanged.
 
 List metadata keeps its existing rules: `scoring_components` is preserved when
 it is a list, and `primary_dimensions` keeps only non-blank string entries.
+
+# ClawEval per-turn token audit
+
+`scripts/compare_session_trace_tokens.py --per-turn` compares each assistant
+turn's input/output counts between the active OpenClaw session branch and its
+converted trace. Dated dialogue follows the converter's timestamp order;
+undated dialogue keeps file order. The console and CSV (`per_turn_*` columns)
+report the number of differing turns, the first differing position, and both
+sets of counts without exposing message content. Missing or incomplete usage
+evidence is reported as `insufficient_evidence`, not as a measured difference;
+the default totals report and exit codes are unchanged.

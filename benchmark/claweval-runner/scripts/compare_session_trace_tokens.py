@@ -42,7 +42,13 @@ from comparison_paths import (  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
 try:
-    from session_order import InvalidBranch, active_entries
+    from session_order import (
+        InvalidBranch,
+        _event_sort_key,
+        _event_time,
+        _session_timestamp,
+        active_entries,
+    )
 finally:
     sys.path.pop(0)
 
@@ -267,6 +273,132 @@ def trace_totals(path: Path) -> dict:
     return out
 
 
+def session_turns(path: Path) -> dict:
+    """Read assistant usage in the converter's dialogue order."""
+    readable = True
+    undated = False
+    turns: list[tuple[tuple, int, Any]] = []
+
+    def records() -> Iterator[dict]:
+        nonlocal readable
+        for rec in _iter_jsonl_records(path):
+            if rec is None:
+                readable = False
+            else:
+                yield rec
+
+    def dialogue(rec: dict) -> dict | None:
+        if rec.get("type") == "message":
+            msg = rec.get("message")
+            if isinstance(msg, dict) and msg.get("role") in ("user", "assistant"):
+                return rec
+        return None
+
+    try:
+        for event in active_entries(records(), dialogue):
+            if event is None:
+                continue
+            msg = event["message"]
+            ts = _session_timestamp(event)
+            if _event_time(ts) is None:
+                undated = True
+            if msg.get("role") == "assistant":
+                turns.append((_event_sort_key({"timestamp": ts}), len(turns), msg.get("usage")))
+    except InvalidBranch as exc:
+        print(f"{path}: {exc}", file=sys.stderr)
+        readable = False
+
+    if not undated or not turns:
+        turns.sort(key=lambda item: item[0])
+
+    counts: list[tuple[int | None, int | None]] = []
+    measured = 0
+    for _, _, usage in turns:
+        if not isinstance(usage, dict):
+            counts.append((None, None))
+            continue
+        input_tokens = _token_count(usage.get("input"))
+        output_tokens = _token_count(usage.get("output"))
+        if input_tokens is not None and output_tokens is not None:
+            measured += 1
+        counts.append((input_tokens, output_tokens))
+    return {
+        "turns": counts,
+        "has_usage_evidence": readable and len(counts) > 0 and measured == len(counts),
+    }
+
+
+def trace_turns(path: Path) -> dict:
+    """Read assistant usage in trace order."""
+    readable = True
+    turns: list[tuple[int | None, int | None]] = []
+    measured = 0
+    missing = object()
+    trace_id: Any = missing
+    for rec in _iter_jsonl_records(path):
+        if rec is None:
+            readable = False
+            continue
+        if "trace_id" in rec:
+            declared = rec["trace_id"]
+            if trace_id is missing:
+                trace_id = declared
+            elif type(declared) is not type(trace_id) or declared != trace_id:
+                readable = False
+        if rec.get("type") != "message":
+            continue
+        msg = rec.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        usage = rec.get("usage")
+        if not isinstance(usage, dict):
+            turns.append((None, None))
+            continue
+        input_tokens = _token_count(usage.get("input_tokens"))
+        output_tokens = _token_count(usage.get("output_tokens"))
+        if input_tokens is not None and output_tokens is not None:
+            measured += 1
+        turns.append((input_tokens, output_tokens))
+    return {
+        "turns": turns,
+        "has_usage_evidence": readable and len(turns) > 0 and measured == len(turns),
+    }
+
+
+def compare_turns(session: dict, trace: dict) -> dict:
+    """Compare per-turn counts without treating missing evidence as a difference."""
+    if not session["has_usage_evidence"] or not trace["has_usage_evidence"]:
+        return {
+            "status": "insufficient_evidence",
+            "diff_count": None,
+            "first_diff": None,
+            "session_counts": None,
+            "trace_counts": None,
+        }
+    session_turn_list = session["turns"]
+    trace_turn_list = trace["turns"]
+    diff_count = 0
+    first_diff = None
+    for index in range(max(len(session_turn_list), len(trace_turn_list))):
+        session_counts = (
+            session_turn_list[index] if index < len(session_turn_list) else (None, None)
+        )
+        trace_counts = (
+            trace_turn_list[index] if index < len(trace_turn_list) else (None, None)
+        )
+        if session_counts != trace_counts:
+            diff_count += 1
+            if first_diff is None:
+                first_diff = (index + 1, session_counts, trace_counts)
+    return {
+        "status": "ok" if diff_count == 0 else "mismatch",
+        "diff_count": diff_count,
+        "first_diff": first_diff[0] if first_diff else None,
+        "session_counts": first_diff[1] if first_diff else None,
+        "trace_counts": first_diff[2] if first_diff else None,
+    }
+
+
 def _join_worker_copies(run_dir: Path, pairs: list[tuple]) -> list[tuple]:
     """Recover a batch's saved worker copy when the same-stem archive failed."""
     sessions = {
@@ -404,6 +536,11 @@ def main():
     ap.add_argument("--root", default="claw-eval/traces", help="traces root dir")
     ap.add_argument("--run", help="only one run dir name; default: scan all")
     ap.add_argument("--detail", action="store_true", help="print per-trial rows even when matched")
+    ap.add_argument(
+        "--per-turn",
+        action="store_true",
+        help="compare assistant input/output counts turn by turn",
+    )
     ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
@@ -461,6 +598,7 @@ def main():
             ap.error(f"--csv {args.csv}: {exc}")
 
     rows = []
+    per_turn_results: dict[tuple[str, str], dict] = {}
     sources: list[Path] = []
     summary = {
         "total_pairs": 0,
@@ -494,13 +632,33 @@ def main():
                 rows.append(
                     (run_dir.name, stem, None, trace_totals(trace), "missing_session")
                 )
+                if args.per_turn:
+                    per_turn_results[(run_dir.name, stem)] = {
+                        "status": "missing_session",
+                        "diff_count": None,
+                        "first_diff": None,
+                        "session_counts": None,
+                        "trace_counts": None,
+                    }
                 continue
             srow = session_totals(sess)
             if trace is None:
                 summary["missing_trace"] += 1
                 rows.append((run_dir.name, stem, srow, None, "missing_trace"))
+                if args.per_turn:
+                    per_turn_results[(run_dir.name, stem)] = {
+                        "status": "missing_trace",
+                        "diff_count": None,
+                        "first_diff": None,
+                        "session_counts": None,
+                        "trace_counts": None,
+                    }
                 continue
             trow = trace_totals(trace)
+            if args.per_turn:
+                per_turn_results[(run_dir.name, stem)] = compare_turns(
+                    session_turns(sess), trace_turns(trace)
+                )
             if not srow["has_usage_evidence"] or not trow["has_usage_evidence"]:
                 summary["insufficient_evidence"] += 1
                 rows.append((run_dir.name, stem, srow, trow, "insufficient_evidence"))
@@ -535,6 +693,18 @@ def main():
                 summary["matched"] += 1
             rows.append((run_dir.name, stem, srow, trow, ",".join(issues) if issues else "ok"))
 
+    if args.per_turn:
+        summary["per_turn_ok"] = sum(
+            result["status"] == "ok" for result in per_turn_results.values()
+        )
+        summary["per_turn_mismatch"] = sum(
+            result["status"] == "mismatch" for result in per_turn_results.values()
+        )
+        summary["per_turn_insufficient_evidence"] = sum(
+            result["status"] == "insufficient_evidence"
+            for result in per_turn_results.values()
+        )
+
     if csv_target is not None:
         try:
             _check_csv_target(csv_target, args.csv, sources, ap)
@@ -544,6 +714,26 @@ def main():
     print("=== Summary ===")
     for k, v in summary.items():
         print(f"  {k}: {v}")
+
+    if args.per_turn:
+        print("\n=== Per-turn ===")
+        for run, stem, s, t, why in rows:
+            result = per_turn_results[(run, stem)]
+            status = result["status"]
+            if status == "mismatch":
+                session_counts = result["session_counts"]
+                trace_counts = result["trace_counts"]
+                print(
+                    f"  [{status}] {run}/{stem}  "
+                    f"differing_turns={result['diff_count']}  "
+                    f"first_diff={result['first_diff']}  "
+                    f"session(in={session_counts[0]}, out={session_counts[1]})  "
+                    f"trace(in={trace_counts[0]}, out={trace_counts[1]})"
+                )
+            elif status == "ok":
+                print(f"  [{status}] {run}/{stem}  differing_turns=0")
+            else:
+                print(f"  [{status}] {run}/{stem}  differing_turns=None")
 
     bad = [r for r in rows if r[4] != "ok"]
     if bad:
@@ -578,20 +768,37 @@ def main():
 
         with _csv_output(csv_target, args.csv, sources, ap) as f:
             w = csv.writer(f)
-            w.writerow([
+            header = [
                 "run", "trial", "status",
                 "session_assistants", "session_input", "session_output", "session_total",
                 "session_cache_read", "session_cache_write",
                 "trace_assistants", "trace_input", "trace_output",
                 "trace_end_input", "trace_end_output", "trace_end_total",
-            ])
+            ]
+            if args.per_turn:
+                header.extend([
+                    "per_turn_status", "per_turn_diff_count", "per_turn_first_diff",
+                    "per_turn_session_input", "per_turn_session_output",
+                    "per_turn_trace_input", "per_turn_trace_output",
+                ])
+            w.writerow(header)
             for run, stem, s, t, why in rows:
-                w.writerow([
+                row = [
                     run, stem, why,
                     *((s or {}).get(k) for k in ("assistants", "input", "output", "total", "cache_read", "cache_write")),
                     (t or {}).get("assistants"), (t or {}).get("input"), (t or {}).get("output"),
                     (t or {}).get("end_input"), (t or {}).get("end_output"), (t or {}).get("end_total"),
-                ])
+                ]
+                if args.per_turn:
+                    result = per_turn_results[(run, stem)]
+                    session_counts = result["session_counts"] or (None, None)
+                    trace_counts = result["trace_counts"] or (None, None)
+                    row.extend([
+                        result["status"], result["diff_count"], result["first_diff"],
+                        session_counts[0], session_counts[1],
+                        trace_counts[0], trace_counts[1],
+                    ])
+                w.writerow(row)
         print(f"\nCSV written: {args.csv}")
 
 
