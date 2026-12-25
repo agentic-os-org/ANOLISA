@@ -256,6 +256,19 @@ swe-runner run \
   --docker-pull-registry registry.example.com
 ```
 
+### Docker 镜像名称
+
+工作区接口会在启动 Docker 或重置 checkout 前校验镜像名称。全为空白的
+名称会抛出 `ValueError("Docker image name must not be empty")`。非空名称只要
+包含 Unicode 控制字符（类别 `Cc`）就会抛出 `ValueError`，包括名称开头或
+结尾的控制字符。例如 `"org/image:v1\n"` 会失败，而 `"  org/image:v1  "`
+会拉取规范化后的 `org/image:v1`。
+
+该校验覆盖 `pull_docker_image()`、`prepare_workspace_from_image()` 和
+`DockerManager`。如果调用方在构造对象后修改镜像名称，manager 会在
+`start()` 时再次校验。registry 和镜像代理规则仍记录在
+[`DOCKER_REFS.md`](DOCKER_REFS.md) 中。
+
 ### Prompt 资源目录
 
 `--use-skill` 和 `--per-case-prompt` 互斥。两者都通过用户指定目录匹配资源。
