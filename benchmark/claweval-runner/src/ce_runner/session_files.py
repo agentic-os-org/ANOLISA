@@ -15,6 +15,7 @@
 """Identify transcripts written during a single OpenClaw request."""
 
 import json
+import math
 import stat
 from pathlib import Path
 
@@ -29,7 +30,7 @@ def _transcripts(directory: Path) -> list[Path] | None:
         ]
     except FileNotFoundError:
         return []
-    except OSError as error:
+    except (OSError, ValueError) as error:
         from ._common import log
 
         log(f"  [ERROR] Cannot inspect sessions in {directory}: {error}")
@@ -38,8 +39,8 @@ def _transcripts(directory: Path) -> list[Path] | None:
 
 def _fingerprint(path: Path) -> tuple[int, ...] | None:
     try:
-        info = path.stat()
-    except OSError:
+        info = path.lstat()
+    except (OSError, ValueError):
         return None
     if not stat.S_ISREG(info.st_mode):
         return None
@@ -69,11 +70,100 @@ def read_session_id(path: Path) -> str:
     return ""
 
 
+def valid_session_id(session_id: object) -> bool:
+    """Reject IDs that cannot name a direct <sessionId>.jsonl transcript."""
+    return (
+        isinstance(session_id, str)
+        and bool(session_id)
+        and session_id == session_id.strip()
+        and session_id.isprintable()
+        and not any(char in session_id for char in "/\\:")
+        and not session_id.endswith(".trajectory")
+    )
+
+
+def _index_prefix(key: str) -> str:
+    parts = key.split(":")
+    return ":".join(parts[:3]) + ":" if len(parts) >= 3 else ""
+
+
+def _index_state(directory: Path) -> dict[str, tuple[int | float, object]]:
+    """Return usable sessions.json entries keyed by their index key."""
+    try:
+        with (directory / "sessions.json").open(encoding="utf-8") as stream:
+            index = json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(index, dict):
+        return {}
+    state = {}
+    for key, entry in index.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        ts = entry.get("updatedAt")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            continue
+        if isinstance(ts, float) and not math.isfinite(ts):
+            continue
+        if ts <= 0:
+            continue
+        if not _index_prefix(key):
+            continue
+        state[key] = (ts, entry.get("sessionId"))
+    return state
+
+
+def _index_entries(directory: Path) -> list[tuple[str, int | float, object]]:
+    return [
+        (_index_prefix(key), ts, sid)
+        for key, (ts, sid) in _index_state(directory).items()
+    ]
+
+
+def _indexed_session_id(
+    directory: Path,
+    before: dict[str, tuple[int | float, object]] | None = None,
+) -> str:
+    """Return the newest valid session ID from fresh sessions.json entries."""
+    entries = []
+    for key, (ts, sid) in _index_state(directory).items():
+        if before is not None and before.get(key) == (ts, sid):
+            continue
+        if not isinstance(sid, str) or not valid_session_id(sid):
+            continue
+        entries.append((_index_prefix(key), ts, sid))
+    if len({prefix for prefix, _, _ in entries}) != 1:
+        return ""
+    return max(entries, key=lambda item: item[1])[2]
+
+
+def _next_session_id(directory: Path, invalid_id: str) -> str:
+    """Return the newest valid session ID when sessions.json names an invalid one."""
+    if not isinstance(invalid_id, str):
+        return ""
+    entries = _index_entries(directory)
+    invalid = [
+        (ts, prefix)
+        for prefix, ts, sid in entries
+        if sid == invalid_id
+    ]
+    if not invalid:
+        return ""
+    prefix = max(invalid, key=lambda item: item[0])[1]
+    candidates = [
+        (ts, sid)
+        for entry_prefix, ts, sid in entries
+        if entry_prefix == prefix and isinstance(sid, str) and valid_session_id(sid)
+    ]
+    return max(candidates, default=(0, ""))[1]
+
+
 class SessionSnapshot:
     """Compare transcripts against the agent directory before a request."""
 
     def __init__(self, directory: Path):
         self.directory = directory
+        self._index_before = _index_state(directory)
         paths = _transcripts(directory)
         self._before = (
             {path: _fingerprint(path) for path in paths} if paths is not None else None
@@ -90,40 +180,101 @@ class SessionSnapshot:
             return None
         return state[0]
 
+    def _changed(self) -> list[tuple[Path, int, str]]:
+        changed = []
+        for path in _transcripts(self.directory) or []:
+            mtime = self._changed_mtime(path)
+            if mtime is not None:
+                changed.append((path, mtime, read_session_id(path)))
+        return changed
+
+    def _direct(self, session_id: str) -> Path | None:
+        if not valid_session_id(session_id):
+            return None
+        path = self.directory / f"{session_id}.jsonl"
+        if path.parent != self.directory or path.name != f"{session_id}.jsonl":
+            return None
+        return path
+
     def by_id(self, session_id: str) -> str:
         """Prefer the reported ID only if its transcript actually changed."""
-        path = self.directory / f"{session_id}.jsonl"
-        if (
-            not session_id
-            or path.parent != self.directory
-            or path.name.endswith(".trajectory.jsonl")
-        ):
-            return ""
-        return str(path) if self._changed_mtime(path) is not None else ""
+        path = self._direct(session_id)
+        if path is None:
+            session_id = _next_session_id(self.directory, session_id)
+            path = self._direct(session_id)
+            if path is None:
+                return ""
+        if self._changed_mtime(path) is not None:
+            recorded = read_session_id(path)
+            if not recorded or recorded == session_id:
+                return str(path)
+        matches = [
+            candidate
+            for candidate, _, recorded in self._changed()
+            if recorded and recorded == session_id
+        ]
+        return str(matches[0]) if len(matches) == 1 else ""
 
     def cli_fallback(
         self, expected: str, *, allow_generated: bool, first_turn: bool
     ) -> str:
         # OpenClaw can store the transcript under a custom sessionFile.
         # A newer sibling is not evidence for this request.
-        matches = []
-        fallback = []
-        for path in _transcripts(self.directory) or []:
-            if self._changed_mtime(path) is None:
-                continue
-            recorded = read_session_id(path)
-            if recorded and recorded == expected:
-                matches.append(path)
-            elif first_turn and (allow_generated or not recorded):
-                fallback.append(path)
-        candidates = matches or fallback
-        return str(candidates[0]) if len(candidates) == 1 else ""
+        direct = self._direct(expected)
+        if direct is None:
+            return ""
+        changed = self._changed()
+        matches = [
+            path
+            for path, _, recorded in changed
+            if recorded and recorded == expected
+        ]
+        if matches:
+            return str(matches[0]) if len(matches) == 1 else ""
+        if not first_turn:
+            return ""
+        if any(
+            path == direct and recorded and recorded != expected
+            for path, _, recorded in changed
+        ):
+            return ""
+        fallback = [
+            (path, recorded)
+            for path, _, recorded in changed
+            if allow_generated or not recorded
+        ]
+        if len({recorded for _, recorded in fallback if recorded}) > 1:
+            return ""
+        return str(fallback[0][0]) if len(fallback) == 1 else ""
 
     def latest(self) -> str:
         """Fall back to a changed transcript when the gateway assigns a new ID."""
-        candidates = (
+        expected = _indexed_session_id(self.directory, self._index_before)
+        if expected and not valid_session_id(expected):
+            return ""
+        changed = self._changed()
+        if expected:
+            if any(recorded and recorded != expected for _, _, recorded in changed):
+                return ""
+            matches = [
+                (mtime, str(path))
+                for path, mtime, recorded in changed
+                if recorded == expected
+            ]
+            if len(matches) > 1:
+                return ""
+            if matches:
+                return matches[0][1]
+        if len({recorded for _, _, recorded in changed if recorded}) > 1:
+            return ""
+        recorded = [
             (mtime, str(path))
-            for path in _transcripts(self.directory) or []
-            if (mtime := self._changed_mtime(path)) is not None
-        )
+            for path, mtime, session_id in changed
+            if session_id
+        ]
+        candidates = recorded or [
+            (mtime, str(path))
+            for path, mtime, session_id in changed
+            if not session_id
+        ]
         return max(candidates, default=(0, ""))[1]

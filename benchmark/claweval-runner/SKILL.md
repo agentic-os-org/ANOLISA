@@ -15,6 +15,29 @@ injection and offline trace replay.
 - `_native_mcp_status` still accepts the legacy full `ce-mock-<task_id>` /
   `ce-sb-<task_id>` names recorded in older traces.
 
+# ClawEval session transcript selection
+
+The runner matches a session ID to a transcript created or updated during
+the request. OpenClaw can store that transcript under a custom `sessionFile`
+or topic filename, so a changed transcript is also matched by its session
+header ID, not only by `<sessionId>.jsonl`.
+
+- A changed `<sessionId>.jsonl` is preferred when its header is absent or
+  matches the ID.
+- When `sessions.json` is readable, a direct filename whose header names
+  another session is rejected.
+- If `sessions.json` gains or updates an entry during the request for a
+  session whose transcript is missing or has a contradicting header, the
+  trial reports `session_file_missing` instead of falling back to the newest
+  changed file. An unchanged pre-request index entry is stale evidence and
+  does not hide a single new valid custom transcript. A single changed
+  headerless legacy transcript is still used when the indexed transcript is
+  missing or unchanged.
+- Without a usable fresh `sessions.json` entry, a single changed transcript
+  is used (matching header, legacy headerless, or gateway-generated ID).
+  Conflicting changed transcripts are not graded; the trial reports
+  `session_file_missing` and can be retried.
+
 # ClawEval report evidence
 
 Standalone report commands (`scripts/analyze.py` and

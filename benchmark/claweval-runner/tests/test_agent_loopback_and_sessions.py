@@ -278,7 +278,23 @@ def test_mixed_session_index_skips_unusable_entries(tmp_path, bad):
     assert agent._find_new_session_by_timestamp(snapshot, PREFIX, 0.5) == ""
 
 
-@pytest.mark.parametrize("bad_id", [None, {}, 123, [], "", " ", "bad\x00id"])
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        None,
+        {},
+        123,
+        [],
+        "",
+        " ",
+        "bad\x00id",
+        "../bad",
+        "sub/bad",
+        "bad.trajectory",
+        " good ",
+        "C:bad",
+    ],
+)
 def test_invalid_session_id_cannot_hide_updated_transcript(tmp_path, bad_id):
     snapshot = SessionSnapshot(tmp_path)
     _write(
@@ -396,3 +412,35 @@ assert result == str(root / "current.jsonl"), agent.last_agent_error()
         timeout=20,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_conflicting_changed_sessions_do_not_fall_back_to_latest(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(agent.time, "sleep", lambda _: None)
+    snapshot = SessionSnapshot(tmp_path)
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    first.write_text(
+        json.dumps({"type": "session", "version": 3, "id": "first"}) + "\n"
+    )
+    second.write_text(
+        json.dumps({"type": "session", "version": 3, "id": "second"}) + "\n"
+    )
+    os.utime(first, (1, 1))
+    os.utime(second, (2, 2))
+    assert agent._find_new_session_by_timestamp(snapshot, PREFIX, 0) == ""
+    assert snapshot.latest() == ""
+
+
+def test_custom_session_file_is_selected_by_header(tmp_path):
+    snapshot = SessionSnapshot(tmp_path)
+    custom = tmp_path / "custom.jsonl"
+    custom.write_text(
+        json.dumps({"type": "session", "version": 3, "id": "current"}) + "\n"
+    )
+    _write(
+        tmp_path / "sessions.json",
+        {PREFIX + "turn": {"sessionId": "current", "updatedAt": 42}},
+    )
+    assert agent._find_new_session_by_timestamp(snapshot, PREFIX, 0) == str(custom)
