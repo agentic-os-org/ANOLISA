@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -133,6 +134,26 @@ def _configure_stdio_utf8() -> None:
                 pass
 
 
+_CRAWL_TIME_LINE = re.compile(
+    r"^(?:>\s*)*(?:\*\*爬取时间\*\*:|爬取:)\s*(.*)$"
+)
+_TITLE_HEADING = re.compile(r"^#{1,6}\s")
+
+
+def _read_physical_header_line(handle) -> str | None:
+    """Read one physical line, discarding overlong remainders."""
+    line = handle.readline(4096)
+    if not line:
+        return None
+    text = line.rstrip("\r\n")
+    chunk = line
+    while not chunk.endswith("\n"):
+        chunk = handle.readline(4096)
+        if not chunk:
+            break
+    return text
+
+
 def get_crawl_time(filepath: Path) -> datetime | None:
     """从文件中提取爬取时间，并转换成 UTC。"""
     if _is_link_or_junction(filepath) or not filepath.is_file():
@@ -140,45 +161,47 @@ def get_crawl_time(filepath: Path) -> datetime | None:
     try:
         header_lines: list[str] = []
         with filepath.open("r", encoding="utf-8") as handle:
-            for line_index in range(10):
-                line = handle.readline(4096)
-                if not line:
+            first = _read_physical_header_line(handle)
+            if first is None:
+                return None
+            first = first.lstrip("\ufeff")
+            skipping_title = bool(_TITLE_HEADING.match(first))
+            title_separator_seen = False
+            if not skipping_title:
+                header_lines.append(first)
+            while len(header_lines) < 10:
+                text = _read_physical_header_line(handle)
+                if text is None:
                     break
-                header_lines.append(line.rstrip("\r\n"))
-                # Discard any remainder of an overlong line so the next
-                # iteration starts on the next physical line without
-                # buffering arbitrarily large lines in memory.
-                if line_index < 9:
-                    chunk = line
-                    while not chunk.endswith("\n"):
-                        chunk = handle.readline(4096)
-                        if not chunk:
-                            break
-        if header_lines:
-            header_lines[0] = header_lines[0].lstrip("\ufeff")
+                if skipping_title:
+                    if not text.strip():
+                        title_separator_seen = True
+                    elif not title_separator_seen:
+                        continue
+                    else:
+                        skipping_title = False
+                        header_lines.append(text)
+                    continue
+                header_lines.append(text)
         for line in header_lines:
-            if '**爬取时间**:' in line or '爬取:' in line:
-                if '**爬取时间**:' in line:
-                    parts = line.split('**爬取时间**:')
-                else:
-                    parts = line.split('爬取:')
-                
-                if len(parts) >= 2:
-                    time_str = parts[1].strip().split('|')[0].strip()
-                    try:
-                        crawl_time = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
-                    except ValueError:
-                        iso_str = (
-                            time_str[:-1] + "+00:00"
-                            if time_str.endswith(("Z", "z"))
-                            else time_str
-                        )
-                        try:
-                            crawl_time = datetime.fromisoformat(iso_str)
-                        except ValueError:
-                            continue
-                    # Naive legacy timestamps are local; ISO offsets identify exact instants.
-                    return crawl_time.astimezone(timezone.utc)
+            match = _CRAWL_TIME_LINE.match(line)
+            if not match:
+                continue
+            time_str = match.group(1).strip().split('|')[0].strip()
+            try:
+                crawl_time = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                iso_str = (
+                    time_str[:-1] + "+00:00"
+                    if time_str.endswith(("Z", "z"))
+                    else time_str
+                )
+                try:
+                    crawl_time = datetime.fromisoformat(iso_str)
+                except ValueError:
+                    continue
+            # Naive legacy timestamps are local; ISO offsets identify exact instants.
+            return crawl_time.astimezone(timezone.utc)
         return None
     except Exception:
         return None
