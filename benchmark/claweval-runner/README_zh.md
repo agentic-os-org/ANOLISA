@@ -69,9 +69,12 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 `tools.profile` 恢复为 `"coding"`），在删除目录前校验 `claweval-*` 智能体目录 ID，
 批量清理时会保留已有的目录链接，并保留包含或用于访问未归档会话记录的智能体目录及其链接。`ce-runner` 在每个任务前也会针对当前生效的
 `openclaw.json` 路径运行此脚本；如果脚本因其他原因失败，日志会给出警告，任务会
-在未应用 ClawEval 默认设置的情况下继续。设置 `OPENCLAW_CONFIG` 时，`ce-runner run`
-（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、按 UTF-8
-读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
+在未应用 ClawEval 默认设置的情况下继续。`ce_runner.infra` 与
+`ce_runner.skill_generator` 解析运行时 OpenClaw 配置及状态目录时，会在探测网关或写入前
+拒绝空白显式路径、Unicode 控制字符、目录或非目录父路径目标，以及主目录为空白/不可用时的
+`~` 或默认路径回退，同时保留字面空格并将 `./~/...` 锚定在当前目录。设置 `OPENCLAW_CONFIG`
+时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
+按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
@@ -793,7 +796,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
-| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |

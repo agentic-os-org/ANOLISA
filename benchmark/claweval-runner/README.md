@@ -77,10 +77,15 @@ and retains the agent directory and any directory links needed to reach an
 unarchived session transcript.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
-task continues without the ClawEval defaults. When `OPENCLAW_CONFIG` is set,
-both `ce-runner run` (including multimodal gateway requests) and
-`ce-runner batch` expand `~`, trim whitespace, read the file as UTF-8, and fall
-back to `~/.openclaw/openclaw.json` when the variable is blank.
+task continues without the ClawEval defaults. When resolving runtime OpenClaw
+config or state directories in `ce_runner.infra` and `ce_runner.skill_generator`,
+explicit blank paths, Unicode control characters, directory or non-directory-ancestor
+targets, and `~` / default-home fallback under a blank or unavailable home
+directory are rejected before gateway probes or writes, while literal spaces and
+`./~/...` paths (anchored to the current directory) are preserved. When
+`OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
+requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
+UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
@@ -952,7 +957,7 @@ and preserves its metadata/grouping/order.
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths, rejects blank/directory/malformed `--config`, and validates `--trace-dir`/`--output-dir` before scanning or writing) |
-| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG` before task loading or gateway checks, rejecting blank, control-character, directory, non-directory-ancestor, or unavailable-home `~` paths while preserving literal spaces and `./~/...`) |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |

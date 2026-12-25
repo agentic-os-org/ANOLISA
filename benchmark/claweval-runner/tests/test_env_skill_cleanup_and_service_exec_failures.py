@@ -424,6 +424,97 @@ class TestSkillGeneratorFailures:
         assert not broken_mcporter.is_symlink()
         assert ext_tools.read_text(encoding="utf-8") == "keep"
 
+    def test_skill_generator_and_infra_guard_home_tilde_and_control_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ce_runner import infra, skill_generator
+
+        fake_home, work_dir = tmp_path / "fake_home", tmp_path / "work"
+        (fake_home / "mcporter").mkdir(parents=True)
+        (work_dir / "~" / "mcporter").mkdir(parents=True)
+        home_marker = fake_home / "mcporter" / "claw-eval-t001.json"
+        local_marker = work_dir / "~" / "mcporter" / "claw-eval-t001.json"
+        home_marker.write_text("keep-home", encoding="utf-8")
+        local_marker.write_text("remove-local", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
+        monkeypatch.chdir(work_dir)
+
+        assert skill_generator.resolve_openclaw_dir(openclaw_dir="./~/state") == work_dir / "~" / "state"
+        assert infra._resolve_config_path("./~/openclaw.json") == str(work_dir / "~" / "openclaw.json")
+        monkeypatch.setattr(skill_generator, "_MCPORTER_DIR", "./~/mcporter")
+        monkeypatch.setattr(skill_generator, "_OPENCLAW_DIR", str(work_dir / "state"))
+        skill_generator.cleanup_task_skill("T001")
+        assert home_marker.read_text(encoding="utf-8") == "keep-home" and not local_marker.exists()
+
+        # Anchored ./~/openclaw.json in restart_gateway updates cwd copy, never $HOME.
+        home_cfg, local_cfg = fake_home / "openclaw.json", work_dir / "~" / "openclaw.json"
+        home_cfg.write_text('{"gateway":{"port":18789}}', encoding="utf-8")
+        local_cfg.write_text('{"gateway":{"port":18789}}', encoding="utf-8")
+        with (
+            patch.object(infra, "_gateway_env", return_value={}),
+            patch.object(infra, "_check_user_bus"),
+            patch.object(infra.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+            patch.object(infra.httpx, "get", return_value=SimpleNamespace(status_code=200)),
+            patch.object(infra.time, "sleep"),
+        ):
+            assert infra.restart_gateway("./~/openclaw.json", 18789) is True
+        assert json.loads(home_cfg.read_text(encoding="utf-8")) == {"gateway": {"port": 18789}}
+        assert json.loads(local_cfg.read_text(encoding="utf-8"))["gateway"]["mode"] == "local"
+
+        for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+            monkeypatch.setenv(key, "   ")
+        spec = importlib.util.spec_from_file_location("ce_sg_no_home", REPO_ROOT / "src/ce_runner/skill_generator.py")
+        assert spec and spec.loader
+        no_home_sg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(no_home_sg)
+        assert no_home_sg._DEFAULT_OPENCLAW_DIR is None
+        monkeypatch.setattr(skill_generator, "_OPENCLAW_DIR", skill_generator._DEFAULT_OPENCLAW_DIR)
+        for fn in (
+            skill_generator.resolve_openclaw_dir,
+            lambda: skill_generator.resolve_openclaw_dir(openclaw_dir="~/state"),
+            infra._resolve_config_path,
+            lambda: infra._resolve_config_path("~/openclaw.json"),
+        ):
+            with pytest.raises(ValueError, match="home directory is unavailable or blank"):
+                fn()
+
+        spaced_cfg = tmp_path / "iso state " / "openclaw.json"
+        monkeypatch.setenv("OPENCLAW_CONFIG", str(spaced_cfg))
+        assert infra._resolve_config_path() == str(spaced_cfg)
+        assert skill_generator.resolve_openclaw_dir() == spaced_cfg.parent
+        with pytest.raises(ValueError, match="must not be empty"):
+            infra._resolve_config_path("   ")
+        for bad in ("bad\x00.json", "bad\n.json", "bad\x85.json"):
+            with pytest.raises(ValueError, match="control characters"):
+                infra._resolve_config_path(bad)
+            with pytest.raises(ValueError, match="control characters"):
+                skill_generator.resolve_openclaw_dir(openclaw_dir=bad)
+
+    def test_gateway_checks_and_restart_reject_invalid_paths_before_side_effects(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ce_runner import infra
+
+        blocker, cfg_dir = tmp_path / "not_a_dir", tmp_path / "cfg_dir"
+        blocker.write_text("x", encoding="utf-8")
+        cfg_dir.mkdir()
+        for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+            monkeypatch.setenv(key, "")
+        with (
+            patch.object(infra.httpx, "get") as mock_get,
+            patch.object(infra, "_gateway_env", return_value={}),
+            patch.object(infra, "_check_user_bus") as mock_bus,
+            patch.object(infra, "atomic_write_config") as mock_write,
+            patch.object(infra.subprocess, "run") as mock_run,
+        ):
+            for bad in ("   ", "~/openclaw.json", "bad\x85.json", str(cfg_dir), f"{blocker}/", str(blocker / "openclaw.json")):
+                assert infra.check_gateway(bad) == 0
+                with pytest.raises(ValueError):
+                    infra.restart_gateway(bad, 18789)
+            assert not (mock_get.called or mock_bus.called or mock_write.called or mock_run.called)
+
 
 class TestServiceExecFailures:
     @pytest.mark.parametrize("argv", [["_service_exec.py", ""], ["_service_exec.py", "   "], ["_service_exec.py", "a\x00b"]])

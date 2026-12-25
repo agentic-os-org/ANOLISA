@@ -32,7 +32,12 @@ from ._common import (OPENCLAW_CONFIG, RESET_PATHS, _PYTHON,
                        atomic_write_config, load_config_for_update, load_task_yaml, log)
 from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
-from .skill_generator import cleanup_task_skill
+from .skill_generator import (
+    _expand_openclaw_path,
+    _has_available_home,
+    _validate_config_target,
+    cleanup_task_skill,
+)
 from .tool_injector import (
     ToolInjector,
     _contains_retained_path,
@@ -60,16 +65,22 @@ def _resolve_config_path(
     4. ``OPENCLAW_CONFIG`` environment variable
     5. Default ``~/.openclaw/openclaw.json``
     """
-    if config_path:
-        return os.path.expanduser(os.fspath(config_path))
+    if config_path is not None:
+        return str(_expand_openclaw_path(config_path, label="config_path"))
     ctx_config = getattr(context, "config_path", None) if context is not None else None
-    if ctx_config:
-        return os.path.expanduser(os.fspath(ctx_config))
+    if ctx_config is not None:
+        return str(_expand_openclaw_path(ctx_config, label="context.config_path"))
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return os.path.expanduser(env_config)
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        return str(_expand_openclaw_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG"))
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None and raw_env.strip():
+        return str(_expand_openclaw_path(raw_env, label="OPENCLAW_CONFIG"))
+    if not _has_available_home():
+        raise ValueError(
+            "Cannot resolve default openclaw config path: home directory is unavailable or blank"
+        )
     return str(Path.home() / ".openclaw" / "openclaw.json")
 
 
@@ -163,7 +174,9 @@ def _gateway_settings(config: object) -> dict[str, Any]:
 
 def check_gateway(config_path: str) -> int:
     try:
-        with open(config_path, encoding="utf-8") as f:
+        resolved = _expand_openclaw_path(config_path, label="config_path")
+        _validate_config_target(resolved, config_path)
+        with open(resolved, encoding="utf-8") as f:
             gateway = _gateway_settings(json.load(f))
         if "port" not in gateway:
             raise ValueError("missing gateway.port")
@@ -195,7 +208,9 @@ def stop_gateway():
 def restart_gateway(config_path: str, gateway_port: int):
     """Restart openclaw gateway to pick up new config."""
     _validate_gateway_port(gateway_port, "gateway_port")
-    config_path_str = os.path.expanduser(os.fspath(config_path))
+    resolved_config = _expand_openclaw_path(config_path, label="config_path")
+    _validate_config_target(resolved_config, config_path)
+    config_path_str = str(resolved_config)
     if not os.path.dirname(config_path_str):
         config_path_str = os.path.abspath(config_path_str)
     with open(config_path_str, encoding="utf-8") as f:
