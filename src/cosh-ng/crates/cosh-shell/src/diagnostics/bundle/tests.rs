@@ -118,6 +118,55 @@ fn truncated_sources_keep_the_recent_tail() {
     cleanup(&directory);
 }
 
+library_tests! {
+    #[test]
+    fn truncation_does_not_leak_a_secret_whose_key_is_cut() {
+        let directory = test_directory("straddle");
+        fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+        let path = directory.join("evidence.log");
+        let mut content = vec![b'x'; 1021];
+        content.extend_from_slice(b"API_KEY_V2=supersecret-value\n");
+        let padding = MAX_SOURCE_BYTES as usize - (content.len() - 1021 - 3);
+        content.resize(content.len() + padding, b'y');
+        fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+        let (files, errors) =
+            collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let collected = files.into_iter().next().expect("collect large source");
+        assert!(collected.truncated);
+        assert!(!collected.content.contains("supersecret-value"));
+        cleanup(&directory);
+    }
+
+    #[test]
+    fn truncation_keeps_a_line_that_starts_at_the_cut() {
+        let directory = test_directory("aligned");
+        fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("mkdir failed: {error}"));
+        let path = directory.join("evidence.log");
+        let mut content = b"older line\nkeep-me ".to_vec();
+        content.resize(11 + MAX_SOURCE_BYTES as usize - 1, b'z');
+        content.push(b'\n');
+        fs::write(&path, content).unwrap_or_else(|error| panic!("write failed: {error}"));
+
+        let (files, errors) =
+            collect_named_files(Some(directory.clone()), Duration::from_secs(3600), |_| true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let collected = files.into_iter().next().expect("collect large source");
+        assert!(collected.truncated);
+        assert!(collected.content.starts_with("keep-me "));
+        cleanup(&directory);
+    }
+
+    #[test]
+    fn tail_read_ignores_bytes_appended_after_the_length_snapshot() {
+        let mut source = std::io::Cursor::new(b"API_KEY_V2=supersecret-value\nappended\n".to_vec());
+        let bytes = tail::read_tail(&mut source, 29, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|error| panic!("read failed: {error}"));
+        assert_eq!(bytes, b"API_KEY_V2=supersecret-value\n");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn writes_bundle_with_private_permissions_and_refuses_overwrite() {
