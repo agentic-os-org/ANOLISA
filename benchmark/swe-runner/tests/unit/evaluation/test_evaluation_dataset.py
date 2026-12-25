@@ -162,7 +162,7 @@ def test_plain_split_keeps_directory_run_identity(tmp_path: Path) -> None:
     source = _predictions(tmp_path)
     dataset = tmp_path / "tasks"
     dataset.mkdir()
-    (dataset / "test.parquet").touch()
+    _write_cases(dataset / "test.parquet", [{"instance_id": "case-1"}])
     args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
     with patch("swebench.run_evaluation") as backend:
         result = CliRunner().invoke(app, args)
