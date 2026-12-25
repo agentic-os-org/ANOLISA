@@ -63,6 +63,9 @@ number and run the script again. The same applies if one object contains the sam
 key twice, for example two top-level `agents` sections, because a rewrite would
 keep only the last one. Merge the entries or remove the one you do not need. The
 error does not name the key; many editors highlight duplicate JSON keys.
+When resolving `--config`, `OPENCLAW_CONFIG`, or the default `~/.openclaw/openclaw.json`,
+the script rejects blank explicit paths, NUL bytes, and leading `~` expansion when no
+non-blank home directory is available, while preserving literal spaces and `./~/...` paths.
 
 `ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
@@ -116,6 +119,7 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 ```
 
 When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
+`--config-dir` rejects blank values, NUL bytes, existing non-directory paths, and leading `~` paths when no non-blank home directory is available, while preserving literal spaces and `./~/...` paths.
 
 If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once

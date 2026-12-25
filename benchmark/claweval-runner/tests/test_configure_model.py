@@ -15,6 +15,7 @@
 """Regression tests for updating model configuration without discarding settings."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -226,3 +227,54 @@ def test_yaml_aliases_keep_role_updates_independent(
     assert saved["user_agent_model"] == (
         original | updates["user_agent_model"] if configure_user_agent else original
     )
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+def test_configure_model_rejects_unavailable_home_without_writing_cwd_or_root(
+    tmp_path: Path, blank_home: str
+) -> None:
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    env = os.environ.copy()
+    env.update({"HOME": blank_home, "USERPROFILE": blank_home, "HOMEPATH": blank_home, "HOMEDRIVE": ""})
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--config-dir", "~/claw-eval", "--api-key", "sk-test"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=workdir, timeout=30,
+    )
+    assert res.returncode == 1
+    assert "Cannot expand home directory" in res.stderr
+    assert "Traceback" not in res.stderr
+    assert list(workdir.iterdir()) == []
+
+
+def test_configure_model_rejects_nul_and_regular_file_config_dir_and_keeps_dot_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = load_configure_model()
+    for argv, expected in (
+        (["configure_model.py", "--config-dir", "bad\x00dir", "--api-key", "sk-test"], "NUL bytes"),
+        (["configure_model.py", "--config-dir", str(tmp_path / "not_a_dir.yaml")], "is not a directory"),
+    ):
+        (tmp_path / "not_a_dir.yaml").write_text("model: {}\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            module.main()
+        assert exc.value.code == 1
+        assert expected in capsys.readouterr().err
+
+    spaced = str(tmp_path / "dir ")
+    assert str(module._expand_path(spaced, label="--config-dir")) == spaced
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(
+        sys, "argv", ["configure_model.py", "--config-dir", "./~/claw-eval", "--api-key", "sk-local"]
+    )
+    module.main()
+    local_cfg = tmp_path / "~" / "claw-eval" / "config.yaml"
+    assert yaml.safe_load(local_cfg.read_text(encoding="utf-8"))["model"]["api_key"] == "sk-local"
+    assert not (fake_home / "claw-eval").exists()

@@ -141,24 +141,60 @@ def _clean_optional_str(value: str | None) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _expand_path(path: str | Path) -> Path:
-    raw = os.fspath(path)
+def _has_available_home(raw: str) -> bool:
+    """Return True if the home directory referenced by a leading '~' is available."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if os.name == "nt":
+        for key in ("USERPROFILE", "HOMEPATH"):
+            if key in os.environ:
+                return bool(os.environ[key].strip())
+        return is_current and bool(os.environ.get("HOME", "").strip())
+    if is_current and "HOME" in os.environ:
+        return bool(os.environ["HOME"].strip())
     try:
-        return Path(raw).expanduser()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:] if len(raw) > 1 else ""
+        import pwd
+
+        entry = (
+            pwd.getpwuid(os.getuid())
+            if is_current
+            else pwd.getpwnam(raw[1:].split("/", 1)[0])
+        )
+        return bool(entry.pw_dir.strip())
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def _expand_path(path: str | Path, *, label: str = "config path") -> Path:
+    raw = os.fsdecode(os.fspath(path))
+    if not raw.strip():
+        raise ConfigFileError(f"{label} must not be empty")
+    if "\x00" in raw:
+        raise ConfigFileError(f"{label} must not contain NUL bytes")
+    if not raw.startswith("~"):
+        candidate = Path(raw)
+        return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
+    if not _has_available_home(raw):
+        raise ConfigFileError(f"Cannot expand home directory in {label}: {raw!r}")
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        if os.name == "nt" and home_env.strip() and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
             return Path(home_env) / suffix if suffix else Path(home_env)
-        return Path(raw)
+        raise ConfigFileError(f"Cannot expand home directory in {label}: {raw!r}")
+    return Path(expanded)
 
 
 def _resolve_config_dir(config_dir: str | Path) -> Path:
     """Resolve a non-blank config directory before any file is read or written."""
-    raw = os.fspath(config_dir)
-    if not raw.strip():
-        raise ConfigFileError("--config-dir must not be empty")
-    return _expand_path(raw)
+    resolved = _expand_path(config_dir, label="--config-dir")
+    try:
+        if (resolved.exists() or resolved.is_symlink()) and not resolved.is_dir():
+            raise ConfigFileError(f"--config-dir is not a directory: {resolved}")
+    except OSError as exc:
+        raise ConfigFileError(f"Invalid --config-dir {resolved}: {exc}") from exc
+    return resolved
 
 
 def load_yaml(path: Path | str) -> dict:
