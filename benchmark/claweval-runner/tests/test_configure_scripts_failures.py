@@ -874,3 +874,30 @@ def test_configure_openclaw_preserves_literal_spaces_dot_tilde_and_rejects_blank
     module.main(["--config", "./~/openclaw.json"])
     assert json.loads(local_tilde.read_text(encoding="utf-8"))["agents"]["defaults"]["skipBootstrap"] is True
     assert json.loads(home_cfg.read_text(encoding="utf-8")) == {"gateway": {"port": 19001}}
+
+
+def test_configure_openclaw_write_recursion_keeps_file_and_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_script("configure_openclaw_write_recursion", CONFIGURE_OPENCLAW_SCRIPT)
+    config_path = tmp_path / "openclaw.json"
+    original = b'{"gateway": {"port": 19000}}\n'
+    config_path.write_bytes(original)
+    config_path.chmod(0o640)
+    mode = stat.S_IMODE(config_path.stat().st_mode)
+
+    def fail_dump(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(module.json, "dump", fail_dump)
+    with pytest.raises(SystemExit) as stopped:
+        module.main(["--config", str(config_path)])
+
+    assert stopped.value.code == 1
+    captured = capsys.readouterr()
+    assert "failed to write" in captured.err
+    assert "nested too deeply to serialize" in captured.err
+    assert "Traceback" not in captured.err
+    assert config_path.read_bytes() == original
+    assert stat.S_IMODE(config_path.stat().st_mode) == mode
+    assert [p.name for p in tmp_path.iterdir()] == ["openclaw.json"]

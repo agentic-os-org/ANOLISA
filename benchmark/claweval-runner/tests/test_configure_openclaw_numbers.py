@@ -222,3 +222,58 @@ def test_runner_logs_when_defaults_are_not_applied(
         assert "defaults were not applied" in messages[0]
         assert "without changing its value" in messages[0]
         assert SECRET not in messages[0]
+
+
+DEEP_JSON = ('{"nested":' + "[" * 10000 + "]" * 10000 + "}").encode("utf-8")
+
+
+def _fail_load(*args: object, **kwargs: object) -> None:
+    raise RecursionError("maximum recursion depth exceeded")
+
+
+def test_deep_json_default_path_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: ModuleType,
+) -> None:
+    home = tmp_path / "home"
+    config_path = home / ".openclaw" / "openclaw.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes(DEEP_JSON)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
+    monkeypatch.setattr(module, "OPENCLAW_CONFIG", module._DEFAULT_OPENCLAW_CONFIG)
+    monkeypatch.setattr(module.json, "load", _fail_load)
+
+    with pytest.raises(SystemExit) as stopped:
+        module.main([])
+
+    assert stopped.value.code == 1
+    captured = capsys.readouterr()
+    assert "failed to load" in captured.err
+    assert "nested too deeply to rewrite" in captured.err
+    assert "Traceback" not in captured.err
+    assert config_path.read_bytes() == DEEP_JSON
+
+
+def test_deep_json_monkeypatched_global_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: ModuleType,
+) -> None:
+    config_path = tmp_path / "openclaw.json"
+    config_path.write_bytes(DEEP_JSON)
+    monkeypatch.setattr(module, "OPENCLAW_CONFIG", str(config_path))
+    monkeypatch.setattr(module.json, "load", _fail_load)
+
+    with pytest.raises(SystemExit) as stopped:
+        module.main([])
+
+    assert stopped.value.code == 1
+    captured = capsys.readouterr()
+    assert "failed to load" in captured.err
+    assert "nested too deeply to rewrite" in captured.err
+    assert config_path.read_bytes() == DEEP_JSON
