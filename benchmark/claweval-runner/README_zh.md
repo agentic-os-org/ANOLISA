@@ -509,6 +509,9 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
+`--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...` 锚定到当前目录，保留字面空格和
+POSIX 尾随 `\`，并拒绝空白值、控制字符、目录、非目录父路径及非 JSON 对象的 `--env-snapshot`）。
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
 重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
 
