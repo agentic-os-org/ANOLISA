@@ -876,7 +876,12 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
 不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空
 时展开开头 `~`（保留字面空格与 `./~/...`），并在探测前拒绝空白、控制字符、
-目录、尾随路径分隔符或非目录父路径（状态码 2）。在 `scripts/check_judge_multimodal.py`
+目录、尾随路径分隔符或非目录父路径（状态码 2）。当 YAML 配置包含
+`user_agent_model` 段时，`scripts/check_api_key.py` 还会探测解析后的模拟器目标：
+该段中缺失或空白的 `api_key`、`base_url`、`model_id` 字段会回退到 YAML `judge`
+段的对应字段。该预检回退只读取 YAML `judge` 字段，不解析 runner 同样支持的
+`JUDGE_*` 环境变量回退。配置中没有 `user_agent_model` 段时保持原有行为，
+不会新增模拟器探测。在 `scripts/check_judge_multimodal.py`
 中，显式传入的 `--config`、`--model`、`--base-url` 和 `--api-key` 拒绝空白值并
 以状态码 1 退出，不再静默回退到配置文件、`JUDGE_*` 环境变量或默认 Base URL，
 且 `--config` 会在读取配置或探测前执行相同的主目录可用性、控制字符和文件目标校验。
