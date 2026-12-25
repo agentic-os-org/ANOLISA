@@ -125,7 +125,7 @@ impl<T, R> AgentSightClient<T, R> {
             .unwrap_or(DEFAULT_AGENTSIGHT_ROUTE)
     }
 
-    fn decode_target(&self, target: &TargetRef) -> Result<Uuid, AgentSightClientError> {
+    pub(super) fn decode_target(&self, target: &TargetRef) -> Result<Uuid, AgentSightClientError> {
         if target.route != self.route() || target.cleanup.len() > 4096 {
             return Err(rejected("AGENTSIGHT_INVALID_TARGET_REFERENCE"));
         }

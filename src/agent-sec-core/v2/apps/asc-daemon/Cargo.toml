@@ -54,7 +54,7 @@ asc-persistence-sqlite.workspace = true
 asc-security-events.workspace = true
 thiserror.workspace = true
 nix.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["time"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -13,6 +13,61 @@ use crate::PeerCredentials;
 
 mod correlation;
 
+/// Read-only diagnostic request in the daemon's local PID and time view.
+pub struct ViolationQuery {
+    /// Live process to look up. The socket directory controls access.
+    pub pid: u32,
+    /// Fixed occurrence window in kernel monotonic nanoseconds.
+    pub window: std::ops::RangeInclusive<u64>,
+}
+
+impl ViolationQuery {
+    /// Maximum summaries disclosed per response, newest first.
+    pub const LIMIT: usize = 3;
+
+    /// Accept a PID and an optional complete interval. Explicit nulls cannot
+    /// silently broaden a lookup to the default five-second interval.
+    #[must_use]
+    pub fn parse(request: &[u8], now_ns: u64) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            method: String,
+            pid: u32,
+            #[serde(default, deserialize_with = "timestamp")]
+            start_ns: Option<u64>,
+            #[serde(default, deserialize_with = "timestamp")]
+            end_ns: Option<u64>,
+        }
+
+        fn timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+            u64::deserialize(d).map(Some)
+        }
+
+        // Serde also accepts positional arrays for structs. Require the named
+        // object here and let the derived visitor reject duplicate fields.
+        if request.len() > 512 || !request.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        let frame: Frame = serde_json::from_slice(request).ok()?;
+        if frame.method != "violations.query" || !(1..=i32::MAX as u32).contains(&frame.pid) {
+            return None;
+        }
+        let (start, end) = match (frame.start_ns, frame.end_ns) {
+            (Some(start), Some(end)) => (start, end),
+            (None, None) => (now_ns.saturating_sub(5_000_000_000).max(1), now_ns),
+            _ => return None,
+        };
+        if start == 0 || start > end || end > now_ns || now_ns - end > 10_000_000_000 {
+            return None;
+        }
+        Some(Self {
+            pid: frame.pid,
+            window: start..=end,
+        })
+    }
+}
+
 /// V1 sentinel for a missing run, requiring session-level security correlation.
 pub const ZERO_RUN_ID: &str = "00000000-0000-0000-0000-000000000000";
 

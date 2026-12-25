@@ -22,7 +22,10 @@ use crate::{
 };
 
 mod cgroup;
+mod enforcer;
+pub(crate) mod violations;
 pub use cgroup::{CGROUP_ROUTE, CgroupClient, CgroupRegistration, DEFAULT_ENFORCER_SOCKET};
+pub use violations::{FileDenial, ProcessFileQuery};
 mod reconciliation;
 pub use reconciliation::{
     AGENTSIGHT_PREPARED_APPLY_FORMAT, AgentSightClientFactory, DEFAULT_AGENTSIGHT_ROUTE,
@@ -100,10 +103,27 @@ impl AgentSightClient<UreqAgentSightTransport, ProcProcessIdentityResolver> {
         base_url: &str,
         token_file: impl AsRef<Path>,
     ) -> Result<Self, AgentSightClientConfigError> {
-        let transport = UreqAgentSightTransport::from_token_file(base_url, token_file)?;
+        Ok(Self::with_http_transport(
+            UreqAgentSightTransport::from_token_file(base_url, token_file)?,
+        ))
+    }
+
+    /// Creates a local diagnostics client. Its HTTP transport permits only
+    /// the violations GET and never reads or sends the dashboard credential.
+    ///
+    /// # Errors
+    /// Returns an error unless the API root uses HTTP on literal loopback.
+    pub fn new_local_diagnostics(base_url: &str) -> Result<Self, AgentSightClientConfigError> {
+        Ok(Self::with_http_transport(
+            UreqAgentSightTransport::local_diagnostics(base_url)?,
+        ))
+    }
+
+    fn with_http_transport(transport: UreqAgentSightTransport) -> Self {
+        let endpoint = transport.endpoint().to_owned();
         let mut client = Self::with_dependencies(transport, ProcProcessIdentityResolver);
-        client.endpoint = Some(crate::transport::normalize_base_url(base_url)?);
-        Ok(client)
+        client.endpoint = Some(endpoint);
+        client
     }
 }
 
@@ -334,7 +354,7 @@ fn valid_file_protection(policy: &FileProtectionPolicy) -> bool {
         })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct EnforcementBinding {
     request: ApplyBindingRequest,
     state: EnforcementState,

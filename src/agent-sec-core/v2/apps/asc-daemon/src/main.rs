@@ -1,4 +1,5 @@
 mod agent_types;
+mod file_diagnostic;
 mod runtime_path;
 mod skill_sec;
 
@@ -431,6 +432,11 @@ async fn run(
     )
     .await;
     let receipt_task = tokio::spawn(reap_shell_receipts(authorization, shutdown.clone()));
+    let diagnostic = if admitted && file_backend == asc_daemon::FilePolicyBackend::AgentSight {
+        file_diagnostic::start(repository, &cli.bootstrap.socket_path, shutdown.clone())
+    } else {
+        None
+    };
     let result = if admitted {
         report_startup("transport", startup_started);
         Some(
@@ -449,6 +455,9 @@ async fn run(
         None
     };
     shutdown.request();
+    if let Some(task) = diagnostic {
+        let _ = task.await;
+    }
     signal_task.abort();
     health_task.abort();
     // Cancellation plus terminal join, concurrent with the worker drains
