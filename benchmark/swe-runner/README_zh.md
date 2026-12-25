@@ -285,6 +285,10 @@ swe-runner run \
 - `openclaw` 会把 skill 文本合并到每个实例工作区的 `AGENTS.md`。
 - `cosh` 会在 prompt 中加入使用该 skill 的指令。
 - 如果文件不存在，runner 会跳过 skill 注入并继续运行。
+- prompt/skill 加载接口与 `CoshAdapter` 会在启动 Docker 容器前校验 `skills_dir`、
+  `prompts_dir`、`cosh_path` 与 `instance_id`：拒绝空白或含控制字符（含 Unicode `Cc`）
+  的值、非目录资源根/祖先路径、主目录不可用的 `~` 路径及逃逸出目录的符号链接；
+  `./~/...` 保持锚定到当前工作目录，合法路径中的字面空格原样保留。
 
 #### Per-case prompt
 

@@ -16,10 +16,12 @@
 
 import contextlib
 import logging
+import os
 import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from swe_runner.agents import (
@@ -31,8 +33,10 @@ from swe_runner.agents import (
     register_agent,
 )
 from swe_runner.common.commands import CommandResult, run_command
+from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
 from swe_runner.run.io.artifacts import RunArtifacts
+from swe_runner.run.prompting.prompt_resources import validate_instance_id, validate_prompt_resources
 from swe_runner.run.prompting.prompts import build_prompt
 from swe_runner.run.workspace.docker import DockerManager
 from swe_runner.run.workspace.docker_refs import get_docker_image_name
@@ -45,6 +49,21 @@ STEP_LIMIT_EXIT_CODE = 53
 
 DEFAULT_MIN_CONTAINER_SLEEP_SECONDS = 7200
 CONTAINER_SLEEP_HEADROOM_SECONDS = 600
+
+
+def _resolve_cosh_executable(cosh_path: str | Path) -> str:
+    """Validate *cosh_path* and expand a leading ``~`` without trimming literal spaces."""
+    if not isinstance(cosh_path, (str, os.PathLike)):
+        raise ValueError(f"cosh_path must be a path string or Path, got {type(cosh_path).__name__}")
+    raw = os.fspath(cosh_path)
+    if not isinstance(raw, str) or not raw.strip() or any(unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ValueError(f"cosh_path must be a non-empty path without control characters: {raw!r}")
+    if raw.startswith("~"):
+        return str(expand_home_path(raw))
+    path = Path(raw)
+    if str(path).startswith("~"):
+        return str(Path.cwd() / path)
+    return raw
 
 
 def _cosh_container_timeout(agent_timeout: int) -> str:
@@ -67,14 +86,22 @@ def _format_nonzero_exit_error(result: CommandResult) -> str:
 class CoshAdapter(AgentAdapter):
     """Adapter for the cosh CLI tool."""
 
-    def __init__(self, cosh_path: str = "cosh") -> None:
-        self._cosh_path = cosh_path
+    def __init__(self, cosh_path: str | Path = "cosh") -> None:
+        self._cosh_path = _resolve_cosh_executable(cosh_path)
 
     @property
     def name(self) -> str:
         return "cosh"
 
     def prepare(self, instance: SWEInstance, settings: Settings) -> PreparedAgentRun:
+        validate_instance_id(instance.instance_id)
+        validate_prompt_resources(
+            instance.instance_id,
+            use_skill=settings.agent.use_skill,
+            skills_dir=settings.agent.skills_dir,
+            use_per_case_prompt=settings.agent.per_case_prompt,
+            prompts_dir=settings.agent.prompts_dir,
+        )
         image_name = get_docker_image_name(instance)
         docker = DockerManager(
             image_name,

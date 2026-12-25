@@ -19,10 +19,15 @@ from __future__ import annotations
 import logging
 import re
 import shlex
+import unicodedata
 from pathlib import Path, PurePosixPath
 
 from swe_runner.common.models import SWEInstance
-from swe_runner.run.prompting.prompt_resources import builtin_skill_available, load_custom_prompt
+from swe_runner.run.prompting.prompt_resources import (
+    builtin_skill_available,
+    load_custom_prompt,
+    validate_prompt_resources,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +53,7 @@ def _validate_prompt_inputs(
         not raw_work_dir
         or not raw_work_dir.strip()
         or raw_work_dir != raw_work_dir.strip()
-        or any(ord(ch) < 32 or ch in ("`", "'", '"') for ch in raw_work_dir)
+        or any(unicodedata.category(ch) == "Cc" or ch in ("`", "'", '"') for ch in raw_work_dir)
         or not (work_dir.is_absolute() or PurePosixPath(work_dir.as_posix()).is_absolute())
     ):
         raise ValueError(f"work_dir must be a clean absolute path: {work_dir!r}")
@@ -61,9 +66,9 @@ def build_prompt(
     *,
     agent_name: str = "cosh",
     use_skill: bool = False,
-    skills_dir: Path | None = None,
+    skills_dir: str | Path | None = None,
     use_per_case_prompt: bool = False,
-    prompts_dir: Path | None = None,
+    prompts_dir: str | Path | None = None,
 ) -> str:
     """Build a prompt for Docker-backed agents with problem context and instructions."""
     del agent_name
@@ -72,6 +77,13 @@ def build_prompt(
         container_name,
         use_skill=use_skill,
         use_per_case_prompt=use_per_case_prompt,
+    )
+    validate_prompt_resources(
+        instance.instance_id,
+        use_skill=use_skill,
+        skills_dir=skills_dir,
+        use_per_case_prompt=use_per_case_prompt,
+        prompts_dir=prompts_dir,
     )
 
     custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir) if use_per_case_prompt else None
