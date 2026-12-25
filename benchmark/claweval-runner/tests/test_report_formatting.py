@@ -99,6 +99,30 @@ def entrypoint(
     return module
 
 
+def test_score_boundaries_survive_table_and_csv(entrypoint: ModuleType) -> None:
+    probability = (1 / 8) ** 8
+    data = [
+        {
+            "task_id": "A",
+            "avg_score": 0.7499,
+            "avg_passed": False,
+            "trials": [{"task_score": 0.7499, "passed": False, "wall_time_s": 0.7499}],
+        },
+        {"task_id": "B", "pass_at_1": 1 / 8, "pass_hat_k": probability},
+        {"task_id": "C", "pass_at_1": 0.999, "pass_hat_k": 0.001},
+    ]
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    table = build(data)
+    assert "0.7499" in entrypoint.render_table(table)
+    a, b, c = csv.DictReader(entrypoint.render_csv(table).splitlines())
+    assert a["Task Score"] == a["Avg Score"] == "0.7499"
+    assert a["Passed"] == a["Overall"] == "N"
+    assert a["Wall Time(s)"] == "0.75"
+    assert float(b["PassHatK"]) == probability
+    assert c["Pass@1"] == "0.999"
+    assert c["PassHatK"] == "0.001"
+
+
 def test_task_only_archive_keeps_outcomes_in_summary(entrypoint: ModuleType) -> None:
     data = [
         {"task_id": "placeholder", "trials": []},

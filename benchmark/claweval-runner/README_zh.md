@@ -906,6 +906,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 两个汇总工具在写入输出前都会拒绝批次结果中重复的 JSON 字段。分析工具也会
 检查批次摘要。每个字段只保留一个值，避免后一个通过标记覆盖失败记录。
 
+两个工具生成表格和 CSV 时，如果四舍五入会把其他数值显示为 `0`、`0.75` 或 `1`，
+Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。例如，未达标的
+均分 `0.7499` 仍显示为 `0.7499`。耗时列沿用原有格式。
+
 如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
 `scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
