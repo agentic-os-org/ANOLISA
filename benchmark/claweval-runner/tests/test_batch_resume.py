@@ -406,10 +406,23 @@ def test_resume_rejects_duplicate_json_fields(
     assert source.read_text(encoding="utf-8") == payload
 
 
+@pytest.mark.parametrize("count", [0, 2, True, 1.0, "1", None])
+def test_resume_rejects_inconsistent_completed_runs(tmp_path, count):
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    payload = {
+        "schema_version": 1, "trials_per_task": 1, "completed_runs": count,
+        "entries": [_trial_entry("T001", 1)],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="completed_runs"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+
+
 def test_load_resume_state_deduplicates_keeping_latest_entry(tmp_path: Path) -> None:
     ckpt_payload = {
         "schema_version": 1,
         "trials_per_task": 1,
+        "completed_runs": 2,
         "entries": [
             _trial_entry("T001", 1, score=0.0, passed=False, error="first failed"),
             _trial_entry("T001", 1, score=0.92, passed=True, error=None),
@@ -764,6 +777,40 @@ def test_completed_session_survives_next_trial_cleanup(
             == entry["session_id"]
             == sessions[trial - 1]
         )
+
+
+def test_incomplete_checkpoint_cannot_replace_a_published_grade(tmp_path, monkeypatch, capsys):
+    tasks = tmp_path / "tasks"
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    ids = ("T001", "T002")
+    for tid in ids:
+        _make_task_dir(tasks, tid, tid)
+    batch_resume.write_batch_checkpoint(
+        trace, [_trial_entry(tid, 1, score=0.9, passed=True) for tid in ids],
+        task_meta={tid: {} for tid in ids}, trials_per_task=1, chunk_size=1, n_chunks=2,
+    )
+    checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
+    data = json.loads(checkpoint.read_bytes())
+    data["entries"].pop()
+    checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    saved = {p: p.read_bytes() for p in trace.glob("*.json")}
+    calls = []
+    _patch_batch_env(
+        monkeypatch, executed_calls=calls, setup_chunks=calls, gateway_calls=calls,
+        score_by_call={("T002", 1): {"task_score": 0.0, "passed": False}},
+    )
+    with pytest.raises(SystemExit) as exc:
+        batch_runner.run_batch(
+            _make_batch_args(tasks, resume_from=str(trace)),
+            lambda _: {"model": "m", "base_url": "u", "api_key": "k"},
+            lambda _: {"model_id": "m", "base_url": "u"},
+            lambda _: {}, run_task.discover_tasks,
+        )
+    assert exc.value.code == 1
+    assert "completed_runs" in capsys.readouterr().out
+    assert calls == []
+    assert {p: p.read_bytes() for p in trace.glob("*.json")} == saved
 
 
 def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(

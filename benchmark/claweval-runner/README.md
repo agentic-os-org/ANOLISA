@@ -479,6 +479,11 @@ You can switch simulators when only ordinary tasks or execution errors remain.
 Check older results manually before resuming. Grades without a recorded
 simulator stay unidentified after a retry, even alongside new grades.
 
+If the checkpoint contains `completed_runs`, it must match the number of
+entries before retry filtering or deduplication. On a mismatch, restore
+the original checkpoint before resuming to avoid repeating completed work.
+Older checkpoints without the count remain usable.
+
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for
