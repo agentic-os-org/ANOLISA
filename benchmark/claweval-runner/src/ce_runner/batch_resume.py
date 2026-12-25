@@ -336,6 +336,7 @@ def load_resume_state(
     retry_failed: bool = False,
     task_meta: Mapping[str, Mapping[str, Any]] | None = None,
     judge_model: str | None = None,
+    model_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -456,6 +457,11 @@ def load_resume_state(
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{checkpoint_path}: invalid user_agent_model")
                 entry["user_agent_model"] = model
+            if "model_id" in item:
+                model = item["model_id"]
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid model_id")
+                entry["model_id"] = model
             if "web_real_warned" in item:
                 entry["web_real_warned"] = item["web_real_warned"] is True
             raw_entries.append(entry)
@@ -533,6 +539,16 @@ def load_resume_state(
             raise ValueError(
                 f"Judge model mismatch for {key[0]} trial {key[1]}. "
                 "Restore the original judge model or start a new trace directory."
+            )
+        if (
+            model_id is not None
+            and "model_id" in entry
+            and not entry["trial"].get("error")
+            and entry["model_id"] != model_id
+        ):
+            raise ValueError(
+                f"Model mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original model or start a new trace directory."
             )
         # Only retained evidence needs to match. A task with no completed
         # trials, or only discarded errors, can start with a new definition.
@@ -721,6 +737,13 @@ def write_batch_checkpoint(
             **(
                 {"user_agent_model": item["user_agent_model"]}
                 if "user_agent_model" in item
+                else {}
+            ),
+            # Retained legacy grades have no known model. Never infer it
+            # from this run, even if another trial of the same task used it.
+            **(
+                {"model_id": item["model_id"]}
+                if "model_id" in item
                 else {}
             ),
             "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),

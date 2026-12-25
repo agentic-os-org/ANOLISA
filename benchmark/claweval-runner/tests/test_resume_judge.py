@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A resumed batch must not merge scores produced by different judges."""
+"""A resumed batch must not merge scores from different judges or agent models."""
 
 import json
 from collections.abc import Callable
@@ -77,6 +77,7 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Batch:
         key: str = "test-key",
         simulator: str = "",
         trials: int = 1,
+        agent_model: str = "agent",
     ) -> None:
         args = _make_batch_args(
             tasks,
@@ -92,7 +93,7 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Batch:
                 "base_url": "offline-judge",
             },
             get_model_config=lambda _: {
-                "model_id": "agent",
+                "model_id": agent_model,
                 "api_key": "k",
                 "base_url": "offline",
             },
@@ -339,3 +340,125 @@ def test_rewrite_preserves_unknown_simulator_per_trial(
     with pytest.raises(SystemExit):
         run("judge-a", simulator="sim-c", trials=2, resume=True)
     assert not gateway and work == [("C001", 2)]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("extend", [False, True])
+def test_changed_agent_model_stops_before_reusing_scores(
+    batch: Batch, retry: bool, extend: bool
+) -> None:
+    tasks, traces, work, gateway, _, run = batch
+    run("judge-a", agent_model="model-a")
+    assert outcomes(traces) == {"T001": 1.0}
+    if extend:
+        _make_task_dir(tasks, "T002", "T002")
+    before = {f: f.read_bytes() for f in traces.glob("*.json")}
+    work.clear()
+    gateway.clear()
+    try:
+        run("judge-a", agent_model="model-b", resume=True, retry=retry)
+    except SystemExit as error:
+        assert error.code == 1
+    else:
+        pytest.fail(
+            f"Retained a verdict from model-a under model-b: {outcomes(traces)}"
+        )
+    assert not gateway and not work
+    assert before == {f: f.read_bytes() for f in traces.glob("*.json")}
+
+
+def test_same_agent_model_after_key_rotation_only_runs_new_tasks(batch: Batch) -> None:
+    tasks, traces, work, _, _, run = batch
+    run("judge-a", agent_model="model-a")
+    _make_task_dir(tasks, "T002", "T002")
+    run("judge-a", agent_model="model-a", resume=True, key="rotated-test-key")
+    assert work == [("T001", 1), ("T002", 1)]
+    assert outcomes(traces) == {"T001": 1.0, "T002": 1.0}
+    checkpoint = (traces / "batch_checkpoint.json").read_text(encoding="utf-8")
+    saved = json.loads(checkpoint)
+    assert {row["model_id"] for row in saved["entries"]} == {"model-a"}
+    assert "test-key" not in checkpoint and "rotated-test-key" not in checkpoint
+
+
+def test_retry_without_retained_scores_can_switch_agent_models(batch: Batch) -> None:
+    _, traces, work, _, scores, run = batch
+    scores["T001", 1] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-a", agent_model="model-a")
+    scores.clear()
+    run("judge-a", agent_model="model-b", resume=True, retry=True)
+    assert work == [("T001", 1), ("T001", 1)]
+    assert outcomes(traces) == {"T001": 1.0}
+    saved = json.loads(
+        (traces / "batch_checkpoint.json").read_text(encoding="utf-8")
+    )
+    assert {row.get("model_id") for row in saved["entries"]} == {"model-b"}
+
+
+def test_retained_failing_grade_blocks_agent_model_change(batch: Batch) -> None:
+    _, traces, work, gateway, scores, run = batch
+    scores["T001", 1] = {"task_score": 0.2, "passed": False}
+    run("judge-a", agent_model="model-a")
+    before = {f: f.read_bytes() for f in traces.glob("*.json")}
+    work.clear()
+    gateway.clear()
+    with pytest.raises(SystemExit) as error:
+        run("judge-a", agent_model="model-b", resume=True)
+    assert error.value.code == 1
+    assert not gateway and not work
+    assert before == {f: f.read_bytes() for f in traces.glob("*.json")}
+
+
+@pytest.mark.parametrize("legacy_results", [False, True])
+def test_rewrite_preserves_unknown_model_per_trial(
+    batch: Batch, legacy_results: bool
+) -> None:
+    _, traces, work, gateway, scores, run = batch
+    scores["T001", 2] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-a", agent_model="model-a", trials=2)
+    path = traces / "batch_checkpoint.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if legacy_results:
+        path.unlink()
+    else:
+        for row in saved["entries"]:
+            row.pop("model_id", None)
+        path.write_text(json.dumps(saved), encoding="utf-8")
+    scores.clear()
+    work.clear()
+    run("judge-a", agent_model="model-b", trials=2, resume=True, retry=True)
+    assert work == [("T001", 2)]
+
+    rewritten = json.loads(path.read_text(encoding="utf-8"))
+    rows = {
+        row["trial"]["trial"]: row
+        for row in rewritten["entries"]
+        if row["task_id"] == "T001"
+    }
+    assert "model_id" not in rows[1]
+    assert rows[2]["model_id"] == "model-b"
+    run("judge-a", agent_model="model-b", trials=2, resume=True)
+    assert json.loads(path.read_bytes())["entries"] == rewritten["entries"]
+    gateway.clear()
+    with pytest.raises(SystemExit):
+        run("judge-a", agent_model="model-c", trials=2, resume=True)
+    assert not gateway and work == [("T001", 2)]
+
+
+@pytest.mark.parametrize("invalid", [None, 7, " "])
+def test_invalid_saved_model_id_preserves_the_checkpoint(
+    batch: Batch, invalid: Any
+) -> None:
+    _, traces, work, gateway, _, run = batch
+    run("judge-a", agent_model="model-a")
+    path = traces / "batch_checkpoint.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["entries"][0]["model_id"] = invalid
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    before = path.read_bytes()
+    work.clear()
+    gateway.clear()
+    with pytest.raises(SystemExit) as error:
+        run("judge-a", agent_model="model-a", resume=True)
+    assert error.value.code == 1
+    assert not gateway and not work
+    assert path.read_bytes() == before
