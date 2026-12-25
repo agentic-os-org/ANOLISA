@@ -589,7 +589,9 @@ def _convert_guide(html: str) -> str:
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     has_scripts = "<sup" in html or "<sub" in html
-    has_placeholders = re.search(r"&lt;(?!br&gt;)/?[A-Za-z][A-Za-z0-9-]*&gt;", html)
+    # The fast path sees HTML entities, while escape() sees decoded text.
+    placeholder = r"(?!br(?:&gt;|>))/?[A-Za-z][A-Za-z0-9-]*"
+    has_placeholders = re.search(rf"&lt;{placeholder}&gt;", html)
     if (
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
@@ -599,7 +601,7 @@ def _convert_guide(html: str) -> str:
 
     def escape_placeholders(prose: str) -> str:
         # CommonMark reads a literal <instance-id> as a tag.
-        return re.sub(r"<(?!br>)(?=/?[A-Za-z][A-Za-z0-9-]*>)", "&lt;", prose)
+        return re.sub(rf"<(?={placeholder}>)", "&lt;", prose)
 
     class GuideConverter(markdownify.MarkdownConverter):
 
