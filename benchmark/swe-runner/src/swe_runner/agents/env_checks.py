@@ -35,19 +35,19 @@ def _resolve_disk_usage_path(raw_path: str | Path) -> str:
     if not path_text.strip() or "\x00" in path_text:
         raise AgentEnvironmentError("Failed to check disk space: path must be non-empty and free of NUL bytes")
 
-    candidate = Path(path_text).expanduser()
     try:
+        candidate = Path(path_text).expanduser()
         if candidate.exists():
             return str(candidate)
-    except OSError as exc:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
         raise AgentEnvironmentError(f"Failed to check disk space for {path_text!r}: {exc}") from exc
 
-    resolved = candidate.resolve(strict=False)
     for parent in (resolved, *resolved.parents):
         try:
             if parent.exists():
                 return str(parent)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise AgentEnvironmentError(f"Failed to check disk space for {path_text!r}: {exc}") from exc
     return str(candidate)
 
@@ -91,8 +91,8 @@ def check_disk_space(min_gb: float = 10.0, path: str | Path = "/") -> None:
     if isinstance(min_gb, bool) or not isinstance(min_gb, (int, float)) or not math.isfinite(min_gb) or min_gb < 0:
         raise AgentEnvironmentError(f"Invalid minimum disk space threshold: {min_gb!r}")
 
-    probe_path = _resolve_disk_usage_path(path)
     try:
+        probe_path = _resolve_disk_usage_path(path)
         usage = shutil.disk_usage(probe_path)
         free_gb = usage.free / (1024**3)
         if free_gb < min_gb:

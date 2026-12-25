@@ -29,7 +29,7 @@ from swe_runner.agents import (
     AgentEnvironmentError,
     register_agent_descriptor,
 )
-from swe_runner.agents.env_checks import check_agent_binary, check_agent_environment
+from swe_runner.agents.env_checks import check_agent_binary, check_agent_environment, check_disk_space
 
 
 class TestCheckAgentBinary:
@@ -165,3 +165,41 @@ class TestCheckAgentEnvironment:
 
         assert len(probed) == 1
         assert Path(probed[0]).resolve() == tmp_path.resolve()
+
+    def test_disk_resolution_error_reports_disk_path(self, mocker: MockerFixture, tmp_path: Path) -> None:
+        mocker.patch("swe_runner.agents.env_checks.check_docker_available")
+        mocker.patch("swe_runner.agents.env_checks.check_agent_binary")
+        missing = tmp_path / "not-yet-created"
+
+        with (
+            patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+            pytest.raises(AgentEnvironmentError, match="Failed to check disk space for") as error,
+        ):
+            check_agent_environment("openclaw", include_agent_specific=False, disk_path=missing)
+
+        assert repr(str(missing)) in str(error.value)
+        assert "Environment check failed" not in str(error.value)
+
+
+class TestCheckDiskSpace:
+    def test_symlink_loop_resolution_is_wrapped_with_path(self, tmp_path: Path) -> None:
+        missing = tmp_path / "not-yet-created"
+
+        with (
+            patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+            pytest.raises(AgentEnvironmentError, match="Failed to check disk space for") as error,
+        ):
+            check_disk_space(min_gb=1.0, path=missing)
+
+        assert repr(str(missing)) in str(error.value)
+        assert isinstance(error.value.__cause__, RuntimeError)
+
+    def test_unresolvable_home_expansion_is_wrapped_with_path(self) -> None:
+        with (
+            patch.object(Path, "expanduser", side_effect=RuntimeError("Could not determine home directory.")),
+            pytest.raises(AgentEnvironmentError, match="Failed to check disk space for") as error,
+        ):
+            check_disk_space(min_gb=1.0, path="~/missing")
+
+        assert "~/missing" in str(error.value)
+        assert isinstance(error.value.__cause__, RuntimeError)
