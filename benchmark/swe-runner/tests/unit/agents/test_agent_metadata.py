@@ -14,7 +14,12 @@
 
 """Tests for agent run metadata collection."""
 
-from swe_runner.agents.metadata import collect_result_metadata
+from collections.abc import Mapping
+
+import pytest
+
+from swe_runner.agents import metadata as metadata_module
+from swe_runner.agents.metadata import CollectedMetadata, collect_result_metadata
 
 
 def test_collect_result_metadata_extracts_common_session_id() -> None:
@@ -43,3 +48,36 @@ def test_collect_result_metadata_extracts_openclaw_fields() -> None:
         "session_ids": "sess-1",
         "openclaw_profile_dirs": "/tmp/profile",
     }
+
+
+def test_collect_result_metadata_keeps_input_mapping_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    def mutator(metadata: Mapping[str, object]) -> CollectedMetadata:
+        with pytest.raises(TypeError):
+            metadata["session_id"] = "mutated"  # type: ignore[index]
+        return CollectedMetadata(instance_result_fields={"custom": "1"})
+
+    monkeypatch.setattr(metadata_module, "iter_metadata_collectors", lambda: (mutator,))
+    monkeypatch.setattr(metadata_module, "_LEGACY_REGISTERED_COLLECTORS", [])
+
+    raw = {"session_id": "sess-1"}
+    collected = collect_result_metadata(raw)
+
+    assert raw == {"session_id": "sess-1"}
+    assert collected.instance_result_fields == {"session_id": "sess-1", "custom": "1"}
+
+
+def test_collect_result_metadata_dedupes_legacy_and_descriptor_collectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def collector(metadata: Mapping[str, object]) -> CollectedMetadata:
+        del metadata
+        calls.append("once")
+        return CollectedMetadata(instance_result_fields={"custom": "1"})
+
+    monkeypatch.setattr(metadata_module, "iter_metadata_collectors", lambda: (collector,))
+    monkeypatch.setattr(metadata_module, "_LEGACY_REGISTERED_COLLECTORS", [collector])
+
+    collected = collect_result_metadata({})
+
+    assert calls == ["once"]
+    assert collected.instance_result_fields == {"custom": "1"}
