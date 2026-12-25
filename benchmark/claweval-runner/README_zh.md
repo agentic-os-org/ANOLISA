@@ -893,6 +893,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
 
+`scripts/run_integration_test.py` 在第二阶段根据所选任务的试验结果核对
+`pass_hat_N`，若汇总中有 `pass_at_N`，也会一并核对。例如，某任务两次试验
+一次通过、一次失败，只计入 `pass_at_2`。若计数与试验结果矛盾，命令以
+状态码 1 退出。请检查两个批次文件是否来自同一次运行。
+
 使用 `scripts/run_task_compare.py` 时，单个任务名作为位置参数传入。
 批量运行时，使用 `--batch` 并指定筛选条件，例如 `--tasks T001 T002`。
 如果同时传入位置参数和 `--batch`，或指定批量筛选条件却未传入 `--batch`，
