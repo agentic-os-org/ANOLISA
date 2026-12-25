@@ -1195,6 +1195,61 @@ def test_retry_keeps_interrupted_answer_out_of_grader(
         assert result[-1]["scores"]["efficiency_turns"] == 3
 
 
+def test_batch_converter_and_grader_share_selected_task(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ce_runner import batch_runner, pipeline
+
+    manifest = tmp_path / "renamed" / "task.yaml"
+    manifest.parent.mkdir()
+    selected = {"task_id": "T001", "task_name": "original"}
+    manifest.write_text(json.dumps(selected), encoding="utf-8")
+    observed = []
+
+    def convert(session, definition, trace, **kwargs):
+        observed.append(batch_runner.load_task_yaml(definition))
+        Path(trace).write_bytes(sample_trace.read_bytes())
+        manifest.write_text(
+            json.dumps(dict(selected, task_name="different")), encoding="utf-8"
+        )
+        return True
+
+    def load(path):
+        observed.append(batch_runner.load_task_yaml(path))
+        return grader_env.task
+
+    def grade(cmd, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", cmd[2:])
+            grader_env.module.main()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline, "phase_convert", convert)
+    monkeypatch.setattr(pipeline, "archive_session_alongside_trace", lambda *a: "")
+    monkeypatch.setattr(pipeline.subprocess, "run", grade)
+    monkeypatch.setattr(grader_env.module.TaskDefinition, "from_yaml", load)
+    lookup = grader_env.module.get_grader
+    directories = []
+
+    def find_grader(*args, **kwargs):
+        directories.append(kwargs["task_dir"])
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(grader_env.module, "get_grader", find_grader)
+    timer = batch_runner._GradeTimer(0, 0)
+    result = timer.run(
+        batch_runner.load_task_yaml, "T001", "session", str(manifest), str(tmp_path), {}
+    )
+    assert result["error"] is None
+    assert observed == [selected, selected]
+    assert directories == [str(manifest.parent)]
+    assert grader_env.task.task_file == str(manifest.resolve())
+    assert batch_runner.load_task_yaml(str(manifest))["task_name"] == "different"
+
+
 def test_grade_trace_skips_llm_judge_when_config_empty(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:

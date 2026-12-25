@@ -421,6 +421,14 @@ the parsed definitions selected at batch start. If a task ID or prompt
 changed, restore the original `task.yaml` and resume from the checkpoint
 to keep completed grades. Comments and YAML formatting may change.
 
+Each grading worker checks the selected task definition again when it
+takes a queued trial. If the parsed `task.yaml` changed while waiting,
+the runner keeps the saved session and records a trial error. Restore
+the original file and use `--resume-from DIR --retry-failed` to retry it.
+Conversion and grading read the same temporary copy of the verified
+definition. Edits between those steps cannot change the trial's rubric.
+Grader lookup and relative file paths still use the original directory.
+
 Before reusing a trial, the runner compares the parsed `task.yaml` and the
 selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
 Moving the task or editing YAML comments is fine. A change to any byte of

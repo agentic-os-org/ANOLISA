@@ -26,6 +26,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -112,9 +113,31 @@ class _GradeTimer:
     wall_time_s: float
     submitted: float
 
-    def run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def run(
+        self,
+        check_definition: Callable[[str], dict],
+        task_id: str,
+        session_file: str,
+        task_yaml: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         try:
-            return convert_and_grade_sandbox(*args, **kwargs)
+            # Both subprocesses must read the definition checked at dequeue.
+            task = check_definition(task_yaml)
+            with tempfile.TemporaryDirectory(prefix="ce-task-") as folder:
+                snapshot = Path(folder) / "task.yaml"
+                snapshot.write_text(
+                    yaml.safe_dump(task, sort_keys=False), encoding="utf-8"
+                )
+                return convert_and_grade_sandbox(
+                    task_id,
+                    session_file,
+                    task_yaml,
+                    *args,
+                    task_snapshot=str(snapshot),
+                    **kwargs,
+                )
         finally:
             self.wall_time_s += time.monotonic() - self.submitted
 
@@ -559,7 +582,7 @@ def _run_batch(
     ordered_task_ids = list(task_meta.keys())
     yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
 
-    def checked_task(path: str) -> dict:
+    def checked_definition(path: str) -> dict:
         expected = yaml_to_task_id[path]
         task = load_task_yaml(path)
         if (
@@ -571,6 +594,11 @@ def _run_batch(
                 f"Task definition changed for {expected} after selection. "
                 f"Restore {path} before resuming or start a new batch."
             )
+        return task
+
+    def checked_task(path: str) -> dict:
+        task = checked_definition(path)
+        expected = yaml_to_task_id[path]
         if _grader_file_digests(task, path) != task_meta[expected].get(
             "task_grader_files_sha256", []
         ):
@@ -1221,9 +1249,15 @@ def _run_batch(
 
                 timer = _GradeTimer(exec_wt, time.monotonic())
                 gfut = grade_pool.submit(
-                    timer.run, task_id, session_file,
-                    task_yaml, trace_dir, judge_config,
-                    exec_result.get("env_snapshot_path"), sid,
+                    timer.run,
+                    checked_definition,
+                    task_id,
+                    session_file,
+                    task_yaml,
+                    trace_dir,
+                    judge_config,
+                    exec_result.get("env_snapshot_path"),
+                    sid,
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
                     dialogue=exec_result.get("dialogue"),

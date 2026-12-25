@@ -212,8 +212,14 @@ def _read_grading_scores(
     return scores, grading_result_seen
 
 
-def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
-                env_snapshot_path: str = None) -> dict:
+def phase_grade(
+    trace_file: str,
+    task_yaml: str,
+    judge_config: dict | None,
+    env_snapshot_path: str = None,
+    *,
+    task_snapshot: str | None = None,
+) -> dict:
     """Grade the converted trace. Returns scores from the trace's grading_result event.
 
     The grader subprocess's stderr is written to
@@ -237,6 +243,8 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
     ]
     if env_snapshot_path:
         cmd.extend(["--env-snapshot", env_snapshot_path])
+    if task_snapshot is not None:
+        cmd.extend(["--task-snapshot", task_snapshot])
 
     err_log = os.path.join(
         os.path.dirname(trace_file),

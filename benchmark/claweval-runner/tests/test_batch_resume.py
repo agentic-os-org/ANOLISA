@@ -1374,6 +1374,79 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert sweep_threads() == original_sweeps
 
 
+@pytest.mark.parametrize("change", ["tool", "comment", "removed"])
+def test_manifest_changes_while_waiting_for_grader(tmp_path, monkeypatch, change):
+    tasks = tmp_path / "tasks"
+    manifest = _make_task_dir(tasks, "T001", "T001") / "task.yaml"
+    original = manifest.read_text(encoding="utf-8") + "tools: [{name: read}]\n"
+    manifest.write_text(original, encoding="utf-8")
+    out = tmp_path / "traces"
+    out.mkdir()
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    calls = []
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=calls,
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    grade = batch_runner.convert_and_grade_sandbox
+    queued = threading.Event()
+    graded = []
+
+    def grade_first(*args, **kwargs):
+        result = grade(*args, **kwargs)
+        graded.append(args[0])
+        if len(graded) == 1:
+            # A single worker holds the first result until both jobs are queued.
+            assert queued.wait(timeout=10)
+            if change == "removed":
+                manifest.unlink()
+            else:
+                text = (
+                    original.replace("name: read", "name: list")
+                    if change == "tool"
+                    else "# note\n" + original
+                )
+                manifest.write_text(text, encoding="utf-8")
+        return result
+
+    def run(resume=False):
+        batch_runner.run_batch(
+            _make_batch_args(
+                tasks,
+                trials=2,
+                resume_from=str(out) if resume else None,
+                retry_failed=resume,
+            ),
+            lambda _: {"model": "m", "base_url": "unused"},
+            lambda _: {"model_id": "m", "base_url": "unused"},
+            lambda _: {},
+            run_task.discover_tasks,
+        )
+        return json.loads((out / "batch_results.json").read_text(encoding="utf-8"))[0]
+
+    monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", grade_first)
+    # Bridge cleanup starts after the last trial is submitted.
+    monkeypatch.setattr(
+        batch_runner, "kill_mcp_bridges", lambda *args: queued.set() if args else None
+    )
+    first, second = run()["trials"]
+    assert first["passed"] and not first["error"]
+    if change == "comment":
+        assert second["passed"] and not second["error"]
+        return
+    assert second["error"] and not second["passed"]
+    assert Path(second["session_archive_file"]).is_file()
+    assert graded == ["T001"]
+
+    manifest.write_text(original, encoding="utf-8")
+    assert run(resume=True)["pass_at_1"] == 1.0
+    assert calls == [("T001", 1), ("T001", 2), ("T001", 2)]
+    assert graded == ["T001", "T001"]
+
+
 @pytest.mark.parametrize("change", ["id", "prompt", "comment", "before_grade"])
 def test_queued_task_cannot_replace_a_completed_grade(tmp_path, monkeypatch, change):
     from ce_runner import sandbox_helpers
