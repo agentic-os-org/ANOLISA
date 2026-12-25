@@ -1455,6 +1455,10 @@ class OpenClawExternalAgent(BaseAgent):
         if os.path.isfile(solve_path):
             try:
                 content = self._auto_skill_from_solve(solve_path)
+                if "\x00" in content:
+                    # Like manual hints, generated hints become part of argv.
+                    self.logger.warning("%s: ignoring NUL in solution hint %s", _LOG_PREFIX, solve_path)
+                    return ""
                 if content:
                     self.logger.info(
                         "%s: auto-generated skill from %s (%d chars)",
