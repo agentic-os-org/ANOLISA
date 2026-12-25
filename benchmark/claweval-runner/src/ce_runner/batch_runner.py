@@ -63,6 +63,7 @@ from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
 from .preflight import (
+    _extract_declared_fixtures,
     _resolve_fixture_path,
     _resolve_project_root,
     find_missing_fixtures,
@@ -147,6 +148,34 @@ def _prompt_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     return digests
 
 
+def _sandbox_file_digests(task: dict, task_yaml: str) -> list[str | None]:
+    """Match SandboxRunner's upload order and task-local precedence."""
+    files = _extract_declared_fixtures(task)
+    if not files:
+        return []
+
+    root = Path(task_yaml).parent.resolve()
+    project = _resolve_project_root(root)
+    digests: list[str | None] = []
+    for name in files:
+        path = _resolve_fixture_path(root, name, project)
+        if (
+            path is None
+            and isinstance(name, str)
+            and "\x00" not in name
+            and not (root / name).exists()
+        ):
+            path = _resolve_fixture_path(project, name, project)
+        if path is None:
+            # Preflight reports missing downloads per trial. Do not abort
+            # unrelated tasks while collecting checkpoint metadata.
+            digests.append(None)
+        else:
+            with path.open("rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+    return digests
+
+
 def _grader_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     """Fingerprint the answer keys in declaration order, without saving paths."""
     local = task.get("local_grader_files", [])
@@ -226,6 +255,9 @@ def _collect_task_inputs(
         if isinstance(dialogue, dict) and dialogue.get("enabled"):
             metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
+            inputs = _sandbox_file_digests(task, task_yaml)
+            if inputs:
+                metadata[task_id]["task_sandbox_files_sha256"] = inputs
             references = _grader_file_digests(task, task_yaml)
             if references:
                 metadata[task_id]["task_grader_files_sha256"] = references
@@ -951,6 +983,13 @@ def _run_batch(
                 # Inject task files into fresh container (no-op when empty).
                 runner = slot["sandbox_runner"]
                 task_def = slot["task_def"]
+                if _sandbox_file_digests(task, task_yaml) != task_meta[task_id].get(
+                    "task_sandbox_files_sha256", []
+                ):
+                    raise ValueError(
+                        f"Sandbox inputs changed for {task_id} after selection. "
+                        "Restore the original files or start a new batch."
+                    )
                 inject_sandbox_files(runner, handle, task_def, task_dir)
 
                 # Run agent
