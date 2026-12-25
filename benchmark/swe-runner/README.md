@@ -671,6 +671,8 @@ case counts, execution counts, total input/output tokens, and mean tokens/steps 
 Counts show each model's case coverage; means weight executions equally. A session using
 multiple models stays in its reported model-combination group and is counted once. Traces
 without a recorded model use a blank model group.
+In the model column, an unescaped semicolon separates models. A literal semicolon in
+a model name appears as `\;` and a literal backslash as `\\`.
 
 CSV means, including trimmed means, are rounded from the exact counts
 to two decimal places. Ties go to the even hundredth. For example,

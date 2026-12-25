@@ -60,19 +60,24 @@ _TRACE_NUMERIC_FIELDS = (
 _TRACE_COUNTER_FIELDS = ("tool_call_counts", "tool_result_counts")
 
 
+def _model_label(name: str) -> str:
+    """Keep literal semicolons distinct from separators between models."""
+    return name.replace("\\", "\\\\").replace(";", r"\;")
+
+
 def _extract_model_value(trace_data: dict[str, Any]) -> str:
     """Extract a stable model display value from trace JSON."""
     models = trace_data.get("models") or []
     if isinstance(models, str) and models.strip():
-        return models
+        return _model_label(models)
     if isinstance(models, list):
         names = [name for name in models if isinstance(name, str) and name.strip()]
         if names:
-            return ";".join(dict.fromkeys(names))
+            return ";".join(_model_label(name) for name in dict.fromkeys(names))
 
     single_model = trace_data.get("model")
     if isinstance(single_model, str) and single_model.strip():
-        return single_model
+        return _model_label(single_model)
 
     steps = trace_data.get("steps")
     if not isinstance(steps, list):
@@ -84,7 +89,7 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
         model = step.get("model")
         if isinstance(model, str) and model.strip() and model not in step_models:
             step_models.append(model)
-    return ";".join(step_models)
+    return ";".join(_model_label(name) for name in step_models)
 
 
 def _trace_identity(trace_file: Path) -> tuple[int, int] | Path:
