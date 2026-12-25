@@ -557,24 +557,55 @@ def _publish_graded_trace(
             temporary.unlink(missing_ok=True)
 
 
+# The pinned get endpoints report a missing record under HTTP 200. Graders
+# count successful reads and recovery by status alone, even on regrades.
+_LOOKUP_RESOURCES = {
+    "calendar_get_event": "Event",
+    "config_get_integration": "Integration",
+    "contacts_get": "Contact",
+    "crm_get_customer": "Customer",
+    "finance_get_transaction": "Transaction",
+    "gmail_get_message": "Message",
+    "helpdesk_get_ticket": "Ticket",
+    "inventory_get_item": "Product",
+    "inventory_get_product": "Product",
+    "kb_get_article": "Article",
+    "notes_get": "Note",
+    "rss_get_article": "Article",
+    "scheduler_get_job": "Job",
+}
+
+
 def _grading_dispatch(dispatch: Any) -> Any:
-    """Expose the page status to graders without rewriting the tool result."""
-    # The web mock can return HTTP 200 for a page that could not be read.
-    # Native traces carry its JSON object, converted sessions carry text.
-    if getattr(dispatch, "tool_name", None) != "web_fetch":
+    """Expose mock outcomes to graders without changing recorded HTTP data."""
+    tool = getattr(dispatch, "tool_name", None)
+    resource = _LOOKUP_RESOURCES.get(tool)
+    if resource is None and tool != "web_fetch":
         return dispatch
     body = dispatch.response_body
-    if not isinstance(body, str):
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            return dispatch
+    if not isinstance(body, dict):
         return dispatch
-    try:
-        page = json.loads(body)
-    except (ValueError, RecursionError):
-        return dispatch
-    if not isinstance(page, dict) or type(page.get("status_code")) is not int:
-        return dispatch
-    graded = copy(dispatch)
-    graded.response_body = page
-    return graded
+
+    if resource is not None:
+        # An error field in an ordinary record is not evidence of a miss.
+        request = dispatch.request_body
+        if dispatch.response_status != 200 or not isinstance(request, dict):
+            return dispatch
+        key = request.get(f"{resource.lower()}_id")
+        if isinstance(key, str) and body == {"error": f"{resource} {key} not found"}:
+            graded = copy(dispatch)
+            graded.response_status = 404
+            return graded
+    elif body is not dispatch.response_body and type(body.get("status_code")) is int:
+        graded = copy(dispatch)
+        graded.response_body = body
+        return graded
+    return dispatch
 
 
 def _grading_messages(messages: list, events: list[dict]) -> list:
