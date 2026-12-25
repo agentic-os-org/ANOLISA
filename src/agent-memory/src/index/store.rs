@@ -3204,6 +3204,47 @@ mod tests {
     }
 
     #[test]
+    fn upsert_with_none_preserves_existing_agent_id() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        s.upsert(
+            "notes/tagged.md",
+            100,
+            20,
+            "beta secret v1 codename quasar",
+            Some("probebeta"),
+        )
+        .unwrap();
+
+        // Changing mtime and body forces the UPDATE path so COALESCE(agent_id, ?4) executes.
+        s.upsert(
+            "notes/tagged.md",
+            200,
+            30,
+            "beta secret v2 codename quasar",
+            None,
+        )
+        .unwrap();
+
+        let beta_hits = s
+            .search_scoped("quasar", 10, false, Some("isolated:probebeta"), None)
+            .unwrap();
+        assert_eq!(beta_hits.len(), 1);
+        assert_eq!(beta_hits[0].path, "notes/tagged.md");
+
+        assert!(
+            s.search_scoped("quasar", 10, false, Some("isolated:probealpha"), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            s.search_scoped("quasar", 10, false, Some("filter:probegamma"), None)
+                .unwrap()
+                .is_empty(),
+            "upsert with None must not de-attribute an already-tagged row into unscoped"
+        );
+    }
+
+    #[test]
     fn agent_scope_rejects_malformed_overrides_before_search() {
         let mut s = BM25Store::open_in_memory().unwrap();
         for id in ["alpha", "beta"] {
