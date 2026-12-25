@@ -616,6 +616,12 @@ selected case's path names that case. A malformed dataset record, invalid
 hash requirement or explicit null or empty hash also prevents reuse.
 Backup copies do not supply row evidence.
 
+A first run can start without `run/input-manifests/`, and an unfinished
+instance can have no manifest yet. If the runner cannot scan the directory
+or read a saved manifest, it stops before opening the run log. Restore
+read access or choose another `--output` directory. This applies to
+`--redo` and `--retry-failed` as well.
+
 If an existing `input_manifest.json` cannot be decoded as a JSON object
 with unique keys, the runner cannot verify the agent or the dataset row.
 Restore the file named in the error or choose a fresh `--output` directory.
