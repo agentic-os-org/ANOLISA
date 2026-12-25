@@ -146,6 +146,68 @@ def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
     assert result == "diff text"
 
 
+@pytest.mark.parametrize(
+    "base_revision",
+    [
+        "--stat",
+        "--output=out.patch",
+        "-c",
+        "HEAD\n",
+        "HEAD\t",
+        "abc\x00def",
+        "abc\x7fdef",
+        "abc\u200bdef",
+        "abc\ufeffdef",
+        "abc\u2028def",
+        "abc\u2029def",
+        "abc\ud800def",
+    ],
+)
+def test_cached_diff_rejects_option_and_control_base_revisions(base_revision: str) -> None:
+    with patch("swe_runner.run.workspace.git.run_git") as mock_run:
+        with pytest.raises(ValueError):
+            cached_diff(Path("/tmp/repo"), base_revision=base_revision)
+
+    mock_run.assert_not_called()
+
+
+@pytest.mark.parametrize("base_revision", [123, True, b"HEAD", Path("HEAD")])
+def test_cached_diff_rejects_non_string_base_revision(base_revision: object) -> None:
+    with patch("swe_runner.run.workspace.git.run_git") as mock_run:
+        with pytest.raises(ValueError):
+            cached_diff(Path("/tmp/repo"), base_revision=base_revision)  # type: ignore[arg-type]
+
+    mock_run.assert_not_called()
+
+
+def test_cached_diff_allows_spaces_in_base_revision() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run_git(args: list[str], **kwargs: object) -> CommandResult:
+        calls.append(tuple(args))
+        return CommandResult(args=("git", *args), returncode=0, stdout="ok", stderr="")
+
+    with patch("swe_runner.run.workspace.git.run_git", side_effect=fake_run_git):
+        result = cached_diff(
+            Path("/tmp/repo"),
+            base_revision="HEAD^{/initial commit}",
+        )
+
+    assert result == "ok"
+    assert calls == [
+        (
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD^{/initial commit}",
+            "--",
+            ".",
+        )
+    ]
+
+
 def test_git_command_error_includes_trimmed_output_in_message() -> None:
     err_with_stderr = GitCommandError(
         ("git", "status"),
