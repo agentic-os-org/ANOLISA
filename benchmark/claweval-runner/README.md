@@ -297,7 +297,9 @@ single directory name prefix without path separators, drive prefixes, control
 characters, or a leading dot so trace outputs stay under `claw-eval/traces/`.
 Invalid limits or trace prefixes fail before evaluation setup.
 Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
-the same `--timeout` values and use the same default.
+the same `--timeout` values and use the same default. Task path arguments trim
+surrounding whitespace, expand `~`, reject blank or NUL-byte values, and require
+a regular `task.yaml` file rather than falling back to the current directory.
 
 Runtime environment overrides `CE_RUNNER_HTTP_INACTIVITY_S` (default `120`,
 finite positive seconds up to `1000000`), `CE_RUNNER_HTTP_MAX_RETRIES` (default
@@ -882,7 +884,7 @@ and preserves its metadata/grouping/order.
 | `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. |
 | `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
-| `scripts/debug_task.py` | Single-task interactive debug with verbose output |
+| `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
 | `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
 | `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |

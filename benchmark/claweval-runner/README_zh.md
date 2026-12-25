@@ -259,7 +259,8 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 控制字符或以 `.` 开头，以确保轨迹目录始终位于 `claw-eval/traces/` 下。
 无效的限制参数或目录前缀会在评测环境初始化前报错。
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
-`--timeout` 取值范围和默认值相同。
+`--timeout` 取值范围和默认值相同。任务路径参数会去除首尾空白、展开 `~`、拒绝空白或含
+NUL 字节的输入，并要求 `task.yaml` 为常规文件，避免空参数静默回退到当前目录。
 
 运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
 `1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）和
@@ -741,7 +742,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。 |
 | `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
-| `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
+| `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
 | `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
 | `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |

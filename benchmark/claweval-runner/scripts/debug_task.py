@@ -36,6 +36,8 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
@@ -45,15 +47,16 @@ _CLAW_EVAL_SRC = _REPO_ROOT / "claw-eval" / "src"
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
-from ce_runner._common import (OPENCLAW_CONFIG, _PYTHON, _REPO_DIR,
+from ce_runner._common import (OPENCLAW_CONFIG, _PYTHON, _REPO_DIR,  # noqa: E402
                                 _agent_sessions_dir, load_config,
-                                load_task_yaml, log)
+                                load_task_yaml, log, resolve_cli_path,
+                                resolve_config_file_path, validate_task_id)
 from ce_runner.infra import (_resolve_config_path, check_gateway,
                              cleanup_config, cleanup_mock_services,
                              configure_tools, kill_mcp_bridges,
                              reset_services, restart_gateway,
                              start_mock_services)
-from ce_runner.run_task import get_model_config
+from ce_runner.run_task import _cli_path_arg, get_model_config  # noqa: E402
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -137,32 +140,64 @@ def _cleanup_debug_resources(state: dict) -> None:
         raise pending
 
 
+def _resolve_debug_task(task_path: object) -> tuple[str, str]:
+    """Resolve an explicit task path or a contained task name under claw-eval/tasks."""
+    try:
+        resolved_path = resolve_cli_path(task_path, label="task path")
+        if resolved_path is None:
+            raise ValueError("task path must not be blank")
+        direct = Path(resolved_path)
+        candidate: Path | None = None
+        from_tasks_root = False
+        tasks_root = (_REPO_DIR / "claw-eval" / "tasks").resolve()
+        if direct.exists():
+            candidate = direct
+        elif not (direct.is_absolute() or direct.drive or direct.root):
+            for probe in (tasks_root / direct / "task.yaml", tasks_root / direct):
+                if probe.exists() and probe.resolve().is_relative_to(tasks_root):
+                    candidate = probe
+                    from_tasks_root = True
+                    break
+        if candidate is None:
+            log(f"[ERROR] Task not found: {resolved_path}")
+            sys.exit(1)
+        task_yaml = candidate / "task.yaml" if candidate.is_dir() else candidate
+        if from_tasks_root and not task_yaml.resolve().is_relative_to(tasks_root):
+            log(f"[ERROR] Task path escapes tasks directory: {resolved_path}")
+            sys.exit(1)
+        if not task_yaml.is_file():
+            log(f"[ERROR] task.yaml not found: {task_yaml}")
+            sys.exit(1)
+        return str(task_yaml), str(task_yaml.parent)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log(f"[ERROR] Invalid task path {task_path!r}: {exc}")
+        sys.exit(1)
+
+
 def run_debug(args):
     """Setup task environment and wait for manual interaction."""
     task_path = args.task
-    config_path = getattr(args, "config", None)
+    raw_config_path = getattr(args, "config", None)
     sandbox_image = getattr(args, "sandbox_image", None)
 
-    # Resolve task
-    task_yaml = str(Path(task_path))
-    if not Path(task_yaml).exists():
-        task_yaml = str(_REPO_DIR / "claw-eval" / "tasks" / task_path / "task.yaml")
-    if not Path(task_yaml).exists():
-        task_yaml = str(_REPO_DIR / "claw-eval" / "tasks" / task_path)
-    if not Path(task_yaml).exists():
-        log(f"[ERROR] Task not found: {task_path}")
-        sys.exit(1)
-    if Path(task_yaml).is_dir():
-        task_yaml = os.path.join(task_yaml, "task.yaml")
-    if not Path(task_yaml).is_file():
-        log(f"[ERROR] task.yaml not found: {task_yaml}")
+    task_yaml, task_dir = _resolve_debug_task(task_path)
+
+    try:
+        task = load_task_yaml(task_yaml)
+        task_id = validate_task_id(task.get("task_id"))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        log(f"[ERROR] Invalid task YAML {task_yaml}: {exc}")
         sys.exit(1)
 
-    task = load_task_yaml(task_yaml)
-    task_id = task["task_id"]
-    task_dir = str(Path(task_yaml).parent)
-
-    cfg = load_config(config_path) if config_path else {}
+    try:
+        config_path = resolve_config_file_path(raw_config_path)
+        if config_path is not None and not Path(config_path).is_file():
+            raise FileNotFoundError(f"config file not found: {config_path}")
+        raw_cfg = load_config(config_path) if config_path is not None else {}
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        log(f"[ERROR] Invalid --config file {raw_config_path!r}: {exc}")
+        sys.exit(1)
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     model_config = get_model_config(cfg)
     openclaw_config_path = _resolve_debug_openclaw_config()
 
@@ -362,10 +397,14 @@ def main():
     parser = argparse.ArgumentParser(
         description="Debug mode: setup task environment without running agent",
     )
-    parser.add_argument("task", help="Task ID (e.g. T001zh_email_triage)")
+    parser.add_argument(
+        "task",
+        type=_cli_path_arg("task"),
+        help="Task ID or path (e.g. T001zh_email_triage)",
+    )
     parser.add_argument("--sandbox-image", default=None,
                         help="Docker image for sandbox container (default: claw-eval-agent:latest)")
-    parser.add_argument("--config", default=None,
+    parser.add_argument("--config", type=_cli_path_arg("config path"), default=None,
                         help="Path to config.yaml")
 
     args = parser.parse_args()

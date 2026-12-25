@@ -122,18 +122,25 @@ def get_user_agent_config(config: dict) -> dict:
 
 def resolve_task(task_path: str) -> tuple[str, str]:
     """Resolve task directory or file to (task_yaml_abs, task_dir_abs)."""
-    p = Path(task_path)
-    if p.is_dir():
-        task_yaml = p / "task.yaml"
-    elif p.is_file():
-        task_yaml = p
-    else:
-        log(f"Error: task path not found: {task_path}")
+    try:
+        resolved_path = resolve_cli_path(task_path, label="task path")
+        if resolved_path is None:
+            raise ValueError("task path must not be blank")
+        p = Path(resolved_path)
+        if p.is_dir():
+            task_yaml = p / "task.yaml"
+        elif p.is_file():
+            task_yaml = p
+        else:
+            log(f"Error: task path not found: {resolved_path}")
+            sys.exit(1)
+        if not task_yaml.is_file():
+            log(f"Error: task.yaml not found in {task_yaml.parent}")
+            sys.exit(1)
+        return str(task_yaml.resolve()), str(task_yaml.parent.resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        log(f"Error: invalid task path {task_path!r}: {exc}")
         sys.exit(1)
-    if not task_yaml.exists():
-        log(f"Error: task.yaml not found in {task_yaml.parent}")
-        sys.exit(1)
-    return str(task_yaml.resolve()), str(task_yaml.parent.resolve())
 
 
 def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
@@ -452,7 +459,9 @@ def main():
 
     # run subcommand
     p_run = subparsers.add_parser("run", help="Run a single task")
-    p_run.add_argument("task", help="Task directory or task.yaml file path")
+    p_run.add_argument(
+        "task", type=_cli_path_arg("task"), help="Task directory or task.yaml file path"
+    )
     p_run.add_argument(
         "--timeout", type=_positive_int, default=DEFAULT_AGENT_TIMEOUT_S,
         help=(f"Per-call agent timeout in seconds (default: {DEFAULT_AGENT_TIMEOUT_S}). "

@@ -228,3 +228,89 @@ def test_debug_task_aborts_and_cleans_up_when_post_start_reset_fails(
     assert ("kill_mcp_bridges", str(task_yaml)) in events
     assert ("cleanup_config", str(iso_cfg)) in events
     assert events.count(("cleanup_mock_services", None)) == 2
+
+
+@pytest.mark.parametrize("bad_task", ["", "   ", "bad\x00task"])
+def test_debug_task_rejects_blank_or_nul_task_without_using_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_task: str
+) -> None:
+    mod = _load_debug_task()
+    (tmp_path / "task.yaml").write_text("task_id: T001_cwd\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mod, "check_gateway", lambda _cp: pytest.fail("must not check gateway"))
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=bad_task, config=None, sandbox_image=None))
+    assert exc.value.code == 1
+
+
+def test_debug_task_expands_tilde_and_blocks_tasks_root_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_debug_task()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    home_task = tmp_path / "home_task"
+    home_task.mkdir()
+    (home_task / "task.yaml").write_text("task_id: T001_home\n", encoding="utf-8")
+    assert tuple(Path(p) for p in mod._resolve_debug_task("  ~/home_task  ")) == (
+        home_task / "task.yaml",
+        home_task,
+    )
+
+    repo_root = tmp_path / "repo"
+    (repo_root / "claw-eval" / "tasks").mkdir(parents=True)
+    outside = repo_root / "claw-eval" / "outside"
+    outside.mkdir()
+    (outside / "task.yaml").write_text("task_id: T_OUT\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "_REPO_DIR", repo_root)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        mod._resolve_debug_task("../outside")
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    "yaml_text", ["task_id: ../../escape\n", "prompt:\n  text: hi\n", "- list\n"]
+)
+def test_debug_task_rejects_invalid_manifest_and_config_before_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml_text: str
+) -> None:
+    mod = _load_debug_task()
+    task_dir = tmp_path / "bad_task"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text(yaml_text, encoding="utf-8")
+    monkeypatch.setattr(mod, "check_gateway", lambda _cp: pytest.fail("must not check gateway"))
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image=None))
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize("bad_cfg", ["", "   ", "bad\x00.yaml", "missing.yaml", "dir_cfg", "bad_yaml"])
+def test_debug_task_rejects_blank_or_invalid_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_cfg: str
+) -> None:
+    mod = _load_debug_task()
+    task_dir = tmp_path / "T001_ok"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: T001_ok\n", encoding="utf-8")
+    (tmp_path / "cfg_dir").mkdir()
+    (tmp_path / "bad.yaml").write_text("- list\n", encoding="utf-8")
+    cfg_map = {
+        "dir_cfg": str(tmp_path / "cfg_dir"),
+        "bad_yaml": str(tmp_path / "bad.yaml"),
+        "missing.yaml": str(tmp_path / "missing.yaml"),
+    }
+    monkeypatch.setattr(mod, "check_gateway", lambda _cp: pytest.fail("must not check gateway"))
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=str(task_dir), config=cfg_map.get(bad_cfg, bad_cfg), sandbox_image=None))
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize("argv", [["debug_task.py", ""], ["debug_task.py", "T001", "--config", ""]])
+def test_debug_task_cli_rejects_blank_args(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    mod = _load_debug_task()
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(mod, "run_debug", lambda _a: pytest.fail("must not invoke run_debug"))
+    with pytest.raises(SystemExit) as exc:
+        mod.main()
+    assert exc.value.code == 2
