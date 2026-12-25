@@ -539,7 +539,10 @@ This version requirement does not apply to `swe-runner run`.
 
 Quote a single Parquet path such as `--subset './cases[1].parquet'` so
 the shell passes it literally. The evaluator selects that exact file
-and escapes pattern characters in the path passed to SWE-bench. If an
+and escapes pattern characters in the path passed to SWE-bench. This
+also applies to local splits such as `--subset './cases[1]' --split test`.
+If the path to `test.parquet` contains pattern characters, the evaluator
+records and checks that file directly on subsequent runs. If an
 older run used a path with `[`, `?` or `*`, use a fresh `--run-id` to
 avoid reusing results from a different file.
 
