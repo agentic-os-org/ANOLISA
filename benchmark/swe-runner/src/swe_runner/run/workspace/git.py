@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import subprocess
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -148,6 +149,29 @@ def stage_all(work_dir: Path) -> None:
         run_git(["add", "-A", "--", ":/", *exclusions], work_dir=work_dir, check=True)
 
 
+_INVALID_REVISION_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+
+
+def _validate_base_revision(base_revision: object) -> str | None:
+    """Reject option-like, non-string, or control/format-laden git revisions."""
+    if base_revision is None:
+        return None
+    if not isinstance(base_revision, str):
+        raise ValueError("base_revision must be a string or None")
+    if not base_revision:
+        return None
+    if base_revision.startswith("-"):
+        raise ValueError("base_revision must not start with '-'")
+    if any(
+        unicodedata.category(char) in _INVALID_REVISION_CATEGORIES
+        for char in base_revision
+    ):
+        raise ValueError(
+            "base_revision must not contain control, format, separator, or surrogate characters"
+        )
+    return base_revision
+
+
 def cached_diff(
     work_dir: Path,
     *,
@@ -155,6 +179,7 @@ def cached_diff(
     pathspecs: Sequence[str] = (),
 ) -> str:
     """Return the cached diff with undecodable bytes preserved until patch filtering."""
+    base_revision = _validate_base_revision(base_revision)
     args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
     if base_revision:
         args.append(base_revision)
