@@ -271,6 +271,52 @@ def test_snapshot_command_error_preserves_grade(
     assert sample_trace.read_bytes() == saved
 
 
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        {"error": "file not found"},
+        {"content": "", "encoding": "base64"},
+        {"content": "unreadable", "encoding": "utf-8"},
+        {"content": "?", "encoding": "base64"},
+        {"content": "UE5H", "encoding": "base64"},
+    ],
+)
+def test_incomplete_sandbox_references_preserve_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, record: dict | None
+) -> None:
+    task = grader_env.task
+    task.sandbox_grader_files = ["gt.png", "verify.py", "gt_2.png"]
+    task.env_snapshot_files = ["/workspace/meme.png"]
+    reference = {
+        "content": (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
+            "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ),
+        "encoding": "base64",
+    }
+    snapshot = {
+        "file:/workspace/meme.png": {"error": "file not found"},
+        "file:/workspace/gt.png": reference,
+        "file:/workspace/gt_2.png": reference,
+    }
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+    saved = sample_trace.read_bytes()
+
+    key = "file:/workspace/gt_2.png"
+    if record is None:
+        del snapshot[key]
+    else:
+        snapshot[key] = record
+    with pytest.raises(ValueError, match="reference image 2"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
 def test_failed_snapshot_read_preserves_the_previous_grade(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:
