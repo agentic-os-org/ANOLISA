@@ -1554,7 +1554,11 @@ setup_path() {
             fish)
                 # fish uses ~/.config/fish/config.fish and fish_add_path — not export PATH=
                 IS_FISH=true
-                FISH_CONFIG="$HOME/.config/fish/config.fish"
+                if [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then
+                    FISH_CONFIG="${XDG_CONFIG_HOME%/}/fish/config.fish"
+                else
+                    FISH_CONFIG="$HOME/.config/fish/config.fish"
+                fi
                 mkdir -p "$(dirname "$FISH_CONFIG")" 2>/dev/null || true
                 if [ ! -e "$FISH_CONFIG" ] && [ ! -L "$FISH_CONFIG" ]; then
                     touch "$FISH_CONFIG" 2>/dev/null || true
