@@ -645,6 +645,7 @@ class TestOnSessionStart:
 
         out = capsys.readouterr().out
         assert "[ws-ckpt] Cron sync failed due to cron lock failure:" in out
+        assert "cron jobs may still be active" in out
         assert lock_dir in out
         assert "Timed out acquiring cron lock directory" in out
         assert "Confirm no live holder process is running" in out
@@ -704,6 +705,7 @@ class TestOnSessionStart:
 
         out = capsys.readouterr().out
         assert "[ws-ckpt] Cron sync failed after 3 attempts" in out
+        assert "cron jobs may still be active" in out
         assert lock_dir not in out
         assert "rmdir" not in out
 

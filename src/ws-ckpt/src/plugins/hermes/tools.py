@@ -698,7 +698,7 @@ def _update_plugin_config(key: str, value: Any) -> str:
                 'cronSchedules requires a value. '
                 'Use: add "EXPR", remove "EXPR", or set \'["EXPR"]\''
             )
-        from .cron import CrontabManager, parse_schedules_update
+        from .cron import STALE_CRON_WARNING, CrontabManager, parse_schedules_update
         mgr = get_manager()
         ws = mgr.config.workspace
         if not ws:
@@ -715,16 +715,19 @@ def _update_plugin_config(key: str, value: Any) -> str:
         CrontabManager.clear_last_lock_error()
         if not CrontabManager.sync_with_retry(ws, new_schedules):
             lock_err = CrontabManager.last_lock_error()
-            if lock_err is not None:
-                cron_note = (
-                    f"\n\nWARNING: Failed to sync crontab due to cron lock failure: {lock_err.message} "
-                    "Config saved, but cron snapshots will not run until the lock issue is resolved."
-                )
-            else:
-                cron_note = (
-                    "\n\nWARNING: Failed to sync crontab after 3 attempts. "
-                    "Config saved but cron snapshots will not run until next session start or manual retry."
-                )
+            reason = (
+                f"due to cron lock failure: {lock_err.message}"
+                if lock_err is not None
+                else "after 3 attempts."
+            )
+            cron_note = (
+                f"\n\nWARNING: Failed to sync crontab {reason} "
+                f"Config saved. {STALE_CRON_WARNING}"
+            )
+            if not new_schedules:
+                cron_note += " Session start does not retry removal when no schedules are configured."
+            elif lock_err is None:
+                cron_note += " Apply the new schedules at the next session start or with a manual retry."
         return _ok(
             f"cronSchedules updated: {new_schedules or '(disabled)'}"
             + cron_note

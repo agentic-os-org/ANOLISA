@@ -1007,6 +1007,45 @@ class TestHandleWsCkptConfig:
         assert result["success"] is True
         assert "WARNING" in result["output"]
         assert "after 3 attempts" in result["output"]
+        assert "cron jobs may still be active" in result["output"]
+        assert "manual retry" in result["output"]
+
+    @pytest.mark.parametrize("lock_failure", [False, True])
+    def test_cronSchedules_failed_removal_does_not_promise_session_retry(
+        self, lock_failure
+    ):
+        from hermes.cron import CronLockError
+
+        manager = MagicMock()
+        manager.config.workspace = "/ws"
+        manager.config.cron_schedules = ["0 * * * *"]
+        lock_error = (
+            CronLockError("timeout", "/cron.lockdir", "lock timed out")
+            if lock_failure
+            else None
+        )
+        with (
+            patch("hermes.tools.get_manager", return_value=manager),
+            patch("hermes.tools._persist_plugin_yaml", return_value="") as persist,
+            patch("hermes.cron.CrontabManager.sync_with_retry", return_value=False) as sync,
+            patch("hermes.cron.CrontabManager.last_lock_error", return_value=lock_error),
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": "set []"}
+                )
+            )
+
+        assert result["success"] is True
+        persist.assert_called_once_with(cronSchedules=[])
+        sync.assert_called_once_with("/ws", [])
+        assert manager.config.cron_schedules == []
+        output = result["output"]
+        assert "cron jobs may still be active" in output
+        assert "Session start does not retry removal" in output
+        assert "manual retry" not in output
+        assert ("lock timed out" in output) is lock_failure
+        assert ("after 3 attempts" in output) is not lock_failure
 
     def test_cronSchedules_lock_timeout_surfaces_lockdir_and_recovery_in_tool_output(
         self, tmp_path, monkeypatch
