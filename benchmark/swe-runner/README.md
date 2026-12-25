@@ -507,6 +507,11 @@ predictions. Use a fresh ID if the grading source changes or if `run.json`
 is unreadable or contains duplicate fields. Older runs without `run.json`
 still use the per-instance checks.
 
+For a local `.json`, `.jsonl` or `.parquet` file, keep one dataset row per
+instance ID you evaluate. Two rows with the same ID would share one verdict.
+If a selected ID occurs twice, `evaluate` stops before publishing predictions.
+Duplicates outside the selection do not block grading.
+
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
 Changing the file, even at the same path, requires a fresh `--run-id`.

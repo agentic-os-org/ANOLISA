@@ -166,12 +166,67 @@ def test_reject_ambiguous_prior_parquet_run(tmp_path: Path) -> None:
     assert not (tmp_path / "evaluate/predictions.normalized.json").exists()
 
 
+def _write_cases(dataset: Path, rows: list[dict[str, str]]) -> None:
+    if dataset.suffix == ".parquet":
+        pq.write_table(pa.Table.from_pylist(rows), dataset, row_group_size=1)
+    elif dataset.suffix == ".jsonl":
+        dataset.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    else:
+        dataset.write_text(json.dumps(rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
+def test_duplicate_dataset_rows_cannot_share_a_verdict(tmp_path: Path, suffix: str) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / f"tasks[1]{suffix}"
+    first = {"instance_id": "case-1", "test_patch": "first"}
+    second = {"instance_id": "case-1", "test_patch": "second"}
+    other = {"instance_id": "case-2", "test_patch": "other"}
+    _write_cases(dataset, [first, other, second])
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"previous")
+    run = output / "logs/run_evaluation/manual"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+
+    with patch("swebench.run_evaluation") as backend:
+        rejected = CliRunner().invoke(app, args)
+        assert rejected.exit_code == 1, rejected.output
+        assert "duplicate" in rejected.output.lower() and "case-1" in rejected.output
+        backend.assert_not_called()
+        assert latest.read_bytes() == b"previous"
+        assert not run.exists()
+        assert not (output / "prediction-inputs").exists()
+
+        # The same run ID works once the selected task is unique.
+        _write_cases(dataset, [first, other, other])
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, result.exception
+        assert backend.call_args.kwargs["instance_ids"] == ["case-1"]
+
+
+def test_resume_checks_newly_selected_ids_in_unchanged_dataset(tmp_path: Path) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / "tasks.jsonl"
+    _write_cases(dataset, [{"instance_id": k} for k in ("case-1", "case-2", "case-2")])
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        assert CliRunner().invoke(app, args).exit_code == 0
+        latest = tmp_path / "evaluate/predictions.normalized.json"
+        saved = latest.read_bytes()
+        source.write_bytes(source.read_bytes().replace(b"case-1", b"case-2"))
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1 and "case-2" in result.output
+        backend.assert_called_once()
+        assert latest.read_bytes() == saved
+
+
 @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
 def test_local_dataset_revision_cannot_reuse_a_pass(tmp_path: Path, suffix: str) -> None:
     source = _predictions(tmp_path)
     dataset = tmp_path / f"tasks{suffix}"
-    # The backend is stubbed here: all three file formats must be compared as bytes.
-    dataset.write_bytes(b'{"instance_id":"case-1","test_patch":"v1"}')
+    _write_cases(dataset, [{"instance_id": "case-1", "test_patch": "v1"}])
     args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id"]
     output = tmp_path / "evaluate"
     run = output / "logs/run_evaluation/manual"
@@ -187,7 +242,7 @@ def test_local_dataset_revision_cannot_reuse_a_pass(tmp_path: Path, suffix: str)
         assert repeat.exit_code == 0, repeat.exception
         assert backend.call_count == 2
 
-        dataset.write_bytes(dataset.read_bytes().replace(b"v1", b"v2"))
+        _write_cases(dataset, [{"instance_id": "case-1", "test_patch": "v2"}])
         latest = output / "predictions.normalized.json"
         latest.write_bytes(b"previous result")
         saved = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
