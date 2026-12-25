@@ -82,3 +82,27 @@ def test_clean_model_patch_diff_drops_new_root_helper_scripts_only() -> None:
     assert cleaned is not None
     assert "diff --git a/test_fix.py b/test_fix.py" not in cleaned
     assert "diff --git a/pkg/test_fix.py b/pkg/test_fix.py" in cleaned
+
+
+def test_patch_diff_exclude_pathspecs_are_depth_independent() -> None:
+    for expected in (
+        ":(exclude,glob)**/test/**",
+        ":(exclude,glob)**/*.patch",
+        ":(exclude,glob)**/*.log",
+        ":(exclude,glob)**/.runner/**",
+        ":(exclude,glob)**/.local/**",
+        ":(exclude,glob)**/*.pyo",
+        ":(exclude,glob)**/requirements*.txt",
+    ):
+        assert expected in PATCH_DIFF_EXCLUDE_PATHSPECS
+    for pathspec in PATCH_DIFF_EXCLUDE_PATHSPECS:
+        if not pathspec.startswith(":(exclude,glob)**/"):
+            nested = ":(exclude,glob)**/" + pathspec[len(":(exclude,glob)") :]
+            assert nested in PATCH_DIFF_EXCLUDE_PATHSPECS, pathspec
+
+
+def test_repo_exclude_rules_have_matching_diff_pathspecs() -> None:
+    for rule in REPO_EXCLUDE_RULES:
+        if not rule.startswith("#"):
+            stem = rule.rstrip("/")
+            assert any(stem in pathspec for pathspec in PATCH_DIFF_EXCLUDE_PATHSPECS), rule

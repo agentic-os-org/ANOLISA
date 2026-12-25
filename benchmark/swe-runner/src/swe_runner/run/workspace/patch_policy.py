@@ -39,6 +39,7 @@ REPO_EXCLUDE_RULES = (
     "*.sqlite3",
 )
 
+
 # Git pathspec excludes applied when generating the final ``git diff``.
 # These paths are known to break SWE-bench's ``patch`` apply step:
 #   * ``*.mo`` / ``*.db`` / ``*.sqlite*`` produce binary diffs.
@@ -46,13 +47,32 @@ REPO_EXCLUDE_RULES = (
 #   * Tests and docs are useful during exploration but should not be submitted.
 #   * Project/build configuration exclusions match the current benchmark scope.
 #   * Tooling side effects such as ``.openclaw`` and ``AGENTS.md`` are never fixes.
-PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
+# Root-anchored patterns are expanded with a ``**/`` variant so the same rule
+# applies to nested paths as well.
+def _nested_exclude_pathspec(pathspec: str) -> str | None:
+    """Return the depth-independent variant of a root-anchored exclude pathspec."""
+    prefix = ":(exclude,glob)"
+    if not pathspec.startswith(prefix) or pathspec.startswith(f"{prefix}**/"):
+        return None
+    return f"{prefix}**/{pathspec[len(prefix) :]}"
+
+
+def _nested_exclude_pathspecs(pathspecs: tuple[str, ...]) -> tuple[str, ...]:
+    """Return exclude pathspecs that also match nested repository paths."""
+    expanded: list[str] = []
+    for pathspec in pathspecs:
+        expanded.append(pathspec)
+        nested = _nested_exclude_pathspec(pathspec)
+        if nested is not None:
+            expanded.append(nested)
+    return tuple(expanded)
+
+
+_PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
     # Test suites and test helper files.
     ":(exclude,glob)tests/**",
     ":(exclude,glob)test/**",
     ":(exclude,glob)testing/**",
-    ":(exclude,glob)**/tests/**",
-    ":(exclude,glob)**/testing/**",
     ":(exclude,glob)**/test_*.py",
     ":(exclude,glob)**/conftest.py",
     # Documentation and generated reports.
@@ -100,6 +120,7 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
     # Build artefacts, dependency directories, and tool caches.
     ":(exclude,glob)**/*.mo",
     ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)*.pyo",
     ":(exclude,glob)**/__pycache__/**",
     ":(exclude,glob)**/*.db",
     ":(exclude,glob)**/*.sqlite",
@@ -115,8 +136,12 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
     ":(exclude,glob).mypy_cache/**",
     ":(exclude,glob).ruff_cache/**",
     ":(exclude,glob).openclaw/**",
+    ":(exclude,glob).runner/**",
+    ":(exclude,glob).local/**",
     ":(exclude,glob)AGENTS.md",
 )
+
+PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = _nested_exclude_pathspecs(_PATCH_DIFF_EXCLUDE_PATHSPECS)
 
 _BINARY_MARKER_RE = re.compile(r"^Binary files .+ differ\s*$")
 _GIT_BINARY_PATCH_RE = re.compile(r"^GIT binary patch\s*$")

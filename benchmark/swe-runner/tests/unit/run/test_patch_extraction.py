@@ -329,3 +329,32 @@ class TestExtractPatch:
         assert result is not None
         assert _SAMPLE_DIFF_FRAGMENT in result
         assert "verify_local.py" not in result
+
+    def test_extract_patch_excludes_nested_test_and_agent_artifact_paths(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        (tmp_path / "foo.py").write_text("print('new')\n", encoding="utf-8")
+        nested_paths = (
+            "sub/test/test_foo.py",
+            "sub/foo.patch",
+            "sub/requirements-dev.txt",
+            "sub/.runner/state.json",
+            "sub/mod.pyo",
+        )
+        for rel_path in nested_paths:
+            target = tmp_path / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("generated\n", encoding="utf-8")
+        result = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+        assert result is not None
+        assert _SAMPLE_DIFF_FRAGMENT in result
+        assert "+print('new')" in result
+        for rel_path in nested_paths:
+            assert rel_path not in result
+
+    def test_extract_patch_returns_none_when_only_nested_excluded_paths_change(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        for rel_path in ("sub/test/test_foo.py", "sub/foo.patch", "sub/.runner/state.json", "sub/mod.pyo"):
+            target = tmp_path / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("generated\n", encoding="utf-8")
+        assert extract_patch(work_dir=tmp_path, base_revision=base_revision) is None
