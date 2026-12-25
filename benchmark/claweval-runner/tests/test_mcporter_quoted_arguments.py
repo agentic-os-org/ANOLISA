@@ -40,6 +40,26 @@ from ce_runner.session_trace_converter import convert_session_to_trace
             'mcporter call --config "/tmp/my config.json" lookup query:"two words"',
             {"query": "two words"},
         ),
+        (
+            'mcporter --config "/tmp/my config.json" call lookup query:"two words"',
+            {"query": "two words"},
+        ),
+        (
+            (
+                "/bin/mcporter --root=. --log-level warn call --config=run.json "
+                "claw-eval-demo.lookup --oauth-timeout 60 query:test"
+            ),
+            {"query": "test"},
+        ),
+        (
+            'mcporter call lookup --config "env=local.json" query:plain',
+            {"query": "plain"},
+        ),
+        ("mcporter --root . call lookup -- --config", {}),
+        ("mcporter call --config --team.json lookup q:test", {"q": "test"}),
+        ("mcporter --config --team.json call lookup q:test", {"q": "test"}),
+        ("mcporter --root --team/dir call lookup q:test", {"q": "test"}),
+        ("mcporter --config=--team call lookup q:test", {"q": "test"}),
         ('mcporter call "lookup" query:"two words"', {"query": "two words"}),
         (r"mcporter call lookup query:two\ words", {"query": "two words"}),
         (
@@ -86,10 +106,20 @@ def test_virtual_request_keeps_shell_parameters(
     "command",
     [
         'echo "mcporter call lookup query:invented"',
-        'echo data > mcporter call lookup query:invented',
+        "echo data > mcporter call lookup query:invented",
         'mcporter call lookup query:"unterminated',
         "mcporter call missing query:ignored",
         "mcporter call --config",
+        "mcporter --config x list lookup",
+        "mcporter --config= call lookup",
+        "mcporter --root --config x call lookup",
+        "mcporter --config -- call lookup",
+        "mcporter --config --team call lookup",
+        "mcporter call --config --team=x lookup",
+        "mcporter call --config -v=1 lookup",
+        "mcporter --unknown x call lookup",
+        "mcporter --config run.json && call lookup",
+        "echo mcporter --config run.json call lookup",
         "printf lookup",
     ],
 )
@@ -104,12 +134,25 @@ def test_unrecognized_commands_keep_only_original_exec_dispatch(
 @pytest.mark.parametrize(
     ("command", "details", "expected"),
     [
+        (
+            "mcporter --config=run.json call lookup",
+            {"status": "completed", "exitCode": 1},
+            500,
+        ),
         ("mcporter call lookup;", {"status": "completed", "exitCode": 1}, 500),
         ('mcporter call lookup query:"two\nlines"', {"status": "failed"}, 500),
         ("mcporter call lookup&&(exit 1)", {"status": "completed", "exitCode": 1}, 200),
         ("mcporter call lookup;(exit 1)", {"status": "completed", "exitCode": 1}, 200),
-        ("mcporter call lookup 2>/dev/null", {"status": "completed", "exitCode": 1}, 500),
-        ("/bin/mcporter call --config config.json lookup", {"status": "failed", "exitCode": 127}, 500),
+        (
+            "mcporter call lookup 2>/dev/null",
+            {"status": "completed", "exitCode": 1},
+            500,
+        ),
+        (
+            "/bin/mcporter call --config config.json lookup",
+            {"status": "failed", "exitCode": 127},
+            500,
+        ),
         ("mcporter call lookup", {"status": "failed", "exitCode": None}, 500),
         ("mcporter call lookup", {"status": "completed", "exitCode": 0}, 200),
         ("mcporter call lookup", {"status": "completed", "exitCode": True}, 200),

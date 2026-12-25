@@ -505,6 +505,35 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     return {**payload, **named}
 
 
+def _mcporter_call_args(argv: list[str]) -> list[str]:
+    """Match MCPorter's global option extraction before it selects a command."""
+    options = {"--config", "--root", "--log-level", "--oauth-timeout"}
+    remaining = []
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--":
+            remaining.append(token)
+            remaining.extend(tokens)
+            break
+        flag, inline, value = token.partition("=")
+        if flag not in options:
+            remaining.append(token)
+            continue
+        if not inline:
+            value = next(tokens, "")
+            # Dots and slashes distinguish paths like --team.json from flags.
+            # MCPorter treats registered short flags as options even with =.
+            if (
+                value == "--"
+                or re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]*(?:=.*)?", value)
+                or value.partition("=")[0] in ("-h", "-v", "-V")
+            ):
+                return []
+        if not value.strip():
+            return []
+    return remaining[1:] if remaining[:1] == ["call"] else []
+
+
 def _parse_mcporter_call(
     command: str, task_tools: set[str]
 ) -> tuple[str, dict[str, Any], bool] | None:
@@ -521,21 +550,18 @@ def _parse_mcporter_call(
 
     separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
     command_boundaries = {";", "&&", "||", "|", "&", "("}
-    arguments: list[str] = []
     for index, token in enumerate(tokens[:-1]):
-        if (
-            token.rsplit("/", 1)[-1] == "mcporter"
-            and tokens[index + 1] == "call"
-            and (index == 0 or tokens[index - 1] in command_boundaries)
-        ):
-            for argument in tokens[index + 2:]:
-                if argument in separators:
-                    break
-                arguments.append(argument)
+        if token.rsplit("/", 1)[-1] != "mcporter":
+            continue
+        if index and tokens[index - 1] not in command_boundaries:
+            continue
+        end = index + 1
+        while end < len(tokens) and tokens[end] not in separators:
+            end += 1
+        arguments = _mcporter_call_args(tokens[index + 1 : end])
+        if arguments:
             break
-    if arguments[:1] == ["--config"]:
-        arguments = arguments[2:]
-    if not arguments:
+    else:
         return None
 
     first_arg, *parameters = arguments

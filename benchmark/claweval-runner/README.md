@@ -849,6 +849,11 @@ or `--params` in the virtual tool request. Named pairs override JSON fields.
 Reconvert the original session before regrading if a trace lost request
 fields such as `job_id`. Conversion does not run commands or read argument files.
 
+Global options such as `--config` can appear before or after `call`.
+For example, `mcporter --config run.json call lookup` and
+`mcporter call --config run.json lookup` now produce the same tool record
+and use the same branch checks. Reconvert affected sessions before grading.
+
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
