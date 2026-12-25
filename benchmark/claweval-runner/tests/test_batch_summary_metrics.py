@@ -58,6 +58,34 @@ def test_check_uses_the_recorded_trial_sum_without_accepting_stale_scores(
     _check(tmp_path, module, data, summary)
 
 
+@pytest.mark.parametrize("keep_first", [True, False])
+def test_pass_counts_cannot_restore_an_archived_task_mean(
+    tmp_path, monkeypatch, keep_first
+):
+    module = _analyze(monkeypatch)
+    first = {"passed": True, "task_score": 0.75}
+    detail = [first, first] if keep_first else []
+    data = [
+        {"task_id": "A", "avg_score": 0.75, "trials": detail},
+        {"task_id": "B", "avg_score": 0.9001},
+    ]
+    # B scored 0.9 and 0.9001. Its rounded mean cannot replace 0.90005
+    # when computing the batch score, even though all four passes are known.
+    summary = {
+        "trials_per_task": 2,
+        "pass_at_2": 2,
+        "pass_hat_2": 2,
+        "mean_pass_at_1": 1.0,
+        "avg_score": 0.825,
+    }
+    payload, _ = _check(tmp_path, module, data, summary)
+    assert json.loads(payload) == summary
+    with pytest.raises(ValueError, match="avg_score"):
+        _check(tmp_path, module, data, dict(summary, avg_score=True))
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, dict(summary, mean_pass_at_1=0.75))
+
+
 def test_rejects_all_pass_count_above_any_pass_count(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     data = [{"task_id": "A", "trials": [{}, {}]}]

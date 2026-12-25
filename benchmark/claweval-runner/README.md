@@ -1162,6 +1162,10 @@ within each task so reordering attempts cannot flip the task verdict
 at the four-decimal pass boundary. The analyzer uses the original
 built-in `sum` for summaries without this field.
 
+If a task has no trial rows, the analyzer still checks the pass metrics
+but skips recomputing `avg_score`. A task's rounded average cannot recover
+the exact mean used in the batch score.
+
 Keep the original task order
 in `batch_results.json`. Like the runner, the script adds unrounded task
 means in file order, skips tasks with no valid trials and rounds the

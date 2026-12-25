@@ -332,6 +332,12 @@ def _check_runner_means(
         if summary["trial_score_sum"] != "fsum":
             raise ValueError("unknown trial_score_sum in batch_summary.json")
         trial_sum = math.fsum
+    # Pass counters can determine the exact pass rate without revealing
+    # a missing task's unrounded score. Never average just the retained tasks.
+    if sum(len(group) for group in groups) != attempts:
+        if not _finite_number(summary["avg_score"]):
+            raise ValueError("avg_score must be a finite number")
+        return
     # Match batch_runner's sequential addition in result order. Using
     # sum() across tasks can change the last digit after rounding.
     score_sum = 0.0
