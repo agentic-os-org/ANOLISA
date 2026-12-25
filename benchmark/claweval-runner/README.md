@@ -1311,6 +1311,13 @@ the same tasks. For example, if one task has both a pass and a failure,
 `pass_at_2` must exceed `pass_hat_2` by at least one. Any reported count
 also constrains the possible mean for the remaining unknown trials.
 
+For a nonempty batch with N trials per task, the analyzer checks
+`mean_pass_at_1` against the nearest whole number of passes allowed by
+the recorded trials and counters. It allows floating-point rounding at
+either bound. With one failure and one unknown in a two-trial batch,
+only `0` and `0.5` are possible, even if the summary omits the other
+pass counters.
+
 If the summary includes `mean_pass_at_1` and the pass counts and trial
 scores are known, the script checks `avg_score` by averaging each task's
 mean score over its valid trials. This catches retries that change
