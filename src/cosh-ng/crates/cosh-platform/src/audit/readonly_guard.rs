@@ -13,13 +13,16 @@ pub(super) fn has_write_capability(action: &Action) -> bool {
     }
     let args = collect_args(action);
     match action.operation.as_str() {
+        "ag" => ag_runs_pager(&args),
         "date" => date_sets_clock(&args),
         "file" => file_compiles_magic(&args),
+        "go" => go_writes_or_runs_program(&args),
         "hostname" => !hostname_is_read_only(&args),
         "ifconfig" => !ifconfig_is_read_only(&args),
         "ip" => !ip_is_read_only(&args),
         "journalctl" => journalctl_has_side_effects(&args),
         "rg" => rg_runs_external_program(&args),
+        "rpm" => rpm_writes_or_runs_program(&args),
         "sort" => sort_writes_or_runs_program(&args),
         "ss" => ss_writes_or_kills(&args),
         "uniq" => !uniq_is_read_only(&args),
@@ -282,6 +285,60 @@ fn ss_writes_or_kills(args: &[&str]) -> bool {
             || is_long_option_prefix(token, "--diag", 4)
             || short_cluster_has(token, 'K', "fAFN")
             || short_cluster_has(token, 'D', "fAFN")
+    })
+}
+
+/// `ag --pager=PROG` pipes the matches into PROG.
+///
+/// This and the next two guards also look behind `--`: it may be the value of
+/// the option before it, as in `rpm -q --qf -- --pipe=PROG`.
+fn ag_runs_pager(args: &[&str]) -> bool {
+    args.iter()
+        .any(|token| is_long_option_prefix(token, "--pager", 5))
+}
+
+/// `go env -w`/`-u` edit the user's Go configuration, `go list -toolexec=PROG`
+/// can run PROG and `go list -mod=mod` may update `go.mod`. The go command
+/// accepts one or two dashes.
+fn go_writes_or_runs_program(args: &[&str]) -> bool {
+    let Some((subcommand, rest)) = args.split_first() else {
+        return false;
+    };
+    rest.iter().enumerate().any(|(idx, token)| {
+        let Some(flag) = token.strip_prefix("--").or_else(|| token.strip_prefix('-')) else {
+            return false;
+        };
+        let (name, value) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, rest.get(idx + 1).copied()),
+        };
+        match *subcommand {
+            "env" => matches!(name, "w" | "u"),
+            "list" => name == "toolexec" || (name == "mod" && value == Some("mod")),
+            _ => false,
+        }
+    })
+}
+
+/// Query mode still accepts options that run a program (`--pipe`), expand
+/// `%(...)` shell macros from the command line or a file, or reset the modes,
+/// owners and capabilities of installed files.
+fn rpm_writes_or_runs_program(args: &[&str]) -> bool {
+    args.iter().any(|token| {
+        let name = token.split_once('=').map_or(*token, |(name, _)| name);
+        matches!(
+            name,
+            "--pipe"
+                | "--define"
+                | "--eval"
+                | "--load"
+                | "--macros"
+                | "--restore"
+                | "--setcaps"
+                | "--setperms"
+                | "--setugids"
+        ) || short_cluster_has(token, 'D', "E")
+            || short_cluster_has(token, 'E', "D")
     })
 }
 
