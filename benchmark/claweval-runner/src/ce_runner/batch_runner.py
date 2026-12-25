@@ -71,6 +71,7 @@ from .sandbox import (
     save_env_snapshot,
     trial_error_message,
 )
+from .sandbox_helpers import resolve_sandbox_image, validate_sandbox_image
 from .session_trace_converter import fetch_audit_data
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
@@ -309,6 +310,17 @@ def _run_batch(
         log(f"[ERROR] {error}")
         sys.exit(1)
 
+    raw_sandbox_image = getattr(args, "sandbox_image", None)
+    try:
+        sandbox_image = (
+            None
+            if raw_sandbox_image is None
+            else validate_sandbox_image(raw_sandbox_image)
+        )
+    except ValueError as error:
+        log(f"[ERROR] Invalid --sandbox-image: {error}")
+        sys.exit(1)
+
     raw_tasks_dir = getattr(args, "tasks_dir", None)
     if raw_tasks_dir is None:
         tasks_dir = os.path.join(_REPO_DIR, "claw-eval", "tasks")
@@ -327,7 +339,6 @@ def _run_batch(
     config_path = args.config
     timeout = args.timeout
     trials = args.trials
-    sandbox_image = getattr(args, "sandbox_image", None)
     chunk_size = getattr(args, "chunk_size", None)
     if chunk_size is None:
         chunk_size = parallel
@@ -880,7 +891,7 @@ def _run_batch(
             from .sandbox_helpers import start_sandbox_container, stop_sandbox_container
 
             sandbox_host_port = slot["sandbox_host_port"]
-            sandbox_image_slot = slot.get("sandbox_image", "claw-eval-agent:latest")
+            sandbox_image_slot = resolve_sandbox_image(slot.get("sandbox_image"))
             run_id = f"{task_id}-t{trial}-{int(time.time())}"
             try:
                 handle = start_sandbox_container(

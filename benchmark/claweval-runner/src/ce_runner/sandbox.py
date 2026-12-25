@@ -32,6 +32,7 @@ import httpx
 
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
+from .sandbox_helpers import resolve_sandbox_image
 from .snapshot_images import sandbox_reference_paths
 
 if TYPE_CHECKING:
@@ -468,7 +469,7 @@ def inject_sandbox_files(
 
 
 def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
-                         model_config: dict, sandbox_image: str = None,
+                         model_config: dict, sandbox_image: str | None = None,
                          timeout: int = DEFAULT_AGENT_TIMEOUT_S,
                          gateway_port: int = 0,
                          ua_config: dict = None,
@@ -476,6 +477,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          skip_cleanup_dirs: bool = False,
                          *, on_unarchived_session: Callable[[str], None] | None = None) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
+    resolved_image = resolve_sandbox_image(sandbox_image)
     from .infra import (_resolve_config_path, cleanup_mock_services,
                         configure_tools, kill_mcp_bridges, reset_services,
                         restart_gateway, start_mock_services)
@@ -491,7 +493,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
     try:
         # --- Start Docker container ---
         sandbox_cfg = SandboxConfig(
-            image=sandbox_image or "claw-eval-agent:latest",
+            image=resolved_image,
         )
         runner = SandboxRunner(sandbox_cfg)
 

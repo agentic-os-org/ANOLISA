@@ -30,11 +30,51 @@ Usage (inside _execute_one):
 from __future__ import annotations
 
 import time
+import unicodedata
 from typing import Any
 
 import httpx
 
 from ._common import log
+
+DEFAULT_SANDBOX_IMAGE = "claw-eval-agent:latest"
+
+
+def validate_sandbox_image(image: object) -> str:
+    """Validate an explicit Docker sandbox image reference.
+
+    Rejects non-strings, blank values, Unicode ``Cc`` control characters
+    (C0/DEL/C1), any whitespace, and leading ``-`` so invalid image names
+    fail before dry-run acceptance, config mutation, or Docker startup.
+    """
+    if not isinstance(image, str):
+        raise ValueError(
+            f"sandbox image must be a non-empty string, got {type(image).__name__}"
+        )
+    if not image:
+        raise ValueError("sandbox image must not be blank")
+    if any(unicodedata.category(ch) == "Cc" for ch in image):
+        raise ValueError(
+            f"Invalid sandbox image {image!r}: control characters are not allowed"
+        )
+    if not image.strip():
+        raise ValueError("sandbox image must not be blank")
+    if any(ch.isspace() for ch in image):
+        raise ValueError(
+            f"Invalid sandbox image {image!r}: whitespace is not allowed"
+        )
+    if image.startswith("-"):
+        raise ValueError(
+            f"Invalid sandbox image {image!r}: must not start with '-'"
+        )
+    return image
+
+
+def resolve_sandbox_image(image: object = None) -> str:
+    """Return the validated Docker image name, or :data:`DEFAULT_SANDBOX_IMAGE` if omitted."""
+    if image is None:
+        return DEFAULT_SANDBOX_IMAGE
+    return validate_sandbox_image(image)
 
 
 def start_sandbox_container(
@@ -49,6 +89,7 @@ def start_sandbox_container(
 
     Returns a ContainerHandle (from claw_eval.runner.sandbox_runner).
     """
+    image = validate_sandbox_image(image)
     from claw_eval.runner.sandbox_runner import ContainerHandle
 
     import docker
