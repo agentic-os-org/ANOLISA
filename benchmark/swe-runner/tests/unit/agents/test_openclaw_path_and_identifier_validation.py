@@ -174,6 +174,36 @@ def test_config_env_paths_reject_control_characters(
             config_mod.resolve_openclaw_config_path(bad_path)
 
 
+def test_config_env_paths_reject_control_characters_before_trimming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    for env_name in ("OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
+        for bad_value in (
+            f"{state_dir}\t",
+            f"{state_dir}\n",
+            f"\t{state_dir}",
+            f" {state_dir}\r\n",
+        ):
+            monkeypatch.setenv(env_name, bad_value)
+            with pytest.raises(RuntimeError, match=f"Invalid {env_name}"):
+                config_mod.resolve_openclaw_state_dir()
+            monkeypatch.delenv(env_name)
+
+    config_path = tmp_path / "openclaw.json"
+    for bad_value in (
+        f"{config_path}\t",
+        f"{config_path}\n",
+        f"\t{config_path}",
+        f" {config_path}\r\n",
+    ):
+        monkeypatch.setenv("OPENCLAW_CONFIG_PATH", bad_value)
+        with pytest.raises(RuntimeError, match="Invalid OPENCLAW_CONFIG_PATH"):
+            config_mod.resolve_openclaw_config_path_from_env()
+        monkeypatch.delenv("OPENCLAW_CONFIG_PATH")
+
+
 def test_config_env_paths_preserve_valid_spaced_and_padded_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
