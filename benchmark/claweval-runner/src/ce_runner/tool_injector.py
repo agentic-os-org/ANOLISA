@@ -701,12 +701,13 @@ class ToolInjector:
             mock_name = mock_mcp_name(task_id)
             sandbox_mcp = sandbox_mcp_name(task_id)
             for mcp_key in (mock_name, sandbox_mcp):
-                if mcp_key in seen_mcp_keys:
+                normalized_key = mcp_key.lower()
+                if normalized_key in seen_mcp_keys:
                     raise ValueError(
                         f"Duplicate effective MCP server key {mcp_key!r} in parallel setup: "
-                        f"{seen_mcp_keys[mcp_key]} and {task_yaml}"
+                        f"{seen_mcp_keys[normalized_key]} and {task_yaml}"
                     )
-                seen_mcp_keys[mcp_key] = task_yaml
+                seen_mcp_keys[normalized_key] = task_yaml
 
             mcp_servers[mock_name] = {
                 "command": _PYTHON,
