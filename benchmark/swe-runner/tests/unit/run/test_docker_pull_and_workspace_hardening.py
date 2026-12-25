@@ -338,3 +338,80 @@ def test_cleanup_removes_file_work_dir_and_logs_removed(tmp_path: Path, caplog: 
 
     assert not work_file.exists()
     assert "DOCKER_WORKDIR_REMOVED instance=case-3" in caplog.text
+
+
+def test_remove_path_returns_false_when_path_inspection_raises(tmp_path: Path) -> None:
+    target = tmp_path / "workdir"
+    target.mkdir()
+
+    with patch.object(Path, "exists", side_effect=PermissionError("access denied")):
+        assert _remove_path(target) is False
+
+
+def test_cleanup_remove_error_does_not_mask_primary_interrupt(tmp_path: Path) -> None:
+    target = tmp_path / "workdir"
+    target.mkdir()
+    manager = DockerManager(image_name="img:latest", instance_id="case-interrupt", work_dir=target)
+    manager._container_id = "cid-123"
+    interrupt = KeyboardInterrupt("ctrl-c during docker stop")
+
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=interrupt),
+        patch("swe_runner.run.workspace.docker._remove_path", side_effect=PermissionError("access denied")),
+        pytest.raises(KeyboardInterrupt) as caught,
+    ):
+        manager.cleanup(timeout=0)
+
+    assert caught.value is interrupt
+    assert manager.container_id is None
+
+
+def test_prepare_cleanup_remove_error_does_not_mask_primary_failure(tmp_path: Path) -> None:
+    work_dir = tmp_path / "repo"
+    primary = RuntimeError("docker cp failed")
+
+    def _run_side_effect(cmd: list[str], **kwargs) -> CommandResult:
+        if cmd[:2] == ["docker", "cp"]:
+            raise primary
+        return _ok()
+
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=_run_side_effect),
+        patch("swe_runner.run.workspace.docker.install_repo_exclude_rules"),
+        patch(
+            "swe_runner.run.workspace.docker._remove_path",
+            side_effect=[False, PermissionError("access denied")],
+        ) as remove,
+        pytest.raises(RuntimeError) as caught,
+    ):
+        prepare_workspace_from_image("img:latest", instance_id="sample", work_dir=work_dir)
+
+    assert caught.value is primary
+    assert remove.call_count == 2
+
+
+def test_start_rollback_remove_error_does_not_mask_primary_failure(tmp_path: Path) -> None:
+    work_dir = tmp_path / "workdir"
+    work_dir.mkdir()
+    manager = DockerManager(image_name="img:latest", instance_id="case-start", work_dir=work_dir)
+    primary = RuntimeError("docker run failed")
+
+    def _run_side_effect(cmd: list[str], **kwargs) -> CommandResult:
+        if cmd[:2] == ["docker", "run"]:
+            raise primary
+        return _ok()
+
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=_run_side_effect),
+        patch("swe_runner.run.workspace.docker.install_repo_exclude_rules"),
+        patch(
+            "swe_runner.run.workspace.docker._remove_path",
+            side_effect=[False, PermissionError("access denied")],
+        ) as remove,
+        pytest.raises(RuntimeError) as caught,
+    ):
+        manager.start()
+
+    assert caught.value is primary
+    assert remove.call_count == 2
+    assert manager.container_id is None
