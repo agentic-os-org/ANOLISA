@@ -159,6 +159,46 @@ def test_load_attempted_instance_ids_warns_on_undecodable_result_file(
     assert "healthy.json" not in skip_records[0].getMessage()
 
 
+def test_load_attempted_instance_ids_skips_duplicate_success_fields(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Duplicate fields are malformed regardless of which value comes last."""
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    payloads = {
+        "ok": '{"instance_id":"ok","success":true}',
+        "failed": '{"instance_id":"failed","success":false}',
+        "a": '{"instance_id":"a","success":false,"success":true}',
+        "b": '{"instance_id":"b","success":true,"success":false}',
+    }
+    for name, payload in payloads.items():
+        (results_dir / f"{name}.json").write_text(payload, encoding="utf-8")
+
+    store = RunOutputStore(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="swe_runner.run.io.output_store"):
+        assert store.load_attempted_instance_ids(successful_only=False) == {"ok", "failed"}
+        assert store.load_attempted_instance_ids(successful_only=True) == {"ok"}
+        assert store.check_resume("cosh", successful_only=True) == {"ok"}
+
+    skip_records = [r for r in caplog.records if r.getMessage().startswith("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP")]
+    assert len(skip_records) == 6
+    assert all("a.json" in r.getMessage() or "b.json" in r.getMessage() for r in skip_records)
+    assert all("duplicate field" in r.getMessage() for r in skip_records)
+
+
+def test_load_attempted_instance_ids_skips_nested_duplicate_fields(tmp_path: Path) -> None:
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    (results_dir / "ok.json").write_text('{"instance_id":"ok","success":true}', encoding="utf-8")
+    (results_dir / "nested.json").write_text(
+        '{"instance_id":"nested","success":true,"agent_result":{"success":false,"success":true}}',
+        encoding="utf-8",
+    )
+
+    assert RunOutputStore(tmp_path).load_attempted_instance_ids() == {"ok"}
+    assert RunOutputStore(tmp_path).load_attempted_instance_ids(successful_only=True) == {"ok"}
+
+
 def test_write_run_metadata_merges_existing_payload(tmp_path: Path) -> None:
     store = RunOutputStore(tmp_path)
     store.write_run_metadata(
