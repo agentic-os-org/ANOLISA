@@ -10,15 +10,15 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-OS_RELEASE_FILE="/etc/os-release"
-KERNEL_HEADERS_DIR="/usr/include/linux"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+KERNEL_HEADERS_DIR="${KERNEL_HEADERS_DIR:-/usr/include/linux}"
 
 usage() {
     printf '%s\n' \
         'Usage: ./verify-env.sh [-h|--help]' \
         '' \
-        'Verify Alinux4 kernel development prerequisites, headers, tool versions,' \
-        'and compile a temporary test kernel module.'
+        'Verify Alinux4, Debian, or Ubuntu kernel development prerequisites, headers,' \
+        'tool versions, and compile a temporary test kernel module.'
 }
 
 while [ $# -gt 0 ]; do
@@ -140,14 +140,29 @@ else
 fi
 echo ""
 
+PKG_MGR=""
+DEB_ARCH=""
+if PKG_MGR=$(detect_package_query_manager); then
+    if [ "$PKG_MGR" = apt-get ]; then
+        DEB_ARCH=$(detect_debian_architecture) || DEB_ARCH=""
+    fi
+    set_package_lists
+fi
+
 # Step 2: Required Packages
 echo -e "${BLUE}Step 2: Required Packages${NC}"
-PACKAGES=("gcc" "gcc-c++" "make" "binutils" "flex" "bison" "libelf-devel" "openssl-devel" "ncurses-devel" "pahole" "perl" "python3" "kmod")
-RPM_AVAILABLE=0
-command -v rpm &>/dev/null && RPM_AVAILABLE=1
-
-if [ "$RPM_AVAILABLE" -ne 1 ]; then
-    check_fail "rpm command not found (cannot verify installed RPM packages)"
+if [ -z "$PKG_MGR" ]; then
+    check_fail "rpm command not found (cannot verify installed packages; install dpkg-query or rpm)"
+elif [ "$PKG_MGR" = apt-get ] && [ -z "$DEB_ARCH" ]; then
+    check_fail "cannot determine native Debian package architecture (dpkg --print-architecture failed)"
+elif [ "$PKG_MGR" = apt-get ]; then
+    for pkg in "${PACKAGES[@]}"; do
+        if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
+            check_pass "$pkg"
+        else
+            check_fail "$pkg (missing)"
+        fi
+    done
 else
     for pkg in "${PACKAGES[@]}"; do
         rc=0
@@ -166,31 +181,41 @@ echo ""
 # Step 3: Kernel Development Packages
 echo -e "${BLUE}Step 3: Kernel Development Packages${NC}"
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
-    check_fail "kernel-devel (running kernel version unavailable)"
-    check_fail "kernel-headers (running kernel version unavailable)"
-elif [ "$RPM_AVAILABLE" -ne 1 ]; then
-    check_fail "rpm command not found (cannot verify kernel-devel-$KERNEL_VER or kernel-headers-$KERNEL_VER)"
+    if [ "$PKG_MGR" = apt-get ]; then
+        check_fail "linux-headers (running kernel version unavailable)"
+    else
+        check_fail "kernel-devel (running kernel version unavailable)"
+        check_fail "kernel-headers (running kernel version unavailable)"
+    fi
+elif [ -z "$PKG_MGR" ]; then
+    check_fail "rpm command not found (cannot verify kernel development packages for $KERNEL_VER)"
+elif [ "$PKG_MGR" = apt-get ] && [ -z "$DEB_ARCH" ]; then
+    check_fail "cannot determine native Debian package architecture (cannot verify ${KERNEL_PACKAGES[*]})"
+elif [ "$PKG_MGR" = apt-get ]; then
+    for pkg in "${KERNEL_PACKAGES[@]}"; do
+        if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
+            check_pass "$pkg"
+        else
+            check_fail "$pkg (missing)"
+        fi
+    done
 else
-    DEVEL_PKG="kernel-devel-$KERNEL_VER"
-    HEADERS_PKG="kernel-headers-$KERNEL_VER"
-
-    if rpm -q "$DEVEL_PKG" &>/dev/null; then
-        check_pass "$DEVEL_PKG"
-    else
-        check_fail "$DEVEL_PKG"
-    fi
-
-    if rpm -q "$HEADERS_PKG" &>/dev/null; then
-        check_pass "$HEADERS_PKG"
-    else
-        check_fail "$HEADERS_PKG"
-    fi
+    for pkg in "${KERNEL_PACKAGES[@]}"; do
+        if rpm -q "$pkg" &>/dev/null; then
+            check_pass "$pkg"
+        else
+            check_fail "$pkg"
+        fi
+    done
 fi
 echo ""
 
 # Step 4: Kernel Build Directory
 echo -e "${BLUE}Step 4: Kernel Build Directory${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    BUILD_DIR="$KERNEL_BUILD_DIR"
+fi
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     check_fail "Build directory unavailable (running kernel version invalid)"
 elif [ -d "$BUILD_DIR" ]; then

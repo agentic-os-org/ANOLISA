@@ -19,7 +19,7 @@ RED='\033[0;31m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-OS_RELEASE_FILE="/etc/os-release"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 echo "========================================"
 echo "  Kernel Development Environment Check"
@@ -38,21 +38,15 @@ echo "  Architecture: $ARCH"
 echo "  Kernel:       $KERNEL_VER"
 echo ""
 
-if command -v dpkg-query &>/dev/null &&
-    { command -v apt-get &>/dev/null || ! command -v rpm &>/dev/null; }; then
-    PKG_MGR=apt-get
-    if ! DEB_ARCH=$(dpkg --print-architecture 2>/dev/null) || [ -z "$DEB_ARCH" ]; then
+if ! PKG_MGR=$(detect_package_query_manager); then
+    echo "Error: cannot check installed packages. Install dpkg-query or rpm." >&2
+    exit 1
+fi
+if [ "$PKG_MGR" = apt-get ]; then
+    if ! DEB_ARCH=$(detect_debian_architecture); then
         echo "Error: cannot determine native Debian package architecture." >&2
         exit 1
     fi
-elif command -v rpm &>/dev/null; then
-    PKG_MGR=yum
-    if command -v dnf &>/dev/null; then
-        PKG_MGR=dnf
-    fi
-else
-    echo "Error: cannot check installed packages. Install dpkg-query or rpm." >&2
-    exit 1
 fi
 set_package_lists
 
@@ -69,17 +63,11 @@ echo ""
 
 MISSING=()
 check_package() {
-    local pkg="$1" status version arch flag state
+    local pkg="$1" version
     if [ "$PKG_MGR" = apt-get ]; then
-        # A hold changes the requested action, not the installed state.
-        # Multi-Arch packages can return one status row per architecture.
-        if status=$(dpkg-query -W -f='${Architecture} ${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null); then
-            while read -r arch flag state; do
-                if [[ ( "$arch" = "$DEB_ARCH" || "$arch" = all ) && "$flag $state" = "ok installed" ]]; then
-                    echo -e "  ${GREEN}✓${NC} $pkg"
-                    return 0
-                fi
-            done <<< "$status"
+        if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
+            echo -e "  ${GREEN}✓${NC} $pkg"
+            return 0
         fi
     elif version=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null) &&
         [[ "$version" =~ [^[:space:]] ]]; then
@@ -106,6 +94,9 @@ echo ""
 # Check kernel build directory
 echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    BUILD_DIR="$KERNEL_BUILD_DIR"
+fi
 BUILD_DIR_MISSING=false
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
