@@ -430,10 +430,18 @@ does. To reuse a trial, restore the original files or start a new batch.
 If all trials for a task are discarded by `--retry-failed`, the next
 attempt can use new files.
 
-The grader check covers the selected file at batch selection time.
-Imported helpers and other external fixtures are outside its scope. Older checkpoints
-still use the digests they have. Verify any unrecorded inputs before the
-first resume, since the next checkpoint records them as the baseline.
+New checkpoints also track files declared in `local_grader_files` and
+`sandbox_grader_files`. If a reference image or verification script changes,
+restore the original files or start a new batch before reusing grades.
+Identical files can move with the task. If an older checkpoint or legacy
+results lack those digests, start a new batch for tasks with grader files
+and retained grades, including failing grades. Tasks without grader files
+and retries that discard all errors and retain no grades can still resume.
+
+The grader code check covers the selected file at batch selection time.
+Imported helpers and other external fixtures are outside its scope.
+Check other unrecorded inputs before the first resume, since the next
+checkpoint records them as the baseline.
 
 New checkpoints also record the judge model ID. To reuse grades, including
 failed grades retained by `--retry-failed`, keep that ID or start a new batch.

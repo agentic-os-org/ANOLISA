@@ -267,6 +267,7 @@ def load_resume_state(
     saved_judge = None
     saved_graders = None
     saved_attachments = None
+    saved_grader_files = None
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
@@ -314,6 +315,13 @@ def load_resume_state(
             if not isinstance(saved_graders, dict):
                 raise ValueError(
                     f"{checkpoint_path}: expected task_grader_sha256 mapping"
+                )
+
+        if "task_grader_files_sha256" in data:
+            saved_grader_files = data["task_grader_files_sha256"]
+            if not isinstance(saved_grader_files, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_grader_files_sha256 mapping"
                 )
 
         if "task_attachment_sha256" in data:
@@ -424,6 +432,20 @@ def load_resume_state(
                 raise ValueError(
                     f"Task definition mismatch for {tid}. Restore the original "
                     "task.yaml or start a new trace directory."
+                )
+        if task_meta is not None:
+            references = task_meta[tid].get("task_grader_files_sha256", [])
+            if saved_grader_files is None:
+                # Never stamp today's references onto an unverified grade.
+                if references and not entry["trial"].get("error"):
+                    raise ValueError(
+                        f"Missing grader file digests for {tid}. "
+                        "Start a new batch to grade with the current files."
+                    )
+            elif saved_grader_files.get(tid) != references:
+                raise ValueError(
+                    f"Grader file mismatch for {tid}. Restore the original "
+                    "files or start a new trace directory."
                 )
         if task_meta is not None and saved_attachments is not None:
             current_files = task_meta[tid].get("task_attachment_sha256", [])
@@ -602,6 +624,10 @@ def write_batch_checkpoint(
         }
         checkpoint_payload["task_grader_sha256"] = {
             tid: meta.get("task_grader_sha256") for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_grader_files_sha256"] = {
+            tid: meta.get("task_grader_files_sha256", [])
+            for tid, meta in task_meta.items()
         }
         checkpoint_payload["task_attachment_sha256"] = {
             tid: meta.get("task_attachment_sha256", [])

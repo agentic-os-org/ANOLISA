@@ -137,20 +137,129 @@ def test_retry_can_establish_new_inputs_after_all_errors_are_discarded(batch):
         run(resume=True)
 
 
-def test_identical_files_after_relocation_and_legacy_checkpoint(batch):
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_relocated_files_and_legacy_attachments(batch, with_reference):
     task, traces, work, _, _, run = batch
+    if with_reference:
+        declare_reference(task)
     run()
     checkpoint = traces / "batch_checkpoint.json"
     data = json.loads(checkpoint.read_text())
     task.rename(task.with_name("T001_moved"))
     run(resume=True)
     data.pop("task_attachment_sha256", None)
+    if not with_reference:
+        data.pop("task_grader_files_sha256", None)
     checkpoint.write_text(json.dumps(data), encoding="utf-8")
     run(resume=True)
     assert work == [("T001", 1)]
-    saved = json.loads(checkpoint.read_text())["task_attachment_sha256"]["T001"]
+    updated = json.loads(checkpoint.read_text())
+    assert len(updated["task_grader_files_sha256"]["T001"]) == int(with_reference)
+    saved = updated["task_attachment_sha256"]["T001"]
     assert len(saved) == 2
     assert all(len(bytes.fromhex(digest)) == 32 for digest in saved)
+
+
+@pytest.mark.parametrize("results_only", [True, False])
+@pytest.mark.parametrize("passed", [True, False])
+def test_legacy_grade_cannot_acquire_a_new_reference(batch, results_only, passed):
+    task, traces, work, gateway, outcomes, run = batch
+    ref = declare_reference(task)
+    outcomes["T001", 1] = {"passed": passed, "task_score": float(passed)}
+    run()
+    checkpoint = traces / "batch_checkpoint.json"
+    if results_only:
+        checkpoint.unlink()
+    else:
+        data = json.loads(checkpoint.read_text())
+        data.pop("task_grader_files_sha256", None)
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    ref.write_bytes(b"different reference")
+    before = snapshot(traces)
+    gateway.clear()
+
+    with pytest.raises(SystemExit):
+        run(resume=True, retry=not passed)
+    assert not gateway
+    assert work == [("T001", 1)]
+    assert snapshot(traces) == before
+
+
+def declare_reference(task, field="local_grader_files"):
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write(f"{field}: [reference.bin]\n")
+    path = task / "reference.bin"
+    path.write_bytes(b"\x89PNG\x00\xff")
+    return path
+
+
+@pytest.mark.parametrize("field", ["local_grader_files", "sandbox_grader_files"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_resume_rejects_different_grading_inputs(batch, field, passed):
+    task, traces, work, gateway, outcomes, run = batch
+    ref = declare_reference(task, field)
+    outcomes["T001", 1] = {"passed": passed, "task_score": float(passed)}
+    run()
+    before = snapshot(traces)
+    gateway.clear()
+    ref.write_bytes(b"\x89PNG\x00\x01")
+
+    with pytest.raises(SystemExit):
+        run(resume=True, retry=not passed)
+    assert work == [("T001", 1)]
+    assert not gateway
+    assert snapshot(traces) == before
+
+
+def test_sandbox_reference_uses_task_then_project_root(batch):
+    task, _, work, _, _, run = batch
+    ref = declare_reference(task, "sandbox_grader_files")
+    shared = task.parents[1] / ref.name
+    ref.rename(shared)
+    run()
+    ref.write_bytes(shared.read_bytes())
+    run(resume=True)
+    ref.write_bytes(b"different local reference")
+    with pytest.raises(SystemExit):
+        run(resume=True)
+    assert work == [("T001", 1)]
+
+
+def test_grader_reference_changes_during_selection(batch, monkeypatch):
+    task, _, work, _, _, run = batch
+    ref = declare_reference(task)
+    setup = batch_runner.setup_parallel_workers
+
+    def swap(*args, **kwargs):
+        slots = setup(*args, **kwargs)
+        ref.write_bytes(b"new reference")
+        return slots
+
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", swap)
+    with pytest.raises(SystemExit):
+        run()
+    assert not work
+
+
+def test_retry_can_replace_an_absent_reference_after_discarding_errors(batch):
+    task, traces, work, _, outcomes, run = batch
+    ref = declare_reference(task)
+    ref.unlink()
+    outcomes["T001", 1] = {"error": "offline", "passed": False, "task_score": 0}
+    run()
+    outcomes.clear()
+    checkpoint = traces / "batch_checkpoint.json"
+    data = json.loads(checkpoint.read_text())
+    data.pop("task_grader_files_sha256", None)
+    checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    ref.write_bytes(b"restored")
+    run(resume=True, retry=True)
+    run(resume=True)
+    assert work == [("T001", 1), ("T001", 1)]
+    assert json.loads((traces / "batch_results.json").read_text())[0]["avg_passed"]
+    ref.unlink()
+    with pytest.raises(SystemExit):
+        run(resume=True)
 
 
 def test_unverifiable_file_does_not_replace_the_previous_checkpoint(batch):
