@@ -8,12 +8,16 @@ prune in separate steps and never executes docker.
 """
 
 import argparse
+import calendar
 import re
 import sys
 
 DURATION_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+\Z")
+_HOUR_MINUTE = r"(?:[01]\d|2[0-3]):[0-5]\d"
 TIMESTAMP_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\Z"
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    rf"(?:T{_HOUR_MINUTE}(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]{_HOUR_MINUTE})?)?\Z",
+    re.ASCII,
 )
 UNIX_RE = re.compile(r"^\d{9,}\Z")
 
@@ -31,8 +35,15 @@ def validate_until(value):
         return None
     if not isinstance(value, str) or not value:
         raise ValueError("--until requires a non-empty duration or timestamp")
-    if DURATION_RE.match(value) or TIMESTAMP_RE.match(value) or UNIX_RE.match(value):
+    if DURATION_RE.match(value) or UNIX_RE.match(value):
         return value
+    stamp = TIMESTAMP_RE.match(value)
+    if stamp:
+        # Validate the calendar date without converting the daemon's local
+        # time or losing nanosecond precision in the printed filter.
+        year, month, day = map(int, stamp.groups())
+        if 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]:
+            return value
     raise ValueError(
         "--until must be a Docker duration (for example 24h or 30m), "
         "an RFC3339 timestamp, or a Unix timestamp; got %r" % (value,)
