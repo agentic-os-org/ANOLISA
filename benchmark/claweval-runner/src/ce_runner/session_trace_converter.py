@@ -476,6 +476,38 @@ def _mcporter_error(body: str) -> bool:
     return any(line.lstrip().startswith("Error:") for line in lines)
 
 
+# MCPorter call switches consume no value. Other long options take a value
+# but only tool arguments belong in the virtual request.
+_MCPORTER_SWITCHES = {
+    "--allow-http",
+    "--insecure",
+    "--yes",
+    "--tail-log",
+    "--no-oauth",
+    "--raw",
+    "--raw-strings",
+    "--no-coerce",
+}
+_MCPORTER_CALL_OPTIONS = {
+    "--http-url",
+    "--sse",
+    "--stdio",
+    "--stdio-arg",
+    "--env",
+    "--header",
+    "--cwd",
+    "--name",
+    "--description",
+    "--persist",
+    "--output",
+    "--timeout",
+    "--server",
+    "--mcp",
+    "--tool",
+    "--save-images",
+}
+
+
 def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     """Reconstruct inline fields without executing the command or reading files."""
     payload: dict[str, Any] = {}
@@ -494,7 +526,15 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
                 return {}
             payload.update(obj)
             continue
-        if part.startswith("--"):
+        if flag.startswith("--"):
+            if flag in _MCPORTER_SWITCHES:
+                continue
+            if not equals:
+                value = next(tokens, None)
+                if value is None or value == "--":
+                    break
+            if flag not in _MCPORTER_CALL_OPTIONS:
+                named[flag[2:]] = value
             continue
         # The first delimiter owns the rest, including a URL's query string.
         pair = re.fullmatch(r"([^:=]+)(:=|:|=)(.*)", part, re.DOTALL)
@@ -533,7 +573,26 @@ def _mcporter_call_args(argv: list[str]) -> list[str]:
                 return []
         if not value.strip():
             return []
-    return remaining[1:] if remaining[:1] == ["call"] else []
+    if not remaining:
+        return []
+    # MCPorter also routes a dotted selector directly to the call command.
+    if remaining[0] == "call":
+        remaining = remaining[1:]
+    elif not (remaining[0].startswith("claw-eval-") and "." in remaining[0]):
+        return []
+
+    # A bare "help" can be an option value. Explicit help flags are
+    # options in their own right. A separator ends option processing.
+    takes_value = False
+    for arg in remaining:
+        if arg == "--":
+            break
+        if arg in ("--help", "-h") or (arg == "help" and not takes_value):
+            return []
+        takes_value = (
+            arg.startswith("--") and "=" not in arg and arg not in _MCPORTER_SWITCHES
+        )
+    return remaining
 
 
 def _parse_mcporter_call(
