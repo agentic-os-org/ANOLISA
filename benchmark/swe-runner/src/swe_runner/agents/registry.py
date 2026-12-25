@@ -132,14 +132,29 @@ def register_agent(name: str, adapter_cls: type[AgentAdapter]) -> None:
     )
 
 
+def _available_agent_names() -> set[str]:
+    """Return names of built-in and registered runnable agents.
+
+    Covers every source ``get_agent()`` can resolve an adapter from; descriptor-only
+    registrations are excluded. Lazy module paths are trusted and fail on import.
+    """
+    names = {*_ADAPTER_MODULES, *_AGENT_MODULES, *ADAPTER_REGISTRY}
+    names.update(
+        name
+        for name, descriptor in AGENT_DESCRIPTOR_REGISTRY.items()
+        if descriptor.adapter_cls is not None or descriptor.adapter_module is not None
+    )
+    return names
+
+
 def is_known_agent(name: str) -> bool:
     """Return whether *name* identifies a built-in or registered runnable agent."""
-    return name in ADAPTER_REGISTRY or name in _ADAPTER_MODULES
+    return name in _available_agent_names()
 
 
 def format_unknown_agent_error(name: str) -> str:
     """Format a consistent error message for an unrecognized agent name."""
-    available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
+    available = ", ".join(sorted(_available_agent_names())) or "(none)"
     return f"Unknown agent '{name}'. Available agents: {available}"
 
 
@@ -149,28 +164,39 @@ def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
         _load_agent_descriptor(name)
         _sync_adapter_registry_from_descriptor(name)
 
-    if name not in ADAPTER_REGISTRY and name in _ADAPTER_MODULES:
-        importlib.import_module(_ADAPTER_MODULES[name])
-        _sync_adapter_registry_from_descriptor(name)
+    if name not in ADAPTER_REGISTRY:
+        descriptor = AGENT_DESCRIPTOR_REGISTRY.get(name)
+        adapter_module = _ADAPTER_MODULES.get(name) or (descriptor.adapter_module if descriptor else None)
+        if adapter_module is not None:
+            importlib.import_module(adapter_module)
+            _sync_adapter_registry_from_descriptor(name)
 
     if name not in ADAPTER_REGISTRY:
+        if is_known_agent(name):
+            raise KeyError(f"Agent '{name}' is registered but did not provide an adapter class")
         raise KeyError(format_unknown_agent_error(name))
     return ADAPTER_REGISTRY[name](**kwargs)
 
 
 def get_agent_descriptor(name: str) -> AgentDescriptor | None:
-    """Return the descriptor for one agent, importing its registration module if needed."""
+    """Return the descriptor for one agent, importing its registration module if needed.
+
+    Descriptor-only registrations are returned too; use ``is_known_agent()`` for runnability.
+    """
     _load_agent_descriptor(name)
     return AGENT_DESCRIPTOR_REGISTRY.get(name)
 
 
 def list_available_agent_names() -> tuple[str, ...]:
     """Return known agent names without importing heavyweight adapter modules."""
-    return tuple(sorted({*_AGENT_MODULES.keys(), *AGENT_DESCRIPTOR_REGISTRY.keys(), *ADAPTER_REGISTRY.keys()}))
+    return tuple(sorted(_available_agent_names()))
 
 
 def agent_supports_run_option(agent_name: str, option_name: str) -> bool:
-    """Return whether an agent declares support for a named run option."""
+    """Return whether an agent declares support for a named run option.
+
+    Capability query over descriptors, including descriptor-only registrations.
+    """
     descriptor = get_agent_descriptor(agent_name)
     return descriptor is not None and option_name in descriptor.supported_run_options
 
@@ -223,7 +249,7 @@ def validate_agent_run_options(agent_name: str, requested_options: Iterable[str]
 
 
 def iter_required_binaries(agent_name: str) -> tuple[str, ...]:
-    """Return CLI binaries required by one agent descriptor."""
+    """Return CLI binaries required by one agent descriptor, including descriptor-only ones."""
     descriptor = get_agent_descriptor(agent_name)
     if descriptor is None:
         return ()
@@ -231,7 +257,7 @@ def iter_required_binaries(agent_name: str) -> tuple[str, ...]:
 
 
 def iter_environment_checks(agent_name: str) -> tuple[EnvironmentCheckFunc, ...]:
-    """Return environment checks declared by one agent descriptor."""
+    """Return environment checks declared by one agent descriptor, including descriptor-only ones."""
     descriptor = get_agent_descriptor(agent_name)
     if descriptor is None:
         return ()

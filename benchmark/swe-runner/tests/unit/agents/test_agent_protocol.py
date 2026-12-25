@@ -25,6 +25,7 @@ import pytest
 
 from swe_runner.agents import (
     _ADAPTER_MODULES,
+    _AGENT_MODULES,
     ADAPTER_REGISTRY,
     AGENT_DESCRIPTOR_REGISTRY,
     AgentAdapter,
@@ -179,10 +180,12 @@ def test_registry_get_unknown_raises():
 def test_registry_empty_with_no_lazy_modules_lists_none():
     """Verify get_agent shows '(none)' when registry and lazy modules are both empty."""
     original_registry = ADAPTER_REGISTRY.copy()
+    original_descriptors = AGENT_DESCRIPTOR_REGISTRY.copy()
     ADAPTER_REGISTRY.clear()
+    AGENT_DESCRIPTOR_REGISTRY.clear()
 
     try:
-        with patch.dict(_ADAPTER_MODULES, {}, clear=True):
+        with patch.dict(_ADAPTER_MODULES, {}, clear=True), patch.dict(_AGENT_MODULES, {}, clear=True):
             with pytest.raises(KeyError) as exc_info:
                 get_agent("x")
 
@@ -190,6 +193,8 @@ def test_registry_empty_with_no_lazy_modules_lists_none():
     finally:
         ADAPTER_REGISTRY.clear()
         ADAPTER_REGISTRY.update(original_registry)
+        AGENT_DESCRIPTOR_REGISTRY.clear()
+        AGENT_DESCRIPTOR_REGISTRY.update(original_descriptors)
 
 
 def test_registry_unknown_shows_lazy_agents_as_available():
