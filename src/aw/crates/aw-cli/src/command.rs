@@ -190,7 +190,12 @@ struct Endpoint {
 }
 
 #[derive(Args, Debug, PartialEq)]
+// The completion tree excludes the private flag and must not group it.
+#[group(skip)]
 struct Serve {
+    /// Release the on-demand launcher's parent-death guard after binding.
+    #[arg(long, hide = true)]
+    detach_on_ready: bool,
     /// Configuration document
     #[arg(long, value_name = "FILE")]
     config: String,

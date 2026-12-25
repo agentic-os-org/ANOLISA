@@ -28,6 +28,28 @@ pub(super) fn wait(child: &mut Child, deadline: Instant) -> Result<()> {
     }
 }
 
+// The launcher cannot reach the child while spawn waits for exec. Keep the
+// kernel guard across exec until the new service can accept requests.
+pub(super) fn guard_startup(command: &mut Command) {
+    let launcher = std::process::id();
+    // SAFETY: the callback only makes direct Linux syscalls and returns OS errors.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // The parent may have exited before the guard was installed.
+            if libc::getppid() as u32 != launcher {
+                libc::_exit(127);
+            }
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub(super) fn start(
     executable: &Path,
     paths: &ServicePaths,
@@ -43,16 +65,7 @@ pub(super) fn start(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(files::log(&paths.state_dir)?);
-    // Only the async-signal-safe setsid call runs between fork and exec. Our files
-    // retain CLOEXEC; redirected standard descriptors cannot keep a terminal open.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    guard_startup(&mut command);
     super::check_cancelled(cancelled)?;
     let mut child = Starting(Some(command.spawn()?));
     let owned = child
@@ -125,7 +138,7 @@ fn terminate(child: &mut Child) -> Result<()> {
             return Err(error.into());
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + super::TERMINATION_GRACE;
     while Instant::now() < deadline {
         if child.try_wait()?.is_some() {
             return Ok(());

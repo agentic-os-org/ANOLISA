@@ -3,7 +3,7 @@
 
 mod audit;
 mod client;
-mod deadline;
+pub mod deadline;
 mod endpoint;
 mod ipc;
 mod runtime;
