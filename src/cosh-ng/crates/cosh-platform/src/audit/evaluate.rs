@@ -634,6 +634,40 @@ mod tests {
     }
 
     #[test]
+    fn balanced_requires_approval_for_git_readonly_forms_that_write() {
+        for cmd in [
+            "git branch newbranch",
+            "git branch --sort=refname newb",
+            "git branch --sort refname newb",
+            "git branch -- newb",
+            "git branch -Df feature",
+            "git branch -fD feature",
+            "git branch -vD feature",
+            "git branch -Mf old new",
+            "git branch -Cf old new",
+            "git stash branch st1",
+            "git diff --output=out.patch",
+            "git diff --output out.patch",
+            "git show --output=out.patch HEAD",
+            "git log -p --output=out.patch",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "git branch --sort refname",
+            "git branch --list feat*",
+            "git branch -a -v",
+            "git branch --contains HEAD",
+            "git stash list",
+            "git diff --stat",
+            "git diff -- --output",
+            "git log --oneline",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
     fn balanced_denies_git_stash_mutating() {
         for cmd in [
             "git stash drop",
