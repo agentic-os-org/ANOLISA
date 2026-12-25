@@ -14,7 +14,7 @@
 
 import logging
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -87,3 +87,23 @@ def test_reconfigure_keeps_new_handler_and_detaches_external_when_close_fails(
             for handler in root.handlers:
                 handler.close()
             previous.close()
+def test_reconfigure_preserves_external_handler_when_previous_close_fails(tmp_path: Path) -> None:
+    root = logging.Logger("isolated")
+    with patch("swe_runner.common.logging_config.logging.getLogger", return_value=root):
+        setup_logging(tmp_path / "first", suffix="run")
+        previous = root.handlers[0]
+        external = logging.FileHandler(tmp_path / "host.log", encoding="utf-8")
+        external.close = Mock(side_effect=OSError("host close failed"))
+        root.addHandler(external)
+        previous.flush = Mock(side_effect=OSError("disk full"))
+        try:
+            setup_logging(tmp_path / "second", suffix="run")
+            assert external not in root.handlers
+            assert external.close.call_count == 0
+            assert external.stream is not None
+            assert len(root.handlers) == 1
+            assert previous.stream is None
+        finally:
+            logging.FileHandler.close(external)
+            for handler in root.handlers:
+                handler.close()

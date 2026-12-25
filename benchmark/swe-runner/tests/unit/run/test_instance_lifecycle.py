@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
+from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEInstance
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
 from swe_runner.run.execution.instance_runner import run_instance
@@ -230,3 +233,35 @@ def test_agent_failure_persists_exception_type_when_message_is_blank(
     summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
     assert summary["success"] is False
     assert summary["error"] == expected_name
+
+
+def test_lifecycle_logs_to_new_handler_after_reconfigure_close_failure(tmp_path: Path) -> None:
+    root = logging.getLogger()
+    original_handlers, original_level = list(root.handlers), root.level
+    for handler in original_handlers:
+        root.removeHandler(handler)
+    try:
+        setup_logging(tmp_path / "first", suffix="run")
+        previous = root.handlers[0]
+        previous.flush = Mock(side_effect=OSError("disk full"))
+        setup_logging(tmp_path / "second", suffix="run")
+        with (
+            patch(
+                "swe_runner.run.execution.instance_lifecycle.write_input_manifest",
+                return_value=tmp_path / "manifest.json",
+            ),
+            patch("swe_runner.run.workspace.patches.extract_patch", return_value="my-patch"),
+        ):
+            result = InstanceRunLifecycle(FakeAdapter(), Settings(), tmp_path).run(_instance())
+        assert result.success
+        log_text = (tmp_path / "second" / "swe-runner.run.log").read_text(encoding="utf-8")
+        assert "INSTANCE_START instance=inst-1" in log_text
+        assert "INSTANCE_END instance=inst-1" in log_text
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            with suppress(Exception):
+                handler.close()
+        for handler in original_handlers:
+            root.addHandler(handler)
+        root.setLevel(original_level)

@@ -39,6 +39,44 @@ def _validate_log_suffix(suffix: str) -> str:
     return suffix
 
 
+def _close_run_handler(handler: logging.Handler) -> None:
+    """Close a runner-owned handler without letting a broken stream abort reconfiguration."""
+    if getattr(handler, "flushOnClose", True):
+        with contextlib.suppress(OSError, ValueError):
+            handler.flush()
+    with contextlib.suppress(OSError, ValueError):
+        handler.close()
+
+
+def _detach_handlers(root: logging.Logger) -> None:
+    """Detach every root handler, closing only handlers owned by the runner."""
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+        if isinstance(handler, _RunFileHandler):
+            _close_run_handler(handler)
+
+
+def _open_run_handler(log_file: Path) -> _RunFileHandler:
+    """Open the runner log file and attach the standard formatter."""
+    file_handler = _RunFileHandler(str(log_file), mode="w", encoding="utf-8")
+    file_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    return file_handler
+
+
+def _install_handler(root: logging.Logger, file_handler: logging.Handler, verbose: bool) -> None:
+    """Install the new runner handler and apply the requested root level."""
+    if verbose:
+        root.setLevel(logging.DEBUG)
+    else:
+        root.setLevel(logging.INFO)
+    root.addHandler(file_handler)
+
+
 def setup_logging(output_dir: Path | str, verbose: bool = False, suffix: str | None = None) -> None:
     """Configure file-only logging for the application.
 
@@ -53,18 +91,6 @@ def setup_logging(output_dir: Path | str, verbose: bool = False, suffix: str | N
     resolved_dir.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
-    file_handler = _RunFileHandler(str(log_file), mode="w", encoding="utf-8")
-
-    formatter = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    file_handler.setFormatter(formatter)
-
-    for handler in root.handlers[:]:
-        root.removeHandler(handler)
-        if isinstance(handler, _RunFileHandler):
-            with contextlib.suppress(OSError, ValueError):
-                handler.close()
-    root.setLevel(logging.DEBUG if verbose else logging.INFO)
-    root.addHandler(file_handler)
+    file_handler = _open_run_handler(log_file)
+    _detach_handlers(root)
+    _install_handler(root, file_handler, verbose)

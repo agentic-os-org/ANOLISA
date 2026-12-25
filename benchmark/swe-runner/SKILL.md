@@ -27,3 +27,10 @@ escaped as `\\`, `\xNN`, `\uNNNN`, or `\UXXXXXXXX` in the progress line and
 - A missing or unusable `cosh` executable raises `AgentNotFoundError`.
 - Diagnosis uses `os.path.isfile()` / `os.path.isdir()` and treats probe
   errors as absent, so `PermissionError` cannot replace the launch failure.
+# SWE-bench Runner Logging Reconfiguration
+
+`setup_logging()` detaches every root handler and closes only runner-owned
+`_RunFileHandler` instances. Closing a previous runner handler suppresses
+`OSError` and `ValueError` from a broken or already-closed stream so
+reconfiguration still installs the new log handler and sets the requested
+level. External host handlers remain detached without being closed.
