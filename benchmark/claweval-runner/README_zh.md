@@ -531,6 +531,11 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 原 trace 的身份，运行器就会在 `session_map.json` 中保留 trace 路径，并在
 `batch_results.json` 中保留 token 数，不会将之前的评分计入本次结果。
 
+当 `grading_result` 事件中的 `task_score` 为非有限值或溢出整数时，运行器会
+丢弃本次评分并将该试次结果标记为不可用（`grader_result_unavailable`），同时
+仍会读取后续 `trace_end` 中的 token 数。当 `task_score` 有效时，非有限或溢出的
+分维度评分（`completion`、`robustness`、`communication`、`safety`）会归零为 `0.0`。
+
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
 `--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...` 锚定到当前目录，保留字面空格和

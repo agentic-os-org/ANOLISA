@@ -655,6 +655,12 @@ for `--retry-failed`. When the original trace is still identifiable, the
 runner keeps the trace link in `session_map.json` and the token counts in
 `batch_results.json` without crediting a previous grade.
 
+When a `grading_result` event records a non-finite or overflowing `task_score`,
+the runner discards that grade and marks the trial result unavailable
+(`grader_result_unavailable`) while still collecting trailing `trace_end` token
+counts. When `task_score` is valid, non-finite or overflowing dimension scores
+(`completion`, `robustness`, `communication`, `safety`) are coerced to `0.0`.
+
 For repeated trials, the batch summary records `mean_pass_at_1` as the mean
 single-attempt pass probability across tasks. The existing `pass_at_N` field
 counts tasks with at least one passing trial among N attempts. For example, if
