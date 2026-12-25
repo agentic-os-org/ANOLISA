@@ -530,8 +530,12 @@ do not block grading.
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
 Changing the file, even at the same path, requires a fresh `--run-id`.
-Keep the file unchanged while grading. This check does not cover Hub datasets,
-directories or older runs without a digest.
+For a local directory containing `<split>.parquet`, the runner checks
+the selected file's instance IDs and digest. For example, with
+`--subset ./dataset --split dev`, changing `dev.parquet` requires a new
+run ID, but changing `test.parquet` does not. Keep the file unchanged
+while grading. The digest check does not cover Hub datasets, other
+directory layouts or older runs without a digest.
 
 Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
 With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.
