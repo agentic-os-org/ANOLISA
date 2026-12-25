@@ -198,21 +198,30 @@ def _read_grading_scores(
                         scores.update(empty)
                         grading_result_seen = False
                         continue
+                    def _parse_finite_score(value: object) -> float | None:
+                        if isinstance(value, bool) or not isinstance(value, (int, float)):
+                            return 0.0
+                        try:
+                            number = float(value)
+                        except OverflowError:
+                            return None
+                        if number != number or abs(number) == float("inf"):
+                            return None
+                        return number
+
+                    ts = _parse_finite_score(event.get("task_score", 0.0))
+                    if ts is None:
+                        # An unusable total supersedes an earlier grade, not trace_end usage.
+                        scores.update(empty)
+                        grading_result_seen = False
+                        continue
+
                     raw_s = event.get("scores")
                     s = raw_s if isinstance(raw_s, dict) else {}
                     for key in ("completion", "robustness", "communication", "safety"):
-                        v = s.get(key, 0.0)
-                        scores[key] = (
-                            float(v)
-                            if isinstance(v, (int, float)) and not isinstance(v, bool)
-                            else 0.0
-                        )
-                    ts = event.get("task_score", 0.0)
-                    scores["task_score"] = (
-                        float(ts)
-                        if isinstance(ts, (int, float)) and not isinstance(ts, bool)
-                        else 0.0
-                    )
+                        dim = _parse_finite_score(s.get(key, 0.0))
+                        scores[key] = 0.0 if dim is None else dim
+                    scores["task_score"] = ts
                     scores["passed"] = passed
                     grading_result_seen = True
     except Exception:
