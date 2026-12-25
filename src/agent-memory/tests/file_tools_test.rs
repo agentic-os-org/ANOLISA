@@ -223,6 +223,97 @@ fn list_hides_meta_dir() {
     assert!(!entries.iter().any(|e| e.path.starts_with(".anolisa")));
 }
 
+#[test]
+fn list_and_grep_hide_reserved_git_internals_but_keep_github() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.global.user_id = "tester".into();
+    cfg.memory.profile = Profile::Advanced;
+    cfg.memory.paths.base_dir = tmp.path().to_string_lossy().into();
+    cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+    cfg.memory.git.enabled = true;
+    cfg.memory.git.auto_commit = true;
+    let svc = MemoryService::new(cfg).unwrap();
+
+    svc.write("notes/alpha.md", "ordinary note", false).unwrap();
+    svc.write(".github/workflow.md", "github marker ref: ok", false)
+        .unwrap();
+    std::fs::write(svc.mount.root.join(".gitattributes"), "* text=auto\n").unwrap();
+    assert!(svc.mount.root.join(".git/HEAD").is_file());
+    assert!(svc.mount.root.join(".gitignore").is_file());
+
+    let flat = svc.list("", ListOptions::default()).unwrap();
+    assert!(
+        !flat.iter().any(|e| {
+            e.path.starts_with(".anolisa")
+                || e.path == ".git"
+                || e.path.starts_with(".git/")
+                || e.path == ".gitignore"
+                || e.path == ".gitattributes"
+        }),
+        "unexpected reserved entry in flat list: {flat:?}"
+    );
+    assert!(flat.iter().any(|e| e.path == ".github"));
+
+    let recursive = svc
+        .list(
+            "",
+            ListOptions {
+                recursive: true,
+                glob: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        !recursive.iter().any(|e| {
+            e.path.starts_with(".anolisa")
+                || e.path == ".git"
+                || e.path.starts_with(".git/")
+                || e.path == ".gitignore"
+                || e.path == ".gitattributes"
+        }),
+        "unexpected reserved entry in recursive list: {recursive:?}"
+    );
+    assert!(recursive.iter().any(|e| e.path == ".github/workflow.md"));
+
+    let ref_hits = svc.grep("ref:", GrepOptions::default()).unwrap();
+    assert!(
+        !ref_hits.iter().any(|h| h.path.starts_with(".git/")
+            || h.path == ".gitignore"
+            || h.path == ".gitattributes"),
+        "grep leaked .git internals: {ref_hits:?}"
+    );
+    assert!(ref_hits.iter().any(|h| h.path == ".github/workflow.md"));
+
+    let gitignore_hits = svc.grep("text=auto", GrepOptions::default()).unwrap();
+    assert!(
+        gitignore_hits.is_empty(),
+        "grep leaked .gitattributes: {gitignore_hits:?}"
+    );
+
+    let dotgit_list = svc
+        .list(
+            ".git",
+            ListOptions {
+                recursive: true,
+                glob: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(dotgit_list, MemoryError::TargetIsReserved(_)));
+
+    let dotgit_grep = svc
+        .grep(
+            "ref:",
+            GrepOptions {
+                dir: ".git".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(dotgit_grep, MemoryError::TargetIsReserved(_)));
+}
+
 /// A `tracing_subscriber` writer that captures formatted output into a
 /// shared buffer, so the truncation warning is assertable.
 struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
