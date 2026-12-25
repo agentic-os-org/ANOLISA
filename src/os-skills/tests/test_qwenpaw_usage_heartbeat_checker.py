@@ -200,6 +200,92 @@ class CheckerTests(unittest.TestCase):
         self.assertIn("enabled", bad.stdout)
         self.assertEqual(before, sorted(p.name for p in self.workspace.iterdir()))
 
+    def test_malformed_or_overflowing_numeric_values_report_problems(self):
+        import os
+
+        huge = "9" * 5000
+        for bad_timeout in ("_1.0", "1_.0", "1__0.0", "_.0", "+_1.0", f"{huge}.0"):
+            self.set_heartbeat({"enabled": True, "timeoutSeconds": bad_timeout})
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(res.returncode, 1, bad_timeout)
+            self.assertEqual(res.stderr, "", bad_timeout)
+            self.assertIn("timeoutSeconds", res.stdout)
+
+        for bad_every in ("999999999999s", "99999999999999s", f"{huge}s"):
+            self.set_heartbeat({"enabled": True, "every": bad_every})
+            for extra_env in ({}, {"PYTHONINTMAXSTRDIGITS": "0"}):
+                res = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env={**os.environ, **extra_env},
+                )
+                self.assertEqual(res.returncode, 1, (bad_every, extra_env))
+                self.assertEqual(res.stderr, "", (bad_every, extra_env))
+                self.assertIn("heartbeat.every", res.stdout)
+
+        self.set_heartbeat(
+            {"enabled": True, "activeHours": {"start": "999999999999:00", "end": "22:00"}}
+        )
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("activeHours.start" in p for p in problems), problems)
+
+    def test_utf8_bom_fallback_encodings_and_deep_json(self):
+        hb_path = self.workspace / "HEARTBEAT.md"
+        agent_path = self.workspace / "agent.json"
+        legacy_path = self.root / "config.json"
+
+        # Empty BOM-only HEARTBEAT.md fails as empty rather than falsely passing.
+        hb_path.write_bytes(b"\xef\xbb\xbf   \n")
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("empty" in p for p in problems), problems)
+
+        # Valid BOM-prefixed HEARTBEAT.md, agent.json, and config.json all succeed.
+        hb_path.write_bytes(b"\xef\xbb\xbf- check inbox\n")
+        agent_path.write_bytes(
+            b"\xef\xbb\xbf" + json.dumps({"heartbeat": {"enabled": True}}).encode("utf-8")
+        )
+        legacy_path.write_bytes(
+            b"\xef\xbb\xbf"
+            + json.dumps(
+                {"agents": {"defaults": {"heartbeat": {"enabled": True}}}}
+            ).encode("utf-8")
+        )
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertTrue(info.get("legacy_heartbeat"))
+
+        # QwenPaw encoding fallback accepts GBK and CP1252/Latin-1 HEARTBEAT.md files.
+        for payload in ("- 检查邮件\n".encode("gbk"), b"\x93check inbox\x94\n"):
+            hb_path.write_bytes(payload)
+            problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+            self.assertEqual(problems, [], payload)
+
+        # Deeply nested BOM-prefixed optional config.json exits 0 without RecursionError.
+        deep_array = b"\xef\xbb\xbf" + (b"[" * 1500) + (b"]" * 1500)
+        legacy_path.write_bytes(deep_array)
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stderr, "")
+
+        # Invalid UTF-8 or deeply nested agent.json exits 1 without a traceback.
+        for bad_agent in (b"\xff\xfe\xfa\xfb", deep_array):
+            agent_path.write_bytes(bad_agent)
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(res.stderr, "")
+            self.assertIn("Heartbeat will NOT run:", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

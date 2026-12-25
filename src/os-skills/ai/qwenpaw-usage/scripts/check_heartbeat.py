@@ -6,7 +6,7 @@ import json
 import os
 import re
 import sys
-from datetime import time
+from datetime import datetime, time, timedelta, timezone
 
 MAX_TIMEOUT_SECONDS = 3600
 TARGETS = ("main", "last", "inbox")
@@ -17,6 +17,7 @@ DOW_FIELD_RE = re.compile(r"^(?:[\d*\-/,]+|" + DOW_NAMED + r"(?:-" + DOW_NAMED +
 TRUE_STRINGS = frozenset(("1", "on", "t", "true", "y", "yes"))
 FALSE_STRINGS = frozenset(("0", "off", "f", "false", "n", "no"))
 _UNREADABLE = object()
+_OVERFLOW = object()
 
 
 def _parse_every(value):
@@ -36,7 +37,12 @@ def _parse_every(value):
     match = EVERY_RE.match(text)
     if not match or not any(match.groupdict().values()):
         return None, "every must be Nh/Nm/Ns (for example 1h30m) or a 5-field cron"
-    total = sum(int(match.group(k) or 0) * m for k, m in (("hours", 3600), ("minutes", 60), ("seconds", 1)))
+    try:
+        total = sum(int(match.group(k) or 0) * m for k, m in (("hours", 3600), ("minutes", 60), ("seconds", 1)))
+        if total > 0:
+            datetime.now(timezone.utc) + timedelta(seconds=total)
+    except (ValueError, OverflowError):
+        return None, "every duration value is out of range"
     if total <= 0:
         return None, "every must be greater than zero"
     return total, None
@@ -72,17 +78,22 @@ def _coerce_timeout(value):
         except ValueError:
             pass
         if re.match(r"^[+-]?[\d_]+\.[0]+$", text):
-            return int(text.split(".", 1)[0])
+            try:
+                return int(text.split(".", 1)[0])
+            except ValueError:
+                return None
     return None
 
 
 def _parse_active_time(value):
-    """Return (hour, minute) the way QwenPaw parses activeHours, or None."""
+    """Return (hour, minute), _OVERFLOW on C-int overflow, or None."""
     try:
         parts = value.strip().split(":")
         hour = int(parts[0])
         minute = int(parts[1]) if len(parts) > 1 else 0
         time(hour, minute)
+    except OverflowError:
+        return _OVERFLOW
     except (ValueError, IndexError, AttributeError):
         return None
     return hour, minute
@@ -117,16 +128,29 @@ def _validate_heartbeat(heartbeat):
                 value = active.get(key, default)
                 if not isinstance(value, str):
                     problems.append("heartbeat.activeHours.%s must be a string; got %r" % (key, value))
-                elif _parse_active_time(value) is None:
-                    warnings.append("heartbeat.activeHours.%s is %r; QwenPaw cannot parse it and ignores the active-hours window" % (key, value))
+                else:
+                    parsed = _parse_active_time(value)
+                    if parsed is _OVERFLOW:
+                        problems.append("heartbeat.activeHours.%s overflows time range; got %r" % (key, value))
+                    elif parsed is None:
+                        warnings.append("heartbeat.activeHours.%s is %r; QwenPaw cannot parse it and ignores the active-hours window" % (key, value))
     return problems, warnings
+
+
+def _decode_heartbeat_markdown(raw):
+    """Mirror QwenPaw read_text_file_with_encoding_fallback decoding ladder."""
+    for encoding in ("utf-8-sig", "utf-8", "gbk", "cp1252", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
 
 
 def _read_json(path, problems):
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             return json.load(handle)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         problems.append("cannot read %s: %s" % (path, exc))
         return _UNREADABLE
 
@@ -146,9 +170,10 @@ def check_heartbeat(working_dir, agent_id, environ=None):
         problems.append("%s not found; QwenPaw reads it from the agent workspace" % heartbeat_file)
     else:
         try:
-            with open(heartbeat_file, "r", encoding="utf-8") as handle:
-                if not handle.read().strip():
-                    problems.append("%s is empty; heartbeat is skipped" % heartbeat_file)
+            with open(heartbeat_file, "rb") as handle:
+                raw = handle.read()
+            if not _decode_heartbeat_markdown(raw).strip():
+                problems.append("%s is empty; heartbeat is skipped" % heartbeat_file)
         except OSError as exc:
             problems.append("cannot read %s: %s" % (heartbeat_file, exc))
     if not os.path.isfile(agent_json):
