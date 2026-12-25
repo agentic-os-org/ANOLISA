@@ -78,6 +78,55 @@ class CheckerTests(unittest.TestCase):
             self.assertIsNone(seconds, value)
             self.assertIsNotNone(error, value)
 
+    def test_parse_every_rejects_out_of_range_cron_fields(self):
+        for value, field in (
+            ("60 9 * * *", "minute"),
+            ("0 25 * * *", "hour"),
+            ("0 0 0 * *", "day"),
+            ("0 0 32 * *", "day"),
+            ("0 0 * 13 *", "month"),
+            ("0 0 * 0 *", "month"),
+            ("0 9 * * 7", "day-of-week"),
+            ("0 9 * * 1-8", "day-of-week"),
+            ("0 9 * * 6-0", "day-of-week"),
+            ("*/0 * * * *", "minute"),
+            ("0 9 1-31 * *", None),
+            ("0 9 * 1-12 *", None),
+            ("0 9 * * 0-6", None),
+            ("0 0 1 1 *", None),
+            ("59 23 31 12 *", None),
+            ("0 9 * * 0", None),
+            ("0 9 * * sun", None),
+            ("0 9 * * mon-sun", None),
+            ("*/15 0-23 1-31 1-12 *", None),
+        ):
+            seconds, error = self.mod._parse_every(value)
+            self.assertIsNone(seconds, value)
+            if field is None:
+                self.assertIsNone(error, value)
+            else:
+                self.assertIn(field, error or "", value)
+
+    def test_out_of_range_cron_field_fails_the_check(self):
+        for value, field in (("0 25 * * *", "hour"), ("60 9 * * *", "minute"),
+                             ("0 0 0 * *", "day"), ("0 0 * 13 *", "month")):
+            with self.subTest(value=value):
+                self.set_heartbeat({"enabled": True, "every": value})
+                problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+                self.assertTrue(
+                    any("heartbeat.every" in p and field in p for p in problems), problems
+                )
+
+    def test_cli_reports_out_of_range_cron_field(self):
+        self.set_heartbeat({"enabled": True, "every": "0 25 * * *"})
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Heartbeat will NOT run", proc.stdout)
+        self.assertIn("hour", proc.stdout)
+
     def test_valid_workspace_has_no_problems(self):
         problems, info = self.mod.check_heartbeat(str(self.root), "default")
         self.assertEqual(problems, [])

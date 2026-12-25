@@ -14,10 +14,41 @@ EVERY_RE = re.compile(r"^(?:(?P<hours>\d+)h)?(?:(?P<minutes>\d+)m)?(?:(?P<second
 CRON_FIELD_RE = re.compile(r"^[\d*\-/,]+$")
 DOW_NAMED = r"(?:mon|tue|wed|thu|fri|sat|sun)"
 DOW_FIELD_RE = re.compile(r"^(?:[\d*\-/,]+|" + DOW_NAMED + r"(?:-" + DOW_NAMED + r")?(?:/[\d]+)?)$", re.IGNORECASE)
+CRON_FIELD_RANGES = (("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12))
+CRON_DOW_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 TRUE_STRINGS = frozenset(("1", "on", "t", "true", "y", "yes"))
 FALSE_STRINGS = frozenset(("0", "off", "f", "false", "n", "no"))
 _UNREADABLE = object()
 _OVERFLOW = object()
+
+
+def _cron_field_in_range(field, low, high):
+    """Return True when every value, range and step in a cron field fits low..high."""
+    for part in field.split(","):
+        base, _, step = part.partition("/")
+        if step and (not step.isdigit() or int(step) < 1):
+            return False
+        if base == "*":
+            continue
+        if "-" in base:
+            start, _, end = base.partition("-")
+            if not (start.isdigit() and end.isdigit()):
+                return False
+            if not low <= int(start) <= int(end) <= high:
+                return False
+        elif base.isdigit():
+            if not low <= int(base) <= high:
+                return False
+        else:
+            return False
+    return True
+
+
+def _cron_dow_in_range(field):
+    lowered = field.lower()
+    for index, name in enumerate(CRON_DOW_NAMES):
+        lowered = lowered.replace(name, str(index))
+    return _cron_field_in_range(lowered, 0, 6)
 
 
 def _parse_every(value):
@@ -31,8 +62,13 @@ def _parse_every(value):
     if len(parts) == 5:
         if not all(CRON_FIELD_RE.match(p) for p in parts[:4]):
             return None, "every cron fields must use digits and * - , /"
+        for field, (name, low, high) in zip(parts[:4], CRON_FIELD_RANGES):
+            if not _cron_field_in_range(field, low, high):
+                return None, "every cron %s field is out of range: %s" % (name, field)
         if not DOW_FIELD_RE.match(parts[4]):
             return None, "every cron day-of-week field is invalid"
+        if not _cron_dow_in_range(parts[4]):
+            return None, "every cron day-of-week field is out of range: %s" % parts[4]
         return None, None
     match = EVERY_RE.match(text)
     if not match or not any(match.groupdict().values()):
