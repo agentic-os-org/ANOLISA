@@ -39,7 +39,6 @@ Exit codes:
     2 - Invalid arguments / config not found
 """
 from __future__ import annotations
-
 import argparse
 import math
 import os
@@ -47,6 +46,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Iterable
+from credential_validation import CredentialError, clean_credential
 
 try:
     import yaml
@@ -92,7 +92,10 @@ def _clean_credential_field(role: str, field: str, value: object) -> str:
         raise ValueError(
             f"section '{role}' field '{field}' must be a string, got {type(value).__name__}"
         )
-    return value.strip()
+    try:
+        return clean_credential(f"section '{role}' field '{field}'", value)
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _expand_path(path: str | Path) -> Path:
@@ -307,9 +310,13 @@ Examples:
             return 2
 
     if any(flag is not None for flag in (args.api_key, args.base_url, args.model_id)):
-        api_key = (args.api_key or "").strip()
-        base_url = (args.base_url or "").strip()
-        model_id = (args.model_id or "").strip()
+        try:
+            api_key = clean_credential("--api-key", args.api_key or "")
+            base_url = clean_credential("--base-url", args.base_url or "")
+            model_id = clean_credential("--model-id", args.model_id or "")
+        except CredentialError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         if not api_key:
             if args.api_key is None:
                 print(
