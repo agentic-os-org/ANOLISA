@@ -1266,6 +1266,12 @@ within each task so reordering attempts cannot flip the task verdict
 at the four-decimal pass boundary. The analyzer uses the original
 built-in `sum` for summaries without this field.
 
+With `"trial_score_sum": "fsum"`, the analyzer also checks each task's
+reported `avg_score` and `avg_passed` against its own non-error trials.
+The runner rounds the mean to four decimal places before applying the
+0.75 cutoff. If one task lacks score details, the analyzer can still
+check the other tasks.
+
 If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover
 the exact mean used in the batch score.
