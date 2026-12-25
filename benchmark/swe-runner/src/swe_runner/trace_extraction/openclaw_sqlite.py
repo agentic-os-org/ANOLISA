@@ -57,12 +57,35 @@ class SqliteUsageError(Exception):
     """Raised when a store cannot be read as an OpenClaw transcript."""
 
 
+_DUPLICATE = object()
+
+
+class _DuplicateFieldError(SqliteUsageError):
+    """A field used to select or account for a billing event is ambiguous."""
+
+
+def _event_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Defer rejection until a field is used. Repeated keys in tool payloads
+    # and unrelated event metadata do not affect token accounting.
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        fields[key] = _DUPLICATE if key in fields else value
+    return fields
+
+
+def _event_field(fields: dict[str, object], key: str) -> object:
+    value = fields.get(key)
+    if value is _DUPLICATE:
+        raise _DuplicateFieldError(f"duplicate billing field {key!r}")
+    return value
+
+
 def _as_int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def _billing_int(usage: dict[str, object], key: str) -> int:
-    value = usage.get(key)
+    value = _event_field(usage, key)
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise SqliteUsageError(f"missing or invalid required billing field: {key}")
     return value
@@ -169,13 +192,13 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
     query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
     for raw_session_id, seq, event_json in connection.execute(query):
         try:
-            event = json.loads(event_json)
+            event = json.loads(event_json, object_pairs_hook=_event_fields)
         except (TypeError, ValueError):
             continue
-        message = event.get("message") if isinstance(event, dict) else None
-        if not isinstance(message, dict) or message.get("role") != "assistant":
+        message = _event_field(event, "message") if isinstance(event, dict) else None
+        if not isinstance(message, dict) or _event_field(message, "role") != "assistant":
             continue
-        usage = message.get("usage")
+        usage = _event_field(message, "usage")
         if not isinstance(usage, dict):
             continue
         if not isinstance(raw_session_id, str) or not raw_session_id:
@@ -190,7 +213,7 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
             raise SqliteUsageError(f"invalid billed sequence in OpenClaw agent store {store_path}")
         if turns and turns[-1].seq == seq:
             raise SqliteUsageError(f"duplicate billed sequence {seq} in OpenClaw agent store {store_path}")
-        model = message.get("model")
+        model = _event_field(message, "model")
         turns.append(
             TurnUsage(
                 seq=seq,
@@ -198,7 +221,7 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
                 input_tokens=_billing_int(usage, "input"),
                 output_tokens=_billing_int(usage, "output"),
                 cache_read_tokens=_billing_int(usage, "cacheRead"),
-                cache_write_tokens=_as_int(usage.get("cacheWrite")),
+                cache_write_tokens=_as_int(_event_field(usage, "cacheWrite")),
             )
         )
     return session_id if isinstance(session_id, str) else "", turns
@@ -219,13 +242,13 @@ def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: d
         events = connection.execute("SELECT event_json FROM trajectory_runtime_events ORDER BY rowid")
     for (event_json,) in events:
         try:
-            event = json.loads(event_json)
+            event = json.loads(event_json, object_pairs_hook=_event_fields)
         except (TypeError, ValueError):
             continue
-        if not isinstance(event, dict) or event.get("type") not in _AGGREGATE_EVENT_TYPES:
+        if not isinstance(event, dict) or _event_field(event, "type") not in _AGGREGATE_EVENT_TYPES:
             continue
-        data = event.get("data")
-        usage = data.get("usage") if isinstance(data, dict) else None
+        data = _event_field(event, "data")
+        usage = _event_field(data, "usage") if isinstance(data, dict) else None
         if not isinstance(usage, dict):
             continue
         # The aggregate event names the sum "total" while per-turn rows call it
@@ -234,7 +257,7 @@ def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: d
             "input": _billing_int(usage, "input"),
             "output": _billing_int(usage, "output"),
             "cacheRead": _billing_int(usage, "cacheRead"),
-            "total": _as_int(usage.get("total")),
+            "total": _as_int(_event_field(usage, "total")),
         }
         if any(reported[key] != value for key, value in expected.items()):
             return reported
@@ -262,7 +285,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
             session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
             usage.reported = _read_aggregate(connection, session_id, usage.billing_totals)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, _DuplicateFieldError) as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 
     if usage.aggregate_agrees is False:

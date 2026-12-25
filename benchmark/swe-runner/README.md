@@ -721,6 +721,11 @@ normalized name, unless `run_metadata.json` identifies another owner for
 that directory. Other legacy profiles keep their directory names. Distinct
 marked IDs remain separate even when their normalized names match.
 
+If a SQLite event repeats a field used to select a billed message or read
+its usage, `token-report` stops and identifies the store and field. The
+same check applies to the session aggregate. Repeated fields in unrelated
+tool payloads do not affect accounting.
+
 When the runtime events table has a `session_id` column, only aggregates
 from the billed session can confirm or contradict its turn totals.
 If only other sessions have aggregates, the instance appears in
