@@ -426,12 +426,17 @@ def _convert_guide(html: str) -> str:
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     has_scripts = "<sup" in html or "<sub" in html
+    has_placeholders = re.search(r"&lt;(?!br&gt;)/?[A-Za-z][A-Za-z0-9-]*&gt;", html)
     if (
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
-        and not ordered_markup
+        and not ordered_markup and not has_placeholders
     ):
         return markdownify.markdownify(html, **options)
+
+    def escape_placeholders(prose: str) -> str:
+        # CommonMark reads a literal <instance-id> as a tag.
+        return re.sub(r"<(?!br>)(?=/?[A-Za-z][A-Za-z0-9-]*>)", "&lt;", prose)
 
     class GuideConverter(markdownify.MarkdownConverter):
 
@@ -475,9 +480,13 @@ def _convert_guide(html: str) -> str:
                 # Link-like text here is part of the label. Only code is verbatim.
                 return _transform_inline_prose(
                     text,
-                    lambda part: escape(_escape_label(part), parent_tags),
+                    lambda part: escape(
+                        _escape_label(escape_placeholders(part)), parent_tags
+                    ),
                     protect_targets=False,
                 )
+            if "<" in text:
+                text = _transform_inline_prose(text, escape_placeholders)
             return escape(text, parent_tags)
 
         def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
