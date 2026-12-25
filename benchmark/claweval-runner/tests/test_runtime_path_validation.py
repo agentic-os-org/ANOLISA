@@ -1,0 +1,85 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline tests for runtime file path validation and trace converter preflight."""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ce_runner import runtime_paths as rp
+from ce_runner import session_trace_converter as stc
+
+
+@pytest.mark.parametrize(
+    ("bad", "match"),
+    [("", "non-empty"), ("   ", "non-empty"), ("\x85", "control"), ("a\x00b", "control"),
+     ("a\nb", "control"), (".", "directory"), ("..", "directory"), (f"d{os.sep}", "directory")],
+)
+def test_normalize_rejects_invalid_paths(bad: str, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        rp.normalize_runtime_file_path(bad, label="--session")
+
+
+def test_normalize_spaces_backslash_tilde_and_bad_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert rp.normalize_runtime_file_path(" trace.jsonl ", label="--output") == " trace.jsonl "
+    assert rp.normalize_runtime_file_path("./~/t.jsonl", label="--output") == str(tmp_path / "~" / "t.jsonl")
+    for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        monkeypatch.delenv(key, raising=False)
+    for bad_home in ("", "   ", "/tmp/bad\x85home"):
+        monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", bad_home)
+        with pytest.raises(ValueError, match="home directory"):
+            rp.normalize_runtime_file_path("~/trace.jsonl", label="--session")
+    monkeypatch.setattr(rp.os, "sep", "/")
+    monkeypatch.setattr(rp.os, "altsep", None)
+    assert rp.normalize_runtime_file_path("literal\\", label="--output") == "literal\\"
+
+
+def test_validate_and_converter_cli_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session, task, bad_audit = tmp_path / "s.jsonl", tmp_path / "task.yaml", tmp_path / "audit.json"
+    session.write_text('{"type":"session","id":"s1"}\n', encoding="utf-8")
+    task.write_text("task_id: T001\n", encoding="utf-8")
+    bad_audit.write_text('["not-an-object"]', encoding="utf-8")
+    with pytest.raises(ValueError, match="directory"):
+        rp.validate_runtime_file_path(tmp_path, label="--session")
+    with pytest.raises(ValueError, match="parent path is not a directory"):
+        rp.validate_runtime_file_path(session / "out.jsonl", label="--output", must_exist=False)
+    monkeypatch.setattr(stc, "convert_session_to_trace", lambda *a, **k: pytest.fail("must not convert"))
+    for argv, expected in (
+        (["--session", str(session), "--task-yaml", str(task), "--output", str(tmp_path / "o.jsonl"), "--audit-data", ""], "--audit-data"),
+        (["--session", "bad\x85.jsonl", "--task-yaml", str(task), "--output", str(tmp_path / "o.jsonl")], "control"),
+        (["--session", str(session), "--task-yaml", str(task), "--output", str(session / "nested.jsonl")], "parent path"),
+        (["--session", str(session), "--task-yaml", str(task), "--output", str(tmp_path / "o.jsonl"), "--audit-data", str(bad_audit)], "object"),
+    ):
+        monkeypatch.setattr(stc.sys, "argv", ["session_trace_converter.py", *argv])
+        with pytest.raises(SystemExit) as exc:
+            stc.main()
+        assert exc.value.code == 2 and expected in capsys.readouterr().err
+    monkeypatch.setattr(rp.os, "lstat", lambda _p: SimpleNamespace(st_mode=stat.S_IFLNK))
+    monkeypatch.setattr(rp.os, "stat", lambda _p: (_ for _ in ()).throw(FileNotFoundError("dangling")))
+    with pytest.raises(ValueError, match="broken symlink"):
+        rp.validate_runtime_file_path(session, label="--output", must_exist=False)
+    monkeypatch.setattr(rp.os, "lstat", lambda _p: SimpleNamespace(st_mode=stat.S_IFIFO))
+    with pytest.raises(ValueError, match="regular file"):
+        rp.validate_runtime_file_path(session, label="--session")

@@ -362,8 +362,13 @@ class MockServiceManager:
         if self.port_offset < 0:
             raise ValueError(f"port_offset must be non-negative, got {self.port_offset!r}")
 
-        with open(self.task_yaml_path, encoding="utf-8") as f:
-            loaded = yaml.safe_load(f)
+        try:
+            with open(self.task_yaml_path, encoding="utf-8-sig") as f:
+                loaded = yaml.safe_load(f)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ValueError(
+                f"Failed to read --task-yaml {self.task_yaml_path}: {exc}"
+            ) from exc
         self.task = loaded if isinstance(loaded, dict) else {}
 
         self.services = _validate_services_list(self.task.get("services"))
@@ -862,7 +867,10 @@ def main():
                         help="Offset for all service ports (enables parallel runs)")
     args = parser.parse_args()
 
-    manager = MockServiceManager(args.task_yaml, port_offset=args.port_offset)
+    try:
+        manager = MockServiceManager(args.task_yaml, port_offset=args.port_offset)
+    except ValueError as exc:
+        parser.error(str(exc))
     task_id = manager.task.get("task_id", "?")
     print(f"[mcp-mock] Task: {task_id}", file=sys.stderr)
     print(f"[mcp-mock] Services: {len(manager.services)}, Tools: {len(manager.tool_endpoints)}", file=sys.stderr)

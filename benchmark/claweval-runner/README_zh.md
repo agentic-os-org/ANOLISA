@@ -479,9 +479,15 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 提取提示词回复时，只忽略文件开头的标记。如果旧轨迹缺少首条消息或该消息的
 token 计数，请用原始会话文件重新转换。
 
-单独转换会话时，`--output` 应与 `--session`、`--task-yaml` 和 `--audit-data` 指向不同文件。
-转换器会拒绝指向输入文件的别名，完整写入 JSONL 后才替换旧 trace。输出路径若是指向
-独立文件的符号链接，转换器会更新其目标文件并保留链接。
+单独转换会话时（`python -m ce_runner.session_trace_converter`），`--output` 应与
+`--session`、`--task-yaml` 和 `--audit-data` 指向不同文件。命令行会在读取文件、
+请求 HTTP 审计或创建目录前校验全部传入路径（包括显式传入空白 `--audit-data ""`），
+遇到空白值、Unicode `Cc` 控制字符、尾随平台路径分隔符（保留 POSIX 字面尾随 `\`）、
+主目录不可用或为空白时的前导 `~`、目录、断链、非常规文件、非目录父路径、
+不可读或非映射 `--task-yaml`、不可读或非 JSON 对象 `--audit-data`，或 `--output`
+指向输入文件别名时以状态码 2 退出；字面空格会被保留，且 `./~/...` 锚定在当前目录。
+转换器完整写入 JSONL 后才替换旧 trace。输出路径若是指向独立文件的符号链接，
+转换器会更新其目标文件并保留链接。
 
 请使用同一次运行的任务 YAML。若原生模拟服务或沙箱的调用和返回结果共同指向
 其他任务的 MCP 服务器，转换会停止并保留原轨迹。请核对会话与任务后重试。
@@ -755,6 +761,14 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 |--------|---------|---------------|
 | `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
+
+两个 MCP 桥接命令行（`python -m ce_runner.mcp_mock_services` 与
+`python -m ce_runner.mcp_sandbox_tools`）均在启动模拟服务或 FastMCP 前校验
+`--task-yaml`，遇到空白、控制字符、目录、断链、非常规文件、非目录父路径、
+主目录不可用时的 `~` 或不可读 YAML 路径（以及 `mcp_mock_services` 中缺失的
+`--task-yaml` 和 `mcp_sandbox_tools` 中已存在的非映射 YAML）时以状态码 2 退出；
+字面空格与 POSIX 尾随 `\` 会被保留，`./~/...` 锚定在当前目录，`mcp_sandbox_tools`
+省略 `--task-yaml` 或传入尚不存在的普通文件路径时仍默认使用 `sandbox` 服务名。
 
 沙箱桥接程序会重试连接建立失败的请求。请求发出后若连接重置或 HTTP 响应中断，
 仅自动重试 `Read`、`ReadMedia`、`Glob`、`Grep` 和 `Download`。
