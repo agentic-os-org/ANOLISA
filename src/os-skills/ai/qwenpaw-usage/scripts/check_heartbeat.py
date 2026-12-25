@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime, time, timedelta, timezone
 
 MAX_TIMEOUT_SECONDS = 3600
@@ -146,27 +147,123 @@ def _decode_heartbeat_markdown(raw):
             continue
 
 
-def _read_json(path, problems):
+def _has_control_chars(value):
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _unique_json_pairs(pairs):
+    seen = {}
+    for key, val in pairs:
+        if key in seen:
+            raise ValueError("duplicate key %r" % (key,))
+        seen[key] = val
+    return seen
+
+
+def _reject_non_finite(token):
+    raise ValueError("non-finite JSON constant %r" % (token,))
+
+
+def _read_json(path, problems, *, strict=True):
     try:
         with open(path, "r", encoding="utf-8-sig") as handle:
+            if strict:
+                return json.load(
+                    handle,
+                    object_pairs_hook=_unique_json_pairs,
+                    parse_constant=_reject_non_finite,
+                )
             return json.load(handle)
     except (OSError, ValueError, RecursionError) as exc:
         problems.append("cannot read %s: %s" % (path, exc))
         return _UNREADABLE
 
 
+def _validate_working_dir(working_dir):
+    if not isinstance(working_dir, str) or not working_dir.strip():
+        return None, "working_dir must be a non-empty path"
+    if _has_control_chars(working_dir):
+        return None, "working_dir must not contain control characters"
+    if working_dir.startswith("~"):
+        expanded = os.path.expanduser(working_dir)
+        if expanded.startswith("~") or _has_control_chars(expanded):
+            return None, "cannot expand home directory in working_dir: %r" % (working_dir,)
+        return expanded, None
+    return working_dir, None
+
+
+def _validate_agent_id(agent_id):
+    if not isinstance(agent_id, str) or not agent_id.strip():
+        return "agent_id must be a non-empty string"
+    if _has_control_chars(agent_id):
+        return "agent_id must not contain control characters"
+    seps = tuple(sep for sep in (os.sep, os.altsep, "/", "\\") if sep)
+    if (
+        agent_id in (".", "..")
+        or os.path.isabs(agent_id)
+        or os.path.splitdrive(agent_id)[0]
+        or any(sep in agent_id for sep in seps)
+    ):
+        return "agent_id must be a single path component without separators; got %r" % (agent_id,)
+    return None
+
+
+def _resolve_heartbeat_file(workspace, filename):
+    if not isinstance(filename, str) or not filename.strip():
+        return None, "QWENPAW_HEARTBEAT_FILE must be a non-empty relative path"
+    if _has_control_chars(filename):
+        return None, "QWENPAW_HEARTBEAT_FILE must not contain control characters"
+    if os.path.isabs(filename) or os.path.splitdrive(filename)[0]:
+        return None, "QWENPAW_HEARTBEAT_FILE must be relative to the agent workspace; got %r" % (filename,)
+    norm = os.path.normpath(filename)
+    if norm in (".", "..") or norm.startswith(".." + os.sep):
+        return None, "QWENPAW_HEARTBEAT_FILE must stay inside the agent workspace; got %r" % (filename,)
+    ws_abs = os.path.abspath(workspace)
+    candidate = os.path.join(workspace, norm)
+    cand_abs = os.path.abspath(candidate)
+    if os.path.commonpath([ws_abs, cand_abs]) != ws_abs or cand_abs == ws_abs:
+        return None, "QWENPAW_HEARTBEAT_FILE must stay inside the agent workspace; got %r" % (filename,)
+    return candidate, None
+
+
 def check_heartbeat(working_dir, agent_id, environ=None):
     """Return (problems, info) for one agent's heartbeat configuration."""
     env = os.environ if environ is None else environ
-    root = os.path.expanduser(working_dir)
-    workspace = os.path.join(root, "workspaces", agent_id)
     filename = env.get("QWENPAW_HEARTBEAT_FILE", "HEARTBEAT.md")
-    heartbeat_file = os.path.join(workspace, filename)
-    agent_json = os.path.join(workspace, "agent.json")
     problems = []
     warnings = []
-    info = {"workspace": workspace, "heartbeat_file": heartbeat_file, "agent_json": agent_json, "heartbeat": None, "warnings": warnings}
-    if not os.path.isfile(heartbeat_file):
+
+    root, root_err = _validate_working_dir(working_dir)
+    agent_err = _validate_agent_id(agent_id)
+    if root_err:
+        problems.append(root_err)
+    if agent_err:
+        problems.append(agent_err)
+    if root_err or agent_err:
+        info = {
+            "workspace": "",
+            "heartbeat_file": "",
+            "agent_json": "",
+            "heartbeat": None,
+            "warnings": warnings,
+        }
+        return problems, info
+
+    workspace = os.path.join(root, "workspaces", agent_id)
+    heartbeat_file, hb_err = _resolve_heartbeat_file(workspace, filename)
+    agent_json = os.path.join(workspace, "agent.json")
+    info = {
+        "workspace": workspace,
+        "heartbeat_file": heartbeat_file or "",
+        "agent_json": agent_json,
+        "heartbeat": None,
+        "warnings": warnings,
+    }
+    if hb_err:
+        problems.append(hb_err)
+    elif os.path.isdir(heartbeat_file):
+        problems.append("%s is a directory, expected a regular file" % heartbeat_file)
+    elif not os.path.isfile(heartbeat_file):
         problems.append("%s not found; QwenPaw reads it from the agent workspace" % heartbeat_file)
     else:
         try:
@@ -176,10 +273,12 @@ def check_heartbeat(working_dir, agent_id, environ=None):
                 problems.append("%s is empty; heartbeat is skipped" % heartbeat_file)
         except OSError as exc:
             problems.append("cannot read %s: %s" % (heartbeat_file, exc))
-    if not os.path.isfile(agent_json):
+    if os.path.isdir(agent_json):
+        problems.append("%s is a directory, expected a JSON file" % agent_json)
+    elif not os.path.isfile(agent_json):
         problems.append("%s not found" % agent_json)
     else:
-        data = _read_json(agent_json, problems)
+        data = _read_json(agent_json, problems, strict=True)
         if data is not _UNREADABLE:
             if isinstance(data, dict):
                 heartbeat = data.get("heartbeat")
@@ -194,7 +293,7 @@ def check_heartbeat(working_dir, agent_id, environ=None):
                 problems.append("%s must contain a JSON object" % agent_json)
     legacy = os.path.join(root, "config.json")
     if os.path.isfile(legacy):
-        data = _read_json(legacy, [])
+        data = _read_json(legacy, [], strict=False)
         agents = data.get("agents") if isinstance(data, dict) else None
         defaults = agents.get("defaults") if isinstance(agents, dict) else None
         if isinstance(defaults, dict) and defaults.get("heartbeat") is not None:
