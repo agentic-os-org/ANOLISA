@@ -160,8 +160,11 @@ also pin the Pod UID, container name and full container ID. Only structured
    Scope ID, instance, coverage mode (omitted for full) and a mode-bound digest.
 2. Each create, update or replay rechecks identity, sends a complete
    `register_observed_cgroup_target` or `register_cgroup_target` and verifies the
-   response. SecCore never caches the registration. It checks `list_bindings`
-   for the requested installation and prior ownership. When Apply is needed,
+   response. If Sight returns `container_name_required` for a named file view,
+   SecCore re-verifies the same instance and retries once with its trusted
+   Kubernetes container name. Legacy peers do not receive the extra field.
+   SecCore never caches the registration. It checks `list_bindings` for the
+   requested installation and prior ownership. When Apply is needed,
    `apply_cgroup_file_policy` uses the registration ID and file view generation
    from this response, plus the expected generation from the checked history.
 3. A same-instance update confirms the new generation before retiring previous

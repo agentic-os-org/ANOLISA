@@ -28,33 +28,56 @@ pub struct CgroupObjectProvider {
     observed: Option<ObservedView>,
 }
 
-struct ObservedView {
-    pod_uid: Uuid,
-    container_id: Option<String>,
-    view: RegisteredFileView,
-    observer: std::sync::Arc<crate::cgroup_file_guard::SiblingObserver>,
+pub(super) enum ObservedScope {
+    Pod,
+    Instance(String),
+    ContainerName(String),
 }
 
-impl ObservedView {
-    fn matches_instance(&self, pod_uid: Uuid, container_id: &str) -> bool {
-        self.pod_uid == pod_uid
-            && self
-                .container_id
-                .as_deref()
-                .is_none_or(|id| id == container_id)
+impl ObservedScope {
+    fn admit(
+        &self,
+        identity: &agentsight_enforcement_protocol::KubernetesCgroupIdentity,
+    ) -> Result<(), RemoteError> {
+        match self {
+            Self::Pod => Ok(()),
+            Self::Instance(id) if *id == identity.container_id => Ok(()),
+            Self::ContainerName(expected) => match identity.container_name.as_deref() {
+                None => Err(failure(
+                    "container_name_required",
+                    "trusted container name is required for the configured file view",
+                )),
+                Some(name) if expected == name => Ok(()),
+                Some(_) => Err(failure(
+                    "target_stale",
+                    "container name does not match the configured file view",
+                )),
+            },
+            Self::Instance(_) => Err(failure(
+                "target_stale",
+                "container instance does not match the configured file view",
+            )),
+        }
     }
+}
+
+struct ObservedView {
+    pod_uid: Uuid,
+    scope: ObservedScope,
+    view: RegisteredFileView,
+    observer: std::sync::Arc<crate::cgroup_file_guard::SiblingObserver>,
 }
 
 impl CgroupObjectProvider {
     pub(super) fn set_observed_view(
         &mut self,
         pod_uid: Uuid,
-        container_id: Option<String>,
+        scope: ObservedScope,
         view: RegisteredFileView,
     ) -> Result<(), crate::cgroup_file_guard::GuardError> {
         self.observed = Some(ObservedView {
             pod_uid,
-            container_id,
+            scope,
             view,
             observer: std::sync::Arc::new(crate::cgroup_file_guard::SiblingObserver::load()?),
         });
@@ -237,12 +260,13 @@ impl CgroupProvider for CgroupObjectProvider {
         let identity = request
             .kubernetes_identity()
             .map_err(|error| failure("invalid_request", error.to_string()))?;
-        if !view.matches_instance(identity.pod_uid, &identity.container_id) {
+        if view.pod_uid != identity.pod_uid {
             return Err(failure(
                 "target_stale",
-                "target does not match the configured Pod and container instance",
+                "target does not match the configured Pod",
             ));
         }
+        view.scope.admit(identity)?;
         RegisteredCgroup::observed(
             CgroupTarget {
                 registration_id,
@@ -309,7 +333,9 @@ impl CgroupProvider for CgroupObjectProvider {
     }
     fn view(&mut self, target: &CgroupTarget) -> Result<RegisteredFileView, RemoteError> {
         if let Some(view) = &self.observed {
-            if !view.matches_instance(target.pod_uid, &target.container_id)
+            // The runtime only supplies targets it already admitted under the immutable view.
+            if target.pod_uid != view.pod_uid
+                || matches!(&view.scope, ObservedScope::Instance(id) if *id != target.container_id)
                 || target.file_view_generation != view.view.generation()
             {
                 return Err(failure(
@@ -390,7 +416,31 @@ fn io_error(error: std::io::Error) -> RemoteError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentsight_enforcement_protocol::PolicyMode;
+    use agentsight_enforcement_protocol::{KubernetesCgroupIdentity, PolicyMode};
+
+    #[test]
+    fn named_scope_admits_a_replacement_instance_but_not_a_different_container() {
+        let mut identity = KubernetesCgroupIdentity {
+            pod_uid: Uuid::new_v4(),
+            container_id: "containerd://first".into(),
+            container_name: None,
+        };
+        let named = ObservedScope::ContainerName("agent".into());
+        let fixed = ObservedScope::Instance(identity.container_id.clone());
+        assert_eq!(
+            named.admit(&identity).unwrap_err().code,
+            "container_name_required"
+        );
+        identity.container_name = Some("agent".into());
+        assert!(named.admit(&identity).is_ok());
+        assert!(fixed.admit(&identity).is_ok());
+        identity.container_id = "containerd://replacement".into();
+        assert!(named.admit(&identity).is_ok());
+        assert_eq!(fixed.admit(&identity).unwrap_err().code, "target_stale");
+        identity.container_name = Some("other-role".into());
+        assert_eq!(named.admit(&identity).unwrap_err().code, "target_stale");
+    }
+
     fn policy() -> CgroupPolicyRequest {
         CgroupPolicyRequest { coverage_mode: Default::default(), registration_id: Uuid::new_v4(), binding_id: Uuid::new_v4(),
             policy_id: "delete".into(), policy_revision: "1".into(), expected_generation: 0,

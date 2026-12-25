@@ -1,6 +1,7 @@
 //! 部署侧可信容器视图配置；不接受普通控制请求提供任意宿主路径。
-use super::CgroupObjectProvider;
+use super::{CgroupObjectProvider, provider::ObservedScope};
 use crate::cgroup_file_guard::{RegisteredFileView, containerd_leaf, open_directory};
+use agentsight_enforcement_protocol::KubernetesCgroupIdentity;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -77,9 +78,9 @@ impl CgroupDeployment {
                 !root.contains_key("targets") && pin_directory.is_none(),
                 "mountless mode cannot mix directory targets or pinned recovery"
             );
-            let (pod_uid, container_id, view) = observed_view(observed)?;
+            let (pod_uid, scope, view) = observed_view(observed)?;
             let mut provider = CgroupObjectProvider::default();
-            provider.set_observed_view(pod_uid, container_id, view)?;
+            provider.set_observed_view(pod_uid, scope, view)?;
             return Ok(Self {
                 provider,
                 trusted_uid,
@@ -124,9 +125,7 @@ impl CgroupDeployment {
         })
     }
 }
-fn observed_view(
-    value: &Value,
-) -> anyhow::Result<(uuid::Uuid, Option<String>, RegisteredFileView)> {
+fn observed_view(value: &Value) -> anyhow::Result<(uuid::Uuid, ObservedScope, RegisteredFileView)> {
     let fields = value
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("observed_kubernetes object required"))?;
@@ -142,18 +141,28 @@ fn observed_view(
             "view cannot be combined with multi-view fields"
         );
         let view = RegisteredFileView::new(open_directory(absolute_path(path)?)?, generation)?;
-        return Ok((pod_uid, None, view));
+        return Ok((pod_uid, ObservedScope::Pod, view));
     }
     anyhow::ensure!(
-        fields.len() == 5,
-        "mapped configuration requires pod_uid, container_id, file_view_generation, workload_mounts and views"
+        fields.len() == 5
+            && fields.contains_key("container_id") != fields.contains_key("container_name"),
+        "mapped configuration requires exactly one of container_id or container_name alongside pod_uid, file_view_generation, workload_mounts and views"
     );
-    let container_id = value["container_id"]
-        .as_str()
-        .filter(|id| containerd_leaf(id).is_some())
-        .ok_or_else(|| {
-            anyhow::anyhow!("container_id requires containerd:// and 64 lowercase hex digits")
-        })?;
+    let scope = if let Some(name) = fields.get("container_name") {
+        let name = name
+            .as_str()
+            .filter(|name| KubernetesCgroupIdentity::valid_container_name(name))
+            .ok_or_else(|| anyhow::anyhow!("valid target container_name required"))?;
+        ObservedScope::ContainerName(name.to_owned())
+    } else {
+        let id = value["container_id"]
+            .as_str()
+            .filter(|id| containerd_leaf(id).is_some())
+            .ok_or_else(|| {
+                anyhow::anyhow!("container_id requires containerd:// and 64 lowercase hex digits")
+            })?;
+        ObservedScope::Instance(id.to_owned())
+    };
     let boundaries = value["workload_mounts"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("complete workload_mounts array required"))?;
@@ -206,7 +215,7 @@ fn observed_view(
         );
     }
     let view = RegisteredFileView::from_trusted_mounts(mounts.into_iter().collect(), generation)?;
-    Ok((pod_uid, Some(container_id.to_owned()), view))
+    Ok((pod_uid, scope, view))
 }
 
 fn verified_root(path: &Path, device: u64, inode: u64) -> anyhow::Result<File> {
@@ -293,8 +302,8 @@ mod tests {
         let mut value = json!({
             "pod_uid": uuid::Uuid::new_v4(), "view": "/", "file_view_generation": 1,
         });
-        let (_, container, view) = observed_view(&value).unwrap();
-        assert!(container.is_none());
+        let (_, scope, view) = observed_view(&value).unwrap();
+        assert!(matches!(scope, ObservedScope::Pod));
         assert_eq!(view.generation(), 1);
         value["views"] = json!([]);
         assert!(observed_view(&value).is_err());
@@ -347,15 +356,21 @@ mod tests {
                 })
             })
             .collect();
-        let id = format!("containerd://{}", "a9".repeat(32));
-        let (pod, container, view) = observed_view(&json!({
+        let mut config = json!({
             "pod_uid": uuid::Uuid::new_v4(), "file_view_generation": 7,
-            "container_id": id, "workload_mounts": ["/work/a", "/work/b"],
+            "container_name": "agent", "workload_mounts": ["/work/a", "/work/b"],
             "views": views,
-        }))
-        .unwrap();
+        });
+        let (pod, scope, view) = observed_view(&config).unwrap();
         assert!(!pod.is_nil());
-        assert_eq!(container.as_deref(), Some(id.as_str()));
+        assert!(matches!(scope, ObservedScope::ContainerName(name) if name == "agent"));
+        assert_eq!(view.generation(), 7);
+        let expected_id = format!("containerd://{}", "a9".repeat(32));
+        config["container_id"] = json!(expected_id);
+        assert!(observed_view(&config).is_err());
+        config.as_object_mut().unwrap().remove("container_name");
+        let (_, scope, view) = observed_view(&config).unwrap();
+        assert!(matches!(scope, ObservedScope::Instance(id) if id == expected_id));
         assert_eq!(view.generation(), 7);
     }
 
