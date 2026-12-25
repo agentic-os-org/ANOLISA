@@ -107,6 +107,51 @@ def _run_check_mode(
         setup_env.run_check_mode(config_path=config)
 
 
+@pytest.mark.parametrize(
+    ("model", "judge", "environment", "missing"),
+    [
+        ("{}", "{}", {"MODEL_ID": "agent", "JUDGE_MODEL_ID": "judge"}, None),
+        ("{}", "{model_id: j}", {"MODEL_MODEL_ID": "wrong"}, "model"),
+        ("{model_id: '  '}", "{model_id: j}", {"MODEL_ID": "  "}, "model"),
+        ("{model_id: m}", "{model_id: '  '}", {}, "judge"),
+        ("{model_id: true}", "{model_id: j}", {}, "model"),
+        ("{model_id: m}", "{model_id: .inf}", {}, "judge"),
+        ("{model_id: 0}", "{model_id: '  '}", {"JUDGE_MODEL_ID": "j"}, None),
+    ],
+)
+def test_setup_check_uses_runner_model_ids(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    judge: str,
+    environment: dict[str, str],
+    missing: str | None,
+) -> None:
+    setup_env = _load_script("setup_env_model_ids", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    _write_openclaw_config(config)
+    claw_eval = _prepare_claw_eval(tmp_path)
+    (claw_eval / "config.yaml").write_text(f"model: {model}\njudge: {judge}\n", encoding="utf-8")
+    for variable in ("MODEL_ID", "MODEL_MODEL_ID", "JUDGE_MODEL_ID"):
+        monkeypatch.delenv(variable, raising=False)
+    for prefix in ("MODEL", "JUDGE"):
+        monkeypatch.setenv(f"{prefix}_API_KEY", "fixture")
+        monkeypatch.setenv(f"{prefix}_BASE_URL", "https://example.org")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _run_check_mode(setup_env, config, claw_eval)
+
+    output = capsys.readouterr().out
+    assert exit_info.value.code == (1 if missing else 0), output
+    if missing:
+        assert f"{missing} config missing: ['model_id']" in output
+    else:
+        assert "Model + judge config complete" in output
+
+
 def test_setup_env_check_reports_residual_agent_dirs_and_mcporter_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
