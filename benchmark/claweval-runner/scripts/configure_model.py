@@ -36,6 +36,7 @@ import tempfile
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
+from credential_validation import CredentialError, clean_credential
 
 try:
     import yaml
@@ -139,6 +140,14 @@ def _configure_stdio() -> None:
 
 def _clean_optional_str(value: str | None) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _clean_credential(field: str, value: str | None) -> str:
+    try:
+        return clean_credential(field, value)
+    except CredentialError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _has_available_home(raw: str) -> bool:
@@ -428,12 +437,14 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
             else prompt_input("User Agent API Key", default=api_key, hide_default=True)
         )
 
-        model_default = _clean_optional_str(os.environ.get("MODEL_ID")) or _DEFAULT_MODEL_ID
+        model_default = _clean_credential("MODEL_ID", os.environ.get("MODEL_ID")) or _DEFAULT_MODEL_ID
         base_url_default = (
-            _clean_optional_str(os.environ.get("MODEL_BASE_URL")) or _DEFAULT_BASE_URL
+            _clean_credential("MODEL_BASE_URL", os.environ.get("MODEL_BASE_URL"))
+            or _DEFAULT_BASE_URL
         )
         judge_default = (
-            _clean_optional_str(os.environ.get("JUDGE_MODEL_ID")) or _DEFAULT_JUDGE_MODEL_ID
+            _clean_credential("JUDGE_MODEL_ID", os.environ.get("JUDGE_MODEL_ID"))
+            or _DEFAULT_JUDGE_MODEL_ID
         )
 
         # Model config with defaults
@@ -453,6 +464,15 @@ def run_interactive(config_dir: Path | str, api_key: str = None):
         ua_model_id = prompt_input("Model ID", model_default)
         ua_base_url = prompt_input("Base URL", base_url_default)
         ua_model = {"api_key": ua_api_key, "base_url": ua_base_url, "model_id": ua_model_id}
+        model["api_key"] = _clean_credential("API Key", api_key)
+        model["base_url"] = _clean_credential("Model Base URL", base_url)
+        model["model_id"] = _clean_credential("Model ID", model_id)
+        judge["api_key"] = _clean_credential("Judge API Key", judge_api_key)
+        judge["base_url"] = _clean_credential("Judge Base URL", judge_base_url)
+        judge["model_id"] = _clean_credential("Judge Model ID", judge_model_id)
+        ua_model["api_key"] = _clean_credential("User Agent API Key", ua_api_key)
+        ua_model["base_url"] = _clean_credential("User Agent Base URL", ua_base_url)
+        ua_model["model_id"] = _clean_credential("User Agent Model ID", ua_model_id)
     except (EOFError, KeyboardInterrupt):
         print("\nError: interactive input aborted", file=sys.stderr)
         sys.exit(1)
@@ -489,24 +509,24 @@ def run_cli(args):
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    api_key = _clean_optional_str(args.api_key)
+    api_key = _clean_credential("--api-key", args.api_key)
     if not api_key:
         print("Error: --api-key is required in CLI mode", file=sys.stderr)
         sys.exit(1)
 
     base_url = (
-        _clean_optional_str(args.base_url)
-        or _clean_optional_str(os.environ.get("MODEL_BASE_URL"))
+        _clean_credential("--base-url", args.base_url)
+        or _clean_credential("MODEL_BASE_URL", os.environ.get("MODEL_BASE_URL"))
         or _DEFAULT_BASE_URL
     )
     model_id = (
-        _clean_optional_str(args.model_id)
-        or _clean_optional_str(os.environ.get("MODEL_ID"))
+        _clean_credential("--model-id", args.model_id)
+        or _clean_credential("MODEL_ID", os.environ.get("MODEL_ID"))
         or _DEFAULT_MODEL_ID
     )
     judge_model_id = (
-        _clean_optional_str(args.judge_model_id)
-        or _clean_optional_str(os.environ.get("JUDGE_MODEL_ID"))
+        _clean_credential("--judge-model-id", args.judge_model_id)
+        or _clean_credential("JUDGE_MODEL_ID", os.environ.get("JUDGE_MODEL_ID"))
         or _DEFAULT_JUDGE_MODEL_ID
     )
 

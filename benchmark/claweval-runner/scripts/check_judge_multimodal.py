@@ -29,12 +29,12 @@ Exit codes:
     1 - Judge model does NOT support multimodal input or error occurred
 """
 from __future__ import annotations
-
 import argparse
 import os
 import re
 import sys
 from pathlib import Path
+from credential_validation import CredentialError, clean_credential
 
 # Phrases emitted by text-only models or image-stripping proxies that refuse
 # vision inputs without echoing the exact ``NO_IMAGE`` token.
@@ -145,7 +145,11 @@ def _clean_yaml_str(field: str, value: object) -> str:
             f"[ERROR] Invalid 'judge.{field}' value: expected string, got {type(value).__name__}"
         )
         sys.exit(1)
-    return value.strip()
+    try:
+        return clean_credential(f"judge.{field}", value)
+    except CredentialError as exc:
+        print(f"[ERROR] Invalid 'judge.{field}' value: {exc}")
+        sys.exit(1)
 
 
 def _expand_config_path(config_path: str | Path) -> Path:
@@ -171,7 +175,11 @@ def _validate_optional_cli_value(flag: str, value: str | None) -> str | None:
     """Return trimmed *value* when explicitly passed, or exit 1 if blank."""
     if value is None:
         return None
-    cleaned = value.strip()
+    try:
+        cleaned = clean_credential(flag, value)
+    except CredentialError as exc:
+        print(f"[ERROR] {exc}")
+        sys.exit(1)
     if not cleaned:
         print(f"[ERROR] {flag} must not be empty.")
         sys.exit(1)
@@ -250,20 +258,27 @@ def main(argv: list[str] | None = None):
         base_url = cli_base_url if cli_base_url is not None else cfg["base_url"]
         api_key = cli_api_key if cli_api_key is not None else cfg["api_key"]
     else:
+        def env_credential(name: str, value: str) -> str:
+            try:
+                return clean_credential(name, value)
+            except CredentialError as exc:
+                print(f"[ERROR] {exc}")
+                sys.exit(1)
+
         model = (
             cli_model
             if cli_model is not None
-            else os.environ.get("JUDGE_MODEL_ID", "").strip()
+            else env_credential("JUDGE_MODEL_ID", os.environ.get("JUDGE_MODEL_ID", ""))
         )
         base_url = (
             cli_base_url
             if cli_base_url is not None
-            else os.environ.get("JUDGE_BASE_URL", "").strip()
+            else env_credential("JUDGE_BASE_URL", os.environ.get("JUDGE_BASE_URL", ""))
         )
         api_key = (
             cli_api_key
             if cli_api_key is not None
-            else os.environ.get("JUDGE_API_KEY", "").strip()
+            else env_credential("JUDGE_API_KEY", os.environ.get("JUDGE_API_KEY", ""))
         )
 
     if not model:
