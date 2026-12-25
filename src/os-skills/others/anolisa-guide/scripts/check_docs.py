@@ -528,9 +528,18 @@ def run_crawl(output_dir: Path) -> bool:
         )
         
         if result.returncode != 0:
-            detail = _extract_stream_text(getattr(result, "stderr", "")) or _extract_stream_text(
-                getattr(result, "stdout", "")
-            )
+            # crawl_docs writes the failure count/summary to stderr and the
+            # per-page failure reasons to stdout.  Keeping only stderr hides
+            # which page failed and why, so surface both streams.
+            parts = [
+                text
+                for text in (
+                    _extract_stream_text(getattr(result, "stderr", "")),
+                    _extract_stream_text(getattr(result, "stdout", "")),
+                )
+                if text
+            ]
+            detail = "\n".join(parts)
             if detail:
                 print(detail if detail.startswith("[失败]") else f"[失败] {detail}")
             else:

@@ -1243,6 +1243,12 @@ def main(argv=None):
             f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",
             file=sys.stderr,
         )
+        for result in summary.get('results') or []:
+            if isinstance(result, dict) and result.get('status') == 'failed':
+                print(
+                    f"  - {result.get('filename', '?')}: {result.get('error', '未知错误')}",
+                    file=sys.stderr,
+                )
         return 1
     if summary.get('summary_error'):
         return 1
