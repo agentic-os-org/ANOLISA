@@ -307,12 +307,13 @@ Claude allows five seconds each for interrupt acknowledgement and callback drain
 During teardown, a failed interrupt still permits SDK disconnect (up to 12 seconds),
 relay shutdown and callback drain. AW retires the client in all cases.
 
-- Managed clients (`aw run` or `prepare_native()`) terminate the dedicated
-  process group only when native work cannot drain. This includes a failed
-  interrupt during active execution, before teardown starts. A supervisor must
-  restart the group, including any sibling workers and SDK children.
-- Cooperative clients (`ResidentClaude`) report native teardown errors to the
-  caller and close only the affected client. AW never signals the host group.
+- The `aw run` launcher owns the foreground group. If native work cannot
+  drain or an active interrupt fails before teardown, AW terminates that
+  group. A supervisor must restart the group and its SDK children.
+- The application owns the host group with `prepare_native()` and
+  `ResidentClaude`. AW reports failures to the caller and withholds an
+  unconfirmed `ResultMessage`. Only the affected client must disconnect.
+  AW leaves the host group and sibling clients running.
 
 After native work drains, both adapters log unconfirmed session-end or Scope
 cleanup to stderr and preserve the native result or error. Scope release has a
