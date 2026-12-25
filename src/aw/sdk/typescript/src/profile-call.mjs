@@ -290,7 +290,7 @@ async function runAsync(steps, dispatch) {
   return step.value;
 }
 
-function findSignal(receiver, args, target, resolver) {
+export function findSignal(receiver, args, target, resolver) {
   if (resolver) return resolver({ receiver, args, target });
   for (const arg of args) {
     if (types.isProxy(arg)) continue;
@@ -514,7 +514,9 @@ export function runProfileCall({
   const context = { target, receiver, args };
   try {
     context.routes = binding.routes;
-    context.signal = findSignal(receiver, args, target, options.resolveSignal);
+    context.signal = Object.hasOwn(binding, "nativeSignal")
+      ? binding.nativeSignal
+      : findSignal(receiver, args, target, options.resolveSignal);
     context.signal?.throwIfAborted();
     const { fields } = target;
     const mappedSession = entry ? entry.sessionId : fieldValue(fields.session_id, context);

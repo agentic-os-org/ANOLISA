@@ -9,7 +9,7 @@ import {
 } from "node:worker_threads";
 import { checkAttachTimeout } from "./admission.mjs";
 import { loadDescriptor } from "./deployment.mjs";
-import { lazyAsyncIterator, runProfileCall, runProfileFallback } from "./profile-call.mjs";
+import { findSignal, lazyAsyncIterator, runProfileCall, runProfileFallback } from "./profile-call.mjs";
 import {
   fieldValue,
   intersectHooks,
@@ -23,12 +23,23 @@ import {
   profileStatus,
   unpackProfileError,
 } from "./profile-connection.mjs";
+import { selectsTool } from "./source-helpers.mjs";
 import { SOURCE_PROTOCOL, sourceCapabilities } from "./source-profile.mjs";
 import { AwError } from "./transport.mjs";
 
 export { functionCodeSha256 } from "./profile-patch.mjs";
 
 const cleanupTimeoutMs = 60_000;
+const expiredReply = Symbol("Worker reply timeout");
+const operationEvents = {
+  sessionStart: "session.start",
+  submit: "input.submit",
+  beforeTool: "tool.before",
+  afterTool: "tool.after",
+  permissionRequest: "permission.request",
+  turnStop: "turn.stop",
+  sessionEnd: "session.end",
+};
 const profileToken = Symbol("verified instrumentation profile");
 const unavailable = (cause) => new AwError("source_unavailable", { cause });
 const cleanupUnconfirmed = (cause) =>
@@ -77,7 +88,8 @@ function deadline(promise, timeoutMs, ref = true) {
 }
 
 class WorkerConnection {
-  constructor(options, checkInstalled) {
+  constructor(options, checkInstalled, onTimeout) {
+    this.onTimeout = onTimeout;
     const { port1, port2 } = new MessageChannel();
     this.wake = new Int32Array(new SharedArrayBuffer(4));
     this.checks = port1;
@@ -112,12 +124,16 @@ class WorkerConnection {
     this.worker.unref();
   }
 
-  request(operation, args, signal, timeoutMs, scope) {
+  request(operation, args, signal, timeoutMs, status, wait = false) {
     if (this.error) throw this.error;
     signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
-    const wait = timeoutMs !== undefined;
     const unwrap = (reply) => {
+      if (reply === expiredReply) {
+        signal?.throwIfAborted();
+        return this.onTimeout(operation, args, status);
+      }
+      const scope = status?.scope;
       // Revoke once, even if concurrent replies arrive out of order.
       if (scope && reply.fallback !== undefined) {
         scope.taskId = undefined;
@@ -143,7 +159,7 @@ class WorkerConnection {
           if (reply) return unwrap(reply.message);
           if (Atomics.wait(this.wake, 0, seen, deadline - performance.now()) === "timed-out") {
             port1.postMessage("cancel");
-            throw unavailable();
+            return unwrap(expiredReply);
           }
         }
       }
@@ -161,18 +177,26 @@ class WorkerConnection {
     const cleanup = operation === "release" || operation === "close";
     if (cleanup) port1.unref();
     const pending = cleanup ? deadline(promise, cleanupTimeoutMs, false) : promise;
+    // A live Worker can lose a reply without emitting error or exit. Bound only
+    // the bridge exchange, never the application's work between two Hooks.
+    const timer = !cleanup && timeoutMs !== undefined ? setTimeout(() => {
+      port1.postMessage("cancel");
+      resolve(expiredReply);
+    }, timeoutMs) : undefined;
     const cancellation = signal && addAbortListener(signal, () => {
       port1.postMessage("cancel");
-      // The Worker handles startup cancellation in close, after activation settles.
-      if (operation === "prepare") reject(unavailable(signal.reason));
+      // The Worker keeps each admitted call until its RPC drains. Closing
+      // this port only ends the caller's wait.
+      reject(operation === "prepare" ? unavailable(signal.reason) : signal.reason);
     });
     return pending
       .then(unwrap)
       .catch((error) => {
-        if (signal?.aborted && error.name === "AbortError") throw signal.reason;
+        if (signal?.aborted && error?.name === "AbortError") throw signal.reason;
         throw error;
       })
       .finally(() => {
+        clearTimeout(timer);
         this.pending.delete(reject);
         port1.off("message", resolve);
         cancellation?.[Symbol.dispose]();
@@ -201,6 +225,7 @@ export class ProfileSource {
   #profileDigests;
   #ledger = new Set();
   #cleanupFailure;
+  #lastBridgeCode;
   #phase = "probed";
   #epoch = 0;
   #binding;
@@ -279,6 +304,9 @@ export class ProfileSource {
   }
   get activation_epoch() {
     return this.#epoch;
+  }
+  get lastBridgeCode() {
+    return this.#lastBridgeCode;
   }
   get _hasCleanupFailure() {
     return Boolean(this.#cleanupFailure);
@@ -409,34 +437,58 @@ export class ProfileSource {
       session: { sessionId, timeoutMs, cwd, environment },
     };
     if (needsWorker(this.profile.targets)) {
-      const worker = new WorkerConnection(request, checkInstalled);
+      const worker = new WorkerConnection(request, checkInstalled, (operation, args, status) => {
+        if (this.#availability !== "native_fallback" || !status?.scope.taskId ||
+            (operation !== "afterTool" && operation !== "sessionEnd")) throw unavailable();
+        const name = args[cooperative ? 1 : 0];
+        const routes = status.routes.hooks.filter((hook) =>
+          hook.event === operationEvents[operation] &&
+          (operation !== "afterTool" || selectsTool(hook, name, "sdk")));
+        if (!routes.length || !routes.every((hook) =>
+          (hook.step === "$aw.observe" || hook.assurance === "best_effort") &&
+          hook.on_error === "report" &&
+          !hook.protects_result && !hook.replace_result && !hook.block && !hook.ask))
+          throw unavailable();
+        this.#lastBridgeCode = "source_unavailable";
+        return { decision: "continue", coverage: "unavailable" };
+      });
       this.#binding = { close: (timeoutMs) => worker.close(timeoutMs) };
-      // Allow the Worker to finish its own admission and report the original error.
-      const admissionBudget = 3 * timeoutMs + 1000;
+      // Ready, open_scope, scope_policy and acknowledge_scope run in order.
+      const scopeBudget = 3 * timeoutMs + 1000;
+      const admissionBudget = timeoutMs + scopeBudget;
       const startup = AbortSignal.any([
         this.#startup.signal,
-        AbortSignal.timeout(admissionBudget),
+        AbortSignal.timeout(cooperative ? scopeBudget : admissionBudget),
       ]);
       const status = await worker.request("prepare", [], startup);
       const bind = (status, key) => {
-        const budget = Math.max(0, ...(status.routes?.hooks ?? []).map((hook) => hook.budget_ms));
+        // A dispatch can run multiple Provider steps and wait for approval.
+        const { hooks = [], events = {} } = status.routes ?? {};
+        const base = 2 * timeoutMs + 1000;
+        const budgets = new Map();
+        for (const hook of hooks) {
+          const { event } = hook;
+          const prior = budgets.get(event) ?? base + (events[event]?.approval_timeout_ms ?? 0);
+          budgets.set(event, prior + Math.max(timeoutMs, (hook.budget_ms ?? 0) + 1000));
+        }
         return {
           ...status,
           dispatch: ([operation, ...args], { signal, sync }) =>
             worker.request(operation, key === undefined ? args : [key, ...args], signal,
-              sync ? Math.min(2 ** 31 - 1, budget + 2 * timeoutMs + 1000) : undefined, status.scope),
+              Math.min(2 ** 31 - 1, budgets.get(operationEvents[operation]) ?? base), status, sync),
         };
       };
       if (cooperative) {
         Object.assign(this.#binding, {
-          acquire: (sync) => {
+          acquire: (sync, signal) => {
             const key = randomUUID();
-            const budget = sync ? admissionBudget : undefined;
-            const prepared = worker.request("acquire", [key], this.#startup.signal, budget);
+            const prepared = worker.request(
+              "acquire", [key], signal, admissionBudget, undefined, sync,
+            );
             const confirm = (status) => ({
               ...bind(status, key),
               backgroundRelease: !sync,
-              release: () => worker.request("release", [key], undefined, budget),
+              release: () => worker.request("release", [key], undefined, scopeBudget, undefined, sync),
             });
             return sync ? confirm(prepared) : prepared.then(confirm);
           },
@@ -459,8 +511,8 @@ export class ProfileSource {
       });
       this.#binding = { close: (timeoutMs) => source.close({ timeoutMs }) };
       if (acquire) {
-        this.#binding.acquire = async () => {
-          const active = await acquire(this.#startup.signal);
+        this.#binding.acquire = async (_, signal) => {
+          const active = await acquire(signal);
           return { ...bind(active), release: () => active.close() };
         };
       } else {
@@ -552,7 +604,11 @@ export class ProfileSource {
       binding = active;
       if (binding.scope.fallback) {
         const pending = release();
-        return pending?.then ? pending.then(fallback) : fallback();
+        const resume = () => {
+          binding.nativeSignal?.throwIfAborted();
+          return fallback();
+        };
+        return pending?.then ? pending.then(resume) : resume();
       }
       return runProfileCall({
         target, receiver, args, options: this.options, binding, callNative, release, entry,
@@ -560,14 +616,21 @@ export class ProfileSource {
     };
     const sync = target.call === "sync" || target.call === "sync_iter";
     try {
-      const active = this.#binding.acquire ? this.#binding.acquire(sync) : this.#binding;
-      if (active?.then) return active.then(start, (error) => {
+      if (!this.#binding.acquire) return start(this.#binding);
+      const signal = sync ? undefined : findSignal(receiver, args, target, this.options.resolveSignal);
+      const wait = signal ? AbortSignal.any([this.#startup.signal, signal]) : this.#startup.signal;
+      const active = this.#binding.acquire(sync, wait);
+      if (active?.then) return active.then((binding) => {
+        binding.nativeSignal = signal;
+        return start(binding);
+      }, (error) => {
         release();
         throw error;
       });
       return start(active);
     } catch (error) {
       release();
+      if (target.call === "async") return Promise.reject(error);
       throw error;
     }
   }
