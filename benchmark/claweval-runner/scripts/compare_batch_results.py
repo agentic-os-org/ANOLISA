@@ -144,6 +144,10 @@ def load_batch(path: Path) -> dict[str, Outcome]:
                 status, _score(item.get("avg_score")), trials, error_trials
             )
         return outcomes
+    except RecursionError as error:
+        raise BatchComparisonError(
+            f"Invalid batch input {path}: JSON nesting exceeds the decoder limit"
+        ) from error
     except InvalidOperation as error:
         raise BatchComparisonError(
             f"Invalid batch input {path}: number outside decimal range"
