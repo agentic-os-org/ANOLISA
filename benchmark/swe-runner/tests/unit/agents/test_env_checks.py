@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import namedtuple
 from pathlib import Path
 from unittest.mock import patch
@@ -203,3 +204,60 @@ class TestCheckDiskSpace:
 
         assert "~/missing" in str(error.value)
         assert isinstance(error.value.__cause__, RuntimeError)
+
+    def test_relative_dot_tilde_probes_working_directory_without_home_expansion(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        home, work = tmp_path / "home", tmp_path / "work"
+        home.mkdir()
+        work.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.chdir(work)
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        probed: list[str] = []
+
+        def fake_disk_usage(path: str) -> object:
+            probed.append(path)
+            return DiskUsage(10**11, 10**10, 9 * 10**10)
+
+        with patch("shutil.disk_usage", side_effect=fake_disk_usage):
+            check_disk_space(min_gb=1.0, path="./~/missing")
+
+        assert len(probed) == 1 and Path(probed[0]).resolve() == work.resolve()
+
+    @pytest.mark.parametrize("home_value", ["", "   ", None])
+    def test_tilde_path_rejects_blank_or_unavailable_home(
+        self, monkeypatch: pytest.MonkeyPatch, home_value: str | None
+    ) -> None:
+        if home_value is None:
+            for key in ("HOME", "USERPROFILE", "HOMEPATH"):
+                monkeypatch.delenv(key, raising=False)
+            if os.name != "nt":
+                monkeypatch.setattr("pwd.getpwuid", lambda _uid: (_ for _ in ()).throw(KeyError("no passwd entry")))
+        else:
+            monkeypatch.setenv("HOME", home_value)
+            monkeypatch.setenv("USERPROFILE", home_value)
+            monkeypatch.delenv("HOMEPATH", raising=False)
+
+        with (
+            patch("shutil.disk_usage") as mock_disk_usage,
+            pytest.raises(AgentEnvironmentError, match="home directory is unavailable"),
+        ):
+            check_disk_space(min_gb=1.0, path="~/missing")
+        mock_disk_usage.assert_not_called()
+
+    def test_literal_leading_space_directory_is_probed_without_trimming(self, tmp_path: Path) -> None:
+        spaced = tmp_path / "  spaced dir"
+        spaced.mkdir()
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        probed: list[str] = []
+
+        def fake_disk_usage(path: str) -> object:
+            probed.append(path)
+            return DiskUsage(10**11, 10**10, 9 * 10**10)
+
+        with patch("shutil.disk_usage", side_effect=fake_disk_usage):
+            check_disk_space(min_gb=1.0, path=str(spaced))
+
+        assert probed == [str(spaced)]

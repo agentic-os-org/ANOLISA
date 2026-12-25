@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -24,12 +25,22 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from swe_runner.common.dataset_registry import expand_dataset_subset_home
+from swe_runner.common.dataset_registry import expand_dataset_subset_home, expand_home_path
 
 
 def _validate_nonblank_text(value: str) -> str:
     if not value.strip() or "\x00" in value:
         raise ValueError("must be a non-empty string without NUL bytes")
+    return value
+
+
+def _validate_path_field(value: Any, *, allow_none: bool) -> Any:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        raw = os.fspath(value)
+        if isinstance(raw, str):
+            return expand_home_path(raw)
     return value
 
 
@@ -255,10 +266,10 @@ class AgentConfig(BaseModel):
     def validate_pull_registry(cls, value: str | None) -> str | None:
         return validate_docker_pull_registry(value)
 
-    @field_validator("skills_dir", "prompts_dir", "base_config")
+    @field_validator("skills_dir", "prompts_dir", "base_config", mode="before")
     @classmethod
-    def expand_guidance_home(cls, value: Path | None) -> Path | None:
-        return value.expanduser() if value is not None else None
+    def expand_guidance_home(cls, value: Any) -> Any:
+        return _validate_path_field(value, allow_none=True)
 
 
 class DatasetConfig(BaseModel):
@@ -314,10 +325,10 @@ class OutputConfig(BaseModel):
 
     output_dir: Path = Field(default=Path("./output"), description="Output directory")
 
-    @field_validator("output_dir")
+    @field_validator("output_dir", mode="before")
     @classmethod
-    def expand_output_home(cls, value: Path) -> Path:
-        return value.expanduser()
+    def expand_output_home(cls, value: Any) -> Any:
+        return _validate_path_field(value, allow_none=False)
 
 
 class EvaluationConfig(BaseModel):

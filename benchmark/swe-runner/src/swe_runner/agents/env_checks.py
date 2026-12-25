@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -25,23 +26,25 @@ from typing import Any
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.registry import iter_environment_checks, iter_required_binaries
 from swe_runner.common.commands import run_command
+from swe_runner.common.dataset_registry import expand_home_path
 
 logger = logging.getLogger(__name__)
 
 
 def _resolve_disk_usage_path(raw_path: str | Path) -> str:
     """Resolve *raw_path* to the nearest existing ancestor for disk-space probing."""
-    path_text = str(raw_path)
-    if not path_text.strip() or "\x00" in path_text:
+    path_text = os.fspath(raw_path)
+    if not isinstance(path_text, str) or not path_text.strip() or "\x00" in path_text:
         raise AgentEnvironmentError("Failed to check disk space: path must be non-empty and free of NUL bytes")
 
     try:
-        candidate = Path(path_text).expanduser()
+        candidate = expand_home_path(path_text)
         if candidate.exists():
             return str(candidate)
         resolved = candidate.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        raise AgentEnvironmentError(f"Failed to check disk space for {path_text!r}: {exc}") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        cause = exc.__cause__ if isinstance(exc, ValueError) and isinstance(exc.__cause__, RuntimeError) else exc
+        raise AgentEnvironmentError(f"Failed to check disk space for {path_text!r}: {exc}") from cause
 
     for parent in (resolved, *resolved.parents):
         try:

@@ -15,19 +15,25 @@
 """CLI and settings expand quoted home paths consistently across commands."""
 
 import json
+import os
 import sqlite3
+import sys
+from collections import namedtuple
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
+from swe_runner.agents.env_checks import check_disk_space
 from swe_runner.agents.openclaw.adapter import _resolve_openclaw_agents_text
 from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
 from swe_runner.cli import app
-from swe_runner.common.models import AgentConfig, OutputConfig, Settings
+from swe_runner.common.dataset_registry import expand_dataset_subset_home, expand_home_path, resolve_dataset_source
+from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.prompting.prompt_resources import SKILL_NAME, load_custom_prompt
@@ -252,3 +258,207 @@ def test_token_report_cli_expands_profiles_dir_and_output_home_paths(private_hom
     assert report["profiles_root"] == str(private_home / "profiles")
     assert report["totals"]["prompt_tokens"] == 40
     assert not (tmp_path / "~").exists()
+
+
+def _disable_home_env(monkeypatch: pytest.MonkeyPatch, home_value: str | None) -> None:
+    if home_value is None:
+        monkeypatch.delenv("HOME", raising=False)
+        monkeypatch.delenv("USERPROFILE", raising=False)
+        monkeypatch.delenv("HOMEPATH", raising=False)
+        if os.name != "nt":
+            monkeypatch.setattr("pwd.getpwuid", lambda _uid: (_ for _ in ()).throw(KeyError("no passwd entry")))
+    else:
+        monkeypatch.setenv("HOME", home_value)
+        monkeypatch.setenv("USERPROFILE", home_value)
+        monkeypatch.delenv("HOMEPATH", raising=False)
+
+
+@pytest.mark.parametrize("bad_path", ["", "   ", "bad\x00path"])
+def test_settings_reject_blank_and_nul_paths(bad_path: str) -> None:
+    with pytest.raises(ValidationError):
+        OutputConfig(output_dir=bad_path)
+    for field in ("skills_dir", "prompts_dir", "base_config"):
+        with pytest.raises(ValidationError):
+            AgentConfig(name="openclaw", **{field: bad_path})
+
+
+def test_relative_dot_tilde_and_literal_spaces_are_not_expanded_or_trimmed(
+    private_home: Path, tmp_path: Path
+) -> None:
+    relative_tilde = "./~/nested"
+    expected_tilde = Path.cwd() / "~" / "nested"
+    spaced = "  spaced dir/sub  "
+
+    output_dir = OutputConfig(output_dir=relative_tilde).output_dir
+    assert output_dir == expected_tilde
+    assert not str(output_dir).startswith("~")
+    assert output_dir.expanduser() == expected_tilde
+    assert output_dir.resolve() == (tmp_path / "~" / "nested").resolve()
+    assert OutputConfig(output_dir=spaced).output_dir == Path(spaced)
+
+    for field in ("skills_dir", "prompts_dir", "base_config"):
+        cfg_tilde = AgentConfig(name="openclaw", **{field: relative_tilde})
+        field_path = getattr(cfg_tilde, field)
+        assert field_path == expected_tilde
+        assert not str(field_path).startswith("~")
+        assert field_path.expanduser() == expected_tilde
+        assert field_path.resolve() == (tmp_path / "~" / "nested").resolve()
+        cfg_spaced = AgentConfig(name="openclaw", **{field: spaced})
+        assert getattr(cfg_spaced, field) == Path(spaced)
+
+    assert expand_dataset_subset_home("./~/cases.jsonl") == "./~/cases.jsonl"
+    assert resolve_dataset_source("./~/cases.jsonl", anchor_local=True) == str((tmp_path / "~" / "cases.jsonl").resolve())
+    assert expand_home_path(spaced) == Path(spaced)
+
+
+def test_dot_tilde_paths_stay_under_cwd_through_profile_manager_and_loaders(
+    private_home: Path, tmp_path: Path
+) -> None:
+    (private_home / "openclaw.json").write_text(json.dumps({"source": "home"}), encoding="utf-8")
+    (private_home / "prompts").mkdir()
+    (private_home / "prompts" / "literal-case").write_text("home prompt", encoding="utf-8")
+    home_skill = private_home / "skills" / SKILL_NAME / "SKILL.md"
+    home_skill.parent.mkdir(parents=True)
+    home_skill.write_text("home skill", encoding="utf-8")
+
+    cwd_tilde = tmp_path / "~"
+    cwd_tilde.mkdir()
+    (cwd_tilde / "openclaw.json").write_text(json.dumps({"source": "cwd"}), encoding="utf-8")
+    (cwd_tilde / "prompts").mkdir()
+    (cwd_tilde / "prompts" / "literal-case").write_text("cwd prompt", encoding="utf-8")
+    cwd_skill = cwd_tilde / "skills" / SKILL_NAME / "SKILL.md"
+    cwd_skill.parent.mkdir(parents=True)
+    cwd_skill.write_text("cwd skill", encoding="utf-8")
+
+    settings = Settings(
+        output=OutputConfig(output_dir="./~/out"),
+        agent=AgentConfig(
+            name="openclaw",
+            base_config="./~/openclaw.json",
+            prompts_dir="./~/prompts",
+            per_case_prompt=True,
+        ),
+    )
+    expected_out = (tmp_path / "~" / "out").resolve()
+    store = RunOutputStore(settings.output.output_dir)
+    assert store.output_dir.resolve() == expected_out
+
+    links = tmp_path / "links"
+    links.mkdir()
+    profiles = OpenClawCaseProfileManager(
+        output_dir=settings.output.output_dir,
+        base_config_path=settings.agent.base_config,
+        profile_link_root=links,
+    )
+    assert profiles._output_dir == expected_out
+    assert profiles._output_dir != (private_home / "out").resolve()
+    copied_cfg = tmp_path / "copied-openclaw.json"
+    profiles._copy_base_config(copied_cfg)
+    assert json.loads(copied_cfg.read_text(encoding="utf-8")) == {"source": "cwd"}
+    assert not (private_home / "out").exists()
+
+    assert load_custom_prompt("literal-case", prompts_dir=settings.agent.prompts_dir) == "cwd prompt"
+    skill_cfg = AgentConfig(name="openclaw", skills_dir="./~/skills", use_skill=True)
+    mode, text = _resolve_openclaw_agents_text(Settings(agent=skill_cfg))
+    assert mode == "skill"
+    assert text and "cwd skill" in text and "home skill" not in text
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    probed: list[str] = []
+
+    def fake_disk_usage(path: str) -> object:
+        probed.append(path)
+        return DiskUsage(10**11, 10**10, 9 * 10**10)
+
+    with patch("shutil.disk_usage", side_effect=fake_disk_usage):
+        check_disk_space(min_gb=1.0, path=settings.output.output_dir)
+    assert len(probed) == 1
+    assert Path(probed[0]).resolve() == cwd_tilde.resolve()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires platform privileges")
+def test_dot_tilde_output_writes_openclaw_profile_under_cwd_not_home(private_home: Path, tmp_path: Path) -> None:
+    (private_home / "openclaw.json").write_text(json.dumps({"source": "home"}), encoding="utf-8")
+    cwd_tilde = tmp_path / "~"
+    cwd_tilde.mkdir()
+    (cwd_tilde / "openclaw.json").write_text(json.dumps({"source": "cwd"}), encoding="utf-8")
+
+    settings = Settings(
+        output=OutputConfig(output_dir="./~/out"),
+        agent=AgentConfig(name="openclaw", base_config="./~/openclaw.json"),
+    )
+    expected_out = (tmp_path / "~" / "out").resolve()
+    links = tmp_path / "links"
+    links.mkdir()
+    profiles = OpenClawCaseProfileManager(
+        output_dir=settings.output.output_dir,
+        base_config_path=settings.agent.base_config,
+        profile_link_root=links,
+    )
+    profile = profiles.prepare("literal-case")
+    try:
+        assert profile.directory.parent.parent == expected_out
+        assert profile.directory.is_dir()
+        assert json.loads(profile.config_path.read_text(encoding="utf-8")) == {"source": "cwd"}
+        assert not (private_home / "out").exists()
+    finally:
+        profiles.cleanup_link(profile)
+
+
+@pytest.mark.parametrize("home_value", ["", "   ", None])
+def test_settings_and_dataset_reject_tilde_when_home_is_blank_or_unavailable(
+    monkeypatch: pytest.MonkeyPatch, home_value: str | None
+) -> None:
+    _disable_home_env(monkeypatch, home_value)
+
+    with pytest.raises(ValidationError, match="home directory is unavailable"):
+        OutputConfig(output_dir="~/outputs")
+    for field in ("skills_dir", "prompts_dir", "base_config"):
+        with pytest.raises(ValidationError, match="home directory is unavailable"):
+            AgentConfig(name="openclaw", **{field: "~/guidance"})
+    with pytest.raises(ValidationError, match="home directory is unavailable"):
+        DatasetConfig(subset="~/cases.jsonl")
+    with pytest.raises(ValidationError, match="home directory is unavailable"):
+        EvaluationConfig(subset="~/cases.jsonl")
+    with pytest.raises(ValueError, match="home directory is unavailable"):
+        resolve_dataset_source("~/cases.jsonl", anchor_local=True)
+
+
+def test_cli_run_and_evaluate_reject_tilde_subset_with_blank_home_before_logging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _disable_home_env(monkeypatch, "")
+    run_out = tmp_path / "run-out"
+    run_log = run_out / "run" / "swe-runner.run.log"
+    run_log.parent.mkdir(parents=True)
+    run_log.write_text("prior run log\n", encoding="utf-8")
+
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+        patch("swe_runner.cli_commands.RunSession") as mock_session,
+    ):
+        run_result = CliRunner().invoke(
+            app, ["run", "--agent", "cosh", "--subset", "~/cases.jsonl", "--output", str(run_out)]
+        )
+    assert run_result.exit_code == 1
+    assert "Invalid --subset" in run_result.output
+    mock_logging.assert_not_called()
+    mock_session.assert_not_called()
+    assert run_log.read_text(encoding="utf-8") == "prior run log\n"
+
+    preds = tmp_path / "preds.json"
+    preds.write_text("{}", encoding="utf-8")
+    eval_out = tmp_path / "eval-out"
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as mock_eval_logging,
+        patch("swe_runner.cli_commands.run_patch_evaluation") as mock_eval,
+    ):
+        eval_result = CliRunner().invoke(
+            app,
+            ["evaluate", "--predictions", str(preds), "--subset", "~/cases.jsonl", "--output", str(eval_out)],
+        )
+    assert eval_result.exit_code == 1
+    assert "Invalid --subset" in eval_result.output
+    mock_eval_logging.assert_not_called()
+    mock_eval.assert_not_called()
+    assert not eval_out.exists()

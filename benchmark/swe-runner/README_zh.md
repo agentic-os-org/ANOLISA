@@ -258,7 +258,9 @@ Run settings 会展开 `output.output_dir`、`dataset.subset`、`agent.skills_di
 的 `--output`、`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata`，以及
 `token-report` 的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、
 日志、结果与报告会使用相同的展开路径。相对路径仍以工作目录为基准，HuggingFace
-数据集 ID 与名称内部的 tilde 字符保持字面含义。
+数据集 ID 与名称内部的 tilde 字符保持字面含义。Run settings、数据集解析与磁盘空间预检
+在展开 `~` 前缀时要求可用的非空主目录（主目录为空或不可用时会在写日志或环境检查前直接
+报错），拒绝空白和含 NUL 字节的路径，保持 `./~/...` 以工作目录为基准而不展开 `~` 并保留字面空格。
 
 #### Skill
 

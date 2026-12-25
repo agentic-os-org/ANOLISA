@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from pathlib import Path
 
@@ -40,10 +41,63 @@ def _is_home_prefixed_path(value: str) -> bool:
     return value == "~" or value.startswith(("~/", "~\\"))
 
 
+def _has_available_home(raw: str) -> bool:
+    """Return whether the home directory referenced by a leading ``~`` is available."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if os.name == "nt":
+        if "USERPROFILE" in os.environ:
+            return bool(os.environ["USERPROFILE"].strip())
+        if "HOMEPATH" in os.environ:
+            return bool(os.environ["HOMEPATH"].strip())
+        return False
+    if is_current_user:
+        if "HOME" in os.environ:
+            return bool(os.environ["HOME"].strip())
+        try:
+            pwd = importlib.import_module("pwd")
+            getuid = getattr(os, "getuid", None)
+            if getuid is None:
+                return False
+            return bool(pwd.getpwuid(getuid()).pw_dir.strip())
+        except (ImportError, KeyError, AttributeError):
+            return False
+    sep_index = raw.find("/")
+    username = raw[1:] if sep_index < 0 else raw[1:sep_index]
+    try:
+        pwd = importlib.import_module("pwd")
+        return bool(pwd.getpwnam(username).pw_dir.strip())
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def expand_home_path(value: str | Path) -> Path:
+    """Validate *value* and expand a leading ``~`` only when home is available."""
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("must be a non-empty path without NUL bytes")
+    if not raw.startswith("~"):
+        path = Path(raw)
+        # Path("./~/out") drops "./", leaving a leading "~" that downstream
+        # .expanduser() calls would misinterpret as HOME; anchor it to cwd.
+        if str(path).startswith("~"):
+            return Path.cwd() / path
+        return path
+    if not _has_available_home(raw):
+        raise ValueError(f"cannot expand home directory in {raw!r}: home directory is unavailable")
+    try:
+        expanded = Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"cannot expand home directory in {raw!r}: {exc}") from exc
+    if str(expanded).startswith("~"):
+        raise ValueError(f"cannot expand home directory in {raw!r}: home directory is unavailable")
+    return expanded
+
+
 def expand_dataset_subset_home(subset: str) -> str:
     """Expand a leading ``~`` home prefix in *subset* while keeping Hub IDs intact."""
     if _is_home_prefixed_path(subset):
-        return str(Path(subset).expanduser())
+        return str(expand_home_path(subset))
     return subset
 
 
@@ -82,9 +136,9 @@ def resolve_dataset_source(subset: str, *, anchor_local: bool = False) -> str:
 
     is_home_path = _is_home_prefixed_path(subset)
     if not anchor_local:
-        return str(Path(subset).expanduser()) if is_home_path else subset
+        return str(expand_home_path(subset)) if is_home_path else subset
 
-    source = Path(subset).expanduser() if is_home_path else Path(subset)
+    source = expand_home_path(subset) if is_home_path else Path(subset)
     # SWE-bench also treats these file suffixes as local when the file is
     # missing. Do not let an unrelated file in output_dir fulfill the request.
     is_local = (
