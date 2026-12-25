@@ -377,8 +377,12 @@ def _prepare_judge_score(choice: Any) -> str | None:
     if isinstance(score, bool):
         return "boolean score"
     try:
-        if not math.isfinite(float(score)):
+        value = float(score)
+        if not math.isfinite(value):
             return "non-finite score"
+        # The pinned judge clamps before logging, turning e.g. 2/10 into 1.
+        if not 0 <= value <= 1:
+            return "score outside [0, 1]"
     except OverflowError:
         return "non-finite score"
     except (TypeError, ValueError):

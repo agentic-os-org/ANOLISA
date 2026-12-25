@@ -927,6 +927,13 @@ def test_email_categories_come_from_the_grader(
     ("content", "expected"),
     [
         ('{"score":1e-2}', 0.01),
+        ('{"score":2,"reasoning":"two of ten"}', None),
+        ('{"score":"20","reasoning":"20 percent"}', None),
+        ('{"score":-0.1,"reasoning":"penalty"}', None),
+        ('{"score":2e0}', None),
+        ('{"score":1.01,"format":{"score":0.5}}', None),
+        ('{"score":"1","reasoning":"all correct"}', 1.0),
+        ('{"score":0.2,"format":{"score":2}}', 0.2),
         ('```json\n{"score":2.5E-1}\n```', 0.25),
         ('{"score":0}', 0.0),
         ('{"score":1e-2,"reasoning":"ok"}', 0.01),
@@ -994,7 +1001,7 @@ def test_judge_preserves_the_selected_score(
             match = re.search(r'"score"\s*:\s*([0-9.]+)', raw)
             assert match
             score = match.group(1)
-        return SimpleNamespace(score=min(1.0, float(score)))
+        return SimpleNamespace(score=max(0.0, min(1.0, float(score))))
 
     def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
         grader_env.scores.completion = getattr(judge, method)().score

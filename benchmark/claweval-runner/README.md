@@ -688,10 +688,13 @@ whether a judge ran.
 For text, action and visual evaluations, the runner checks the raw JSON
 score before the judge limits it to the range 0–1. A non-finite score
 such as `"NaN"`, `"Infinity"` or `1e400` cannot replace a saved grade.
+The overall `score` must be between 0 and 1 inclusive. A reply of 2
+for two points out of ten used to produce a perfect score. It now
+leaves the previous grade intact. Return 0.2 for that verdict.
 Check the judge response and use `--retry-failed` to retry affected trials.
 A score without a reason keeps its full numeric value. For example,
 `{"score":1e-2}` means 0.01. A boolean or a repeated `score` field stops
-grading and preserves the previous grade. Finite numeric strings and
+grading and preserves the previous grade. Numeric strings in range and
 genuine zero scores remain valid.
 
 Use the top-level `score` for the overall verdict. A nested rubric score
