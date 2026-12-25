@@ -202,7 +202,58 @@ def test_only_standalone_calls_inherit_exec_failure(tmp_path, command, details, 
     }
 
 
-def _dispatches(tmp_path: Path, command: str, *, details=None) -> list[dict]:
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ('{"status_code":404,"content":"not found"}', 200),
+        ('{"status_code":200,"content":"article"}', 200),
+        ('{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}', 422),
+    ],
+)
+def test_foreground_warning_keeps_tool_output(tmp_path, output, expected):
+    display = "Warning: background execution is disabled\n\n" + output
+    details = {"status": "completed", "exitCode": 0, "aggregated": output}
+    raw, tool = _dispatches(
+        tmp_path, "mcporter call lookup", details=details, text=display
+    )
+    assert raw["response_body"] == display
+    assert raw["response_status"] == 200
+    assert tool["response_body"] == output
+    assert tool["response_status"] == expected
+
+
+@pytest.mark.parametrize(
+    "output, display, expected",
+    [
+        ("ok", "Error: no reply", 500),
+        ("Error: no reply", "truncated", 500),
+        ("   ", "original", 200),
+        (None, "original", 200),
+        ({"unexpected": True}, "original", 200),
+    ],
+)
+def test_foreground_error_and_fallback(tmp_path, output, display, expected):
+    details = {"status": "completed", "exitCode": 0, "aggregated": output}
+    raw, tool = _dispatches(
+        tmp_path, "mcporter call lookup", details=details, text=display
+    )
+    assert raw["response_body"] == display
+    assert tool["response_status"] == expected
+    if expected == 200:
+        assert tool["response_body"] == display
+
+
+def test_compound_exec_keeps_display_text(tmp_path):
+    details = {"status": "completed", "exitCode": 0, "aggregated": "other output"}
+    _, tool = _dispatches(
+        tmp_path, "mcporter call lookup && echo done", details=details
+    )
+    assert tool["response_body"] == "found"
+
+
+def _dispatches(
+    tmp_path: Path, command: str, *, details=None, text="found"
+) -> list[dict]:
     session = tmp_path / "session.jsonl"
     events = [
         {
@@ -227,7 +278,7 @@ def _dispatches(tmp_path: Path, command: str, *, details=None) -> list[dict]:
                 "role": "toolResult",
                 "toolCallId": "exec-1",
                 "details": details,
-                "content": [{"type": "text", "text": "found"}],
+                "content": [{"type": "text", "text": text}],
             },
         },
     ]

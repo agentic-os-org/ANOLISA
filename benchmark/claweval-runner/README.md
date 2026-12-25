@@ -934,6 +934,12 @@ counts as a call without the `call` keyword. A separate help argument
 The original exec stays in the trace. Both `query:help` and `--query help`
 pass the string `help` to the tool. Help detection stops at `--`.
 
+When a standalone foreground call completes with exit code zero, the
+converter uses nonempty `details.aggregated` output for the virtual tool.
+This keeps JSON page statuses readable when OpenClaw prepends a warning.
+The original exec retains the warning. Sessions without that output still
+use the displayed text. Reconvert affected sessions before grading.
+
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
