@@ -79,7 +79,7 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         )?;
         service.parts().0
     } else {
-        &super::connect_service(args, deadline)?
+        &super::connect_endpoint(args, deadline, args.flags.contains_key("--binding"))?
     };
     let call = |command| {
         client.call_cancellable(

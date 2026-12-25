@@ -42,11 +42,7 @@ pub(crate) fn execute(action: &str, flags: &BTreeMap<String, String>) -> Result<
     }
     if action == "show" {
         let bytes = aw_package::config_edit::read_configuration_bytes(path)?;
-        let value =
-            aw_config::parse_value(&bytes).map_err(|error| Error::Invalid(error.to_string()))?;
-        if flags.contains_key("--agent") || value["apiVersion"] == "aw/v1alpha2" {
-            return show_effective(path, bytes, flags);
-        }
+        return show_effective(path, bytes, flags);
     }
     let mut editor = ConfigurationEditor::open(path)?;
     match action {
@@ -66,22 +62,6 @@ pub(crate) fn execute(action: &str, flags: &BTreeMap<String, String>) -> Result<
         }
         "remove-native-source" => {
             editor.remove_native_source(required("--agent")?, required("--id")?)?;
-        }
-        "show" => {
-            let value = if let Some(name) = flags.get("--provider") {
-                editor.provider(name)
-            } else if let Some(event) = flags.get("--event") {
-                if let Some(id) = flags.get("--id") {
-                    editor.hook(event, id)
-                } else {
-                    editor.as_value()["spec"]["events"].get(event)
-                }
-            } else {
-                Some(editor.as_value())
-            }
-            .ok_or_else(|| Error::Invalid("selected Provider, event or Hook is absent".into()))?;
-            println!("{}", serde_json::to_string_pretty(value)?);
-            return Ok(None);
         }
         "add-provider" => {
             editor.add_provider(required("--name")?, definition(required("--definition")?)?)?;

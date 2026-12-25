@@ -127,14 +127,18 @@ impl Fixture {
     }
 
     fn reject(&self, command: &mut Command, input: &Path) {
-        self.reject_preserving_input(command, input);
+        self.reject_with(command, input, "reserved service state path");
+    }
+
+    fn reject_with(&self, command: &mut Command, input: &Path, message: &str) {
+        self.reject_preserving_input(command, input, message);
         assert!(!self.path("started-one").exists());
         assert!(!self.path("startup").exists());
         assert!(!self.path(".qoder/settings.json").exists());
         assert!(!self.path("aw/connections").exists());
     }
 
-    fn reject_preserving_input(&self, command: &mut Command, input: &Path) {
+    fn reject_preserving_input(&self, command: &mut Command, input: &Path, message: &str) {
         let original = fs::read(input).unwrap();
         let link = fs::read_link(input).ok();
         let inode = fs::symlink_metadata(input).unwrap().ino();
@@ -142,7 +146,7 @@ impl Fixture {
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{command:?}: {output:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("reserved service state path"),
+            String::from_utf8_lossy(&output.stderr).contains(message),
             "{command:?}: {output:?}"
         );
         assert_eq!(fs::read(input).unwrap(), original);
@@ -395,9 +399,10 @@ fn only_serve_accepts_the_exact_private_launcher_snapshot() {
     let alias = f.path("state-alias").join(path.file_name().unwrap());
     f.reject(&mut f.launch("service serve", &alias, None), &path);
     f.reject(&mut f.launch("run", &path, None), &path);
-    f.reject(
+    f.reject_with(
         &mut f.launch("service serve", &path, Some(&f.config)),
         &path,
+        "--binding requires an aw/v1alpha2 short policy",
     );
     fs::hard_link(&path, f.path("copy")).unwrap();
     f.reject(&mut f.launch("service serve", &path, None), &path);
@@ -498,7 +503,8 @@ fn check_snapshot_under_symlinked_ancestor(automatic: bool) {
 
     let link = f.path("link.yaml");
     symlink(&snapshot, &link).unwrap();
-    f.reject_preserving_input(&mut f.launch("service serve", &link, None), &link);
+    let mut serve = f.launch("service serve", &link, None);
+    f.reject_preserving_input(&mut serve, &link, "reserved service state path");
 }
 
 #[test]
