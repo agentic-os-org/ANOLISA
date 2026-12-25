@@ -674,3 +674,33 @@ def test_report_errors_keep_their_diagnostic_despite_placeholder_score(monkeypat
         [{"task_id": "notes", "trials": [trial]}], {"notes_a.jsonl": report}
     )
     assert rows[1][-1] == "Conflicting trace_id at line 2"
+
+
+@pytest.mark.parametrize(
+    "extra", ["judge_rubric: null", "scoring_components: [2026-10-01]", "task_name: 2026-10-01"]
+)
+def test_analysis_handles_optional_yaml_metadata_before_cache_lookup(
+    tmp_path, monkeypatch, extra
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "task.yaml").write_text("task_id: T001\n" + extra + "\n")
+    (tmp_path / "T001_a.jsonl").write_text('{"type":"grading_result","passed":false}')
+    classified = []
+    out = tmp_path / "reports"
+
+    def classify(*args):
+        classified.append(args[0]["task_id"])
+        return {"category": "other", "key_reason_zh": "fixture"}
+
+    monkeypatch.setattr(analyze, "llm_classify_failure", classify)
+    for _ in range(2):
+        analyze.generate_reports(tmp_path, tmp_path, out, "", "", "offline")
+    result = json.loads((out / "T001_a.json").read_text())
+    assert result["task_judge_rubric"] == ""
+    assert result["task_scoring_components"] == []
+    assert result["status"] == "fail"
+    assert classified == ["T001"]

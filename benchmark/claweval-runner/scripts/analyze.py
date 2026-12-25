@@ -152,6 +152,20 @@ def _trial_files(directory: Path):
     )
 
 
+def _report_metadata(task: dict) -> dict:
+    """Keep YAML-only objects out of both the cache key and the report."""
+    metadata = {}
+    for key, value in task.items():
+        if key in ("task_name", "category", "judge_rubric") and not isinstance(value, str):
+            value = ""
+        try:
+            json.dumps(value, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            value = []
+        metadata[key] = value
+    return metadata
+
+
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str):
     """Generate per-trial JSON reports. Returns count of processed files."""
@@ -176,7 +190,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
     for i, trace_path in enumerate(trace_files, 1):
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
-        task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
+        task_info = _report_metadata(
+            load_task_info(task_id, tasks_dir, selected=task_info_by_id)
+        )
         try:
             grading, trace_end = load_grading_result(trace_path)
         except (ConflictingTraceId, DuplicateTraceField) as exc:
