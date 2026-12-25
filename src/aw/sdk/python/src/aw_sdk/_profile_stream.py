@@ -27,6 +27,28 @@ class _Request:
     calls: int = 0
     ended: bool = False
     drained: asyncio.Event = field(default_factory=asyncio.Event)
+    _budgets: dict[tuple[int, bool], float] = field(default_factory=dict)
+
+    def wait_budget(self, timeout_ms: int, hooks: dict, after: bool) -> float:
+        # A target keeps its Hook map for the entire request. Each phase can
+        # emit several events, and an event includes every ordered step.
+        key = (id(hooks), after)
+        if key not in self._budgets:
+            routes = self.session.admission.routes
+            events = {event for event in hooks if (event in ("tool.after", "session.end")) == after}
+            budget = 2 * timeout_ms + 1000
+            for hook in routes["hooks"]:
+                event = hook["event"]
+                if event not in events:
+                    continue
+                budget += max(timeout_ms, hook.get("budget_ms", 0) + 1000)
+                # Permission checks only supply metadata for the final native prompt.
+                if (event == "tool.before" and hook.get("ask")) or (
+                    event == "permission.request" and hook.get("step") == "$aw.permission"
+                ):
+                    budget += routes.get("events", {}).get(event, {}).get("approval_timeout_ms") or 0
+            self._budgets[key] = budget / 1000
+        return self._budgets[key]
 
     def require_live(self) -> None:
         if self.ended and self.session._native_owner() is not self:

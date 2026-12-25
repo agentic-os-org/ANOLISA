@@ -606,7 +606,10 @@ pub fn compile(
             let final_writer = replacement == Some(&step.step_id);
             hooks.push(HookRoute {
                 include_compaction_context: event == "compact.before"
-                    && aw_config::requirements::includes_compaction_context(document, &step.provider),
+                    && aw_config::requirements::includes_compaction_context(
+                        document,
+                        &step.provider,
+                    ),
                 optional_tool_input,
                 assurance: step.assurance.clone(),
                 event: event.into(),
@@ -615,7 +618,9 @@ pub fn compile(
                 budget_ms: budget,
                 replace_result: options.include_replace_result.then_some(final_writer),
                 // Delivery spans writers. Failure actions use each step's own selectors.
-                delivery_tools: (final_writer && options.include_tool_selectors && options.include_replace_result)
+                delivery_tools: (final_writer
+                    && options.include_tool_selectors
+                    && options.include_replace_result)
                     .then(|| result_tools(&selected))
                     .filter(|tools| *tools != step.step_tools),
                 protects_result: options.include_replace_result
@@ -626,7 +631,18 @@ pub fn compile(
                 replace_input,
                 post_permission: replace_input && step.post_permission,
                 skill_check,
-                ask: !is_shadow(document, step) && matches!(&step.execution, StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "ask")),
+                ask: !is_shadow(document, step)
+                    && match &step.execution {
+                        StepExecution::Provider { effects, .. } => {
+                            effects.iter().any(|e| e == "ask")
+                        }
+                        // A boolean match emits every effect. Block preempts approval.
+                        StepExecution::Hook { effects, .. } => {
+                            effects.iter().any(|e| e == "ask")
+                                && !effects.iter().any(|e| e == "block")
+                        }
+                        StepExecution::Native => false,
+                    },
                 shadow: shadow.take(),
                 tool_selectors: options.include_tool_selectors.then(|| {
                     if is_shadow(document, step) {
