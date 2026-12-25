@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import glob
 import json
 import os
 import shlex
@@ -764,7 +765,7 @@ def cleanup_session(session_file: str, session_id: str = ""):
         stem = session_path.stem  # UUID, e.g. "04df1b8b-..."
         try:
             session_path.unlink(missing_ok=True)
-            for f in session_dir.glob(f"{stem}.*"):
+            for f in session_dir.glob(f"{glob.escape(stem)}.*"):
                 f.unlink(missing_ok=True)
         except Exception:
             pass
