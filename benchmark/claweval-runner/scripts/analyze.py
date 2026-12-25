@@ -325,6 +325,13 @@ def _check_runner_means(
 
     if min_passes != max_passes or "avg_score" not in summary:
         return
+    # Unmarked archives used built-in sum within each task. Choose one
+    # rule up front so a stale retry cannot match an alternate average.
+    trial_sum = sum
+    if "trial_score_sum" in summary:
+        if summary["trial_score_sum"] != "fsum":
+            raise ValueError("unknown trial_score_sum in batch_summary.json")
+        trial_sum = math.fsum
     # Match batch_runner's sequential addition in result order. Using
     # sum() across tasks can change the last digit after rounding.
     score_sum = 0.0
@@ -334,7 +341,7 @@ def _check_runner_means(
         if any(type(score) not in (int, float) for score in scores):
             return  # A partial archive cannot establish the score.
         if scores:
-            score_sum += sum(scores) / len(scores)
+            score_sum += trial_sum(scores) / len(scores)
             finished_tasks += 1
     expected = round(score_sum / finished_tasks, 4) if finished_tasks else 0.0
     average = summary["avg_score"]

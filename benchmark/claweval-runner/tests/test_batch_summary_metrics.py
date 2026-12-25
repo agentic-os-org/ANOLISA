@@ -37,6 +37,27 @@ def _check(tmp_path: Path, module, data: list, summary: dict):
     return module.checked_batch_summary(path, data)
 
 
+def test_check_uses_the_recorded_trial_sum_without_accepting_stale_scores(
+    tmp_path, monkeypatch
+):
+    module = _analyze(monkeypatch)
+    scores = [0.7498, 0.75, 0.7499, 0.7501]
+    trials = [{"task_score": s, "passed": s >= 0.75} for s in scores]
+    data = [{"task_id": "boundary", "trials": trials}]
+    summary = {"trials_per_task": 4, "mean_pass_at_1": 0.5, "avg_score": 0.75}
+    summary["trial_score_sum"] = "fsum"
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="avg_score"):
+        _check(tmp_path, module, data, dict(summary, avg_score=0.7499))
+    with pytest.raises(ValueError, match="trial_score_sum"):
+        _check(tmp_path, module, data, dict(summary, trial_score_sum="unknown"))
+
+    # Older batches used the running interpreter's built-in sum.
+    del summary["trial_score_sum"]
+    summary["avg_score"] = round(sum(scores) / len(scores), 4)
+    _check(tmp_path, module, data, summary)
+
+
 def test_rejects_all_pass_count_above_any_pass_count(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     data = [{"task_id": "A", "trials": [{}, {}]}]
