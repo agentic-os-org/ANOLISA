@@ -99,10 +99,9 @@ def _load_yaml_simple(path: Path) -> dict:
 
 
 def _tag_value(value: str) -> str:
-    tag = value.strip()
-    if not tag:
+    if not value.strip():
         raise argparse.ArgumentTypeError("tag must not be empty")
-    return tag
+    return value
 
 
 def _has_available_home(raw: str) -> bool:
