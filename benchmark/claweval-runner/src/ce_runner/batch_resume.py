@@ -474,7 +474,13 @@ def aggregate_trials(
         valid = [t for t in trials if not t.get("error")]
         c = sum(1 for t in valid if t.get("passed"))
         # The batch mean uses raw scores, while the pass cutoff uses the published value.
-        mean = sum(t.get("task_score", 0.0) for t in valid) / len(valid) if valid else None
+        # Ordinary sum can put the same trials on opposite sides of a
+        # rounding boundary depending on trial order and Python version.
+        mean = (
+            math.fsum(t.get("task_score", 0.0) for t in valid) / len(valid)
+            if valid
+            else None
+        )
         avg_score = round(mean, 4) if mean is not None else 0.0
         meta = task_meta.get(tid, {})
         result = {

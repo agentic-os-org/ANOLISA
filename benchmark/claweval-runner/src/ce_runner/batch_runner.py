@@ -1240,6 +1240,7 @@ def _finish_batch(
                 f"pass_at_{trials}": tasks_with_pass,
                 "mean_pass_at_1": mean_pass_at_1,
                 "errored": n_errored,
+                "trial_score_sum": "fsum",
                 "avg_score": round(avg_score_final, 4),
                 "total_wall_time_s": round(total_wall_time, 2),
             },

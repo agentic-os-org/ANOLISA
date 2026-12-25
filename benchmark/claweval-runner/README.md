@@ -1111,7 +1111,13 @@ pass, even if it retains a positive verdict.
 If the summary includes `mean_pass_at_1` and the pass counts and trial
 scores are known, the script checks `avg_score` by averaging each task's
 mean score over its valid trials. This catches retries that change
-the metrics while leaving counts unchanged. Keep the original task order
+the metrics while leaving counts unchanged. New summaries record
+`"trial_score_sum": "fsum"`. The runner and analyzer use `math.fsum`
+within each task so reordering attempts cannot flip the task verdict
+at the four-decimal pass boundary. The analyzer uses the original
+built-in `sum` for summaries without this field.
+
+Keep the original task order
 in `batch_results.json`. Like the runner, the script adds unrounded task
 means in file order, skips tasks with no valid trials and rounds the
 final average to four decimal places. Reordering can change the last digit.

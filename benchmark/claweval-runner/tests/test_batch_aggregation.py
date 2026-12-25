@@ -195,6 +195,30 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
         assert output.count("  pass@1: 1/2") == 1
 
 
+@pytest.mark.parametrize("last", [(0.7499, 0.7501), (0.7501, 0.7499)])
+def test_trial_order_cannot_flip_the_task_verdict(tmp_path, monkeypatch, last):
+    entries = []
+    for n, score in enumerate((0.7498, 0.75, *last), 1):
+        entry = _completed_trial("boundary", n)
+        entry["trial"].update(task_score=score, passed=score >= 0.75)
+        entries.append(entry)
+    batch_resume.write_batch_checkpoint(
+        tmp_path, entries, task_meta={}, trials_per_task=4, chunk_size=1, n_chunks=1
+    )
+    path = tmp_path / "batch_results.json"
+    saved = path.read_bytes()
+    (task,) = json.loads(saved)
+    assert task["avg_score"] == 0.75
+    assert task["avg_passed"] is True
+    assert task["pass_at_1"] == 0.5
+
+    _finish(entries, tmp_path, 4, monkeypatch)
+    assert path.read_bytes() == saved
+    summary = json.loads((tmp_path / "batch_summary.json").read_bytes())
+    assert summary["avg_score"] == 0.75
+    assert summary["trial_score_sum"] == "fsum"
+
+
 @pytest.mark.parametrize(
     "scores, average, passed",
     [([0.7499, 0.75, 0.75], 0.75, True), ([0.7499], 0.7499, False), ([0.75], 0.75, True)],
