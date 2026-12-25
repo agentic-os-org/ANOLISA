@@ -542,3 +542,33 @@ def test_write_instance_result_file_is_atomic_and_preserves_existing_on_replace_
 
     assert result_path.read_bytes() == original
     assert [entry.name for entry in store.results_dir.iterdir()] == ["inst-1.json"]
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../preds",
+        "team/../escape",
+        "/tmp/outside",
+        "C:\\outside",
+        "C:outside",
+        "team//case-1",
+        "team/./case-1",
+    ],
+)
+def test_write_instance_result_file_rejects_escaping_or_invalid_ids(
+    tmp_path: Path, bad_id: str
+) -> None:
+    store = RunOutputStore(tmp_path)
+    store.predictions_path.write_text('{"keep": true}', encoding="utf-8")
+    result = InstanceResult(
+        instance=_instance(bad_id),
+        prediction=None,
+        agent_result=AgentResult(raw_output="bad", patch=None, success=False, duration_seconds=1.0),
+        success=False,
+    )
+
+    with pytest.raises(ValueError):
+        store.write_instance_result_file(result)
+
+    assert store.predictions_path.read_text(encoding="utf-8") == '{"keep": true}'

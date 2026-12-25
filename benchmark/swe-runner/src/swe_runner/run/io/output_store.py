@@ -24,7 +24,7 @@ import tempfile
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
 from swe_runner.common.models import InstanceResult, Prediction, SWEInstance
@@ -311,11 +311,26 @@ class RunOutputStore:
 
     def write_instance_result_file(self, result: InstanceResult) -> None:
         """Write a per-instance result summary under ``results/<instance_id>.json``."""
+        instance_id = result.instance.instance_id
+        if (
+            not instance_id
+            or Path(instance_id).is_absolute()
+            or PureWindowsPath(instance_id).is_absolute()
+            or PureWindowsPath(instance_id).drive
+            or instance_id.startswith(("/", "\\"))
+        ):
+            raise ValueError(f"Invalid instance_id path: {instance_id!r}")
+        parts = instance_id.replace("\\", "/").split("/")
+        if any(not part or part in (".", "..") for part in parts):
+            raise ValueError(f"Invalid instance_id path: {instance_id!r}")
         self.results_dir.mkdir(parents=True, exist_ok=True)
+        results_root = self.results_dir.resolve()
+        result_file = (self.results_dir / f"{instance_id}.json").resolve()
+        if not result_file.is_relative_to(results_root) or result_file == results_root:
+            raise ValueError(f"Result path escapes results directory: {instance_id!r}")
         summary = build_instance_result_summary(result)
         # A later attempt can overwrite the manifest before publishing its result.
         summary["row_sha256"] = dataset_row_digest(result.instance)
-        result_file = self.results_dir / f"{result.instance.instance_id}.json"
         _write_json_atomic(result_file, summary)
 
         logger.info(
