@@ -932,6 +932,10 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
         ("session_archive_file", 42),
         ("trace_file", False),
         ("session_archive_file", {}),
+        ("input_tokens", -1),
+        ("output_tokens", False),
+        ("input_tokens", 2.5),
+        ("output_tokens", "9"),
         ("wall_time_s", None),
         ("wall_time_s", ...),
         ("wall_time_s", -1),
@@ -985,6 +989,15 @@ def test_invalid_retained_trial_stops_before_pending_work(
     assert list(trace.glob("*.json")) == [checkpoint]
     output = capsys.readouterr().out
     assert "T001" in output and field in output
+
+
+@pytest.mark.parametrize("count", [None, 0, 12, 12.0])
+def test_resume_preserves_usable_token_counts(count):
+    entry = _trial_entry("T001", 1)
+    entry["trial"].update(input_tokens=count, output_tokens=0)
+    batch_runner._validate_retained_trials([entry], trials=1)
+    assert entry["trial"]["input_tokens"] is count
+    assert entry["trial"]["output_tokens"] == 0
 
 
 def test_run_batch_already_complete_resume_skips_gateway_and_containers(
