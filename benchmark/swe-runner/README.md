@@ -213,6 +213,11 @@ run before execution. The file is read once into the run settings. Matching
 instances retain dataset order, then `--filter` and `--slice` apply as usual;
 IDs absent from the selected dataset do not match any instance.
 
+Dataset selectors are validated before environment checks or dataset loading.
+`--slice` accepts `start:end`, with either bound omitted and negative bounds
+counting from the end as in Python; for example, `0:-1` excludes the last
+selected instance. Malformed slices and regular expressions are usage errors.
+
 The Git diff kept after patch filtering must be valid UTF-8. If it contains
 undecodable bytes, the instance fails with a post-processing error instead
 of submitting a prediction with altered bytes or only part of the edit.
