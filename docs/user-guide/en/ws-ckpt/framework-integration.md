@@ -89,6 +89,14 @@ When the ws-ckpt skill is installed, Agents can use checkpoints via natural lang
 | List checkpoints | "Show all saved states", "List my checkpoints" |
 | Diff | "What changed since the last save?" |
 
+OpenClaw checkpoints and Hermes automatic checkpoints require the
+ws-ckpt CLI 0.8.0 or later. After upgrading, restart the agent to refresh
+the cached version check. If the workspace is empty, the plugin reports
+the reason for skipping the checkpoint. If the outcome is unknown after
+a lost reply, the snapshot may already exist. Check its ID with
+`ws-ckpt list -w <workspace>` before retrying. OpenClaw only adds
+confirmed snapshots to its workspace cache.
+
 If OpenClaw blocks a restored workspace, follow
 [the version-specific recovery guidance](troubleshooting.md#rolling-back-an-openclaw-workspace-can-trigger-a-safety-block).
 

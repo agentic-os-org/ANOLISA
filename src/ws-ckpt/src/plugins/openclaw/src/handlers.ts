@@ -6,7 +6,7 @@
  */
 
 import { CommandExecutor, extractTiming, NO_WORKSPACE_SPECIFIED_MSG } from "./commands.js";
-import { mapErrorToLLMMessage } from "./btrfs-manager.js";
+import { checkpointResult, mapErrorToLLMMessage } from "./btrfs-manager.js";
 import type { AgentToolResult, OpenClawSessionContext } from "../types-shim.js";
 import {
   pluginState, UNAVAILABLE_MSG, defaultWorkspaceError, cwdInsideWorkspace,
@@ -74,14 +74,8 @@ export async function handleCheckpoint(
     try {
       const executor = new CommandExecutor();
       const output = await executor.checkpoint(explicitWs, id, { message });
-      if (output.exitCode !== 0) {
-        return { text: mapErrorToLLMMessage(output.stderr, { id }), isError: true };
-      }
-      const timing = extractTiming(output.stdout);
-      if (`${output.stdout}\n${output.stderr}`.includes("Empty workspace, no snapshot created.")) {
-        return { text: 'Empty workspace, no snapshot created.', isError: false };
-      }
-      return { text: `Checkpoint created: ${id}${timing}`, isError: false };
+      const result = checkpointResult(output, id);
+      return { text: result.message, isError: !result.success };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       return { text: `Checkpoint error: ${msg}`, isError: true };
@@ -105,7 +99,7 @@ export async function handleCheckpoint(
     message,
   });
   if (result.skipped) {
-    return { text: result.reason ?? "Empty workspace, no snapshot created.", isError: false };
+    return { text: result.reason ?? result.message, isError: false };
   }
   return { text: result.message, isError: !result.success };
 }

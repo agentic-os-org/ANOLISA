@@ -177,6 +177,8 @@ class CheckpointManager:
     def __init__(self, config: HermesPluginConfig) -> None:
         self._config = config
         self._turn_count: int = 0
+        self._checkpoint_cli_supported: Optional[bool] = None
+        self._version_lock = threading.Lock()
         # Registrations restored by each session; only that session consumes them.
         self.rollback_workspaces_by_session: Dict[str, Set[str]] = {}
 
@@ -262,6 +264,23 @@ class CheckpointManager:
         target = workspace if workspace is not None else self._config.workspace
         return self._run(["init", *cli_option_args("--workspace", target)])
 
+    def _checkpoint_version_error(self) -> Optional[str]:
+        """Probe once per manager, including concurrent turn-end hooks."""
+        with self._version_lock:
+            if self._checkpoint_cli_supported is None:
+                version = self._run(["--version"])
+                if version.exit_code != 0:
+                    return map_error_to_message(version.stderr)
+                match = re.fullmatch(
+                    r"ws-ckpt ([0-9]+)\.([0-9]+)\.[0-9]+", version.stdout.strip()
+                )
+                self._checkpoint_cli_supported = bool(
+                    match and (int(match[1]), int(match[2])) >= (0, 8)
+                )
+            if not self._checkpoint_cli_supported:
+                return "Upgrade ws-ckpt to 0.8.0 or later to create checkpoints."
+        return None
+
     def create_checkpoint(
         self,
         snapshot_id: str,
@@ -276,11 +295,15 @@ class CheckpointManager:
         change the configured default while a daemon call is in progress.
 
         Equivalent to:
-            ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
+            ws-ckpt checkpoint --json --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
         target = workspace if workspace is not None else self._config.workspace
+        version_error = self._checkpoint_version_error()
+        if version_error is not None:
+            return CheckpointResult(success=False, message=version_error)
         args = [
             "checkpoint",
+            "--json",
             *cli_option_args("--workspace", target),
             *cli_option_args("--snapshot", snapshot_id),
         ]
@@ -296,29 +319,53 @@ class CheckpointManager:
         if metadata:
             args.extend(cli_option_args("--metadata", json.dumps(metadata)))
 
-        output = self._run(args)
+        return _checkpoint_result(self._run(args), snapshot_id)
 
-        if output.exit_code != 0:
-            return CheckpointResult(
-                success=False,
-                message=map_error_to_message(output.stderr, {"id": snapshot_id}),
-            )
 
-        # CheckpointSkipped is a successful CLI response reported on stderr.
-        combined_output = f"{output.stdout}\n{output.stderr}"
-        if "Empty workspace, no snapshot created." in combined_output:
-            return CheckpointResult(
-                success=True,
-                skipped=True,
-                reason="Empty workspace, no snapshot created.",
-                message="Empty workspace, no snapshot created.",
-            )
-
-        return CheckpointResult(
-            success=True,
-            message=f"Checkpoint created: {snapshot_id}",
-            snapshot=snapshot_id,
-        )
+def _checkpoint_result(output: CommandOutput, snapshot_id: str) -> CheckpointResult:
+    # Exit 1 or 2 can carry a complete verdict on stdout with no stderr.
+    try:
+        reply = json.loads(output.stdout)
+    except json.JSONDecodeError:
+        reply = None
+    unknown = (
+        "Checkpoint outcome unknown. The snapshot may exist. "
+        "Check ws-ckpt list before retrying."
+    )
+    if isinstance(reply, dict) and reply.get("schema") == "ws-ckpt.checkpoint.v1":
+        status = reply.get("status")
+        created = reply.get("created")
+        if status == "unknown" and "created" in reply and created is None:
+            return CheckpointResult(success=False, message=unknown)
+        if status == "known_no_effect" and created is False:
+            code, detail = reply.get("code"), reply.get("message")
+            if isinstance(code, str) and isinstance(detail, str):
+                return CheckpointResult(
+                    success=False,
+                    message=map_error_to_message(
+                        f"Error [{code}]: {detail}", {"id": snapshot_id}
+                    ),
+                )
+        if output.exit_code == 0:
+            if (
+                status == "succeeded"
+                and created is True
+                and reply.get("snapshot_id") == snapshot_id
+            ):
+                return CheckpointResult(
+                    success=True, snapshot=snapshot_id,
+                    message=f"Checkpoint created: {snapshot_id}",
+                )
+            reason = reply.get("reason")
+            if status == "skipped" and created is False and isinstance(reason, str):
+                return CheckpointResult(
+                    success=True, skipped=True, reason=reason, message=reason
+                )
+    return CheckpointResult(
+        success=False,
+        message=map_error_to_message(output.stderr, {"id": snapshot_id})
+        if output.stderr else unknown,
+    )
 
 
 # ---------------------------------------------------------------------------

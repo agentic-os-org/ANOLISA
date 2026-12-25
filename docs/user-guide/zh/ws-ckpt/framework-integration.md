@@ -75,6 +75,12 @@ openclaw plugins inspect ws-ckpt --runtime --json
 | 列出检查点 | "显示所有保存的状态"、"列出我的检查点" |
 | 差异对比 | "上次保存后改了什么？" |
 
+OpenClaw 检查点和 Hermes 自动检查点需要 ws-ckpt CLI 0.8.0 或更高版本。
+升级后请重启 Agent，刷新缓存的版本检查结果。工作区为空时，插件会说明跳过
+检查点的原因。若因响应丢失而无法确认结果，快照可能已经创建。
+重试前请用 `ws-ckpt list -w <workspace>` 核对快照 ID。
+OpenClaw 只会将确认创建成功的快照加入工作区缓存。
+
 恢复后若被 OpenClaw 阻断，请按[对应版本的恢复说明](troubleshooting.md#回滚-openclaw-工作区可能触发安全阻断)处理。
 
 ## 插件配置
