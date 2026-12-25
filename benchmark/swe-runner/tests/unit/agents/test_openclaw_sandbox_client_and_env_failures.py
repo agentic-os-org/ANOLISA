@@ -93,7 +93,7 @@ def _make_executable(path: Path, content: str = "#!/bin/sh\necho ok\n") -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_openclaw_config_path_strips_env_and_rejects_bad_paths(
+def test_resolve_openclaw_config_path_preserves_env_spaces_and_rejects_bad_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     home = tmp_path / "home"
@@ -105,8 +105,12 @@ def test_resolve_openclaw_config_path_strips_env_and_rejects_bad_paths(
     assert resolve_openclaw_config_path() == home / ".openclaw" / "openclaw.json"
 
     custom = tmp_path / "custom.json"
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", f"  {custom}  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(custom))
     assert resolve_openclaw_config_path() == custom
+
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", " config.json ")
+    assert resolve_openclaw_config_path() == Path(" config.json ")
+    assert resolve_openclaw_config_path() != Path("config.json")
 
     for bad_path in (Path("   "), Path("bad\x00path.json")):
         with pytest.raises(RuntimeError, match="Invalid OpenClaw config path"):

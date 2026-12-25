@@ -32,9 +32,11 @@ from pathlib import Path
 
 from swe_runner.agents.openclaw.config import (
     load_openclaw_config,
+    resolve_openclaw_home_dir,
     resolve_openclaw_state_dir_from_env,
 )
 from swe_runner.common.commands import CommandResult, run_command
+from swe_runner.common.dataset_registry import expand_home_path
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +45,8 @@ _WORKSPACE_PATH = "/workspace"
 _TESTBED_MOUNT_PATH = "/testbed"
 _RUNNER_SUPPORT_DIR = "/workspace/.runner"
 _HOST_TOKENLESS_BIN_DIR = Path("/usr/share/tokenless/bin")
-_HOST_TOKENLESS_EXTRA_BIN_DIRS = (
-    Path.home() / ".local" / "bin",
-    Path.home() / ".openclaw" / "extensions" / "tokenless" / "bin",
-    Path.home() / ".openclaw" / "extensions" / "tokenless",
-)
-_HOST_OPENCLAW_EXTENSIONS_DIR = Path.home() / ".openclaw" / "extensions"
+_HOST_TOKENLESS_EXTRA_BIN_DIRS: tuple[Path, ...] | None = None
+_HOST_OPENCLAW_EXTENSIONS_DIR: Path | None = None
 _TOKENLESS_RUNTIME_BIN_DIR = f"{_RUNNER_SUPPORT_DIR}/tokenless/bin"
 # RTK runs as `tokenless rtk`, so Tokenless is the only helper binary.
 _TOKENLESS_BINARY_NAMES = ("tokenless",)
@@ -236,14 +234,43 @@ def _write_agents(workspace: Path, agents_text: str | None) -> Path | None:
     return agents_path
 
 
+def _default_host_openclaw_home() -> Path | None:
+    """Resolve the current user's home directory dynamically without falling back to '/'."""
+    try:
+        return resolve_openclaw_home_dir()
+    except RuntimeError:
+        return None
+
+
+def _default_host_openclaw_extensions_dir() -> Path | None:
+    if _HOST_OPENCLAW_EXTENSIONS_DIR is not None:
+        return _HOST_OPENCLAW_EXTENSIONS_DIR
+    home = _default_host_openclaw_home()
+    return home / ".openclaw" / "extensions" if home is not None else None
+
+
+def _default_host_tokenless_extra_bin_dirs() -> tuple[Path, ...]:
+    if _HOST_TOKENLESS_EXTRA_BIN_DIRS is not None:
+        return _HOST_TOKENLESS_EXTRA_BIN_DIRS
+    home = _default_host_openclaw_home()
+    if home is None:
+        return ()
+    return (
+        home / ".local" / "bin",
+        home / ".openclaw" / "extensions" / "tokenless" / "bin",
+        home / ".openclaw" / "extensions" / "tokenless",
+    )
+
+
 def _host_openclaw_extensions_dirs() -> tuple[Path, ...]:
     """Extension roots to search: env-selected state dir first, then the default."""
     dirs: list[Path] = []
     env_state_dir = resolve_openclaw_state_dir_from_env()
     if env_state_dir is not None:
         dirs.append(env_state_dir / "extensions")
-    if _HOST_OPENCLAW_EXTENSIONS_DIR not in dirs:
-        dirs.append(_HOST_OPENCLAW_EXTENSIONS_DIR)
+    default_extensions_dir = _default_host_openclaw_extensions_dir()
+    if default_extensions_dir is not None and default_extensions_dir not in dirs:
+        dirs.append(default_extensions_dir)
     return tuple(dirs)
 
 
@@ -253,7 +280,7 @@ def _host_tokenless_extra_bin_dirs() -> tuple[Path, ...]:
     if env_state_dir is not None:
         extensions_dir = env_state_dir / "extensions"
         dirs.extend((extensions_dir / _TOKENLESS_PLUGIN_ID / "bin", extensions_dir / _TOKENLESS_PLUGIN_ID))
-    for candidate in _HOST_TOKENLESS_EXTRA_BIN_DIRS:
+    for candidate in _default_host_tokenless_extra_bin_dirs():
         if candidate not in dirs:
             dirs.append(candidate)
     return tuple(dirs)
@@ -311,7 +338,7 @@ def _resolve_host_plugin_extension(plugin_id: str, cli_flag: str) -> Path:
         if _safe_is_file(extension_dir / "openclaw.plugin.json") or _safe_is_file(extension_dir / "package.json"):
             return extension_dir
 
-    searched = ", ".join(str(extension_dir) for extension_dir in extension_dirs)
+    searched = ", ".join(str(extension_dir) for extension_dir in extension_dirs) or "<none>"
     raise RuntimeError(
         f"OpenClaw plugin extension {plugin_id!r} not found on host: {searched}. "
         f"Install it before running with {cli_flag}."
@@ -454,7 +481,7 @@ def _load_path_plugin_id(raw: str) -> str:
         return path.name
     # Preserve unrelated paths even if their manifests are unreadable.
     with contextlib.suppress(OSError, ValueError, RuntimeError):
-        path = path.expanduser()
+        path = expand_home_path(raw)
         if not _safe_is_dir(path):
             return path.stem
         manifest = path / "openclaw.plugin.json"

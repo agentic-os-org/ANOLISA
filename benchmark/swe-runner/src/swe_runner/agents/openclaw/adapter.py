@@ -193,6 +193,12 @@ class OpenClawAdapter(AgentAdapter):
             use_per_case_prompt=settings.agent.per_case_prompt,
             prompts_dir=settings.agent.prompts_dir,
         )
+        profile_manager = OpenClawCaseProfileManager(
+            output_dir=settings.output.output_dir,
+            base_config_path=settings.agent.base_config or self._base_config_path,
+            profile_link_root=self._profile_link_root,
+        )
+        profile_manager.resolve_base_config_path()
         work_dir = prepare_workspace_from_image(
             image_name,
             instance_id=instance.instance_id,
@@ -208,11 +214,6 @@ class OpenClawAdapter(AgentAdapter):
         try:
             base_revision = get_git_revision(work_dir)
 
-            profile_manager = OpenClawCaseProfileManager(
-                output_dir=settings.output.output_dir,
-                base_config_path=settings.agent.base_config or self._base_config_path,
-                profile_link_root=self._profile_link_root,
-            )
             profile = profile_manager.prepare(
                 instance.instance_id,
                 prepare_staged=lambda staged: validate_staged_openclaw_profile(

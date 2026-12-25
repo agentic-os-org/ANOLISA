@@ -222,18 +222,26 @@ def test_config_env_paths_reject_control_characters_before_trimming(
         monkeypatch.delenv("OPENCLAW_CONFIG_PATH")
 
 
-def test_config_env_paths_preserve_valid_spaced_and_padded_paths(
+def test_config_env_paths_preserve_valid_spaced_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state_dir = tmp_path / "custom state"
     state_dir.mkdir()
-    monkeypatch.setenv("OPENCLAW_STATE_DIR", f"  {state_dir}  ")
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", str(state_dir))
     assert config_mod.resolve_openclaw_state_dir() == state_dir
 
+    monkeypatch.setenv("OPENCLAW_STATE_DIR", " state ")
+    assert config_mod.resolve_openclaw_state_dir() == Path(" state ")
+    assert config_mod.resolve_openclaw_state_dir() != Path("state")
+
     config_path = tmp_path / "custom config.json"
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", f"  {config_path}  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(config_path))
     assert config_mod.resolve_openclaw_config_path() == config_path
     assert config_mod.resolve_openclaw_config_path(config_path) == config_path
+
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", " config.json ")
+    assert config_mod.resolve_openclaw_config_path() == Path(" config.json ")
+    assert config_mod.resolve_openclaw_config_path() != Path("config.json")
 
 
 def test_sandbox_spec_rejects_whitespace_and_control_chars_in_image_name(tmp_path: Path) -> None:

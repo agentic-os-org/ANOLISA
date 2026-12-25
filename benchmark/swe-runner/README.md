@@ -469,7 +469,14 @@ Base OpenClaw config resolution order:
 
 1. Adapter-provided config path
 2. `OPENCLAW_CONFIG_PATH`
-3. `~/.openclaw/openclaw.json`
+3. `$OPENCLAW_STATE_DIR/openclaw.json`, `$OPENCLAW_HOME/openclaw.json`, or `~/.openclaw/openclaw.json`
+
+Leading `~` paths and default `~/.openclaw` or home profile-link roots require a
+non-blank available home directory (failing before workspace preparation instead
+of falling back to `/`), reject Unicode control characters, and keep relative
+`./~/...` paths anchored under the current working directory. Host extension and
+Tokenless helper discovery resolves home paths lazily rather than freezing
+`Path.home()` at import time.
 
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.
