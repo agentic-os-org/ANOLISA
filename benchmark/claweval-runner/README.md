@@ -244,7 +244,9 @@ Use the original complete session file to retry.
 
 For C tasks and `scripts/prompt_task.py`, ClawEval compares user and assistant
 timestamps before selecting a reply, checking for pending tool calls or
-building the simulated user's history. Equal timestamps keep file order.
+building the simulated user's history. If a row has no timestamp, the
+runner also accepts Unix milliseconds in `message.timestamp`. A timestamp
+on the row takes precedence. Equal timestamps keep file order.
 If any of these messages lacks a usable timestamp, the readers use file
 order for the whole dialogue. A new user prompt clears the previous answer
 until the assistant replies.

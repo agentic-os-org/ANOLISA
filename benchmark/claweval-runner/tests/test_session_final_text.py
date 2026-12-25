@@ -74,6 +74,48 @@ def test_final_text_uses_all_visible_blocks_of_last_nonempty_response(
     assert trace[-1]["final_text"] == expected
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_message_milliseconds_order_replies_and_failed_turns(tmp_path: Path, mixed):
+    from ce_runner import agent
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+
+    def row(text, millis):
+        return {
+            "type": "message",
+            "message": {"role": "assistant", "content": text, "timestamp": millis},
+        }
+
+    reply = row("final", 1767225601020)
+    draft = row("draft", 1767225601000)
+    if mixed:
+        # The envelope wins over the conflicting message timestamp.
+        draft["timestamp"] = "2026-01-01T01:00:01+01:00"
+        draft["message"]["timestamp"] += 40
+
+    def convert():
+        session.write_text("\n".join(map(json.dumps, [reply, draft])), encoding="utf-8")
+        convert_session_to_trace(
+            str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+        )
+
+    convert()
+    saved = trace.read_bytes()
+    end = json.loads(saved.splitlines()[-1])
+    assert end["final_text"] == "final"
+    assert end["wall_time_s"] == 0.02
+    history = agent._build_conversation_for_user_agent(str(session))
+    assert [msg["text"] for msg in history] == ["draft", "final"]
+
+    reply["message"]["stopReason"] = "length"
+    with pytest.raises(ValueError, match="stopReason=length"):
+        convert()
+    assert trace.read_bytes() == saved
+    with pytest.raises(agent.session_order.FailedTurn, match="length"):
+        agent._get_last_assistant_has_tool_calls(str(session))
+
+
 @pytest.mark.parametrize("reason", ["length", "error", "aborted", "toolUse"])
 @pytest.mark.parametrize("timed", [True, False])
 def test_blank_stop_cannot_clear_an_incomplete_turn(

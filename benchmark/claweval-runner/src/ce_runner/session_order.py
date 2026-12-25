@@ -17,7 +17,7 @@
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, TypeVar
 
@@ -33,14 +33,22 @@ def _session_timestamp(event: dict) -> str:
     ts = event.get("timestamp")
     if not ts and isinstance(event.get("message"), dict):
         ts = event["message"].get("timestamp")
+        # Pi messages record Unix milliseconds. Keep the ISO envelope
+        # authoritative and avoid a host-local or float seconds conversion.
+        if type(ts) in (int, float):
+            try:
+                return (_EPOCH + timedelta(milliseconds=ts)).isoformat()
+            except (OverflowError, ValueError):
+                return ""
     return ts if isinstance(ts, str) else ""
 
 
 _ISO_TIME_AND_TZ_RE = re.compile(
     r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
 )
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _ZERO_FRACTION = Decimal(0)
-_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+_MIN_UTC = datetime.min.replace(tzinfo=UTC)
 
 
 def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
@@ -74,14 +82,14 @@ def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
         if instant.tzinfo is not None:
             offset = instant.utcoffset() or timedelta(0)
             whole_offset = timedelta(days=offset.days, seconds=offset.seconds)
-            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc) - whole_offset
+            utc_whole = instant.replace(microsecond=0, tzinfo=UTC) - whole_offset
             if offset.microseconds:
                 frac -= Decimal(offset.microseconds) / Decimal(1_000_000)
                 if frac < 0:
                     utc_whole -= timedelta(seconds=1)
                     frac += Decimal(1)
         else:
-            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc)
+            utc_whole = instant.replace(microsecond=0, tzinfo=UTC)
     except OverflowError:
         return None
     return utc_whole, frac
