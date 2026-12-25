@@ -31,6 +31,7 @@ from swe_runner.run.workspace.git import (
     stage_all,
 )
 from swe_runner.run.workspace.patches import extract_patch
+from swe_runner.run.workspace.repo_excludes import install_repo_exclude_rules
 
 
 def test_run_git_adds_worktree_and_config_options() -> None:
@@ -260,3 +261,38 @@ def test_extract_patch_logs_git_diagnostic_output_when_git_fails(
         and "fatal:" in record.message.lower()
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    ("existing", "artifact", "content"),
+    [
+        (b" .runner/\n", ".runner/state.json", "{}\n"),
+        (b"*.pyo\t\n", "mod.pyo", "compiled"),
+    ],
+    ids=["leading-space", "trailing-tab"],
+)
+def test_extract_patch_keeps_edits_when_existing_exclude_line_differs(
+    tmp_path: Path, existing: bytes, artifact: str, content: str
+) -> None:
+    run_git(["init"], work_dir=tmp_path, check=True)
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    stage_all(tmp_path)
+    run_git(
+        ["commit", "--no-gpg-sign", "-m", "initial"],
+        work_dir=tmp_path,
+        config=(("user.name", "Test"), ("user.email", "test@example.com")),
+        check=True,
+    )
+    base_revision = get_git_revision(tmp_path)
+    assert base_revision is not None
+    (tmp_path / ".git" / "info" / "exclude").write_bytes(existing)
+    install_repo_exclude_rules(tmp_path, instance_id="inst")
+    artifact_path = tmp_path / artifact
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact_path.write_text(content, encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    patch = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+    assert patch is not None
+    assert "diff --git a/app.py b/app.py" in patch
+    assert "+x = 2" in patch
+    assert artifact.split("/")[0] not in patch

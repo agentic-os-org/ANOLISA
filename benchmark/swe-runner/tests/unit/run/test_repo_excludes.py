@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from swe_runner.run.workspace.repo_excludes import REPO_EXCLUDE_RULES, install_repo_exclude_rules
+from swe_runner.run.workspace.patch_policy import REPO_EXCLUDE_RULES
+from swe_runner.run.workspace.repo_excludes import install_repo_exclude_rules
 
 
 def test_installs_expected_entries_into_info_exclude(tmp_path: Path) -> None:
@@ -139,3 +140,50 @@ def test_bare_cr_does_not_split_rules_and_bom_prefix_is_ignored(tmp_path: Path) 
     assert b".local/" in appended
     install_repo_exclude_rules(repo, instance_id="inst")
     assert exclude_path.read_bytes() == data
+def test_leading_whitespace_existing_line_does_not_suppress_rule(tmp_path: Path) -> None:
+    exclude_path = tmp_path / ".git" / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True)
+    exclude_path.write_bytes(b" *.pyc\n*.pyo\t\n")
+    install_repo_exclude_rules(tmp_path, instance_id="inst")
+    lines = exclude_path.read_bytes().split(b"\n")
+    for rule in (b"*.pyc", b"*.pyo"):
+        assert rule in lines
+    for original in (b" *.pyc", b"*.pyo\t"):
+        assert original in lines
+
+
+def test_crlf_existing_rule_stays_idempotent(tmp_path: Path) -> None:
+    exclude_path = tmp_path / ".git" / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True)
+    exclude_path.write_bytes(b"*.pyc\r\n")
+    install_repo_exclude_rules(tmp_path, instance_id="inst")
+    first = exclude_path.read_bytes()
+    install_repo_exclude_rules(tmp_path, instance_id="inst")
+    assert exclude_path.read_bytes() == first
+    assert first.count(b"*.pyc") == 1
+    for rule in REPO_EXCLUDE_RULES:
+        if rule != "*.pyc":
+            assert rule.encode("utf-8") in first.split(b"\n")
+
+
+def test_trailing_space_existing_rule_is_equivalent(tmp_path: Path) -> None:
+    exclude_path = tmp_path / ".git" / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True)
+    exclude_path.write_bytes(b"*.pyc   \n")
+    install_repo_exclude_rules(tmp_path, instance_id="inst")
+    lines = exclude_path.read_bytes().split(b"\n")
+    assert b"*.pyc" not in lines
+    for rule in REPO_EXCLUDE_RULES:
+        if rule != "*.pyc":
+            assert rule.encode("utf-8") in lines
+
+
+def test_existing_rule_without_trailing_newline_is_preserved(tmp_path: Path) -> None:
+    exclude_path = tmp_path / ".git" / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True)
+    exclude_path.write_bytes(b"# legacy comment\n*.pyc")
+    install_repo_exclude_rules(tmp_path, instance_id="inst")
+    data = exclude_path.read_bytes()
+    assert data.startswith(b"# legacy comment\n*.pyc\n")
+    for rule in REPO_EXCLUDE_RULES:
+        assert rule.encode("utf-8") in data.split(b"\n")

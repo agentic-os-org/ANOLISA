@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-repository exclude rules for runner-generated patch extraction."""
+"""Per-repository exclude rules for runner-generated patch extraction.
+
+See ``REPO_EXCLUDES.md`` at the component root for the Git line and pattern
+semantics used when comparing existing entries.
+"""
 
 from __future__ import annotations
 
