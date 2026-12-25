@@ -127,6 +127,42 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
                 )
                 self.assertEqual(content.split("```")[1], "\nrun \\\n  --flag\n")
 
+    def test_task_list_retains_checked_and_pending_steps(self) -> None:
+        text = self._saved(
+            '<ul><li><input type="checkbox" checked disabled> Install</li>'
+            '<li><input type="checkbox" disabled> Restart</li></ul>'
+        )
+        self.assertIn("- [x] Install", text)
+        self.assertIn("- [ ] Restart", text)
+
+    def test_multiline_task_labels_stay_with_their_markers(self) -> None:
+        text = self._saved(
+            '<ul><li><p><input type="checkbox" checked>\n  Install</p></li>'
+            '<li><label><input type="checkbox"> \n  Restart</label></li>'
+            '<li><input type="checkbox" checked>\n  Finish</li></ul>'
+        )
+        self.assertIn("- [x] Install", text)
+        self.assertIn("- [ ] Restart", text)
+        self.assertIn("- [x] Finish", text)
+
+    def test_nested_task_list_retains_parent_and_child_markers(self) -> None:
+        text = self._saved(
+            '<ul><li><input type="checkbox" checked> Parent'
+            '<ul><li><input type="checkbox"> Child</li></ul></li></ul>'
+        )
+        self.assertIn("- [x] Parent", text.splitlines())
+        child = next(line for line in text.splitlines() if "[ ] Child" in line)
+        self.assertRegex(child, r"^\s+- \[ \] Child$")
+
+    def test_leading_task_label_break_does_not_split_marker(self) -> None:
+        text = self._saved(
+            '<ul><li><p><input type="checkbox" checked><br> Restore</p></li>'
+            '<li><p><input type="checkbox"></p><p>Details only</p></li></ul>'
+        )
+        self.assertIn("- [x] Restore", text.splitlines())
+        self.assertNotIn("[ ]", text)
+        self.assertIn("Details only", text)
+
     def test_saved_shell_continuation_still_runs(self) -> None:
         for line_break in ("<br>", "<br/>", "\n"):
             with self.subTest(line_break=line_break):
