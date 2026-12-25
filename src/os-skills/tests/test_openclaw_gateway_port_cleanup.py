@@ -511,6 +511,62 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
         ):
             self.module.clear_openclaw_gateway_port(self.args)
 
+    def test_non_openclaw_listener_mentioning_openclaw_is_reported_not_killed(self) -> None:
+        non_openclaw_commands = [
+            "python3 -m http.server 18789 --directory /home/user/.openclaw",
+            "python3 /tmp/server.py --log /var/log/my-openclaw-proxy.log",
+            "python3 /home/user/.openclaw/proxy.py",
+            "nginx -c /etc/nginx/openclaw.conf",
+            "ssh -L 18789:localhost:18789 openclaw@example.com",
+            "my-openclaw-proxy --port 18789",
+            "openclaw-proxy --port 18789",
+            "node /home/user/.openclaw/server.js",
+            "node /home/user/my-openclaw-proxy/index.js",
+            "node server.js --dir /home/user/.openclaw",
+            "node -r openclaw /tmp/server.js",
+            "node -e 'require(\"http\").createServer().listen(18789)' openclaw",
+            "node /tmp/node_modules/openclaw/../../../tmp/server.js",
+            "/usr/bin/env -C /home/user/.openclaw python3 -m http.server 18789",
+        ]
+        for command in non_openclaw_commands:
+            with self.subTest(command=command):
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(
+                        self.module, "gateway_port_listeners", return_value=["4242"]
+                    ),
+                    mock.patch.object(self.module, "process_command", return_value=command),
+                    mock.patch.object(self.module.os, "kill") as kill_mock,
+                    mock.patch.object(self.module.time, "sleep") as sleep_mock,
+                    redirect_stdout(buf),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    self.module.clear_openclaw_gateway_port(self.args)
+
+                kill_mock.assert_not_called()
+                sleep_mock.assert_not_called()
+                self.assertIn("non-OpenClaw process", buf.getvalue())
+                self.assertIn(f"pid 4242: {command}", buf.getvalue())
+                self.assertIn("--gateway-port", str(raised.exception))
+
+    def test_legitimate_openclaw_listener_commands_are_recognized(self) -> None:
+        openclaw_commands = [
+            "openclaw-gateway --port 18789",
+            "/usr/local/bin/openclaw-gateway --port 18789",
+            "openclaw gateway --port 18789",
+            "/opt/homebrew/bin/openclaw gateway",
+            "node /usr/local/bin/openclaw gateway --port 18789",
+            "/usr/bin/node /usr/lib/node_modules/openclaw/dist/index.js gateway --port 18789",
+            "/opt/homebrew/bin/node --max-old-space-size=4096 /opt/homebrew/lib/node_modules/openclaw/openclaw.mjs gateway",
+            "node /usr/lib/node_modules/@openclaw/gateway/dist/cli.js --port 18789",
+            "/usr/bin/env NODE_ENV=production node /usr/local/bin/openclaw gateway",
+            "/usr/bin/env -S 'node /usr/local/bin/openclaw gateway'",
+            "openclaw gateway --label it's",
+        ]
+        for command in openclaw_commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.module.is_openclaw_listener_command(command))
+
 
 if __name__ == "__main__":
     unittest.main()
