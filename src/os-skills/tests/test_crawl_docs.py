@@ -265,6 +265,23 @@ class CrawlDocsDestinationTests(unittest.TestCase):
             "![map](<https://help.aliyun.com/v(2)/map&amp;#65;.svg>)",
         )
 
+    def test_disclosure_labels_do_not_run_into_commands(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body">Choose a system'
+            '<details><summary>For Debian</summary>apt install foo</details>'
+            '<details open><summary>For <strong>Fedora</strong></summary>'
+            'dnf install foo</details>Done</div>'
+        )
+        content = crawler.extract_markdown(page, "/guide")["content"]
+        self.assertEqual(
+            content.split("\n\n"),
+            ["Choose a system", "For Debian", "apt install foo",
+             "For **Fedora**", "dnf install foo", "Done"],
+        )
+
     def test_literal_brackets_in_link_text_and_image_alt(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
