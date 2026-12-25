@@ -626,7 +626,12 @@ pub fn compile(
                 replace_input,
                 post_permission: replace_input && step.post_permission,
                 skill_check,
-                ask: !is_shadow(document, step) && matches!(&step.execution, StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "ask")),
+                ask: !is_shadow(document, step)
+                    && matches!(
+                        &step.execution,
+                        StepExecution::Provider { effects, .. } | StepExecution::Hook { effects, .. }
+                            if effects.iter().any(|effect| effect == "ask")
+                    ),
                 shadow: shadow.take(),
                 tool_selectors: options.include_tool_selectors.then(|| {
                     if is_shadow(document, step) {

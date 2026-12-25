@@ -23,7 +23,7 @@ r = json.load(sys.stdin)
 out = {'api_version': r['api_version'], 'request_id': r['request_id'], 'status': 'ok'}
 if r['method'] == 'describe':
     out['operations'] = [
-        {'name':'approval','events':['tool.before'],'effects':['ask']},
+        {'name':'approval','events':['tool.before','permission.request'],'effects':['ask']},
         {'name': 'rewrite', 'events': ['tool.before'], 'effects': ['replace_input']},
         {'name': 'guard', 'events': ['input.submit', 'tool.before'], 'effects': ['observe', 'block']},
         {'name': 'filter', 'events': ['tool.after'], 'effects': ['observe', 'replace_result']},

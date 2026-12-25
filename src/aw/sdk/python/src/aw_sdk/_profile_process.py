@@ -27,14 +27,37 @@ class _Scope:
         )
 
     async def _run(self, session: SourceSession | None) -> None:
+        if self.opened.cancelled():
+            return
         try:
             async with ProfileSource.request(self.source, session):
+                if self.opened.cancelled():
+                    return
                 self.opened.set_result(self.source._request_context.get(None))
                 await self.stop.wait()
         except BaseException as error:
             if not self.opened.done():
                 self.opened.set_exception(error)
             raise
+
+    def open_sync(self) -> _Request | None:
+        try:
+            # Ready, open_scope, scope_policy and acknowledge_scope run in order.
+            return self.opened.result(timeout=4 * self.source._timeout_ms / 1000 + 1)
+        except TimeoutError:
+            if not self.opened.cancel():
+                return self.opened.result()
+            raise AwError("source_unavailable") from None
+
+    def finish_sync(self) -> None:
+        # An opening timeout has already abandoned the request. An active
+        # scope still owns its cleanup after the caller stops waiting.
+        if self.opened.cancelled() or (self.opened.done() and self.opened.exception() is not None):
+            return
+        try:
+            self.close().result(timeout=self.source._timeout_ms / 1000 + 1)
+        except Exception:
+            self.source._cleanup_unconfirmed = True
 
     def close(self) -> Future[None]:
         self.source._check_process()
@@ -156,10 +179,10 @@ class ProcessProfile(ProfileSource):
                 return call(*args, **kwargs)
             scope = _Scope(self)
             try:
-                with scope.use(scope.opened.result()):
+                with scope.use(scope.open_sync()):
                     return call(*args, **kwargs)
             finally:
-                scope.close().result()
+                scope.finish_sync()
 
         return sync
 
@@ -188,7 +211,7 @@ class _SyncScopeStream(Generator):
                 raise AwError("source_unavailable")
             scope = self.scope = _Scope(self.source)
         try:
-            with scope.use(scope.opened.result()):
+            with scope.use(scope.open_sync()):
                 if self.stream is None:
                     self.stream = self.call(*self.args, **self.kwargs)
                 return getattr(self.stream, operation)(*args)
@@ -210,7 +233,7 @@ class _SyncScopeStream(Generator):
                 if stream is not None:
                     stream.close()
             finally:
-                scope.close().result()
+                scope.finish_sync()
         elif stream is not None:
             return
         # An unscoped native generator handles the protocol after a successful close.
