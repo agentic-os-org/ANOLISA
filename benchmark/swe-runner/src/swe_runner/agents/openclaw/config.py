@@ -41,10 +41,10 @@ def resolve_openclaw_state_dir_from_env() -> Path | None:
     """Return the OpenClaw state dir selected by env vars, or None for the default."""
     for env_name in ("OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):
         original = os.getenv(env_name) or ""
-        _validate_path_text(original, env_name)
         raw = original.strip()
         if not raw:
             continue
+        _validate_path_text(original, env_name)
         return Path(raw).expanduser()
     return None
 
@@ -60,10 +60,10 @@ def resolve_openclaw_state_dir() -> Path:
 def resolve_openclaw_config_path_from_env() -> Path | None:
     """Return the OpenClaw config path selected by OPENCLAW_CONFIG_PATH, or None."""
     original = os.getenv("OPENCLAW_CONFIG_PATH") or ""
-    _validate_path_text(original, "OPENCLAW_CONFIG_PATH")
     env_config_path = original.strip()
     if not env_config_path:
         return None
+    _validate_path_text(original, "OPENCLAW_CONFIG_PATH")
     return Path(env_config_path).expanduser()
 
 
