@@ -978,3 +978,122 @@ def test_build_run_settings_respects_custom_agent_supported_run_options(tmp_path
     finally:
         ADAPTER_REGISTRY.pop("custom-sampling-agent", None)
         AGENT_DESCRIPTOR_REGISTRY.pop("custom-sampling-agent", None)
+
+
+@pytest.mark.parametrize(
+    ("raw_registry", "expected"),
+    [
+        (None, None),
+        ("mirror.local", "mirror.local"),
+        ("mirror.local/", "mirror.local"),
+        ("Mirror.Example.COM:5000/swebench/", "Mirror.Example.COM:5000/swebench"),
+        ("localhost", "localhost"),
+        ("LOCALHOST:5000/team/swe_v1", "LOCALHOST:5000/team/swe_v1"),
+        ("myregistry:5000", "myregistry:5000"),
+        ("127.0.0.1:5000/swebench", "127.0.0.1:5000/swebench"),
+        ("[::1]:5000/swebench", "[::1]:5000/swebench"),
+        ("[2001:db8::1]/org/sub", "[2001:db8::1]/org/sub"),
+    ],
+)
+def test_build_run_settings_accepts_and_normalizes_valid_docker_pull_registry(
+    tmp_path: Path,
+    raw_registry: str | None,
+    expected: str | None,
+) -> None:
+    settings = _build_run_settings_for_test(tmp_path, agent="cosh", docker_pull_registry=raw_registry)
+    assert settings.agent.docker_pull_registry == expected
+
+
+@pytest.mark.parametrize(
+    "bad_registry",
+    [
+        "",
+        "   ",
+        "/",
+        "//",
+        " mirror.local ",
+        "mirror local",
+        "mirror.local\n",
+        "mirror.local\x00",
+        "/mirror.local",
+        "mirror.local//",
+        "mirror.local/swebench//",
+        "mirror.local/a//b",
+        r"mirror.local\swebench",
+        "https://mirror.local",
+        "http://localhost:5000/swebench",
+        "mirror.local/swebench:latest",
+        "mirror.local/swebench@sha256:deadbeef",
+        "mirror.local/swebench?tag=1",
+        "mirror.local/UpperCase",
+        "localhost/Team",
+        "[::1]:5000/UpperCase",
+        "mirror.local/..",
+        "mirror.local/bad_",
+        "swebench",
+        "myregistry",
+        "Registry",
+        "1.2.3.999",
+        "mirror.local:0",
+        "mirror.local:65536",
+        "mirror.local:abc",
+        "mirror.local:+5000",
+        "mirror.local:²",
+        "[not-ipv6]:5000",
+        "[fe80::1%eth0]:5000",
+        "::1",
+    ],
+)
+def test_run_cli_rejects_invalid_docker_pull_registry_before_logging_and_session(
+    tmp_path: Path,
+    bad_registry: str,
+) -> None:
+    with pytest.raises(CommandUsageError, match="Invalid --docker-pull-registry:"):
+        _build_run_settings_for_test(tmp_path, agent="cosh", docker_pull_registry=bad_registry)
+
+    if "\x00" in bad_registry:
+        return
+
+    fresh_output = tmp_path / "fresh"
+    existing_output = tmp_path / "existing"
+    run_log = existing_output / "run" / "swe-runner.run.log"
+    run_log.parent.mkdir(parents=True)
+    run_log.write_text("previous run log\n", encoding="utf-8")
+
+    for target in (fresh_output, existing_output):
+        with (
+            patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+            patch("swe_runner.cli_commands.RunSession") as mock_session,
+        ):
+            result = CliRunner().invoke(
+                app,
+                ["run", "--agent", "cosh", "--output", str(target), "--docker-pull-registry", bad_registry],
+            )
+        assert result.exit_code == 1
+        assert "Invalid --docker-pull-registry:" in result.output
+        mock_logging.assert_not_called()
+        mock_session.assert_not_called()
+
+    assert not fresh_output.exists()
+    assert run_log.read_text(encoding="utf-8") == "previous run log\n"
+
+
+@pytest.mark.parametrize("bad_registry", ["", "   ", "/", "https://mirror.local", "mirror.local/UpperCase"])
+def test_run_session_rejects_mutated_invalid_docker_pull_registry_before_env_check(
+    tmp_path: Path,
+    bad_registry: str,
+) -> None:
+    settings = Settings(agent=AgentConfig(name="cosh"), output=OutputConfig(output_dir=tmp_path / "run"))
+    settings.agent.docker_pull_registry = bad_registry
+    with (
+        patch("swe_runner.run.session.get_agent") as mock_get_agent,
+        patch(
+            "swe_runner.run.session.check_agent_environment",
+            side_effect=AgentEnvironmentError("Docker daemon is not accessible"),
+        ) as mock_env_check,
+        pytest.raises(ValueError, match="Docker pull registry"),
+    ):
+        RunSession(settings).execute()
+
+    mock_get_agent.assert_not_called()
+    mock_env_check.assert_not_called()

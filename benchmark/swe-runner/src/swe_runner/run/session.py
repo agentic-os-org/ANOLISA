@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from swe_runner.agents import get_agent
 from swe_runner.agents.env_checks import check_agent_environment
 from swe_runner.agents.registry import requested_agent_run_options, validate_agent_run_options
-from swe_runner.common.models import InstanceResult, Settings
+from swe_runner.common.models import InstanceResult, Settings, validate_docker_pull_registry
 from swe_runner.run.dataset import load_dataset
 from swe_runner.run.execution.orchestrator import Orchestrator
 from swe_runner.run.io.output_store import RunOutputStore
@@ -50,7 +50,8 @@ class RunSession:
 
         Raises:
             KeyError: if the agent name is not recognized.
-            ValueError: if the selected agent does not support a requested run option.
+            ValueError: if the selected agent does not support a requested run option
+                or ``docker_pull_registry`` is invalid.
             AgentEnvironmentError: if the agent environment check fails.
         """
         from swe_runner.run.io.report import RunReport
@@ -70,6 +71,7 @@ class RunSession:
                 seed=agent_cfg.seed,
             ),
         )
+        validate_docker_pull_registry(agent_cfg.docker_pull_registry)
         agent_instance = get_agent(agent_name)
 
         logger.info("SESSION_ENV_CHECK agent=%s output_dir=%s", agent_name, output_dir)
