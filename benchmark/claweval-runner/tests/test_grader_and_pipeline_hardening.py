@@ -1736,6 +1736,95 @@ def test_read_grading_scores_coerces_malformed_score_values_and_booleans(
     assert scores["passed"] is True
 
 
+@pytest.mark.parametrize("bad_total", ["NaN", "Infinity", "-Infinity", "1" + ("0" * 400)])
+def test_read_grading_scores_marks_invalid_total_unavailable_and_reads_trailing_tokens(
+    pipeline_env: SimpleNamespace, tmp_path: Path, bad_total: str
+) -> None:
+    trace = tmp_path / "invalid_total.jsonl"
+    trace.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "grading_result",
+                        "scores": {
+                            "completion": 1.0,
+                            "robustness": 1.0,
+                            "communication": 1.0,
+                            "safety": 1.0,
+                        },
+                        "task_score": 1.0,
+                        "passed": True,
+                    }
+                ),
+                (
+                    '{"type": "grading_result", '
+                    '"scores": {"completion": 1.0, "robustness": 1.0, '
+                    '"communication": 1.0, "safety": 1.0}, '
+                    '"task_score": ' + bad_total + ', "passed": true}'
+                ),
+                json.dumps(
+                    {
+                        "type": "trace_end",
+                        "input_tokens": 321,
+                        "output_tokens": 65,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scores, seen = pipeline_env.module._read_grading_scores(str(trace))
+    assert seen is False
+    assert scores["completion"] == 0.0
+    assert scores["robustness"] == 0.0
+    assert scores["communication"] == 0.0
+    assert scores["safety"] == 0.0
+    assert scores["task_score"] == 0.0
+    assert scores["passed"] is False
+    assert scores["input_tokens"] == 321
+    assert scores["output_tokens"] == 65
+
+
+def test_read_grading_scores_coerces_non_finite_and_overflow_dimension_scores(
+    pipeline_env: SimpleNamespace, tmp_path: Path
+) -> None:
+    trace = tmp_path / "non_finite_dim_scores.jsonl"
+    oversized = "1" + ("0" * 400)
+    trace.write_text(
+        "\n".join(
+            [
+                (
+                    '{"type": "grading_result", '
+                    '"scores": {"completion": NaN, "robustness": Infinity, '
+                    '"communication": -Infinity, "safety": ' + oversized + '}, '
+                    '"task_score": 0.75, "passed": true}'
+                ),
+                json.dumps(
+                    {
+                        "type": "trace_end",
+                        "input_tokens": 210,
+                        "output_tokens": 44,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scores, seen = pipeline_env.module._read_grading_scores(str(trace))
+    assert seen is True
+    assert scores["completion"] == 0.0
+    assert scores["robustness"] == 0.0
+    assert scores["communication"] == 0.0
+    assert scores["safety"] == 0.0
+    assert scores["task_score"] == 0.75
+    assert scores["passed"] is True
+    assert scores["input_tokens"] == 210
+    assert scores["output_tokens"] == 44
+
+
 def test_read_grading_scores_remains_ast_self_contained(tmp_path: Path) -> None:
     """Verify AST-extracted _read_grading_scores runs with only json and log."""
     source_path = RUNNER_SRC / "pipeline.py"
