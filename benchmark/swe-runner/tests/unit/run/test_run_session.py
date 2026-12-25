@@ -388,3 +388,29 @@ class TestRunSession:
         ):
             RunSession(settings).execute()
         write.assert_called_once()
+
+    def test_partial_metadata_interrupt_does_not_replace_batch_error(self, tmp_path: Path) -> None:
+        settings = self._make_settings(tmp_path)
+        first = _make_result("first")
+        for metadata_error in (KeyboardInterrupt("metadata interrupted"), SystemExit("metadata exit")):
+            try:
+                with (
+                    patch("swe_runner.run.session.check_agent_environment"),
+                    patch("swe_runner.run.session.get_agent"),
+                    patch(
+                        "swe_runner.run.session.load_dataset",
+                        return_value=[first.instance, _make_instance("second")],
+                    ),
+                    patch(
+                        "swe_runner.run.session.Orchestrator.run_single",
+                        side_effect=[first, RuntimeError("batch failed")],
+                    ),
+                    patch.object(RunOutputStore, "write_run_metadata", side_effect=metadata_error) as write,
+                ):
+                    RunSession(settings).execute()
+            except BaseException as exc:
+                assert isinstance(exc, RuntimeError)
+                assert str(exc) == "batch failed"
+            else:
+                raise AssertionError("expected the batch error to propagate")
+            write.assert_called_once()

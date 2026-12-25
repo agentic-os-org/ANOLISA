@@ -23,12 +23,22 @@ from unittest.mock import patch
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
 from swe_runner.agents import metadata as metadata_module
 from swe_runner.agents.metadata import CollectedMetadata
-from swe_runner.common.models import AgentResult, InstanceResult, Prediction, Settings, SWEInstance
+from swe_runner.common.models import (
+    AgentConfig,
+    AgentResult,
+    DatasetConfig,
+    InstanceResult,
+    OutputConfig,
+    Prediction,
+    Settings,
+    SWEInstance,
+)
 from swe_runner.run.execution.finalization import finalize_instance_result
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
 from swe_runner.run.io.instance_result_summary import build_instance_result_summary
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.run_metadata import _MAX_TIMESTAMP_NS, RunMetadataSnapshot, merge_run_metadata
+from swe_runner.run.session import RunSession
 
 STARTED = 1_700_000_000_000_000_000
 ENDED = 1_700_000_100_000_000_000
@@ -296,3 +306,31 @@ def test_manifest_failure_survives_cleanup_interrupt(tmp_path: Path) -> None:
     assert prepared.cleanup_callbacks == []
     summary = json.loads((tmp_path / "results" / "inst-1.json").read_bytes())
     assert summary["error"] == "Input manifest error: manifest boom"
+
+
+def test_session_partial_metadata_interrupt_does_not_replace_batch_error(tmp_path: Path) -> None:
+    settings = Settings(
+        agent=AgentConfig(name="cosh"),
+        dataset=DatasetConfig(subset="lite", split="test"),
+        output=OutputConfig(output_dir=tmp_path),
+    )
+    first = _result()
+    for metadata_error in (KeyboardInterrupt("metadata interrupted"), SystemExit("metadata exit")):
+        try:
+            with (
+                patch("swe_runner.run.session.check_agent_environment"),
+                patch("swe_runner.run.session.get_agent"),
+                patch("swe_runner.run.session.load_dataset", return_value=[first.instance, _instance("inst-2")]),
+                patch(
+                    "swe_runner.run.session.Orchestrator.run_single",
+                    side_effect=[first, RuntimeError("batch failed")],
+                ),
+                patch.object(RunOutputStore, "write_run_metadata", side_effect=metadata_error) as write,
+            ):
+                RunSession(settings).execute()
+        except BaseException as exc:
+            assert isinstance(exc, RuntimeError)
+            assert str(exc) == "batch failed"
+        else:
+            raise AssertionError("expected the batch error to propagate")
+        write.assert_called_once()

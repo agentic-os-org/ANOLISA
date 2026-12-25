@@ -27,3 +27,11 @@ escaped as `\\`, `\xNN`, `\uNNNN`, or `\UXXXXXXXX` in the progress line and
 - A missing or unusable `cosh` executable raises `AgentNotFoundError`.
 - Diagnosis uses `os.path.isfile()` / `os.path.isdir()` and treats probe
   errors as absent, so `PermissionError` cannot replace the launch failure.
+
+# SWE-bench Runner Partial Run Metadata
+
+When a batch aborts after saving some results, the session tries to record
+those completed attempts in `run_metadata.json` before re-raising the batch
+error. Any failure while writing that partial metadata, including an
+interrupt, is logged as `SESSION_PARTIAL_METADATA_FAILED` and never replaces
+the original batch error.

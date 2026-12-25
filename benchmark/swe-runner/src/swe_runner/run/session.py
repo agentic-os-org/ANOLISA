@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 from swe_runner.agents import get_agent
 from swe_runner.agents.env_checks import check_agent_environment
 from swe_runner.agents.registry import requested_agent_run_options, validate_agent_run_options
-from swe_runner.common.models import InstanceResult, Settings, validate_docker_pull_registry
+from swe_runner.common.models import InstanceResult, Settings, SWEInstance, validate_docker_pull_registry
 from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
 from swe_runner.run.dataset import load_dataset
 from swe_runner.run.execution.orchestrator import Orchestrator
@@ -117,17 +117,7 @@ class RunSession:
             agent_instance, effective_settings, redo=self._redo, retry_failed=self._retry_failed, on_result=completed.append
         )
         started_at_ns = time.time_ns()
-        try:
-            results = orchestrator.run_batch(instances, output_dir)
-        except BaseException:
-            # Workers have drained. A resume skips these results, so it cannot
-            # recover their session bindings or the original trace window.
-            if completed:
-                try:
-                    self._save_report(completed, started_at_ns, output_dir=output_dir)
-                except Exception:
-                    logger.exception("SESSION_PARTIAL_METADATA_FAILED output_dir=%s", output_dir)
-            raise
+        results = self._run_batch(orchestrator, instances, output_dir, completed, started_at_ns)
 
         report = self._save_report(results, started_at_ns, output_dir=output_dir)
         logger.info(
@@ -139,6 +129,45 @@ class RunSession:
         )
         return report
 
+    def _run_batch(
+        self,
+        orchestrator: Orchestrator,
+        instances: list[SWEInstance],
+        output_dir: Path,
+        completed: list[InstanceResult],
+        started_at_ns: int,
+    ) -> list[InstanceResult]:
+        try:
+            return orchestrator.run_batch(instances, output_dir)
+        except BaseException:
+            # Workers have drained. A resume skips these results, so it cannot
+            # recover their session bindings or the original trace window.
+            if completed:
+                self._record_partial_metadata(completed, started_at_ns, output_dir)
+            raise
+
+    def _record_partial_metadata(
+        self,
+        completed: list[InstanceResult],
+        started_at_ns: int,
+        output_dir: Path,
+    ) -> None:
+        """Record completed attempts without replacing the batch error."""
+        if not completed:
+            return
+        try:
+            report = self._save_report(completed, started_at_ns, output_dir=output_dir)
+        except BaseException:
+            logger.exception("SESSION_PARTIAL_METADATA_FAILED output_dir=%s", output_dir)
+            return
+        logger.info(
+            "SESSION_PARTIAL_METADATA_SAVED output_dir=%s succeeded=%s failed=%s total=%s",
+            output_dir,
+            report.succeeded,
+            report.failed,
+            report.total,
+        )
+
     def _save_report(
         self,
         results: list[InstanceResult],
@@ -149,16 +178,21 @@ class RunSession:
         from swe_runner.run.io.report import RunReport
 
         report = RunReport.from_results(results, started_at_ns=started_at_ns, ended_at_ns=time.time_ns())
-        if not results:
-            # A fully resumed batch made no attempts and must not extend the run window.
+        metadata_path = self._write_metadata(report, output_dir=output_dir)
+        if metadata_path is None:
             return report
+        return report.model_copy(update={"metadata_path": metadata_path})
 
+    def _write_metadata(self, report: RunReport, *, output_dir: Path | None = None) -> Path | None:
+        if not report.instance_ids:
+            # A fully resumed batch made no attempts and must not extend the run window.
+            return None
         target_output_dir = (
             resolve_directory_path(self._settings.output.output_dir, label="output_dir")
             if output_dir is None
             else output_dir
         )
-        metadata_path = RunOutputStore(target_output_dir).write_run_metadata(
+        return RunOutputStore(target_output_dir).write_run_metadata(
             RunMetadataSnapshot(
                 started_at_ns=report.started_at_ns,
                 ended_at_ns=report.ended_at_ns,
@@ -169,4 +203,3 @@ class RunSession:
                 metadata_mappings=report.metadata_mappings,
             )
         )
-        return report.model_copy(update={"metadata_path": metadata_path})
