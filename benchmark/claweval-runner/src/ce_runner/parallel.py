@@ -135,11 +135,14 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
             # health check, even when the task repeats the base PORT in env.
             env["PORT"] = str(port)
 
-            # Apply limits in a fresh interpreter. A preexec_fn can deadlock
-            # between fork and exec when the batch runner has active threads.
-            launcher = Path(__file__).with_name("_service_exec.py")
+            # Windows execvp exits the launcher and leaves a separate service.
+            # Readiness and startup cleanup need the service's own handle.
+            if os.name != "nt":
+                # Apply RLIMIT_AS without a preexec_fn in the threaded runner.
+                launcher = Path(__file__).with_name("_service_exec.py")
+                cmd = [_PYTHON, str(launcher), *cmd]
             proc = subprocess.Popen(
-                [_PYTHON, str(launcher), *cmd], env=env, cwd=project_root,
+                cmd, env=env, cwd=project_root,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             spawned.append(proc)
