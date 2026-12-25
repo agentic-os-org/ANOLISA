@@ -36,7 +36,9 @@ SEARCH_WARNING = "SERP_DEV_KEY not set — web_search returns empty results"
 
 def pass_at_k(n: int, c: int, k: int) -> float:
     """Unbiased pass@k estimator."""
-    if n - c < k:
+    if n <= 0 or c <= 0 or k <= 0:
+        return 0.0
+    if c >= n or n - c < k:
         return 1.0
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
