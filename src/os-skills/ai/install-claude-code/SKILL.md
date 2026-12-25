@@ -16,6 +16,7 @@ lifecycle: usage
 - **Shell**: Bash
 - **Package tools**: `apt-get` and `dpkg-query` on Debian and Ubuntu, or `rpm` and either `dnf` or `yum` on RPM-based systems
 - **Permissions**: Root or `sudo` access to install missing system packages
+- **HOME**: Must be set to an existing absolute directory (exits before making changes if `HOME` is unset, empty, not absolute, or not a directory; `-h`/`--help` still works)
 
 ## Installation Workflow
 
