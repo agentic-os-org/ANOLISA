@@ -492,7 +492,12 @@ do not start a new turn. If any dialogue timestamp is missing or
 invalid, sessions with assistant turns use file order for the messages
 sent to the grader, the final answer and the stop reason.
 
-If the last assistant turn in trace order has `stopReason` set to `length`,
+Trailing empty, whitespace-only or thinking-only assistant rows cannot
+clear a failed turn or replace the visible answer when grading. The trace
+keeps these rows and their turn and token counts. The grader never looks
+past a new prompt or a tool call to recover an answer.
+
+If the last substantive assistant turn in trace order has `stopReason` set to `length`,
 `aborted`, `error` or `toolUse`, conversion stops without replacing the trace.
 A reply cut off at the length limit can still contain text. A tool
 result alone leaves the assistant turn unfinished. Restore the complete

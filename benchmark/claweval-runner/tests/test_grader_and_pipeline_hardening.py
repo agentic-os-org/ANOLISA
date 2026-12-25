@@ -908,6 +908,66 @@ def test_real_zero_judge_score_keeps_call_log(
     assert last["judge_calls"] == [{"model_id": "test"}]
 
 
+@pytest.mark.parametrize(
+    ("boundary", "final_text", "expected"),
+    [
+        ("", "Report", "Report"),
+        ("", "Different", ""),
+        ("user", "Report", ""),
+        ("tool_use", "Report", ""),
+    ],
+)
+def test_grade_visible_answer_before_blank_rows(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+    final_text: str,
+    expected: str,
+) -> None:
+    module = grader_env.module
+    rows = [("assistant", "Report", "text")]
+    if boundary == "user":
+        rows.append(("user", "Revise", "text"))
+    elif boundary:
+        rows.append(("assistant", "", boundary))
+    rows.extend([("assistant", "", ""), ("assistant", "  ", "text")])
+    events = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    del events[1]
+    events[-1].update(final_text=final_text, output_tokens=42)
+    messages = []
+    for role, text, kind in rows:
+        content = [{"type": kind, "text": text}] if kind else []
+        msg = {"role": role, "content": content}
+        events.insert(-1, {"type": "message", "message": msg})
+        blocks = [SimpleNamespace(**block) for block in content]
+        payload = SimpleNamespace(role=role, text=text, content=blocks)
+        messages.append(SimpleNamespace(message=payload))
+    sample_trace.write_text(
+        "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8"
+    )
+    start, _, *rest = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(module, "load_trace", lambda path: (start, messages, *rest))
+
+    def grade(history, *args, **kwargs):
+        # The pinned grader reads the last assistant row, including blank rows.
+        assert history[-1].message.text.strip() == expected
+        grader_env.scores.efficiency_turns = sum(
+            m.message.role == "assistant" for m in history
+        )
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml")
+    graded = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    assert graded[:-2] == events[:-1]
+    assert graded[-2]["output_tokens"] == 42
+    turns = sum(role == "assistant" for role, _, _ in rows)
+    assert graded[-1]["scores"]["efficiency_turns"] == turns
+
+
 def test_grade_trace_skips_llm_judge_when_config_empty(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:

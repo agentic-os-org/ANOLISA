@@ -74,6 +74,38 @@ def test_final_text_uses_all_visible_blocks_of_last_nonempty_response(
     assert trace[-1]["final_text"] == expected
 
 
+@pytest.mark.parametrize("reason", ["length", "error", "aborted", "toolUse"])
+@pytest.mark.parametrize("timed", [True, False])
+def test_blank_stop_cannot_clear_an_incomplete_turn(
+    tmp_path: Path, reason: str, timed: bool
+) -> None:
+    def reply(text, stop, second):
+        return {
+            "type": "message",
+            "timestamp": f"2026-01-01T00:00:0{second}Z" if timed else None,
+            "message": {"role": "assistant", "content": text, "stopReason": stop},
+        }
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"prior grade")
+
+    def convert(rows):
+        session.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        convert_session_to_trace(
+            str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+        )
+
+    failed = reply("Draft", reason, 1)
+    blank = reply([{"type": "thinking", "thinking": "draft"}], "stop", 3)
+    rows = [blank, failed] if timed else [failed, blank]
+    with pytest.raises(ValueError, match=f"stopReason={reason}"):
+        convert(rows)
+    assert trace.read_bytes() == b"prior grade"
+    convert([*rows, reply("Answer", "stop", 2)])
+    assert json.loads(trace.read_bytes().splitlines()[-1])["final_text"] == "Answer"
+
+
 @pytest.mark.parametrize("hour", ["06", "08"])
 def test_replay_clock_cannot_change_the_final_turn(
     tmp_path: Path, monkeypatch, hour: str
