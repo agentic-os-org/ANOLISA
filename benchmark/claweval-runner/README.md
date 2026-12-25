@@ -607,8 +607,10 @@ retries, grading fails without replacing the trace. Use `--retry-failed` to
 rerun affected batch trials. A returned score of zero is a valid result.
 
 For email triage (T001zh and T002), the judge must return exactly one
-label per requested message. Repeated IDs and labels outside the listed
-categories leave the previous grade intact, as do missing labels, unreadable
+label per requested message in a single top-level JSON object. Nested
+examples and metadata do not supply labels. An array of classifications
+or a second verdict for a requested ID leaves the previous grade intact.
+The same applies to repeated IDs, unknown categories, missing labels, unreadable
 replies and outages. An explicit `unmentioned` or `未提及` label is valid.
 An immediate retry of the same request can recover. A different prompt
 cannot supply the missing classification. A complete classification with

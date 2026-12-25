@@ -40,6 +40,7 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Collection
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -296,7 +297,9 @@ class _TrialJudge:
         return checked
 
 
-def _verdict_context_error(content: str, start: int, end: int) -> str | None:
+def _verdict_context_error(
+    content: str, start: int, end: int, *, verdict_keys: Collection[str] = ("score",)
+) -> str | None:
     """Check the text around the first object without scanning its reasoning."""
     # A prefix like "[Verdict]" is fine. A JSON array containing the
     # object makes it a criterion, not the top-level verdict.
@@ -323,7 +326,7 @@ def _verdict_context_error(content: str, start: int, end: int) -> str | None:
             # Allow trailing prose with literal braces, e.g. "{name}".
             stop = pos + 1
         else:
-            if "score" in extra:
+            if any(key in extra for key in verdict_keys):
                 return "multiple verdicts"
         pos = content.find("{", stop)
     return None
@@ -382,7 +385,7 @@ def _prepare_judge_score(choice: Any) -> str | None:
 
 
 def _has_email_labels(choices: Any, grader: Any) -> bool:
-    """Check the same first flat object read by the pinned email graders."""
+    """Validate the outer classification and pass those labels to the grader."""
     message = getattr(choices[0], "message", None) if choices else None
     content = getattr(message, "content", None)
     if not isinstance(content, str):
@@ -390,19 +393,22 @@ def _has_email_labels(choices: Any, grader: Any) -> bool:
     match = re.search(r"\{[^{}]*\}", content)
     if not match:
         return False
+    start = content.index("{")
     try:
-        pairs = json.loads(match.group(), object_pairs_hook=list)
-    except ValueError:
+        pairs, end = json.JSONDecoder(object_pairs_hook=list).raw_decode(content, start)
+    except (ValueError, RecursionError):
         return False
-    # A dict would discard the first label before we can detect a conflict.
-    # Validate the judge's vocabulary, not the correctness of the answer.
     expected = grader.EXPECTED_CLASSIFICATIONS
+    if _verdict_context_error(content, start, end, verdict_keys=expected):
+        return False
+
+    # Check for repeated IDs before keeping the labels in a dict.
     categories = getattr(grader, "ALL_CATEGORIES", None)
-    seen = set()
+    labels = {}
     for key, label in pairs:
         if key not in expected:
             continue
-        if key in seen or not isinstance(label, str) or not label.strip():
+        if key in labels or not isinstance(label, str) or not label.strip():
             return False
         # The prompt also permits an explicit label for omitted messages.
         if (
@@ -411,8 +417,13 @@ def _has_email_labels(choices: Any, grader: Any) -> bool:
             and label not in ("unmentioned", "未提及")
         ):
             return False
-        seen.add(key)
-    return len(seen) == len(expected)
+        labels[key] = label
+    if len(labels) != len(expected):
+        return False
+    if match.span() != (start, end):
+        # The pinned graders would otherwise score a nested example.
+        message.content = json.dumps(labels, ensure_ascii=False)
+    return True
 
 
 @contextmanager

@@ -670,6 +670,14 @@ def test_direct_judge_outage(
         (['{"a":"unmentioned","b":"FYI","a":"spam"}'], True),
         ([r'{"a":"spam","\u0061":"spam","b":"FYI"}'], True),
         (['{"a":"unclear","b":"FYI"}'], True),
+        (['{"example":{"a":"spam","b":"FYI"}}'], True),
+        (['{"example":{"a":"spam","b":"FYI"},"a":"spam"}'], True),
+        (['{"example":{"a":"spam","b":"FYI"},"a":"spam","a":"FYI","b":"FYI"}'], True),
+        (['{"a":"spam","b":"FYI","details":{"a":"spam","b":"FYI"}'], True),
+        (['[{"a":"spam","b":"FYI"},{"a":"FYI","b":"spam"}]'], True),
+        (['{"a":"spam","b":"FYI"} correction: {"b":"spam"}'], True),
+        (['{"info":{"count":2},"a":"spam","b":"FYI"}'], False),
+        (['{"example":{"a":"spam","b":"FYI"}}', '{"a":"FYI","b":"spam"}'], False),
         (['{"a":"spam","b":"needs reply"}'], False),
         (['{"a":"spam","b":"FYI","extra":"ignored"}'], False),
         (
@@ -758,6 +766,25 @@ def test_email_early_return_records_no_call(
     module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
     assert json.loads(sample_trace.read_bytes().splitlines()[-1])["judge_calls"] == []
     module.grade_trace(str(sample_trace), "task.yaml")
+
+
+@pytest.mark.parametrize("example_first", [True, False])
+def test_email_grader_reads_outer_labels(
+    grader_env: SimpleNamespace, example_first: bool
+) -> None:
+    labels = {"a": "未提及", "b": "垃圾邮件"}
+    example = {"example": {"a": "垃圾邮件", "b": "仅供参考"}}
+    verdict = example | labels if example_first else labels | example
+    content = "[Final] " + json.dumps(verdict, ensure_ascii=False)
+    choice = SimpleNamespace(message=SimpleNamespace(content=content))
+    grader = SimpleNamespace(
+        EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}},
+        ALL_CATEGORIES=["需回复", "仅供参考", "垃圾邮件"],
+    )
+    assert grader_env.module._has_email_labels([choice], grader)
+    # Both pinned graders take the first brace-free object in the reply.
+    match = re.search(r"\{[^{}]*\}", choice.message.content)
+    assert match and json.loads(match.group()) == labels
 
 
 def test_email_categories_come_from_the_grader(
