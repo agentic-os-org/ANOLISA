@@ -16,7 +16,9 @@ import csv
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -28,9 +30,79 @@ from typer.testing import CliRunner
 
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.cli import app
+from swe_runner.cli_commands import CommandUsageError, run_instances_command
 from swe_runner.run.io.report import RunReport
 
 runner = CliRunner()
+
+
+def test_overlapping_runs_cannot_rewrite_active_output(tmp_path: Path) -> None:
+    started, finish = Event(), Event()
+
+    def run(root: Path, case: str) -> None:
+        run_instances_command(
+            agent="openclaw",
+            subset="lite",
+            split="test",
+            output=root,
+            timeout=30,
+            step_limit=5,
+            slice_range=None,
+            filter_regex=None,
+            instance_id=case,
+            workers=1,
+            docker_pull_registry=None,
+            use_skill=False,
+            tokenless=False,
+            per_case_prompt=False,
+            redo=False,
+            verbose=False,
+        )
+
+    def execute() -> None:
+        if not started.is_set():
+            started.set()
+            assert finish.wait(10)
+
+    with (
+        patch("swe_runner.cli_commands.RunSession") as session,
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        session.return_value.execute.side_effect = execute
+        first = pool.submit(run, tmp_path, "A")
+        try:
+            assert started.wait(10)
+            with pytest.raises(CommandUsageError, match="already"):
+                run(tmp_path, "B")
+            assert logging.call_count == 1
+            assert session.call_count == 1
+            run(tmp_path / "other", "C")
+        finally:
+            finish.set()
+        first.result()
+        run(tmp_path, "B")
+        assert session.call_count == 3
+
+
+def test_run_releases_output_after_failure(tmp_path: Path) -> None:
+    args = ["run", "--agent", "openclaw", "--output", str(tmp_path)]
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        session.return_value.execute.side_effect = [
+            RuntimeError("failed"),
+            RunReport(
+                succeeded=0,
+                failed=0,
+                total=0,
+                instance_ids=[],
+                metadata_mappings={},
+                metadata_path=tmp_path / "run_metadata.json",
+                started_at_ns=1,
+                ended_at_ns=2,
+            ),
+        ]
+        assert runner.invoke(app, args).exit_code == 1
+        assert runner.invoke(app, args).exit_code == 0
 
 
 def test_help_shows_options():
