@@ -578,11 +578,43 @@ _LOOKUP_RESOURCES = {
 }
 
 
-def _grading_dispatch(dispatch: Any) -> Any:
+def _proxy_error_status(dispatch: Any, body: dict) -> int | None:
+    """Recognize the real-web proxy's failure replies for this request."""
+    error = body.get("error")
+    if not isinstance(error, str) or not error.strip():
+        return None
+    request = dispatch.request_body
+    if not isinstance(request, dict) or dispatch.response_status != 200:
+        return None
+    if dispatch.tool_name == "web_search":
+        query = request.get("query")
+        if isinstance(query, str) and body == {
+            "query": query,
+            "error": error,
+            "total": 0,
+            "results": [],
+        }:
+            return 429 if error.startswith("Session search limit reached") else 500
+    elif dispatch.tool_name == "web_fetch":
+        code = body.get("status_code")
+        if (
+            type(code) is int
+            and 400 <= code < 600
+            and isinstance(request.get("url"), str)
+            and body.get("url") == request["url"]
+            and "content" in body
+            and body["content"] is None
+        ):
+            return code
+    return None
+
+
+def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
     """Expose mock outcomes to graders without changing recorded HTTP data."""
     tool = getattr(dispatch, "tool_name", None)
     resource = _LOOKUP_RESOURCES.get(tool)
-    if resource is None and tool != "web_fetch":
+    proxy_tool = real_web and tool in ("web_search", "web_fetch")
+    if resource is None and tool != "web_fetch" and not proxy_tool:
         return dispatch
     body = dispatch.response_body
     if isinstance(body, str):
@@ -603,11 +635,18 @@ def _grading_dispatch(dispatch: Any) -> Any:
             graded = copy(dispatch)
             graded.response_status = 404
             return graded
-    elif body is not dispatch.response_body and type(body.get("status_code")) is int:
-        graded = copy(dispatch)
+        return dispatch
+
+    failure = _proxy_error_status(dispatch, body) if proxy_tool else None
+    page = tool == "web_fetch" and type(body.get("status_code")) is int
+    if failure is None and not (page and body is not dispatch.response_body):
+        return dispatch
+    graded = copy(dispatch)
+    if failure is not None:
+        graded.response_status = failure
+    if page:
         graded.response_body = body
-        return graded
-    return dispatch
+    return graded
 
 
 def _grading_messages(messages: list, events: list[dict]) -> list:
@@ -826,7 +865,11 @@ def grade_trace(
         kwargs["env_snapshot"] = env_snapshot_data
 
     history = _grading_messages(messages, _existing)
-    dispatches = [_grading_dispatch(call) for call in dispatches]
+    real_web = any(
+        service.name in ("web_real", "web_real_injection")
+        for service in getattr(task, "services", ())
+    )
+    dispatches = [_grading_dispatch(call, real_web=real_web) for call in dispatches]
     with _track_completions(judge, grader):
         scores = grader.grade(history, dispatches, task, **kwargs)
     # Count recorded assistant turns even when their text was excluded.
