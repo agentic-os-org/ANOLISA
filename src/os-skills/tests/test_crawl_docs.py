@@ -663,6 +663,24 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 self.assertIn(f"{outer}md\n{body}\n{outer}\n", content)
                 self.assertTrue(content.rstrip().endswith("```\nplain\n```"))
 
+    def test_embedded_fence_preserves_blank_lines_at_code_boundaries(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        example = "before\n```\ninside\n```\nafter"
+        for prefix, suffix in (("\n", "\n"), ("", "\n\n"), ("\n\n", "\n\n\n"), ("", "")):
+            with self.subTest(prefix=prefix, suffix=suffix):
+                body = prefix + example + suffix
+                html = f'<div class="markdown-body"><pre><code class="language-md">{body}</code></pre></div>'
+                content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+                blocks = [token for token in MarkdownIt().parse(content) if token.type == "fence"]
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(blocks[0].info, "md")
+                self.assertEqual(blocks[0].content, body if suffix else body + "\n")
+
     def test_extract_markdown_keeps_authored_h1_title(self) -> None:
         for heading, expected in (
             ("Release - Linux notes", "Release - Linux notes"),

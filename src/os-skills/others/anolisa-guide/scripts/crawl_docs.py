@@ -686,8 +686,9 @@ def _convert_guide(html: str) -> str:
                 return super().convert_pre(el, text, *args, **kwargs)
             fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
             language = _fence_language(el)
-            body = text.strip("\n")
-            return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
+            # Only add the newline needed to put the closing fence on its own line.
+            body = text if text.endswith("\n") else text + "\n"
+            return f"\n\n{fence}{language}\n{body}{fence}\n\n"
 
         def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             # Image descriptions come from attributes, bypassing escape().
