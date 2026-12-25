@@ -65,7 +65,7 @@ def run(
         help="Dataset subset (lite/verified/full/multilingual or custom path)",
     ),
     split: str = typer.Option("test", "--split", help="Dataset split"),
-    output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
+    output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     timeout: int = typer.Option(1200, "--timeout", help="Agent timeout in seconds"),
     step_limit: int = typer.Option(0, "--step-limit", help="Max agent steps (0=unlimited)"),
     slice_range: str | None = typer.Option(None, "--slice", help="Instance slice (e.g., 0:5)"),
@@ -73,7 +73,7 @@ def run(
     instance_id: str | None = typer.Option(
         None, "--instance-id", "-i", help="Instance ID(s), comma-separated for multiple"
     ),
-    instances_file: Path | None = typer.Option(
+    instances_file: str | None = typer.Option(
         None, "--instances-file", help="UTF-8 file of instance IDs, one per line; excludes --instance-id"
     ),
     workers: int = typer.Option(1, "--workers", "-w", help="Number of parallel workers (default: 1)"),
@@ -87,7 +87,7 @@ def run(
         "--use-skill",
         help="Enable SWE-bench skill guidance from --skills-dir; mutually exclusive with --per-case-prompt",
     ),
-    skills_dir: Path | None = typer.Option(
+    skills_dir: str | None = typer.Option(
         None,
         "--skills-dir",
         help="Directory containing skills as <skill-name>/SKILL.md",
@@ -107,12 +107,12 @@ def run(
         "--per-case-prompt",
         help="Enable per-instance prompt guidance from --prompts-dir; mutually exclusive with --use-skill",
     ),
-    prompts_dir: Path | None = typer.Option(
+    prompts_dir: str | None = typer.Option(
         None,
         "--prompts-dir",
         help="Directory containing per-instance prompt files named by instance_id",
     ),
-    base_config: Path | None = typer.Option(
+    base_config: str | None = typer.Option(
         None,
         "--base-config",
         help="Agent base configuration file copied into every per-instance profile",
@@ -167,7 +167,7 @@ def run(
         console.print(f"Error: {e}", style="red", markup=False)
         raise typer.Exit(code=1) from None
     except (CommandUsageError, DuplicateInstanceError) as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
         raise typer.Exit(code=1) from None
     except AgentEnvironmentError as e:
         console.print(f"[red]Environment check failed:[/red] {e}")
@@ -197,7 +197,7 @@ def run(
 
 @app.command()
 def evaluate(
-    predictions: Path = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
+    predictions: str = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
     subset: str = typer.Option(
         "lite",
         "--subset",
@@ -205,7 +205,7 @@ def evaluate(
         help="Dataset alias (lite/verified/full/multilingual), custom dataset ID, or dataset path",
     ),
     split: str = typer.Option("test", "--split", help="Dataset split"),
-    output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
+    output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     workers: int = typer.Option(4, "--workers", "-w", help="Number of parallel workers"),
     timeout: int = typer.Option(1800, "--timeout", help="Evaluation timeout in seconds per instance"),
     run_id: str | None = typer.Option(None, "--run-id", help="Unique run identifier (auto-generated if not set)"),
@@ -232,7 +232,7 @@ def evaluate(
             verbose=verbose,
         )
     except (CommandUsageError, PredictionInputError) as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
         raise typer.Exit(code=1) from None
 
 

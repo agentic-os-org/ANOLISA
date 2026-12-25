@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import unicodedata
 from pathlib import Path
 
 # The `SWE-bench/*` org is the current home of these datasets and the only variant
@@ -35,6 +36,10 @@ DATASET_MAPPING: dict[str, str] = {
     "multilingual": "SWE-bench/SWE-bench_Multilingual",
 }
 _LOCAL_DATASET_SUFFIXES = frozenset({".json", ".jsonl", ".parquet"})
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
 
 
 def _is_home_prefixed_path(value: str) -> bool:
@@ -76,6 +81,8 @@ def expand_home_path(value: str | Path) -> Path:
     raw = os.fspath(value)
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise ValueError("must be a non-empty path without NUL bytes")
+    if _has_control_chars(raw):
+        raise ValueError(f"must not contain control characters: {raw!r}")
     if not raw.startswith("~"):
         path = Path(raw)
         # Path("./~/out") drops "./", leaving a leading "~" that downstream
@@ -89,7 +96,7 @@ def expand_home_path(value: str | Path) -> Path:
         expanded = Path(raw).expanduser()
     except RuntimeError as exc:
         raise ValueError(f"cannot expand home directory in {raw!r}: {exc}") from exc
-    if str(expanded).startswith("~"):
+    if str(expanded).startswith("~") or _has_control_chars(str(expanded)):
         raise ValueError(f"cannot expand home directory in {raw!r}: home directory is unavailable")
     return expanded
 
@@ -131,6 +138,8 @@ def resolve_dataset_source(subset: str, *, anchor_local: bool = False) -> str:
     """
     if not isinstance(subset, str) or not subset.strip() or "\x00" in subset:
         raise ValueError("Dataset subset must be a non-empty string without NUL bytes")
+    if _has_control_chars(subset):
+        raise ValueError("Dataset subset must not contain control characters")
     if subset in DATASET_MAPPING:
         return get_dataset_name(subset)
 

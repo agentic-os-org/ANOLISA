@@ -19,6 +19,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -28,19 +29,32 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from swe_runner.common.dataset_registry import expand_dataset_subset_home, expand_home_path
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _path_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
 def _validate_nonblank_text(value: str) -> str:
     if not value.strip() or "\x00" in value:
         raise ValueError("must be a non-empty string without NUL bytes")
+    if _has_control_chars(value):
+        raise ValueError("must not contain control characters")
     return value
 
 
-def _validate_path_field(value: Any, *, allow_none: bool) -> Any:
+def _validate_path_field(value: Any, *, allow_none: bool, reject_trailing_sep: bool = False) -> Any:
     if value is None and allow_none:
         return None
     if isinstance(value, (str, os.PathLike)):
         raw = os.fspath(value)
         if isinstance(raw, str):
-            return expand_home_path(raw)
+            expanded = expand_home_path(raw)
+            if reject_trailing_sep and raw.endswith(_path_separators()):
+                raise ValueError(f"must be a file path, not a directory path: {raw!r}")
+            return expanded
     return value
 
 
@@ -114,7 +128,7 @@ def validate_docker_pull_registry(value: str | None) -> str | None:
     if (
         not isinstance(value, str)
         or not value
-        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in value)
         or "\\" in value
         or "://" in value
         or any(ch in "?#@" for ch in value)
@@ -266,10 +280,15 @@ class AgentConfig(BaseModel):
     def validate_pull_registry(cls, value: str | None) -> str | None:
         return validate_docker_pull_registry(value)
 
-    @field_validator("skills_dir", "prompts_dir", "base_config", mode="before")
+    @field_validator("skills_dir", "prompts_dir", mode="before")
     @classmethod
     def expand_guidance_home(cls, value: Any) -> Any:
         return _validate_path_field(value, allow_none=True)
+
+    @field_validator("base_config", mode="before")
+    @classmethod
+    def expand_base_config_home(cls, value: Any) -> Any:
+        return _validate_path_field(value, allow_none=True, reject_trailing_sep=True)
 
 
 class DatasetConfig(BaseModel):
@@ -361,7 +380,7 @@ class EvaluationConfig(BaseModel):
         invalid = (
             not value
             or value != value.strip()
-            or "\x00" in value
+            or _has_control_chars(value)
             or value in (".", "..")
             or "/" in value
             or "\\" in value
@@ -382,7 +401,7 @@ class EvaluationConfig(BaseModel):
         )
         if (
             not value
-            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+            or any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in value)
             or "\\" in value
             or "://" in value
             or any(ch in "?#@" for ch in value)
