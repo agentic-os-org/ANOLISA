@@ -21,6 +21,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from swe_runner.common.path_validation import resolve_directory_path
+
 
 def _decode_stream(data: bytes | str | None, *, encoding: str, errors: str) -> str:
     if data is None:
@@ -91,13 +93,14 @@ def run_command(
     translation and decodes it with surrogateescape. Stderr and failed
     commands still use the configured diagnostic error policy.
     """
+    resolved_cwd = resolve_directory_path(cwd, label="cwd") if cwd is not None else None
     normalized_args = tuple(args)
     if preserve_newlines or preserve_stdout_bytes:
         # Text mode translates CRLF and bare CR even on Linux. For data
         # such as a diff, those bytes can be part of a hunk's context.
         raw = subprocess.run(
             list(normalized_args),
-            cwd=cwd,
+            cwd=resolved_cwd,
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -112,7 +115,7 @@ def run_command(
     else:
         completed = subprocess.run(
             list(normalized_args),
-            cwd=str(cwd) if cwd is not None else None,
+            cwd=str(resolved_cwd) if resolved_cwd is not None else None,
             capture_output=True,
             text=True,
             timeout=timeout,

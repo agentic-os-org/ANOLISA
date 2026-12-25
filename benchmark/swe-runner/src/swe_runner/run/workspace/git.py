@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from swe_runner.common.commands import CommandResult, run_command
+from swe_runner.common.path_validation import resolve_directory_path
 
 
 class GitCommandError(RuntimeError):
@@ -57,7 +58,7 @@ def _git_command(
 def run_git(
     args: Sequence[str],
     *,
-    work_dir: Path | None = None,
+    work_dir: Path | str | None = None,
     config: Sequence[tuple[str, str]] = (),
     timeout: float | None = None,
     check: bool = False,
@@ -65,7 +66,8 @@ def run_git(
     preserve_stdout_bytes: bool = False,
 ) -> CommandResult:
     """Run a git command with normalized execution and optional error mapping."""
-    command = _git_command(args, work_dir=work_dir, config=config)
+    resolved_work_dir = resolve_directory_path(work_dir, label="work_dir") if work_dir is not None else None
+    command = _git_command(args, work_dir=resolved_work_dir, config=config)
     try:
         result = run_command(
             command,
@@ -83,7 +85,7 @@ def run_git(
 def _successful_stdout(
     args: Sequence[str],
     *,
-    work_dir: Path,
+    work_dir: Path | str,
     timeout: float | None = None,
     empty_as_none: bool = True,
 ) -> str | None:
@@ -99,14 +101,14 @@ def _successful_stdout(
     return stdout
 
 
-def get_git_revision(work_dir: Path | None, *, timeout: float | None = None) -> str | None:
+def get_git_revision(work_dir: Path | str | None, *, timeout: float | None = None) -> str | None:
     """Return the current git revision for *work_dir*, or ``None`` if unavailable."""
     if work_dir is None:
         return None
     return _successful_stdout(["rev-parse", "HEAD"], work_dir=work_dir, timeout=timeout)
 
 
-def get_git_status_porcelain(work_dir: Path, *, timeout: float | None = 5) -> str | None:
+def get_git_status_porcelain(work_dir: Path | str, *, timeout: float | None = 5) -> str | None:
     """Return ``git status --porcelain`` output, or ``None`` when git is unavailable."""
     return _successful_stdout(["status", "--porcelain"], work_dir=work_dir, timeout=timeout, empty_as_none=False)
 
@@ -133,35 +135,37 @@ def _unborn_repo_exclusions(work_dir: Path) -> list[str]:
     return exclusions
 
 
-def stage_all(work_dir: Path) -> None:
+def stage_all(work_dir: Path | str) -> None:
     """Stage parent edits even if a nested repository has no commit yet."""
+    resolved_work_dir = resolve_directory_path(work_dir, label="work_dir")
     try:
-        run_git(["add", "-A"], work_dir=work_dir, check=True)
+        run_git(["add", "-A"], work_dir=resolved_work_dir, check=True)
     except GitCommandError as exc:
         # An unborn repository has no object ID to stage as a gitlink.
         # Retry only when we find one, without parsing localized Git errors.
         if exc.returncode != 128:
             raise
-        exclusions = _unborn_repo_exclusions(work_dir)
+        exclusions = _unborn_repo_exclusions(resolved_work_dir)
         if not exclusions:
             raise
-        run_git(["add", "-A", "--", ":/", *exclusions], work_dir=work_dir, check=True)
+        run_git(["add", "-A", "--", ":/", *exclusions], work_dir=resolved_work_dir, check=True)
 
 
 def cached_diff(
-    work_dir: Path,
+    work_dir: Path | str,
     *,
     base_revision: str | None = None,
     pathspecs: Sequence[str] = (),
 ) -> str:
     """Return the cached diff with undecodable bytes preserved until patch filtering."""
+    resolved_work_dir = resolve_directory_path(work_dir, label="work_dir")
     args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
     if base_revision:
         args.append(base_revision)
     args.extend(["--", ".", *pathspecs])
     result = run_git(
         args,
-        work_dir=work_dir,
+        work_dir=resolved_work_dir,
         config=(
             ("core.quotepath", "off"),
             # With zero context, git apply can silently append a mid-file insertion.
