@@ -233,6 +233,10 @@ def test_each_followup_needs_a_fresh_selected_transcript(
         ("followup", 2, 1),
         ("followup", 1, 1),
         ("blank-followup", 1, 1),
+        ("metadata", 2, 1),
+        ("metadata", 1, 1),
+        ("empty-row", 2, 1),
+        ("copy", 2, 1),
     ],
 )
 def test_unanswered_turn_cannot_complete_dialogue(
@@ -247,14 +251,25 @@ def test_unanswered_turn_cannot_complete_dialogue(
         append_message(path, "user", "Estimate the sample size")
     if missing == "blank":
         append_message(path, "assistant", "")
-    if missing in ("followup", "blank-followup"):
+    if calls:
         append_message(path, "assistant", "Which baseline?")
     replies = Mock(side_effect=["Use 5 percent.", None])
     monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: str(path))
     monkeypatch.setattr(agent, "_call_user_agent_llm", replies)
 
     def continue_run(session_id, message, *args, **kwargs):
-        # This write passes the session freshness check even without an answer.
+        # These writes pass file freshness without advancing the dialogue.
+        if missing == "metadata":
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write('{"type":"model_change","modelId":"offline"}\n')
+            return str(path)
+        if missing == "copy":
+            rotated = tmp_path / "rotated.jsonl"
+            rotated.write_bytes(path.read_bytes())
+            return str(rotated)
+        if missing == "empty-row":
+            append_message(path, "assistant", " ")
+            return str(path)
         append_message(path, "user", message)
         if missing == "blank-followup":
             append_message(path, "assistant", " \n ")
