@@ -22,11 +22,14 @@ but not an object failed the same way, one step later, on item assignment.
 """
 
 import json
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from swe_runner.common.models import Prediction
-from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.output_store import RunOutputStore, _read_predictions
 
 
 def _prediction(instance_id: str, patch: str = "diff") -> Prediction:
@@ -69,3 +72,56 @@ class TestTruncatedPredictionsFile:
         store.write_prediction(_prediction("django__django-1"))
 
         assert [path.name for path in store.output_dir.iterdir()] == ["preds.json"]
+
+
+def test_large_prediction_update_does_not_materialize_the_encoded_batch(store):
+    # Escapes make the wire representation much larger than the decoded values.
+    rows = {str(i): _prediction(str(i), "树" * 8192 + '\n  },\n  "').model_dump() for i in range(32)}
+    store.output_dir.mkdir(parents=True)
+    store.predictions_path.write_text(json.dumps(rows, indent=2), encoding="utf-8-sig")
+
+    class BoundedReader(StringIO):
+        def read(self, size: int = -1, /) -> str:
+            assert 0 < size <= 256 * 1024, "requested the entire predictions file"
+            return super().read(size)
+
+    assert _read_predictions(BoundedReader(json.dumps(rows))) == rows
+
+    new = _prediction("second", "new patch")
+    with (
+        patch.object(Path, "read_text", side_effect=AssertionError("read entire file")),
+        patch.object(json, "dumps", side_effect=AssertionError("encoded entire file")),
+    ):
+        store.write_prediction(new)
+        store._remove_prediction("7")
+
+    rows["second"] = new.model_dump()
+    del rows["7"]
+    assert store.predictions_path.read_text(encoding="utf-8") == json.dumps(rows, indent=2)
+
+
+@pytest.mark.parametrize("indent", [None, 1, 2, 4])
+def test_prediction_update_preserves_nonstandard_layouts_and_nested_values(store, indent):
+    rows = {'a"b': {"other": [{"x": 1}, {"y": 2}]}, "b": {}, "c": None}
+    store.output_dir.mkdir(parents=True)
+    store.predictions_path.write_text(json.dumps(rows, indent=indent), encoding="utf-8")
+    store.write_prediction(_prediction("next"))
+    assert store._load_predictions() == {**rows, "next": _prediction("next").model_dump()}
+
+
+@pytest.mark.parametrize("tail", ["", "}", '  "broken": {', '  "x": {}\n} trailing'])
+def test_truncated_prediction_suffix_does_not_publish_a_partial_map(store, tail):
+    store.output_dir.mkdir(parents=True)
+    text = '{\n  "old": {\n    "model_patch": "abc"\n  },\n'
+    store.predictions_path.write_text(text + tail, encoding="utf-8")
+    store.write_prediction(_prediction("new"))
+    assert store._load_predictions() == {"new": _prediction("new").model_dump()}
+
+
+@pytest.mark.parametrize("token", ["-0.125e+4", r'"a\"b\u1234"', '{"key": [1, 2, true]}'])
+def test_prediction_tokens_across_read_boundaries(token):
+    for split in range(1, len(token)):
+        prefix = '{"case":'
+        padding = " " * (64 * 1024 - len(prefix) - split)
+        document = prefix + padding + token + ', "other": null}'
+        assert _read_predictions(StringIO(document)) == json.loads(document)
