@@ -16,6 +16,48 @@ detect_package_manager() {
     fi
 }
 
+# Detect the package manager used for read-only package status queries.
+# Prefer dpkg-query when apt-get is present or rpm is absent so Debian/Ubuntu
+# hosts with rpm installed still query the dpkg database.
+detect_package_query_manager() {
+    if command -v dpkg-query &>/dev/null &&
+        { command -v apt-get &>/dev/null || ! command -v rpm &>/dev/null; }; then
+        echo apt-get
+    elif command -v rpm &>/dev/null; then
+        if command -v dnf &>/dev/null; then
+            echo dnf
+        else
+            echo yum
+        fi
+    else
+        return 1
+    fi
+}
+
+# Print the native Debian package architecture from dpkg.
+detect_debian_architecture() {
+    local arch
+    if ! arch=$(dpkg --print-architecture 2>/dev/null) || [ -z "$arch" ]; then
+        return 1
+    fi
+    printf '%s\n' "$arch"
+}
+
+# Check whether a Debian package is fully installed for the native architecture
+# or architecture-independent ("all").
+# A hold changes the requested action, not the installed state.
+# Multi-Arch packages can return one status row per architecture.
+is_dpkg_package_installed() {
+    local pkg="$1" deb_arch="$2" status arch flag state
+    status=$(dpkg-query -W -f='${Architecture} ${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) || return 1
+    while read -r arch flag state; do
+        if [[ ( "$arch" = "$deb_arch" || "$arch" = all ) && "$flag $state" = "ok installed" ]]; then
+            return 0
+        fi
+    done <<< "$status"
+    return 1
+}
+
 # Return success when the first argument matches one of the remaining
 # package names, so callers can avoid repeating a package in install hints.
 contains_package() {

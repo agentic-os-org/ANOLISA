@@ -39,10 +39,12 @@ lifecycle: production
 
 在 `kernel-dev` 目录中运行以下命令。Debian 和 Ubuntu 使用 `dpkg-query` 检查软件包，
 使用 `apt-get` 更新索引并安装依赖。Alinux4 使用 `rpm` 检查软件包，使用 `dnf` 或 `yum` 安装依赖。
+`check-env.sh` 与 `verify-env.sh` 共用 `scripts/packages.sh` 的包查询与软件包列表，在 Debian/Ubuntu 和 Alinux4 上均可验证依赖与编译环境。
 
 ```bash
 sudo ./scripts/install-deps.sh
 ./scripts/check-env.sh
+./scripts/verify-env.sh
 ```
 
 检查成功时，脚本显示 `All dependencies are installed!`。如果软件仓库缺少与运行内核匹配的
@@ -624,7 +626,7 @@ git commit -m "Initial kernel module"
 | `scripts/check-env.sh` | 检查环境依赖 |
 | `scripts/install-deps.sh` | 自动安装依赖 |
 | `scripts/setup.sh` | 在 Alinux4 上一键搭建开发环境 |
-| `scripts/verify-env.sh` | 在 Alinux4 上全面验证环境（含测试编译） |
+| `scripts/verify-env.sh` | 全面验证环境（含测试编译，支持 Alinux4/Debian/Ubuntu） |
 | `scripts/test-module.sh` | 自动化测试内核模块（按示例 `DEVICE_NAME`/`PROC_NAME` 解析 `/dev`、`/proc` 条目，缺失时失败） |
 
 **build-kernel.sh 用法：**
