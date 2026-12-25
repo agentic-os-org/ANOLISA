@@ -1129,6 +1129,11 @@ def test_real_zero_judge_score_keeps_call_log(
         ("", "Different", ""),
         ("user", "Report", ""),
         ("tool_use", "Report", ""),
+        ("before", "Report", "Report"),
+        ("after", "Report", "Report"),
+        ("both", "Report", "Report"),
+        ("after", "Different", ""),
+        ("mixed", "Report", ""),
     ],
 )
 def test_grade_visible_answer_before_blank_rows(
@@ -1143,15 +1148,21 @@ def test_grade_visible_answer_before_blank_rows(
     rows = [("assistant", "Report", "text")]
     if boundary == "user":
         rows.append(("user", "Revise", "text"))
-    elif boundary:
+    elif boundary == "tool_use":
         rows.append(("assistant", "", boundary))
+    elif boundary in ("before", "both", "mixed"):
+        rows.append(("user", "First", "tool_result"))
     rows.extend([("assistant", "", ""), ("assistant", "  ", "text")])
+    if boundary in ("after", "both"):
+        rows.append(("user", "Second", "tool_result"))
     events = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
     del events[1]
     events[-1].update(final_text=final_text, output_tokens=42)
     messages = []
     for role, text, kind in rows:
         content = [{"type": kind, "text": text}] if kind else []
+        if boundary == "mixed" and kind == "tool_result":
+            content.append({"type": "text", "text": "Revise"})
         msg = {"role": role, "content": content}
         events.insert(-1, {"type": "message", "message": msg})
         blocks = [SimpleNamespace(**block) for block in content]
@@ -1165,7 +1176,13 @@ def test_grade_visible_answer_before_blank_rows(
 
     def grade(history, *args, **kwargs):
         # The pinned grader reads the last assistant row, including blank rows.
-        assert history[-1].message.text.strip() == expected
+        last = next(
+            m.message for m in reversed(history) if m.message.role == "assistant"
+        )
+        assert last.text.strip() == expected
+        assert [m for m in history if m.message.role == "user"] == [
+            m for m in messages if m.message.role == "user"
+        ]
         grader_env.scores.efficiency_turns = sum(
             m.message.role == "assistant" for m in history
         )

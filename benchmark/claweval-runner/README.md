@@ -564,8 +564,10 @@ sent to the grader, the final answer and the stop reason.
 
 Trailing empty, whitespace-only or thinking-only assistant rows cannot
 clear a failed turn or replace the visible answer when grading. The trace
-keeps these rows and their turn and token counts. The grader never looks
-past a new prompt or a tool call to recover an answer.
+keeps these rows and their turn and token counts. A late tool result
+remains in the grading history, even when it arrives next to an empty
+row. The grader never looks past a new prompt or a tool call to recover
+an answer.
 
 If the last substantive assistant turn in trace order has `stopReason` set to `length`,
 `aborted`, `error` or `toolUse`, conversion stops without replacing the trace.
