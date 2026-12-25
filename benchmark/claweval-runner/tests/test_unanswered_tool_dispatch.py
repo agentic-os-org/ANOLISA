@@ -218,6 +218,82 @@ def test_orphan_cannot_displace_an_existing_match(tmp_path: Path) -> None:
     assert dispatch["response_body"] == "actual"
 
 
+@pytest.mark.parametrize("layout", ["before", "between", "both", "separate"])
+def test_early_named_reply_cannot_credit_a_different_tool(
+    tmp_path: Path, layout: str
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    listing = dict(call, name="list")
+    first = _message("assistant", [call], 0)
+    second = _message("assistant", [listing], 1)
+    group = _message("assistant", [call, listing], 0)
+    success = _message("toolResult", [{"type": "text", "text": "inbox"}], 2)
+    success["message"].update(toolCallId="x", toolName="list")
+    failed = _message("toolResult", [{"type": "text", "text": "offline"}], 3)
+    failed["message"].update(toolCallId="x", toolName="lookup", isError=True)
+    rows = {
+        "before": [success, group, failed],
+        "between": [first, success, second, failed],
+        "both": [failed, success, group],
+        "separate": [success, failed, first, second],
+    }[layout]
+    events, meta = _convert(tmp_path, rows)
+    assert meta["tool_dispatches"] == 2
+    assert [
+        (e["tool_name"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [("lookup", 500, "offline"), ("list", 200, "inbox")]
+
+
+@pytest.mark.parametrize("other", ["list", "lookup"])
+@pytest.mark.parametrize("name", [None, "", "unrelated"])
+def test_unnamed_result_after_both_requests_cannot_answer_the_first(
+    tmp_path: Path, other: str, name: str | None
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    early = _message("toolResult", [{"type": "text", "text": "inbox"}], 3)
+    early["message"]["toolCallId"] = "x"
+    if name is not None:
+        early["message"]["toolName"] = name
+    rows = [
+        _message("assistant", [call], 0),
+        early,
+        _message("assistant", [dict(call, name=other)], 2),
+    ]
+    events, _ = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == 3
+    assert [
+        (e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [(500, ""), (500, "")]
+
+
+@pytest.mark.parametrize("case", ["tie", "missing", "repeat", "duplicate"])
+def test_unproven_early_result_does_not_answer_a_sibling(
+    tmp_path: Path, case: str
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    listing = dict(call, name="list")
+    early = _message("toolResult", [{"type": "text", "text": "old"}], 2)
+    early["message"].update(toolCallId="x", toolName="list")
+    calls = [listing, listing] if case == "repeat" else [listing]
+    rows = [_message("assistant", [call], 0), early, _message("assistant", calls, 1)]
+    if case == "tie":
+        early["timestamp"] = rows[-1]["timestamp"]
+    if case == "missing":
+        del early["timestamp"]
+    if case == "duplicate":
+        actual = _message("toolResult", [{"type": "text", "text": "new"}], 3)
+        actual["message"].update(toolCallId="x", toolName="list")
+        rows.append(actual)
+    events, _ = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    bodies = [e["response_body"] for e in events if e["type"] == "tool_dispatch"]
+    assert bodies == (["", "new"] if case == "duplicate" else [""] * (1 + len(calls)))
+
+
 @pytest.mark.parametrize(
     "order", ["list-first", "read-first", "missing", "duplicate", "clock-skew"]
 )

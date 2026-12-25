@@ -45,7 +45,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -103,7 +103,7 @@ class _PendingCalls:
 
     def __init__(self) -> None:
         self.by_name: dict[str, list[dict[str, Any]]] = {}
-        self.completed: set[str] = set()
+        self.completed = False
         self.overlapping = False
 
     def add(self, call: dict[str, Any], source_timestamp: str) -> None:
@@ -113,21 +113,14 @@ class _PendingCalls:
             call["reused_at"] = _event_time(source_timestamp)
         self.by_name.setdefault(call["name"], []).append(call)
 
-    def take(self, name: object, reply_timestamp: str) -> dict[str, Any] | None:
+    def take(
+        self, name: object, reply_timestamp: str, *, require_name: bool
+    ) -> dict[str, Any] | None:
         if not self.by_name:
             return None
-        if not self.overlapping:
-            # A late reply naming a previous tool cannot answer the new one.
-            # Older results without toolName still match by ID alone.
-            current = next(iter(self.by_name))
-            if (
-                isinstance(name, str)
-                and name
-                and name != current
-                and name in self.completed
-            ):
-                return None
-            name = current
+        if not self.overlapping and not require_name:
+            # Older replies without a tool name can still match by ID.
+            name = next(iter(self.by_name))
         elif not isinstance(name, str) or not name:
             return None
 
@@ -144,7 +137,7 @@ class _PendingCalls:
             if end is not None and end < start:
                 return None
         del self.by_name[name]
-        self.completed.add(name)
+        self.completed = True
         return matches[0]
 
 
@@ -156,44 +149,75 @@ def _message_payload(event: dict) -> dict:
     return message
 
 
-def _pairing_order(events: list[dict]) -> Iterator[dict]:
-    """Delay a result row only when its unique call demonstrably ran first."""
-    calls: dict[str, int | None] = {}
-    replies: set[str] = set()
-    for index, event in enumerate(events):
+def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
+    """Yield events and whether a reply must match by tool name."""
+    # An ID can identify several tools. Count requests and replies separately
+    # so a repeated name or a duplicate result cannot displace a later match.
+    calls: dict[str, dict[str, int | None]] = defaultdict(dict)
+    replies: dict[str, Counter[str]] = defaultdict(Counter)
+    # Looking backwards lets us spot a reply that follows a request in
+    # recorded time even though the request appears later in the file.
+    future: dict[str, tuple[datetime, Decimal]] = {}
+    early: set[int] = set()
+    for index in reversed(range(len(events))):
+        event = events[index]
         if event.get("type") != "message":
             continue
         message = _message_payload(event)
         if message.get("role") == "toolResult":
+            name = message.get("toolName")
             key = message.get("toolCallId")
-            if key in replies:
-                calls[key] = None
-            replies.add(key)
+            replies[key][name if isinstance(name, str) else ""] += 1
+            if key in future:
+                end = _event_time(_session_timestamp(event))
+                if end is not None and future[key] < end:
+                    early.add(index)
         elif message.get("role") == "assistant":
             content = message.get("content")
             if content is None or isinstance(content, str):
                 continue
             for block in content:
                 if block.get("type") == "toolCall" and (key := block.get("id")):
-                    # Preserve file order for ambiguous or reused IDs.
-                    calls[key] = index if key not in calls else None
+                    tools = calls[key]
+                    name = block.get("name", "")
+                    tools[name] = index if name not in tools else None
+                    start = _event_time(_session_timestamp(event))
+                    if start is not None and (key not in future or start < future[key]):
+                        future[key] = start
 
-    deferred: dict[int, list[dict]] = {}
+    deferred: dict[int, list[tuple[dict, bool]]] = defaultdict(list)
     for index, event in enumerate(events):
         message = event.get("message")
+        require_name = False
         if (
             event.get("type") == "message"
             and isinstance(message, dict)
             and message.get("role") == "toolResult"
         ):
-            call = calls.get(message.get("toolCallId"))
+            key = message.get("toolCallId")
+            tools = calls.get(key, {})
+            counts = replies[key]
+            name = message.get("toolName")
+            call = None
+            if len(tools) == 1 and len(counts) == 1 and counts.total() == 1:
+                # Keep ID-only matching for a single request.
+                call = next(iter(tools.values()))
+            elif len(tools) > 1 and isinstance(name, str) and name and name in tools:
+                # Even if we cannot move this row, it must not answer
+                # a different tool that happens to be pending now.
+                require_name = True
+                if counts[name] == 1:
+                    call = tools[name]
+            if index in early and call is None:
+                # ID-only fallback could credit the pending sibling.
+                require_name = True
             if call is not None and call > index:
                 start = _event_time(_session_timestamp(events[call]))
                 end = _event_time(_session_timestamp(event))
                 if start is not None and end is not None and start < end:
-                    deferred.setdefault(call, []).append(event)
+                    deferred[call].append((event, require_name))
                     continue
-        yield event
+        yield event, require_name
         yield from deferred.pop(index, ())
 
 
@@ -898,7 +922,7 @@ def convert_session_to_trace(
                 body_events.append(virtual)
                 tool_dispatches += 1
 
-    for event in _pairing_order(session_events):
+    for event, require_name in _pairing_order(session_events):
         etype = event.get("type", "")
 
         if etype != "message":
@@ -1040,7 +1064,9 @@ def convert_session_to_trace(
             tool_call_id = msg.get("toolCallId", "")
             pending = tool_call_map.get(tool_call_id)
             tc_info = (
-                pending.take(msg.get("toolName", ""), source_timestamp)
+                pending.take(
+                    msg.get("toolName", ""), source_timestamp, require_name=require_name
+                )
                 if pending
                 else None
             )

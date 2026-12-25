@@ -539,8 +539,12 @@ Elapsed time still uses the original session timestamps.
 
 If a tool result appears before its call in the session file, the converter
 can still match them when the call ID is unique and the timestamps show
-the call happened first. A call without a matching result still counts
-as a failed dispatch.
+the call happened first. If different tools share the ID, an early reply
+must also name a tool with a single request and a single named result
+under that ID. It cannot answer another tool waiting on the same ID.
+An unnamed result recorded after both requests cannot answer the first
+just because the second request appears later in the file. A call
+without a matching result still counts as a failed dispatch.
 
 Calls with the same timestamp keep their request order, including
 unanswered calls. Reconvert the original session before regrading if
