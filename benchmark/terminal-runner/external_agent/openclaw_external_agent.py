@@ -682,6 +682,7 @@ class OpenClawExternalAgent(BaseAgent):
     _MAX_EXEC_STDERR_CHARS: int = 1000
     _MAX_CMD_OUTPUT_CHARS: int = 2000
     _MAX_ERROR_OUTPUT_CHARS: int = 500
+    _OMISSION = "\n[truncated]\n"
     # One Linux argv string on 4 KiB pages, excluding the terminating NUL.
     _MAX_FOLLOWUP_BYTES: int = 128 * 1024 - 1
     _DEBUG_OUTPUT_CHARS: int = 500
@@ -1121,6 +1122,7 @@ class OpenClawExternalAgent(BaseAgent):
                 )
 
             if commands:
+                feedback = []
                 for i, cmd_str in enumerate(commands):
                     self.logger.info(
                         "%s: exec[%d] %s", _LOG_PREFIX, i, cmd_str[:200],
@@ -1134,6 +1136,20 @@ class OpenClawExternalAgent(BaseAgent):
                         _LOG_PREFIX, i, result_code, result_stdout[:300],
                     )
 
+                    # History keeps its original prefixes. Prepare the next
+                    # turn from the complete streams before losing the tail.
+                    feedback.append(
+                        {
+                            "command": cmd_str,
+                            "returncode": result_code,
+                            "stdout": self._excerpt(
+                                result_stdout, self._MAX_CMD_OUTPUT_CHARS
+                            ),
+                            "stderr": self._excerpt(
+                                result_stderr, self._MAX_ERROR_OUTPUT_CHARS
+                            ),
+                        }
+                    )
                     all_executions.append({
                         "command": cmd_str,
                         "returncode": result_code,
@@ -1142,7 +1158,7 @@ class OpenClawExternalAgent(BaseAgent):
                     })
 
                 current_instruction = self._build_followup_instruction(
-                    all_executions[-len(commands):],
+                    feedback,
                     echo_budget=self._echo_budget(parsed, stdout_text, stderr_text),
                 )
                 continue
@@ -1324,6 +1340,15 @@ class OpenClawExternalAgent(BaseAgent):
                 return available * 7 // 8
         return None
 
+    @classmethod
+    def _excerpt(cls, text: str, chars: int) -> str:
+        """Bound each field as it arrives, before sharing the message byte budget."""
+        if len(text) <= chars:
+            return text
+        room = chars - len(cls._OMISSION)
+        head = room // 2
+        return text[:head] + cls._OMISSION + text[-(room - head) :]
+
     def _build_followup_instruction(
         self,
         results: list[dict[str, Any]],
@@ -1335,7 +1360,7 @@ class OpenClawExternalAgent(BaseAgent):
             "\n\nContinue with more bash commands in ```bash``` code blocks, "
             "or say TASK_COMPLETE if done."
         )
-        marker = "\n[truncated]\n"
+        marker = self._OMISSION
 
         def size(text: str) -> int:
             if echo_budget is not None:
@@ -1357,8 +1382,8 @@ class OpenClawExternalAgent(BaseAgent):
             (
                 r["command"],
                 r["returncode"],
-                r["stdout"][:self._MAX_CMD_OUTPUT_CHARS],
-                r["stderr"][:self._MAX_ERROR_OUTPUT_CHARS],
+                r["stdout"],
+                r["stderr"],
             )
             for r in results
         ]
@@ -1378,7 +1403,7 @@ class OpenClawExternalAgent(BaseAgent):
                     break
                 available -= length
 
-        def clipped(text: str, limit: int) -> str:
+        def clipped(text: str, limit: int, chars: int | None = None) -> str:
             if size(text) <= limit:
                 return text
             # Cut at character boundaries, accounting for UTF-8 and JSON
@@ -1387,6 +1412,12 @@ class OpenClawExternalAgent(BaseAgent):
 
             def end(space: int, tail: bool) -> str:
                 low, high = 1, min(len(text), space)
+                # With uneven UTF-8 widths one side might otherwise include
+                # the earlier omission marker in a second, shorter excerpt.
+                if chars is not None and len(text) == chars:
+                    half = (chars - len(marker)) // 2
+                    if text.startswith(marker, half):
+                        high = min(high, chars - half - len(marker) if tail else half)
                 while low < high:
                     mid = (low + high + 1) // 2
                     if size(text[-mid:] if tail else text[:mid]) <= space:
@@ -1402,7 +1433,12 @@ class OpenClawExternalAgent(BaseAgent):
             body = "\n".join(template.format(*row) for row in rows)
             return prefix + clipped(body, budget) + suffix
         body = "\n".join(
-            template.format(clipped(cmd, limit), code, clipped(out, limit), clipped(err, limit))
+            template.format(
+                clipped(cmd, limit),
+                code,
+                clipped(out, limit, self._MAX_CMD_OUTPUT_CHARS),
+                clipped(err, limit, self._MAX_ERROR_OUTPUT_CHARS),
+            )
             for cmd, code, out, err in rows
         )
         return prefix + body + suffix
