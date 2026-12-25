@@ -38,6 +38,10 @@ fn service(value: Service) -> Result<Exit> {
                 ("config", Some(value.config)),
                 ("state-dir", Some(value.state_dir)),
                 ("binding", value.binding),
+                (
+                    "detach-on-ready",
+                    value.detach_on_ready.then(|| "true".into()),
+                ),
             ]),
         ),
         Service::Status(value) => crate::runtime("status", &endpoint(value)),

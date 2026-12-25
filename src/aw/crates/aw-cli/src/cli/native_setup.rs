@@ -107,6 +107,28 @@ impl Installation {
         Ok(self.path.join(name))
     }
 
+    fn exec(
+        &mut self,
+        application: &mut Command,
+        program: &str,
+        cleanup: Option<&profile_launch::CleanupUnconfirmed>,
+    ) -> Result<Exit> {
+        if let Some(failure) = cleanup {
+            // A blocked stderr or failed diagnostic write must not prevent exec.
+            let _ = self.write("service-cleanup-unconfirmed", failure.0.as_bytes());
+        }
+        // Successful exec retains the files. On failure Drop removes them, so
+        // include any cleanup warning in the error returned to the caller.
+        let error = match self.verify() {
+            Ok(()) => format!("could not execute {program}: {}", application.exec()),
+            Err(error) => error.to_string(),
+        };
+        match cleanup {
+            Some(failure) => Err(format!("{error}; {failure}").into()),
+            None => Err(error.into()),
+        }
+    }
+
     fn take_owned(&self, name: &str, file: &File) -> Result<tempfile::TempPath> {
         let owned = file.metadata()?;
         let path = self.pinned(name);
@@ -233,16 +255,18 @@ pub(super) fn exec(args: &Arguments) -> Result<Exit> {
     })?;
     profile_launch::check_direct_preload(runtime, &command)?;
     let snapshot = files.first().ok_or("missing profile configuration")?;
-    let online = match deployment.direct_service(&executable, &configuration, &bytes, snapshot) {
-        Ok(()) => true,
-        Err(_) if deployment.descriptor.availability() == Availability::NativeFallback => false,
+    let offline = match deployment.direct_service(&executable, &configuration, &bytes, snapshot) {
+        Ok(()) => None,
+        Err(error) if deployment.descriptor.availability() == Availability::NativeFallback => {
+            Some(error)
+        }
         Err(error) => return Err(format!("required AW service unavailable: {error}").into()),
     };
     let mut application = Command::new(command.program);
     application.arg0(program).args(command.args);
     // A failed startup can leave an unusable socket path (e.g. ENOTDIR).
     // Retrying it in the preload can abort even a best-effort application.
-    if online {
+    if offline.is_none() {
         let bootstrap = files.last().ok_or("missing profile bootstrap")?;
         application.envs(profile_launch::environment(
             runtime,
@@ -250,10 +274,8 @@ pub(super) fn exec(args: &Arguments) -> Result<Exit> {
             &command.environment,
         )?);
     }
-    installation.verify()?;
-    // Successful exec skips Drop and retains the assets. A failed exec rolls them back.
-    let error = application.exec();
-    Err(format!("could not execute {program}: {error}").into())
+    let cleanup = offline.as_ref().and_then(|error| error.downcast_ref());
+    installation.exec(&mut application, program, cleanup)
 }
 
 pub(super) fn setup(args: &Arguments) -> Result<Exit> {
@@ -469,6 +491,9 @@ fn publication_failure(
     )
     .into())
 }
+
+#[cfg(test)]
+mod exec_tests;
 
 #[cfg(test)]
 mod tests {

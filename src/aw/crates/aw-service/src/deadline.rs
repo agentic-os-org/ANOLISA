@@ -22,7 +22,11 @@ fn monotonic() -> Result<u64> {
         .ok_or_else(|| rejected("clock_range"))
 }
 
-pub(crate) fn encode(deadline: Instant) -> Result<u64> {
+/// Encode a deadline for another process on this machine.
+///
+/// # Errors
+/// Rejects clock errors and deadlines outside the next 60 seconds.
+pub fn encode(deadline: Instant) -> Result<u64> {
     let now = monotonic()?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
@@ -32,7 +36,11 @@ pub(crate) fn encode(deadline: Instant) -> Result<u64> {
         .ok_or_else(|| rejected("clock_range"))
 }
 
-pub(crate) fn decode(value: u64) -> Result<Instant> {
+/// Restore a deadline without restarting the caller's budget.
+///
+/// # Errors
+/// Rejects clock errors and deadlines outside the next 60 seconds.
+pub fn decode(value: u64) -> Result<Instant> {
     let instant = Instant::now();
     let remaining = value
         .checked_sub(monotonic()?)
