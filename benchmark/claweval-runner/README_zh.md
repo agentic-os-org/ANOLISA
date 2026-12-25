@@ -195,9 +195,9 @@ ID 的会话时也遵循这一规则。每次追问都必须新建或更新返�
 若未返回 ID，则检查请求使用的 ID。记录缺失或未更新时，运行器会报告
 `session_file_missing`，停止对话并跳过评分。追问时不会改用其他刚写入的记录。
 
-命令行首轮或后续轮次的 JSON 结果报告回复达到长度上限、中止或出错时，
-即使进程退出码为零，运行器也会跳过评分，并分别报告 `cli_turn_length`、
-`cli_turn_aborted` 或 `cli_turn_error`。JSON 回复前后的独立日志行
+命令行首轮或后续轮次的 JSON 结果报告回复达到长度上限、中止、出错或仍有工具调用
+待完成时，即使进程退出码为零，运行器也会跳过评分，并分别报告 `cli_turn_length`、
+`cli_turn_aborted`、`cli_turn_error` 或 `cli_turn_toolUse`。JSON 回复前后的独立日志行
 不影响结果和会话 ID 的识别。如果命令行没有输出可用的 JSON，
 运行器仍会检查会话文件是否有更新。
 
@@ -227,9 +227,10 @@ ClawEval 从最后一条记录沿 `parentId` 回溯到根节点，再读取对�
 如果可见对话没有变化，仅更新元数据或将原记录复制到新会话 ID 下，
 都不能算作完成追问。新问题已记录时，助手可以给出与上次相同的回复。
 
-如果会话中最新助手回复的 `stopReason` 为 `length`、`error` 或 `aborted`，
-运行器会在模拟用户再次提问前停止对话。遇到 `dialogue_turn_length`、`dialogue_turn_error`
-或 `dialogue_turn_aborted` 时可重试该轮试验。`scripts/prompt_task.py`
+如果会话中最新助手回复的 `stopReason` 为 `length`、`error`、`aborted` 或 `toolUse`，
+运行器会在模拟用户再次提问前停止对话。即使只保留了文字，没有工具调用块，
+`toolUse` 仍表示该轮尚未完成。遇到 `dialogue_turn_length`、`dialogue_turn_error`、
+`dialogue_turn_aborted` 或 `dialogue_turn_toolUse` 时可重试该轮试验。`scripts/prompt_task.py`
 会提示没有收到回复。如果会话中已有更新的成功回复，仍以成功回复为准。
 
 C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。

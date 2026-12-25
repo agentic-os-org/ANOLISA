@@ -212,7 +212,7 @@ def test_reused_session_only_answers_the_latest_prompt(prompt_session, tail, exp
     assert module._parse_assistant_response(selected) == expected
 
 
-@pytest.mark.parametrize("reason", ["aborted", "error", "length"])
+@pytest.mark.parametrize("reason", ["aborted", "error", "length", "toolUse"])
 @pytest.mark.parametrize("recovered", [False, True])
 def test_prompt_ignores_failed_replies(
     prompt_session: tuple, reason: str, recovered: bool
