@@ -218,7 +218,7 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
             if source.suffix == ".json":
                 rows = json.load(text)
                 if not isinstance(rows, list):
-                    return  # Only an array can contain multiple rows. Leave other layouts to the harness.
+                    raise ValueError("Expected a JSON array of dataset rows")
             else:
                 rows = (json.loads(line) for line in text if line.strip())
             for row in rows:
@@ -240,6 +240,13 @@ def _check_selected_ids(source: Path, selected: set[str]) -> None:
                 f"Duplicate instance_id {iid!r} in the local dataset. Keep one row per selected instance."
             )
         seen.add(iid)
+    # The harness checks coverage only after writing run metadata. Catch
+    # missing rows before binding a fresh run ID to an unusable dataset.
+    missing = selected - seen
+    if missing:
+        raise PredictionInputError(
+            f"Missing instance_id {min(missing)!r} in the local dataset. Check the predictions and --subset."
+        )
 
 
 def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, selected: set[str]) -> None:
