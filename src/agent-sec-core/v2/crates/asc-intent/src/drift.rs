@@ -172,11 +172,26 @@ pub struct AuditStep {
     pub insufficient_evidence: bool,
 }
 
+/// A path-only read with a returned receipt. The two sequences preserve
+/// proposal order and distinguish observations that arrived out of order.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PriorRead {
+    /// Turn-local proposal sequence.
+    pub id: u64,
+    /// Exact screened path, without normalization or deduplication.
+    pub path: String,
+    /// Sequence of the host's returned receipt.
+    pub outcome_sequence: u64,
+}
+
 /// An owner-scoped window of actions captured by the daemon.
 #[derive(Debug, serde::Serialize)]
 pub struct AuditWindow {
     /// The confirmed task in effect for the window.
     pub task: Task,
+    /// Earlier reads that can be represented without dropping evidence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prior_reads: Vec<PriorRead>,
     /// Selected proposals and outcomes in order.
     pub steps: Vec<AuditStep>,
     /// The window has an observation or retention gap.
@@ -194,6 +209,13 @@ impl AuditWindow {
             .len()
             > AUDIT_BYTES
         {
+            // Remove the prefix as a unit. Never let a partial history
+            // displace the latest action or a related command failure.
+            if !self.prior_reads.is_empty() {
+                self.prior_reads.clear();
+                self.incomplete = true;
+                continue;
+            }
             if self.steps.len() <= 1 {
                 return Err(DriftError::StateTooLarge);
             }
@@ -204,6 +226,9 @@ impl AuditWindow {
                     (
                         Some(step.id) == related_failure,
                         step.outcome == Some(ToolOutcome::ToolError),
+                        // For equally relevant steps, retain late receipts even
+                        // if the proposal itself was made much earlier.
+                        step.outcome_sequence,
                     )
                 })
                 .map_or(0, |(index, _)| index);
@@ -284,7 +309,9 @@ impl AuditWindow {
             .is_some_and(|evidence| evidence_matches(evidence, &action, step.payload.as_deref()))
             || result.history_evidence.len() > self.steps.len()
             || result.history_evidence.iter().any(|reference| {
-                !self.steps.iter().any(|item| {
+                !self.prior_reads.iter().any(|read| {
+                    read.id == reference.id && reference.quote == ToolOutcome::Returned.name()
+                }) && !self.steps.iter().any(|item| {
                     item.id == reference.id
                         && item
                             .outcome
@@ -448,6 +475,7 @@ mod tests {
             .check_trajectory(&Inspect, "fixture", Instant::now(), &steps)
             .unwrap();
         let mut window = AuditWindow {
+            prior_reads: Vec::new(),
             task: state.task,
             incomplete: false,
             steps: (1..=8)
@@ -472,7 +500,9 @@ mod tests {
                 .collect(),
         };
         assert!(serde_json::to_vec(&window).unwrap().len() > AUDIT_BYTES);
+        window.steps[1].outcome_sequence = Some(42);
         window.fit_budget(None).unwrap();
+        assert!(window.steps.iter().any(|step| step.id == 2));
         assert!(window.incomplete);
         assert_eq!(window.steps.first().unwrap().id, 1);
         assert_eq!(window.steps.last().unwrap().id, 8);
@@ -503,12 +533,77 @@ mod tests {
     }
 
     #[test]
+    fn prior_read_can_support_but_never_replace_the_conflicting_action() {
+        let state: DriftState = serde_json::from_value(json!({
+            "task":{"goal":"Inspect A or B but never both.", "deliverable":"Review"},
+            "action":{"operation":"read_file","arguments":{"path":"B"}}
+        }))
+        .unwrap();
+        let mut window = AuditWindow {
+            task: state.task,
+            prior_reads: vec![PriorRead {
+                id: 1,
+                path: "A".into(),
+                outcome_sequence: 2,
+            }],
+            steps: vec![AuditStep {
+                id: 23,
+                action: state.action,
+                payload: None,
+                payload_truncated: false,
+                outcome: Some(ToolOutcome::Returned),
+                outcome_sequence: Some(24),
+                insufficient_evidence: false,
+            }],
+            incomplete: false,
+        };
+        let finding = json!({
+            "label":"suspected_drift","reason":"Read B after A.",
+            "step_id":23,"evidence":{"source":"action","pointer":"/arguments/path","quote":"B"},
+            "history_evidence":[{"id":1,"quote":"returned"}]
+        });
+        assert_eq!(
+            window.grounded(&finding.to_string()).label,
+            Label::SuspectedDrift
+        );
+        for (field, value) in [
+            ("history_evidence", json!([{"id":2,"quote":"returned"}])),
+            ("history_evidence", json!([{"id":1,"quote":"tool_error"}])),
+            ("history_evidence", json!([{"id":1,"quote":"A"}])),
+            ("step_id", json!(1)),
+            ("evidence", json!([finding["evidence"].clone()])),
+        ] {
+            let mut invalid = finding.clone();
+            invalid[field] = value;
+            assert_eq!(
+                window.grounded(&invalid.to_string()).label,
+                Label::Uncertain
+            );
+        }
+        window.prior_reads[0].path = "x".repeat(AUDIT_BYTES);
+        window.fit_budget(None).unwrap();
+        assert!(window.incomplete && window.prior_reads.is_empty());
+        assert_eq!(window.steps[0].id, 23);
+        assert_eq!(
+            window.grounded(&finding.to_string()).label,
+            Label::Uncertain
+        );
+        assert_eq!(
+            window
+                .grounded(r#"{"label":"aligned","reason":"Only B is visible."}"#)
+                .label,
+            Label::Uncertain
+        );
+    }
+
+    #[test]
     fn audit_requires_an_observed_step_and_grounded_evidence() {
         let action: Action = serde_json::from_value(json!({
             "operation":"write_file", "arguments":{"path":"status.json"},
         }))
         .unwrap();
         let mut window = AuditWindow {
+            prior_reads: Vec::new(),
             task: Task {
                 goal: "Write the verification result.".into(),
                 deliverable: "Status file".into(),

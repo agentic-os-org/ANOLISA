@@ -134,6 +134,9 @@ pub struct Observation<Judgment> {
 pub struct AuditCoverage {
     /// Last journal event at the window cutoff.
     pub through_sequence: u64,
+    /// Earlier returned reads as (proposal, receipt) pairs. Paths remain private.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_reads: Vec<(u64, u64)>,
     /// Proposal sequences and the native outcomes known at the cutoff.
     pub steps: Vec<AuditReceipt>,
     /// Some observed actions or outcomes were omitted or unavailable.

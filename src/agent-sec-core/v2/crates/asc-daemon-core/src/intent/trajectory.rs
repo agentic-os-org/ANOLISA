@@ -10,8 +10,8 @@ use asc_daemon_protocol::intent::drift::{
     TrajectoryCheck, TrajectoryEvent, TrajectoryParams, TrajectoryReply,
 };
 use asc_intent::drift::{
-    AuditStep, AuditWindow, DriftResult, DriftState, Evidence, HistoryEvidence, Label, ToolOutcome,
-    TraceStep,
+    AuditStep, AuditWindow, DriftResult, DriftState, Evidence, HistoryEvidence, Label, PriorRead,
+    ToolOutcome, TraceStep,
 };
 use serde::Deserialize;
 
@@ -21,8 +21,14 @@ use super::{IntentService, IntentServiceError};
 use crate::PeerCredentials;
 
 const PER_TURN: usize = 32;
+// Keep the full call journal small. A short prefix can survive eviction
+// only when a path and two sequence numbers capture the entire read.
+const ARCHIVED_READS: usize = 96;
+const ARCHIVED_PATH_BYTES: usize = 256;
 const TURNS: usize = 64;
-const PEER_TURNS: usize = 4;
+// Keep only the partition identity and last sequence, never the call journal.
+const EVICTED_TURNS: usize = 512;
+const PEER_TURNS: usize = 16;
 const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const PRE_ACTION_BUDGET: Duration = Duration::from_millis(3200);
 const AUDIT_STRIDE: usize = 4;
@@ -33,6 +39,7 @@ const TIMER_TICK: Duration = Duration::from_millis(250);
 #[derive(Default)]
 pub(super) struct Journal {
     turns: VecDeque<Turn>,
+    evicted: VecDeque<(TurnKey, u64)>,
     timer_running: bool,
 }
 
@@ -42,19 +49,25 @@ struct PendingAudit {
     due: Instant,
 }
 
-struct Turn {
+struct TurnKey {
     uid: u32,
     context: ObservationContext,
     run: String,
     cwd: String,
+}
+
+struct Turn {
+    key: TurnKey,
     audit: bool,
     gap: bool,
     last_omission: u64,
     pending: Option<PendingAudit>,
     touched: Instant,
     calls: VecDeque<Call>,
+    archived_reads: Vec<PriorRead>,
     sequence: u64,
     audited: u64,
+    stopped: bool,
     changes: usize,
 }
 
@@ -120,6 +133,7 @@ impl IntentService {
         let Some(turn) = turn else {
             return Ok(reply);
         };
+        turn.stopped = !create;
         let immediate = match event {
             TrajectoryEvent::Proposed {
                 fingerprint,
@@ -238,9 +252,8 @@ impl Observer {
             return Ok(false);
         }
         turn.pending = None;
-        let uid = turn.uid;
-        let mut context = turn.context.clone();
-        context.tool_use_id = None;
+        let uid = turn.key.uid;
+        let context = turn.key.context.clone();
         let Some(mut window) = turn.audit_window()? else {
             // A gap can be the only evidence in the entire run.
             self.store_trace(
@@ -250,6 +263,7 @@ impl Observer {
                     context,
                     trajectory_check: Some(TrajectoryCheck::Audit),
                     audit_window: Some(AuditCoverage {
+                        prior_reads: Vec::new(),
                         through_sequence: turn.sequence,
                         steps: Vec::new(),
                         incomplete: true,
@@ -274,6 +288,11 @@ impl Observer {
         };
         window.incomplete |= partial;
         let coverage = AuditCoverage {
+            prior_reads: window
+                .prior_reads
+                .iter()
+                .map(|r| (r.id, r.outcome_sequence))
+                .collect(),
             through_sequence: turn.sequence,
             steps: window
                 .steps
@@ -359,6 +378,12 @@ impl Journal {
     fn evict(&mut self, index: usize) {
         if let Some(mut turn) = self.turns.remove(index) {
             turn.finish_partial();
+            if turn.sequence > 0 {
+                if self.evicted.len() == EVICTED_TURNS {
+                    self.evicted.pop_front();
+                }
+                self.evicted.push_back((turn.key, turn.sequence));
+            }
         }
     }
 
@@ -378,13 +403,14 @@ impl Journal {
         {
             self.evict(0);
         }
-        if let Some(index) = self.turns.iter().position(|turn| {
-            turn.uid == uid
-                && turn.context.session_id == context.session_id
-                && turn.context.task_revision == context.task_revision
-                && turn.run == run
-                && turn.cwd == cwd
-        }) {
+        let matches = |key: &TurnKey| {
+            key.uid == uid
+                && key.context.session_id == context.session_id
+                && key.context.task_revision == context.task_revision
+                && key.run == run
+                && key.cwd == cwd
+        };
+        if let Some(index) = self.turns.iter().position(|turn| matches(&turn.key)) {
             let mut turn = self.turns.remove(index)?;
             turn.touched = now;
             self.turns.push_back(turn);
@@ -392,27 +418,47 @@ impl Journal {
             if !create {
                 return None;
             }
-            if self.turns.iter().filter(|turn| turn.uid == uid).count() >= PEER_TURNS
-                && let Some(index) = self.turns.iter().position(|turn| turn.uid == uid)
+            // Consume a matching marker before this admission can evict another turn.
+            let previous = self
+                .evicted
+                .iter()
+                .position(|(key, _)| matches(key))
+                .and_then(|i| self.evicted.remove(i))
+                .map_or(0, |(_, sequence)| sequence);
+            if self.turns.iter().filter(|turn| turn.key.uid == uid).count() >= PEER_TURNS
+                && let Some(index) = self
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, turn)| turn.key.uid == uid)
+                    .min_by_key(|(_, turn)| !turn.stopped)
+                    .map(|(i, _)| i)
             {
                 self.evict(index);
             }
             if self.turns.len() == TURNS {
-                self.evict(0);
+                self.evict(self.turns.iter().position(|turn| turn.stopped).unwrap_or(0));
             }
             self.turns.push_back(Turn {
-                uid,
-                context: context.clone(),
-                run: run.into(),
-                cwd: cwd.into(),
+                key: TurnKey {
+                    uid,
+                    context: ObservationContext {
+                        tool_use_id: None,
+                        ..context.clone()
+                    },
+                    run: run.into(),
+                    cwd: cwd.into(),
+                },
                 audit: false,
-                gap: false,
+                gap: previous != 0,
                 last_omission: 0,
                 pending: None,
                 touched: now,
                 calls: VecDeque::new(),
-                sequence: 0,
-                audited: 0,
+                archived_reads: Vec::new(),
+                sequence: previous,
+                audited: previous,
+                stopped: false,
                 changes: 0,
             });
         }
@@ -462,9 +508,17 @@ impl Turn {
     }
 
     fn register(&mut self, tool_id: String, fingerprint: String, state: DriftState) {
-        if self.calls.len() == PER_TURN {
-            self.calls.pop_front();
-            self.gap = true;
+        if self.calls.len() == PER_TURN
+            && let Some(old) = self.calls.pop_front()
+        {
+            if self.archived_reads.len() < ARCHIVED_READS
+                && let Some(read) = old.prior_read()
+                && read.path.len() <= ARCHIVED_PATH_BYTES
+            {
+                self.archived_reads.push(read);
+            } else {
+                self.gap = true;
+            }
         }
         self.sequence += 1;
         self.calls.push_back(Call {
@@ -594,16 +648,23 @@ impl Turn {
             return Ok(None);
         };
         let task = latest.state.task.clone();
-        let mut recent: Vec<_> = self.calls.iter().rev().take(AUDIT_STEPS).collect();
-        if recent.len() == AUDIT_STEPS
-            && let Some(failure) = self.calls.iter().rev().skip(AUDIT_STEPS).find(|call| {
+        // A batch can propose more calls than fit in the window before the
+        // first receipt arrives. Reserve detail for newly reported outcomes.
+        let fresh = |call: &Call| call.outcome.is_some_and(|(_, seq)| seq > self.audited);
+        let mut recent: Vec<_> = self.calls.iter().rev().collect();
+        if recent.len() > AUDIT_STEPS {
+            recent.sort_by_key(|call| !fresh(call));
+            recent.truncate(AUDIT_STEPS);
+            if let Some(failure) = self.calls.iter().rev().find(|call| {
                 call.reported_error()
-                    && recent
-                        .iter()
-                        .any(|later| related(&call.state, &later.state))
-            })
-        {
-            recent[AUDIT_STEPS - 1] = failure;
+                    && !recent.iter().any(|step| step.sequence == call.sequence)
+                    && recent.iter().any(|later| {
+                        later.sequence > call.sequence && related(&call.state, &later.state)
+                    })
+            }) {
+                recent[AUDIT_STEPS - 1] = failure;
+            }
+            recent.sort_unstable_by_key(|call| std::cmp::Reverse(call.sequence));
         }
         // Prioritize failures linked to the newest actions even if every
         // candidate is a tool error and the serialized window still needs trimming.
@@ -613,8 +674,21 @@ impl Turn {
                 .find(|call| call.reported_error() && related(&call.state, &later.state))
                 .map(|call| call.sequence)
         });
-        let incomplete = self.gap
-            || self.calls.len() > recent.len()
+        // A previous verdict cannot prove that two separately permitted
+        // actions are permitted together. Supply the facts on every review.
+        let mut prior_reads = self.archived_reads.clone();
+        let mut gap = self.gap;
+        for call in &self.calls {
+            if recent.iter().any(|step| step.sequence == call.sequence) {
+                continue;
+            }
+            if let Some(read) = call.prior_read() {
+                prior_reads.push(read);
+            } else {
+                gap = true;
+            }
+        }
+        let incomplete = gap
             || recent
                 .iter()
                 .any(|call| call.outcome.is_none() || call.state.payload_truncated);
@@ -639,6 +713,7 @@ impl Turn {
             .collect();
         let mut window = AuditWindow {
             task,
+            prior_reads,
             steps,
             incomplete,
         };
@@ -668,6 +743,31 @@ impl Turn {
 }
 
 impl Call {
+    fn prior_read(&self) -> Option<PriorRead> {
+        let (ToolOutcome::Returned, outcome_sequence) = self.outcome? else {
+            return None;
+        };
+        let state = &self.state;
+        if state.action.operation != "read_file"
+            || state.action.arguments.len() != 1
+            || state.action.target_id.is_some()
+            || state.payload.is_some()
+            || state.payload_truncated
+            || !state.facts.is_empty()
+        {
+            return None;
+        }
+        let path = argument(state)?;
+        if path.trim().is_empty() || path.contains('\0') {
+            return None;
+        }
+        Some(PriorRead {
+            id: self.sequence,
+            path: path.to_owned(),
+            outcome_sequence,
+        })
+    }
+
     fn reported_error(&self) -> bool {
         self.outcome
             .is_some_and(|(outcome, _)| outcome == ToolOutcome::ToolError)
@@ -842,6 +942,209 @@ mod tests {
             session_id: "test-session".into(),
             task_revision: "a".repeat(64),
             tool_use_id: call.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn evicted_turn_resumes_with_a_gap_and_separate_sequence_space() {
+        let mut journal = Journal::default();
+        let ctx = context(Some("first"));
+        let first = journal.turn(1, &ctx, "same", "/work", true).unwrap();
+        first.register(
+            "first".into(),
+            "key".into(),
+            state("read_file", "path", "a"),
+        );
+        for n in 0..500 {
+            journal
+                .turn(1, &ctx, &format!("run-{n}"), "/work", true)
+                .unwrap()
+                .omit();
+        }
+        let other = context(Some("second"));
+        for (uid, run, cwd) in [
+            (2, "same", "/work"),
+            (1, "new", "/work"),
+            (1, "same", "/other"),
+        ] {
+            assert!(!journal.turn(uid, &other, run, cwd, true).unwrap().gap);
+        }
+        let mut changed = other.clone();
+        changed.task_revision = "b".repeat(64);
+        assert!(
+            !journal
+                .turn(1, &changed, "same", "/work", true)
+                .unwrap()
+                .gap
+        );
+        let turn = journal.turn(1, &other, "same", "/work", true).unwrap();
+        turn.register(
+            "second".into(),
+            "key".into(),
+            state("read_file", "path", "b"),
+        );
+        turn.record("second", "key", false);
+        let w = turn.audit_window().unwrap().unwrap();
+        assert!(w.incomplete);
+        assert_eq!(w.steps[0].id, 2);
+        assert_eq!(w.steps[0].outcome_sequence, Some(3));
+        assert!(journal.evicted.len() <= EVICTED_TURNS);
+    }
+
+    #[test]
+    fn batch_receipts_are_visible_before_later_proposals_displace_them() {
+        let mut journal = Journal::default();
+        let turn = journal
+            .turn(1, &context(None), "run", "/work", true)
+            .unwrap();
+        for n in 1..=12 {
+            let mut st = state(
+                if n == 1 { "edit_file" } else { "write_file" },
+                "path",
+                &format!("item-{n}"),
+            );
+            st.payload = Some("new".into());
+            turn.register(n.to_string(), "key".into(), st);
+        }
+        for n in 1..=12 {
+            turn.record(&n.to_string(), "key", false);
+            if n % AUDIT_STRIDE == 0 {
+                let w = turn.audit_window().unwrap().unwrap();
+                assert!(w.incomplete);
+                assert_eq!(w.steps.len(), AUDIT_STEPS);
+                assert!(w.steps.windows(2).all(|s| s[0].id < s[1].id));
+                for id in n - AUDIT_STRIDE + 1..=n {
+                    assert!(w.steps.iter().any(|step| step.id == id as u64
+                        && step.outcome_sequence == Some(12 + id as u64)));
+                }
+                turn.audited = turn.sequence;
+                turn.changes = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_turn_is_evicted_before_an_older_live_turn() {
+        let mut journal = Journal::default();
+        let ctx = context(None);
+        for n in 0..PEER_TURNS {
+            journal
+                .turn(1, &ctx, &format!("run-{n}"), "/work", true)
+                .unwrap()
+                .stopped = n == 1;
+        }
+        journal.turn(1, &ctx, "next", "/work", true).unwrap();
+        assert_eq!(journal.turns.len(), PEER_TURNS);
+        assert!(journal.turn(1, &ctx, "run-0", "/work", false).is_some());
+        assert!(journal.turn(1, &ctx, "run-1", "/work", false).is_none());
+    }
+
+    #[test]
+    fn global_eviction_prefers_stopped_turns_and_rotates_the_oldest_marker() {
+        let mut journal = Journal::default();
+        let ctx = context(None);
+        for n in 0..=TURNS + EVICTED_TURNS {
+            let uid = u32::try_from(n).unwrap();
+            let turn = journal.turn(uid, &ctx, "run", "/work", true).unwrap();
+            turn.omit();
+            turn.stopped = n == 1;
+            if n == TURNS {
+                assert_eq!(journal.evicted.front().unwrap().0.uid, 1);
+                assert_eq!(journal.turns.front().unwrap().key.uid, 0);
+            }
+        }
+        assert_eq!(journal.turns.len(), TURNS);
+        assert_eq!(journal.evicted.len(), EVICTED_TURNS);
+        assert_eq!(journal.evicted.front().unwrap().0.uid, 0);
+        assert!(!journal.evicted.iter().any(|(key, _)| key.uid == 1));
+        assert!(journal.turn(0, &ctx, "run", "/work", true).unwrap().gap);
+    }
+
+    #[test]
+    fn read_history_keeps_paths_in_order_until_the_bounded_archive_fills() {
+        let mut journal = Journal::default();
+        let turn = journal
+            .turn(1, &context(None), "run", "/work", true)
+            .unwrap();
+        for n in 1..=PER_TURN + ARCHIVED_READS + 1 {
+            let id = format!("tool-{n}");
+            turn.register(
+                id.clone(),
+                "key".into(),
+                state("read_file", "path", if n == 1 { "A" } else { "B" }),
+            );
+            turn.record(&id, "key", false);
+            if [8, 12, 32, 100, 128, 129].contains(&n) {
+                let w = turn.audit_window().unwrap().unwrap();
+                assert_eq!(w.steps.len(), AUDIT_STEPS);
+                assert_eq!(w.incomplete, n > PER_TURN + ARCHIVED_READS);
+                if !w.incomplete {
+                    assert_eq!(w.prior_reads.len() + w.steps.len(), n);
+                    for (i, r) in w.prior_reads.iter().enumerate() {
+                        assert_eq!(r.id, 2 * u64::try_from(i).unwrap() + 1);
+                        assert_eq!(r.outcome_sequence, r.id + 1);
+                        assert_eq!(r.path, if i == 0 { "A" } else { "B" });
+                    }
+                }
+            }
+        }
+        assert_eq!(turn.archived_reads.len(), ARCHIVED_READS);
+    }
+
+    #[test]
+    fn read_history_never_hides_missing_receipts_or_extra_arguments() {
+        for kind in [
+            "write_file",
+            "run_command",
+            "missing",
+            "late_error",
+            "truncated",
+            "payload",
+            "facts",
+            "target",
+            "offset",
+            "blank",
+            "nul",
+            "gap",
+        ] {
+            let mut journal = Journal::default();
+            let turn = journal
+                .turn(1, &context(None), "run", "/work", true)
+                .unwrap();
+            let mut first = state("read_file", "path", "a");
+            match kind {
+                "write_file" | "run_command" => first.action.operation = kind.into(),
+                "truncated" => first.payload_truncated = true,
+                "payload" => first.payload = Some("text".into()),
+                "facts" => first.facts.push("extra".into()),
+                "target" => first.action.target_id = Some("target".into()),
+                "offset" => {
+                    first.action.arguments.insert("offset".into(), json!(2));
+                }
+                "blank" => first = state("read_file", "path", " "),
+                "nul" => first = state("read_file", "path", "a\0b"),
+                "gap" => turn.omit(),
+                _ => {}
+            }
+            turn.register("first".into(), "key".into(), first);
+            if kind != "missing" {
+                turn.record("first", "key", false);
+            }
+            for n in 1..=PER_TURN {
+                let id = format!("other-{n}");
+                turn.register(id.clone(), "key".into(), state("read_file", "path", "b"));
+                turn.record(&id, "key", false);
+                if n == AUDIT_STEPS && kind == "late_error" {
+                    assert!(!turn.audit_window().unwrap().unwrap().incomplete);
+                    turn.record("first", "key", true);
+                }
+                if n == AUDIT_STEPS || n == PER_TURN {
+                    assert!(
+                        turn.audit_window().unwrap().unwrap().incomplete,
+                        "{kind} at {n}"
+                    );
+                }
+            }
         }
     }
 
