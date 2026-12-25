@@ -67,11 +67,44 @@ install_packages() {
     fi
 }
 
+# Parse an exact uppercase key from an os-release file using last-assignment
+# precedence, stripping optional outer single/double quotes and rejecting empty
+# or whitespace-only values.
+read_os_release_field() {
+    local file="${1:-}" key="${2:-}" line trimmed value="" found=0
+    [ -n "$file" ] && [ -n "$key" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        case "$trimmed" in
+            ""|\#*) continue ;;
+            "${key}="*)
+                value="${trimmed#"${key}="}"
+                value="${value%"${value##*[![:space:]]}"}"
+                if [ "${#value}" -ge 2 ]; then
+                    case "$value" in
+                        \"*\") value="${value#\"}"; value="${value%\"}" ;;
+                        \'*\') value="${value#\'}"; value="${value%\'}" ;;
+                    esac
+                fi
+                found=1
+                ;;
+        esac
+    done < "$file"
+    [ "$found" -eq 1 ] || return 1
+    case "${value//[[:space:]]/}" in
+        "") return 1 ;;
+    esac
+    printf '%s\n' "$value"
+}
+
 # Only os-release identity fields decide the host OS; comments or metadata
-# fields such as VERSION or HOME_URL must not misclassify non-Alinux hosts.
+# fields such as VERSION or HOME_URL must not misclassify non-Alinux hosts,
+# and later assignments to the same identity key override earlier ones.
 is_alinux_os_release() {
-    local file="$1" line trimmed key
-    [ -f "$file" ] && [ -r "$file" ] || return 1
+    local file="${1:-}" line trimmed key value
+    local id="" id_like="" name="" pretty_name="" variant="" variant_id="" cpe_name=""
+    [ -n "$file" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$'\r'}"
         trimmed="${line#"${line%%[![:space:]]*}"}"
@@ -80,15 +113,32 @@ is_alinux_os_release() {
         esac
         key="${trimmed%%=*}"
         [ "$key" != "$trimmed" ] || continue
+        value="${trimmed#*=}"
         case "$key" in
-            ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME) ;;
-            *) continue ;;
-        esac
-        case "${trimmed#*=}" in
-            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
+            ID) id="$value" ;;
+            ID_LIKE) id_like="$value" ;;
+            NAME) name="$value" ;;
+            PRETTY_NAME) pretty_name="$value" ;;
+            VARIANT) variant="$value" ;;
+            VARIANT_ID) variant_id="$value" ;;
+            CPE_NAME) cpe_name="$value" ;;
         esac
     done < "$file"
+    for value in "$id" "$id_like" "$name" "$pretty_name" "$variant" "$variant_id" "$cpe_name"; do
+        case "$value" in
+            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
+        esac
+    done
     return 1
+}
+
+# Resolve the display name for an Alinux host from os-release:
+# PRETTY_NAME -> NAME -> Alinux4.
+read_alinux_os_name() {
+    local file="${1:-}"
+    read_os_release_field "$file" "PRETTY_NAME" \
+        || read_os_release_field "$file" "NAME" \
+        || printf '%s\n' "Alinux4"
 }
 
 # Accept only a single path-safe release token for package names and

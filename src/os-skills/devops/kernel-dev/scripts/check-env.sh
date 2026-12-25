@@ -19,6 +19,8 @@ RED='\033[0;31m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+OS_RELEASE_FILE="/etc/os-release"
+
 echo "========================================"
 echo "  Kernel Development Environment Check"
 echo "========================================"
@@ -57,10 +59,9 @@ set_package_lists
 echo "Operating System:"
 if [ "$PKG_MGR" = apt-get ]; then
     echo "  Debian package system"
-elif is_alinux_os_release /etc/os-release; then
-    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
-    OS_NAME="${OS_NAME:-Alinux4}"
-    echo -e "  ${GREEN}✓${NC} $OS_NAME"
+elif is_alinux_os_release "$OS_RELEASE_FILE"; then
+    OS_NAME=$(read_alinux_os_name "$OS_RELEASE_FILE")
+    printf '  %b %s\n' "${GREEN}✓${NC}" "$OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system (may still work)"
 fi
