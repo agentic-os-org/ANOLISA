@@ -2043,18 +2043,157 @@ pub async fn sweep_zombie_subvolumes(
 /// tokio setting the pipe fd to O_NONBLOCK, which causes `btrfs receive --dump`
 /// to fail with EAGAIN ("Resource temporarily unavailable").
 pub async fn diff_between_snapshots(snap_from: &Path, snap_to: &Path) -> Result<Vec<DiffEntry>> {
+    let cancel = DiffCancellation::new();
+    let _guard = cancel.guard();
+    diff_between_snapshots_with_cancel(snap_from, snap_to, &cancel).await
+}
+
+#[derive(Clone)]
+struct DiffCancellation {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    // Only the sender PID is registered. Command::output reaps the receiver
+    // internally, so the receiver slot stays zero. Cancellation takes this
+    // lock around waitid(WNOWAIT) + kill, and the coordinator clears the sender
+    // under the lock before reaping it. A PID can therefore never be signaled
+    // after it has been reaped and recycled.
+    pids: Arc<std::sync::Mutex<DiffPids>>,
+}
+
+#[derive(Default)]
+struct DiffPids {
+    sender: libc::pid_t,
+    receiver: libc::pid_t,
+}
+
+impl DiffCancellation {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pids: Arc::new(std::sync::Mutex::new(DiffPids::default())),
+        }
+    }
+
+    /// Register the sender while holding the cancellation lock. Cancellation
+    /// either observes this unreaped PID and kills it, or has already set the
+    /// flag; the latter is reported so the receiver is never started.
+    fn record_pids(&self, sender: u32, receiver: u32) -> bool {
+        let mut pids = self.pids.lock().unwrap_or_else(|err| err.into_inner());
+        pids.sender = sender as libc::pid_t;
+        pids.receiver = receiver as libc::pid_t;
+        !self.is_cancelled()
+    }
+
+    /// Forget a child immediately before the coordinator reaps it. Cancellation
+    /// takes the same lock around waitid(WNOWAIT) + kill, so a PID is either
+    /// still registered and unreaped, or already cleared and never signaled.
+    fn take_pid(&self, sender: bool) -> libc::pid_t {
+        let mut pids = self.pids.lock().unwrap_or_else(|err| err.into_inner());
+        let slot = if sender {
+            &mut pids.sender
+        } else {
+            &mut pids.receiver
+        };
+        let pid = *slot;
+        *slot = 0;
+        pid
+    }
+
+    fn kill_child(&self, sender: bool) {
+        let pids = self.pids.lock().unwrap_or_else(|err| err.into_inner());
+        kill_unreaped_child(if sender { pids.sender } else { pids.receiver });
+    }
+
+    fn terminate(&self, sender: bool, child: &mut std::process::Child) {
+        self.kill_child(sender);
+        let mut pids = self.pids.lock().unwrap_or_else(|err| err.into_inner());
+        if sender {
+            pids.sender = 0;
+        } else {
+            pids.receiver = 0;
+        }
+        drop(pids);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn cancel(&self) {
+        if self
+            .cancelled
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let pids = self.pids.lock().unwrap_or_else(|err| err.into_inner());
+        kill_unreaped_child(pids.sender);
+        kill_unreaped_child(pids.receiver);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn guard(&self) -> DiffCancellationGuard {
+        DiffCancellationGuard(self.clone())
+    }
+}
+
+/// Send SIGKILL only while holding the PID-registration lock and only to an
+/// unreaped child. waitid(WNOWAIT) fails with ECHILD after the child is reaped.
+fn kill_unreaped_child(pid: libc::pid_t) {
+    if pid <= 0 {
+        return;
+    }
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+}
+
+struct DiffCancellationGuard(DiffCancellation);
+
+impl Drop for DiffCancellationGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn diff_between_snapshots_with_cancel(
+    snap_from: &Path,
+    snap_to: &Path,
+    cancel: &DiffCancellation,
+) -> Result<Vec<DiffEntry>> {
     info!(
         "computing diff between {} and {}",
         snap_from.display(),
         snap_to.display()
     );
-
+    if cancel.is_cancelled() {
+        bail!("snapshot diff cancelled");
+    }
     let snap_from = snap_from.to_path_buf();
     let snap_to = snap_to.to_path_buf();
-
-    tokio::task::spawn_blocking(move || diff_between_snapshots_blocking(&snap_from, &snap_to))
-        .await
-        .context("diff task panicked")?
+    let cancel = cancel.clone();
+    crate::pending_writes::spawn_blocking(move || {
+        diff_between_snapshots_blocking(&snap_from, &snap_to, &cancel)
+    })
+    .await
+    .context("diff task panicked")?
 }
 
 /// Name of the daemon-owned directory under the backend data root that
@@ -2067,6 +2206,30 @@ pub async fn diff_between_snapshots(snap_from: &Path, snap_to: &Path) -> Result<
 /// formal, even pinned, snapshots named `.diff-tmp-*`, so a name prefix
 /// proves nothing about ownership.
 pub(crate) const DIFF_TMP_DIR_NAME: &str = ".diff-tmp";
+
+// A cancelled live-diff caller releases the workspace mutation lock before its
+// cleanup finishes. Keep a second, directory-scoped lease until cleanup is done;
+// retries and recovery take the same lease before sweeping or creating entries.
+static DIFF_TMP_LEASES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub(crate) async fn lock_diff_tmp_dir(tmp_dir: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let lease = {
+        let mut leases = DIFF_TMP_LEASES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        leases
+            .entry(tmp_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lease.lock_owned().await
+}
+
+pub(crate) fn workspace_diff_tmp_dir(backend_root: &Path, ws_id: &str) -> PathBuf {
+    backend_root.join(DIFF_TMP_DIR_NAME).join(ws_id)
+}
 
 /// Reject snapshot ids that are not a single, safe path component.
 ///
@@ -2109,6 +2272,32 @@ pub(crate) fn ensure_snapshot_id_is_single_component(snapshot_id: &str) -> Resul
 /// on that workspace's next diff and on every bootstrap, so a failed cleanup
 /// is retried instead of being treated as done.
 pub(crate) async fn sweep_diff_tmp_dir(tmp_dir: &Path, fs_root: &Path) -> Vec<String> {
+    let _lease = lock_diff_tmp_dir(tmp_dir).await;
+    sweep_diff_tmp_dir_locked(tmp_dir, fs_root).await
+}
+
+/// Remove a workspace's temp directory after recovery has held its lease for
+/// the whole teardown. Uses the locked sweep to avoid waiting on ourselves.
+pub(crate) async fn remove_workspace_diff_tmp_dir(
+    tmp_dir: &Path,
+    fs_root: &Path,
+) -> Vec<String> {
+    let mut leftovers = sweep_diff_tmp_dir_locked(tmp_dir, fs_root).await;
+    match tokio::fs::remove_dir(tmp_dir).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(
+                "failed to remove internal diff temp dir {:?}: {}",
+                tmp_dir, error
+            );
+            leftovers.push(tmp_dir.display().to_string());
+        }
+    }
+    leftovers
+}
+
+async fn sweep_diff_tmp_dir_locked(tmp_dir: &Path, fs_root: &Path) -> Vec<String> {
     // Leftover paths the caller must be told about: entries whose
     // space-aware delete failed, non-directory entries the sweep refuses
     // to touch, and the directory itself when it cannot even be scanned.
@@ -2323,57 +2512,76 @@ pub async fn diff_against_live(
     tmp_dir: &Path,
     fs_root: &Path,
 ) -> Result<Vec<DiffEntry>> {
-    use std::hash::{BuildHasher, Hasher, RandomState};
+    let cancel = DiffCancellation::new();
+    let _guard = cancel.guard();
+    let snap_from = snap_from.to_path_buf();
+    let live_subvol = live_subvol.to_path_buf();
+    let tmp_dir = tmp_dir.to_path_buf();
+    let fs_root = fs_root.to_path_buf();
 
-    // Sweep leftovers from an interrupted prior diff BEFORE creating the new
-    // one. Both daemon diff entry points hold the workspace mutation lock
-    // across this call, so nothing else can own a live entry here; entries
-    // whose space-aware delete fails warn and stay for the next sweep
-    // instead of being treated as cleaned.
-    sweep_diff_tmp_dir(tmp_dir, fs_root).await;
+    // The lease lives in the cleanup task, not the caller's future. If the
+    // caller is cancelled, retries and recovery wait here until cleanup ends.
+    let lease = lock_diff_tmp_dir(&tmp_dir).await;
+    crate::pending_writes::spawn(async move {
+        let _lease = lease;
+        if cancel.is_cancelled() {
+            bail!("snapshot diff cancelled");
+        }
+        sweep_diff_tmp_dir_locked(&tmp_dir, &fs_root).await;
+        if cancel.is_cancelled() {
+            bail!("snapshot diff cancelled");
+        }
+        ensure_create_allowed(&fs_root).await?;
+        if cancel.is_cancelled() {
+            bail!("snapshot diff cancelled");
+        }
+        tokio::fs::create_dir_all(&tmp_dir).await.with_context(|| {
+            format!(
+                "failed to create internal diff temp directory {}",
+                tmp_dir.display()
+            )
+        })?;
+        if cancel.is_cancelled() {
+            bail!("snapshot diff cancelled");
+        }
 
-    // The temp snapshot is a subvolume creation too (#7234).
-    ensure_create_allowed(fs_root).await?;
+        use std::hash::{BuildHasher, Hasher, RandomState};
+        let h = RandomState::new().build_hasher().finish();
+        let tmp_snap = tmp_dir.join(format!("{:06x}", h & 0xFFFFFF));
+        if let Err(e) = create_snapshot(&live_subvol, &tmp_snap, true).await {
+            let _ = delete_subvolume_space_aware(&tmp_snap, &fs_root).await;
+            let _ = tokio::fs::remove_dir(&tmp_dir).await;
+            return Err(e)
+                .context("failed to create temporary snapshot of live workspace for diff");
+        }
 
-    tokio::fs::create_dir_all(tmp_dir).await.with_context(|| {
-        format!(
-            "failed to create internal diff temp directory {}",
-            tmp_dir.display()
-        )
-    })?;
-
-    let h = RandomState::new().build_hasher().finish();
-    let tmp_snap = tmp_dir.join(format!("{:06x}", h & 0xFFFFFF));
-
-    if let Err(e) = create_snapshot(live_subvol, &tmp_snap, true).await {
-        // Best-effort removal of whatever a partially failed create left
-        // behind; the directory itself only disappears when empty.
-        let _ = delete_subvolume_space_aware(&tmp_snap, fs_root).await;
-        let _ = tokio::fs::remove_dir(tmp_dir).await;
-        return Err(e).context("failed to create temporary snapshot of live workspace for diff");
-    }
-
-    let result = diff_between_snapshots(snap_from, &tmp_snap).await;
-
-    // Reassess after the diff because send/receive activity can materially
-    // change free data or metadata space. Cleanup still runs when diff fails.
-    if let Err(e) = delete_subvolume_space_aware(&tmp_snap, fs_root).await {
-        warn!(
-            error = %e,
-            path = %tmp_snap.display(),
-            "failed to remove temp diff snapshot; will retry on the next diff or bootstrap"
-        );
-    }
-    // Remove the per-diff directory when empty; a temp snapshot whose delete
-    // failed above stays put and is retried by the next sweep.
-    let _ = tokio::fs::remove_dir(tmp_dir).await;
-    result
+        let result = diff_between_snapshots_with_cancel(&snap_from, &tmp_snap, &cancel).await;
+        if let Err(e) = delete_subvolume_space_aware(&tmp_snap, &fs_root).await {
+            warn!(
+                error = %e,
+                path = %tmp_snap.display(),
+                "failed to remove temp diff snapshot; will retry on the next diff or bootstrap"
+            );
+        }
+        let _ = tokio::fs::remove_dir(&tmp_dir).await;
+        result
+    })
+    .await
+    .context("diff cleanup task panicked")?
 }
 
 /// Blocking implementation of snapshot diff using `btrfs send | btrfs receive --dump`.
-fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<Vec<DiffEntry>> {
+fn diff_between_snapshots_blocking(
+    snap_from: &Path,
+    snap_to: &Path,
+    cancel: &DiffCancellation,
+) -> Result<Vec<DiffEntry>> {
     use std::process::{Command as StdCommand, Stdio};
 
+    // The future may have been cancelled while this blocking closure was queued.
+    if cancel.is_cancelled() {
+        bail!("snapshot diff cancelled");
+    }
     let sender = StdCommand::new("btrfs")
         .args(["send", "--no-data", "-p"])
         .arg(snap_from)
@@ -2385,7 +2593,7 @@ fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<V
 
     let mut receiver = StdCommand::new("btrfs");
     receiver.args(["receive", "--dump"]);
-    let parsed = run_btrfs_diff_pipeline(sender, receiver)?;
+    let parsed = run_btrfs_diff_pipeline(sender, receiver, cancel)?;
     Ok(drop_unchanged_capability_entries(parsed, |path| {
         capability_xattr_unchanged(snap_from, snap_to, path)
     }))
@@ -2470,21 +2678,19 @@ fn read_capability_xattr(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 fn run_btrfs_diff_pipeline(
     mut sender: std::process::Child,
     mut receiver: std::process::Command,
+    cancel: &DiffCancellation,
 ) -> Result<ParsedDiff> {
     use std::io::Read;
     use std::process::Stdio;
 
     let Some(sender_stdout) = sender.stdout.take() else {
-        terminate_and_reap(&mut sender);
+        cancel.terminate(true, &mut sender);
         bail!("Failed to capture btrfs send stdout");
     };
     let Some(mut sender_stderr) = sender.stderr.take() else {
-        terminate_and_reap(&mut sender);
+        cancel.terminate(true, &mut sender);
         bail!("Failed to capture btrfs send stderr");
     };
-
-    // Drain diagnostics concurrently: a full stderr pipe otherwise prevents
-    // send from closing its stdout, so receive can never reach EOF.
     const MAX_SEND_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
     let diagnostic_reader = std::thread::Builder::new().spawn(move || {
         let mut bytes = Vec::new();
@@ -2498,37 +2704,45 @@ fn run_btrfs_diff_pipeline(
     let diagnostic_reader = match diagnostic_reader {
         Ok(reader) => reader,
         Err(err) => {
-            terminate_and_reap(&mut sender);
+            cancel.terminate(true, &mut sender);
             return Err(err).context("failed to start btrfs send diagnostic reader");
         }
     };
-
-    // std::process::ChildStdout implements Into<Stdio>, keeping the fd in blocking mode
+    // Only the sender PID is registered. Command::output reaps the receiver
+    // internally, so signaling a separately registered receiver PID would race
+    // that reap. Killing the sender closes the receiver's stdin and lets the
+    // standard output path finish both children without extra waitid calls.
+    if !cancel.record_pids(sender.id(), 0) {
+        // Cancellation won the startup window before registration. Do not
+        // spawn the receiver; reap the already-registered sender here.
+        cancel.terminate(true, &mut sender);
+        let _ = diagnostic_reader.join();
+        bail!("snapshot diff cancelled");
+    }
     let receiver_output = receiver
         .stdin(sender_stdout)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
-
     let receiver_output = match receiver_output {
         Ok(output) => output,
         Err(err) => {
-            terminate_and_reap(&mut sender);
+            cancel.terminate(true, &mut sender);
             let _ = diagnostic_reader.join();
             return Err(err).context("failed to run btrfs receive --dump");
         }
     };
 
-    // A failing receiver will no longer consume the stream. Do not wait for
-    // a sender that may still be running or blocked on that stream.
+    // A failing receiver may leave the sender blocked on its stdout pipe.
     if !receiver_output.status.success() {
-        let _ = sender.kill();
+        cancel.kill_child(true);
     }
-
+    // Clear the sender PID under the cancellation lock immediately before the
+    // only coordinator reap. Cancellation can no longer signal a recycled PID.
+    cancel.take_pid(true);
     let sender_status = match sender.wait() {
         Ok(status) => status,
         Err(err) => {
-            terminate_and_reap(&mut sender);
             let _ = diagnostic_reader.join();
             return Err(err).context("failed to wait for btrfs send");
         }
@@ -2537,10 +2751,12 @@ fn run_btrfs_diff_pipeline(
         .join()
         .map_err(|_| anyhow::anyhow!("btrfs send diagnostic reader panicked"))?
         .context("failed to read btrfs send diagnostics")?;
+    if cancel.is_cancelled() {
+        bail!("snapshot diff cancelled");
+    }
     let sender_stderr = String::from_utf8_lossy(&sender_stderr);
     let sender_message = sender_stderr.trim();
     let truncation_note = if truncated { " [truncated]" } else { "" };
-
     if !receiver_output.status.success() {
         let stderr = String::from_utf8_lossy(&receiver_output.stderr);
         error!("btrfs receive --dump failed: {}", stderr);
@@ -2554,7 +2770,6 @@ fn run_btrfs_diff_pipeline(
         }
         bail!("btrfs receive --dump failed: {}", stderr.trim());
     }
-
     if !sender_status.success() {
         error!(
             "btrfs send failed (exit={}): {}",
@@ -2562,13 +2777,7 @@ fn run_btrfs_diff_pipeline(
         );
         bail!("btrfs send failed: {}{}", sender_message, truncation_note);
     }
-
     parse_btrfs_diff_bytes_detailed(&receiver_output.stdout)
-}
-
-fn terminate_and_reap(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -3460,6 +3669,71 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn cancellation_before_sender_registration_skips_receiver_and_reaps_sender() {
+        use std::process::{Command, Stdio};
+
+        let sender = Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start fake sender");
+        let pid = sender.id();
+        let dir = tempfile::tempdir().expect("create temporary directory");
+        let marker = dir.path().join("receiver-started");
+        let mut receiver: std::process::Command = Command::new("/bin/sh");
+        receiver
+            .arg("-c")
+            .arg("echo started > \"$1\"")
+            .arg("sh")
+            .arg(&marker);
+
+        // Model cancellation in the window after spawn() but before the PID
+        // registration: the receiver must never start and the sender must die.
+        let cancel = DiffCancellation::new();
+        cancel.cancel();
+        let error = run_btrfs_diff_pipeline(sender, receiver, &cancel)
+            .expect_err("cancellation must win startup");
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert!(!marker.exists(), "receiver started after cancellation");
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "sender must be reaped before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_diff_is_queued_does_not_spawn_children() {
+        let cancel = DiffCancellation::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).expect("signal blocker start");
+            release_rx.recv().expect("release blocker");
+        });
+        started_rx.recv().expect("wait for blocker start");
+
+        let queued_cancel = cancel.clone();
+        let queued = tokio::spawn(async move {
+            diff_between_snapshots_with_cancel(
+                Path::new("from"),
+                Path::new("to"),
+                &queued_cancel,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        release_tx.send(()).expect("release blocker");
+        blocker.await.expect("blocker must finish");
+        let error = queued
+            .await
+            .expect("diff task must finish")
+            .expect_err("queued cancellation must be observed");
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+    }
+
+    #[test]
     fn diff_pipeline_reaps_sender_when_receiver_cannot_start() {
         use std::process::{Command, Stdio};
 
@@ -3473,8 +3747,8 @@ mod tests {
         let pid = sender.id();
         let dir = tempfile::tempdir().expect("create temporary directory");
         let receiver = Command::new(dir.path().join("missing-receiver"));
-        let error =
-            run_btrfs_diff_pipeline(sender, receiver).expect_err("receiver spawn must fail");
+        let error = run_btrfs_diff_pipeline(sender, receiver, &DiffCancellation::new())
+            .expect_err("receiver spawn must fail");
         assert!(error.to_string().contains("failed to run btrfs receive"));
         assert!(
             !Path::new("/proc").join(pid.to_string()).exists(),

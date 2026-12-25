@@ -288,6 +288,16 @@ impl StorageBackend for BtrfsLoopBackend {
         let tmp_path = self.mount_path.join(format!("{}.rollback-tmp", ws_id));
         let snap_path = self.snapshots_dir.join(ws_id).join(snapshot_id);
 
+        // A cancelled live diff releases the outer workspace mutation lock
+        // before its detached setup/cleanup finishes. Keep the live subvolume
+        // stable until that task has released its directory lease.
+        let _diff_lease =
+            btrfs_common::lock_diff_tmp_dir(&btrfs_common::workspace_diff_tmp_dir(
+                &self.mount_path,
+                ws_id,
+            ))
+            .await;
+
         // Verify ws_path is a real subvolume, not a symlink
         let metadata = tokio::fs::symlink_metadata(&ws_path)
             .await
@@ -342,6 +352,11 @@ impl StorageBackend for BtrfsLoopBackend {
     ) -> anyhow::Result<Vec<String>> {
         let subvol_path = self.mount_path.join(ws_id);
         let snap_base = self.snapshots_dir.join(ws_id);
+        let diff_tmp_dir = btrfs_common::workspace_diff_tmp_dir(&self.mount_path, ws_id);
+
+        // Detached live-diff cleanup can outlive the outer workspace mutation
+        // lock. Serialize recovery's live-subvolume teardown with that work.
+        let _diff_lease = btrfs_common::lock_diff_tmp_dir(&diff_tmp_dir).await;
 
         super::workspace_recovery::restore(ws_id, &subvol_path, Path::new(original_path)).await?;
 
@@ -360,30 +375,12 @@ impl StorageBackend for BtrfsLoopBackend {
             warn!("failed to remove snapshots dir {:?}: {}", snap_base, e);
         }
 
-        // Remove the workspace's internal diff temp directory. Recovery
-        // holds the same workspace mutation lock as diff, so nothing here
-        // can be a live temp snapshot; leftovers sweep first, then the
-        // directory itself goes away — but only when empty: a plain
-        // remove_dir keeps the entries the sweep refused to touch (they
-        // are already reported as leftovers), so the warning never lists
-        // a path this teardown deleted.
-        let diff_tmp_dir = self
-            .mount_path
-            .join(btrfs_common::DIFF_TMP_DIR_NAME)
-            .join(ws_id);
-        let mut temp_leftovers =
-            btrfs_common::sweep_diff_tmp_dir(&diff_tmp_dir, &self.mount_path).await;
-        match tokio::fs::remove_dir(&diff_tmp_dir).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                warn!(
-                    "failed to remove internal diff temp dir {:?}: {}",
-                    diff_tmp_dir, e
-                );
-                temp_leftovers.push(diff_tmp_dir.display().to_string());
-            }
-        }
+        // Recovery holds the directory lease, so sweep without reacquiring it.
+        let temp_leftovers = btrfs_common::remove_workspace_diff_tmp_dir(
+            &diff_tmp_dir,
+            &self.mount_path,
+        )
+        .await;
 
         // The backup can contain files absent from an interrupted migration.
         // Leave it intact; the manager archives it and reports the new location.
@@ -1821,10 +1818,75 @@ mod tests {
     use super::{
         compute_target_size, derive_img_dir, handle_reconcile_outcome, loop_node_mknod_args,
         normalize_free_loop_dev, parse_df_available, parse_df_total, parse_losetup_j,
-        parse_sysfs_dev_numbers, reconcile_img_size, shrink_and_remount, BtrfsLoopBackend,
-        ReconcileError, ShrinkOps,
+        parse_sysfs_dev_numbers, reconcile_img_size, shrink_and_remount, btrfs_common,
+        BtrfsLoopBackend, ReconcileError, ShrinkOps,
     };
+    use ws_ckpt_common::backend::StorageBackend;
     use ws_ckpt_common::{DaemonConfig, SNAPSHOTS_DIR};
+
+    async fn assert_waits_for_detached_diff_cleanup<F, T>(
+        tmp_dir: &std::path::Path,
+        sentinel: &std::path::Path,
+        mutation: F,
+    ) where
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let lease = btrfs_common::lock_diff_tmp_dir(tmp_dir).await;
+        let mut task = tokio::spawn(mutation);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut task)
+                .await
+                .is_err(),
+            "live-subvolume mutation ignored the detached diff lease"
+        );
+        assert!(
+            sentinel.exists(),
+            "live subvolume was mutated before detached diff cleanup finished"
+        );
+        drop(lease);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("mutation must resume after detached diff cleanup");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rollback_waits_for_detached_diff_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_id = "ws";
+        let live = tmp.path().join(ws_id);
+        std::fs::create_dir(&live).unwrap();
+        std::fs::write(live.join("sentinel"), b"live").unwrap();
+        let backend = BtrfsLoopBackend::new(tmp.path().to_path_buf(), tmp.path().join("img"));
+        let tmp_dir = btrfs_common::workspace_diff_tmp_dir(&backend.mount_path, ws_id);
+        assert_waits_for_detached_diff_cleanup(
+            &tmp_dir,
+            &live.join("sentinel"),
+            async move { backend.rollback(ws_id, "snap").await },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_waits_for_detached_diff_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("ws");
+        std::fs::create_dir(&live).unwrap();
+        std::fs::write(live.join("sentinel"), b"live").unwrap();
+        let backend = BtrfsLoopBackend::new(tmp.path().to_path_buf(), tmp.path().join("img"));
+        let tmp_dir = btrfs_common::workspace_diff_tmp_dir(&backend.mount_path, "ws");
+        let original = tmp.path().join("original");
+        assert_waits_for_detached_diff_cleanup(
+            &tmp_dir,
+            &live.join("sentinel"),
+            async move {
+                backend
+                    .recover_workspace("ws", original.to_str().unwrap())
+                    .await
+            },
+        )
+        .await;
+    }
 
     /// Unsafe snapshot ids are refused before any path is constructed: the
     /// legacy IPC path forwards ids without upstream validation, and
