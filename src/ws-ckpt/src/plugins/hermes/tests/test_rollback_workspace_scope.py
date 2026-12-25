@@ -26,6 +26,14 @@ def adapter(tmp_path, monkeypatch):
 
     def run(argv, **kwargs):
         calls.append(argv)
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "ws-ckpt 0.8.1", "")
+        if argv[1] == "checkpoint":
+            payload = json.dumps({
+                "schema": "ws-ckpt.checkpoint.v1", "status": "succeeded",
+                "created": True, "snapshot_id": argv[argv.index("--snapshot") + 1],
+            })
+            return subprocess.CompletedProcess(argv, 0, payload, "")
         if argv[1] == "status" and "json" in argv:
             selector = argv[argv.index("--workspace") + 1]
             registered = other if selector == "ws-other" else default

@@ -10,6 +10,7 @@ vi.mock("child_process", () => {
 });
 
 import { execFile } from "child_process";
+import { CommandExecutor } from "../commands.js";
 import {
   textToolResult,
   handleCheckpoint,
@@ -393,6 +394,7 @@ describe("handlers — explicit workspace", () => {
 
   beforeEach(() => {
     promisifiedMock.mockReset();
+    CommandExecutor.resetCheckpointVersionForTests("ws-ckpt 0.8.0");
     origManager = pluginState.manager;
     origReady = pluginState.environmentReady;
     origConfig = pluginState.resolvedConfig;
@@ -422,13 +424,27 @@ describe("handlers — explicit workspace", () => {
   });
 
   // --- checkpoint with explicit workspace ---
-  it("checkpoint explicit workspace success", async () => {
-    promisifiedMock.mockResolvedValue({ stdout: "done", stderr: "" });
-    const r = await handleCheckpoint(
-      JSON.stringify({ id: "snap1", workspace: "/explicit" }),
-    );
-    expect(r.isError).toBe(false);
-    expect(r.text).toContain("snap1");
+  const warning = "Empty workspace, no snapshot created.";
+  const schema = "ws-ckpt.checkpoint.v1";
+  it.each(["snap1", warning, "周报 " + warning + " 备份"])("explicit workspace creates %s", async (id) => {
+    promisifiedMock.mockResolvedValue({
+      stdout: JSON.stringify({ schema, status: "succeeded", created: true, snapshot_id: id }),
+      stderr: warning,
+    });
+    const r = await handleCheckpoint(JSON.stringify({ id, workspace: "/explicit" }));
+    expect(r).toEqual({ isError: false, text: "Checkpoint created: " + id });
+    expect(promisifiedMock.mock.lastCall?.[1]).toContain("--json");
+  });
+
+  it.each([
+    ["unknown", null, 1, /unknown.*ws-ckpt list.*retry/i],
+    ["known_no_effect", false, 2, /Workspace not found/],
+  ] as const)("reads %s from stdout even with an empty stderr", async (status, created, code, expected) => {
+    const stdout = JSON.stringify({ schema, status, created, code: "WorkspaceNotFound", message: "gone" });
+    promisifiedMock.mockRejectedValue({ code, stdout, stderr: "" });
+    const r = await handleCheckpoint(JSON.stringify({ id: "s1", workspace: "/explicit" }));
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(expected);
   });
 
   it("checkpoint explicit workspace CLI failure", async () => {
@@ -454,14 +470,14 @@ describe("handlers — explicit workspace", () => {
 
   it("checkpoint explicit workspace skipped (empty)", async () => {
     promisifiedMock.mockResolvedValue({
-      stdout: "",
-      stderr: "\u001b[33m⚠ Empty workspace, no snapshot created.\u001b[0m\n",
+      stdout: JSON.stringify({ schema, status: "skipped", created: false, reason: "Nothing to save" }),
+      stderr: "",
     });
     const r = await handleCheckpoint(
       JSON.stringify({ id: "snap1", workspace: "/explicit" }),
     );
     expect(r.isError).toBe(false);
-    expect(r.text).toContain("Empty workspace");
+    expect(r.text).toBe("Nothing to save");
   });
 
   it("rollback explicit workspace preview", async () => {

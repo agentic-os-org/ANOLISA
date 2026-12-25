@@ -1,5 +1,6 @@
 """Tests for hermes plugin checkpoint_manager module."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -249,7 +250,9 @@ class TestDataclasses:
 class TestCheckpointManager:
     def _make(self, workspace="/ws", auto=False):
         cfg = HermesPluginConfig(workspace=workspace, auto_checkpoint=auto)
-        return CheckpointManager(cfg)
+        manager = CheckpointManager(cfg)
+        manager._checkpoint_cli_supported = True
+        return manager
 
     def test_config_property(self):
         mgr = self._make("/my/ws", True)
@@ -323,27 +326,63 @@ class TestCheckpointManager:
         assert args == ["ws-ckpt", "init", "--workspace", "/resolved/ws"]
         assert mgr.config.workspace == "ws-default"
 
-    @patch("hermes.checkpoint_manager.subprocess.run")
-    def test_create_checkpoint_success(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        mgr = self._make("/ws")
-        result = mgr.create_checkpoint(snapshot_id="abc123", message="test")
-        assert result.success is True
-        assert result.snapshot == "abc123"
+    @pytest.mark.parametrize("snapshot_id", [
+        "abc123",
+        "Empty workspace, no snapshot created.",
+        "周报 Empty workspace, no snapshot created. 备份",
+    ])
+    def test_create_checkpoint_success(self, snapshot_id: str) -> None:
+        payload = json.dumps({
+            "schema": "ws-ckpt.checkpoint.v1", "status": "succeeded",
+            "created": True, "snapshot_id": snapshot_id,
+        })
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        version = CommandOutput(0, "ws-ckpt 0.8.0\n", "")
+        created = CommandOutput(0, payload, "Empty workspace, no snapshot created.")
+        with patch.object(mgr, "_run", side_effect=[version, created, created]) as run:
+            for _ in range(2):
+                result = mgr.create_checkpoint(snapshot_id, "test")
+                assert result.success and not result.skipped
+                assert result.snapshot == snapshot_id
+            assert run.call_count == 3
+            assert run.call_args_list[0].args[0] == ["--version"]
+            assert "--json" in run.call_args.args[0]
 
-    @patch("hermes.checkpoint_manager.subprocess.run")
-    def test_create_checkpoint_skipped_from_stderr(self, mock_run):
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout="",
-            stderr="\x1b[33m⚠ Empty workspace, no snapshot created.\x1b[0m\n",
-        )
-        mgr = self._make("/ws")
-        result = mgr.create_checkpoint(snapshot_id="empty")
-        assert result.success is True
-        assert result.skipped is True
-        assert result.snapshot == ""
-        assert result.reason == "Empty workspace, no snapshot created."
+    @pytest.mark.parametrize("version", ["ws-ckpt 0.7.9", "invalid"])
+    def test_unsupported_cli_does_not_create_checkpoint(self, version: str) -> None:
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(mgr, "_run", return_value=CommandOutput(0, version, "")) as run:
+            result = mgr.create_checkpoint("test")
+            assert not result.success and "0.8.0" in result.message
+            run.assert_called_once_with(["--version"])
+
+    def test_checkpoint_json_outcomes(self) -> None:
+        def response(exit_code: int, **fields: object) -> CommandOutput:
+            payload = json.dumps({"schema": "ws-ckpt.checkpoint.v1", **fields})
+            return CommandOutput(exit_code, payload, "")
+
+        replies = [
+            CommandOutput(0, "ws-ckpt 1.0.0", ""),
+            response(0, status="skipped", created=False, reason="No files to save"),
+            response(1, status="unknown", created=None, code="IpcError", message="timeout"),
+            response(2, status="known_no_effect", created=False, code="WorkspaceNotFound", message="gone"),
+            CommandOutput(0, "not JSON", ""),
+            response(0, status="succeeded", created=True, snapshot_id="wrong"),
+            response(0, schema="other", status="succeeded", created=True, snapshot_id="s1"),
+        ]
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(mgr, "_run", side_effect=replies):
+            skipped = mgr.create_checkpoint("empty")
+            assert skipped.success and skipped.skipped and not skipped.snapshot
+            assert skipped.reason == skipped.message == "No files to save"
+            lost = mgr.create_checkpoint("lost")
+            assert not lost.success and not lost.skipped and not lost.snapshot
+            assert "unknown" in lost.message and "ws-ckpt list" in lost.message
+            assert "retry" in lost.message
+            failed = mgr.create_checkpoint("fail")
+            assert not failed.success and "Workspace not found" in failed.message
+            for _ in range(3):
+                assert not mgr.create_checkpoint("s1").success
 
     @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_with_metadata(self, mock_run):
@@ -372,6 +411,7 @@ class TestCheckpointManager:
         assert mock_run.call_args[0][0] == [
             "ws-ckpt",
             "checkpoint",
+            "--json",
             "--workspace=-dir",
             "--snapshot=-snap1",
             "--message=-bullet",

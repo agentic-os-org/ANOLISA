@@ -107,6 +107,16 @@ function formatExecError(error: unknown, command: string): CommandOutput {
 export class CommandExecutor {
   private timeoutMs: number;
 
+  // Explicit-workspace tools create new executors. Share even an in-flight
+  // probe so concurrent hooks only launch one version check.
+  private static checkpointVersion?: Promise<CommandOutput>;
+
+  static resetCheckpointVersionForTests(version?: string): void {
+    CommandExecutor.checkpointVersion = version === undefined
+      ? undefined
+      : Promise.resolve({ exitCode: 0, stdout: version, stderr: "" });
+  }
+
   /**
    * Create a new CommandExecutor.
    *
@@ -138,7 +148,7 @@ export class CommandExecutor {
    *
    * Equivalent to:
    * ```
-   * ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
+   * ws-ckpt checkpoint --json --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
    * ```
    *
    * @param workspace - Workspace directory path.
@@ -150,7 +160,19 @@ export class CommandExecutor {
     id: string,
     options?: { message?: string; metadata?: string },
   ): Promise<CommandOutput> {
-    const args = ["checkpoint"];
+    const probe = CommandExecutor.checkpointVersion ??= this.run(["--version"]);
+    const version = await probe;
+    if (version.exitCode !== 0) {
+      // A transient spawn failure must not disable checkpoints for the session.
+      if (CommandExecutor.checkpointVersion === probe) CommandExecutor.checkpointVersion = undefined;
+      return { ...version, stdout: "" };
+    }
+    const match = /^ws-ckpt (\d+)\.(\d+)\.\d+$/.exec(version.stdout.trim());
+    if (!match || (Number(match[1]) === 0 && Number(match[2]) < 8)) {
+      return { exitCode: 1, stdout: "", stderr: "Upgrade ws-ckpt to 0.8.0 or later to create checkpoints." };
+    }
+
+    const args = ["checkpoint", "--json"];
     pushOption(args, "--workspace", workspace);
     pushOption(args, "--snapshot", id);
 
