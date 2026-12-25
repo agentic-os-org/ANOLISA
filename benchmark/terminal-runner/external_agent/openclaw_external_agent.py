@@ -404,6 +404,14 @@ def _command_from_tool_entry(entry: Any) -> str | None:
     return None
 
 
+def _compose_project(name: str) -> str:
+    """Match the project normalization Harbor applies before Compose."""
+    project = name.lower()
+    if not re.match(r"[a-z0-9]", project):
+        project = "0" + project
+    return re.sub(r"[^a-z0-9_-]", "-", project)
+
+
 def _container_matches_session(container_name: str, session_id: str) -> bool:
     """Match *session_id* against *container_name* on token boundaries."""
     cleaned = container_name.lstrip("/")
@@ -1928,10 +1936,7 @@ class OpenClawExternalAgent(BaseAgent):
             if session_id:
                 # Harbor passes a normalized project name to Docker Compose.
                 # Prefer that exact project over legacy token matches.
-                project = session_id.lower()
-                if not re.match(r"[a-z0-9]", project):
-                    project = "0" + project
-                project = re.sub(r"[^a-z0-9_-]", "-", project)
+                project = _compose_project(session_id)
                 main = re.compile(rf"{re.escape(project)}(?:-main-|_main_)[0-9]+")
                 exact = [cid for cid, name in rows if main.fullmatch(name.lstrip("/"))]
                 if exact:
@@ -1946,15 +1951,19 @@ class OpenClawExternalAgent(BaseAgent):
             # here so parallel trials do not share image/workdir metadata.
             env_name = getattr(environment, "environment_name", "")
             trial = env_name if isinstance(env_name, str) and "__" in env_name else ""
+            source = trial or self._task_name
+            names = {source.lower(), _compose_project(source)}
+            prefixes = tuple(f"{name}__" for name in names)
             candidates = []
             for candidate_id, cname in rows:
-                project, _, replica = cname.lstrip("/").rpartition("-main-")
-                if "__" not in project or not replica.isdigit():
+                main = re.fullmatch(r"(.+)(?:-main-|_main_)[0-9]+", cname.lstrip("/"))
+                if not main or "__" not in main.group(1):
                     continue
+                project = main.group(1).lower()
                 if trial:
-                    if project.lower() != trial.lower():
+                    if project not in names:
                         continue
-                elif self._task_name and not project.startswith(f"{self._task_name}__"):
+                elif source and not project.startswith(prefixes):
                     continue
                 candidates.append(candidate_id)
             if len(candidates) != 1:
