@@ -745,6 +745,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 `mcporter call --config run.json lookup` 现在生成相同的工具记录，
 并执行相同的分支检查。请在评分前重新转换受影响的会话。
 
+对于任务已声明的工具，省略 `call` 的 `mcporter claw-eval-demo.lookup query:test`
+也会计入调用。独立的帮助参数（`--help`、`-h` 或 `help`）只显示用法，
+不计入工具调用，轨迹仍保留原始 exec 记录。`query:help` 和 `--query help`
+都会把字符串 `help` 传给工具。遇到 `--` 后不再识别帮助参数。
+
 单独执行 `mcporter call` 时，如果 OpenClaw 报告执行失败或返回非零整数退出码，
 转换器会将原本判为成功的虚拟工具调用记为 500，保留原始 exec 记录。
 复合命令的退出码可能来自其他进程，因此仍沿用已有的诊断信息判断。

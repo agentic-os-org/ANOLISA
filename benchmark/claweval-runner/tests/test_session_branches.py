@@ -95,7 +95,13 @@ def test_discarded_write_with_separator_in_server_key(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("saved", [True, False])
 @pytest.mark.parametrize(
-    "command", [None, "mcporter call create", "mcporter --config run.json call create"]
+    "command",
+    [
+        None,
+        "mcporter call create",
+        "mcporter --config run.json call create",
+        "mcporter claw-eval-demo.create",
+    ],
 )
 def test_discarded_creation_cannot_credit_a_new_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool, command: str | None

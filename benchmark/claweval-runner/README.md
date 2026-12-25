@@ -912,6 +912,12 @@ For example, `mcporter --config run.json call lookup` and
 `mcporter call --config run.json lookup` now produce the same tool record
 and use the same branch checks. Reconvert affected sessions before grading.
 
+For a declared tool, `mcporter claw-eval-demo.lookup query:test` also
+counts as a call without the `call` keyword. A separate help argument
+(`--help`, `-h` or `help`) displays usage and earns no tool credit.
+The original exec stays in the trace. Both `query:help` and `--query help`
+pass the string `help` to the tool. Help detection stops at `--`.
+
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
