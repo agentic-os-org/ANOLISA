@@ -435,6 +435,13 @@ does. To reuse a trial, restore the original files or start a new batch.
 If all trials for a task are discarded by `--retry-failed`, the next
 attempt can use new files.
 
+Checkpoints record the contents of `sandbox_files` by digest, using
+`environment.fixtures` when that list is empty. The runner checks the
+files again before upload. To retain any completed grade, including a
+failing one, restore the original inputs or start a new batch. If older
+results lack these digests, start a new batch for tasks with sandbox
+inputs. A retry retaining no grades can use newly downloaded files.
+
 New checkpoints also track files declared in `local_grader_files` and
 `sandbox_grader_files`. If a reference image or verification script changes,
 restore the original files or start a new batch before reusing grades.

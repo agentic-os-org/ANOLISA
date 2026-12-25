@@ -291,3 +291,85 @@ def test_change_while_waiting_for_worker_cannot_be_graded(batch, monkeypatch):
     assert not work
     if (traces / "batch_results.json").exists():
         assert not json.loads((traces / "batch_results.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "sandbox_files: [input.bin]",
+        "environment:\n  fixtures: [input.bin]",
+    ],
+)
+@pytest.mark.parametrize("change", ["edit", "missing", "legacy", "results"])
+def test_retained_grade_needs_original_sandbox_inputs(batch, declaration, change):
+    task, traces, work, gateway, outcomes, run = batch
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write(declaration + "\n")
+    shared = task.parents[1] / "input.bin"
+    shared.write_bytes(b"\x00old")
+    outcomes["T001", 1] = {"task_score": 0.0, "passed": False}
+    outcomes["T001", 2] = {"error": "offline", "passed": False, "task_score": 0.0}
+    run(trials=2)
+    # A task-local copy with identical bytes can replace the shared input.
+    local = task / shared.name
+    local.write_bytes(shared.read_bytes())
+    run(resume=True, trials=2)
+    checkpoint = traces / "batch_checkpoint.json"
+    if change == "results":
+        checkpoint.unlink()
+    elif change == "legacy":
+        saved = json.loads(checkpoint.read_bytes())
+        saved.pop("task_sandbox_files_sha256", None)
+        checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    elif change == "missing":
+        shared.unlink()
+        local.unlink()
+    else:
+        local.write_bytes(b"\x00new")
+
+    gateway.clear()
+    before = snapshot(traces)
+    with pytest.raises(SystemExit):
+        run(resume=True, retry=True, trials=2)
+    assert snapshot(traces) == before
+    assert work == [("T001", 1), ("T001", 2)]
+    assert not gateway
+
+
+def test_retry_accepts_new_sandbox_inputs_only_without_a_retained_grade(batch):
+    task, traces, work, _, outcomes, run = batch
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("sandbox_files: [input.bin]\nenvironment:\n  fixtures: [other]\n")
+    outcomes["T001", 1] = {"error": "offline", "passed": False, "task_score": 0.0}
+    run()
+    outcomes.clear()
+    source = task / "input.bin"
+    source.write_bytes(b"first")
+    run(resume=True, retry=True)
+    (task / "other").write_bytes(b"ignored fallback")
+    run(resume=True)
+    assert json.loads((traces / "batch_results.json").read_bytes())[0]["avg_passed"]
+    source.write_bytes(b"later")
+    with pytest.raises(SystemExit):
+        run(resume=True)
+    assert work == [("T001", 1), ("T001", 1)]
+
+
+def test_sandbox_inputs_change_before_upload(batch, monkeypatch):
+    task, traces, work, _, _, run = batch
+    with (task / "task.yaml").open("a", encoding="utf-8") as stream:
+        stream.write("sandbox_files: [input.bin]\n")
+    source = task / "input.bin"
+    source.write_bytes(b"first")
+    setup = batch_runner.setup_parallel_workers
+
+    def swap(*args, **kwargs):
+        slots = setup(*args, **kwargs)
+        source.write_bytes(b"later")
+        return slots
+
+    monkeypatch.setattr(batch_runner, "setup_parallel_workers", swap)
+    run()
+    assert not work
+    result = json.loads((traces / "batch_results.json").read_bytes())[0]
+    assert "Sandbox inputs changed" in result["trials"][0]["error"]
