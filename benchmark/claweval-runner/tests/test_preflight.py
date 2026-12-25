@@ -224,10 +224,12 @@ class TestFindMissingFixtures:
         (td / " fixtures" / "space.png ").write_bytes(b"x")
         assert preflight.find_missing_fixtures([str(td)]) == {}
 
-    def test_whitespace_padded_entry_still_resolves_stripped_name(self, tmp_path):
+    def test_whitespace_padded_entry_does_not_resolve_trimmed_neighbor(self, tmp_path):
         td = tmp_path / "tasks" / "M010"
-        _write_task(td, {"task_id": "M010",
-                         "sandbox_files": ["  fixtures/space.png  "]})
+        tyaml = _write_task(td, {"task_id": "M010",
+                                 "sandbox_files": ["  fixtures/space.png  "]})
         (td / "fixtures").mkdir(parents=True)
         (td / "fixtures" / "space.png").write_bytes(b"x")
-        assert preflight.find_missing_fixtures([str(td)]) == {}
+        assert preflight.find_missing_fixtures([str(td)]) == {
+            tyaml: ["  fixtures/space.png  "]
+        }
