@@ -51,6 +51,7 @@ class HermesRcPathMatchTests(unittest.TestCase):
         *,
         shell: str = "/bin/bash",
         tool_bin: Path | None = None,
+        env_extra: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         hermes_bin = home / "app" / "venv" / "bin" / "hermes"
         if not hermes_bin.exists():
@@ -79,6 +80,8 @@ class HermesRcPathMatchTests(unittest.TestCase):
             "DISTRO": "ubuntu",
             "LC_ALL": "C",
         }
+        if env_extra:
+            env.update(env_extra)
         result = subprocess.run(
             [BASH, "-c", driver],
             cwd=home,
@@ -193,6 +196,49 @@ class HermesRcPathMatchTests(unittest.TestCase):
                 fish_cfg.write_text(content, encoding="utf-8")
                 self._run_setup_path(home, shell="/usr/bin/fish")
                 self.assertEqual(fish_cfg.read_text(encoding="utf-8"), content)
+
+    def test_fish_rc_honors_absolute_xdg_config_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            xdg_config_home = home / "settings"
+            fish_cfg = xdg_config_home / "fish" / "config.fish"
+            fish_cfg.parent.mkdir(parents=True)
+            fish_cfg.write_text("set -gx CHECK_RC loaded\n", encoding="utf-8")
+
+            result = self._run_setup_path(
+                home,
+                shell="/usr/bin/fish",
+                env_extra={"XDG_CONFIG_HOME": str(xdg_config_home)},
+            )
+
+            updated = fish_cfg.read_text(encoding="utf-8")
+            self.assertIn('fish_add_path "$HOME/.local/bin"', updated)
+            self.assertIn(str(fish_cfg), result.stdout)
+            self.assertFalse((home / ".config" / "fish" / "config.fish").exists())
+
+            # A trailing slash still targets the same config and stays idempotent.
+            self._run_setup_path(
+                home,
+                shell="/usr/bin/fish",
+                env_extra={"XDG_CONFIG_HOME": str(xdg_config_home) + "/"},
+            )
+            self.assertEqual(fish_cfg.read_text(encoding="utf-8"), updated)
+
+    def test_fish_rc_ignores_relative_xdg_config_home(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            default_cfg = home / ".config" / "fish" / "config.fish"
+            self._run_setup_path(
+                home,
+                shell="/usr/bin/fish",
+                env_extra={"XDG_CONFIG_HOME": "relative-settings"},
+            )
+
+            self.assertIn(
+                'fish_add_path "$HOME/.local/bin"',
+                default_cfg.read_text(encoding="utf-8"),
+            )
+            self.assertFalse((home / "relative-settings").exists())
 
     def test_zsh_rc_with_lookalike_entry_still_appends_local_bin(self) -> None:
         content = 'export PATH="$HOME/.local/bin/shims:$PATH"\n'
