@@ -1209,7 +1209,14 @@ non-blank (exiting with status 2 instead of falling back to
 `claw-eval/config.yaml`); explicit `--config` expands leading `~` only when a
 non-blank home directory is available (preserving literal spaces and `./~/...`)
 and rejects blank values, control characters, directories, trailing separators,
-and non-directory ancestors with status 2 before probing. In
+and non-directory ancestors with status 2 before probing. When the YAML
+config contains a `user_agent_model` section, `scripts/check_api_key.py`
+also probes the resolved simulator target: missing or blank `api_key`,
+`base_url`, and `model_id` fields in that section fall back to the
+corresponding fields in the YAML `judge` section. This preflight fallback
+reads only YAML `judge` fields and does not resolve the runner's `JUDGE_*`
+environment-variable fallbacks. A config without a `user_agent_model`
+section keeps its previous behavior and adds no simulator probe. In
 `scripts/check_judge_multimodal.py`, explicit `--config`, `--model`,
 `--base-url`, and `--api-key` flags reject blank values with status 1 instead
 of falling back to config files, `JUDGE_*` environment variables, or the
