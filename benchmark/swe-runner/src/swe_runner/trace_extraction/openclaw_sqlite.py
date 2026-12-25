@@ -81,6 +81,22 @@ def _event_field(fields: dict[str, object], key: str) -> object:
     return value
 
 
+def _load_event_json(event_json: object) -> dict[str, object] | None:
+    """Decode one stored event, skipping malformed or deeply nested JSON.
+
+    Python 3.12 raises RecursionError for deeply nested JSON; newer versions
+    may parse it, so both paths skip the unusable row instead of aborting the
+    whole usage report.
+    """
+    try:
+        event = json.loads(event_json, object_pairs_hook=_event_fields)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    return event
+
+
 def _as_int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
@@ -192,11 +208,10 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
     turns: list[TurnUsage] = []
     query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
     for raw_session_id, seq, event_json in connection.execute(query):
-        try:
-            event = json.loads(event_json, object_pairs_hook=_event_fields)
-        except (TypeError, ValueError):
+        event = _load_event_json(event_json)
+        if event is None:
             continue
-        message = _event_field(event, "message") if isinstance(event, dict) else None
+        message = _event_field(event, "message")
         if not isinstance(message, dict) or _event_field(message, "role") != "assistant":
             continue
         usage = _event_field(message, "usage")
@@ -242,11 +257,10 @@ def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: d
     else:
         events = connection.execute("SELECT event_json FROM trajectory_runtime_events ORDER BY rowid")
     for (event_json,) in events:
-        try:
-            event = json.loads(event_json, object_pairs_hook=_event_fields)
-        except (TypeError, ValueError):
+        event = _load_event_json(event_json)
+        if event is None:
             continue
-        if not isinstance(event, dict) or _event_field(event, "type") not in _AGGREGATE_EVENT_TYPES:
+        if _event_field(event, "type") not in _AGGREGATE_EVENT_TYPES:
             continue
         data = _event_field(event, "data")
         usage = _event_field(data, "usage") if isinstance(data, dict) else None

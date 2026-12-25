@@ -541,3 +541,24 @@ def test_build_usage_report_preserves_printable_unicode_arm(tmp_path: Path, arm_
     )
     report = build_usage_report(arm=arm_label, profiles_root=tmp_path)
     assert report["arm"] == arm_label
+
+
+def test_deep_event_json_is_skipped_without_aborting_usage(tmp_path: Path) -> None:
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    deep = "[" * 10000 + "]" * 10000
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            ("session-1", 2, deep, "2026-07-28T00:00:02Z"),
+        )
+        connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (deep,))
+
+    usage = read_store_usage(store)
+
+    assert usage.requests == 1
+    assert usage.input_tokens == 10
+    assert usage.aggregate_agrees is True
