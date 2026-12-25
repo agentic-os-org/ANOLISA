@@ -64,8 +64,10 @@ key twice, for example two top-level `agents` sections, because a rewrite would
 keep only the last one. Merge the entries or remove the one you do not need. The
 error does not name the key; many editors highlight duplicate JSON keys.
 When resolving `--config`, `OPENCLAW_CONFIG`, or the default `~/.openclaw/openclaw.json`,
-the script rejects blank explicit paths, NUL bytes, and leading `~` expansion when no
-non-blank home directory is available, while preserving literal spaces and `./~/...` paths.
+the script rejects blank explicit paths, Unicode `Cc` control characters, trailing
+platform path separators, directories, non-directory ancestors, and leading `~`
+expansion when no non-blank, control-free home directory is available, while preserving
+literal spaces and `./~/...` paths (anchored to the current directory).
 
 `ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
@@ -93,10 +95,11 @@ containers and directories, then exits with 2. Without `--fix`, the script only
 reads the config and accepts such a file.
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
-or whitespace-only `--config` / `-c` value, NUL bytes in `--config`, a
-directory `--config` in full setup, and `~/...` or default config resolution
-when the home directory is blank or unavailable (exit status 2 before setup or
-cleanup). Omit `--config` to use `$OPENCLAW_CONFIG` (preserving literal spaces)
+or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters,
+trailing platform path separators, directory or non-directory-ancestor `--config`
+targets, and `~/...` or default config resolution when the home directory is
+blank, control-containing, or unavailable (exit status 2 before setup, probing,
+or cleanup). Omit `--config` to use `$OPENCLAW_CONFIG` (preserving literal spaces)
 or `~/.openclaw/openclaw.json`; literal `./~/...` paths stay anchored to the
 current directory instead of expanding into `$HOME`.
 
@@ -127,7 +130,7 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 ```
 
 When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
-`--config-dir` rejects blank values, NUL bytes, existing non-directory paths, and leading `~` paths when no non-blank home directory is available, while preserving literal spaces and `./~/...` paths.
+`--config-dir` rejects blank values, Unicode `Cc` control characters, existing non-directory paths, non-directory ancestors, and leading `~` paths when no non-blank, control-free home directory is available before prompting or writing, while preserving literal spaces and `./~/...` paths.
 
 If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once

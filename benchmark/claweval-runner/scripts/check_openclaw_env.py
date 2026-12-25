@@ -45,38 +45,16 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-def _has_available_home() -> bool:
-    """Return True when a non-blank, NUL-free home directory is resolvable."""
-    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
-        if key in os.environ:
-            if not os.environ[key].strip():
-                return False
-            break
-    try:
-        home_str = str(Path.home())
-    except RuntimeError:
-        return False
-    return bool(home_str.strip()) and "\x00" not in home_str
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-
-def _expand_path(path: str | Path, *, label: str = "--config") -> Path:
-    raw = os.fsdecode(os.fspath(path))
-    if not raw.strip():
-        raise ValueError(f"{label} must not be empty")
-    if "\x00" in raw:
-        raise ValueError(f"{label} must not contain NUL bytes")
-    if raw.startswith("~"):
-        if (raw == "~" or raw.startswith(("~/", "~\\"))) and not _has_available_home():
-            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
-        try:
-            return Path(raw).expanduser()
-        except RuntimeError as exc:
-            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
-    resolved = Path(raw)
-    if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
-        return Path.cwd() / resolved
-    return resolved
-
+from config_paths import (  # noqa: E402
+    expand_config_path as _expand_path,
+    has_available_home as _has_available_home,
+    has_control_chars as _has_control_chars,
+    validate_file_target as _validate_file_target,
+)
 
 _DEFAULT_OPENCLAW_CONFIG = (Path.home() / ".openclaw" / "openclaw.json") if _has_available_home() else None
 
@@ -93,7 +71,9 @@ def _normalize_path_arg(path: str | Path | None, *, label: str = "--config") -> 
     if path is None:
         return None
     raw = os.fsdecode(os.fspath(path))
-    return _expand_path(raw, label=label) if raw.strip() else None
+    if raw.strip() or _has_control_chars(raw):
+        return _expand_path(raw, label=label)
+    return None
 
 
 _INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
@@ -176,6 +156,7 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     link_path = _normalize_path_arg(config_path, label="config_path")
     if link_path is None:
         raise ValueError("config_path must not be empty")
+    _validate_file_target(link_path, raw=config_path, label="Config path")
     try:
         target = link_path.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
@@ -868,7 +849,22 @@ def _nonblank_config_arg(value: str) -> str:
         raise argparse.ArgumentTypeError("--config must not be empty")
     if "\x00" in value:
         raise argparse.ArgumentTypeError("--config must not contain NUL bytes")
+    if _has_control_chars(value):
+        raise argparse.ArgumentTypeError("--config must not contain control characters")
     return value
+
+
+def _raw_config_source(effective_config: str | None) -> tuple[str | Path | None, str]:
+    if effective_config is not None:
+        return effective_config, "--config"
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG and OPENCLAW_CONFIG is not None:
+        raw = os.fsdecode(os.fspath(OPENCLAW_CONFIG))
+        if raw.strip() or _has_control_chars(raw):
+            return OPENCLAW_CONFIG, "OPENCLAW_CONFIG"
+    env_cfg = os.environ.get("OPENCLAW_CONFIG")
+    if env_cfg is not None and (env_cfg.strip() or _has_control_chars(env_cfg)):
+        return env_cfg, "OPENCLAW_CONFIG"
+    return None, "default config path"
 
 
 def main(argv: list[str] | None = None):
@@ -889,7 +885,9 @@ def main(argv: list[str] | None = None):
     effective_config = args.config
     try:
         resolved_config = resolve_openclaw_config_path(effective_config)
-    except ValueError as exc:
+        raw_source, source_label = _raw_config_source(effective_config)
+        _validate_file_target(resolved_config, raw=raw_source, label=source_label)
+    except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 

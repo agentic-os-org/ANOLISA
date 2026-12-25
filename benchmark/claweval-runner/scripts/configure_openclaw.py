@@ -39,50 +39,16 @@ import sys
 import tempfile
 from pathlib import Path
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-def _has_available_home(raw: str) -> bool:
-    """Return True if the home directory referenced by a leading '~' is available."""
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
-    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
-    if os.name == "nt":
-        for key in ("USERPROFILE", "HOMEPATH"):
-            if key in os.environ:
-                return bool(os.environ[key].strip())
-        return is_current and bool(os.environ.get("HOME", "").strip())
-    if is_current and "HOME" in os.environ:
-        return bool(os.environ["HOME"].strip())
-    try:
-        import pwd
-
-        entry = (
-            pwd.getpwuid(os.getuid())
-            if is_current
-            else pwd.getpwnam(raw[1:].split("/", 1)[0])
-        )
-        return bool(entry.pw_dir.strip())
-    except (ImportError, KeyError, AttributeError):
-        return False
-
-
-def _expand_path(path: str | Path, *, label: str = "config path") -> Path:
-    raw = os.fsdecode(os.fspath(path))
-    if not raw.strip():
-        raise ValueError(f"{label} must not be empty")
-    if "\x00" in raw:
-        raise ValueError(f"{label} must not contain NUL bytes")
-    if not raw.startswith("~"):
-        candidate = Path(raw)
-        return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
-    if not _has_available_home(raw):
-        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
-    expanded = os.path.expanduser(raw)
-    if expanded.startswith("~"):
-        home_env = os.environ.get("HOME", "")
-        if os.name == "nt" and home_env.strip() and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
-    return Path(expanded)
+from config_paths import (  # noqa: E402
+    expand_config_path as _expand_path,
+    has_available_home as _has_available_home,
+    has_control_chars as _has_control_chars,
+    validate_file_target as _validate_file_target,
+)
 
 
 def _safe_home() -> Path:
@@ -113,13 +79,21 @@ def _configure_stdio() -> None:
 def resolve_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > monkeypatched global > env > default."""
     if config_path is not None:
-        return _expand_path(config_path, label="--config")
+        resolved = _expand_path(config_path, label="--config")
+        _validate_file_target(resolved, raw=config_path, label="--config")
+        return resolved
     if OPENCLAW_CONFIG != _DEFAULT_OPENCLAW_CONFIG:
-        return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+        resolved = _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+        _validate_file_target(resolved, raw=OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+        return resolved
     env_path = os.environ.get("OPENCLAW_CONFIG")
-    if env_path is not None and env_path.strip():
-        return _expand_path(env_path, label="OPENCLAW_CONFIG")
-    return _expand_path("~", label="default config path") / ".openclaw" / "openclaw.json"
+    if env_path is not None and (env_path.strip() or _has_control_chars(env_path)):
+        resolved = _expand_path(env_path, label="OPENCLAW_CONFIG")
+        _validate_file_target(resolved, raw=env_path, label="OPENCLAW_CONFIG")
+        return resolved
+    resolved = _expand_path("~", label="default config path") / ".openclaw" / "openclaw.json"
+    _validate_file_target(resolved, label="default config path")
+    return resolved
 
 
 resolve_openclaw_config_path = resolve_config_path
@@ -220,6 +194,7 @@ def _load_config(config_path: Path) -> object:
 def write_config_atomically(config: dict, config_path: Path | str) -> None:
     """Publish a complete config without truncating the current file first."""
     expanded = _expand_path(config_path)
+    _validate_file_target(expanded, raw=config_path, label="config path")
     target = expanded.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
@@ -265,7 +240,7 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_cli_args(argv)
     try:
         config_path = resolve_config_path(args.config)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     try:
