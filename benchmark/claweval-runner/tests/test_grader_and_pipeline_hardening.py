@@ -566,6 +566,61 @@ def test_invalid_recorder_report_stops_before_grading(grader_env, sample_trace, 
     assert not grader_env.grade_calls
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"exit_code": 2, "stdout": "", "stderr": "cannot open verifier"},
+        {"exit_code": 0},
+        {"stdout": None},
+        {"stdout": '{"correct_records":'},
+        {"stdout": "[]"},
+        {"stdout": "{}"},
+        {"stdout": '{"status":"started"}\n{"correct_records":11,"wal_fixed":true}'},
+    ],
+)
+def test_missing_verifier_report_preserves_grade(grader_env, sample_trace, broken):
+    task = grader_env.task
+    path = "fixtures/verify_recovery.py"
+    command = f"python /workspace/{path}"
+    task.sandbox_grader_files = [path]
+    task.env_snapshot_commands = ["probe", command]
+    snapshot = {
+        "cmd:probe": {"exit_code": 1, "stdout": ""},
+        f"cmd:{command}": {
+            "exit_code": 0,
+            "stdout": 'log\n{"correct_records":0,"wal_fixed":false}\n',
+        },
+    }
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    snapshot[f"cmd:{command}"] = broken
+    with pytest.raises(RuntimeError, match="snapshot command 2.*verifier report"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+def test_other_snapshot_scripts_need_no_verifier_report(grader_env, sample_trace):
+    task = grader_env.task
+    task.sandbox_grader_files = ["fixtures/verify_custom.py"]
+    task.env_snapshot_commands = [
+        "python /workspace/fixtures/verify_custom.py",
+        "python /workspace/fixtures/verify_recovery.py",
+    ]
+    snapshot = {
+        f"cmd:{cmd}": {"exit_code": 1, "stdout": ""}
+        for cmd in task.env_snapshot_commands
+    }
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+
+
 def test_completed_snapshot_command_can_report_missing_output(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:
