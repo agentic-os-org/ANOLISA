@@ -108,6 +108,17 @@ conclusion for a run with complete quality measurements and no findings.
 In `report.json`, `quality_gate` lists findings and `quality_gate_coverage`
 contains the evaluated and unavailable counts for each check.
 
+## Sample IDs
+
+Use each sample ID once within its category. A command and a grep sample
+can share an ID. L2 pairs measurements by ID and repetition within each
+category, so duplicates could pair results from different inputs.
+
+L2 checks `samples/command_specs.json` on every run, even when you select
+only JSON or code. It checks static samples when it loads the selected
+category. If IDs collide, the run stops and lists each duplicate ID and
+category in the offending file. Existing reports remain unchanged.
+
 ## Security note
 
 > The remote scripts authenticate non-interactive SSH/rsync with

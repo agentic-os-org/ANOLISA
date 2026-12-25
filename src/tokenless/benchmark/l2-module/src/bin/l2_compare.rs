@@ -846,6 +846,17 @@ fn aggregate_side(
 /// seeded bootstrap CI is reproducible. Returns `None` with fewer than two
 /// independent pairs.
 fn compression_gap(tokenless: &SideSeries, headroom: &SideSeries) -> Option<GapStats> {
+    // Asset loaders guarantee one measurement per key on each side.
+    #[cfg(debug_assertions)]
+    for side in [tokenless, headroom] {
+        let mut keys = HashSet::new();
+        debug_assert!(
+            side.measures
+                .iter()
+                .all(|m| keys.insert((m.sample_id.as_str(), m.rep))),
+            "duplicate sample ID and repetition"
+        );
+    }
     // All tokenless rows keyed by (sample, rep) — no per-side dedup here.
     let mut tl_by_rep: HashMap<(&str, usize), &Measure> = HashMap::new();
     for m in &tokenless.measures {
@@ -1145,6 +1156,16 @@ mod tests {
             assert!(c.has_symmetric_inputs(), "{c} should be comparable");
             assert!(c.input_asymmetry_reason().is_none());
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "duplicate sample ID and repetition")]
+    fn pairing_rejects_duplicate_measurements() {
+        let mut side = SideSeries::default();
+        side.record(measure_with_payload("a", 0, 0.5, "first"), "o", "c");
+        side.record(measure_with_payload("a", 0, 0.2, "second"), "o", "c");
+        let _ = compression_gap(&side, &SideSeries::default());
     }
 
     /// An intermittent one-side failure must not wipe the whole category gap.
