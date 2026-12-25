@@ -132,14 +132,23 @@ def register_agent(name: str, adapter_cls: type[AgentAdapter]) -> None:
     )
 
 
+def _runnable_agent_names() -> set[str]:
+    """Return agent names that get_agent() can resolve to an adapter."""
+    names = {*_ADAPTER_MODULES, *_AGENT_MODULES, *ADAPTER_REGISTRY}
+    for name, descriptor in AGENT_DESCRIPTOR_REGISTRY.items():
+        if descriptor.adapter_cls is not None or descriptor.adapter_module:
+            names.add(name)
+    return names
+
+
 def is_known_agent(name: str) -> bool:
     """Return whether *name* identifies a built-in or registered runnable agent."""
-    return name in ADAPTER_REGISTRY or name in _ADAPTER_MODULES
+    return name in _runnable_agent_names()
 
 
 def format_unknown_agent_error(name: str) -> str:
     """Format a consistent error message for an unrecognized agent name."""
-    available = ", ".join(sorted({*_ADAPTER_MODULES.keys(), *ADAPTER_REGISTRY.keys()})) or "(none)"
+    available = ", ".join(sorted(_runnable_agent_names())) or "(none)"
     return f"Unknown agent '{name}'. Available agents: {available}"
 
 
@@ -154,6 +163,8 @@ def get_agent(name: str, **kwargs: Any) -> AgentAdapter:
         _sync_adapter_registry_from_descriptor(name)
 
     if name not in ADAPTER_REGISTRY:
+        if name in _runnable_agent_names():
+            raise KeyError(f"Agent {name!r} did not register an adapter")
         raise KeyError(format_unknown_agent_error(name))
     return ADAPTER_REGISTRY[name](**kwargs)
 
@@ -165,8 +176,8 @@ def get_agent_descriptor(name: str) -> AgentDescriptor | None:
 
 
 def list_available_agent_names() -> tuple[str, ...]:
-    """Return known agent names without importing heavyweight adapter modules."""
-    return tuple(sorted({*_AGENT_MODULES.keys(), *AGENT_DESCRIPTOR_REGISTRY.keys(), *ADAPTER_REGISTRY.keys()}))
+    """Return runnable agent names without importing heavyweight adapter modules."""
+    return tuple(sorted(_runnable_agent_names()))
 
 
 def agent_supports_run_option(agent_name: str, option_name: str) -> bool:

@@ -25,6 +25,7 @@ import pytest
 
 from swe_runner.agents import (
     _ADAPTER_MODULES,
+    _AGENT_MODULES,
     ADAPTER_REGISTRY,
     AGENT_DESCRIPTOR_REGISTRY,
     AgentAdapter,
@@ -36,9 +37,11 @@ from swe_runner.agents import (
     PreparedAgentRun,
     agent_supports_run_option,
     get_agent,
+    list_available_agent_names,
     register_agent,
     register_agent_descriptor,
 )
+from swe_runner.agents.registry import format_unknown_agent_error, is_known_agent
 from swe_runner.common.models import AgentConfig, AgentResult, Settings, SWEInstance
 
 
@@ -182,7 +185,11 @@ def test_registry_empty_with_no_lazy_modules_lists_none():
     ADAPTER_REGISTRY.clear()
 
     try:
-        with patch.dict(_ADAPTER_MODULES, {}, clear=True):
+        with (
+            patch.dict(_ADAPTER_MODULES, {}, clear=True),
+            patch.dict(_AGENT_MODULES, {}, clear=True),
+            patch.dict(AGENT_DESCRIPTOR_REGISTRY, {}, clear=True),
+        ):
             with pytest.raises(KeyError) as exc_info:
                 get_agent("x")
 
@@ -281,3 +288,51 @@ def test_import_agents_does_not_import_adapter_modules():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_registry_entry_points_agree_on_runnable_agents():
+    original_descriptors = AGENT_DESCRIPTOR_REGISTRY.copy()
+    original_registry = ADAPTER_REGISTRY.copy()
+    original_adapter_modules = _ADAPTER_MODULES.copy()
+    original_agent_modules = _AGENT_MODULES.copy()
+    AGENT_DESCRIPTOR_REGISTRY.clear()
+    ADAPTER_REGISTRY.clear()
+    _ADAPTER_MODULES.clear()
+    _AGENT_MODULES.clear()
+
+    try:
+        register_agent_descriptor(
+            AgentDescriptor(name="metadata-only-agent", supported_run_options=("tokenless",))
+        )
+        assert list_available_agent_names() == ()
+        assert is_known_agent("metadata-only-agent") is False
+        assert "metadata-only-agent" not in format_unknown_agent_error("other-agent")
+        assert agent_supports_run_option("metadata-only-agent", "tokenless") is True
+
+        register_agent_descriptor(
+            AgentDescriptor(name="lazy-descriptor-agent", adapter_module="fake.adapter")
+        )
+        _ADAPTER_MODULES["legacy-agent"] = "fake.legacy"
+
+        assert set(list_available_agent_names()) == {"lazy-descriptor-agent", "legacy-agent"}
+        assert is_known_agent("lazy-descriptor-agent") is True
+        assert is_known_agent("legacy-agent") is True
+        assert is_known_agent("metadata-only-agent") is False
+        error = format_unknown_agent_error("missing-agent")
+        assert "lazy-descriptor-agent" in error and "legacy-agent" in error
+        assert "metadata-only-agent" not in error
+
+        with (
+            patch("swe_runner.agents.registry.importlib.import_module"),
+            pytest.raises(KeyError, match="did not register an adapter"),
+        ):
+            get_agent("legacy-agent")
+    finally:
+        AGENT_DESCRIPTOR_REGISTRY.clear()
+        AGENT_DESCRIPTOR_REGISTRY.update(original_descriptors)
+        ADAPTER_REGISTRY.clear()
+        ADAPTER_REGISTRY.update(original_registry)
+        _ADAPTER_MODULES.clear()
+        _ADAPTER_MODULES.update(original_adapter_modules)
+        _AGENT_MODULES.clear()
+        _AGENT_MODULES.update(original_agent_modules)
