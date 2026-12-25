@@ -1866,6 +1866,28 @@ def test_legacy_valid_summary_still_checks_trial_count(tmp_path: Path) -> None:
     assert pending == {"T001": []}
 
 
+def test_legacy_resume_tolerates_summary_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = [{"task_id": "T001", "trials": [_trial_entry("T001", 1)["trial"]]}]
+    (tmp_path / "batch_results.json").write_text(json.dumps(results), encoding="utf-8")
+    summary = tmp_path / "batch_summary.json"
+    summary.write_text(json.dumps({"trials_per_task": 5}), encoding="utf-8")
+
+    original_is_file = Path.is_file
+
+    def guarded_is_file(self: Path) -> bool:
+        if self == summary:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", guarded_is_file)
+
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001", "T002"], trials=2)
+    assert [(e["task_id"], e["trial"]["trial"]) for e in retained] == [("T001", 1)]
+    assert pending == {"T001": [2], "T002": [1, 2]}
+
+
 def test_checkpoint_resume_ignores_damaged_summary(tmp_path: Path) -> None:
     batch_resume.write_batch_checkpoint(
         tmp_path,

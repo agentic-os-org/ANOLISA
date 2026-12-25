@@ -183,11 +183,11 @@ def _read_optional_json(path: Path) -> Any:
     advisory. A missing, unreadable or truncated companion must never block
     recovery from the authoritative checkpoint or results file.
     """
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         return _read_json_file(path)
-    except ValueError:
+    except (OSError, ValueError):
         return None
 
 
