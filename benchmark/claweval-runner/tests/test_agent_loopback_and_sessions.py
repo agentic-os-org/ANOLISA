@@ -388,7 +388,7 @@ def reply(request):
     }, ensure_ascii=False), encoding="utf-8")
     return httpx.Response(200, content=b"data: [DONE]\n\n")
 httpx.Client = lambda **kw: client(transport=httpx.MockTransport(reply), **kw)
-agent.SessionSnapshot.latest = lambda self: sys.exit("unexpected fallback")
+agent.SessionSnapshot.latest = lambda self, *args: sys.exit("unexpected fallback")
 result = agent._run_first_turn_via_api("describe", [], [], 30, None, str(root))
 assert result == str(root / "current.jsonl"), agent.last_agent_error()
 """
