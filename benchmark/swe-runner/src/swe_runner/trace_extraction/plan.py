@@ -22,7 +22,12 @@ from typing import Any, cast
 
 from pydantic import BaseModel
 
-from swe_runner.trace_extraction.helpers import ExtractionError, _read_unique_json, parse_time_value
+from swe_runner.trace_extraction.helpers import (
+    ExtractionError,
+    _read_unique_json,
+    parse_time_value,
+    resolve_trace_io_path,
+)
 from swe_runner.trace_extraction.sources import TraceSourcePlan, TraceSourceResolveContext, resolve_trace_source_plan
 
 logger = logging.getLogger(__name__)
@@ -53,18 +58,29 @@ class TraceCollectionPlan(BaseModel):
         *,
         start: str | None = None,
         end: str = "now",
-        run_metadata_path: Path | None = None,
-        openclaw_profiles_dir: Path | None = None,
+        run_metadata_path: str | Path | None = None,
+        openclaw_profiles_dir: str | Path | None = None,
     ) -> TraceCollectionPlan:
         """Resolve raw CLI inputs into a validated trace collection plan.
 
         Raises ExtractionError on invalid input combinations.
         """
-        metadata = _load_metadata(run_metadata_path)
+        resolved_metadata_path = (
+            resolve_trace_io_path(run_metadata_path, label="run_metadata_path", expect_file=True)
+            if run_metadata_path is not None
+            else None
+        )
+        resolved_profiles_dir = (
+            resolve_trace_io_path(openclaw_profiles_dir, label="openclaw_profiles_dir", expect_dir=True)
+            if openclaw_profiles_dir is not None and (start is not None or resolved_metadata_path is not None)
+            else None
+        )
+
+        metadata = _load_metadata(resolved_metadata_path)
 
         resolved_start_ns = _resolve_start_ns(start, metadata)
 
-        should_collect = resolved_start_ns is not None or run_metadata_path is not None
+        should_collect = resolved_start_ns is not None or resolved_metadata_path is not None
         if not should_collect and end != "now":
             raise ExtractionError("--end requires --start or --run-metadata")
         if not should_collect and openclaw_profiles_dir is not None:
@@ -88,8 +104,8 @@ class TraceCollectionPlan(BaseModel):
                 start_ns=resolved_start_ns,
                 end_ns=resolved_end_ns,
                 metadata=metadata,
-                run_metadata_path=run_metadata_path,
-                source_options={"openclaw_profiles_dir": openclaw_profiles_dir},
+                run_metadata_path=resolved_metadata_path,
+                source_options={"openclaw_profiles_dir": resolved_profiles_dir},
             )
         )
         if source_plan is None:
@@ -107,14 +123,15 @@ class TraceCollectionPlan(BaseModel):
             source_plan=source_plan,
         )
 
-    def collect(self, trace_root: Path) -> list[Path] | None:
+    def collect(self, trace_root: str | Path) -> list[Path] | None:
         """Execute trace collection. Returns None if should_collect is False."""
+        resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
         if not self.should_collect:
             return None
 
         if self.source_plan is None:
             raise ExtractionError("Trace collection plan is missing a trace source")
-        return cast(TraceSourcePlan, self.source_plan).collect(trace_root)
+        return cast(TraceSourcePlan, self.source_plan).collect(resolved_trace_root)
 
 
 def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
