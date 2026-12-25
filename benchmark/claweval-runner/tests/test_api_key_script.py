@@ -70,6 +70,72 @@ def test_collect_targets_skips_incomplete_role(script_mod, tmp_path):
     assert [t["role"] for t in targets] == ["model"]
 
 
+def test_collect_targets_resolves_partial_user_agent_model_from_judge(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "model:\n  api_key: k1\n  base_url: https://a/v1\n  model_id: m1\n"
+        "judge:\n  api_key: k2\n  base_url: https://b/v1\n  model_id: m2\n"
+        "user_agent_model:\n  model_id: ua-model\n"
+    )
+    targets = script_mod.collect_targets_from_config(cfg)
+    assert [t["role"] for t in targets] == ["model", "judge", "user_agent_model"]
+    assert targets[2] == {
+        "role": "user_agent_model",
+        "api_key": "k2",
+        "base_url": "https://b/v1",
+        "model_id": "ua-model",
+    }
+
+
+def test_collect_targets_user_agent_model_blank_fields_fall_back_per_field(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "judge:\n  api_key: k2\n  base_url: https://b/v1\n  model_id: m2\n"
+        "user_agent_model:\n"
+        "  api_key: '   '\n"
+        "  base_url: https://ua/v1\n"
+        "  model_id: '  '\n"
+    )
+    targets = script_mod.collect_targets_from_config(cfg)
+    assert [t["role"] for t in targets] == ["judge", "user_agent_model"]
+    assert targets[1] == {
+        "role": "user_agent_model",
+        "api_key": "k2",
+        "base_url": "https://ua/v1",
+        "model_id": "m2",
+    }
+
+
+def test_collect_targets_skips_partial_user_agent_model_without_judge_fallback(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "model:\n  api_key: k1\n  base_url: https://a/v1\n  model_id: m1\n"
+        "judge:\n  api_key: k2\n"
+        "user_agent_model:\n  model_id: ua-model\n"
+    )
+    targets = script_mod.collect_targets_from_config(cfg)
+    assert [t["role"] for t in targets] == ["model"]
+
+
+def test_collect_targets_empty_user_agent_model_falls_back_to_judge(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "judge:\n  api_key: k2\n  base_url: https://b/v1\n  model_id: m2\n"
+        "user_agent_model: {}\n"
+    )
+    targets = script_mod.collect_targets_from_config(cfg)
+    assert [t["role"] for t in targets] == ["judge", "user_agent_model"]
+    assert targets[1] == {
+        "role": "user_agent_model",
+        "api_key": "k2",
+        "base_url": "https://b/v1",
+        "model_id": "m2",
+    }
+    deduped = script_mod.dedupe_targets(targets)
+    assert len(deduped) == 1
+    assert deduped[0]["role"] == "judge+user_agent_model"
+
+
 def test_dedupe_merges_roles(script_mod):
     raw = [
         {"role": "model", "api_key": "k", "base_url": "u", "model_id": "m"},
@@ -141,6 +207,27 @@ def test_main_no_dedupe_runs_each_role(script_mod, tmp_path):
         rc = script_mod.main(["--config", str(cfg), "--no-dedupe"])
     assert rc == 0
     assert m.call_count == 3
+
+
+def test_main_probes_resolved_partial_user_agent_model(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "model:\n  api_key: k-model\n  base_url: https://model/v1\n  model_id: model-a\n"
+        "judge:\n  api_key: k-judge\n  base_url: https://judge/v1\n  model_id: judge-a\n"
+        "user_agent_model:\n  model_id: ua-model\n"
+    )
+    fake_result = {"ok": True, "error": "", "latency_ms": 1, "reply": "pong"}
+    with patch.object(script_mod, "test_one", return_value=fake_result) as mock_test:
+        rc = script_mod.main(["--config", str(cfg)])
+    assert rc == 0
+    probed = [call.args[0] for call in mock_test.call_args_list]
+    assert [t["role"] for t in probed] == ["model", "judge", "user_agent_model"]
+    assert probed[2] == {
+        "role": "user_agent_model",
+        "api_key": "k-judge",
+        "base_url": "https://judge/v1",
+        "model_id": "ua-model",
+    }
 
 
 def test_main_returns_1_on_failure(script_mod):
