@@ -1051,6 +1051,7 @@ class TestCrontabLockDiagnostics:
 
         assert len(warnings) == 2
         assert "Failed to remove cron entries for old workspace /old" in warnings[0]
+        assert "cron jobs may still be active" in warnings[0]
         assert "Failed to install cron entries for /new" in warnings[1]
         for warning in warnings:
             assert lock_dir in warning
@@ -1094,6 +1095,7 @@ class TestCrontabLockDiagnostics:
 
         assert len(warnings) == 2
         assert "crontab -e" in warnings[0]
+        assert "cron jobs may still be active" in warnings[0]
         assert "manual retry" in warnings[1]
         for warning in warnings:
             assert lock_dir not in warning

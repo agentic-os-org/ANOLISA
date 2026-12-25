@@ -29,7 +29,7 @@ from .checkpoint_manager import (
     workspace_registration_path,
 )
 from .config import MSG_TRUNCATE_LEN, emit_diagnostic
-from .cron import CrontabManager
+from .cron import STALE_CRON_WARNING, CrontabManager
 from .tools import TOOLS, check_ws_ckpt_available
 
 # ---------------------------------------------------------------------------
@@ -113,12 +113,15 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
                     lock_err = CrontabManager.last_lock_error()
                     if lock_err is not None:
                         emit_diagnostic(
-                            f"[ws-ckpt] Cron sync failed due to cron lock failure: {lock_err.message}"
+                            f"[ws-ckpt] Cron sync failed due to cron lock failure: "
+                            f"{lock_err.message} {STALE_CRON_WARNING}"
                         )
                     else:
-                        emit_diagnostic("[ws-ckpt] Cron sync failed after 3 attempts")
+                        emit_diagnostic(
+                            f"[ws-ckpt] Cron sync failed after 3 attempts. {STALE_CRON_WARNING}"
+                        )
             except Exception as e:
-                emit_diagnostic(f"[ws-ckpt] Cron sync error: {e}")
+                emit_diagnostic(f"[ws-ckpt] Cron sync error: {e}. {STALE_CRON_WARNING}")
         auto_checkpoint = manager.config.auto_checkpoint
 
     if not auto_checkpoint:

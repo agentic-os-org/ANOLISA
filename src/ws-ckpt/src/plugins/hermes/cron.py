@@ -19,6 +19,11 @@ from typing import Callable, List, Literal, Optional
 
 logger = logging.getLogger(__name__)
 
+STALE_CRON_WARNING = (
+    "Previously installed cron jobs may still be active. "
+    "Check `crontab -l` before removing any jobs."
+)
+
 
 @dataclass(frozen=True)
 class CronLockError:
@@ -479,11 +484,12 @@ class CrontabManager:
                 if lock_err is not None:
                     warnings.append(
                         f"WARNING: Failed to remove cron entries for old workspace {old_workspace}: "
-                        f"{lock_err.message}"
+                        f"{lock_err.message} {STALE_CRON_WARNING}"
                     )
                 else:
                     warnings.append(
                         f"WARNING: Failed to remove cron entries for old workspace {old_workspace}. "
+                        f"{STALE_CRON_WARNING} "
                         f"Run `crontab -e` to manually remove lines containing -w '{old_workspace}'."
                     )
         if schedules:
