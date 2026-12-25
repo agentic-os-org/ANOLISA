@@ -105,6 +105,10 @@ class PrunePlanUnitTests(unittest.TestCase):
             "2026-12-24T23:59:59+25:00",
             "2026-12-24T23:59-08:64",
             "2026-12-2\uff14",
+            "1700000000.",
+            "1700000000.1234567890",
+            "1700000000.\uff11",
+            "9" * 5000,
             "24h; rm -rf /",
             "24h\n",
             "1h30m;id",
@@ -128,6 +132,8 @@ class PrunePlanUnitTests(unittest.TestCase):
             "2024-02-29T23:59:59.123456789+08:00",
             "2024-02-29T00:00-03:30",
             "1700000000",
+            "9223372036854775807",
+            "1700000000.5",
         ):
             with self.subTest(value=value):
                 plan = self.planner.build_plan(until=value)
@@ -181,6 +187,31 @@ class PrunePlanCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--until", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_invalid_unix_cutoff_prints_no_prune_steps(self) -> None:
+        for cutoff in ("170000000\uff10", "9223372036854775808"):
+            with self.subTest(cutoff=cutoff):
+                result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--until", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_unix_nanoseconds_survive_both_filtered_steps(self) -> None:
+        cutoff = "1700000000.000000001"
+        result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [
+                line
+                for line in result.stdout.splitlines()
+                if " prune" in line and line.startswith("docker ")
+            ],
+            [
+                f"docker system prune --filter until={cutoff}",
+                "docker volume prune",
+                f"docker builder prune --filter until={cutoff}",
+            ],
+        )
 
     def test_cli_rejects_unknown_option(self) -> None:
         result = self.run_cli("--bogus")
