@@ -151,6 +151,15 @@ def _ensure_backup_writable(config_path: str, backup_path: str) -> bool:
     return False
 
 
+def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
+    """Put back a pre-existing ``.bak`` symlink after a failed config replace."""
+    try:
+        os.remove(backup_path)
+        os.symlink(link_target, backup_path)
+    except OSError:
+        pass
+
+
 def _try_merge_lock(target: str) -> int:
     # Replacing the settings changes its inode. Keep the lock on an object
     # that survives publication, even when the destination is initially absent.
@@ -440,8 +449,14 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
         if keep_mode != 0o600 and not hasattr(os, "fchmod"):
             os.chmod(staging, keep_mode)
         backup_created = False
+        backup_link = None
         if backup_path is not None:
             backup_created = _ensure_backup_writable(config_path, backup_path)
+            if not backup_created:
+                try:
+                    backup_link = os.readlink(backup_path)
+                except OSError:
+                    backup_link = None
             try:
                 _backup_privately(config_path, backup_path)
             except OSError as backup_error:
@@ -456,6 +471,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                     os.remove(backup_path)
                 except OSError:
                     pass
+            elif backup_link is not None:
+                _restore_backup_symlink(backup_path, backup_link)
             raise
         if backup_path is not None:
             print(f"WARNING: Original kept at {backup_path}", file=sys.stderr)

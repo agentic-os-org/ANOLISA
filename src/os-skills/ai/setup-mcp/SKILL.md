@@ -139,7 +139,7 @@ python3 __SKILL_DIR__/scripts/validate_mcp.py '<json>' --merge <config_path>
 - `ERROR: Config path is required` / `ERROR: Config path must not contain NUL bytes` —— 传入的配置路径为空、仅含空白字符或包含 NUL 字节（`\x00`），`--merge` 和 `--check` 会在访问文件系统前直接拒绝并返回 1，不会创建空白文件名文件，也不会因 `ValueError` 崩溃。请传入有效的配置文件路径后重试。
 - `ERROR: Config in ... is not a JSON object; refusing to overwrite it` —— 已有配置虽是合法 JSON，但根是数组、字符串、数字、布尔值或 `null`，无法安全合并。脚本返回 1，原文件保持不变。停下来把路径和错误原文告诉用户，**不要自行清空、改写或重建这个文件**；由用户确认如何修复已有内容后再重试。
 - `ERROR: Cannot decode ... as UTF-8` —— 文件里有非 UTF-8 字节，不是 JSON 语法问题，**重复重试也一定同样失败**。停下来把这个路径和错误原文告诉用户，让他自己决定，**不要自行改写或重建这个文件**：脚本正是为了不误删里面的设置才拒绝写入的。
-- `WARNING: Could not parse ...` + `WARNING: Original kept at <path>.bak` —— JSON 语法非法，且 `<path>.bak` 还不存在。脚本会先完成新配置暂存文件（写入、设权限并 `fsync`），再以原子方式把原文件备份到 `<path>.bak`（权限固定为 `0600`，仅文件所有者可读写），最后原子替换正本；若暂存失败则不会生成 `.bak`，若最终替换正本失败则会尽力清理本次新建的 `.bak` 以便直接重试；该路径上已有的符号链接仍会被直接替换，不会跟随目标。修好语法后重试即可；确认无误后可以删掉这次生成的 `.bak`（它在 `.copilot-shell/` 下，不在仓库 `.gitignore` 里，会出现在 `git status` 中）。
+- `WARNING: Could not parse ...` + `WARNING: Original kept at <path>.bak` —— JSON 语法非法，且 `<path>.bak` 还不存在。脚本会先完成新配置暂存文件（写入、设权限并 `fsync`），再以原子方式把原文件备份到 `<path>.bak`（权限固定为 `0600`，仅文件所有者可读写），最后原子替换正本；若暂存失败则不会生成 `.bak`，若最终替换正本失败则会尽力清理本次新建的 `.bak` 以便直接重试；该路径上已有的符号链接仍会被直接替换，不会跟随目标，若最终替换正本失败则会把该符号链接恢复原样，重试时仍按符号链接处理。修好语法后重试即可；确认无误后可以删掉这次生成的 `.bak`（它在 `.copilot-shell/` 下，不在仓库 `.gitignore` 里，会出现在 `git status` 中）。
 - `ERROR: Cannot back up ...: backup already exists at ...; refusing to overwrite it` —— JSON 语法非法，且 `<path>.bak` 处已经有文件（不是符号链接），也就是更早留下的恢复副本。脚本返回 1 并拒绝合并，原文件和已有的 `.bak` 都保持原样，没有任何文件被改写。**重复重试也一定同样失败**。停下来把这两个路径和错误原文告诉用户，由他决定如何处理已有的 `.bak`；**未经用户决定，不要自行删除或重命名那个 `.bak`**：脚本正是为了保住那份更早的配置才拒绝写入的。
 
 以上几种之外的报错照错误信息修正后重试，不要把错误丢给用户。

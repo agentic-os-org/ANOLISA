@@ -213,6 +213,143 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
             self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
             self.assertEqual(sorted(p.name for p in root.iterdir()), ["mcp.json"])
 
+    def _fail_on_config_replace(self, module, config: Path):
+        real_replace = module.os.replace
+
+        def _replace(src, dst, *args, **kwargs):
+            if Path(dst).resolve() == config.resolve():
+                raise OSError("simulated replace failure")
+            return real_replace(src, dst, *args, **kwargs)
+
+        return mock.patch.object(module.os, "replace", side_effect=_replace)
+
+    def test_failed_replace_restores_preexisting_backup_symlink(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if not _can_create_symlinks(root):
+                self.skipTest("symlinks unavailable in this environment")
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            victim = root / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            backup = root / "mcp.json.bak"
+            backup.symlink_to(victim)
+
+            stderr = io.StringIO()
+            with self._fail_on_config_replace(module, config), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("ERROR: Cannot write", stderr.getvalue())
+            self.assertTrue(backup.is_symlink(), "the pre-existing .bak symlink must be restored")
+            self.assertEqual(os.readlink(backup), str(victim))
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir()),
+                ["mcp.json", "mcp.json.bak", "victim.txt"],
+            )
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertFalse(backup.is_symlink())
+            self.assertEqual(backup.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+            merged = json.loads(config.read_text(encoding="utf-8"))
+            self.assertIn("fresh", merged["mcpServers"])
+
+    def test_failed_replace_restores_dangling_backup_symlink(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if not _can_create_symlinks(root):
+                self.skipTest("symlinks unavailable in this environment")
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            missing = root / "missing-target"
+            backup = root / "mcp.json.bak"
+            backup.symlink_to(missing)
+
+            with self._fail_on_config_replace(module, config), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertTrue(backup.is_symlink())
+            self.assertEqual(os.readlink(backup), str(missing))
+            self.assertFalse(missing.exists())
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+
+    def test_failed_replace_removes_newly_created_backup(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+
+            with self._fail_on_config_replace(module, config), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["mcp.json"])
+
+    def test_failed_backup_replace_leaves_symlink_intact(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if not _can_create_symlinks(root):
+                self.skipTest("symlinks unavailable in this environment")
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            victim = root / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            backup = root / "mcp.json.bak"
+            backup.symlink_to(victim)
+            real_replace = module.os.replace
+
+            def _replace(src, dst, *args, **kwargs):
+                if Path(dst).resolve() == backup.resolve():
+                    raise OSError("simulated backup failure")
+                return real_replace(src, dst, *args, **kwargs)
+
+            stderr = io.StringIO()
+            with mock.patch.object(module.os, "replace", side_effect=_replace), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("ERROR: Cannot back up", stderr.getvalue())
+            self.assertTrue(backup.is_symlink())
+            self.assertEqual(os.readlink(backup), str(victim))
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+
+    def test_failed_replace_preserves_relative_symlink_target(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if not _can_create_symlinks(root):
+                self.skipTest("symlinks unavailable in this environment")
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            victim = root / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            backup = root / "mcp.json.bak"
+            backup.symlink_to("victim.txt")
+
+            with self._fail_on_config_replace(module, config), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertTrue(backup.is_symlink())
+            self.assertEqual(os.readlink(backup), "victim.txt")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
 
 if __name__ == "__main__":
     unittest.main()
