@@ -430,3 +430,24 @@ def test_find_latest_batch_dir_skips_unreadable_entries(tmp_path: Path) -> None:
 
     with patch.object(Path, "stat", fail_bad_stat):
         assert report_paths.find_latest_batch_dir(root) == good
+
+
+@pytest.mark.parametrize("bad", [None, 42, True, ["x"], {"name": "x"}])
+def test_project_task_normalizes_non_string_text_metadata(bad: object) -> None:
+    projected = report_evidence.project_task(
+        "t1",
+        {
+            "task_name": bad,
+            "category": bad,
+            "difficulty": bad,
+            "judge_rubric": bad,
+            "scoring_components": [{"name": "accuracy"}],
+            "primary_dimensions": ["accuracy"],
+        },
+    )
+    assert projected["task_name"] == ""
+    assert projected["category"] == ""
+    assert projected["difficulty"] == ""
+    assert projected["judge_rubric"] == ""
+    assert projected["scoring_components"] == [{"name": "accuracy"}]
+    assert projected["primary_dimensions"] == ["accuracy"]

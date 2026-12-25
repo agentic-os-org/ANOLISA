@@ -154,6 +154,11 @@ def _list_metadata(value: Any) -> list:
     return value if isinstance(value, list) else []
 
 
+def _text_metadata(value: Any) -> str:
+    """Treat non-string task metadata as absent text."""
+    return value if isinstance(value, str) else ""
+
+
 def _dimension_names(value: Any) -> list[str]:
     """Keep only non-blank string entries from primary_dimensions."""
     if not isinstance(value, list):
@@ -163,20 +168,16 @@ def _dimension_names(value: Any) -> list[str]:
 
 def project_task(task_id: str, data: dict) -> dict[str, Any]:
     prompt = data.get("prompt")
-    prompt_text = prompt.get("text") if isinstance(prompt, dict) else ""
-    if not isinstance(prompt_text, str):
-        prompt_text = ""
-    reference_solution = data.get("reference_solution")
-    if not isinstance(reference_solution, str):
-        reference_solution = ""
+    prompt_text = _text_metadata(prompt.get("text") if isinstance(prompt, dict) else "")
+    reference_solution = _text_metadata(data.get("reference_solution"))
     return {
         "task_id": data.get("task_id", task_id),
-        "task_name": data.get("task_name", ""),
-        "category": data.get("category", ""),
-        "difficulty": data.get("difficulty", ""),
+        "task_name": _text_metadata(data.get("task_name")),
+        "category": _text_metadata(data.get("category")),
+        "difficulty": _text_metadata(data.get("difficulty")),
         "prompt": prompt_text[:300],
         "scoring_components": _list_metadata(data.get("scoring_components", [])),
-        "judge_rubric": data.get("judge_rubric", ""),
+        "judge_rubric": _text_metadata(data.get("judge_rubric")),
         "reference_solution": reference_solution[:300],
         "primary_dimensions": _dimension_names(data.get("primary_dimensions", [])),
     }
