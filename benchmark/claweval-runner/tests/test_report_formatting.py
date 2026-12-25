@@ -714,3 +714,62 @@ def test_valid_task_ids_preserved_exact_without_trimming_or_case_folding(
                 {"task_id": " T001 ", "trials": []},
             ]
         )
+
+
+def test_null_trace_keeps_trial_like_missing_trace(entrypoint: ModuleType) -> None:
+    batch = [
+        {
+            "task_id": "T001",
+            "trials": [
+                {"trace": None, "passed": False, "error": "worker timed out"},
+                {"trace": "T001_abc123.jsonl", "passed": True},
+            ],
+        }
+    ]
+    missing = [
+        {
+            "task_id": "T001",
+            "trials": [
+                {"passed": False, "error": "worker timed out"},
+                {"trace": "T001_abc123.jsonl", "passed": True},
+            ],
+        }
+    ]
+    entrypoint.validate_pass_flags(batch)
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = build(batch)
+    assert rows == build(missing)
+    assert entrypoint.extract_trial_hash(None) == ""
+
+    header, *trial_rows = rows
+    assert [row[header.index("Trial ID")] for row in trial_rows] == ["", "abc123"]
+    assert trial_rows[0][header.index("Passed")] == "N"
+    assert trial_rows[0][header.index("Failure Reason")] == "worker timed out"
+    assert trial_rows[1][header.index("Passed")] == "Y"
+
+    parsed = list(csv.DictReader(entrypoint.render_csv(rows).splitlines()))
+    assert [row["Trial ID"] for row in parsed] == ["", "abc123"]
+    assert parsed[0]["Failure Reason"] == "worker timed out"
+
+
+@pytest.mark.parametrize("entrypoint", ["analyze"], indirect=True)
+def test_structured_report_keeps_null_trace_trial(entrypoint: ModuleType) -> None:
+    report = entrypoint.build_structured_data(
+        [
+            {
+                "task_id": "T001",
+                "trials": [
+                    {"trace": None, "passed": False, "error": "worker timed out"},
+                    {"trace": "T001_abc123.jsonl", "passed": True},
+                ],
+            }
+        ],
+        {},
+        "batch",
+    )
+    trials = report["tasks"][0]["trials"]
+    assert trials[0]["trial_id"] == ""
+    assert trials[0]["error"] == "worker timed out"
+    assert trials[0]["passed"] is False
+    assert trials[1]["trial_id"] == "abc123"
+    assert trials[1]["passed"] is True

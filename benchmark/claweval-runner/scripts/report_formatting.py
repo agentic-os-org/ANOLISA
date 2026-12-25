@@ -132,8 +132,11 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
     return result
 
 
-def trace_filename(trace_field: str) -> str:
+def trace_filename(trace_field: str | None) -> str:
     """Read archived drive and UNC paths independently of the reporting host."""
+    if not trace_field:
+        # Failed trials can record an explicit null trace instead of omitting it.
+        return ""
     if ntpath.isabs(trace_field) and ntpath.splitdrive(trace_field)[0]:
         basename = ntpath.basename(trace_field)
         if basename or not trace_field.startswith("//"):
@@ -141,7 +144,7 @@ def trace_filename(trace_field: str) -> str:
     return os.path.basename(trace_field)
 
 
-def extract_trial_hash(trace_field: str) -> str:
+def extract_trial_hash(trace_field: str | None) -> str:
     """Extract the hash part from a trace field.
 
     E.g. 'traces/.../M001_clock_8a61ea06.jsonl' -> '8a61ea06'
