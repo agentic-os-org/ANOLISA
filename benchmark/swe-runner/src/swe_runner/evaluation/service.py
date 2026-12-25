@@ -25,7 +25,7 @@ import os
 import stat
 import tarfile
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from io import BytesIO, StringIO
 from pathlib import Path, PurePosixPath
@@ -176,7 +176,48 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         )
 
 
-def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str) -> None:
+def _local_instance_ids(source: Path) -> Iterator[str]:
+    """Stream JSONL rows and read only the ID column from Parquet."""
+    try:
+        if source.suffix == ".parquet":
+            from pyarrow.parquet import ParquetFile  # type: ignore[import-untyped]
+
+            with source.open("rb") as stream:
+                parquet = ParquetFile(stream)
+                for batch in parquet.iter_batches(columns=["instance_id"], use_threads=False):
+                    yield from batch.column("instance_id").to_pylist()
+            return
+
+        with source.open(encoding="utf-8-sig") as text:
+            rows: Iterable[dict[str, Any]]
+            if source.suffix == ".json":
+                rows = json.load(text)
+                if not isinstance(rows, list):
+                    return  # Only an array can contain multiple rows. Leave other layouts to the harness.
+            else:
+                rows = (json.loads(line) for line in text if line.strip())
+            for row in rows:
+                yield row["instance_id"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PredictionInputError(
+            "Cannot read instance IDs from the local dataset. Check the file and use a fresh --run-id if it changed."
+        ) from exc
+
+
+def _check_selected_ids(source: Path, selected: set[str]) -> None:
+    """SWE-bench keys each worker's output and resume check by instance ID."""
+    seen: set[str] = set()
+    for iid in _local_instance_ids(source):
+        if not isinstance(iid, str) or iid not in selected:
+            continue
+        if iid in seen:
+            raise PredictionInputError(
+                f"Duplicate instance_id {iid!r} in the local dataset. Keep one row per selected instance."
+            )
+        seen.add(iid)
+
+
+def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, selected: set[str]) -> None:
     """Bind new file-backed runs to the bytes used for grading, not just a filename."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
 
@@ -190,6 +231,8 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str) -> No
         # Never backfill an old run with today's data. Check for an empty run
         # before looking for the record so a concurrent creator is not ignored.
         file_backed = local and source.is_file()
+        if file_backed:
+            _check_selected_ids(source, selected)
         initialize = file_backed and (not run.exists() or not any(run.iterdir()))
         if not initialize:
             try:
@@ -437,7 +480,7 @@ def run_evaluation(
 
     _verify_run_dataset(output_dir, run_id, dataset_name, split)
     _verify_completed_patches(output_dir, run_id, predictions)
-    _check_local_dataset(output_dir, run_id, source)
+    _check_local_dataset(output_dir, run_id, source, set(instance_ids))
 
     from swebench import run_evaluation as swebench_run_evaluation
 

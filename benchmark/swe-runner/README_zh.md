@@ -459,6 +459,10 @@ OpenClaw profile、session 和 sandbox agent。
 工具会在发布预测前核对解析后的数据集和分区。评测来源变化、`run.json` 无法读取
 或含有重复字段时，请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
 
+使用本地 `.json`、`.jsonl` 或 `.parquet` 文件评测时，请为每个选中的实例 ID
+只保留一行数据。同一 ID 的两行数据会共用一份评测结果。若选中的 ID 重复，
+`evaluate` 会在发布预测前停止。未选中的 ID 重复不影响本次评测。
+
 使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
 SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
 也要换用新的 `--run-id`。评测过程中请勿修改文件。此检查不适用于 Hub 数据集、
