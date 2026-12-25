@@ -703,10 +703,12 @@ def harden_output_streams():
 
 
 def validate_provider_api(value, flag="--provider-api"):
-    """Reject empty, whitespace-only, or control-character provider API values.
+    """Reject empty, whitespace-only, or whitespace/control-character provider API values.
 
     A typo such as "anthropic" silently disabled the model pre-flight check
-    while the empty value was written to models.providers.<id>.api.
+    while the empty value was written to models.providers.<id>.api. An
+    embedded space such as "anthropic messages" was written verbatim and
+    skipped the same pre-flight check.
     """
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
@@ -716,10 +718,10 @@ def validate_provider_api(value, flag="--provider-api"):
             f"Invalid value for {flag}: provider API must not be empty or whitespace-only. "
             f"Pass 'anthropic-messages' (default) or 'openai-completions'."
         )
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+    if _has_forbidden_id_chars(normalized):
         raise SystemExit(
             f"Invalid value for {flag}: provider API {normalized!r} must not contain "
-            "control characters."
+            "whitespace or control characters."
         )
     return normalized
 
@@ -778,11 +780,12 @@ def build_model(model_id, args):
 
 
 def validate_dingtalk_policy(value, flag):
-    """Reject empty, whitespace-only, or control-character DingTalk values.
+    """Reject empty, whitespace-only, or whitespace/control-character DingTalk values.
 
     These land verbatim in channels.dingtalk; an empty policy or a control
     character in the message type is not something OpenClaw can interpret,
-    and an empty dm/group policy silently disables the channel's routing.
+    and an empty dm/group policy silently disables the channel's routing. An
+    embedded space such as "open allowlist" is not a policy OpenClaw knows.
     """
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
@@ -792,23 +795,26 @@ def validate_dingtalk_policy(value, flag):
             f"Invalid value for {flag}: must not be empty or whitespace-only. "
             "Pass a plain value such as 'open' (dm/group policy) or 'markdown' (message type)."
         )
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+    if _has_forbidden_id_chars(normalized):
         raise SystemExit(
-            f"Invalid value for {flag}: {normalized!r} must not contain control characters."
+            f"Invalid value for {flag}: {normalized!r} must not contain whitespace or "
+            "control characters."
         )
     return normalized
 
 
 def clean_dingtalk_credential(value, flag):
-    """Trim a DingTalk credential; reject whitespace-only or control-character input.
+    """Trim a DingTalk credential; reject whitespace-only or whitespace/control input.
 
     The value is never echoed, since it may be the client secret.
     """
     normalized = value.strip()
     if not normalized:
         raise SystemExit(f"Invalid value for {flag}: must not be empty or whitespace-only.")
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
-        raise SystemExit(f"Invalid value for {flag}: must not contain control characters.")
+    if _has_forbidden_id_chars(normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: must not contain whitespace or control characters."
+        )
     return normalized
 
 
