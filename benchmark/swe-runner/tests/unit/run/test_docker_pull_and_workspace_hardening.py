@@ -344,8 +344,28 @@ def test_remove_path_returns_false_when_path_inspection_raises(tmp_path: Path) -
     target = tmp_path / "workdir"
     target.mkdir()
 
-    with patch.object(Path, "exists", side_effect=PermissionError("access denied")):
+    with patch.object(Path, "lstat", side_effect=PermissionError("access denied")):
         assert _remove_path(target) is False
+
+
+def test_remove_path_returns_false_when_final_inspection_is_inaccessible(tmp_path: Path) -> None:
+    work_file = tmp_path / "locked-work-file"
+    work_file.write_text("locked", encoding="utf-8")
+    real_lstat = Path.lstat
+    calls = 0
+
+    def flaky_lstat(path: Path):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise PermissionError("stat denied")
+        return real_lstat(path)
+
+    with (
+        patch.object(Path, "lstat", flaky_lstat),
+        patch.object(Path, "unlink", side_effect=PermissionError("unlink denied")),
+    ):
+        assert _remove_path(work_file) is False
 
 
 def test_cleanup_remove_error_does_not_mask_primary_interrupt(tmp_path: Path) -> None:

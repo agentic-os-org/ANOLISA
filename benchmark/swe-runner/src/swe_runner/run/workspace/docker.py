@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import shutil
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -59,17 +60,29 @@ def _default_work_dir(instance_id: str) -> Path:
 def _remove_path(path: Path) -> bool:
     """Best-effort removal of a directory, file, symlink, or junction; return whether removed."""
     try:
-        is_link = path.is_symlink() or path.is_junction()
-        if not is_link and not path.exists():
-            return False
-        if is_link or not path.is_dir():
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+    try:
+        is_link = stat.S_ISLNK(st.st_mode) or path.is_junction()
+        if is_link or not stat.S_ISDIR(st.st_mode):
             with contextlib.suppress(OSError):
                 path.unlink()
         else:
             shutil.rmtree(path, ignore_errors=True)
-        return not path.is_symlink() and not path.is_junction() and not path.exists()
     except OSError:
         return False
+
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _force_remove_container(
