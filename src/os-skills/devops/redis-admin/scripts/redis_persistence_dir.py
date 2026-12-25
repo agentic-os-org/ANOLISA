@@ -95,7 +95,7 @@ def _uri_host(uri):
         return False, ""
     if "@" in rest:
         rest = rest.split("@", 1)[1]
-    authority = rest.split("/", 1)[0]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
     if authority.startswith("["):
         end = authority.find("]")
         host = authority[1:end] if end != -1 else authority[1:]
