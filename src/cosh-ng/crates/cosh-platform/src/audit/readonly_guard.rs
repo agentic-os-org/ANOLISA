@@ -15,11 +15,13 @@ pub(super) fn has_write_capability(action: &Action) -> bool {
     match action.operation.as_str() {
         "date" => date_sets_clock(&args),
         "file" => file_compiles_magic(&args),
+        "hostname" => !hostname_is_read_only(&args),
         "ifconfig" => !ifconfig_is_read_only(&args),
         "ip" => !ip_is_read_only(&args),
         "journalctl" => journalctl_has_side_effects(&args),
         "rg" => rg_runs_external_program(&args),
         "sort" => sort_writes_or_runs_program(&args),
+        "ss" => ss_writes_or_kills(&args),
         "uniq" => !uniq_is_read_only(&args),
         _ => false,
     }
@@ -246,6 +248,41 @@ fn ifconfig_is_read_only(args: &[&str]) -> bool {
         }
     }
     operands <= 1
+}
+
+/// `hostname NAME`, `-F FILE` and `-b` set the host (or NIS domain) name;
+/// only the display flags and no operand are read-only.
+fn hostname_is_read_only(args: &[&str]) -> bool {
+    args.iter().all(|token| match token.strip_prefix("--") {
+        Some(long) => matches!(
+            long,
+            "alias"
+                | "all-fqdns"
+                | "domain"
+                | "fqdn"
+                | "long"
+                | "ip-address"
+                | "all-ip-addresses"
+                | "short"
+                | "yp"
+                | "nis"
+                | "version"
+                | "help"
+        ),
+        None => token.strip_prefix('-').is_some_and(|flags| {
+            !flags.is_empty() && flags.chars().all(|flag| "aAdfiIsyVh".contains(flag))
+        }),
+    })
+}
+
+/// `ss -K` force-closes sockets and `ss -D FILE` writes a raw dump to FILE.
+fn ss_writes_or_kills(args: &[&str]) -> bool {
+    args.iter().any(|token| {
+        is_long_option_prefix(token, "--kill", 3)
+            || is_long_option_prefix(token, "--diag", 4)
+            || short_cluster_has(token, 'K', "fAFN")
+            || short_cluster_has(token, 'D', "fAFN")
+    })
 }
 
 fn uniq_is_read_only(args: &[&str]) -> bool {
