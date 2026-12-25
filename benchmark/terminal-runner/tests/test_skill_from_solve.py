@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -192,3 +193,19 @@ def test_trial_dataset_and_opt_in_are_scoped_to_one_agent(runner, tmp_path, monk
     other = runner.OpenClawExternalAgent()
     other._task_name = "sample-task"
     assert other._load_skill_hint() == "host hint"
+
+
+@pytest.mark.parametrize("source", [b"echo bad\x00hint", b"cat <<EOF\nbody\x00text\nEOF"])
+def test_unusable_solution_hint_keeps_prompt_launchable(runner, tmp_path, source):
+    solution = tmp_path / "sample-task/solution/solve.sh"
+    solution.parent.mkdir(parents=True)
+    solution.write_bytes(source)
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"DATASET_DIR": str(tmp_path), "SKILL_FROM_SOLUTION": "1"}
+    )
+    agent._task_name = "sample-task"
+    agent._skill_hint = agent._load_skill_hint()
+    prompt = agent._build_initial_instruction("original task", "container")
+    subprocess.run([sys.executable, "-c", "pass", "--message", prompt], check=True)
+    assert agent._skill_hint == ""
+    assert "original task" in prompt
