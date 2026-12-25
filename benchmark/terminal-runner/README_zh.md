@@ -143,9 +143,12 @@ External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机�
 `agents.defaults.model` 可以是模型名称，也可以是带有 `primary` 和
 `fallbacks` 的对象。对于对象形式，试验会替换 `primary`，并保留原有的备用模型。
 
-External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
+External agent 使用 OpenClaw 最近返回的非空 `meta.agentMeta.sessionId` 设置
+下一次调用的 `--session-id`，并按该会话统计每轮 token 用量。如果后续回复更换
+了 ID，只统计新会话的用量。回复缺少 ID 时沿用上次的选择。Harbor 中的
+`openclaw.session_id` 仍反映最后一条回复本身提供的 ID。已知会话 ID 时，
 只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
-OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL
+如果所有轮次都未返回 ID，运行器读取本次试验配置目录中最新的会话 JSONL
 普通文件，跳过稍后写入的 `*.trajectory.jsonl` 轨迹文件。如果选中的
 会话没有可用轮次，运行器会省略用量，不会借用旧会话的统计。
 

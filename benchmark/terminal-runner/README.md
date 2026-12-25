@@ -145,9 +145,13 @@ name or an object with `primary` and `fallbacks` in the host's
 `agents.defaults.model`. For an object, the trial overrides `primary` and keeps
 the configured fallbacks.
 
-The external agent attributes per-round token usage to the session ID returned
-by OpenClaw. When that ID is known, the matching session JSONL must be present
-to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
+The external agent uses the latest nonblank `meta.agentMeta.sessionId`
+returned by OpenClaw for the next `--session-id` and for per-round usage.
+If a later reply switches IDs, only the new transcript supplies token counts.
+A missing ID leaves the current selection unchanged. Harbor's
+`openclaw.session_id` still describes the final reply when available.
+When an ID is known, the matching session JSONL must be present
+to include `session_tokens` in the trial metadata. If no turn returns an ID,
 the runner uses the newest regular session JSONL in the trial profile.
 It ignores `*.trajectory.jsonl` files even if they were written later.
 If the selected transcript has no usable rounds, the runner omits usage
