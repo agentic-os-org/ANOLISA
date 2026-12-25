@@ -795,6 +795,9 @@ tool payloads do not affect accounting.
 
 When the runtime events table has a `session_id` column, only aggregates
 from the billed session can confirm or contradict its turn totals.
+Session IDs must match as exact text, including case and trailing spaces.
+For example, an aggregate for `Run-A` cannot confirm usage for `run-a`
+even if the column uses SQLite's `NOCASE` collation.
 If only other sessions have aggregates, the instance appears in
 `instances_without_aggregate`. A disagreement within the billed session
 still produces a report and a nonzero exit. Stores without that column

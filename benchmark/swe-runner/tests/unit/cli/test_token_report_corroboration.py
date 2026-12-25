@@ -167,6 +167,41 @@ def test_aggregate_belongs_to_the_billed_session(
         assert instance["reported_aggregate"]["input"] == local_input
 
 
+@pytest.mark.parametrize(
+    ("column", "billed_id", "foreign_input"),
+    [
+        ("SESSION_ID TEXT DEFAULT 'other'", "sample", 30),
+        ("session_id TEXT COLLATE NOCASE DEFAULT 'SAMPLE'", "sample", 30),
+        ("session_id TEXT COLLATE RTRIM DEFAULT 'sample '", "sample", 99),
+        ("session_id NUMERIC DEFAULT 1", "001", 30),
+        pytest.param(
+            "session_id TEXT AS ('other')",
+            "sample",
+            30,
+            marks=pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 31), reason="requires generated columns"),
+        ),
+    ],
+)
+def test_foreign_aggregate_requires_exact_session_id(
+    tmp_path: Path, column: str, billed_id: str, foreign_input: int
+) -> None:
+    root = tmp_path / "profiles"
+    usage = {"input": foreign_input, "output": 4, "cacheRead": 10}
+    store = make_profile(root, "case", [("model.completed", usage)])
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("UPDATE transcript_events SET session_id = ?", (billed_id,))
+        db.execute("ALTER TABLE trajectory_runtime_events ADD COLUMN " + column)
+
+    target = tmp_path / "report.json"
+    result = token_report(root, target)
+    assert result.exit_code == 0, result.output
+    report = json.loads(target.read_bytes())
+    assert report["totals"]["instances_without_aggregate"] == ["case"]
+    assert report["instances"]["case"]["aggregate_agrees"] is None
+    assert report["instances"]["case"]["reported_aggregate"] is None
+    assert report["totals"]["prompt_tokens"] == 40
+
+
 def test_missing_turns_do_not_hide_nonzero_session_usage(tmp_path: Path) -> None:
     root = tmp_path / "profiles"
     store = make_profile(root, "case-a", [("model.completed", {"input": 30, "output": 4, "cacheRead": 10})])
