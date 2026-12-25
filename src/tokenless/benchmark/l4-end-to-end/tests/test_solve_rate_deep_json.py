@@ -175,7 +175,9 @@ def test_mixed_prediction_list_keeps_submitted_patch_unscored(tmp_path: Path) ->
     )
     evaluation = evals / "host1/eval/repeat-1-arm-a"
     (evaluation / "evaluate").mkdir(parents=True)
-    (evaluation / "evaluate/model.run.json").write_text("{}", encoding="utf-8")
+    (evaluation / "evaluate/model.run.json").write_text(
+        json.dumps({"resolved_ids": []}), encoding="utf-8"
+    )
     digest = hashlib.sha256(preds.read_bytes()).hexdigest()
     (evaluation / ".eval-complete").write_text(f"{digest} run\n", encoding="utf-8")
 
