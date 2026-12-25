@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Run the user-data commands documented by backup-restore in a temporary home."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+DOC = (
+    Path(__file__).resolve().parents[1]
+    / "system-admin/backup-restore/references/user.md"
+)
+
+
+def _block(heading: str) -> str:
+    """Return the first bash block below the ``### heading`` line."""
+    section = DOC.read_text(encoding="utf-8").split(f"\n### {heading}\n", 1)[1]
+    return re.search(r"```bash\n(.*?)```", section, re.S).group(1)
+
+
+def _is_gnu_tar() -> bool:
+    if not shutil.which("tar"):
+        return False
+    result = subprocess.run(["tar", "--version"], capture_output=True, text=True)
+    return "GNU tar" in result.stdout
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash not available")
+class BackupRestoreUserDocsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "home/alice"
+        self.home.mkdir(parents=True)
+        self.backups = self.root / "backups"
+        self.stubs = self.root / "stubs"
+        self.stubs.mkdir()
+
+    def _run(self, script: str, home: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", "-c", script.replace("/backups/", f"{self.backups}/")],
+            env={
+                "HOME": str(home or self.home),
+                "PATH": f"{self.stubs}:{os.environ['PATH']}",
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def _write(self, path: Path, text: str, mode: int = 0o600) -> None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(mode)
+
+    def _stub(self, name: str, body: str) -> None:
+        self._write(self.stubs / name, f"#!/bin/bash\n{body}\n", 0o755)
+
+    def _saved(self, pattern: str) -> Path:
+        (path,) = self.backups.glob(pattern)
+        return path
+
+    def _restore_dotfiles(self, archive: Path, home: Path) -> subprocess.CompletedProcess:
+        script, count = re.subn(
+            r"/backups/dotfiles/\S+\.tar\.gz", f"/backups/dotfiles/{archive.name}", _block("从 dotfiles 备份恢复")
+        )
+        self.assertEqual(count, 1)
+        return self._run(script, home)
+
+    @unittest.skipUnless(_is_gnu_tar(), "the documented command needs GNU tar")
+    def test_dotfiles_return_to_the_home_directory(self) -> None:
+        self._write(self.home / ".bashrc", "echo restored\n")
+        self._write(self.home / ".ssh/config", "Host a\n")
+        backup = self._run(_block("方法二：仅备份 dotfiles（轻量）"))
+        self.assertEqual(backup.returncode, 0, backup.stderr)
+        archive = self._saved("dotfiles/dotfiles_*.tar.gz")
+
+        # The same user after a change, and another user on a new machine.
+        self._write(self.home / ".bashrc", "echo changed\n")
+        for home in (self.home, self.root / "home/bob"):
+            with self.subTest(home=home.name):
+                self._write(home / "keep", "mine\n")
+                result = self._restore_dotfiles(archive, home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.endswith("\nrestored\n"), result.stdout)
+                self.assertEqual((home / ".ssh/config").read_text(), "Host a\n")
+                self.assertEqual((home / "keep").read_text(), "mine\n")
+                self.assertFalse((home / "home").exists())
+
+    def _ssh_restore(self) -> subprocess.CompletedProcess:
+        saved = self._saved("ssh/ssh_*")
+        script, count = re.subn(
+            r"/backups/ssh/[^\s\"]+", f"/backups/ssh/{saved.name}", _block("SSH 密钥恢复")
+        )
+        self.assertEqual(count, 1)
+        self._stub("ssh-add", "exit 0")
+        return self._run(script)
+
+    def test_ssh_restore_replaces_keys_in_an_existing_directory(self) -> None:
+        ssh = self.home / ".ssh"
+        self._write(ssh / "id_ed25519", "saved\n", 0o400)
+        self._write(ssh / "id_ed25519.pub", "saved pub\n", 0o644)
+        self._write(ssh / "config.d/work", "Host w\n")
+        backup = self._run(_block("方法三：SSH 密钥备份"))
+        self.assertEqual(backup.returncode, 0, backup.stderr)
+
+        # A read-only key must be replaced as well.
+        (ssh / "id_ed25519").unlink()
+        self._write(ssh / "id_ed25519", "other\n", 0o400)
+        (ssh / "config.d/work").unlink()
+        self._write(ssh / "known_hosts", "host\n")
+
+        result = self._ssh_restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((ssh / "id_ed25519").read_text(), "saved\n")
+        self.assertEqual((ssh / "id_ed25519").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((ssh / "id_ed25519.pub").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((ssh / "config.d/work").read_text(), "Host w\n")
+        self.assertEqual((ssh / "known_hosts").read_text(), "host\n")
+        self.assertEqual(list(ssh.glob("ssh_*")), [])
+        # The keys that were replaced are still available.
+        (previous,) = self.home.glob(".ssh.bak_*")
+        self.assertEqual((previous / "id_ed25519").read_text(), "other\n")
+
+    def test_ssh_restore_creates_a_missing_directory(self) -> None:
+        self._write(self.home / ".ssh/id_rsa", "saved\n")
+        self.assertEqual(self._run(_block("方法三：SSH 密钥备份")).returncode, 0)
+        shutil.rmtree(self.home / ".ssh")
+
+        self.assertEqual(self._ssh_restore().returncode, 0)
+        self.assertEqual((self.home / ".ssh/id_rsa").read_text(), "saved\n")
+        self.assertEqual((self.home / ".ssh").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(self.home.glob(".ssh.bak_*")), [])
+
+    def _export_gpg(self, secret: str, encrypt: str) -> subprocess.CompletedProcess:
+        self._stub(
+            "gpg",
+            'case "$1" in\n'
+            "  --export) echo public ;;\n"
+            f"  --export-secret-keys) {secret} ;;\n"
+            f'  --symmetric) file="${{!#}}"; ls -l "$file" | cut -c1-10; {encrypt} ;;\n'
+            "esac",
+        )
+        return self._run("umask 022\n" + _block("方法四：GPG 密钥导出"))
+
+    def _gpg_files(self) -> list[str]:
+        names = (p.name for p in (self.backups / "gpg").glob("gpg_private_*"))
+        return sorted(re.sub(r"_\d{8}", "", name) for name in names)
+
+    def test_gpg_plaintext_is_removed_only_after_encryption(self) -> None:
+        result = self._export_gpg("echo secret", 'cp "$file" "$file.gpg"')
+        self.assertIn("-rw-------", result.stdout)
+        self.assertIn("私钥已加密保存", result.stdout)
+        self.assertEqual(self._gpg_files(), ["gpg_private.asc.gpg"])
+
+    def test_gpg_encryption_failure_keeps_the_private_export(self) -> None:
+        result = self._export_gpg("echo secret", "exit 2")
+        self.assertNotIn("私钥已加密保存", result.stdout)
+        self.assertIn("[FAIL]", result.stderr)
+        self.assertEqual(self._gpg_files(), ["gpg_private.asc"])
+        saved = self._saved("gpg/gpg_private_*")
+        self.assertEqual(saved.read_text(), "secret\n")
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    def test_gpg_empty_export_is_not_reported_as_saved(self) -> None:
+        result = self._export_gpg("true", 'cp "$file" "$file.gpg"')
+        self.assertNotIn("私钥已加密保存", result.stdout)
+        self.assertIn("[FAIL]", result.stderr)
+        self.assertEqual(self._gpg_files(), [])
+
+    def test_preview_directory_is_created_before_extraction(self) -> None:
+        block = _block("从完整家目录归档恢复")
+        self.assertLess(
+            block.index("mkdir -p /tmp/restore_preview"),
+            block.index("-C /tmp/restore_preview/"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
