@@ -205,6 +205,10 @@ invent filters that will be silently ignored. Execute one category at a time
 (containers, then images, then builder cache) and re-check `docker system df`
 in between. `scripts/docker_prune_plan.py --until 24h --volumes` prints the
 ordered inventory and prune commands without executing them.
+For a Unix cutoff, pass at least nine ASCII digits of epoch seconds with
+an optional fraction of up to nine digits, such as
+`--until 1700000000.000000001`. The planner preserves the fraction and
+rejects seconds outside the nonnegative signed 64-bit range.
 
 Before deleting, walk through `references/cleanup-safety-checklist.md`.
 
