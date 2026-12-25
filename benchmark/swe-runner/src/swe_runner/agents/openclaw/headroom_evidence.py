@@ -52,6 +52,7 @@ from swe_runner.agents.openclaw.evidence_probes import (
     string_bool,
     write_evidence_json,
 )
+from swe_runner.common.path_validation import resolve_io_path
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
 
@@ -350,7 +351,7 @@ def _tristate(value: bool | None) -> str:
 
 def write_headroom_evidence(
     *,
-    output_dir: Path,
+    output_dir: Path | str,
     instance_id: str,
     metadata: dict[str, str],
     proxy_delta: dict[str, object] | None = None,
@@ -362,6 +363,7 @@ def write_headroom_evidence(
     proxy_compression_delta` and is the only behavioural signal available; without
     it the arm cannot be called active, only configured.
     """
+    resolved_output_dir = resolve_io_path(output_dir, label="output_dir")
     run_artifacts = RunArtifacts.from_metadata(metadata)
     openclaw_artifacts = OpenClawArtifacts.from_metadata(metadata)
     config_path = openclaw_artifacts.config_file_path
@@ -431,7 +433,7 @@ def write_headroom_evidence(
         "proxy": delta or None,
     }
 
-    evidence_path = write_evidence_json(output_dir, "openclaw-headroom-evidence", instance_id, evidence)
+    evidence_path = write_evidence_json(resolved_output_dir, "openclaw-headroom-evidence", instance_id, evidence)
 
     logger.info(
         "OPENCLAW_HEADROOM_EVIDENCE instance=%s strong=%s configured=%s proxy_traffic=%s "

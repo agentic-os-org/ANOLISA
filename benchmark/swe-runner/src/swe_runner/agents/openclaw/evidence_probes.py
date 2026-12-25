@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from swe_runner.agents.openclaw.identifiers import safe_session_component
+from swe_runner.common.path_validation import has_control_chars, resolve_io_path
 
 logger = logging.getLogger(__name__)
 
@@ -313,17 +314,32 @@ def _resolve_evidence_path(evidence_dir: Path, instance_id: str) -> Path:
     return evidence_dir / f"{stem}-{digest}.json"
 
 
+def _validate_evidence_subdir(subdir: str) -> str:
+    separators = tuple(sep for sep in ("/", "\\", ":", os.sep, os.altsep) if sep)
+    if (
+        not isinstance(subdir, str)
+        or not subdir.strip()
+        or has_control_chars(subdir)
+        or subdir in {".", ".."}
+        or any(sep in subdir for sep in separators)
+    ):
+        raise ValueError(f"evidence subdir must be a single safe directory name: {subdir!r}")
+    return subdir
+
+
 def write_evidence_json(
-    output_dir: Path,
+    output_dir: Path | str,
     subdir: str,
     instance_id: str,
     evidence: Mapping[str, Any],
 ) -> Path | None:
     """Atomically write an evidence JSON file without following symlinks or clobbering collisions."""
-    if _safe_is_symlink(output_dir):
-        logger.warning("Refusing to write evidence into symlinked output directory: %s", output_dir)
+    resolved_output_dir = resolve_io_path(output_dir, label="output_dir")
+    validated_subdir = _validate_evidence_subdir(subdir)
+    if _safe_is_symlink(resolved_output_dir):
+        logger.warning("Refusing to write evidence into symlinked output directory: %s", resolved_output_dir)
         return None
-    evidence_dir = output_dir / subdir
+    evidence_dir = resolved_output_dir / validated_subdir
     if _safe_is_symlink(evidence_dir):
         logger.warning("Refusing to write evidence into symlinked evidence directory: %s", evidence_dir)
         return None
