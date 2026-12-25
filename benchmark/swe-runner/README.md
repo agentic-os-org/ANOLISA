@@ -140,7 +140,7 @@ swe-runner
 3. Loads the dataset and applies filters.
 4. Prepares one workspace per instance.
 5. Invokes the selected agent adapter.
-6. Extracts git diff from the workspace as `model_patch`.
+6. Extracts the workspace diff as `model_patch`. An untracked nested Git repository without a commit is skipped so edits in the parent project are retained.
 7. Writes per-instance results, `preds.json`, input manifests, and run metadata.
 
 ### Datasets

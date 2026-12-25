@@ -136,7 +136,7 @@ swe-runner
 3. 加载数据集并应用过滤条件。
 4. 为每个实例准备工作区。
 5. 调用对应 agent adapter。
-6. 从工作区提取 git diff 作为 `model_patch`。
+6. 从工作区提取 Git 差异作为 `model_patch`。若工作区内有未跟踪且尚无提交的嵌套 Git 仓库，提取时会跳过该仓库，保留父项目的修改。
 7. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
 
 ### 数据集

@@ -47,10 +47,6 @@ def extract_patch(
     """
     if work_dir is not None:
         try:
-            # ``git add -A`` without an explicit pathspec keeps the existing
-            # contract of honouring ``.gitignore`` / ``.git/info/exclude`` and
-            # avoids noisy ``paths are ignored`` warnings that would flip the
-            # exit code to 1 on otherwise-healthy repos.
             stage_all(work_dir)
             # Intentionally NO ``--binary``: produce a text-only diff.
             raw = cached_diff(

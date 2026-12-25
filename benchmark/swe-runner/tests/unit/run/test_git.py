@@ -102,6 +102,30 @@ def test_get_git_status_porcelain_preserves_unstaged_column(tmp_path: Path) -> N
     assert get_git_status_porcelain(tmp_path) == " M notes.txt"
 
 
+def test_stage_all_recovers_from_a_subdirectory_without_losing_deletions(tmp_path: Path) -> None:
+    run_git(["init"], work_dir=tmp_path, check=True)
+    (tmp_path / "old").touch()
+    stage_all(tmp_path)
+    (tmp_path / "old").unlink()
+    run_git(["init", "scratch"], work_dir=tmp_path, check=True)
+    subdir = tmp_path / "src"
+    subdir.mkdir()
+    (subdir / "new").touch()
+
+    stage_all(subdir)
+
+    assert run_git(["ls-files"], work_dir=tmp_path, check=True).stdout.splitlines() == ["src/new"]
+
+
+def test_stage_all_preserves_unrelated_git_errors(tmp_path: Path) -> None:
+    run_git(["init"], work_dir=tmp_path, check=True)
+    (tmp_path / ".git/index.lock").touch()
+    with pytest.raises(GitCommandError) as failure:
+        stage_all(tmp_path)
+    assert failure.value.command[-2:] == ("add", "-A")
+    assert "index.lock" in failure.value.output
+
+
 def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
     calls: list[tuple[str, ...]] = []
 
