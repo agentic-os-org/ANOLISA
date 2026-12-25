@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
-use crate::ns::paths::{relative_to_mount, resolve_path};
+use crate::ns::paths::{is_reserved_mount_path, relative_to_mount, resolve_path};
 use crate::safe_fs;
 use crate::service::MemoryService;
 
@@ -37,8 +37,8 @@ pub struct GrepHit {
     pub text: String,
 }
 
-/// Regex search across files under `opts.dir`. The `.anolisa` meta dir is
-/// always excluded; non-UTF8 lines are skipped.
+/// Regex search across files under `opts.dir`. Reserved top-level segments
+/// (`.anolisa`, `.git*`) are always excluded; non-UTF8 lines are skipped.
 pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec<GrepHit>> {
     if pattern.is_empty() {
         let err = MemoryError::InvalidArgument("empty pattern".into());
@@ -82,13 +82,12 @@ pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec
     };
 
     let max = opts.max.unwrap_or(DEFAULT_MAX_HITS);
-    let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
     let mut hits = Vec::new();
 
     'outer: for entry in WalkDir::new(&dir)
         .max_depth(MAX_DEPTH)
         .into_iter()
-        .filter_entry(|e| !e.path().starts_with(&meta_dir))
+        .filter_entry(|e| !is_reserved_mount_path(&svc.mount, e.path()))
     {
         let entry = match entry {
             Ok(e) => e,
