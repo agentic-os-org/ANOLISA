@@ -68,7 +68,8 @@ sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_SCRIPT_DIR))
 
 from run_task_compare import (
-    run_native_batch, run_ce_runner_batch, CLAW_EVAL_DIR,
+    CLAW_EVAL_DIR, _resolve_config, _validate_file_path, _validate_task_id,
+    run_ce_runner_batch, run_native_batch,
 )
 from tests.helpers import TRACES_DIR
 from ce_runner._common import DEFAULT_AGENT_TIMEOUT_S as DEFAULT_TIMEOUT
@@ -494,6 +495,11 @@ def main():
         parser.error("--trials 必须为正整数")
     if args.keep_traces < 0:
         parser.error("--keep-traces 必须为非负整数")
+    try:
+        resolved_config = _resolve_config(args.config)
+        report_file = _validate_file_path(args.report, label="--report") if args.report is not None else None
+    except ValueError as error:
+        parser.error(str(error))
 
     total_start = time.time()
 
@@ -513,6 +519,11 @@ def main():
         if not requested:
             print("❌ --tasks-string 为空", file=sys.stderr)
             sys.exit(1)
+        try:
+            for tid in requested:
+                _validate_task_id(tid, label="--tasks-string")
+        except ValueError as error:
+            parser.error(str(error))
         if len(set(requested)) != len(requested):
             parser.error("--tasks-string 包含重复任务，请使用 --trials 重复执行")
         all_tasks = set(_discover_tasks(None))
@@ -568,7 +579,7 @@ def main():
             try:
                 native_map = run_native_batch(
                     task_ids=task_ids,
-                    config=args.config,
+                    config=resolved_config,
                     sandbox=args.sandbox,
                     timeout=args.timeout,
                     parallel=args.parallel,
@@ -601,7 +612,7 @@ def main():
             try:
                 ce_map = run_ce_runner_batch(
                     task_ids=task_ids,
-                    config=args.config,
+                    config=resolved_config,
                     sandbox=args.sandbox,
                     timeout=args.timeout,
                     parallel=args.parallel,
@@ -686,7 +697,7 @@ def main():
             time.sleep(stabilise_wait)
         phase3_ok = _run_pytest(
             verbose=args.verbose,
-            report_file=args.report,
+            report_file=report_file,
         )
 
     # =====================================================================

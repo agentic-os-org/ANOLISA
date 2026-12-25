@@ -49,8 +49,112 @@ CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
 TASKS_DIR = CLAW_EVAL_DIR / "tasks"
 
 
+def _has_available_home(raw: str) -> bool:
+    """Return True if the home directory referenced by a leading '~' is available."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if os.name == "nt":
+        for key in ("USERPROFILE", "HOMEPATH"):
+            if key in os.environ:
+                return bool(os.environ[key].strip())
+        return is_current and bool(os.environ.get("HOME", "").strip())
+    if is_current and "HOME" in os.environ:
+        return bool(os.environ["HOME"].strip())
+    try:
+        import pwd
+
+        entry = pwd.getpwuid(os.getuid()) if is_current else pwd.getpwnam(raw[1:].split("/", 1)[0])
+        return bool(entry.pw_dir.strip())
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def _require_nonblank(value: str | None, *, label: str) -> str | None:
+    if value is None:
+        return None
+    if not value.strip():
+        raise ValueError(f"{label} must not be empty")
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    return value
+
+
+def _expand_path(path: str | Path, *, label: str = "path") -> Path:
+    """Expand leading '~' on the raw string without trimming or re-expanding './~/...'."""
+    raw = os.fsdecode(os.fspath(path))
+    _require_nonblank(raw, label=label)
+    if not raw.startswith("~"):
+        candidate = Path(raw)
+        return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
+    if not _has_available_home(raw):
+        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        if os.name == "nt" and home_env.strip() and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+    return Path(expanded)
+
+
+def _validate_file_path(value: str | Path, *, label: str, resolve: bool = False) -> str:
+    """Validate and normalize a file path option before reading, writing, or running."""
+    raw = os.fsdecode(os.fspath(value))
+    expanded = _expand_path(raw, label=label)
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    if (
+        raw.endswith(seps)
+        or raw.endswith(tuple(f"{sep}." for sep in seps))
+        or expanded.name in (".", "..")
+    ):
+        raise ValueError(f"{label} must be a file, not a directory: {expanded}")
+    try:
+        for ancestor in reversed(expanded.parents):
+            if not str(ancestor):
+                continue
+            try:
+                os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            except NotADirectoryError as exc:
+                raise ValueError(f"{label} has a non-directory parent: {ancestor}") from exc
+            if os.path.lexists(ancestor) and not ancestor.is_dir():
+                raise ValueError(f"{label} has a non-directory parent: {ancestor}")
+        try:
+            os.lstat(expanded)
+        except FileNotFoundError:
+            pass
+        except NotADirectoryError as exc:
+            raise ValueError(f"{label} has a non-directory parent: {expanded.parent}") from exc
+        if expanded.is_dir():
+            raise ValueError(f"{label} must be a file, not a directory: {expanded}")
+        return str(expanded.resolve()) if resolve else str(expanded)
+    except OSError as exc:
+        raise ValueError(f"invalid {label} {expanded}: {exc}") from exc
+
+
+def _validate_task_id(task_id: str, *, label: str = "task") -> str:
+    _require_nonblank(task_id, label=label)
+    if task_id in (".", "..") or "/" in task_id or "\\" in task_id or ":" in task_id:
+        raise ValueError(f"invalid {label} name {task_id!r}: must be a single task directory name")
+    return task_id
+
+
+def _validate_batch_selectors(
+    task_ids: list[str], filter_str: str | None = None, tag: str | None = None,
+    prefix: str | None = None, range_str: str | None = None, sandbox_image: str | None = None,
+) -> None:
+    for tid in task_ids:
+        _validate_task_id(tid, label="--tasks")
+    for label, val in (("--filter", filter_str), ("--tag", tag), ("--prefix", prefix),
+                       ("--range", range_str), ("--sandbox-image", sandbox_image)):
+        _require_nonblank(val, label=label)
+
+
 def find_task_dir(task_id: str) -> Path | None:
     """Find task directory by task ID."""
+    _validate_task_id(task_id, label="task")
     # Try exact match
     task_dir = TASKS_DIR / task_id
     if task_dir.is_dir() and (task_dir / "task.yaml").is_file():
@@ -75,8 +179,8 @@ def find_task_dir(task_id: str) -> Path | None:
 
 def _resolve_config(config: str | None) -> str | None:
     """Resolve config path to absolute, falling back to config_general.yaml."""
-    if config:
-        return str(Path(config).resolve())
+    if config is not None:
+        return _validate_file_path(config, label="--config", resolve=True)
     default = CLAW_EVAL_DIR / "config_general.yaml"
     return str(default) if default.exists() else None
 
@@ -93,6 +197,7 @@ def run_native(task_dir: Path, config: str | None = None,
     ]
 
     resolved_config = _resolve_config(config)
+    sandbox_image = _require_nonblank(sandbox_image, label="--sandbox-image")
     if resolved_config:
         cmd.extend(["--config", resolved_config])
 
@@ -129,6 +234,7 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     ]
 
     resolved_config = _resolve_config(config)
+    sandbox_image = _require_nonblank(sandbox_image, label="--sandbox-image")
     if resolved_config:
         cmd.extend(["--config", resolved_config])
 
@@ -257,10 +363,13 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
         raise ValueError(f"--parallel must be a positive integer, got {parallel}")
     if trials <= 0:
         raise ValueError(f"--trials must be a positive integer, got {trials}")
-    if tasks_file:
+    if tasks_file is not None:
         raise ValueError(
             "native batch does not support --tasks-file; use --mode ce-runner"
         )
+    _validate_batch_selectors(task_ids, filter_str, tag, prefix, range_str, sandbox_image)
+    if tasks_dir is not None:
+        tasks_dir = str(_expand_path(tasks_dir, label="--tasks-dir"))
 
     cmd = [
         "claw-eval", "batch",
@@ -332,6 +441,9 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
         raise ValueError(f"--timeout must be a positive integer, got {timeout}")
     if trials <= 0:
         raise ValueError(f"--trials must be a positive integer, got {trials}")
+    _validate_batch_selectors(task_ids, filter_str, tag, prefix, range_str, sandbox_image)
+    if tasks_file is not None:
+        tasks_file = _validate_file_path(tasks_file, label="--tasks-file")
 
     cmd = [
         "ce-runner", "batch",
@@ -445,13 +557,19 @@ Batch mode:
     if args.timeout <= 0:
         print(f"--timeout must be a positive integer, got {args.timeout}", file=sys.stderr)
         sys.exit(1)
+    try:
+        args.config = _resolve_config(args.config)
+        args.sandbox_image = _require_nonblank(args.sandbox_image, label="--sandbox-image")
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
 
     # ── Batch mode ────────────────────────────────────────────────────────
     if args.batch:
         return _run_batch_mode(args)
 
     # ── Single-task mode ──────────────────────────────────────────────────
-    if not args.task:
+    if args.task is None:
         parser.error("task is required in single mode (use --batch for batch mode)")
 
     try:
@@ -481,16 +599,19 @@ Batch mode:
     results = {}
     start_time = time.time()
 
-    if args.mode in ("native", "both"):
-        trace = run_native(task_dir, config=args.config,
-                          sandbox=args.sandbox, sandbox_image=args.sandbox_image)
-        results["native"] = trace
-
-    if args.mode in ("ce-runner", "both"):
-        trace = run_ce_runner(task_dir, config=args.config,
-                             sandbox=args.sandbox, sandbox_image=args.sandbox_image,
-                             timeout=args.timeout)
-        results["ce-runner"] = trace
+    try:
+        if args.mode in ("native", "both"):
+            results["native"] = run_native(
+                task_dir, config=args.config, sandbox=args.sandbox, sandbox_image=args.sandbox_image
+            )
+        if args.mode in ("ce-runner", "both"):
+            results["ce-runner"] = run_ce_runner(
+                task_dir, config=args.config, sandbox=args.sandbox,
+                sandbox_image=args.sandbox_image, timeout=args.timeout,
+            )
+    except (OSError, ValueError) as error:
+        print(f"Cannot run task comparison: {error}", file=sys.stderr)
+        sys.exit(1)
 
     elapsed = time.time() - start_time
 
@@ -520,6 +641,16 @@ Batch mode:
 def _run_batch_mode(args) -> None:
     """Run batch comparison for multiple tasks."""
     task_ids = args.tasks or []
+    try:
+        _validate_batch_selectors(task_ids, args.filter_str, args.tag, args.prefix, args.range_str)
+        if args.tasks_file is not None:
+            if args.mode != "ce-runner":
+                raise ValueError("native batch does not support --tasks-file; use --mode ce-runner")
+            args.tasks_file = _validate_file_path(args.tasks_file, label="--tasks-file")
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
+
     has_filter = any([
         args.tasks_file, args.range_str, args.tag,
         args.prefix, args.filter_str,
@@ -528,13 +659,6 @@ def _run_batch_mode(args) -> None:
     if not task_ids and not has_filter:
         print("❌ Batch mode requires --tasks, --range, --tag, --prefix, --filter, or --tasks-file",
               file=sys.stderr)
-        sys.exit(1)
-
-    if args.mode != "ce-runner" and args.tasks_file:
-        print(
-            "native batch does not support --tasks-file; use --mode ce-runner",
-            file=sys.stderr,
-        )
         sys.exit(1)
 
     selector_groups: list[str] = []

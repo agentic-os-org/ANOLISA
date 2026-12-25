@@ -132,3 +132,85 @@ def test_single_mode_missing_tasks_dir_exits_cleanly_without_filenotfound(
         run_task_compare.main()
     assert exc.value.code == 1
     assert "Task not found: T001_missing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--batch", "--tag", "general", "--config", ""],
+        ["--batch", "--tag", "general", "--config", "   "],
+        ["--batch", "--tag", "general", "--config", "bad\x00.yaml"],
+        ["--batch", "--tag", "general", "--sandbox-image", "   "],
+        ["--batch", "--mode", "ce-runner", "--tasks-file", ""],
+        ["--batch", "--mode", "ce-runner", "--tasks-file", "   "],
+        ["--batch", "--mode", "ce-runner", "--tasks-file", "bad\x00.txt"],
+        ["--batch", "--prefix", "T", "--filter", ""], ["--batch", "--filter", "   "],
+        ["--batch", "--tag", "   "], ["--batch", "--prefix", "   "],
+        ["--batch", "--range", "   "], ["--batch", "--tasks", "   "],
+        ["--batch", "--tasks", "../escape"],
+    ],
+)
+def test_invalid_path_and_selector_values_launch_neither_backend(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(sys, "argv", ["run_task_compare.py", *argv])
+    with pytest.raises(SystemExit) as exc:
+        run_task_compare.main()
+    assert exc.value.code == 1
+    run.assert_not_called()
+
+
+def test_config_tilde_expansion_literal_dot_tilde_and_unavailable_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    assert run_task_compare._resolve_config("~/cfg.yaml") == str((home / "cfg.yaml").resolve())
+    assert run_task_compare._resolve_config("./~/cfg.yaml") == str((tmp_path / "~" / "cfg.yaml").resolve())
+    assert run_task_compare._validate_file_path("  spaced/tasks.txt  ", label="--tasks-file") == str(
+        Path("  spaced/tasks.txt  ")
+    )
+    with pytest.raises(ValueError, match="not a directory"):
+        run_task_compare._resolve_config(str(tmp_path))
+    monkeypatch.setenv("HOME", "   ")
+    monkeypatch.setenv("USERPROFILE", "   ")
+    with pytest.raises(ValueError, match="home directory"):
+        run_task_compare._resolve_config("~/cfg.yaml")
+
+
+@pytest.mark.parametrize("bad_task", ["", "   ", ".", "..", "../outside", "T001\x00"])
+def test_find_task_dir_rejects_traversal_and_invalid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_task: str
+) -> None:
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "task.yaml").write_text("task_id: outside\n", encoding="utf-8")
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.setattr(run_task_compare, "TASKS_DIR", tmp_path / "tasks")
+    with pytest.raises(ValueError):
+        run_task_compare.find_task_dir(bad_task)
+
+
+def test_validate_file_path_rejects_non_directory_ancestors_and_keeps_valid_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocker = tmp_path / "pyproject.toml"
+    blocker.write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    for bad in (
+        "pyproject.toml/out.json",
+        "pyproject.toml/nested/out.json",
+        str(blocker / "out.json"),
+    ):
+        with pytest.raises(ValueError, match="non-directory parent"):
+            run_task_compare._validate_file_path(bad, label="--report")
+
+    assert run_task_compare._validate_file_path(str(blocker), label="--config") == str(blocker)
+    assert run_task_compare._validate_file_path("new_dir/out.json", label="--report") == str(
+        Path("new_dir/out.json")
+    )
