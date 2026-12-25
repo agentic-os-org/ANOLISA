@@ -622,7 +622,12 @@ two tasks pass one and two of their two trials, respectively, the single-attempt
 estimate is 75% while both tasks pass at least once.
 
 When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
-the task YAML must match the `task_id` in the trace header. A mismatch reports
+the grader validates `--trace`, `--task-yaml`, `--env-snapshot`, and `--task-snapshot`
+before reading snapshot JSON or creating temp directories (expanding leading `~` only
+when home is available, anchoring `./~/...` to `cwd`, preserving literal spaces and
+POSIX trailing `\`, rejecting blank values, control characters, directories,
+non-directory ancestors, and non-object `--env-snapshot` payloads). The task YAML
+must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 

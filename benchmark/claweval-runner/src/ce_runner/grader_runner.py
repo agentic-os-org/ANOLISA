@@ -61,10 +61,12 @@ from claw_eval.trace.reader import load_trace
 
 if __name__ == "__main__" and not __package__:
     from audit_actions import audit_for_action
+    from grader_paths import load_env_snapshot_file, validate_grader_file_path
     from session_order import INTERRUPTED_STOP_REASONS, decode_event
     from snapshot_images import has_reference_image, sandbox_reference_paths
 else:
     from ce_runner.audit_actions import audit_for_action
+    from ce_runner.grader_paths import load_env_snapshot_file, validate_grader_file_path
     from ce_runner.session_order import INTERRUPTED_STOP_REASONS, decode_event
     from ce_runner.snapshot_images import has_reference_image, sandbox_reference_paths
 
@@ -660,21 +662,29 @@ def _grading_messages(messages: list, events: list[dict]) -> list:
 
 
 def grade_trace(
-    trace_path: str,
-    task_yaml_path: str,
+    trace_path: str | Path,
+    task_yaml_path: str | Path,
     judge_config: dict | None = None,
     env_snapshot_data: dict | None = None,
     *,
     require_trace_end: bool = False,
-    task_snapshot: str | None = None,
+    task_snapshot: str | Path | None = None,
 ) -> dict:
     """Grade an offline archive. Require a terminal event for live inputs."""
-    trace_path = Path(trace_path)
-    task_yaml_path = Path(task_yaml_path)
+    trace_path = Path(validate_grader_file_path(trace_path, label="--trace", must_exist=False))
+    task_yaml_path = Path(validate_grader_file_path(task_yaml_path, label="--task-yaml", must_exist=False))
+    resolved_snapshot = (
+        validate_grader_file_path(task_snapshot, label="--task-snapshot", must_exist=False)
+        if task_snapshot is not None else None
+    )
+    if env_snapshot_data is not None and not isinstance(env_snapshot_data, dict):
+        raise ValueError("env_snapshot_data must be a JSON object (dict) or None")
 
     # Load task
-    task = TaskDefinition.from_yaml(task_snapshot or task_yaml_path)
-    if task_snapshot is not None:
+    task = TaskDefinition.from_yaml(
+        str(resolved_snapshot) if resolved_snapshot is not None else task_yaml_path
+    )
+    if resolved_snapshot is not None:
         # Keep task-relative lookups anchored to the selected directory.
         task.task_file = str(task_yaml_path.resolve())
     tasks_dir = task_yaml_path.parent.parent  # tasks/ directory
@@ -935,10 +945,23 @@ def main():
         "api_key": args.judge_api_key or os.environ.get("JUDGE_API_KEY", ""),
     })
 
-    env_snapshot = None
-    if args.env_snapshot:
-        with open(args.env_snapshot, encoding="utf-8-sig") as f:
-            env_snapshot = json.load(f)
+    try:
+        trace_path = validate_grader_file_path(args.trace, label="--trace")
+        task_yaml_path = validate_grader_file_path(args.task_yaml, label="--task-yaml", must_exist=False)
+        task_snapshot_path = (
+            validate_grader_file_path(args.task_snapshot, label="--task-snapshot", must_exist=False)
+            if args.task_snapshot is not None else None
+        )
+        env_snapshot_path = (
+            validate_grader_file_path(args.env_snapshot, label="--env-snapshot")
+            if args.env_snapshot is not None else None
+        )
+        env_snapshot = (
+            load_env_snapshot_file(env_snapshot_path, label="--env-snapshot")
+            if env_snapshot_path is not None else None
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # A same-size edit in the same second can leave a timestamp-based
     # .pyc valid. Even -B allows cache reads. Isolate the grader process
@@ -948,12 +971,12 @@ def main():
         sys.pycache_prefix = cache
         try:
             result = grade_trace(
-                args.trace,
-                args.task_yaml,
+                trace_path,
+                task_yaml_path,
                 judge_config,
                 env_snapshot_data=env_snapshot,
                 require_trace_end=not args.allow_missing_trace_end,
-                task_snapshot=args.task_snapshot,
+                task_snapshot=str(task_snapshot_path) if task_snapshot_path is not None else None,
             )
         except (_TraceChanged, _IncompleteTrace) as exc:
             # Distinguish a rejected publication from a post-write failure.

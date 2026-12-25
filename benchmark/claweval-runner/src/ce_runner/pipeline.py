@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ._common import _PYTHON, log
+from .grader_paths import validate_grader_file_path
 
 if TYPE_CHECKING:
     from .agent import DialogueProgress
@@ -216,7 +217,7 @@ def phase_grade(
     trace_file: str,
     task_yaml: str,
     judge_config: dict | None,
-    env_snapshot_path: str = None,
+    env_snapshot_path: str | None = None,
     *,
     task_snapshot: str | None = None,
 ) -> dict:
@@ -229,28 +230,39 @@ def phase_grade(
     file is removed when the subprocess succeeds with empty stderr to avoid
     cluttering the trace directory.
     """
+    resolved_trace = str(validate_grader_file_path(trace_file, label="trace_file", must_exist=False))
+    resolved_task_yaml = str(validate_grader_file_path(task_yaml, label="task_yaml", must_exist=False))
+    resolved_env_snapshot = (
+        str(validate_grader_file_path(env_snapshot_path, label="env_snapshot_path", must_exist=False))
+        if env_snapshot_path is not None and env_snapshot_path != "" else None
+    )
+    resolved_task_snapshot = (
+        str(validate_grader_file_path(task_snapshot, label="task_snapshot", must_exist=False))
+        if task_snapshot is not None else None
+    )
+
     cfg = judge_config if isinstance(judge_config, dict) else {}
     judge_model = str(cfg.get("model") or cfg.get("model_id") or "")
     judge_base_url = str(cfg.get("base_url") or "")
     judge_api_key = str(cfg.get("api_key") or "")
     cmd = [
         _PYTHON, "-m", "ce_runner.grader_runner",
-        "--trace", trace_file,
-        "--task-yaml", task_yaml,
+        "--trace", resolved_trace,
+        "--task-yaml", resolved_task_yaml,
         "--judge-model", judge_model,
         "--judge-base-url", judge_base_url,
         "--judge-api-key", judge_api_key,
     ]
-    if env_snapshot_path:
-        cmd.extend(["--env-snapshot", env_snapshot_path])
-    if task_snapshot is not None:
-        cmd.extend(["--task-snapshot", task_snapshot])
+    if resolved_env_snapshot is not None:
+        cmd.extend(["--env-snapshot", resolved_env_snapshot])
+    if resolved_task_snapshot is not None:
+        cmd.extend(["--task-snapshot", resolved_task_snapshot])
 
     err_log = os.path.join(
-        os.path.dirname(trace_file),
-        f"grader_{Path(trace_file).stem}.err.log",
+        os.path.dirname(resolved_trace),
+        f"grader_{Path(resolved_trace).stem}.err.log",
     )
-    trace_before, trace_id = _grading_source(trace_file)
+    trace_before, trace_id = _grading_source(resolved_trace)
     with open(err_log, "wb") as ef:
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=ef).returncode
 
@@ -292,7 +304,7 @@ def phase_grade(
     # The grader publishes by replacing the file. A failed regrade may leave
     # an older result in place, even if the original file's timestamp changed.
     scores, grading_result_seen = _read_grading_scores(
-        trace_file if trace_before is not None else None,
+        resolved_trace if trace_before is not None else None,
         expected_trace_id=trace_id,
         ignore_grade_from=trace_before if rc else None,
     )
