@@ -1094,6 +1094,12 @@ and preserves its metadata/grouping/order.
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
 
+Phase 2 of `scripts/run_integration_test.py` checks `pass_hat_N` and, when
+present, `pass_at_N` against the requested trials. For example, a task with
+one pass and one failure counts toward `pass_at_2` only. If the counts
+contradict the trial results, the command exits with status 1. Check that
+both batch files come from the same run.
+
 For `scripts/run_task_compare.py`, pass a single task as a positional
 argument. For a batch, use `--batch` with a selector such as `--tasks T001 T002`.
 The script rejects a positional task with `--batch` or a batch selector
