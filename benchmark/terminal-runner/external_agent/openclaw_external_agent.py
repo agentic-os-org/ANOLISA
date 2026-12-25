@@ -2092,13 +2092,17 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _result_exit_code(result: Any) -> int:
-        if hasattr(result, "return_code"):
-            return int(result.return_code)
-        if hasattr(result, "exit_code"):
-            return int(getattr(result, "exit_code"))
-        if hasattr(result, "returncode"):
-            return int(getattr(result, "returncode"))
-        return 0
+        for field in ("return_code", "exit_code", "returncode"):
+            value = getattr(result, field, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                try:
+                    return int(value)
+                except ValueError:
+                    continue
+        # Match the adapter's timeout result when no status is available.
+        return -1
 
     # ==================================================================
     # OpenClaw output parsing

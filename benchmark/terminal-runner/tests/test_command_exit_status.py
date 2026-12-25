@@ -10,9 +10,19 @@ from unittest.mock import AsyncMock, call
 import pytest
 
 
-@pytest.mark.parametrize("status_field", ["return_code", "exit_code", "returncode"])
+@pytest.mark.parametrize(("first", "expected"), [
+    ({"return_code": 23}, 23),
+    ({"exit_code": 23}, 23),
+    ({"returncode": 23}, 23),
+    ({"return_code": None, "exit_code": 23}, 23),
+    ({"return_code": "unknown", "returncode": "23"}, 23),
+    ({}, -1),
+    ({"return_code": False}, -1),
+    ({"return_code": 0.5}, -1),
+])
 def test_run_reports_command_failures_and_recovery(
-    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_field: str
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    first: dict[str, Any], expected: int
 ) -> None:
     agent = runner.OpenClawExternalAgent(logs_dir=tmp_path / "logs")
     agent._profile_name = "exit-status"
@@ -30,10 +40,11 @@ def test_run_reports_command_failures_and_recovery(
         return 0, json.dumps({"payloads": [{"text": next(replies)}]}), ""
 
     monkeypatch.setattr(agent, "_sync_run_openclaw", invoke)
+    success_field = next(iter(first), "return_code")
     execute = AsyncMock(
         side_effect=[
-            SimpleNamespace(**{status_field: 23}, stdout="partial", stderr="failed"),
-            SimpleNamespace(**{status_field: 0}, stdout="recovered", stderr=""),
+            SimpleNamespace(**first, stdout="partial", stderr="failed"),
+            SimpleNamespace(**{success_field: 0}, stdout="recovered", stderr=""),
         ]
     )
     context = SimpleNamespace()
@@ -41,14 +52,14 @@ def test_run_reports_command_failures_and_recovery(
 
     assert execute.await_args_list == [call(command) for command in commands]
     assert (
-        "Command: printf first\nExit code: 23\nOutput:\npartial\nErrors:\nfailed"
+        f"Command: printf first\nExit code: {expected}\nOutput:\npartial\nErrors:\nfailed"
         in prompts[1]
     )
     assert "Command: printf retry\nExit code: 0\nOutput:\nrecovered" in prompts[2]
     assert context.metadata["harbor_executions"] == [
         {
             "command": commands[0],
-            "returncode": 23,
+            "returncode": expected,
             "stdout": "partial",
             "stderr": "failed",
         },
