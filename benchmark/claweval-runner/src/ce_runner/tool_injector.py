@@ -676,6 +676,7 @@ class ToolInjector:
         loaded_tasks: dict[str, dict] = {}
         seen_task_ids: set[str] = set()
         seen_worker_ids: dict[str, str] = {}
+        seen_mcp_keys: dict[str, str] = {}
 
         for idx, task_yaml in enumerate(task_yamls):
             task = load_task_yaml(task_yaml)
@@ -698,6 +699,14 @@ class ToolInjector:
             port_offset = idx * 50  # PORT_STRIDE
 
             mock_name = mock_mcp_name(task_id)
+            sandbox_mcp = sandbox_mcp_name(task_id)
+            for mcp_key in (mock_name, sandbox_mcp):
+                if mcp_key in seen_mcp_keys:
+                    raise ValueError(
+                        f"Duplicate effective MCP server key {mcp_key!r} in parallel setup: "
+                        f"{seen_mcp_keys[mcp_key]} and {task_yaml}"
+                    )
+                seen_mcp_keys[mcp_key] = task_yaml
 
             mcp_servers[mock_name] = {
                 "command": _PYTHON,
@@ -735,7 +744,6 @@ class ToolInjector:
             sandbox_host_port = 20000 + idx * 50  # PORT_STRIDE
             sandbox_url = f"http://localhost:{sandbox_host_port}"
 
-            sandbox_mcp = sandbox_mcp_name(task_id)
             mcp_servers[sandbox_mcp] = {
                 "command": _PYTHON,
                 "args": [

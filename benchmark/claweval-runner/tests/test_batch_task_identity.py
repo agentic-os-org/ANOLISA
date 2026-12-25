@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -103,6 +104,31 @@ def test_task_ids_with_same_worker_identity_are_rejected_before_gateway(
     assert error.value.code == 1
     output = capsys.readouterr().out
     assert "Duplicate ClawEval worker ID" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+
+
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        ("x" * 30, hashlib.md5(("x" * 30).encode(), usedforsecurity=False).hexdigest()[:22]),
+        ("y" * 30, hashlib.md5(("y" * 30).encode(), usedforsecurity=False).hexdigest()[:24]),
+    ],
+)
+def test_effective_mcp_key_collision_is_rejected_before_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    first_id: str,
+    second_id: str,
+) -> None:
+    _task(tmp_path, "first", f"task_id: {first_id!r}\n")
+    _task(tmp_path, "second", f"task_id: {second_id!r}\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "first,second", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate effective MCP server key" in output
     assert str(tmp_path / "first" / "task.yaml") in output
     assert str(tmp_path / "second" / "task.yaml") in output
 
