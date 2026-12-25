@@ -221,6 +221,15 @@ describe("extractCjkTrigrams", () => {
     }
   });
 
+  it("breaks runs at Katakana punctuation but keeps the prolonged sound mark", () => {
+    for (const separator of ["・", "゠"]) {
+      assert.deepEqual(extractCjkTrigrams("田中" + separator + "佐藤"), []);
+      assert.deepEqual(extractCjkTrigrams("コーヒー" + separator + "セット"), [
+        "コーヒ", "ーヒー", "セット",
+      ]);
+    }
+  });
+
   it("does not join separate short CJK runs to reach three characters", () => {
     assert.deepEqual(extractCjkTrigrams("\u8BB0\u5FC6 \u6570\u636E"), []);
     assert.deepEqual(extractCjkTrigrams("\u8BB0,\u5FC6,\u5E93"), []);
@@ -259,6 +268,15 @@ describe("buildRecallQueries", () => {
     assert.ok(buildRecallQueries(prefix + "🙂 suffix").includes(prefix + "🙂"));
   });
 
+
+  it("reserves recall slots for complete trigrams on both sides of Katakana punctuation", () => {
+    const prompt = "カタカナ・テスト゠サーバー・メモリー";
+    assert.deepEqual(buildRecallQueries(prompt), [
+      "カタカ タカナ テスト サーバ ーバー メモリ モリー",
+      "カタカ タカナ テスト",
+      prompt,
+    ]);
+  });
 
   it("uses real CJK segments while preserving the raw mixed prompt fallback", () => {
     const prompt = "\u8BB0\u5FC6\u5E93\uFF0C\u6570\u636E\u5E93";
