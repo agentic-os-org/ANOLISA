@@ -24,7 +24,7 @@ VERIFY_ENV_SH = (
 )
 
 KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
-REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm", "dirname")
+REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm", "dirname", "env")
 
 
 def build_env(root: Path, *, build_dir_mode: str) -> Path:
@@ -63,6 +63,12 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
             '  echo "GNU Make 4.3"\n'
             "  exit 0\n"
             "fi\n"
+            'if [ -n "${MAKE_ENV_LOG:-}" ]; then\n'
+            '  env | grep -E "^(MAKEFLAGS|GNUMAKEFLAGS|MFLAGS|MAKEFILES|MAKEOVERRIDES|MAKELEVEL|MAKE)=" > "$MAKE_ENV_LOG" || true\n'
+            "fi\n"
+            'case " ${MAKEFLAGS:-} ${GNUMAKEFLAGS:-} " in\n'
+            '  *" -n"*|*" -t"*|*" -q"*|*" -v"*|*" -h"*|*" --dry-run"*|*" --touch"*|*" --question"*|*" --version"*|*" --help"*) exit 0 ;;\n'
+            "esac\n"
             "echo module > test_module.ko\n"
             "exit 0\n"
         ),
@@ -119,7 +125,13 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
 
 
 def run_verify_env(
-    root: Path, bash: str, *, build_dir_mode: str, probe=None, empty_module=False
+    root: Path,
+    bash: str,
+    *,
+    build_dir_mode: str,
+    probe=None,
+    empty_module=False,
+    extra_env=None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
     if empty_module:
@@ -155,6 +167,8 @@ def run_verify_env(
         "LC_ALL": "C",
         "TERM": "dumb",
     }
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [bash, str(script)],
         cwd=str(root),
@@ -197,6 +211,23 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Test module compilation produced no output", proc.stdout)
         self.assertNotIn("Test module compiled successfully", proc.stdout)
+
+    def test_caller_make_environment_does_not_reach_test_module_build(self) -> None:
+        caller = {
+            "MAKEFLAGS": "-n", "GNUMAKEFLAGS": "-t", "MFLAGS": "-q",
+            "MAKEFILES": "/nonexistent.mk", "MAKEOVERRIDES": "CC=false",
+            "MAKELEVEL": "3", "MAKE": "/nonexistent/make",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            log = root / "make-env.log"
+            proc = run_verify_env(
+                root, self.bash, build_dir_mode="valid_symlink",
+                extra_env={**caller, "MAKE_ENV_LOG": str(log)},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Test module compiled successfully", proc.stdout)
+            self.assertEqual(log.read_text(encoding="utf-8"), "")
 
     def check_probe(self, tool, banner, status, error=None):
         with tempfile.TemporaryDirectory() as tmp:

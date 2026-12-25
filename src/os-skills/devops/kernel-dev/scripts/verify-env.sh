@@ -4,6 +4,9 @@
 
 # Don't use set -e as grep may return non-zero
 
+# Clear caller make flags so child make runs use default behavior.
+unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
