@@ -645,13 +645,20 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         return {"task_id": task_id, "error": trial_error_message(e)}
 
 
-def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
-                               trace_dir: str, judge_config: dict,
-                               env_snapshot_path: str = None,
-                               session_id: str = "",
-                               mock_port_offset: int = 0,
-                               audit_data_path: str = None,
-                               dialogue: DialogueProgress | None = None) -> dict:
+def convert_and_grade_sandbox(
+    task_id: str,
+    session_file: str,
+    task_yaml: str,
+    trace_dir: str,
+    judge_config: dict,
+    env_snapshot_path: str = None,
+    session_id: str = "",
+    mock_port_offset: int = 0,
+    audit_data_path: str = None,
+    dialogue: DialogueProgress | None = None,
+    *,
+    task_snapshot: str | None = None,
+) -> dict:
     """Convert openclaw session trace and grade for a sandbox task.
 
     *audit_data_path* (optional) points to a pre-saved audit JSON file.
@@ -679,7 +686,7 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
                 capture_id = path.parent.name
         if not phase_convert(
             session_file,
-            task_yaml,
+            task_snapshot or task_yaml,
             trace_file,
             mock_port_offset=mock_port_offset,
             audit_data_path=audit_data_path,
@@ -699,8 +706,13 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
         if result["session_archive_file"]:
             cleanup_session(session_file, session_id)
 
-        scores = phase_grade(trace_file, task_yaml, judge_config,
-                             env_snapshot_path=env_snapshot_path)
+        scores = phase_grade(
+            trace_file,
+            task_yaml,
+            judge_config,
+            env_snapshot_path=env_snapshot_path,
+            task_snapshot=task_snapshot,
+        )
         result.update(scores)
         result["trace_file"] = trace_file
     except Exception as e:

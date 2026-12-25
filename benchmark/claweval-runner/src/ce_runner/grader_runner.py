@@ -614,15 +614,24 @@ def _grading_messages(messages: list, events: list[dict]) -> list:
     return messages
 
 
-def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None = None,
-                env_snapshot_data: dict | None = None, *,
-                require_trace_end: bool = False) -> dict:
+def grade_trace(
+    trace_path: str,
+    task_yaml_path: str,
+    judge_config: dict | None = None,
+    env_snapshot_data: dict | None = None,
+    *,
+    require_trace_end: bool = False,
+    task_snapshot: str | None = None,
+) -> dict:
     """Grade an offline archive. Require a terminal event for live inputs."""
     trace_path = Path(trace_path)
     task_yaml_path = Path(task_yaml_path)
 
     # Load task
-    task = TaskDefinition.from_yaml(task_yaml_path)
+    task = TaskDefinition.from_yaml(task_snapshot or task_yaml_path)
+    if task_snapshot is not None:
+        # Keep task-relative lookups anchored to the selected directory.
+        task.task_file = str(task_yaml_path.resolve())
     tasks_dir = task_yaml_path.parent.parent  # tasks/ directory
 
     # Load trace
@@ -863,6 +872,7 @@ def main():
     )
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
+    parser.add_argument("--task-snapshot", help=argparse.SUPPRESS)
     parser.add_argument("--judge-model", default=None, help="Judge model ID")
     parser.add_argument("--judge-base-url", default=None,
                         help="Judge API base URL")
@@ -893,8 +903,12 @@ def main():
         sys.pycache_prefix = cache
         try:
             result = grade_trace(
-                args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot,
+                args.trace,
+                args.task_yaml,
+                judge_config,
+                env_snapshot_data=env_snapshot,
                 require_trace_end=not args.allow_missing_trace_end,
+                task_snapshot=args.task_snapshot,
             )
         except (_TraceChanged, _IncompleteTrace) as exc:
             # Distinguish a rejected publication from a post-write failure.
