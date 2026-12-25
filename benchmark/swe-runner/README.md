@@ -273,7 +273,12 @@ Run settings expand home prefixes such as `~/` in `output.output_dir`,
 `token-report` `--profiles-dir`, `--output`) accept quoted home paths so
 profiles, logs, results, and reports use the same expanded paths. Relative paths
 retain their working-directory meaning, HuggingFace dataset IDs stay unchanged,
-and tilde characters inside names stay literal.
+and tilde characters inside names stay literal. Leading `~` expansion in run
+settings, dataset resolution, and disk-space checks requires a non-blank
+available home directory (failing fast before logging or environment checks when
+home is empty or unavailable), rejects blank or NUL-byte paths, keeps `./~/...`
+anchored to the working directory without expanding `~`, and preserves literal
+spaces.
 
 #### Skill
 
