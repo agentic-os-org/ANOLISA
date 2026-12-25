@@ -2,12 +2,35 @@
 
 import asyncio
 import logging
+import sys
 from typing import TYPE_CHECKING, Callable, Coroutine
 
 from aw_sdk.transport import AwError, callback_command, same_identity
 
 if TYPE_CHECKING:
     from aw_sdk.client import Instance, Task
+    from aw_sdk.sources import LanguageSource, SourceSession
+
+
+async def close_source_context(
+    source: "LanguageSource", owner: "SourceSession | LanguageSource"
+) -> None:
+    """Preserve the native outcome unless the caller cancels during close."""
+    previous = 0
+    if isinstance(sys.exception(), asyncio.CancelledError):
+        task = asyncio.current_task()
+        previous = task.cancelling() if task else 0
+    try:
+        await owner.close()
+    except (Exception, asyncio.CancelledError) as error:
+        # A resident source must not retain a failed request's traceback.
+        source.last_cleanup_code = (
+            error.code if isinstance(error, AwError) else "source_cleanup_unconfirmed"
+        )
+        if isinstance(error, asyncio.CancelledError):
+            task = asyncio.current_task()
+            if task and task.cancelling() > previous:
+                raise
 
 
 def fresh_error(error: BaseException) -> Exception:

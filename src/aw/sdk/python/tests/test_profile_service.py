@@ -329,8 +329,9 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(entered.wait(), 3)
                         owner.cancel()
-                        with self.assertRaisesRegex(AwError, "source_close_pending"):
+                        with self.assertRaises(asyncio.CancelledError):
                             await asyncio.wait_for(owner, 3)
+                        self.assertEqual(source.last_cleanup_code, "source_close_pending")
                         status = await rpc(
                             str(endpoint), None, {"method": "status"}, 1000
                         )

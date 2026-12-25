@@ -576,13 +576,11 @@ export class ProfileSource {
       };
       const failed = (error) => {
         this.#cleanupFailure ??= error;
-        if (!binding?.backgroundRelease) throw cleanupUnconfirmed(error);
       };
       try {
         const pending = binding?.release?.();
         if (pending?.then) {
           finishing = pending.catch(failed).finally(done);
-          finishing.catch(() => {});
           return finishing;
         }
       } catch (error) {

@@ -544,6 +544,8 @@ export interface LanguageSourceCreateOptions extends SourceCapabilityOptions {
 }
 
 export class LanguageSource {
+  /** Last automatic close failure. Call session.close() to inspect the error. */
+  readonly lastCleanupCode?: string;
   readonly instance: Instance;
   constructor(instance: Instance, options?: { ownsInstance?: boolean });
   static create(options: LanguageSourceCreateOptions): LanguageSource;

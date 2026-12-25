@@ -325,9 +325,10 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` to detach.
    After the application exits, delete the files listed by `setup`.
 
-   For Node.js profiles that use a Worker, background cleanup can finish
-   after an asynchronous call returns. The preload preserves the application
-   exit status. To confirm cleanup before exit, await
+   In Node.js, a failed automatic Scope release preserves the synchronous
+   or asynchronous call result, exception or cancellation. A Worker can
+   finish cleanup after an asynchronous call returns. The preload preserves
+   the application exit status. To confirm cleanup before exit, await
    `preloadedProfileSource.teardown()` from `@anolisa/aw-sdk/profile-preload`.
    Handle `source_cleanup_unconfirmed` separately from the call result.
 
@@ -746,11 +747,18 @@ asyncio.run(main())
   a caller signal via `AbortSignal.any` and return it from `extractSignal`;
   direct `AbortSignal` arguments stay uncopied by reference). If drain exceeds
   the close timeout (default: session timeout; override with `{ timeoutMs }` /
-  `timeout_ms`), close raises `source_close_pending` while keeping patches and
+  `timeout_ms`), explicit close raises `source_close_pending` and keeps patches and
   the Task intact. Unblock the work and retry close (including `source.close()`
   if the source owns the Instance); retries also surface native cleanup failures
   that occurred between attempts. Once `source.close()` starts, existing
   sessions close concurrently and new sessions fail with `source_closed`.
+- **Automatic close**. Python `async with` on a source or session and TypeScript
+  `source.withSession()` preserve the return value, exception, or cancellation
+  if cleanup fails. Check `source.last_cleanup_code` or `source.lastCleanupCode`
+  for the latest automatic close failure. It holds the AW error code or
+  `source_cleanup_unconfirmed`. A later success leaves this history intact.
+  Keep the session and call `await session.close()` to check that session.
+  If restoring a method failed, retire the affected object.
 - **Single-session instrumentation**: Only one active `SourceSession` can
   instrument a given method on an object instance (`source_already_instrumented`).
   For concurrent sessions, use per-request objects or wrap functions directly.

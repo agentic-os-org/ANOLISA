@@ -435,8 +435,137 @@ class SourceShutdownTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         await source.close()
                     await releaser
+                    if fail_short:
+                        with self.assertRaises(RuntimeError) as raised:
+                            await s_gen.aclose()
+                        self.assertIs(raised.exception, cleanup_error)
+                    else:
+                        await s_gen.aclose()
+                    await l_gen.aclose()
                 finally:
                     short_release.set()
                     long_release.set()
                 self.assertTrue(all(task.closed for task in tasks))
                 self.assertTrue(source.instance.closed)
+
+    async def test_automatic_close_preserves_native_outcome_and_records_failure(self) -> None:
+        for original in (None, LookupError("native"), asyncio.CancelledError("native")):
+            with self.subTest(original=original):
+                source, _ = fake_source(lambda *_: asyncio.sleep(0, result={"decision": "continue"}))
+                session = source.session()
+                cleanup = RuntimeError("private cleanup details")
+                calls = []
+
+                async def fail():
+                    calls.append("close")
+                    raise cleanup
+
+                async def native():
+                    calls.append("native")
+                    if original:
+                        raise original
+                    return 42
+
+                async def run():
+                    async with session:
+                        session.admission.close = fail
+                        return await native()
+
+                if original:
+                    with self.assertRaises(type(original)) as raised:
+                        await run()
+                    self.assertIs(raised.exception, original)
+                else:
+                    self.assertEqual(await run(), 42)
+                self.assertEqual(source.last_cleanup_code, "source_cleanup_unconfirmed")
+                with self.assertRaises(RuntimeError) as raised:
+                    await session.close()
+                self.assertIs(raised.exception, cleanup)
+                self.assertEqual(calls, ["native", "close"])
+                async with source.session() as sibling:
+                    await sibling.submit("still available")
+                await source.close()
+
+    async def test_entry_and_source_exit_keep_the_original_error(self) -> None:
+        source, _ = fake_source(None)
+        source.instance.reloadable = True
+        session = source.session()
+        denied = AwError("source_route_coverage_incomplete")
+
+        async def reject():
+            raise denied
+
+        async def fail():
+            raise AwError("release_not_confirmed")
+
+        session.prepare = reject
+        session.admission.close = fail
+        source.connect = lambda: asyncio.sleep(0)
+        source.instance.close = fail
+        with self.assertRaises(AwError) as raised:
+            async with source, session:
+                self.fail("failed preparation must stop native work")
+        self.assertIs(raised.exception, denied)
+        self.assertTrue(session.closed)
+        self.assertEqual(source.last_cleanup_code, "release_not_confirmed")
+        with self.assertRaisesRegex(AwError, "release_not_confirmed"):
+            await source.close()
+
+    async def test_cancellation_during_automatic_close_reaches_the_caller(self) -> None:
+        source, _ = fake_source(None)
+        session = source.session()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait():
+            entered.set()
+            await release.wait()
+
+        async def run():
+            async with session:
+                session.admission.close = wait
+                return 42
+
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(run())
+            try:
+                await entered.wait()
+                task.cancel("host")
+                with self.assertRaisesRegex(asyncio.CancelledError, "host"):
+                    await task
+            finally:
+                release.set()
+                await session.close()
+                await source.close()
+
+    async def test_automatic_close_keeps_pending_session_until_drain(self) -> None:
+        source, _ = fake_source(None)
+        release = asyncio.Event()
+        async with asyncio.timeout(3):
+            try:
+                async with source.session(timeout_ms=100) as session:
+                    session.admission.close = release.wait
+                self.assertEqual(source.last_cleanup_code, "source_close_pending")
+                self.assertIn(session, source._sessions)
+                self.assertFalse(source.instance.closed)
+            finally:
+                release.set()
+                await source.close(timeout_ms=1000)
+            self.assertFalse(source._sessions)
+            self.assertTrue(source.instance.closed)
+
+    async def test_cleanup_cancellation_keeps_the_callers_cancellation(self) -> None:
+        source, _ = fake_source(None)
+
+        async def fail():
+            raise asyncio.CancelledError("cleanup")
+
+        async def run():
+            async with source.session() as session:
+                session.admission.close = fail
+                asyncio.current_task().cancel("native")
+                await asyncio.sleep(0)
+
+        with self.assertRaisesRegex(asyncio.CancelledError, "native"):
+            await asyncio.create_task(run())
+        self.assertEqual(source.last_cleanup_code, "source_cleanup_unconfirmed")
+        await source.close()
