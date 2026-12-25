@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -95,6 +96,14 @@ def _explicit_profiles_root(context: TraceSourceResolveContext) -> Path | None:
     return None
 
 
+def _valid_metadata_string(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        return None
+    return value.strip()
+
+
 def _resolve_profiles_root(context: TraceSourceResolveContext) -> Path | None:
     profiles_root = _explicit_profiles_root(context)
     if profiles_root is None and context.run_metadata_path is not None:
@@ -108,7 +117,8 @@ def _resolve_instance_ids(metadata: dict[str, object] | None) -> set[str] | None
     raw = metadata.get("instance_ids")
     if not isinstance(raw, list):
         return None
-    ids = {item for item in raw if isinstance(item, str) and item}
+    ids = {_valid_metadata_string(item) for item in raw}
+    ids.discard(None)
     return ids or None
 
 
@@ -119,8 +129,10 @@ def _resolve_session_instances(metadata: dict[str, object] | None) -> dict[str, 
     if not isinstance(raw, dict):
         return None
     instances: dict[str, str] = {}
-    for instance, session in raw.items():
-        if not isinstance(instance, str) or not instance or not isinstance(session, str) or not session:
+    for raw_instance, raw_session in raw.items():
+        instance = _valid_metadata_string(raw_instance)
+        session = _valid_metadata_string(raw_session)
+        if instance is None or session is None:
             continue
         if session in instances:
             raise ExtractionError(f"OpenClaw session {session!r} belongs to multiple instances in run metadata")
@@ -135,8 +147,10 @@ def _resolve_profile_dirs(metadata: dict[str, object] | None, profiles_root: Pat
     if not isinstance(raw, dict):
         return None
     paths: dict[str, Path] = {}
-    for key, value in raw.items():
-        if not isinstance(key, str) or not isinstance(value, str):
+    for raw_key, raw_value in raw.items():
+        key = _valid_metadata_string(raw_key)
+        value = _valid_metadata_string(raw_value)
+        if key is None or value is None:
             continue
         paths[key] = resolve_trace_path(value, label=f"openclaw_profile_dirs[{key!r}]")
     if not paths:
