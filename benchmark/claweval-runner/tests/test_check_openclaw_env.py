@@ -211,3 +211,62 @@ def test_main_rejects_nul_config_and_omitted_config_keeps_default_fallback(
 
     assert ok_exc.value.code == 0
     assert seen == [None]
+
+
+def _run_script(args: list[str], *, cwd: Path | None = None, home_val: str | None = None):
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    if os.environ.get("SYSTEMROOT"):
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    if home_val is not None:
+        env.update({"HOME": home_val, "USERPROFILE": home_val})
+    return subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), *args],
+        cwd=cwd, env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+
+
+@pytest.mark.parametrize("home_val", ["", "   ", None])
+@pytest.mark.parametrize("cli_args", [[], ["--fix"], ["--config", "~/openclaw.json"]])
+def test_cli_rejects_unavailable_or_blank_home_without_touching_cwd(
+    tmp_path: Path, home_val: str | None, cli_args: list[str]
+):
+    cwd_cfg = tmp_path / ".openclaw" / "openclaw.json"
+    cwd_cfg.parent.mkdir(parents=True)
+    polluted = '{"agents": {"list": [{"id": "claweval-t1"}]}}\n'
+    cwd_cfg.write_text(polluted, encoding="utf-8")
+    res = _run_script(cli_args, cwd=tmp_path, home_val=home_val)
+    assert res.returncode == 2
+    assert "home directory is unavailable or blank" in res.stderr
+    assert "Checking" not in res.stdout
+    assert cwd_cfg.read_text(encoding="utf-8") == polluted
+
+
+def test_explicit_config_without_home_dot_tilde_anchoring_and_nul_guard(
+    script_mod, tmp_path: Path, monkeypatch
+):
+    explicit_cfg = tmp_path / "explicit.json"
+    explicit_cfg.write_text('{"agents": {"list": []}}\n', encoding="utf-8")
+    res = _run_script(["--config", str(explicit_cfg)])
+    assert res.returncode in (0, 1) and "Traceback" not in res.stderr
+
+    home, work = tmp_path / "home", tmp_path / "work"
+    home.mkdir()
+    home_cfg, local_tilde = home / "openclaw.json", work / "~" / "openclaw.json"
+    local_tilde.parent.mkdir(parents=True)
+    home_cfg.write_text('{"owner": "home"}\n', encoding="utf-8")
+    local_tilde.write_text('{"owner": "local"}\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(work)
+    resolved = script_mod.resolve_openclaw_config_path("./~/openclaw.json")
+    assert resolved.resolve() == local_tilde.resolve()
+    script_mod.atomic_write_config(resolved, {"owner": "updated"})
+    assert '"updated"' in local_tilde.read_text(encoding="utf-8")
+    assert '"home"' in home_cfg.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="NUL"):
+        script_mod.resolve_openclaw_config_path("bad\x00cfg.json")
+    with patch.object(script_mod, "OPENCLAW_CONFIG", "bad\x00cfg.json"), pytest.raises(SystemExit) as exc:
+        script_mod.main([])
+    assert exc.value.code == 2

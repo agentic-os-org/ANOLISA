@@ -78,9 +78,10 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 只读取配置，接受这样的文件。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
-`--config` / `-c` 参数时，会直接以状态码 2 报错退出，不再静默回退到
-`$OPENCLAW_CONFIG` 或 `~/.openclaw/openclaw.json`。省略 `--config` 时仍按环境变量或
-默认路径解析。
+`--config` / `-c`、含 NUL 字节的 `--config`、完整 setup 下的目录型 `--config`，或在主目录
+为空白/不可用时解析 `~/...` 或默认配置路径，都会在执行搭建或清理前以状态码 2 报错退出。
+省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
+解析；字面相对路径 `./~/...` 会锚定在当前目录，不会被展开到 `$HOME`。
 
 ### 不启动网关，单独运行单元测试
 

@@ -45,24 +45,55 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+def _has_available_home() -> bool:
+    """Return True when a non-blank, NUL-free home directory is resolvable."""
+    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+        if key in os.environ:
+            if not os.environ[key].strip():
+                return False
+            break
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        return False
+    return bool(home_str.strip()) and "\x00" not in home_str
 
 
-def _initial_openclaw_config() -> Path:
-    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"))
-    if env_config is not None:
-        return env_config
-    return _DEFAULT_OPENCLAW_CONFIG
+def _expand_path(path: str | Path, *, label: str = "--config") -> Path:
+    raw = os.fsdecode(os.fspath(path))
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
+    if "\x00" in raw:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    if raw.startswith("~"):
+        if (raw == "~" or raw.startswith(("~/", "~\\"))) and not _has_available_home():
+            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+        try:
+            return Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
+    resolved = Path(raw)
+    if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
+        return Path.cwd() / resolved
+    return resolved
 
 
-def _normalize_path_arg(path: str | Path | None) -> Path | None:
-    """Return an expanded Path for *path*, or None when blank/unset."""
+_DEFAULT_OPENCLAW_CONFIG = (Path.home() / ".openclaw" / "openclaw.json") if _has_available_home() else None
+
+
+def _initial_openclaw_config() -> Path | None:
+    try:
+        return _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"), label="OPENCLAW_CONFIG") or _DEFAULT_OPENCLAW_CONFIG
+    except ValueError:
+        return None
+
+
+def _normalize_path_arg(path: str | Path | None, *, label: str = "--config") -> Path | None:
+    """Return a validated, expanded Path for *path*, or None when blank/unset."""
     if path is None:
         return None
-    raw = os.fspath(path)
-    if not str(raw).strip():
-        return None
-    return Path(raw).expanduser()
+    raw = os.fsdecode(os.fspath(path))
+    return _expand_path(raw, label=label) if raw.strip() else None
 
 
 _INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
@@ -82,16 +113,18 @@ def _configure_output_streams() -> None:
 
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
-    normalized = _normalize_path_arg(config_path)
+    normalized = _normalize_path_arg(config_path, label="--config")
     if normalized is not None:
         return normalized
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        patched = _normalize_path_arg(OPENCLAW_CONFIG)
+        patched = _normalize_path_arg(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
         if patched is not None:
             return patched
-    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"))
+    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"), label="OPENCLAW_CONFIG")
     if env_config is not None:
         return env_config
+    if not _has_available_home():
+        raise ValueError("Cannot resolve default openclaw config path: home directory is unavailable or blank")
     return Path.home() / ".openclaw" / "openclaw.json"
 
 
@@ -140,7 +173,7 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     """
     if not isinstance(config, dict):
         raise ValueError("OpenClaw config must be a JSON object")
-    link_path = _normalize_path_arg(config_path)
+    link_path = _normalize_path_arg(config_path, label="config_path")
     if link_path is None:
         raise ValueError("config_path must not be empty")
     try:
@@ -854,7 +887,11 @@ def main(argv: list[str] | None = None):
     )
     args = parser.parse_args(argv)
     effective_config = args.config
-    resolved_config = resolve_openclaw_config_path(effective_config)
+    try:
+        resolved_config = resolve_openclaw_config_path(effective_config)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
 
     if args.fix:
         print("Checking and fixing openclaw environment...")
