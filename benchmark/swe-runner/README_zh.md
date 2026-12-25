@@ -451,6 +451,11 @@ OpenClaw profile、session 和 sandbox agent。
 字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
 跳过的空补丁不参与此检查。
 
+SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
+`/` 会替换为 `__`。如果报告会覆盖预测文件或本地数据集，请更换
+`--run-id` 或 `--output`。运行器保留 `predictions.normalized.json` 这一文件名，
+不区分大小写。已有报告可以更新，但必须是独立的普通文件，不能是符号链接。
+
 重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
 `evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
