@@ -159,6 +159,14 @@ def _parse_reply(stdout, stderr, returncode):
     while lines and not lines[-1]:
         lines.pop()
     if lines and lines[0].lower() == "dir":
+        # A wrapper can fail after writing a partial or complete reply.
+        # Never let its path reach the caller's disk check.
+        if returncode != 0:
+            classified = _classify_error(stderr)
+            if classified:
+                return classified[0], "", classified[1]
+            reason = stderr.strip() or "exit status %d" % returncode
+            return EXIT_CLI, "", "redis-cli failed: %s" % reason
         value = "\n".join(lines[1:])
         if not value:
             return EXIT_CLI, "", "CONFIG GET dir returned an empty dir value"

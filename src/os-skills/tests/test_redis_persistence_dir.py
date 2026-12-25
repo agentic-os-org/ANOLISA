@@ -121,6 +121,24 @@ class PersistenceDirTestBase(unittest.TestCase):
 
 
 class ScriptTest(PersistenceDirTestBase):
+    def test_failed_client_cannot_supply_a_directory(self) -> None:
+        for stderr, code, message in (
+            ("", 5, "status 1"),
+            ("NOAUTH Authentication required.", 3, "REDISCLI_AUTH"),
+            ("NOPERM CONFIG denied", 4, "INFO"),
+        ):
+            with self.subTest(stderr=stderr):
+                result = self.run_script(
+                    "-h",
+                    "db.example",
+                    stdout="dir\n/data\n",
+                    stderr=stderr,
+                    exit_code=1,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
     def test_absolute_dir_prints_path_and_exits_zero(self):
         result = self.run_script(stdout="dir\n/var/lib/redis\n")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -365,6 +383,14 @@ class ScriptTest(PersistenceDirTestBase):
 
 
 class DocumentedBlockTest(PersistenceDirTestBase):
+    def test_failed_client_with_a_path_does_not_run_df(self) -> None:
+        result = self.run_block(
+            stdout="dir\n/var/lib/redis\n", stderr="connection lost\n", exit_code=1
+        )
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("connection lost", result.stderr)
+        self.assertEqual(self.df_calls(), [])
+
     def test_absolute_dir_runs_df_on_the_server_path(self):
         result = self.run_block(stdout="dir\n/var/lib/redis\n")
         self.assertEqual(result.returncode, 0, result.stderr)
