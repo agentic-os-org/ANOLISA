@@ -207,6 +207,7 @@ class _TrialJudge:
         self.failed_method: str | None = None
         self.in_evaluation = False
         self.reply_error: str | None = None
+        self.direct_calls: list[dict[str, Any]] = []
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._judge, name)
@@ -410,10 +411,20 @@ def _track_completions(judge: _TrialJudge | None, grader: Any):
         elif incomplete:
             # Direct client calls have no enclosing retry boundary.
             judge.failed_method = "chat.completions.create"
-        elif expected and not _has_email_labels(choices, grader):
-            # Parse failures can be retried inside the task grader, which
-            # otherwise falls back to zero accuracy after the last attempt.
-            remember_failure(args, kwargs)
+        elif expected:
+            if not _has_email_labels(choices, grader):
+                # The grader retries parse failures before falling back to zero.
+                remember_failure(args, kwargs)
+            else:
+                # Email graders bypass evaluate* and its call log. Record the
+                # accepted request without retaining inbox text or labels.
+                judge.direct_calls.append(
+                    {
+                        "method": "chat.completions.create",
+                        "model_id": judge.model_id,
+                        "timestamp": now_iso(),
+                    }
+                )
         return reply
 
     completions.create = tracked
@@ -620,8 +631,10 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     print(f"[grader]   task_score:     {task_score:.2f}", file=sys.stderr)
     print(f"[grader]   passed:         {passed}", file=sys.stderr)
 
-    # Collect judge_calls from real LLMJudge log (not hardcoded [])
-    judge_calls = judge.get_call_log() if (judge and hasattr(judge, "get_call_log")) else []
+    get_log = getattr(judge, "get_call_log", None)
+    judge_calls = list(get_log()) if get_log else []
+    if judge is not None:
+        judge_calls.extend(judge.direct_calls)
 
     # Append grading_result to trace
     grading_result = {
