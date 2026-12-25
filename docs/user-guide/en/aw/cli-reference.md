@@ -236,6 +236,7 @@ The command validates config, wiring support, and offline socket resolution (`aw
 
 With no selector, `aw config show` prints the complete configuration as JSON (expanded `aw/v1alpha1` for short policies). Review output before sharing because it includes private Provider values.
 All runtime/inspection commands (`run`, `plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service`, `inspect`, `config descriptor`) accept `--binding FILE` for short policies (defaulting to sibling `.deployment.json`).
+If you use only a full `aw/v1alpha1` configuration, omit `--binding`. AW rejects the option before it reads the binding file.
 
 ### `aw plan`
 
@@ -293,7 +294,7 @@ Both commands return JSON without starting a service. Exit all sharing Agents be
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
 | `--config FILE` or `--socket ABS_PATH` | Default: `--config aw.yaml` | Select the running service |
-| `--binding FILE` | Optional | Deployment binding for `aw/v1alpha2` |
+| `--binding FILE` | Optional | Deployment binding for a short policy in `--config` or `--policy` |
 | `--agent TARGET` | At least one selector required | Select unique target root, or constrain `--instance` / `--pid` |
 | `--instance ID` | Conflicts with `--pid` | Select instance by AW ID |
 | `--pid PID` | Conflicts with `--instance` | Select unique root for a caller-owned live PID in the same PID namespace |

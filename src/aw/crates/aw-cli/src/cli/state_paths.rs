@@ -47,7 +47,7 @@ pub(super) fn sdk(args: &Arguments, config: &Path) -> Result<Vec<u8>> {
     // A live SDK connection reports revision mismatches even for malformed edits.
     // Invalid legacy paths cannot start a service. Leave their errors to discovery.
     if let Ok(document) = aw_config::parse_value(&bytes) {
-        if document["apiVersion"] == "aw/v1alpha2" {
+        if document["apiVersion"] == "aw/v1alpha2" || args.flags.contains_key("--binding") {
             let loaded = configuration::from_bytes(
                 config,
                 bytes,

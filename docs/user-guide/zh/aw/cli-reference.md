@@ -236,6 +236,7 @@ AW 创建权限为 `0600` 的文件，记录包版本和函数指纹。
 
 不加筛选时输出完整 JSON 配置（短策略输出展开后的 `aw/v1alpha1`）。输出含 Provider 私有值，分享前请先检查。
 所有加载短策略的运行与查询命令（`run`、`plan`、`connect`、`instance setup`、`instance prepare`、`update`、`service`、`inspect`、`config descriptor`）均支持 `--binding FILE`（默认同目录 `.deployment.json`）。
+仅使用完整的 `aw/v1alpha1` 配置时，请省略 `--binding`。AW 会在读取绑定文件前拒绝该选项。
 
 ### `aw plan`
 
@@ -293,7 +294,7 @@ AW 会在创建 socket 前检查 `--state-dir` 下的[保留路径](#aw-run)。�
 | 参数 | 必填 / 默认值 | 含义 |
 | --- | --- | --- |
 | `--config FILE` 或 `--socket ABS_PATH` | 默认 `--config aw.yaml` | 指定运行中服务 |
-| `--binding FILE` | 可选 | `aw/v1alpha2` 部署绑定 |
+| `--binding FILE` | 可选 | 为 `--config` 或 `--policy` 指定的短策略提供部署绑定 |
 | `--agent TARGET` | 至少提供一个选择器 | 选择唯一目标根实例，或限定 `--instance` / `--pid` 范围 |
 | `--instance ID` | 与 `--pid` 互斥 | 按 AW 实例 ID 选择 |
 | `--pid PID` | 与 `--instance` 互斥 | 选择同用户、同 PID 命名空间内关联存活进程的唯一根实例 |

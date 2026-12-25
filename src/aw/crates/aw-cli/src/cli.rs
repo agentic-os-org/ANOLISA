@@ -20,6 +20,7 @@ mod sdk_control;
 pub(crate) mod state_paths;
 mod update;
 
+use crate::configuration::{self, Binding};
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata},
@@ -154,11 +155,13 @@ pub(crate) fn connect_endpoint(
             return Err("choose --config or --socket".into());
         }
         let resolve = || -> Result<_> {
-            let loaded =
-                crate::configuration::load(config, args.flags.get("--binding").map(Path::new))?;
-            if binding_selects_service && loaded.source_sha256.is_none() {
-                return Err("--binding requires an aw/v1alpha2 short policy".into());
-            }
+            let binding = args.flags.get("--binding").map(Path::new);
+            let selection = if binding_selects_service {
+                Binding::Selectable(binding)
+            } else {
+                Binding::Shared(binding)
+            };
+            let loaded = configuration::load_with(config, selection)?;
             let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
             Ok(aw_service::launch_service::resolve(
                 &loaded.bytes,
