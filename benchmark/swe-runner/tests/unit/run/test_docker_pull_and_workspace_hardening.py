@@ -435,3 +435,83 @@ def test_start_rollback_remove_error_does_not_mask_primary_failure(tmp_path: Pat
     assert caught.value is primary
     assert remove.call_count == 2
     assert manager.container_id is None
+
+
+@pytest.mark.parametrize(
+    ("image_name", "expected_pull"),
+    [
+        ("Example/repo:tag", "mirror.test/repo:tag"),
+        ("LOCALHOST/repo:tag", "mirror.test/repo:tag"),
+        ("LOCALHOST:5000/repo:tag", "mirror.test/repo:tag"),
+        ("Example:5000/repo:tag", "mirror.test/repo:tag"),
+        ("MyRegistry/ns/repo:1.0", "mirror.test/ns/repo:1.0"),
+    ],
+)
+def test_pull_docker_image_strips_uppercase_single_label_registry(
+    image_name: str,
+    expected_pull: str,
+) -> None:
+    with patch("swe_runner.run.workspace.docker.run_command", return_value=_ok()) as mock_run:
+        pull_docker_image(image_name, pull_registry="mirror.test")
+
+    assert [call.args[0] for call in mock_run.call_args_list] == [
+        ["docker", "pull", expected_pull],
+        ["docker", "tag", expected_pull, image_name],
+    ]
+
+
+def test_pull_docker_image_keeps_lowercase_namespace_under_mirror() -> None:
+    with patch("swe_runner.run.workspace.docker.run_command", return_value=_ok()) as mock_run:
+        pull_docker_image("example/repo:tag", pull_registry="mirror.test")
+
+    assert [call.args[0] for call in mock_run.call_args_list] == [
+        ["docker", "pull", "mirror.test/example/repo:tag"],
+        ["docker", "tag", "mirror.test/example/repo:tag", "example/repo:tag"],
+    ]
+
+
+def test_pull_docker_image_does_not_strip_invalid_uppercase_host() -> None:
+    with patch("swe_runner.run.workspace.docker.run_command", return_value=_ok()) as mock_run:
+        pull_docker_image("Example_/repo:tag", pull_registry="mirror.test")
+
+    assert mock_run.call_args_list[0].args[0] == ["docker", "pull", "mirror.test/Example_/repo:tag"]
+
+
+def test_pull_docker_image_uppercase_registry_fallback_prefers_cached_canonical() -> None:
+    def _side_effect(cmd: list[str], **kwargs: object) -> CommandResult:
+        if cmd[:2] == ["docker", "pull"]:
+            return _ok(stdout="", returncode=1, stderr="not found")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _ok(stdout="sha256:cached-canonical\n")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    with patch("swe_runner.run.workspace.docker.run_command", side_effect=_side_effect) as mock_run:
+        pull_docker_image("Example/repo:tag", pull_registry="mirror.test")
+
+    assert [call.args[0] for call in mock_run.call_args_list] == [
+        ["docker", "pull", "mirror.test/repo:tag"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "Example/repo:tag"],
+    ]
+
+
+def test_pull_docker_image_uppercase_registry_fallback_uses_cached_mirror() -> None:
+    def _side_effect(cmd: list[str], **kwargs: object) -> CommandResult:
+        if cmd[:2] == ["docker", "pull"]:
+            return _ok(stdout="", returncode=1, stderr="not found")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            if cmd[-1] == "Example/repo:tag":
+                return _ok(stdout="", returncode=1)
+            return _ok(stdout="sha256:cached-mirror\n")
+        if cmd[:2] == ["docker", "tag"]:
+            return _ok()
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    with patch("swe_runner.run.workspace.docker.run_command", side_effect=_side_effect) as mock_run:
+        pull_docker_image("Example/repo:tag", pull_registry="mirror.test")
+
+    assert [call.args[0] for call in mock_run.call_args_list] == [
+        ["docker", "pull", "mirror.test/repo:tag"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "Example/repo:tag"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "mirror.test/repo:tag"],
+        ["docker", "tag", "sha256:cached-mirror", "Example/repo:tag"],
+    ]
