@@ -19,15 +19,18 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import shlex
 import stat
+import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_time_value
 from swe_runner.trace_extraction.token_counting import count_tokens
 
@@ -736,6 +739,24 @@ def _reject_sqlite_only_profile(profile_dir: Path, agents: list[Path]) -> None:
     )
 
 
+def resolve_trace_path(value: str | Path, *, label: str) -> Path:
+    """Validate and resolve a trace path without misexpanding ``./~/...`` or blank HOME."""
+    raw = os.fspath(value)
+    if not raw.strip():
+        raise ExtractionError(f"Invalid {label}: path must be non-empty")
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ExtractionError(f"Invalid {label}: path must not contain control characters")
+    if not raw.startswith("~"):
+        path = Path(raw)
+        if str(path).startswith("~"):
+            return Path.cwd() / path
+        return path
+    try:
+        return expand_home_path(raw)
+    except ValueError as exc:
+        raise ExtractionError(f"Invalid {label}: {exc}") from exc
+
+
 def _iter_session_files(
     profiles_root: Path | None,
     profile_dirs: Iterable[str | Path] | None,
@@ -743,13 +764,13 @@ def _iter_session_files(
     if profile_dirs is None:
         if profiles_root is None:
             return []
-        profiles_root = profiles_root.expanduser()
+        profiles_root = resolve_trace_path(profiles_root, label="profiles_root")
         if not _profile_path_mode(profiles_root):
             logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
             return []
         candidates: Iterable[Path] = _profile_entries(profiles_root, optional=False)
     else:
-        candidates = (Path(path).expanduser() for path in profile_dirs)
+        candidates = [resolve_trace_path(path, label="profile_dirs") for path in profile_dirs]
 
     session_files: list[Path] = []
     seen_profiles: set[Path] = set()
@@ -797,7 +818,7 @@ def iter_openclaw_jsonl_traces(
 ) -> list[dict[str, Any]]:
     """Return OpenClaw JSONL traces matching explicit sessions or a time window."""
     traces: list[dict[str, Any]] = []
-    root = Path(profiles_root).expanduser() if profiles_root is not None else None
+    root = resolve_trace_path(profiles_root, label="profiles_root") if profiles_root is not None else None
     # Aliases can supply different fallback session or agent IDs. Only a
     # matching path may claim the file, preferring direct paths on ties.
     seen: set[tuple[Path, int, int] | Path] = set()
