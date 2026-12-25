@@ -604,6 +604,12 @@ An immediate retry of the same request can recover. A different prompt
 cannot supply the missing classification. A complete classification with
 every category wrong still counts as a real zero.
 
+A completed email classification adds one entry to `grading_result.judge_calls`
+with the method, model ID and timestamp. This keeps the grade intact if you
+later omit the judge settings. Failed attempts and trials that stop before
+classification add no entry. Older traces with empty logs cannot show
+whether a judge ran.
+
 For text, action and visual evaluations, the runner checks the raw JSON
 score before the judge limits it to the range 0–1. A non-finite score
 such as `"NaN"`, `"Infinity"` or `1e400` cannot replace a saved grade.

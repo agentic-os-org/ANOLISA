@@ -703,11 +703,16 @@ def test_email_judge_must_return_classifications(
     endpoint = SimpleNamespace(create=create)
     client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
     monkeypatch.setattr(module.LLMJudge, "client", client, raising=False)
+    # The pinned judge only logs its own evaluate* methods.
+    monkeypatch.setattr(module.LLMJudge, "get_call_log", lambda self: [])
 
     def grade(*args: Any, judge: Any, **kwargs: Any) -> SimpleNamespace:
         # The email graders can return a normal zero after parse retries.
+        if judge is None:
+            return grader_env.scores
+        messages = [{"role": "user", "content": "private inbox text"}]
         for _ in replies:
-            judge.client.chat.completions.create(model="test", messages=[])
+            judge.client.chat.completions.create(model="test", messages=messages)
         grader_env.scores.completion = 0.0
         return grader_env.scores
 
@@ -724,7 +729,35 @@ def test_email_judge_must_return_classifications(
     else:
         result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
         assert result["completion"] == 0.0
+        graded = sample_trace.read_bytes()
+        # One accepted classification, even after a retry or at zero credit.
+        (call,) = json.loads(graded.splitlines()[-1])["judge_calls"]
+        assert set(call) == {"method", "model_id", "timestamp"}
+        assert call["method"] == "chat.completions.create"
+        assert call["model_id"] == "test"
+        assert call["timestamp"]
+        with pytest.raises(ValueError, match="judge_config"):
+            module.grade_trace(str(sample_trace), "task.yaml")
+        assert sample_trace.read_bytes() == graded
     assert endpoint.create is create
+
+
+def test_email_early_return_records_no_call(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = grader_env.module
+    monkeypatch.setattr(module.LLMJudge, "get_call_log", lambda self: [])
+    endpoint = SimpleNamespace(create=lambda **kw: pytest.fail("unexpected call"))
+    client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+    monkeypatch.setattr(module.LLMJudge, "client", client, raising=False)
+    grader = SimpleNamespace(
+        EXPECTED_CLASSIFICATIONS={"a": {}},
+        grade=lambda *a, **kw: grader_env.scores,
+    )
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert json.loads(sample_trace.read_bytes().splitlines()[-1])["judge_calls"] == []
+    module.grade_trace(str(sample_trace), "task.yaml")
 
 
 def test_email_categories_come_from_the_grader(
