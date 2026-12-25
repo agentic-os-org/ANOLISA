@@ -174,7 +174,10 @@ def get_crawl_time(filepath: Path) -> datetime | None:
                 if text is None:
                     break
                 if skipping_title:
-                    if not text.strip():
+                    if _CRAWL_TIME_LINE.match(text):
+                        skipping_title = False
+                        header_lines.append(text)
+                    elif not text.strip():
                         title_separator_seen = True
                     elif not title_separator_seen:
                         continue

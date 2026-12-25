@@ -161,6 +161,15 @@ class FreshnessTimestampTests(unittest.TestCase):
             )
             self.assertIsNone(check_docs.get_crawl_time(doc))
 
+    def test_metadata_directly_after_title_without_blank_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "compact.md"
+            doc.write_text(
+                "# Title\n**爬取时间**: 2026-10-02T12:00:00Z\n", encoding="utf-8"
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertEqual(parsed, NOW)
+
     def _write_valid_pages(self, folder: Path, count: int) -> None:
         stamp = NOW.isoformat()
         for index in range(count):
