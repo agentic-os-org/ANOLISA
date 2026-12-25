@@ -916,6 +916,12 @@ list to check required sends against discarded branches. An explicit
 `sent` list wins even when empty. Neither step rewrites the audit.
 Regrade existing traces to include previously missed sends.
 
+For tasks that declare `todo.created_tasks`, the grader and converter use
+successful `/todo/tasks/create` receipts from `todo.calls` when the list is
+missing. An explicit list, even an empty one, takes precedence. Regrade
+saved traces to include these receipts. If conversion finds a required
+write on a discarded branch, retry the trial with fresh mock services.
+
 ### Batch Cross-Task Isolation
 
 In batch mode, each task's deny list also includes other tasks' MCP server names (`claw-eval-mock-<other_task>__*`), preventing one agent from calling another task's mock services.

@@ -1749,6 +1749,49 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
 
 
 @pytest.mark.parametrize("required", [True, False])
+def test_todo_creation_receipts_reach_grader_without_changing_audit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    required: bool,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    first = {"task_id": "todo_001", "title": "Prepare laptop"}
+    second = {"task_id": "todo_002", "title": "Book induction"}
+
+    def call(
+        task: Any, status: str = "created", endpoint: str = "/todo/tasks/create"
+    ) -> dict:
+        return {"endpoint": endpoint, "response_body": {"status": status, "task": task}}
+
+    todo = {"calls": [
+        None, {"endpoint": "/todo/tasks/create"}, call(first),
+        call(second, "failed"), call(second, endpoint="/todo/tasks/update"),
+        call(None), call({}), call(second),
+    ]}
+    audits = {"todo": todo}
+    original = json.dumps(audits)
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    action = SimpleNamespace(service="todo", action_key="created_tasks", required=required)
+    grader_env.task.expected_actions = [action]
+
+    def regrade() -> dict:
+        module.grade_trace(str(sample_trace), "task.yaml")
+        return grader_env.grade_calls[-1]["audit_data"]["todo"]
+
+    assert regrade()["created_tasks"] == [first, second]
+    assert json.dumps(audits) == original
+    action.action_key = "updated_tasks"
+    assert "created_tasks" not in regrade()
+    action.action_key = "created_tasks"
+    todo["created_tasks"] = []
+    assert regrade()["created_tasks"] == []
+    todo["created_tasks"] = [second]
+    assert regrade()["created_tasks"] == [second]
+
+
+@pytest.mark.parametrize("required", [True, False])
 def test_gmail_sent_messages_reach_grader_without_changing_audit(
     grader_env: SimpleNamespace,
     sample_trace: Path,

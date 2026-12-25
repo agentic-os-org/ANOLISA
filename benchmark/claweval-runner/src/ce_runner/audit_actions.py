@@ -17,14 +17,41 @@
 from __future__ import annotations
 
 
+TODO_CREATE_RECEIPT = ("created", "task", "/todo/tasks/create")
+
+
+def _created_tasks(calls: list) -> list[dict]:
+    """The pinned Todo mock logs creates but only lists updates and deletions."""
+    status, field, endpoint = TODO_CREATE_RECEIPT
+    tasks = []
+    for call in calls:
+        if not isinstance(call, dict) or call.get("endpoint") != endpoint:
+            continue
+        body = call.get("response_body")
+        if not isinstance(body, dict) or body.get("status") != status:
+            continue
+        task = body.get(field)
+        # The onboarding grader counts distinct titles, including a missing
+        # title as an empty string. Ignore incomplete receipts.
+        if isinstance(task, dict) and isinstance(task.get("title"), str):
+            tasks.append(task)
+    return tasks
+
+
 def audit_for_action(audits: dict, service: str, key: str | None) -> dict:
-    """The pinned Gmail mock reports the task action 'sent' as 'sent_messages'."""
-    if service != "gmail" or key != "sent":
+    """Expose declared actions to grading and branch checks without changing the trace."""
+    audit = audits.get(service)
+    if not isinstance(key, str) or not isinstance(audit, dict) or key in audit:
         return audits
-    gmail = audits.get("gmail")
-    if not isinstance(gmail, dict) or "sent" in gmail:
+    if service == "gmail" and key == "sent":
+        actions = audit.get("sent_messages")
+    elif service == "todo" and key == "created_tasks":
+        calls = audit.get("calls")
+        if not isinstance(calls, list):
+            return audits
+        actions = _created_tasks(calls)
+    else:
         return audits
-    messages = gmail.get("sent_messages")
-    if not isinstance(messages, list):
+    if not isinstance(actions, list):
         return audits
-    return {**audits, "gmail": {**gmail, "sent": messages}}
+    return {**audits, service: {**audit, key: actions}}
