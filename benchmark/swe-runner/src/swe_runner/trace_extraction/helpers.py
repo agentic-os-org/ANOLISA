@@ -19,6 +19,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from math import floor, isfinite
 from typing import Any
@@ -177,14 +178,23 @@ def _safe_int(value: object) -> int | None:
     return None
 
 
-def _mean(values: list[int]) -> float:
+def _mean(values: list[int]) -> float | Decimal:
     """Return the arithmetic mean for a non-empty list, else 0.0."""
     if not values:
         return 0.0
-    return sum(values) / len(values)
+    total = sum(values)
+    try:
+        return total / len(values)
+    except OverflowError:
+        # Imported counts and paired token totals can exceed float range.
+        # Keep the low digits for the two decimal places printed in CSV.
+        numerator = Decimal(total)
+        with localcontext() as context:
+            context.prec = len(numerator.as_tuple().digits) + 3
+            return numerator / len(values)
 
 
-def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
+def _trimmed_mean(values: list[int], trim_ratio: float) -> float | Decimal:
     """Return the trimmed mean for a list, falling back to the mean when needed."""
     if not values:
         return 0.0
@@ -196,6 +206,6 @@ def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
     return _mean(ordered[trim_count:-trim_count])
 
 
-def _format_metric(value: float) -> str:
+def _format_metric(value: float | Decimal) -> str:
     """Format a metric value for CSV output."""
     return f"{value:.2f}"

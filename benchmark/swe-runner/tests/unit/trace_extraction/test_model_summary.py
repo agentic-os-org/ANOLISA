@@ -212,3 +212,26 @@ def test_unreadable_steps_do_not_abort_other_models(tmp_path: Path) -> None:
     assert first["平均总Token数"] == "10.00"
     assert second["平均执行步骤数"] == "3.00"
     assert second["平均总Token数"] == "13.00"
+
+
+def test_oversized_mean_keeps_other_runs_and_low_digits(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case-1", 1, model="a", total_input_tokens=10**320, total_output_tokens=2)
+    _trace(root, "case-1", 2, model="a", total_input_tokens=11, total_output_tokens=2)
+    _trace(root, "case-2", 1, model="b", total_input_tokens=7, total_output_tokens=3)
+
+    _, cases = analyze_trace_files(root)
+    expected = f"{5 * 10**319 + 5}.50"
+    case = next(row for row in cases if row["instance_id"] == "case-1")
+    assert case["avg_input_tokens"] == case["trimmed_avg_input_tokens"] == expected
+    models = {row["模型"]: row for row in _model_rows(root, tmp_path / "report")}
+    assert models["a"]["平均输入Token数"] == expected
+    assert models["a"]["总Token数"] == str(10**320 + 15)
+    assert models["b"]["平均输入Token数"] == "7.00"
+
+
+def test_combined_mean_can_overflow_even_if_each_counter_fits(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case-1", 1, model="a", total_input_tokens=10**308, total_output_tokens=10**308)
+    _, cases = analyze_trace_files(root)
+    assert cases[0]["avg_total_tokens"] == f"{2 * 10**308}.00"
