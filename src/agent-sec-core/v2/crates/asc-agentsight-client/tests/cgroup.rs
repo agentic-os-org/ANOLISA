@@ -330,6 +330,82 @@ fn both_hierarchies_register_the_observed_instance_and_preserve_the_pid_policy_b
 }
 
 #[test]
+fn observed_registration_sends_the_verified_name_only_when_required() {
+    let calls = server(
+        vec![
+            ok("capabilities", caps()),
+            error("container_name_required"),
+            ok("registered", target()),
+            ok("bindings", json!([])),
+            ok("binding", status(ID7, 1)),
+        ],
+        |client, _| {
+            let prepared = client.prepare_apply(&container_plan(7)).unwrap();
+            let report = client.create(&prepared);
+            assert_eq!(report.error, None);
+            assert_eq!(report.observations[0].presence, Presence::Present);
+        },
+    );
+    assert_named_retry(&calls);
+}
+
+fn assert_named_retry(calls: &[Value]) {
+    let mut expected = calls[1].clone();
+    assert_eq!(
+        expected["params"]["additional_attributes"]["kubernetes"],
+        kubernetes()
+    );
+    expected["params"]["additional_attributes"]["kubernetes"]["container_name"] = json!("agent");
+    assert_eq!(calls[2], expected);
+}
+
+#[test]
+fn named_registration_requires_a_fresh_match_and_retries_at_most_once() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    type Observation = std::io::Result<Option<CgroupRegistration>>;
+    static OBSERVATIONS: Mutex<VecDeque<Observation>> = Mutex::new(VecDeque::new());
+    let current = Some(CgroupRegistration::Observed { root_level: 4 });
+    let moved = Some(CgroupRegistration::Observed { root_level: 5 });
+    let changed = "AGENTSIGHT_CGROUP_IDENTITY_CHANGED";
+    let required = "AGENTSIGHT_CONTAINER_NAME_REQUIRED";
+    for (recheck, retry, code, kind) in [
+        (Ok(None), false, changed, FailureKind::Rejected),
+        (Ok(moved), false, changed, FailureKind::Rejected),
+        (
+            Err(std::io::Error::other("observer unavailable")),
+            false,
+            "AGENTSIGHT_CGROUP_IDENTITY_UNAVAILABLE",
+            FailureKind::Retryable,
+        ),
+        (Ok(current), true, required, FailureKind::Rejected),
+    ] {
+        let mut replies = vec![ok("capabilities", caps()), error("container_name_required")];
+        if retry {
+            replies.push(error("container_name_required"));
+        }
+        // Verify the instance at preparation, initial registration and the name challenge.
+        *OBSERVATIONS.lock().unwrap() = VecDeque::from([Ok(current), Ok(current), recheck]);
+        let calls = server(replies, |_, path| {
+            let client =
+                CgroupClient::new(path, |_| OBSERVATIONS.lock().unwrap().pop_front().unwrap());
+            let prepared = client.prepare_apply(&container_plan(7)).unwrap();
+            let report = client.create(&prepared);
+            let failure = report.error.unwrap();
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.kind, kind);
+            assert_eq!(report.observations[0].presence, Presence::Unknown);
+        });
+        assert!(OBSERVATIONS.lock().unwrap().is_empty());
+        assert_eq!(calls.len(), if retry { 3 } else { 2 });
+        if retry {
+            assert_named_retry(&calls);
+        }
+    }
+}
+
+#[test]
 fn trusted_directory_retains_the_original_registration_contract() {
     let mut registered = directory_target();
     registered["hierarchy"] = json!("v2_unified");

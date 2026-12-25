@@ -114,9 +114,22 @@ pub struct KubernetesCgroupIdentity {
     pub pod_uid: Uuid,
     /// 包含运行时前缀的完整容器实例标识。
     pub container_id: String,
+    /// Optional logical container name, resolved by the trusted caller for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
 }
 
 impl KubernetesCgroupIdentity {
+    /// Checks that a logical container name is a Kubernetes DNS label.
+    pub fn valid_container_name(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        bytes.len() <= 63
+            && bytes.first().is_some_and(alphanumeric)
+            && bytes.last().is_some_and(alphanumeric)
+            && bytes.iter().all(|byte| alphanumeric(byte) || *byte == b'-')
+    }
+
     fn validate(&self) -> Result<(), CgroupValidationError> {
         if self.pod_uid.is_nil() {
             return Err(CgroupValidationError::MissingIdentity);
@@ -134,6 +147,13 @@ impl KubernetesCgroupIdentity {
                 .any(|ch| ch.is_whitespace() || ch.is_control())
         {
             return Err(CgroupValidationError::InvalidContainer);
+        }
+        if self
+            .container_name
+            .as_deref()
+            .is_some_and(|name| !Self::valid_container_name(name))
+        {
+            return Err(CgroupValidationError::InvalidContainerName);
         }
         Ok(())
     }
@@ -293,6 +313,9 @@ pub enum CgroupValidationError {
     /// 容器实例必须可验证。
     #[error("container instance ID is invalid")]
     InvalidContainer,
+    /// The provided logical name is not a Kubernetes container name.
+    #[error("Kubernetes container name is invalid")]
+    InvalidContainerName,
     /// 不静默缩小为只保护根 cgroup。
     #[error("cgroup file protection requires descendant coverage")]
     SubtreeRequired,

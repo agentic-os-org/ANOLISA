@@ -20,7 +20,11 @@ MEMORY = Path('/sys/fs/cgroup/memory')
 SCRIPT = str(Path(__file__).resolve())
 
 
-def holder_entry(binary):
+def holder_entry(binary, fixture=None):
+    if fixture is not None:
+        mirror = fixture / 'mirror'
+        subprocess.run(['mount', '--bind', str(fixture / 'view'), str(mirror)], check=True)
+        subprocess.run(['mount', '-o', 'remount,bind,ro', str(mirror)], check=True)
     subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/sys/fs/cgroup'], check=True)
     assert not list(Path('/sys/fs/cgroup').iterdir())
     assert all('cgroup' not in os.readlink(f'/proc/self/fd/{fd}')
@@ -61,7 +65,7 @@ def success(result, kind):
     return data['data']
 
 
-def verify(pod, directory, binary):
+def verify(pod, directory, binary, named_view=False):
     uid = pod.name.removeprefix('pod')
     groups = [pod / (uuid.uuid4().hex + uuid.uuid4().hex) for _ in range(4)]
     own, target, outside, replacement = groups
@@ -72,26 +76,39 @@ def verify(pod, directory, binary):
     view = directory / 'view'
     view.mkdir()
     private_config = directory / 'config.json'
-    config = {'version': 1, 'trusted_uid': os.geteuid(), 'observed_kubernetes': {
-        'pod_uid': uid, 'view': str(view), 'file_view_generation': 1}}
+    observed = {'pod_uid': uid, 'file_view_generation': 1}
+    prefix = ''
+    if named_view:
+        mirror = directory / 'mirror'
+        mirror.mkdir()
+        root = view.stat()
+        prefix = '/workload'
+        observed.update(container_name='agent', workload_mounts=[prefix], views=[{
+            'business_path': prefix, 'local_path': str(mirror),
+            'device': root.st_dev, 'inode': root.st_ino}])
+    else:
+        observed['view'] = str(view)
+    config = {'version': 1, 'trusted_uid': os.geteuid(), 'observed_kubernetes': observed}
     private_config.write_text(json.dumps(config))
     private_config.chmod(0o600)
     sock = directory / 'enforcer.sock'
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     env = dict(os.environ, AGENTSIGHT_CGROUP_CONFIG=str(private_config), AGENTSIGHT_ENFORCER_SOCKET=str(sock))
 
-    def request(group):
+    def request(group, name='agent'):
+        identity = {'pod_uid': uid, 'container_id': 'containerd://' + group.name}
+        if named_view and name is not None:
+            identity['container_name'] = name
         return {'kernel_boot_id': boot, 'hierarchy': 'v1_memory',
                 'cgroup_id': str(group.stat().st_ino), 'root_level': 2,
-                'additional_attributes': {'kubernetes': {
-                    'pod_uid': uid, 'container_id': 'containerd://' + group.name}}}
+                'additional_attributes': {'kubernetes': identity}}
 
     def install(registration):
         policy = {'registration_id': registration, 'binding_id': str(uuid.uuid4()),
                   'policy_id': 'live-check', 'policy_revision': 'v1', 'expected_generation': 0,
                   'coverage_mode': 'file_syscalls', 'policy_mode': 'enforce',
                   'file_protection_policy': {'version': 1, 'topology_mode': 'static_at_apply', 'targets': [
-                      {'path': '/protected.txt', 'kind': 'exact_file', 'exclusions': [],
+                      {'path': prefix + '/protected.txt', 'kind': 'exact_file', 'exclusions': [],
                        'protections': {'read': True, 'ordinary_write': True, 'delete': True}}]}}
         state = success(call(sock, 'apply_cgroup_file_policy', policy), 'binding')
         assert state['state'] == 'enforced' and state['coverage_ready'], state
@@ -106,7 +123,8 @@ def verify(pod, directory, binary):
     with (directory / 'holder.log').open('w+') as log:
         holder = subprocess.Popen(['unshare', '--mount', '--pid', '--fork', '--kill-child',
                                    '--mount-proc', '--propagation', 'private',
-                                   sys.executable, SCRIPT, '--holder', binary], env=env,
+                                   sys.executable, SCRIPT, '--holder', binary]
+                                  + ([str(directory)] if named_view else []), env=env,
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                   preexec_fn=lambda: move(own))
         try:
@@ -118,7 +136,13 @@ def verify(pod, directory, binary):
             assert mismatch.get('Err', {}).get('code') == 'target_stale', mismatch
             assert 'Err' in call(sock, 'register_observed_cgroup_target', request(own))
             registered = success(call(sock, 'register_observed_cgroup_target', sample), 'registered')
-            assert registered['additional_attributes'] == sample['additional_attributes'] and 'pod_uid' not in registered
+            assert registered['additional_attributes'] == request(target, None)['additional_attributes']
+            assert 'pod_uid' not in registered
+            if named_view:
+                missing_role = call(sock, 'register_observed_cgroup_target', request(outside, None))
+                assert missing_role['Err']['code'] == 'container_name_required', missing_role
+                wrong_role = call(sock, 'register_observed_cgroup_target', request(outside, 'other'))
+                assert wrong_role['Err']['code'] == 'target_stale', wrong_role
             assert registered == success(call(sock, 'register_observed_cgroup_target', sample), 'registered')
             file = view / 'protected.txt'
             file.write_text('synthetic fixture')
@@ -145,6 +169,7 @@ def verify(pod, directory, binary):
             replacement_request = request(replacement)
             new = success(call(sock, 'register_observed_cgroup_target', replacement_request), 'registered')
             assert new['registration_id'] != registered['registration_id']
+            assert new['file_view_generation'] == registered['file_view_generation'] == 1
             assert new == success(call(sock, 'register_observed_cgroup_target', replacement_request), 'registered')
             current = install(new['registration_id'])
             old = success(call(sock, 'get_binding', old_query), 'binding')
@@ -171,7 +196,7 @@ def verify(pod, directory, binary):
 
 def main():
     if sys.argv[1] == '--holder':
-        holder_entry(sys.argv[2])
+        holder_entry(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) == 4 else None)
     elif sys.argv[1] == '--actor':
         action, name = sys.argv[2:4]
         path = Path(name)
@@ -193,7 +218,7 @@ def main():
         pod.mkdir()
         try:
             with tempfile.TemporaryDirectory(prefix='sight-live-') as tmp:
-                verify(pod, Path(tmp), binary)
+                verify(pod, Path(tmp), binary, named_view='--named-view' in sys.argv[2:])
         finally:
             pod.rmdir()
 

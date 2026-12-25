@@ -128,6 +128,29 @@ fn observed_registration_distinguishes_common_and_kubernetes_validation() {
 }
 
 #[test]
+fn observed_registration_validates_optional_container_names() {
+    let mut params = observed_params();
+    for name in ["0", "agent-1", &"a".repeat(63)] {
+        params["additional_attributes"]["kubernetes"]["container_name"] = name.into();
+        let request: ObservedCgroupRegistrationRequest =
+            serde_json::from_value(params.clone()).unwrap();
+        let identity = request.kubernetes_identity().unwrap();
+        assert_eq!(identity.container_name.as_deref(), Some(name));
+        assert_eq!(serde_json::to_value(request).unwrap(), params);
+    }
+    for name in ["", "-a", "a-", "A", "a.b", "a_b", "aé1", &"a".repeat(64)] {
+        params["additional_attributes"]["kubernetes"]["container_name"] = name.into();
+        let request: ObservedCgroupRegistrationRequest =
+            serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(
+            request.validate(),
+            Err(CgroupValidationError::InvalidContainerName),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
 fn observed_registration_and_binding_share_the_target_shape() {
     let mut target = observed_params();
     target["registration_id"] = Uuid::new_v4().to_string().into();

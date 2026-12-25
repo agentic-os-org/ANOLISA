@@ -178,6 +178,7 @@ impl RegisteredCgroup {
             &agentsight_enforcement_protocol::KubernetesCgroupIdentity {
                 pod_uid: target.pod_uid,
                 container_id: target.container_id.clone(),
+                container_name: None,
             },
         )
         .map_err(|error| match error {

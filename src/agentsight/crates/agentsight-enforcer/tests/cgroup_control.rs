@@ -160,6 +160,7 @@ fn new_commands_are_reachable_but_never_create_fake_pid_bindings() {
                 kubernetes: KubernetesCgroupIdentity {
                     pod_uid: target.pod_uid,
                     container_id: format!("containerd://{}", "ab".repeat(32)),
+                    container_name: None,
                 },
             }),
         },

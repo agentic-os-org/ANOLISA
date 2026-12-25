@@ -466,6 +466,7 @@ fn observed_target(target: CgroupTarget) -> ObservedCgroupTarget {
             kubernetes: KubernetesCgroupIdentity {
                 pod_uid: target.pod_uid,
                 container_id: target.container_id,
+                container_name: None,
             },
         }),
     }
