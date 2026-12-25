@@ -69,6 +69,12 @@ pub struct MemoryConfig {
     /// "isolated" (each agent only sees its own memories), or
     /// "filter" (each agent sees its own + unscoped memories).
     /// Agent identity comes from MCP_CLIENT_NAME environment variable.
+    ///
+    /// Scoped policies ("isolated" / "filter") derive file ownership from the
+    /// index (`files.agent_id`), so scoped `memory_search`, `memory_about`,
+    /// `memory_forget`, and `memory_get_context` require `[memory.index].enabled = true`
+    /// and fail closed if the index is disabled. Pre-existing untagged rows
+    /// (`agent_id IS NULL`) are hidden under "isolated" and visible under "filter".
     #[serde(default)]
     pub agent_scope: String,
     /// Maximum bytes returned by a single mem_read call. Files exceeding

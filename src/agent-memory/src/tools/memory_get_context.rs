@@ -20,8 +20,13 @@ const TOKEN_TO_BYTES: usize = 4;
 /// most recently modified text files in the mount, capped to roughly
 /// `max_tokens * 4` bytes.
 ///
-/// This is a deliberately simple heuristic: it doesn't hit the index — it
-/// walks the file tree, sorts by mtime desc, and emits markdown sections.
+/// Operates in two regimes depending on `[memory].agent_scope`:
+/// - Unscoped (`"shared"` or empty): walks the file tree directly without
+///   hitting the index, sorts by mtime descending, and emits markdown sections.
+/// - Scoped (`"isolated"` or `"filter"`): requires `[memory.index].enabled = true`
+///   and derives a path allowlist from `IndexHandle::scoped_paths` (`files.agent_id`),
+///   failing closed if the index is disabled or `MCP_CLIENT_NAME` is missing/invalid.
+///   Under scoped modes, newly written files become visible once indexed.
 pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<String> {
     let client_name = std::env::var("MCP_CLIENT_NAME").ok();
     memory_get_context_with_client(svc, max_tokens, client_name.as_deref())
@@ -35,7 +40,10 @@ fn memory_get_context_with_client(
     let scope = resolve_configured_agent_scope(svc, client_name, TOOL)?;
     let allowed_paths = if let Some(scope_str) = scope.as_deref() {
         let index = svc.index.as_ref().ok_or_else(|| {
-            MemoryError::NotImplemented("index required for scoped memory_get_context")
+            MemoryError::NotImplemented(
+                "scoped memory_get_context requires [memory.index].enabled = true; \
+                 enable the index or set [memory].agent_scope = \"shared\"",
+            )
         })?;
         index.scoped_paths(Some(scope_str))?
     } else {
@@ -150,6 +158,7 @@ mod tests {
 
     fn indexed_service_in(base: &Path, agent_scope: &str, index_enabled: bool) -> MemoryService {
         let mut config = AppConfig::default();
+        config.global.user_id = "tester".to_string();
         config.memory.paths.base_dir = base.to_string_lossy().to_string();
         config.memory.session.base_dir = base.join("sessions").to_string_lossy().to_string();
         config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
