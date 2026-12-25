@@ -746,6 +746,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 `tool_dispatch.endpoint_url` 中都会显示为 `localhost:9150`。使用已保存的审计数据时，
 `audit_snapshot.audit_url` 采用相同的偏移，转换器不会再次发起审计请求。
 
+评分器计算工具失败后的恢复情况时，独立的 MCPorter 调用只计一次。
+轨迹保留原始 `exec` 和匹配的 `process` 轮询，并用 `mcporter_transport_for`
+指向虚拟工具调用。工具调用失败时，启动或轮询成功不会额外得分。
+复合命令和无关轮询仍按原方式评分。请先重新转换旧会话以补充关联，再评分。
+
 转换已记录的 `mcporter call` 命令时，ClawEval 会在虚拟工具请求中保留
 `key=value`、`key: value` 和通过 `--args` 或 `--params` 提供的内联 JSON
 对象。单独指定的键值对覆盖 JSON 中的同名字段。若旧轨迹缺少 `job_id` 等

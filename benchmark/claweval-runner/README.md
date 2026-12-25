@@ -920,6 +920,13 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+A standalone MCPorter call counts once when the grader computes recovery
+from tool failures. The trace keeps the original `exec` and matching
+`process` polls with `mcporter_transport_for` pointing to the virtual tool
+call. A successful launch or poll alone cannot earn credit for a failed
+call. Compound commands and unrelated polls keep their existing behavior.
+Reconvert older sessions before regrading to add these links.
+
 When converting recorded `mcporter call` commands, ClawEval now keeps
 `key=value`, `key: value` and inline JSON objects supplied with `--args`
 or `--params` in the virtual tool request. Named pairs override JSON fields.

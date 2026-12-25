@@ -661,6 +661,28 @@ def _grading_messages(messages: list, events: list[dict]) -> list:
     return messages
 
 
+def _task_dispatches(dispatches: list, events: list[dict]) -> list:
+    """Count the virtual call once, keeping exec and polls in the trace."""
+    # The pinned reader preserves dispatch order but drops custom fields.
+    rows = [
+        e for e in events if isinstance(e, dict) and e.get("type") == "tool_dispatch"
+    ]
+    if not any("mcporter_transport_for" in row for row in rows):
+        return dispatches
+    virtual = {
+        call.tool_use_id
+        for call in dispatches
+        if call.tool_use_id.startswith("mcporter_")
+    }
+    return [
+        call
+        for call, row in zip(dispatches, rows, strict=True)
+        if call.tool_name not in ("exec", "process")
+        or not isinstance(row.get("mcporter_transport_for"), str)
+        or row["mcporter_transport_for"] not in virtual
+    ]
+
+
 def grade_trace(
     trace_path: str | Path,
     task_yaml_path: str | Path,
@@ -812,6 +834,7 @@ def grade_trace(
         judge = _TrialJudge(configured, requires_reference=requires_reference)
 
     # Run grading
+    dispatches = _task_dispatches(dispatches, _existing)
     params = inspect.signature(grader.grade).parameters
     kwargs = {"audit_data": audit_data, "judge": judge}
     if "media_events" in params:
