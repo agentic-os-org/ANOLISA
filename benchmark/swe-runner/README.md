@@ -493,6 +493,16 @@ requested patch byte for byte. If the file differs or cannot be verified,
 use a new `--run-id` to grade the patch without overwriting the old run.
 Instances without a report can still run.
 
+Use `--instance-id/-i` to re-evaluate exact comma-separated IDs from the same
+predictions file. IDs are trimmed and deduplicated in requested order. Every
+requested ID must have a non-empty patch. Missing IDs, empty patches or empty
+comma-separated segments fail before evaluator/Docker setup. Omitting the option
+keeps all non-empty predictions. The predictions file remains unchanged.
+
+```bash
+swe-runner evaluate --instance-id django__django-12345,sympy__sympy-54321
+```
+
 Default evaluation:
 
 ```bash
@@ -535,6 +545,7 @@ swe-runner evaluate --namespace none
 | Option | Default | Description |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | Predictions file |
+| `--instance-id, -i` | none | Exact comma-separated IDs with non-empty predictions |
 | `--subset, -s` | `lite` | Built-in alias, custom dataset ID, or dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; evaluation artifacts go under `evaluate/` |
