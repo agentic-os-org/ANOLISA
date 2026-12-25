@@ -502,6 +502,16 @@ Changing the file, even at the same path, requires a fresh `--run-id`.
 Keep the file unchanged while grading. This check does not cover Hub datasets,
 directories or older runs without a digest.
 
+Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
+With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.
+This version requirement does not apply to `swe-runner run`.
+
+Quote a single Parquet path such as `--subset './cases[1].parquet'` so
+the shell passes it literally. The evaluator selects that exact file
+and escapes pattern characters in the path passed to SWE-bench. If an
+older run used a path with `[`, `?` or `*`, use a fresh `--run-id` to
+avoid reusing results from a different file.
+
 A saved `report.json` with duplicate fields cannot establish a unique verdict.
 Use a fresh run ID to regrade it.
 
