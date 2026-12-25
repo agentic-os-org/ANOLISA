@@ -391,6 +391,23 @@ def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
     return expected
 
 
+def _minimum_passes(
+    bounds: list[tuple[int, int]], k: int, any_passed: int | None, all_passed: int | None
+) -> int:
+    """Fewest passing trials consistent with the task counts."""
+    total = sum(low for low, _ in bounds)
+    if any_passed is not None:
+        # Count one pass for each additional passing task.
+        total += any_passed - sum(low > 0 for low, _ in bounds)
+    if all_passed is not None:
+        # Complete tasks with the most known passes first. With pass_at
+        # specified, each chosen task already contributes at least one pass.
+        first = 1 if any_passed is not None else 0
+        costs = sorted(k - max(first, low) for low, high in bounds if high == k)
+        total += sum(costs[:all_passed])
+    return total
+
+
 def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float | None]:
     """Return the checked summary bytes and the verified wall time, if known."""
     try:
@@ -442,20 +459,30 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
         )
         check(pass_hat_key, minimum.count(k), maximum.count(k) + missing)
         implied_min = implied_max = None
-        if pass_at_key in summary and pass_hat_key in summary:
-            any_passed = summary[pass_at_key]
-            all_passed = summary[pass_hat_key]
-            # Every all-pass task passed at least one trial.
+        any_passed = summary.get(pass_at_key)
+        all_passed = summary.get(pass_hat_key)
+        if any_passed is not None and all_passed is not None:
             if all_passed > any_passed:
                 raise ValueError(f"{pass_hat_key} exceeds {pass_at_key}")
-            observed_min = sum(minimum)
-            observed_max = sum(maximum) + missing * k
-            implied_min = max(observed_min, any_passed + all_passed * (k - 1))
-            implied_max = min(observed_max, all_passed + any_passed * (k - 1))
-            if implied_min > implied_max:
+            # A task with both a pass and a failure can only count toward pass_at.
+            mixed = sum(
+                low > 0 and high < k for low, high in zip(minimum, maximum, strict=True)
+            )
+            if mixed > any_passed - all_passed or (k == 1 and any_passed != all_passed):
                 raise ValueError(
                     f"{pass_at_key} and {pass_hat_key} disagree with batch_results.json"
                 )
+        if any_passed is not None or all_passed is not None:
+            bounds = list(zip(minimum, maximum, strict=True)) + [(0, k)] * missing
+            implied_min = _minimum_passes(bounds, k, any_passed, all_passed)
+            # Maximize passes by minimizing failures. A task with at least
+            # one failure is precisely a task that did not pass every trial.
+            implied_max = len(data) * k - _minimum_passes(
+                [(k - high, k - low) for low, high in bounds],
+                k,
+                len(data) - all_passed if all_passed is not None else None,
+                len(data) - any_passed if any_passed is not None else None,
+            )
         if len(data):
             _check_runner_means(
                 summary, groups, sum(minimum), sum(maximum) + missing * k,
