@@ -525,3 +525,85 @@ def test_check_batch_artifacts_bounds_pass_hat_by_recorded_trials(
         integration._check_batch_artifacts(tmp_path, requested, trials, native=native)
         is expected
     )
+
+
+@pytest.mark.parametrize("bad_args", [
+    ["--config", ""], ["--config", "   "], ["--config", "bad\x00.yaml"],
+    ["--report", ""], ["--report", "   "], ["--report", "bad\x00.json"],
+    ["--tasks-string", "../escape"], ["--tasks-string", "T001\x00"],
+])
+def test_invalid_paths_stop_before_cleanup_or_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_args: list[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+    calls: list[str] = []
+    monkeypatch.setattr(integration, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001"])
+    monkeypatch.setattr(integration, "_cleanup_old_traces", lambda **kw: calls.append("cleanup"))
+    monkeypatch.setattr(integration, "run_ce_runner_batch", lambda **kw: calls.append("run") or {})
+    monkeypatch.setattr(sys, "argv", ["integration", "--mode", "ce-runner", "--cleanup", "--no-pytest", *bad_args])
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert error.value.code == 2 and calls == []
+
+
+def test_integration_config_and_report_reject_dir_and_blank_home_and_keep_dot_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", "   ")
+    monkeypatch.setenv("USERPROFILE", "   ")
+    for bad in (["--config", "~/c.yaml"], ["--report", "~/r.json"], ["--config", str(tmp_path)], ["--report", str(tmp_path)]):
+        monkeypatch.setattr(sys, "argv", ["integration", "--pytest-only", *bad])
+        with pytest.raises(SystemExit) as error:
+            integration.main()
+        assert error.value.code == 2
+    captured: list[str | None] = []
+    monkeypatch.setattr(integration, "_run_pytest", lambda verbose, report_file: captured.append(report_file) or True)
+    monkeypatch.setattr(sys, "argv", ["integration", "--pytest-only", "--report", "./~/rep.json"])
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+    assert error.value.code == 0 and captured == [str(tmp_path / "~" / "rep.json")]
+
+
+@pytest.mark.parametrize(
+    "report_rel",
+    [
+        "pyproject.toml/out.json",
+        "pyproject.toml/nested/out.json",
+        "pyproject.toml/",
+        "pyproject.toml/.",
+    ],
+)
+def test_report_with_non_directory_ancestor_stops_before_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    report_rel: str,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_integration_test as integration
+
+    blocker = tmp_path / "pyproject.toml"
+    blocker.write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    calls: list[str] = []
+    monkeypatch.setattr(integration, "TRACES_DIR", tmp_path / "traces")
+    monkeypatch.setattr(integration, "_cleanup_old_traces", lambda **kw: calls.append("cleanup"))
+    monkeypatch.setattr(
+        integration, "_run_pytest", lambda verbose, report_file: calls.append("pytest") or True
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["integration", "--pytest-only", "--cleanup", "--report", report_rel]
+    )
+
+    with pytest.raises(SystemExit) as error:
+        integration.main()
+
+    assert error.value.code == 2
+    assert calls == []
+    assert "--report" in capsys.readouterr().err
