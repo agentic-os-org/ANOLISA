@@ -21,7 +21,7 @@ import stat
 import unicodedata
 from pathlib import Path
 
-from swe_runner.common.dataset_registry import _has_available_home
+from swe_runner.common.dataset_registry import expand_home_path
 
 
 def has_control_chars(value: str) -> bool:
@@ -57,18 +57,10 @@ def resolve_io_path(value: Path | str, *, label: str) -> Path:
         raise ValueError(f"{label} must be a non-empty path")
     if has_control_chars(raw):
         raise ValueError(f"{label} must not contain control characters: {raw!r}")
-    if not raw.startswith("~"):
-        path = Path(raw)
-        return Path.cwd() / path if str(path).startswith("~") else path
-    if not _has_available_home(raw):
-        raise ValueError(f"cannot expand home directory in {label} {raw!r}: home directory is unavailable")
     try:
-        expanded = Path(raw).expanduser()
-    except RuntimeError as exc:
-        raise ValueError(f"cannot expand home directory in {label} {raw!r}: {exc}") from exc
-    if str(expanded).startswith("~") or has_control_chars(str(expanded)):
-        raise ValueError(f"cannot expand home directory in {label} {raw!r}: invalid home directory")
-    return expanded
+        return expand_home_path(raw)
+    except ValueError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
 
 
 def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> Path:

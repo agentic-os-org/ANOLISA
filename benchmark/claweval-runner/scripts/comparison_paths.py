@@ -28,6 +28,10 @@ def path_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
 
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in path_separators())
+
+
 def has_control_chars(value: str) -> bool:
     """Return True if *value* contains any Unicode Cc control character."""
     return any(unicodedata.category(ch) == "Cc" for ch in value)
@@ -39,16 +43,17 @@ def _valid_home_value(value: str) -> bool:
 
 def _has_available_home(raw: str) -> bool:
     """Return True when the home directory referenced by a leading '~' is usable."""
-    seps = path_separators()
-    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    is_current = _is_current_user_tilde(raw)
     if sys.platform == "win32":
+        if not is_current:
+            return False
         if "USERPROFILE" in os.environ:
             return _valid_home_value(os.environ["USERPROFILE"])
         if "HOMEPATH" in os.environ:
             return _valid_home_value(os.environ["HOMEPATH"]) and not has_control_chars(
                 os.environ.get("HOMEDRIVE", "")
             )
-        return is_current and _valid_home_value(os.environ.get("HOME", ""))
+        return _valid_home_value(os.environ.get("HOME", ""))
     if is_current and "HOME" in os.environ:
         return _valid_home_value(os.environ["HOME"])
     try:
@@ -76,6 +81,10 @@ def _validate_raw(path: str | os.PathLike[str], *, label: str) -> str:
 def expand_validated_path(path: str | os.PathLike[str], *, label: str) -> Path:
     """Validate a non-blank, Cc-free path and safely expand a literal leading '~'."""
     raw = _validate_raw(path, label=label)
+    if raw.startswith("~") and not _is_current_user_tilde(raw):
+        if sys.platform == "win32" or raw.startswith("~\\"):
+            candidate = Path(raw)
+            return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
     if not raw.startswith("~"):
         candidate = Path(raw)
         return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
