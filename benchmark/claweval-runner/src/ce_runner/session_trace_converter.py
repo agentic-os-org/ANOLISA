@@ -600,6 +600,42 @@ def _mcporter_call_args(argv: list[str]) -> list[str]:
     return remaining
 
 
+def _mcporter_tool(arguments: list[str]) -> str | None:
+    """Resolve call selectors without treating option values as targets."""
+    server = tool = None
+    positional = []
+    tokens = iter(arguments)
+    for token in tokens:
+        if token == "--":
+            break
+        if not token.startswith("--"):
+            positional.append(token)
+            continue
+        flag, inline, value = token.partition("=")
+        if flag in _MCPORTER_SWITCHES:
+            continue
+        if not inline:
+            value = next(tokens, "")
+            if value == "--" or re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]*(?:=.*)?", value):
+                return None
+        if flag in ("--server", "--mcp"):
+            server = value
+        elif flag == "--tool":
+            tool = value
+
+    names = iter(positional)
+    if server is None:
+        selector = next(names, "")
+        if not selector.startswith("claw-eval-"):
+            return selector if tool is None else None
+        server, _, dotted = selector.partition(".")
+        if tool is None and dotted:
+            tool = dotted
+    if not server.startswith("claw-eval-") or server == "claw-eval-":
+        return None
+    return tool if tool is not None else next(names, None)
+
+
 def _parse_mcporter_call(
     command: str, task_tools: set[str]
 ) -> tuple[str, dict[str, Any], bool] | None:
@@ -630,19 +666,11 @@ def _parse_mcporter_call(
     else:
         return None
 
-    first_arg, *parameters = arguments
-    if first_arg in task_tools:
-        tool_name = first_arg
-    elif first_arg.startswith("claw-eval-") and "." in first_arg:
-        tool_name = first_arg.split(".", 1)[1]
-    elif first_arg.startswith("claw-eval-") and parameters:
-        tool_name, *parameters = parameters
-    else:
-        return None
-    if tool_name not in task_tools:
+    tool_name = _mcporter_tool(arguments)
+    if not tool_name or tool_name not in task_tools:
         return None
 
-    input_params = _mcporter_arguments(parameters)
+    input_params = _mcporter_arguments(arguments)
     # A compound command reports the shell's exit code, which may belong
     # to a different process. Redirection alone still runs a single command.
     # shlex groups adjacent operators such as "&&(" into one token.

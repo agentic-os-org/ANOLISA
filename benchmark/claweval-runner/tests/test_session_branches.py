@@ -101,6 +101,7 @@ def test_discarded_write_with_separator_in_server_key(tmp_path: Path) -> None:
         "mcporter call create",
         "mcporter --config run.json call create",
         "mcporter claw-eval-demo.create",
+        "mcporter call --server claw-eval-demo --tool create",
     ],
 )
 def test_discarded_creation_cannot_credit_a_new_answer(
