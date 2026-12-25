@@ -775,3 +775,25 @@ def test_failed_docker_listing_cannot_select_a_partial_match(
     monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
     assert asyncio.run(agent._detect_harbor_container(env)) is None
     assert docker.await_count == 1
+
+
+@pytest.mark.parametrize("name", ["Release.2__AbC", "Release.2"])
+@pytest.mark.parametrize("suffix", ["-main-1", "_main_1"])
+def test_sessionless_compose_names(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, name: str, suffix: str
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    agent._task_name = "Release.2"
+    env = types.SimpleNamespace(environment_name=name)
+    rows = [f"current release-2__abc{suffix}", "side release-2__abc-db-1"]
+    for extra, expected in [
+        ([], "current"),
+        (["other release-2__abcd-main-1"], "current" if "__" in name else None),
+        (["second release-2__abc-main-2"], None),
+    ]:
+        output = "\n".join(rows + extra).encode()
+        listing = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(output, b"")))
+        inspect = types.SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+        docker = AsyncMock(side_effect=[listing, inspect])
+        monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
+        assert asyncio.run(agent._detect_harbor_container(env)) == expected
