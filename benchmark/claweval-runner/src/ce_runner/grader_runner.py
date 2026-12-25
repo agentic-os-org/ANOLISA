@@ -530,6 +530,31 @@ def _publish_graded_trace(
             temporary.unlink(missing_ok=True)
 
 
+def _grading_messages(messages: list, events: list[dict]) -> list:
+    """Keep blank assistant rows in the trace, outside the final answer."""
+    # The pinned reader drops final_text. Only shorten the grading input
+    # when the converter's answer matches the adjacent visible response.
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("type") == "trace_end":
+            answer = event.get("final_text")
+            break
+    else:
+        return messages
+    if not answer:
+        return messages
+
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index].message
+        if msg.role != "assistant" or any(b.type != "text" for b in msg.content):
+            break
+        text = msg.text.strip()
+        if text:
+            if index + 1 < len(messages) and text == answer:
+                return messages[: index + 1]
+            break
+    return messages
+
+
 def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None = None,
                 env_snapshot_data: dict | None = None, *,
                 require_trace_end: bool = False) -> dict:
@@ -666,8 +691,12 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     if "env_snapshot" in params:
         kwargs["env_snapshot"] = env_snapshot_data
 
+    history = _grading_messages(messages, _existing)
     with _track_completions(judge, grader):
-        scores = grader.grade(messages, dispatches, task, **kwargs)
+        scores = grader.grade(history, dispatches, task, **kwargs)
+    # The pinned graders count assistant rows, including the omitted tail.
+    if history is not messages and scores.efficiency_turns:
+        scores.efficiency_turns += len(messages) - len(history)
     if judge is not None and judge.failed_method:
         raise RuntimeError(
             f"Judge {judge.failed_method} failed, cannot publish a partial score"

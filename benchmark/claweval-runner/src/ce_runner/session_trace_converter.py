@@ -977,15 +977,21 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            # Keep file order for undated dialogue and for timestamp ties.
+            # A blank stop cannot complete an earlier failed or pending turn.
+            reason = msg.get("stopReason")
+            meaningful = (
+                reason in FAILED_STOP_REASONS
+                or reason == "toolUse"
+                or any(b["type"] == "tool_use" or b["text"].strip() for b in ce_content)
+            )
             key = _event_sort_key(body_events[-1])
-            if (
+            if meaningful and (
                 undated_dialogue
                 or last_assistant_key is None
                 or key >= last_assistant_key
             ):
                 last_assistant_key = key
-                last_stop_reason = msg.get("stopReason")
+                last_stop_reason = reason
 
             # ClawEval counts each assistant response as one model turn.
             total_turns += 1
@@ -1122,7 +1128,7 @@ def convert_session_to_trace(
             # Trace conversion wraps tool results in synthetic user messages.
             if content and content[0].get("type") == "tool_result":
                 continue
-            if not saw_reply and last_assistant_key is not None:
+            if not saw_reply and total_turns:
                 raise ValueError("Session ends with an unanswered user follow-up")
             break
         if msg.get("role") != "assistant":
