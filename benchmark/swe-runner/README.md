@@ -773,6 +773,12 @@ normalized name, unless `run_metadata.json` identifies another owner for
 that directory. Other legacy profiles keep their directory names. Distinct
 marked IDs remain separate even when their normalized names match.
 
+Choose a separate report path such as `--output report.json`. The report
+cannot replace the run's `run_metadata.json` or write a profile's
+`.swe-runner-instance-id`, even in a legacy profile without a marker.
+Save reports outside the profiles directory or directly in its root.
+Creating a visible subdirectory there would add an empty profile to the next scan.
+
 If a SQLite event repeats a field used to select a billed message or read
 its usage, `token-report` stops and identifies the store and field. The
 same check applies to the session aggregate. Repeated fields in unrelated

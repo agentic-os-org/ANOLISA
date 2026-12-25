@@ -108,6 +108,71 @@ def test_recorded_distinct_legacy_owner_survives_slug_collision(tmp_path: Path, 
     assert {k: u.input_tokens for k, u in read_profiles_usage(root).items()} == {old_id: 10, new_id: 20}
 
 
+@pytest.mark.parametrize(
+    ("target", "alias"),
+    [
+        ("metadata", "direct"),
+        ("metadata", "hardlink"),
+        ("owner", "direct"),
+        ("owner", "symlink"),
+        ("legacy", "direct"),
+        ("legacy", "symlink"),
+    ],
+)
+def test_token_report_preserves_profile_selection(tmp_path: Path, target: str, alias: str) -> None:
+    root = tmp_path / "openclaw-profiles"
+    legacy = root / "a-b"
+    _store(legacy, 10)
+    current = _manager(tmp_path).prepare("a/b").directory
+    _store(current, 20)
+    metadata = tmp_path / "run_metadata.json"
+    paths = {"a-b": str(legacy), "a/b": str(current)}
+    metadata.write_text(json.dumps({"openclaw_profile_dirs": paths}), encoding="utf-8")
+    marker = ".swe-runner-instance-id"
+    source = {"metadata": metadata, "owner": current / marker, "legacy": legacy / marker}[target]
+    previous = source.read_bytes() if source.exists() else None
+    output = tmp_path / "report.json"
+    if alias == "direct":
+        output = source
+    elif alias == "hardlink":
+        output.hardlink_to(source)
+    else:
+        try:
+            output.symlink_to(source)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+    args = ["token-report", "--profiles-dir", str(root), "--arm", "local", "-o"]
+    runner = CliRunner()
+    result = runner.invoke(app, [*args, str(output)])
+    assert result.exit_code == 1, result.output
+    assert "profile metadata" in result.output
+    assert (source.read_bytes() if source.exists() else None) == previous
+    if alias == "hardlink":
+        assert output.samefile(source)
+    report = tmp_path / "separate.json"
+    retry = runner.invoke(app, [*args, str(report)])
+    assert retry.exit_code == 0, retry.output
+    instances = json.loads(report.read_bytes())["instances"]
+    assert {k: v["input_tokens"] for k, v in instances.items()} == {"a-b": 10, "a/b": 20}
+
+
+@pytest.mark.parametrize("relative", ["reports/tokens.json", "case/.swe-runner-instance-id/report.json"])
+def test_token_report_does_not_create_profile_inputs(tmp_path: Path, relative: str) -> None:
+    root = tmp_path / "profiles"
+    _store(root / "case", 10)
+    args = ["token-report", "--profiles-dir", str(root), "--arm", "local", "-o"]
+    runner = CliRunner()
+    output = root / relative
+    result = runner.invoke(app, [*args, str(output)])
+    assert result.exit_code == 1, result.output
+    assert not output.parent.exists()
+    # Ordinary files do not participate in profile discovery.
+    retry = runner.invoke(app, [*args, str(root / "tokens.json")])
+    assert retry.exit_code == 0, retry.output
+    assert list(read_profiles_usage(root)) == ["case"]
+
+
 @pytest.mark.parametrize("recorded", ["primary", "fallback", "stale", "malformed"])
 def test_duplicate_owner_prefers_recorded_path_then_redo_order(tmp_path: Path, recorded: str) -> None:
     root = tmp_path / "openclaw-profiles"

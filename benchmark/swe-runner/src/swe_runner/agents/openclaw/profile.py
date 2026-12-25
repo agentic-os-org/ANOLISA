@@ -110,6 +110,32 @@ def _owned_by(directory: Path, instance_id: str) -> bool:
         return False
 
 
+def conflicts_with_profile_inputs(root: Path, destination: Path) -> bool:
+    """Check a resolved output before creating either the file or its parents."""
+    # A new visible subdirectory would be treated as another profile on the next scan.
+    directory = root.resolve()
+    if destination.is_relative_to(directory):
+        parts = destination.relative_to(directory).parts
+        if len(parts) > 1 and not parts[0].startswith(".") and not (directory / parts[0]).exists():
+            return True
+
+    exists = destination.exists()
+
+    def conflicts(path: Path) -> bool:
+        if path.is_symlink():
+            return False  # The reader ignores linked metadata and markers.
+        if exists:
+            return path.is_file() and destination.samefile(path)
+        # Creating a previously absent marker, even as a directory, hides a legacy profile.
+        return destination.is_relative_to(path.resolve())
+
+    return conflicts(root.parent / "run_metadata.json") or any(
+        conflicts(profile / _OWNER_FILE)
+        for profile in root.iterdir()
+        if not profile.name.startswith(".") and profile.is_dir()
+    )
+
+
 def _recorded_profile_names(root: Path) -> dict[str, str]:
     """Use run metadata only to disambiguate directories under this root."""
     metadata = root.parent / "run_metadata.json"

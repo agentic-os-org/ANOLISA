@@ -687,6 +687,11 @@ swe-runner analyze-traces \
 未标记的旧目录，除非 `run_metadata.json` 明确将其归给另一实例。
 其他旧 profile 仍按目录名统计。两个带标记的原始 ID 即使归一化后同名，也会分别统计。
 
+请用 `--output report.json` 等单独的路径保存报告。命令会拒绝覆盖本次运行的
+`run_metadata.json`，也会拒绝写入 profile 的 `.swe-runner-instance-id`，
+即使旧 profile 原本没有这个标记。请将报告保存在 profile 根目录之外或直接放在
+根目录下。在根目录新建非隐藏子目录会让下次统计多出一个空 profile。
+
 如果 SQLite 事件中用于识别计量消息或读取用量的字段重复，`token-report` 会停止并
 指出数据库路径和字段名。会话汇总也遵循这一规则。无关工具数据中的重复字段不影响计量。
 

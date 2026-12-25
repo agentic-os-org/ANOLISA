@@ -26,6 +26,7 @@ from rich.console import Console
 from rich.text import Text
 
 from swe_runner.agents import AgentEnvironmentError, list_available_agent_names
+from swe_runner.agents.openclaw.profile import conflicts_with_profile_inputs
 from swe_runner.cli_commands import (
     CommandUsageError,
     analyze_traces_command,
@@ -291,6 +292,9 @@ def _write_token_report(output: Path, report: dict[str, Any]) -> None:
     """Publish a complete report without replacing any input transcript."""
     # Follow an existing report symlink without re-expanding relative './~/...' paths.
     destination = output.resolve()
+    profiles = Path(report["profiles_root"])
+    if conflicts_with_profile_inputs(profiles, destination):
+        raise SqliteUsageError(f"report output would change profile metadata or discovery: {output}")
     previous_mode = None
     if destination.exists():
         from swe_runner.trace_extraction.openclaw_sqlite import AGENT_STORE_GLOB
@@ -298,7 +302,7 @@ def _write_token_report(output: Path, report: dict[str, Any]) -> None:
         if not destination.is_file():
             raise OSError(f"report output is not a regular file: {output}")
         # Superseded stores are absent from the totals but still belong to the run.
-        for store in Path(report["profiles_root"]).glob(f"*/{AGENT_STORE_GLOB}"):
+        for store in profiles.glob(f"*/{AGENT_STORE_GLOB}"):
             if store.is_file() and destination.samefile(store):
                 raise SqliteUsageError(f"report output refers to an input SQLite store: {output}")
         if not os.access(destination, os.W_OK):
@@ -335,7 +339,8 @@ def token_report(
     disagreement can be inspected, but they must not pass as corroborated.
     If a store contains billed turns from multiple sessions or two profiles
     refer to the same SQLite store, the command exits non-zero before writing
-    a report. Output must be a regular file distinct from every input store.
+    a report. Use a regular output file separate from the SQLite stores,
+    run metadata and profile owner markers.
     Failed writes leave the previous report intact.
     """
     try:
