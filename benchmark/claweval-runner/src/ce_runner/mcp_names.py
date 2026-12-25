@@ -14,24 +14,45 @@
 
 """Task-scoped server names shared by tool injection and offline replay."""
 
+import hashlib
+import re
+
+_MAX_SERVER_KEY_LEN = 30
+_UNSAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _sanitized_task_id(task_id: str) -> str:
+    """Return the task_id fragment openclaw's sanitizeServerName would keep.
+
+    Truncation to 30 characters is handled by the caller; the gateway's
+    case-insensitive dedupe suffix is not modeled.
+    """
+    cleaned = _UNSAFE_TASK_ID_RE.sub("-", task_id.strip())
+    return cleaned or "mcp"
+
 
 def _mcp_server_key(prefix: str, task_id: str) -> str:
     """Return the MCP server key for a claw-eval task, ensuring ≤ 30 chars.
 
     openclaw Gateway's ``sanitizeServerName`` truncates server keys longer
-    than 30 characters (TOOL_NAME_MAX_PREFIX = 30), which causes
-    ``tools.deny`` wildcard patterns like ``serverKey__*`` to fail matching
-    actual tool names, leading to cross-session tool leakage.
+    than 30 characters (TOOL_NAME_MAX_PREFIX = 30) and replaces characters
+    outside ``[A-Za-z0-9_-]`` with ``-``, which causes ``tools.deny``
+    wildcard patterns like ``serverKey__*`` to fail matching actual tool
+    names, leading to cross-session tool leakage.
 
-    Short task_ids use a readable prefix; long ones fall back to MD5 hash.
+    Short task_ids use a readable prefix; long or non-alphanumeric task_ids
+    fall back to MD5 hash so the key matches the gateway's sanitized name.
     """
+    if not isinstance(task_id, str):
+        raise TypeError(f"task_id must be a string, got {type(task_id).__name__}")
     key = f"{prefix}{task_id}"
-    if len(key) <= 30:
+    if len(key) <= _MAX_SERVER_KEY_LEN and _sanitized_task_id(task_id) == task_id:
         return key
     # Hash fallback: prefix(≤8) + md5_hex[:remainder] = 30 chars
-    import hashlib
-    max_hash_len = 30 - len(prefix)
-    hashed = hashlib.md5(task_id.encode()).hexdigest()[:max_hash_len]
+    max_hash_len = _MAX_SERVER_KEY_LEN - len(prefix)
+    hashed = hashlib.md5(task_id.encode(), usedforsecurity=False).hexdigest()[
+        :max_hash_len
+    ]
     return f"{prefix}{hashed}"
 
 

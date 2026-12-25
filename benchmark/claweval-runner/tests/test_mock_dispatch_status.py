@@ -25,8 +25,13 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
 from ce_runner import mcp_mock_services
+from ce_runner.mcp_names import mock_mcp_name, sandbox_mcp_name
 from ce_runner.session_trace_converter import convert_session_to_trace
+from tests.test_mcp_server_key_truncation import sanitize_server_name
 
 
 def _dispatch(
@@ -164,3 +169,57 @@ def test_literal_unknown_is_an_explicit_task_id(tmp_path: Path) -> None:
     details = {"mcpServer": "ce-mock-T001", "mcpTool": "lookup"}
     with pytest.raises(ValueError, match="MCP server does not match"):
         _dispatch(tmp_path, "{}", details, task_id="unknown")
+
+
+@pytest.mark.parametrize(
+    "task_id",
+    ["M084_v2.1-alpha", "T001 demo", "T001@home", "任务001"],
+)
+@pytest.mark.parametrize(
+    ("func", "prefix"),
+    [(mock_mcp_name, "ce-mock-"), (sandbox_mcp_name, "ce-sb-")],
+)
+def test_native_dispatch_accepts_gateway_sanitized_task_server(
+    tmp_path: Path, func, prefix: str, task_id: str
+) -> None:
+    server = sanitize_server_name(func(task_id))
+    details = {"mcpServer": server, "mcpTool": "lookup"}
+    event = _dispatch(tmp_path, "{}", details, server=server, task_id=task_id)
+    assert event["response_status"] == 200
+
+
+@pytest.mark.parametrize(
+    ("func", "prefix"),
+    [(mock_mcp_name, "ce-mock-"), (sandbox_mcp_name, "ce-sb-")],
+)
+def test_native_dispatch_accepts_legacy_full_unsafe_name(
+    tmp_path: Path, func, prefix: str
+) -> None:
+    task_id = "M084_v2.1-alpha"
+    legacy = f"{prefix}{task_id}"
+    details = {"mcpServer": legacy, "mcpTool": "lookup"}
+    event = _dispatch(tmp_path, "{}", details, server=legacy, task_id=task_id)
+    assert event["response_status"] == 200
+
+
+@pytest.mark.parametrize(
+    ("func", "prefix"),
+    [(mock_mcp_name, "ce-mock-"), (sandbox_mcp_name, "ce-sb-")],
+)
+def test_native_dispatch_rejects_other_unsafe_task_server(
+    tmp_path: Path, func, prefix: str
+) -> None:
+    task_id = "M084_v2.1-alpha"
+    other = func("M084_v2.2-beta")
+    details = {"mcpServer": other, "mcpTool": "lookup"}
+    with pytest.raises(ValueError, match="MCP server does not match"):
+        _dispatch(tmp_path, "{}", details, server=other, task_id=task_id)
+
+
+def test_native_dispatch_rejects_collision_pair_gateway_name(tmp_path: Path) -> None:
+    task_id = "T001.a"
+    colliding = sanitize_server_name(f"ce-mock-{task_id}")
+    assert colliding == mock_mcp_name("T001-a")
+    details = {"mcpServer": colliding, "mcpTool": "lookup"}
+    with pytest.raises(ValueError, match="MCP server does not match"):
+        _dispatch(tmp_path, "{}", details, server=colliding, task_id=task_id)
