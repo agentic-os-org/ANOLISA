@@ -149,6 +149,67 @@ class CrawlDocsRowSpanTests(unittest.TestCase):
         self.crawler._expand_row_spans(soup)
         self.assertEqual(str(soup), before)
 
+    def test_nested_table_keeps_its_rows_inside_the_parent_cell(self) -> None:
+        content = self.convert(
+            "<table><tr><th>OS</th><th>Settings</th></tr><tr><td>Linux</td><td>"
+            "<table><caption>Options</caption><tr><th>Key</th><th>Value</th></tr>"
+            '<tr><td rowspan="2"><a href="/engine">engine</a></td><td><code>native|auto</code></td></tr>'
+            "<tr><td>batch</td></tr></table></td></tr>"
+            "<tr><td>Windows</td><td>desktop</td></tr></table>"
+        )
+        lines = content.splitlines()
+        self.assertEqual(len(lines), 4, content)
+        for line in lines:
+            self.assertEqual(len(re.split(r"(?<!\\)\|", line.strip())[1:-1]), 2, line)
+        self.assertEqual(
+            lines[2],
+            r"| Linux | Options<br>Key \| Value<br>[engine](https://help.aliyun.com/engine) \| "
+            r"`native\|auto`<br>[engine](https://help.aliyun.com/engine) \| batch |",
+        )
+        self.assertEqual(lines[3], "| Windows | desktop |")
+
+    def test_plain_nested_tables_do_not_create_extra_parent_columns(self) -> None:
+        content = self.convert(
+            "<table><tr><th>OS</th><th>Settings</th></tr><tr><td>Linux</td><td>"
+            "<table><tr><th>Key</th><th>Value</th></tr>"
+            "<tr><td>mode</td><td>batch</td></tr></table></td></tr></table>"
+        )
+        self.assertEqual(
+            content.splitlines(),
+            [
+                "| OS | Settings |",
+                "| --- | --- |",
+                r"| Linux | Key \| Value<br>mode \| batch |",
+            ],
+        )
+
+    def test_nested_cell_paragraphs_stay_distinct(self) -> None:
+        content = self.convert(
+            "<table><tr><th>OS</th><th>Settings</th></tr><tr><td>Linux</td><td>"
+            "<table><tr><td><p>Build the module.</p><p>Load the module.</p></td>"
+            "<td>Ready</td></tr></table></td></tr></table>"
+        )
+        self.assertEqual(
+            re.sub(r" *<br> *", "<br>", content.splitlines()[-1]),
+            r"| Linux | Build the module.<br>Load the module. \| Ready |",
+        )
+
+    def test_nested_table_is_separated_from_surrounding_inline_content(self) -> None:
+        for before, after in (
+            ("Before", "<strong>After</strong>"),
+            ("Before<br>", "<br><strong>After</strong>"),
+        ):
+            with self.subTest(before=before):
+                content = self.convert(
+                    "<table><tr><th>OS</th><th>Settings</th></tr><tr><td>Linux</td><td>"
+                    f"{before}\n<table><tr><td>Inner</td></tr></table>\n{after}"
+                    "</td></tr></table>"
+                )
+                self.assertEqual(
+                    re.sub(r" *<br> *", "<br>", content.splitlines()[-1]),
+                    "| Linux | Before<br>Inner<br>**After** |",
+                )
+
     def test_cell_pipes_stay_inside_their_cell(self) -> None:
         # The Cosh usage page carries "/mode approval [recommend|auto|trust]".
         # _rows() splits on every pipe, so count unescaped separators here.
