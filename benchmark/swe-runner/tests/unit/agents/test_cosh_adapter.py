@@ -291,3 +291,32 @@ def test_cosh_adapter_prepare_validates_instance_id_with_default_guidance_flags(
         with pytest.raises(ValueError, match="Invalid instance_id"):
             CoshAdapter().prepare(inst.model_copy(update={"instance_id": "bad\x85id"}), settings)
         mock_start.assert_not_called()
+
+
+# -- Launch error classification --
+
+
+@patch("swe_runner.agents.cosh.adapter.run_command", side_effect=NotADirectoryError(20, "Not a directory", None))
+@patch("os.path.isdir", return_value=False)
+@patch("os.path.isfile", return_value=True)
+def test_cosh_adapter_not_directory_error_reports_missing_work_dir(
+    mock_isfile: MagicMock, mock_isdir: MagicMock, mock_run: MagicMock, agent: CoshAdapter
+) -> None:
+    for prepared in (make_prepared(), make_prepared(max_turns=10)):
+        with pytest.raises(FileNotFoundError) as caught:
+            agent.run(prepared)
+        assert str(caught.value) == f"Agent working directory does not exist: {prepared.work_dir}"
+    assert mock_run.call_count == 2 and mock_isfile.called and mock_isdir.called
+
+
+@patch("swe_runner.agents.cosh.adapter.run_command", side_effect=FileNotFoundError(2, "No such file", "/missing/cosh"))
+@patch("pathlib.Path.is_file", side_effect=PermissionError(13, "Permission denied"))
+@patch("shutil.which", return_value=None)
+def test_cosh_adapter_missing_binary_does_not_call_path_is_file(
+    mock_which: MagicMock, mock_is_file: MagicMock, mock_run: MagicMock, agent: CoshAdapter
+) -> None:
+    for cosh_path in ("cosh", "/missing/cosh"):
+        with pytest.raises(AgentNotFoundError, match="not found in PATH"):
+            CoshAdapter(cosh_path=cosh_path).run(make_prepared())
+    assert mock_run.call_count == 2 and mock_which.called
+    mock_is_file.assert_not_called()

@@ -16,3 +16,14 @@ shortcodes are not interpreted, and backslashes and control characters are
 escaped as `\\`, `\xNN`, `\uNNNN`, or `\UXXXXXXXX` in the progress line and
 `BATCH_PROGRESS` log entries. Other per-instance log lines (such as
 `BATCH_WORKER_PICK` and `BATCH_SUBMIT`) still log the raw ID.
+
+# SWE-bench Runner Cosh Launch Errors
+
+`CoshAdapter.run()` classifies launch failures from `run_command()`:
+
+- A missing or non-directory working directory raises `FileNotFoundError`
+  with the working directory path, including `NotADirectoryError` from
+  `subprocess` for `ENOTDIR` or `ERROR_DIRECTORY`.
+- A missing or unusable `cosh` executable raises `AgentNotFoundError`.
+- Diagnosis uses `os.path.isfile()` / `os.path.isdir()` and treats probe
+  errors as absent, so `PermissionError` cannot replace the launch failure.

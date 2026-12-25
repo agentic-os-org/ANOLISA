@@ -277,6 +277,36 @@ class CoshAdapterHardeningTests(unittest.TestCase):
                 self.assertNotIsInstance(ctx.exception, AgentNotFoundError)
                 self.assertIn("working directory", str(ctx.exception).lower())
 
+    def test_run_maps_not_a_directory_and_avoids_path_permission_probe(self) -> None:
+        inst = _make_instance()
+        settings = Settings(agent=AgentConfig(name="cosh", timeout=60, step_limit=0))
+        prepared = PreparedAgentRun(
+            instance=inst, settings=settings, work_dir=Path("/tmp/workdir"), prompt="Fix the bug now", timeout=60, max_turns=0,
+        )
+        with (
+            patch(
+                "swe_runner.agents.cosh.adapter.run_command",
+                side_effect=NotADirectoryError(20, "Not a directory", None),
+            ),
+            patch("os.path.isfile", return_value=True),
+            patch("os.path.isdir", return_value=False),
+            self.assertRaises(FileNotFoundError) as ctx,
+        ):
+            CoshAdapter().run(prepared)
+        self.assertEqual(str(ctx.exception), f"Agent working directory does not exist: {prepared.work_dir}")
+
+        with (
+            patch(
+                "swe_runner.agents.cosh.adapter.run_command",
+                side_effect=PermissionError(13, "Permission denied", "/tmp/workdir/cosh"),
+            ),
+            patch("os.path.isfile", return_value=False),
+            patch("shutil.which", return_value=None),
+            patch("pathlib.Path.is_file", side_effect=PermissionError(13, "Permission denied")),
+            self.assertRaises(AgentNotFoundError),
+        ):
+            CoshAdapter().run(prepared)
+
 
 if __name__ == "__main__":
     unittest.main()

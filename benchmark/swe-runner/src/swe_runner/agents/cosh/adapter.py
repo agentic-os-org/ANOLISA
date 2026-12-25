@@ -83,6 +83,40 @@ def _format_nonzero_exit_error(result: CommandResult) -> str:
     return f"cosh exited with return code {result.returncode}"
 
 
+def _cosh_exists(cosh_path: str) -> bool:
+    """Return whether the configured cosh executable can be found."""
+    try:
+        if os.path.isfile(cosh_path):
+            return True
+        return shutil.which(cosh_path) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def _work_dir_exists(work_dir: Path) -> bool:
+    """Return whether the working directory exists, treating probe errors as absent."""
+    try:
+        return os.path.isdir(work_dir)
+    except OSError:
+        return False
+
+
+def _is_missing_work_dir(exc: OSError, work_dir: Path, cosh_path: str) -> bool:
+    """Return whether a launch failure came from the working directory."""
+    filename = exc.filename
+    missing_target = Path(filename) if isinstance(filename, (str, os.PathLike)) and filename else None
+    if missing_target == work_dir:
+        return True
+    return _cosh_exists(cosh_path) and not _work_dir_exists(work_dir)
+
+
+def _launch_error(exc: OSError, work_dir: Path, cosh_path: str) -> Exception:
+    """Build the domain error for a cosh launch failure."""
+    if _is_missing_work_dir(exc, work_dir, cosh_path):
+        return FileNotFoundError(f"Agent working directory does not exist: {work_dir}")
+    return AgentNotFoundError(f"'{cosh_path}' not found in PATH")
+
+
 class CoshAdapter(AgentAdapter):
     """Adapter for the cosh CLI tool."""
 
@@ -175,20 +209,8 @@ class CoshAdapter(AgentAdapter):
             )
         except subprocess.TimeoutExpired:
             raise AgentTimeoutError(f"Agent timed out after {timeout}s") from None
-        except FileNotFoundError as exc:
-            missing_target = Path(exc.filename) if exc.filename else None
-            work_dir_path = Path(work_dir)
-            cosh_exists = (
-                Path(self._cosh_path).is_file()
-                or shutil.which(self._cosh_path) is not None
-            )
-            if missing_target == work_dir_path or (
-                cosh_exists and not work_dir_path.is_dir()
-            ):
-                raise FileNotFoundError(
-                    f"Agent working directory does not exist: {work_dir}"
-                ) from None
-            raise AgentNotFoundError(f"'{self._cosh_path}' not found in PATH") from None
+        except OSError as exc:
+            raise _launch_error(exc, Path(work_dir), self._cosh_path) from None
 
         duration = time.monotonic() - start_time
         raw_output = result.output
