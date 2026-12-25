@@ -296,6 +296,8 @@ def test_empty_payloads_preserve_explicit_failure(runner: Any, envelope: dict[st
         {"payloads": [{"content": []}]},
         {"payloads": [{"content": [{"type": "text", "text": " "}]}]},
         {"payloads": [{"content": [{"type": "toolCall"}]}]},
+        {"payloads": [{"content": [{"type": "thinking", "text": "still working"}]}]},
+        {"payloads": [{"content": [{"type": "toolResult", "text": "done"}]}]},
         {"meta": {"toolCalls": [{"id": "c1", "name": None}]}},
         {"meta": {"tool_calls": [{"id": "c1", "function": {}}]}},
     ],

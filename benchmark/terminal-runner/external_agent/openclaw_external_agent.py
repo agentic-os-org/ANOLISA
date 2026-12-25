@@ -510,8 +510,10 @@ def _has_payload_content(item: Any) -> bool:
     for block in content:
         if not isinstance(block, dict):
             continue
+        # Only visible text can drive a turn. Thinking and tool results
+        # must not hide an explicit failure on the other stream.
         text = block.get("text")
-        if isinstance(text, str) and text.strip():
+        if block.get("type") == "text" and isinstance(text, str) and text.strip():
             return True
         # A named tool call can be a valid turn even without an exec command.
         if block.get("type") in ("toolCall", "function") and _has_tool_name(block):
