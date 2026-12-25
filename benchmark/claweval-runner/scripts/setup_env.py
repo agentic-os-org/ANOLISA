@@ -65,20 +65,45 @@ import subprocess
 import time
 from pathlib import Path
 
+def _has_blank_home_env() -> bool:
+    if os.name == "nt":
+        if "USERPROFILE" in os.environ:
+            return not os.environ["USERPROFILE"].strip()
+        if "HOMEPATH" in os.environ:
+            return not os.environ["HOMEPATH"].strip()
+        return False
+    return "HOME" in os.environ and not os.environ["HOME"].strip()
+
+
 def _safe_home() -> Path:
+    if _has_blank_home_env():
+        return Path.cwd()
     try:
-        return Path.home()
+        home = Path.home()
     except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
+        home_env = (
+            os.environ.get("USERPROFILE", "")
+            if os.name == "nt"
+            else os.environ.get("HOME", "")
+        ).strip()
         return Path(home_env) if home_env else Path.cwd()
+    if not str(home).strip():
+        return Path.cwd()
+    return home
 
 
 def _expand_path(path: str | Path) -> Path:
     raw = os.fspath(path)
+    if _has_blank_home_env() and (raw == "~" or raw.startswith(("~/", "~\\"))):
+        return Path(raw)
     try:
         return Path(raw).expanduser()
     except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
+        home_env = (
+            os.environ.get("USERPROFILE", "")
+            if os.name == "nt"
+            else os.environ.get("HOME", "")
+        ).strip()
         if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
             suffix = raw[2:] if len(raw) > 1 else ""
             return Path(home_env) / suffix if suffix else Path(home_env)
