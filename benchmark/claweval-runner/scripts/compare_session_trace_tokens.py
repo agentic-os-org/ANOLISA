@@ -72,6 +72,13 @@ def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
                     yield None
                     continue
                 except (ValueError, RecursionError):
+                    # An unreadable object may hide a turn. Non-objects stay ignorable.
+                    if line.lstrip().startswith("{"):
+                        print(
+                            f"{path}:{number}: JSON object exceeds decoder limits",
+                            file=sys.stderr,
+                        )
+                        yield None
                     continue
                 if isinstance(record, dict):
                     yield record
