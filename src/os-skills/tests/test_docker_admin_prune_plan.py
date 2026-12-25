@@ -93,6 +93,18 @@ class PrunePlanUnitTests(unittest.TestCase):
             " ",
             "24",
             "7d",
+            "2026-02-29",  # non-leap year
+            "1900-02-29",
+            "2026-00-12",
+            "2026-13-01",
+            "2026-01-00",
+            "2025-04-31T12:00Z",
+            "2026-12-24T25:00:00Z",
+            "2026-12-24T23:60",
+            "2026-12-24T23:59:60+08:00",
+            "2026-12-24T23:59:59+25:00",
+            "2026-12-24T23:59-08:64",
+            "2026-12-2\uff14",
             "24h; rm -rf /",
             "24h\n",
             "1h30m;id",
@@ -111,6 +123,10 @@ class PrunePlanUnitTests(unittest.TestCase):
             "1h30m",
             "2026-12-24T00:00:00Z",
             "2026-12-24",
+            "2000-02-29",
+            "2024-02-29T23:59",
+            "2024-02-29T23:59:59.123456789+08:00",
+            "2024-02-29T00:00-03:30",
             "1700000000",
         ):
             with self.subTest(value=value):
@@ -159,6 +175,12 @@ class PrunePlanCliTests(unittest.TestCase):
         result = self.run_cli("--until", "24h;id")
         self.assertEqual(result.returncode, 2)
         self.assertIn("--until", result.stderr)
+
+    def test_invalid_calendar_date_prints_no_volume_plan(self) -> None:
+        result = self.run_cli("--until", "2026-02-29", "--volumes")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--until", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_cli_rejects_unknown_option(self) -> None:
         result = self.run_cli("--bogus")
