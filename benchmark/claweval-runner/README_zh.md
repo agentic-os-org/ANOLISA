@@ -320,6 +320,11 @@ NUL 字节的输入，并要求 `task.yaml` 为常规文件，避免空参数静
 沙箱恢复后，用 `--resume-from DIR --retry-failed` 重试受影响的批量试次。
 命令已执行并返回非零退出码时，仍由任务评分器判断结果。
 
+在固定版本的恢复、迁移、编码和数据包解码任务中，即使智能体没有生成输出，
+注入的 Python 验收脚本也会写出 JSON 报告。若报告缺失或无法读取，评分会
+停止并保留原分数。请检查 `env_snapshot.json` 中该命令的标准输出和错误输出，
+恢复对应快照后重新评分，或重试该试次。报告有效但正确数为零时仍正常评分。
+
 采集 `env_snapshot_files` 时，如果 `/glob` 或 `/read` 请求失败或响应无法解析，
 评分器会保留原 trace，跳过本次评分。可在 `env_snapshot.json` 中查看
 `capture_failed` 标记，用 `--resume-from DIR --retry-failed` 重试。

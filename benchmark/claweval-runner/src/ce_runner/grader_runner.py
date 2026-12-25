@@ -191,6 +191,31 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
             )
 
 
+# These pinned verifiers print a report even for missing agent outputs.
+# Other commands may legitimately exit nonzero without writing anything.
+_VERIFIER_FIELDS = {
+    "fixtures/verify_encoder.py": {"file_exists", "decode_success"},
+    "fixtures/verify_recovery.py": {"correct_records", "wal_fixed"},
+    "fixtures/verify_migration.py": {"schema_score", "data_score"},
+    "fixtures/verify_decode.py": {"packet_accuracy", "crc_accuracy"},
+}
+
+
+def _has_verifier_report(stdout: Any, fields: set[str]) -> bool:
+    if not isinstance(stdout, str):
+        return False
+    # Match the graders' first parseable object, including any log prefix.
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            report = json.loads(line.strip())
+        except json.JSONDecodeError:
+            continue
+        return fields.issubset(report)
+    return False
+
+
 def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
     """Give the visual grader only the frames written by take_recording.py."""
     directory = "/workspace/grading_frames/"
@@ -753,6 +778,20 @@ def grade_trace(
                 raise RuntimeError(
                     f"Sandbox snapshot command {index} failed for {task.task_id}. "
                     "See env_snapshot.json for details."
+                )
+
+            path = command.removeprefix("python /workspace/")
+            fields = _VERIFIER_FIELDS.get(path)
+            if (
+                fields
+                and path != command
+                and path in getattr(task, "sandbox_grader_files", ())
+                and not _has_verifier_report(entry.get("stdout"), fields)
+            ):
+                raise RuntimeError(
+                    f"Sandbox snapshot command {index} for {task.task_id} "
+                    "has no readable verifier report. Check --env-snapshot "
+                    "or retry this trial."
                 )
 
         # File reads include individual matches of a declared glob. Only the
