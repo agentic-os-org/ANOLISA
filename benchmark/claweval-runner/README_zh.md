@@ -651,6 +651,10 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，
 请先检查结果再决定是否重试。
 
+如果任务 ID 含有 `__` 或以 `_` 结尾，请先用原始会话重新转换轨迹再评分。
+转换器现在会去掉完整的任务服务器名，正确统计成功调用，并根据审计记录
+检查已舍弃分支的写入。
+
 使用原生模拟工具时，如果 OpenClaw 保留了 MCP 错误详情，转换器会把
 HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段

@@ -794,6 +794,10 @@ resets or the HTTP response breaks after delivery, it only retries `Read`,
 `Write` and `BrowserScreenshot`, check the result before repeating the
 operation. The first request may have completed.
 
+For task IDs containing `__` or ending in `_`, reconvert the original
+session before grading. Conversion now removes the full task server name
+so successful calls count and discarded writes are checked against the audit.
+
 For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.

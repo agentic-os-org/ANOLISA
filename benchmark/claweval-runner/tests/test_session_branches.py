@@ -67,6 +67,32 @@ def _session(tmp_path: Path, *, rewrite=False, command=None) -> str:
     return str(path)
 
 
+def test_discarded_write_with_separator_in_server_key(tmp_path: Path) -> None:
+    source = Path(_session(tmp_path))
+    source.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "ce-mock-test__", "ce-mock-T086__v2__"
+        ),
+        encoding="utf-8",
+    )
+    audit = {
+        "calendar": {
+            "calls": [{"endpoint": CREATE}],
+            "created_events": [{"id": "1"}],
+        }
+    }
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous")
+    with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+        converter.convert_session_to_trace(
+            str(source),
+            {**TASK, "task_id": "T086__v2"},
+            str(trace),
+            preloaded_audit_data=audit,
+        )
+    assert trace.read_bytes() == b"previous"
+
+
 @pytest.mark.parametrize("saved", [True, False])
 @pytest.mark.parametrize(
     "command", [None, "mcporter call create", "mcporter --config run.json call create"]

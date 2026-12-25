@@ -139,6 +139,27 @@ def test_matching_or_external_server(tmp_path: Path, server: str, task_id: str) 
     assert event["response_status"] == 200
 
 
+@pytest.mark.parametrize(
+    ("task_id", "server"),
+    [
+        ("T093__v2", "ce-mock-T093__v2"),
+        ("T093_", "ce-mock-T093_"),
+        ("T093__v2", "ce-sb-T093__v2"),
+        (
+            "T093__pinbench_email_triage_report",
+            "ce-mock-T093__pinbench_email_triage_report",
+        ),
+    ],
+)
+def test_server_separator_inside_task_id(
+    tmp_path: Path, task_id: str, server: str
+) -> None:
+    details = {"mcpServer": server, "mcpTool": "lookup"}
+    event = _dispatch(tmp_path, "{}", details, server=server, task_id=task_id)
+    assert event["tool_name"] == "lookup"
+    assert event["response_status"] == 200
+
+
 def test_literal_unknown_is_an_explicit_task_id(tmp_path: Path) -> None:
     details = {"mcpServer": "ce-mock-T001", "mcpTool": "lookup"}
     with pytest.raises(ValueError, match="MCP server does not match"):
