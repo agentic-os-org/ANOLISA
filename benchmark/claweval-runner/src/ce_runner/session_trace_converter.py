@@ -437,10 +437,17 @@ def derive_response_status(
     return 500 if is_error else 200
 
 
-def _link_process_polls(calls_by_message: dict[int, list[tuple[str, dict]]]) -> None:
-    """Join background launches to their first terminal poll in call order."""
+def _link_process_polls(
+    calls_by_message: dict[int, list[tuple[str, dict]]], *, undated_dialogue: bool
+) -> None:
+    """Join launches to their first terminal poll in trace order."""
+    groups = list(calls_by_message.values())
+    if not undated_dialogue:
+        # Calls share the timestamp of their assistant message. Keep ties
+        # stable, just like the final sort of messages and dispatches.
+        groups.sort(key=lambda group: _event_sort_key(group[0][1]))
     pending: dict[str, dict] = {}
-    for calls in calls_by_message.values():
+    for calls in groups:
         for _, call in calls:
             details = call.get("process_details")
             if not details:
@@ -1296,7 +1303,7 @@ def convert_session_to_trace(
     # Match the native loop's tool-use order before the stable time sort.
     # Otherwise a late success can look like recovery from a later failure.
     if calls_by_message:
-        _link_process_polls(calls_by_message)
+        _link_process_polls(calls_by_message, undated_dialogue=undated_dialogue)
         messages, body_events = body_events, []
         for index, message in enumerate(messages):
             body_events.append(message)

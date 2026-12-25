@@ -944,6 +944,10 @@ A standalone background call reported as `running` needs a terminal
 Without that confirmation the virtual call counts as unanswered. Reconvert
 the recorded session before regrading. The original tool records stay intact.
 
+The converter matches launches and polls in trace order, even when a
+completion appears first in the file. Tied turns keep file order, as
+does the whole dialogue when a user or assistant timestamp is missing.
+
 For a completed background call, the virtual tool record uses the terminal
 poll's nonempty `details.aggregated` output when available. This preserves
 page status codes even if a previous poll consumed the output. Older
