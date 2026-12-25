@@ -1,6 +1,7 @@
 // The authenticated Responses gateway holds the complete item before publishing it.
 // Native PreToolUse and app-server requests then identify the same single-use call.
 import { once } from "node:events";
+import { diagnostics } from "./transport.mjs";
 import { checkedReplacement, enforcesTool, opensToolEvent } from "./source-helpers.mjs";
 import { isAbsolute } from "node:path";
 import { decodeJSON, record } from "./codex-worker-rpc.mjs";
@@ -54,7 +55,7 @@ async function evaluate(task, event, payload, signal) {
       reply = await task.invokeSemantic(hook, payload, signal);
     } catch (error) {
       if (guarded) throw error;
-      process.stderr.write("AW Codex tool observation unavailable\n");
+      diagnostics.write("AW Codex tool observation unavailable\n");
       return "accept";
     }
     if (event === "tool.before" && !enforcesTool(hook, payload.tool_name, "codex")) continue;

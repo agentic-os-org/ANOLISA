@@ -1,7 +1,40 @@
 /** Bounded Linux Unix-socket transport. Each request is sent once. */
 import net from "node:net";
+import { closeSync, constants, fstatSync, openSync, readFileSync, writeSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
+import { isMainThread } from "node:worker_threads";
+
+/** A diagnostic must never queue work or emit an error on the host stream. */
+export const diagnostics = {
+  write(message) {
+    // A Worker's private stderr can be redirected independently of fd 2.
+    if (!isMainThread) return;
+    try {
+      const sink = fstatSync(2);
+      if (sink.isFile()) return writeSync(2, message);
+      if (sink.isSocket()) {
+        // A socket cannot be reopened with independent nonblocking flags.
+        const info = readFileSync("/proc/self/fdinfo/2", "utf8");
+        const flags = Number.parseInt(/^flags:\s+([0-7]+)/m.exec(info)?.[1], 8);
+        if (flags & constants.O_NONBLOCK) writeSync(2, message);
+        return;
+      }
+      // Reopen pipes independently. A dup would share the host's status flags.
+      const fd = openSync(
+        "/proc/self/fd/2",
+        constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOCTTY,
+      );
+      try {
+        writeSync(fd, message);
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // Full, closed and unsupported sinks can drop this diagnostic.
+    }
+  },
+};
 
 export const SERVICE = "aw-service/v1alpha7";
 export const SDK = "aw-sdk/v1";

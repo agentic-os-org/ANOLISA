@@ -8,7 +8,7 @@
 import { Scope } from "../../../crates/aw-adapter/native/shared/scope.mjs";
 import { Admission } from "./admission.mjs";
 import { checkedReplacement } from "./source-helpers.mjs";
-import { AwError, parseExactJson } from "./transport.mjs";
+import { AwError, diagnostics, parseExactJson } from "./transport.mjs";
 
 const STDERR_LIMIT = 64 * 1024;
 
@@ -75,7 +75,7 @@ export class TaskScope extends Scope {
   #callbackResponse(response) {
     if (response.stderr.length > STDERR_LIMIT)
       throw new AwError("callback_stderr_limit");
-    if (response.stderr.length) process.stderr.write(response.stderr);
+    if (response.stderr.length) diagnostics.write(response.stderr);
     return response;
   }
 

@@ -790,6 +790,9 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `await instance.retryRelease()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
 | `await instance.close()` | 停止后台工作，尝试释放所有剩余 Scope 和实例登记。原生 daemon 和共享 Service 继续运行。 |
 
+Node.js SDK 尝试将诊断写到标准错误输出。管道已满或关闭、套接字处于阻塞模式、
+流归 Worker 所有时，SDK 可能丢弃这条诊断。请检查 SDK 状态和显式关闭结果，确认清理情况。
+
 ## 可用性与任务归属
 
 | 模式 | 服务缺席或连接丢失 | 明确错误或拒绝 |
