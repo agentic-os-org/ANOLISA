@@ -67,7 +67,7 @@ except ImportError:
 
 
 if __package__:
-    from .audit_actions import audit_for_action
+    from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .session_order import (
@@ -81,7 +81,7 @@ if __package__:
         normalize_timestamp,
     )
 else:  # Also support running session_trace_converter.py directly.
-    from audit_actions import audit_for_action
+    from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from session_order import (
@@ -610,7 +610,7 @@ _ACTION_RECEIPTS = {
     "updated_tickets": ("updated", "ticket", "/helpdesk/tickets/update"),
     "updated_jobs": ("updated", "job", "/scheduler/jobs/update"),
     "updated_tasks": ("updated", "task", "/todo/tasks/update"),
-    "created_tasks": ("created", "task", "/todo/tasks/create"),
+    "created_tasks": TODO_CREATE_RECEIPT,
     "shared": ("shared", "record", "/notes/share"),
     "published": ("published", "record", "/rss/publish"),
 }

@@ -121,6 +121,42 @@ def test_discarded_creation_cannot_credit_a_new_answer(
 
 
 @pytest.mark.parametrize("saved", [True, False])
+def test_discarded_todo_receipt_cannot_credit_active_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool
+) -> None:
+    endpoint = "/todo/tasks/create"
+    task = {
+        **TASK,
+        "services": [{"name": "todo", "reset_endpoint": "http://localhost:9102/todo/reset"}],
+        "tool_endpoints": [{"tool_name": "create", "url": "http://localhost:9102" + endpoint}],
+        "expected_actions": [{"service": "todo", "action_key": "created_tasks"}],
+    }
+    item = {"task_id": "todo_001", "title": "Prepare laptop"}
+    receipt = {"endpoint": endpoint, "response_body": {"status": "created", "task": item}}
+    audit = {"todo": {"calls": [receipt]}}
+    monkeypatch.setattr(converter, "fetch_audit_data", lambda *a, **kw: audit)
+    trace = tmp_path / "trace.jsonl"
+
+    def convert(rewrite: bool) -> None:
+        converter.convert_session_to_trace(
+            _session(tmp_path, rewrite=rewrite),
+            task,
+            str(trace),
+            preloaded_audit_data=audit if saved else None,
+        )
+
+    convert(True)
+    previous = trace.read_bytes()
+    assert json.loads(previous.splitlines()[-2])["audit_data"] == {"calls": [receipt]}
+    with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+        convert(False)
+    assert trace.read_bytes() == previous
+    assert "created_tasks" not in audit["todo"]
+    audit["todo"]["created_tasks"] = []
+    convert(False)
+
+
+@pytest.mark.parametrize("saved", [True, False])
 @pytest.mark.parametrize(
     ("endpoint", "field", "receipt", "optional_send"),
     [
