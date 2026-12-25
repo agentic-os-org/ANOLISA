@@ -384,12 +384,31 @@ class TestSessionLogDiscovery(SessionLogsTestCase):
     def test_direct_fifo_session_calls_do_not_block(self):
         fifo = self.logs_dir / "direct.jsonl"
         os.mkfifo(fifo)
-        spec = importlib.util.spec_from_file_location("skill_usage_fifo", SCRIPT)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        self.assertIsNone(mod.get_workspace_from_session(fifo))
-        self.assertEqual(mod.analyze_session_file(fifo), ("unknown", {}, {}))
+        cases = (
+            ("get_workspace_from_session", "None"),
+            ("analyze_session_file", "('unknown', {}, {})"),
+        )
+        for reader, expected_repr in cases:
+            with self.subTest(reader=reader):
+                code = (
+                    "import importlib.util, sys\n"
+                    "from pathlib import Path\n"
+                    "spec = importlib.util.spec_from_file_location('skill_usage_fifo', sys.argv[1])\n"
+                    "mod = importlib.util.module_from_spec(spec)\n"
+                    "spec.loader.exec_module(mod)\n"
+                    f"print(repr(mod.{reader}(Path(sys.argv[2]))))\n"
+                )
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-c", code, str(SCRIPT), str(fifo)],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{reader}() blocked on FIFO session path")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected_repr)
 
     @unittest.skipUnless(os.name == "posix", "POSIX symlinks required")
     def test_symlinks_to_regular_config_and_session_files_still_work(self):
