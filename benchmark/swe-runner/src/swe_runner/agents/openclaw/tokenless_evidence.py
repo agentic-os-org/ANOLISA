@@ -344,10 +344,11 @@ def _try_consume_arithmetic(
     *,
     segments: list[str],
     depth: int,
+    prefix_len: int = 3,
 ) -> int | None:
-    """Consume ``$((...))`` arithmetic expansion if closed with ``))``; return ``None`` otherwise."""
+    """Consume ``$((...))`` or ``((...))`` arithmetic if closed with ``))``; return ``None`` otherwise."""
     length = len(command)
-    i = start + 3
+    i = start + prefix_len
     paren_depth = 1
     arith_segments: list[str] = []
 
@@ -652,6 +653,16 @@ def _scan_shell_segments(
                 at_word_start = False
                 continue
             if at_word_start:
+                if i + 1 < length and command[i + 1] == "(":
+                    arith_end = _try_consume_arithmetic(
+                        command, i, segments=segments, depth=depth, prefix_len=2
+                    )
+                    if arith_end is not None:
+                        _flush()
+                        current.append("_")
+                        i = arith_end
+                        at_word_start = False
+                        continue
                 _flush()
                 i, _ = _scan_shell_segments(
                     command,
