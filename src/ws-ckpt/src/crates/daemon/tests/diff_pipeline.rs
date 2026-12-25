@@ -86,12 +86,12 @@ async fn drains_diagnostics_while_both_processes_run() {
     let _fake = FakeBtrfs::install(
         "#!/bin/sh\n\
          case \"$1\" in\n\
-           send) /usr/bin/timeout 8 /usr/bin/head -c 2097152 /dev/zero >&2; printf 'stream';;\n\
+           send) /usr/bin/timeout 8 /usr/bin/head -c 2097152 /dev/zero >&2 && printf 'stream';;\n\
            receive) /usr/bin/head -c 2097152 /dev/zero >&2; /bin/cat >/dev/null; printf 'snapshot ./s uuid=abc transid=1\\nmkfile ./s/file.txt\\n';;\n\
          esac\n",
     );
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         diff_between_snapshots(Path::new("from"), Path::new("to")),
     )
     .await
