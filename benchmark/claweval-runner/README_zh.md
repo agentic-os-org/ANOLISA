@@ -902,7 +902,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI I/O 错误不输出原始回溯。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
-| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
+| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（主目录可用时对 `--config` 与目录参数展开 `~` 并将 `./~/...` 锚定到当前目录，在扫描轨迹或写入报告前拒绝空白、Unicode `Cc` 控制字符、目录、非目录父路径及无效 `--config`/`--trace-dir`/`--tasks-dir`/`--output-dir`） |
 | `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
@@ -1017,12 +1017,12 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 会保留与 CSV 相同的说明，最多两条，每条最多 80 个字符。这些说明不计入失败类别
 统计。没有可用说明时，仍省略该字段。
 
-向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用时展开开头的
-`~` 并保留原始路径（不裁剪首尾空格）；若主目录不可用或为空白则直接拒绝，空白值、目录或包含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
+向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用且不含控制字符时展开开头的
+`~` 并保留原始路径（不裁剪首尾空格），同时将 `./~/...` 锚定到当前目录；若主目录不可用、为空白或含控制字符则直接拒绝，空白值、Unicode `Cc` 控制字符（含制表符、换行符及 `U+0085` 等 C1 字符）、尾随平台路径分隔符、目录、非目录父路径或含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
 `defaults.trace_dir`、`defaults.tasks_dir` 以及显式 `--trace-dir`/`--tasks-dir`/`--output-dir`
-中以 `~` 开头的路径同样在主目录可用时正确展开（不可用或空白时拒绝），而不是拼接在配置文件目录之下。`generate_trial_reports.py`
-会在扫描轨迹和校验 `--task-id` 之前检查 `--trace-dir`，拒绝指向已有非目录文件的 `--output-dir`，
-并在配置或文件系统 I/O 出错时直接输出清晰错误而非抛出未捕获异常。
+中以 `~` 开头的路径同样在主目录可用且无控制字符时正确展开，而不是拼接在配置文件目录之下。
+在 YAML `defaults.*` 与直接参数覆盖中，只有空字符串或纯 ASCII 空格才会触发回退；含控制字符（包括仅由制表符或换行符组成的值）会直接报错。
+`generate_trial_reports.py` 会以状态码 2 拒绝空白或含控制字符的 `--trace-dir`/`--tasks-dir`/`--output-dir`，并在扫描轨迹、校验 `--task-id` 或创建输出目录前检查目录目标、父路径与报告输出路径，遇到配置或文件系统 I/O 出错时直接输出清晰错误而非抛出未捕获异常。
 
 两条报告命令都根据任务的 `primary_dimensions` 解释失败原因。例如，M016 的沟通得分
 为零时，报告会把它记在 `ignored_dimensions` 中，向分类器列举可能的低分原因时会排除它。
@@ -1057,9 +1057,8 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
 目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。空筛选结果输出 `[]` JSON
 或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
-`scripts/list_tasks.py` 与 `scripts/task_index_map.py` 的 `--tasks-dir` 均支持展开 `~`
-（保留非空路径中的字面空格），遇到空白或含 NUL 字节的路径时以状态码 2 退出，不再
-静默扫描当前工作目录；`scripts/task_index_map.py` 同时以状态码 2 拒绝空白 `--prefix`，
+`scripts/list_tasks.py` 与 `scripts/task_index_map.py` 的 `--tasks-dir` 仅在主目录可用、非空且无控制字符时展开开头的 `~`
+（保留非空路径中的字面空格并将 `./~/...` 锚定到当前目录），遇到空白、含 NUL 字节或 Unicode `Cc` 控制字符的路径时以状态码 2 退出，不再静默扫描当前工作目录，同时拒绝非目录目标及非目录父路径；`scripts/task_index_map.py` 同时以状态码 2 拒绝空白 `--prefix`，
 避免静默输出未过滤的全局索引。
 
 ```bash

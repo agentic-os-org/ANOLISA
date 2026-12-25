@@ -319,7 +319,7 @@ def test_nonstring_default_directories_are_rejected_with_filename(
 @pytest.mark.parametrize("bad_config", ["", "   ", "\t\n", "cfg\x00.yaml"])
 def test_blank_or_nul_config_path_is_rejected(reporter, bad_config):
     _, module = reporter
-    with pytest.raises(ValueError, match="empty|NUL"):
+    with pytest.raises(ValueError, match="empty|NUL|control characters"):
         module.load_config(bad_config, overrides())
 
 

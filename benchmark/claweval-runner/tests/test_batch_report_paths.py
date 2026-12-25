@@ -220,7 +220,7 @@ def test_archived_batch_renders_summary_without_judge(
     assert "Step 3: Building summary table" in output
 
 
-@pytest.mark.parametrize("trace_arg", ["   ", " \t ", " explicit batch "])
+@pytest.mark.parametrize("trace_arg", ["   ", " explicit batch "])
 def test_analysis_uses_config_when_trace_override_is_blank(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace_arg: str
 ) -> None:
@@ -775,7 +775,16 @@ def test_summary_preflight_dir_tilde_and_cli_io_error(
 
 @pytest.mark.parametrize(
     "bad",
-    [["--output-dir", ""], ["--output-dir", "   "], ["--output-dir", "bad\x85out"], ["--trace-dir", ""], ["--config", "bad\x85.yaml"]],
+    [
+        ["--output-dir", ""],
+        ["--output-dir", "   "],
+        ["--output-dir", "bad\x85out"],
+        ["--trace-dir", ""],
+        ["--trace-dir", " \t "],
+        ["--trace-dir", "\n"],
+        ["--tasks-dir", "\t\n"],
+        ["--config", "bad\x85.yaml"],
+    ],
 )
 def test_analysis_rejects_invalid_cli_paths_before_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: list[str]

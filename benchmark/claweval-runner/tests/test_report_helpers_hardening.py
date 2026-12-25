@@ -356,20 +356,38 @@ def test_resolve_report_configuration_ignores_whitespace_only_dirs(
 ) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(
-        'defaults:\n  trace_dir: "   "\n  tasks_dir: "\\t\\n"\n',
+        'defaults:\n  trace_dir: "   "\n  tasks_dir: ""\n',
         encoding="utf-8",
     )
     resolved = report_configuration.resolve_report_configuration(
         str(config),
         repository_dir=tmp_path,
         trace_dir="   ",
-        tasks_dir="\t",
-        output_dir=" \n ",
+        tasks_dir="",
+        output_dir="   ",
         include_output_dir=True,
     )
     assert resolved["trace_dir"] == str(tmp_path / "traces")
     assert resolved["tasks_dir"] == str(tmp_path / "tasks")
     assert resolved["output_dir"] == str(tmp_path / "reports")
+
+    bad_config = tmp_path / "bad_config.yaml"
+    bad_config.write_text('defaults:\n  tasks_dir: "\\t\\n"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="control characters"):
+        report_configuration.resolve_report_configuration(
+            str(bad_config), repository_dir=tmp_path
+        )
+    with pytest.raises(ValueError, match="control characters"):
+        report_configuration.resolve_report_configuration(
+            str(config), repository_dir=tmp_path, tasks_dir="\t"
+        )
+    with pytest.raises(ValueError, match="control characters"):
+        report_configuration.resolve_report_configuration(
+            str(config),
+            repository_dir=tmp_path,
+            output_dir=" \n ",
+            include_output_dir=True,
+        )
 
 
 @pytest.mark.parametrize("primary", ["results", "directory"])
