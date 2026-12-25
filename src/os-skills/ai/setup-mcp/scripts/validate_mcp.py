@@ -609,7 +609,9 @@ def _valid_remote_host(parts) -> bool:
         decoded_host = unquote(host, errors="strict")
     except UnicodeDecodeError:
         return False
-    return not _FORBIDDEN_DOMAIN_CHAR.search(decoded_host)
+    return not _FORBIDDEN_DOMAIN_CHAR.search(decoded_host) and not any(
+        char.isspace() for char in decoded_host
+    )
 
 
 def _valid_remote_address(value: str) -> bool:
@@ -620,8 +622,9 @@ def _valid_remote_address(value: str) -> bool:
     # Copilot Shell expands $VAR and ${VAR} at runtime. Substitute a stand-in
     # for a leading variable (scheme before ://, origin otherwise) and for
     # host/port variables so a placeholder cannot hide a malformed literal
-    # address.
-    value = value.strip()
+    # address. WHATWG URL parsing trims only ASCII space/control at the edges;
+    # do not let str.strip() hide non-ASCII whitespace that Copilot Shell rejects.
+    value = value.strip(" ")
     variable = _RUNTIME_VARIABLE
     leading = re.match(variable, value)
     if leading:
