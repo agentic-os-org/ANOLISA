@@ -456,6 +456,41 @@ mod tests {
     }
 
     #[test]
+    fn balanced_requires_approval_for_kubectl_config_writes() {
+        for cmd in [
+            "kubectl config use-context prod",
+            "kubectl config set-context --current --namespace=kube-system",
+            "kubectl config set-credentials admin --username=admin",
+            "kubectl config set-cluster prod --server=https://10.0.0.1",
+            "kubectl config set clusters.prod.server https://10.0.0.1",
+            "kubectl config unset users.admin",
+            "kubectl config delete-context prod",
+            "kubectl config rename-context old new",
+            "kubectl config --kubeconfig=config-demo use-context dev-frontend",
+            "kubectl config --kubeconfig config-demo delete-context prod",
+            "kubectl config --context=dev use-context prod",
+            "kubectl config -v=9 delete-context prod",
+            "kubectl config -n kube-system set-context --current",
+            "kubectl config --insecure-skip-tls-verify use-context prod",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "kubectl config",
+            "kubectl config view",
+            "kubectl config current-context",
+            "kubectl config get-contexts",
+            "kubectl config get-clusters",
+            "kubectl config --kubeconfig=config-demo view",
+            "kubectl config --kubeconfig config-demo get-contexts",
+            "kubectl config -v 9 current-context",
+            "kubectl get pods",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
     fn balanced_rejects_uniq_output_operand_across_option_spellings() {
         for cmd in [
             "uniq /etc/hosts /tmp/out",

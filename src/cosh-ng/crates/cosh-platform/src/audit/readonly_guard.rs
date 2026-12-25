@@ -19,6 +19,7 @@ pub(super) fn has_write_capability(action: &Action) -> bool {
         "ifconfig" => !ifconfig_is_read_only(&args),
         "ip" => !ip_is_read_only(&args),
         "journalctl" => journalctl_has_side_effects(&args),
+        "kubectl" => kubectl_config_writes(&args),
         "rg" => rg_runs_external_program(&args),
         "sort" => sort_writes_or_runs_program(&args),
         "ss" => ss_writes_or_kills(&args),
@@ -283,6 +284,62 @@ fn ss_writes_or_kills(args: &[&str]) -> bool {
             || short_cluster_has(token, 'K', "fAFN")
             || short_cluster_has(token, 'D', "fAFN")
     })
+}
+
+/// The read-only kubectl allowlist covers `config`, but most `kubectl config`
+/// subcommands rewrite the kubeconfig (`use-context`, `set-credentials`,
+/// `delete-context`, `set`, ...). Only the listing forms are read-only.
+/// Global options may sit between `config` and the subcommand
+/// (`kubectl config --kubeconfig=x use-context dev`): skip known value-taking
+/// options and fail closed on any other option before the subcommand.
+fn kubectl_config_writes(args: &[&str]) -> bool {
+    const VALUE_OPTIONS: &[&str] = &[
+        "--as",
+        "--as-group",
+        "--as-uid",
+        "--cache-dir",
+        "--certificate-authority",
+        "--client-certificate",
+        "--client-key",
+        "--cluster",
+        "--context",
+        "--kubeconfig",
+        "-n",
+        "--namespace",
+        "--request-timeout",
+        "-s",
+        "--server",
+        "--tls-server-name",
+        "--token",
+        "--user",
+        "-v",
+        "--v",
+    ];
+    let Some((&"config", rest)) = args.split_first() else {
+        return false;
+    };
+    let mut tokens = rest.iter();
+    while let Some(&token) = tokens.next() {
+        if !token.starts_with('-') {
+            return !matches!(
+                token,
+                "view" | "current-context" | "get-contexts" | "get-clusters" | "get-users"
+            );
+        }
+        let attached = if token.starts_with("--") {
+            token.contains('=')
+        } else {
+            token.len() > 2 && ["-n", "-s", "-v"].iter().any(|o| token.starts_with(o))
+        };
+        if attached {
+            continue;
+        }
+        if !VALUE_OPTIONS.contains(&token) {
+            return true;
+        }
+        tokens.next();
+    }
+    false
 }
 
 fn uniq_is_read_only(args: &[&str]) -> bool {
