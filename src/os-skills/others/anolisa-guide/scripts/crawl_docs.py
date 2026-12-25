@@ -321,6 +321,13 @@ def extract_markdown(html, url, final_url=None):
             if isinstance(title, str):
                 tag["title"] = _sanitize_link_title(title)
 
+    # Markdown has no disclosure widget. Preserve both block boundaries so
+    # the summary, instructions and next alternative cannot become one line.
+    for panel in markdown_body.find_all("details"):
+        panel.name = "div"
+        for label in panel.find_all("summary", recursive=False):
+            label.name = "p"
+
     _separate_bold_labels(markdown_body)
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
