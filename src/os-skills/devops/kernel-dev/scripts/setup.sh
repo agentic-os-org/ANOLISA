@@ -20,6 +20,8 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+OS_RELEASE_FILE="/etc/os-release"
+
 # Detect architecture
 ARCH=$(uname -m)
 
@@ -55,10 +57,9 @@ echo ""
 
 # Check OS
 echo -e "${BLUE}Step 2: OS Verification${NC}"
-if LC_ALL=C grep -qiE '^[[:space:]]*(ID|ID_LIKE|NAME|PRETTY_NAME|VARIANT|VARIANT_ID|CPE_NAME)=.*(alinux|alnx)' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
-    OS_NAME="${OS_NAME:-Alinux4}"
-    echo -e "  ${GREEN}✓${NC} $OS_NAME"
+if is_alinux_os_release "$OS_RELEASE_FILE"; then
+    OS_NAME=$(read_alinux_os_name "$OS_RELEASE_FILE")
+    printf '  %b %s\n' "${GREEN}✓${NC}" "$OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system"
     echo "  This script is optimized for Alinux4, but may work on other distributions."

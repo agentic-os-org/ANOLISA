@@ -25,8 +25,8 @@ lifecycle: production
 
 **重要约束：**
 - 🔒 需要 root 权限执行内核相关操作
-- 📦 仅Linux操作系统（`setup.sh` / `check-env.sh` / `verify-env.sh` 在缺失 `PRETTY_NAME` 的 Alinux `/etc/os-release` 上回退为 `Alinux4`，非 Alinux 无交互 EOF 时 `setup.sh` 会报错退出）
-- `verify-env.sh` 复用的 `is_alinux_os_release()`（`scripts/packages.sh`）只把 `ID`/`ID_LIKE`/`NAME`/`PRETTY_NAME`/`VARIANT`/`VARIANT_ID`/`CPE_NAME` 这些身份字段算作发行版依据：token 只出现在 `VERSION`、`HOME_URL` 等非身份字段时不再把 Ubuntu 主机误判为 Alinux4（避免整轮 false pass）
+- 📦 仅Linux操作系统（`setup.sh` / `check-env.sh` / `verify-env.sh` 共用 `scripts/packages.sh` 的 `read_os_release_field()` / `read_alinux_os_name()` 读取 `/etc/os-release`，支持无引号、单/双引号与后赋覆盖，按 `PRETTY_NAME` → `NAME` → `Alinux4` 回退；非 Alinux 无交互 EOF 时 `setup.sh` 会报错退出）
+- `setup.sh` / `check-env.sh` / `install-deps.sh` / `verify-env.sh` 共用 `is_alinux_os_release()`（`scripts/packages.sh`），只按精确大写身份字段（`ID`/`ID_LIKE`/`NAME`/`PRETTY_NAME`/`VARIANT`/`VARIANT_ID`/`CPE_NAME`）的最终赋值判断发行版：非身份字段（如 `VERSION`、`HOME_URL`）、小写键或被后续赋值覆盖的旧值不再把非 Alinux 主机误判为 Alinux4
 - `setup.sh` 的 build 目录校验与 `check-env.sh`/`install-deps.sh` 对齐：目录不可搜索（缺 `-r`/`-x`）、Kbuild `Makefile` 不可读或软链断裂时输出明确诊断并以非 0 退出，不再打印 `Setup Complete`；与 `73c0ffaaf`（只修了 check-env.sh）的判定一致。`build-kernel.sh` 复用的内核源缓存同样要求目录可读可搜索、`Makefile` 可读，否则从已缓存 tarball 重新解压
 - ⚠️ 内核编译会消耗大量系统资源（建议至少 4GB 内存）
 - ⏱️ 编译时间：SRPM 方法 1-3 小时，Upstream 方法 30-60 分钟

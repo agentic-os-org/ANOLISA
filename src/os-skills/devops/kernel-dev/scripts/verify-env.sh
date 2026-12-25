@@ -53,31 +53,6 @@ check_warn() {
     ((WARN++))
 }
 
-read_os_release_field() {
-    local file="$1" key="$2" line trimmed value="" found=0
-    [ -f "$file" ] && [ -r "$file" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
-        trimmed="${line#"${line%%[![:space:]]*}"}"
-        case "$trimmed" in
-            ""|\#*) continue ;;
-            "${key}="*)
-                value="${trimmed#"${key}="}"
-                value="${value%"${value##*[![:space:]]}"}"
-                if [ "${#value}" -ge 2 ]; then
-                    case "$value" in
-                        \"*\") value="${value#\"}"; value="${value%\"}" ;;
-                        \'*\') value="${value#\'}"; value="${value%\'}" ;;
-                    esac
-                fi
-                found=1
-                ;;
-        esac
-    done < "$file"
-    [ "$found" -eq 1 ] && [[ "$value" =~ [^[:space:]] ]] || return 1
-    printf '%s\n' "$value"
-}
-
 query_rpm_version() {
     local output first_line
     output=$(LC_ALL=C rpm -q --qf '%{VERSION}\n' "$1" 2>/dev/null) || return 1
@@ -158,9 +133,7 @@ if [ "$KERNEL_VER_VALID" -ne 1 ]; then
 fi
 
 if is_alinux_os_release "$OS_RELEASE_FILE"; then
-    OS_NAME=$(read_os_release_field "$OS_RELEASE_FILE" "PRETTY_NAME" \
-        || read_os_release_field "$OS_RELEASE_FILE" "NAME" \
-        || echo "Alinux4")
+    OS_NAME=$(read_alinux_os_name "$OS_RELEASE_FILE")
     check_pass "OS: $OS_NAME"
 else
     check_warn "Not Alinux4 system (may still work)"
