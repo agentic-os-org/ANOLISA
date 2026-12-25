@@ -665,3 +665,84 @@ def test_separate_grading_events_still_use_the_last_verdict(reporter, tmp_path):
     )
     grading, _ = reporter.load_grading_result(str(trace))
     assert grading["passed"] is True
+
+
+@pytest.mark.parametrize("bad", [None, "accuracy", {"accuracy": 1}, 42])
+def test_non_list_task_metadata_becomes_empty_lists_in_reports(
+    reporter, tmp_path, monkeypatch, bad
+):
+    tasks = tmp_path / "tasks"
+    traces = tmp_path / "traces"
+    reports = tmp_path / "reports"
+    traces.mkdir()
+    (tasks / "calendar").mkdir(parents=True)
+    (tasks / "calendar" / "task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "calendar",
+                "task_name": "Check appointments",
+                "scoring_components": bad,
+                "primary_dimensions": bad,
+                "judge_rubric": "check",
+            }
+        ),
+        encoding="utf-8",
+    )
+    trace = traces / "calendar_ab12.jsonl"
+    trace.write_text(
+        json.dumps(
+            {
+                "type": "grading_result",
+                "task_id": "calendar",
+                "task_score": 0.25,
+                "passed": False,
+                "scores": {"accuracy": 0.25},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        reporter,
+        "llm_classify_failure",
+        lambda *args: {"category": "incomplete_response", "key_reason_zh": "incomplete"},
+    )
+    if reporter.__name__.endswith("generate_trial_reports"):
+        _, report = reporter.process_one_trace(
+            str(trace),
+            {
+                "tasks_dir": str(tasks),
+                "judge_api_key": "unused",
+                "judge_base_url": "",
+                "judge_model_id": "fixture",
+            },
+        )
+    else:
+        reporter.generate_reports(str(traces), str(tasks), str(reports), "", "", "")
+        report = json.loads((reports / "calendar_ab12.json").read_text(encoding="utf-8"))
+    assert report["task_scoring_components"] == []
+    assert report["task_primary_dimensions"] == []
+
+
+def test_task_metadata_lists_drop_blank_and_non_string_dimensions(reporter, tmp_path):
+    task_dir = tmp_path / "tasks" / "calendar"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "calendar",
+                "scoring_components": [{"name": "accuracy", "weight": 1}],
+                "primary_dimensions": [
+                    "accuracy",
+                    "",
+                    "   ",
+                    None,
+                    7,
+                    {"name": "bad"},
+                    "communication",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = reporter.load_task_info("calendar", str(tmp_path / "tasks"))
+    assert info["scoring_components"] == [{"name": "accuracy", "weight": 1}]
+    assert info["primary_dimensions"] == ["accuracy", "communication"]

@@ -149,6 +149,18 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
     return selected
 
 
+def _list_metadata(value: Any) -> list:
+    """Treat list-valued task metadata that is null or non-list as absent."""
+    return value if isinstance(value, list) else []
+
+
+def _dimension_names(value: Any) -> list[str]:
+    """Keep only non-blank string entries from primary_dimensions."""
+    if not isinstance(value, list):
+        return []
+    return [name for name in value if isinstance(name, str) and name.strip()]
+
+
 def project_task(task_id: str, data: dict) -> dict[str, Any]:
     prompt = data.get("prompt")
     prompt_text = prompt.get("text") if isinstance(prompt, dict) else ""
@@ -163,10 +175,10 @@ def project_task(task_id: str, data: dict) -> dict[str, Any]:
         "category": data.get("category", ""),
         "difficulty": data.get("difficulty", ""),
         "prompt": prompt_text[:300],
-        "scoring_components": data.get("scoring_components", []),
+        "scoring_components": _list_metadata(data.get("scoring_components", [])),
         "judge_rubric": data.get("judge_rubric", ""),
         "reference_solution": reference_solution[:300],
-        "primary_dimensions": data.get("primary_dimensions", []),
+        "primary_dimensions": _dimension_names(data.get("primary_dimensions", [])),
     }
 
 
