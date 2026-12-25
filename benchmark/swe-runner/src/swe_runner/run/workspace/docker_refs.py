@@ -87,13 +87,9 @@ def _is_valid_registry_host(host: str) -> bool:
     return all(bool(_DOMAIN_LABEL_RE.match(label)) for label in labels)
 
 
-def image_has_registry(image_name: str) -> bool:
-    """Return whether an image name starts with a valid explicit registry component."""
-    stripped = image_name.strip()
-    if "/" not in stripped:
-        return False
-    first_component, remainder = stripped.split("/", 1)
-    if not first_component or not remainder.strip("/") or first_component in (".", ".."):
+def _is_explicit_registry_component(first_component: str) -> bool:
+    """Return whether *first_component* names an explicit Docker registry host."""
+    if not first_component or first_component in (".", ".."):
         return False
 
     if first_component.startswith("["):
@@ -106,22 +102,28 @@ def image_has_registry(image_name: str) -> bool:
             return _is_valid_registry_host(host_part)
         if not rest.startswith(":"):
             return False
-        port_part = rest[1:]
-        return _is_valid_registry_host(host_part) and _is_valid_port(port_part)
+        return _is_valid_registry_host(host_part) and _is_valid_port(rest[1:])
 
     if ":" in first_component:
         if first_component.count(":") != 1:
             return False
         host_part, port_part = first_component.split(":", 1)
-        if not _is_valid_port(port_part):
-            return False
-        return _is_valid_registry_host(host_part)
+        return _is_valid_port(port_part) and _is_valid_registry_host(host_part)
 
-    if first_component == "localhost":
-        return True
-    if "." in first_component:
+    if first_component.lower() == "localhost" or "." in first_component or any(ch.isupper() for ch in first_component):
         return _is_valid_registry_host(first_component)
     return False
+
+
+def image_has_registry(image_name: str) -> bool:
+    """Return whether an image name starts with a valid explicit registry component."""
+    stripped = image_name.strip()
+    if "/" not in stripped:
+        return False
+    first_component, remainder = stripped.split("/", 1)
+    if not remainder.strip("/"):
+        return False
+    return _is_explicit_registry_component(first_component)
 
 
 def build_pull_image_name(image_name: str, pull_registry: str | None) -> str:

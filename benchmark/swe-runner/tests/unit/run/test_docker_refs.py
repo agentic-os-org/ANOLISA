@@ -164,3 +164,27 @@ def test_build_pull_image_name_handles_ipv6_non_ascii_ports_blank_and_prefixed_m
         build_pull_image_name("localhost:²/swebench/repo:tag", "mirror.local")
         == "mirror.local/localhost:²/swebench/repo:tag"
     )
+
+
+def test_image_has_registry_uppercase_edge_cases() -> None:
+    for image_name in (
+        "Example:0/repo:tag",
+        "Example:65536/repo:tag",
+        "Example:abc/repo:tag",
+        "Example:1:2/repo:tag",
+        "[::1/repo:tag",
+        "[fe80::1%25eth0]/repo:tag",
+    ):
+        assert image_has_registry(image_name) is False
+        assert build_pull_image_name(image_name, "mirror.local") == f"mirror.local/{image_name}"
+
+    assert image_has_registry("LOCALHOST:5000/repo:tag") is True
+    assert build_pull_image_name("LOCALHOST:5000/repo:tag", "mirror.local") == "mirror.local/repo:tag"
+
+
+def test_image_has_registry_uppercase_normalizes_whitespace_and_passes_repository_through() -> None:
+    assert image_has_registry("Example/repo:tag\n") is True
+    assert build_pull_image_name("Example/repo:tag\n", "mirror.local") == "mirror.local/repo:tag"
+    assert build_pull_image_name("Example/Repo", "mirror.local") == "mirror.local/Repo"
+    assert build_pull_image_name("Example//repo", "mirror.local") == "mirror.local//repo"
+    assert build_pull_image_name("Example/ns/", "mirror.local/ns") == "mirror.local/ns/"
