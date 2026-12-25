@@ -655,6 +655,9 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
 就被判定为调用失败。
+对 `web_fetch`，首次评分和重新评分都会读取 JSON 结果文本中的页面
+`status_code`，找不到的页面不会再获得成功读取的分数。轨迹保留原始文本
+和 HTTP 状态码。
 
 任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
 时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL

@@ -42,7 +42,7 @@ import stat
 import sys
 from collections.abc import Collection
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -553,6 +553,26 @@ def _publish_graded_trace(
             temporary.unlink(missing_ok=True)
 
 
+def _grading_dispatch(dispatch: Any) -> Any:
+    """Expose the page status to graders without rewriting the tool result."""
+    # The web mock can return HTTP 200 for a page that could not be read.
+    # Native traces carry its JSON object, converted sessions carry text.
+    if getattr(dispatch, "tool_name", None) != "web_fetch":
+        return dispatch
+    body = dispatch.response_body
+    if not isinstance(body, str):
+        return dispatch
+    try:
+        page = json.loads(body)
+    except (ValueError, RecursionError):
+        return dispatch
+    if not isinstance(page, dict) or type(page.get("status_code")) is not int:
+        return dispatch
+    graded = copy(dispatch)
+    graded.response_body = page
+    return graded
+
+
 def _grading_messages(messages: list, events: list[dict]) -> list:
     """Keep blank assistant rows in the trace, outside the final answer."""
     # The pinned reader drops final_text. Only shorten the grading input
@@ -725,6 +745,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         kwargs["env_snapshot"] = env_snapshot_data
 
     history = _grading_messages(messages, _existing)
+    dispatches = [_grading_dispatch(call) for call in dispatches]
     with _track_completions(judge, grader):
         scores = grader.grade(history, dispatches, task, **kwargs)
     # The pinned graders count assistant rows, including the omitted tail.

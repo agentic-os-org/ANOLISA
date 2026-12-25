@@ -81,6 +81,7 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ) -> SimpleNamespace:
         grade_calls.append(
             {
+                "dispatches": dispatches,
                 "audit_data": audit_data,
                 "judge": judge,
                 "media_events": media_events,
@@ -166,6 +167,51 @@ def sample_trace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 # grader_runner.py hardening tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [404, 503, 200])
+def test_grader_sees_page_status_without_changing_the_trace(
+    grader_env, sample_trace, monkeypatch, status
+):
+    module = grader_env.module
+    body = {"status_code": status, "url": "https://example.org/"}
+    raw = json.dumps(body)
+    fetch = SimpleNamespace(
+        tool_name="web_fetch", response_status=200, response_body=raw
+    )
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [fetch], media, end, audit),
+    )
+    rows = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    event = {"type": "tool_dispatch", "trace_id": start.trace_id, **vars(fetch)}
+    rows.insert(1, event)
+    sample_trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    (graded,) = grader_env.grade_calls[0]["dispatches"]
+    assert graded.response_status == 200
+    assert graded.response_body == body
+    assert fetch.response_body == raw
+    assert json.loads(sample_trace.read_bytes().splitlines()[1]) == event
+
+
+@pytest.mark.parametrize(
+    ("tool", "body"),
+    [
+        ("web_fetch", {"status_code": 404}),
+        ("web_fetch", "plain text"),
+        ("web_fetch", "[]"),
+        ("web_fetch", '{"status_code": "unknown"}'),
+        ("web_search", '{"status_code": 404}'),
+    ],
+)
+def test_grader_preserves_other_response_bodies(grader_env, tool, body):
+    call = SimpleNamespace(tool_name=tool, response_body=body)
+    assert grader_env.module._grading_dispatch(call) is call
 
 
 @pytest.mark.parametrize("status", ["skipped", "error", "loaded"])
