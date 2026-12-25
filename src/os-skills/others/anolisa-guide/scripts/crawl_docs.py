@@ -215,6 +215,47 @@ def _expand_row_spans(body):
                         del pending[start]
 
 
+def _flatten_nested_tables(body: Any, soup: Any) -> None:
+    """Keep nested rows readable inside the single parent Markdown cell."""
+    for table in reversed(body.find_all("table")):
+        parent = table.parent
+        while parent is not None and parent.name not in ("td", "th"):
+            parent = parent.parent
+        if parent is None:
+            continue
+        rows = [
+            _child_tags(row, ("td", "th"))
+            for group in _table_row_groups(table)
+            for row in group
+        ]
+        caption = table.find("caption", recursive=False)
+        if caption is not None:
+            rows.insert(0, [caption])
+        inline = soup.new_tag("span")
+        for row in rows:
+            if not row:
+                continue
+            if inline.contents:
+                inline.append(soup.new_tag("br"))
+            for index, cell in enumerate(row):
+                if index:
+                    inline.append(" | ")
+                for child in list(cell.contents):
+                    inline.append(child.extract())
+        if inline.contents:
+            for side, insert in (
+                ("previous_sibling", table.insert_before),
+                ("next_sibling", table.insert_after),
+            ):
+                sibling = getattr(table, side)
+                while isinstance(sibling, str) and not sibling.strip():
+                    sibling.extract()
+                    sibling = getattr(table, side)
+                if sibling is not None and getattr(sibling, "name", None) != "br":
+                    insert(soup.new_tag("br"))
+        table.replace_with(inline)
+
+
 def _use_newlines_in_code_blocks(body):
     """Replace br inside pre with the newline it displays as."""
     for pre in body.find_all("pre"):
@@ -324,6 +365,7 @@ def extract_markdown(html, url, final_url=None):
     _separate_bold_labels(markdown_body)
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
+    _flatten_nested_tables(markdown_body, soup)
     _use_newlines_in_code_blocks(markdown_body)
 
     # 使用 markdownify 转换
