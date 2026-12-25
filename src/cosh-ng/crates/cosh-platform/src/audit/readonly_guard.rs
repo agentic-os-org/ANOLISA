@@ -14,6 +14,7 @@ pub(super) fn has_write_capability(action: &Action) -> bool {
     let args = collect_args(action);
     match action.operation.as_str() {
         "date" => date_sets_clock(&args),
+        "git" => git_writes(&args),
         "ip" => !ip_is_read_only(&args),
         "journalctl" => journalctl_has_side_effects(&args),
         "rg" => rg_runs_external_program(&args),
@@ -95,6 +96,54 @@ fn date_sets_clock(args: &[&str]) -> bool {
         idx += 1;
     }
     false
+}
+
+/// The read-only git allowlist covers `branch`, `stash`, `diff`, `show` and
+/// `log`, but some of their forms write: `git branch NAME` and
+/// `git stash branch NAME` create a branch, a clustered `-Df` deletes one, and
+/// `--output` writes the diff to a file.
+fn git_writes(args: &[&str]) -> bool {
+    match args {
+        ["branch", rest @ ..] => git_branch_writes(rest),
+        ["stash", "branch", ..] => true,
+        ["diff" | "show" | "log", rest @ ..] => rest
+            .iter()
+            .take_while(|token| **token != "--")
+            .any(|token| *token == "--output" || token.starts_with("--output=")),
+        _ => false,
+    }
+}
+
+/// Git only reads positional operands as listing patterns in list mode.
+fn git_branch_writes(args: &[&str]) -> bool {
+    let mut has_operand = false;
+    let mut list_mode = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let token = args[idx];
+        if token == "--" {
+            has_operand |= idx + 1 < args.len();
+            break;
+        }
+        if !token.starts_with('-') {
+            has_operand = true;
+        } else if !token.starts_with("--") {
+            // `-Df` is `-D -f`: a delete, move or copy flag inside a cluster.
+            if token.contains(['d', 'D', 'm', 'M', 'c', 'C']) {
+                return true;
+            }
+            list_mode |= token.contains(['l', 'v']);
+        } else {
+            match token.split_once('=').map_or(token, |(name, _)| name) {
+                "--list" | "--verbose" | "--contains" | "--no-contains" | "--merged"
+                | "--no-merged" | "--points-at" => list_mode = true,
+                "--sort" | "--format" if !token.contains('=') => idx += 1,
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    has_operand && !list_mode
 }
 
 fn ip_is_read_only(args: &[&str]) -> bool {
