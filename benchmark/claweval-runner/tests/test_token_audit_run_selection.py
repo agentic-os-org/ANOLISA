@@ -181,6 +181,62 @@ def test_cli_does_not_match_a_pair_with_truncated_json(
     assert b"run,trial,insufficient_evidence" in output.read_bytes()
 
 
+@pytest.mark.parametrize("filename", ["sessions/trial.session.jsonl", "trial.jsonl"])
+def test_audit_keeps_other_rows_after_an_oversized_integer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    import csv
+
+    monkeypatch.setenv("PYTHONINTMAXSTRDIGITS", "640")
+    write_pair(tmp_path, "affected")
+    write_pair(tmp_path, "healthy")
+    path = tmp_path / "affected" / filename
+    record = path.read_text(encoding="utf-8")
+    value = "7" * 641
+    extra = record.replace("{", '  {"payload":' + value + ",", 1)
+    path.write_text(extra + record, encoding="utf-8")
+
+    output = tmp_path / "audit.csv"
+    result = invoke(tmp_path, "--csv", str(output))
+    assert result.returncode == 0, result.stderr
+    assert f"{path}:1: JSON object exceeds decoder limits" in result.stderr
+    assert "payload" not in result.stderr
+    assert "  matched: 1\n" in result.stdout
+    assert "  insufficient_evidence: 1\n" in result.stdout
+    with output.open(encoding="utf-8", newline="") as stream:
+        rows = {row["run"]: row for row in csv.DictReader(stream)}
+    assert rows["affected"]["status"] == "insufficient_evidence"
+    assert rows["affected"]["session_input"] == rows["affected"]["trace_input"] == "10"
+    assert rows["healthy"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("filename", ["sessions/trial.session.jsonl", "trial.jsonl"])
+def test_audit_marks_objects_when_the_decoder_hits_its_recursion_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, filename: str
+) -> None:
+    write_pair(tmp_path, "run")
+    path = tmp_path / "run" / filename
+    extra = '  {"payload":[0]}'
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(extra)
+
+    # Nesting limits vary by runtime. Fail just this record at the decoder boundary.
+    loads = json.loads
+
+    def decode(line, **kwargs):
+        if line == extra:
+            raise RecursionError
+        return loads(line, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path)])
+    runpy.run_path(str(SCRIPT), run_name="__main__")
+    result = capsys.readouterr()
+    assert f"{path}:2: JSON object exceeds decoder limits" in result.err
+    assert "  matched: 0\n" in result.out
+    assert "  insufficient_evidence: 1\n" in result.out
+
+
 def test_token_counts_require_ascii_integers() -> None:
     count = runpy.run_path(str(SCRIPT))["_token_count"]
     for value in ["８０", "٥٠", "1_000", "+5", " 2", 2.0, False, -1, "9" * 20000]:
