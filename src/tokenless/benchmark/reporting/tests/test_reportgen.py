@@ -609,6 +609,58 @@ def test_l4_usage_excludes_unselected_instances_and_displays_boundaries(tmp_path
     assert "已完成且无补丁（由记录推断）" in text
 
 
+@pytest.mark.parametrize("flag", ["false", 0, 1, [], {}])
+def test_l4_usage_rejects_malformed_aggregate_agrees(tmp_path, flag):
+    from reportgen.l4 import usage
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    path = arm / "report.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["instances"]["fixture"]["aggregate_agrees"] = flag
+    save(path, doc)
+
+    tokens, requests, note = usage(arm, {"fixture"})
+    assert tokens is None and requests is None
+    assert "aggregate_agrees 字段非法" in note
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_l4_usage_accepts_valid_aggregate_agrees(tmp_path, flag):
+    from reportgen.l4 import usage
+
+    root = l4_snapshot(tmp_path)
+    arm = root / "out/repeat-1/arm-b"
+    path = arm / "report.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["instances"]["fixture"]["aggregate_agrees"] = flag
+    save(path, doc)
+
+    assert usage(arm, {"fixture"})[:2] == (100, 1)
+
+
+@pytest.mark.parametrize("flag", ["false", 0])
+def test_l4_malformed_aggregate_agrees_hides_counters_in_both_reports(tmp_path, flag):
+    root = l4_snapshot(tmp_path)
+    path = root / "out/repeat-1/arm-b/report.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["instances"]["fixture"].update(
+        input_tokens=12340,
+        cache_read_tokens=5,
+        aggregate_agrees=flag,
+    )
+    save(path, doc)
+
+    documents = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )
+    assert set(documents) == {"tokenless-report_zh.md", "comparison-report_zh.md"}
+    for text in documents.values():
+        assert "12345" not in text
+        assert "aggregate_agrees 字段非法，计量不可用" in text
+        assert "未登记限制说明已隐藏" not in text
+
+
 def test_unregistered_notes_are_visible_as_gaps_without_exposing_text():
     row = alias_rows()[0]
     row.notes = ["private unavailable detail"]
