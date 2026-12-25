@@ -726,3 +726,87 @@ def test_summary_refuses_to_leave_a_stale_hard_link(
     assert error.value.code == 2
     assert alias.samefile(output)
     assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--input", ""], ["--input", "   "], ["--config", ""], ["--report-dir", ""], ["--output", ""], ["--output", "bad\x85.csv"]],
+)
+def test_summary_rejects_invalid_explicit_flags_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: list[str]
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    monkeypatch.setattr(module, "load_data", lambda _: (_ for _ in ()).throw(AssertionError("read")))
+    base = [] if "--input" in extra else ["--input", str(batch)]
+    monkeypatch.setattr(sys, "argv", ["summarize_results.py", *base, *extra])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+
+
+def test_summary_preflight_dir_tilde_and_cli_io_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    out_dir = tmp_path / "out_dir"
+    out_dir.mkdir()
+    monkeypatch.setattr(sys, "argv", ["summarize_results.py", "-i", str(batch), "-o", str(out_dir)])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+
+    home_var = "USERPROFILE" if os.name == "nt" else "HOME"
+    monkeypatch.setenv(home_var, " ")
+    if os.name == "nt":
+        monkeypatch.delenv("HOMEPATH", raising=False)
+    monkeypatch.setattr(sys, "argv", ["summarize_results.py", "-i", str(batch), "-o", "~/out.csv"])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "summarize_results.py"), "-i", str(tmp_path / "missing.json")],
+        capture_output=True, text=True, check=False, timeout=20,
+    )
+    assert result.returncode == 1 and "Traceback" not in result.stderr and "Error:" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [["--output-dir", ""], ["--output-dir", "   "], ["--output-dir", "bad\x85out"], ["--trace-dir", ""], ["--config", "bad\x85.yaml"]],
+)
+def test_analysis_rejects_invalid_cli_paths_before_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: list[str]
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    monkeypatch.setattr(module, "load_config", lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded")))
+    base = [] if "--trace-dir" in bad else ["--trace-dir", str(batch)]
+    monkeypatch.setattr(sys, "argv", ["analyze.py", *base, *bad])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+
+
+def test_analysis_output_dir_expands_tilde_and_anchors_dot_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "run", 100)
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    home_var = "USERPROFILE" if os.name == "nt" else "HOME"
+    monkeypatch.setenv(home_var, str(home_dir))
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "--trace-dir", str(batch), "--output-dir", "~/res"])
+    module.main()
+    assert (home_dir / "res" / "run" / "report.json").is_file()
+
+    monkeypatch.setenv(home_var, " ")
+    if os.name == "nt":
+        monkeypatch.delenv("HOMEPATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "--trace-dir", str(batch), "--output-dir", "./~/res"])
+    module.main()
+    assert (tmp_path / "~" / "res" / "run" / "report.json").is_file()

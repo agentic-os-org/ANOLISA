@@ -58,7 +58,13 @@ from report_formatting import (
     validate_pass_flags,
 )
 
-from report_paths import find_latest_batch_dir
+from report_paths import (
+    expand_report_path,
+    find_latest_batch_dir,
+    has_control_chars,
+    validate_dir_target,
+    validate_file_target,
+)
 
 try:
     import yaml
@@ -76,14 +82,39 @@ def find_latest_trace_dir(base: Path) -> Path | None:
     return find_latest_batch_dir(base / "claw-eval" / "traces")
 
 
+def _validate_file_arg(raw: str, flag: str) -> Path:
+    path = expand_report_path(raw, flag=flag)
+    validate_file_target(path, flag=flag, raw=raw)
+    return path
+
+
+def _validate_cli_paths(args: argparse.Namespace) -> None:
+    """Validate and expand explicit CLI path arguments before disk I/O."""
+    for attr, flag in (("input", "--input"), ("config", "--config"), ("output", "--output")):
+        raw = getattr(args, attr)
+        if raw is not None:
+            setattr(args, attr, str(_validate_file_arg(raw, flag)))
+    if args.report_dir is not None:
+        report_path = expand_report_path(args.report_dir, flag="--report-dir")
+        validate_dir_target(report_path, flag="--report-dir")
+        args.report_dir = str(report_path)
+
+
 def resolve_input(args) -> Path:
     """Resolve the batch_results.json path from args."""
-    if args.input:
-        return Path(args.input)
+    if args.input is not None:
+        if args.config is not None:
+            _validate_file_arg(args.config, "--config")
+        return _validate_file_arg(args.input, "--input")
 
     traces = DEFAULT_BASE_DIR / "claw-eval" / "traces"
-    if args.config:
-        config_path = Path(args.config)
+    if args.config is not None:
+        raw_config = args.config
+        try:
+            config_path = _validate_file_arg(raw_config, "--config")
+        except (OSError, ValueError) as error:
+            print(f"Error reading {raw_config}: {error}", file=sys.stderr)
+            sys.exit(1)
         if yaml is None:
             print("Error: pyyaml is required for --config. Install with: pip install pyyaml", file=sys.stderr)
             sys.exit(1)
@@ -98,16 +129,25 @@ def resolve_input(args) -> Path:
             directory = (defaults or {}).get("trace_dir")
             if directory is not None and not isinstance(directory, str):
                 raise ValueError("defaults.trace_dir must be a string or null")
-            # Match resolve_report_configuration before selecting a run.
-            if directory is not None:
-                directory = directory.strip()
-            if directory and _ASCII_FS:
-                # Match the filesystem representation of UTF-8 paths passed via argv.
-                directory = os.fsdecode(directory.encode("utf-8"))
+            if directory is not None and has_control_chars(directory):
+                raise ValueError("defaults.trace_dir must not contain control characters")
+            # Preserve existing defaults.trace_dir whitespace trimming contract.
+            trimmed = directory.strip() if directory is not None else ""
+            if trimmed:
+                expanded = expand_report_path(
+                    trimmed, flag="defaults.trace_dir", anchor_relative_tilde=False
+                )
+                if _ASCII_FS:
+                    # Match the filesystem representation of UTF-8 paths passed via argv.
+                    expanded = Path(os.fsdecode(str(expanded).encode("utf-8")))
+                traces = expanded if expanded.is_absolute() else config_path.parent / expanded
+                if not traces.is_absolute() and traces.parts and traces.parts[0].startswith("~"):
+                    traces = Path.cwd() / traces
+            else:
+                traces = config_path.parent / "traces"
         except (OSError, ValueError, yaml.YAMLError) as error:
             print(f"Error reading {config_path}: {error}", file=sys.stderr)
             sys.exit(1)
-        traces = config_path.parent / (directory or "traces")
 
     latest = find_latest_batch_dir(traces)
     if latest:
@@ -131,9 +171,10 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     """
     reports = {}
     conflicts: set[str] = set()
-    if not report_dir:
+    if report_dir is None:
         return reports
-    rd = Path(report_dir)
+    rd = expand_report_path(report_dir, flag="--report-dir")
+    validate_dir_target(rd, flag="--report-dir")
     if not rd.is_dir():
         print(f"Warning: report directory not found: {report_dir}", file=sys.stderr)
         return reports
@@ -232,11 +273,16 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    try:
+        _validate_cli_paths(args)
+    except (ValueError, IsADirectoryError, NotADirectoryError) as error:
+        parser.error(str(error))
+
     input_file = resolve_input(args)
     print(f"Reading: {input_file}", file=sys.stderr)
 
     sources = [input_file]
-    if args.config and not args.input:
+    if args.config is not None and args.input is None:
         sources.append(Path(args.config))
     reports = load_reports(args.report_dir, sources=sources)
     if reports:
@@ -265,7 +311,7 @@ def main():
         output += f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct:.1f}%)\n"
         output += f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
 
-    if args.output:
+    if args.output is not None:
         newline = "" if args.format == "csv" else None
         write_summary(args.output, output, newline, sources, parser)
         display_path = args.output
@@ -283,4 +329,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OSError as error:
+        sys.exit(f"Error: {error}")

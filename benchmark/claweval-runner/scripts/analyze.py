@@ -68,7 +68,13 @@ from report_formatting import (
     validate_pass_flags,
 )
 
-from report_paths import find_latest_batch_dir
+from report_paths import (
+    expand_report_path,
+    find_latest_batch_dir,
+    has_non_space_control_chars,
+    validate_dir_target,
+    validate_file_target,
+)
 from generate_trial_reports import (
     build_failure_prompt,
     infer_failure_reason,
@@ -686,7 +692,32 @@ Examples:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    settings = load_config(args.config, args)
+    try:
+        if args.config is not None:
+            config_path = expand_report_path(args.config, flag="--config")
+            validate_file_target(config_path, flag="--config", raw=args.config)
+            args.config = str(config_path)
+        for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir")):
+            raw_dir = getattr(args, attr)
+            if raw_dir is not None and (
+                raw_dir == "" or raw_dir.strip() or has_non_space_control_chars(raw_dir)
+            ):
+                resolved_dir = expand_report_path(raw_dir, flag=flag)
+                validate_dir_target(resolved_dir, flag=flag)
+                setattr(args, attr, str(resolved_dir))
+        if args.output_dir is not None:
+            output_base_path = expand_report_path(args.output_dir, flag="--output-dir")
+            validate_dir_target(output_base_path, flag="--output-dir")
+            output_base = str(output_base_path)
+        else:
+            output_base = "results"
+    except (ValueError, IsADirectoryError, NotADirectoryError) as error:
+        parser.error(str(error))
+
+    try:
+        settings = load_config(args.config, args)
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+        sys.exit(f"Error: {error}")
 
     # Resolve trace dir
     trace_dir = settings["trace_dir"]
@@ -750,7 +781,6 @@ Examples:
         sys.exit(f"Error: batch_summary.json: {error}. Check the batch before exporting.")
 
     # Setup output directory: use trace directory name under output_base
-    output_base = args.output_dir or "results"
     output_dir = os.path.join(output_base, trace_name)
 
     # Different archives can share a trace name. Without a source summary

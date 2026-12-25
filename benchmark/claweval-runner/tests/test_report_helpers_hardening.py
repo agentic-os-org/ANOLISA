@@ -451,3 +451,48 @@ def test_project_task_normalizes_non_string_text_metadata(bad: object) -> None:
     assert projected["judge_rubric"] == ""
     assert projected["scoring_components"] == [{"name": "accuracy"}]
     assert projected["primary_dimensions"] == ["accuracy"]
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "bad\x00path", "bad\x85path", "bad\x7fpath"])
+def test_expand_report_path_rejects_blank_and_control_chars(bad: str) -> None:
+    with pytest.raises(ValueError, match="empty|NUL|control"):
+        report_paths.expand_report_path(bad, flag="--input")
+
+
+def test_report_path_helpers_tilde_spaces_separators_and_ancestors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_var = "USERPROFILE" if os.name == "nt" else "HOME"
+    monkeypatch.setenv(home_var, "   ")
+    if os.name == "nt":
+        monkeypatch.delenv("HOMEPATH", raising=False)
+    with pytest.raises(ValueError, match="home directory"):
+        report_paths.expand_report_path("~/batch.json", flag="--input")
+    monkeypatch.chdir(tmp_path)
+    assert report_paths.expand_report_path("./~/batch.json", flag="--input") == tmp_path / "~" / "batch.json"
+    assert report_paths.expand_report_path("  spaced.json  ", flag="--input") == Path("  spaced.json  ")
+    monkeypatch.setenv(home_var, str(tmp_path))
+    assert report_paths.expand_report_path("~/batch.json", flag="--input") == tmp_path / "batch.json"
+
+    regular = tmp_path / "file.json"
+    regular.write_text("[]", encoding="utf-8")
+    folder = tmp_path / "dir"
+    folder.mkdir()
+    with pytest.raises(IsADirectoryError):
+        report_paths.validate_file_target(folder, flag="--output", raw=str(folder))
+    with pytest.raises(NotADirectoryError):
+        report_paths.validate_file_target(regular / "out.csv", flag="--output")
+    with pytest.raises(NotADirectoryError):
+        report_paths.validate_dir_target(regular, flag="--output-dir")
+    with pytest.raises(NotADirectoryError):
+        report_paths.validate_dir_target(regular / "sub", flag="--output-dir")
+
+    monkeypatch.setattr(os, "sep", "/")
+    monkeypatch.setattr(os, "altsep", None)
+    report_paths.validate_file_target(regular, flag="--input", raw="file.json\\")
+    with pytest.raises(IsADirectoryError):
+        report_paths.validate_file_target(regular, flag="--input", raw="file.json/")
+    monkeypatch.setattr(os, "sep", "\\")
+    monkeypatch.setattr(os, "altsep", "/")
+    with pytest.raises(IsADirectoryError):
+        report_paths.validate_file_target(regular, flag="--input", raw="file.json\\")
