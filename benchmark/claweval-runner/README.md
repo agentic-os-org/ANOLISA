@@ -1015,12 +1015,15 @@ and preserves its metadata/grouping/order.
 In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
 `--model-id` enters direct-credential mode and requires all three to be
 non-blank (exiting with status 2 instead of falling back to
-`claw-eval/config.yaml`); explicit `--config` expands `~` and rejects blank or
-NUL-byte values with status 2. In `scripts/check_judge_multimodal.py`, explicit
-`--config`, `--model`, `--base-url`, and `--api-key` flags reject blank values
-(and NUL bytes in `--config`) with status 1 instead of falling back to config
-files, `JUDGE_*` environment variables, or the default base URL, and `--config`
-expands `~`.
+`claw-eval/config.yaml`); explicit `--config` expands leading `~` only when a
+non-blank home directory is available (preserving literal spaces and `./~/...`)
+and rejects blank values, control characters, directories, trailing separators,
+and non-directory ancestors with status 2 before probing. In
+`scripts/check_judge_multimodal.py`, explicit `--config`, `--model`,
+`--base-url`, and `--api-key` flags reject blank values with status 1 instead
+of falling back to config files, `JUDGE_*` environment variables, or the
+default base URL, and `--config` applies the same home-availability, control-character,
+and file-target validation before reading YAML or probing.
 
 For example, from `benchmark/claweval-runner`, the following runs a turn against
 the configured model. Use a dedicated evaluation gateway: the helper requires a

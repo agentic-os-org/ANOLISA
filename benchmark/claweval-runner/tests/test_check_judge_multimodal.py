@@ -21,6 +21,7 @@ Covers:
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -171,3 +172,108 @@ class TestCliFlagValidation:
                 cjm.main(["--config", "~/judge configs/vl config.yaml"])
         assert exc.value.code == 0
         assert mock_probe.call_args.args == ("qwen-vl-home", "https://home/v1", "sk-home")
+
+    @pytest.mark.parametrize("blank_home", ["", "   ", "\x85bad", None])
+    def test_rejects_tilde_config_when_home_unavailable_or_blank(
+        self, tmp_path, monkeypatch, capsys, blank_home
+    ):
+        for var in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+            if blank_home is None:
+                monkeypatch.delenv(var, raising=False)
+            else:
+                monkeypatch.setenv(var, blank_home)
+        if blank_home is None:
+            monkeypatch.setattr(Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home"))))
+        (tmp_path / "config.yaml").write_text(
+            "judge:\n  model_id: qwen-cwd\n  base_url: https://cwd/v1\n  api_key: sk-cwd\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        with patch.object(cjm, "check_multimodal") as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", "~/config.yaml"])
+        assert exc.value.code == 1 and "home directory" in capsys.readouterr().out
+        mock_probe.assert_not_called()
+
+    def test_preserves_literal_dot_tilde_and_edge_spaces(self, tmp_path, monkeypatch):
+        home_dir = tmp_path / "home"
+        home_dir.mkdir()
+        (home_dir / "config.yaml").write_text(
+            "judge:\n  model_id: qwen-home\n  base_url: https://home/v1\n  api_key: sk-home\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HOME", str(home_dir))
+        monkeypatch.setenv("USERPROFILE", str(home_dir))
+        work = tmp_path / "work"
+        literal = work / "~" / "config.yaml"
+        literal.parent.mkdir(parents=True)
+        literal.write_text(
+            "judge:\n  model_id: qwen-lit\n  base_url: https://lit/v1\n  api_key: sk-lit\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(work)
+        with patch.object(cjm, "check_multimodal", return_value=True) as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", "./~/config.yaml"])
+        assert exc.value.code == 0 and mock_probe.call_args.args == ("qwen-lit", "https://lit/v1", "sk-lit")
+        assert cjm._expand_config_path("./~/config.yaml").is_absolute()
+        assert cjm._expand_config_path("  spaced.yaml  ") == Path("  spaced.yaml  ")
+
+    @pytest.mark.parametrize("bad_cfg", ["bad\ncfg.yaml", "bad\x1bcfg.yaml", "bad\x7fcfg.yaml", "bad\x85cfg.yaml"])
+    def test_rejects_control_chars_in_config_before_probing(self, capsys, bad_cfg):
+        with patch.object(cjm, "check_multimodal") as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", bad_cfg])
+        assert exc.value.code == 1 and "control characters" in capsys.readouterr().out
+        mock_probe.assert_not_called()
+
+    def test_rejects_trailing_sep_dir_and_nondir_ancestor_before_probing(
+        self, tmp_path, capsys
+    ):
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text("judge:\n  model_id: qwen-vl\n  base_url: https://cfg/v1\n  api_key: sk-cfg\n", encoding="utf-8")
+        for bad_cfg, expected in ((f"{cfg}/", "directory"), (str(tmp_path), "directory"), (str(cfg / "nested.yaml"), "non-directory ancestor")):
+            with patch.object(cjm, "check_multimodal") as mock_probe:
+                with pytest.raises(SystemExit) as exc:
+                    cjm.main(["--config", bad_cfg])
+            assert exc.value.code == 1 and expected in capsys.readouterr().out
+            mock_probe.assert_not_called()
+
+    def test_trailing_backslash_uses_platform_separators(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        yaml_body = (
+            "judge:\n  model_id: qwen-vl-bs\n  base_url: https://bs/v1\n  api_key: sk-bs\n"
+        )
+        if os.name == "nt":
+            posix_cfg = tmp_path / "config.json"
+            raw_backslash = f"{posix_cfg}\\"
+        else:
+            posix_cfg = tmp_path / "config.json\\"
+            raw_backslash = str(posix_cfg)
+        posix_cfg.write_text(yaml_body, encoding="utf-8")
+        win_cfg = tmp_path / "win_config.json"
+        win_cfg.write_text(yaml_body, encoding="utf-8")
+
+        monkeypatch.setattr(os, "sep", "/")
+        monkeypatch.setattr(os, "altsep", None)
+        with patch.object(cjm, "check_multimodal", return_value=True) as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", raw_backslash])
+        assert exc.value.code == 0
+        assert mock_probe.call_args.args == ("qwen-vl-bs", "https://bs/v1", "sk-bs")
+
+        with patch.object(cjm, "check_multimodal") as mock_probe:
+            with pytest.raises(SystemExit) as exc:
+                cjm.main(["--config", f"{posix_cfg}/"])
+        assert exc.value.code == 1 and "directory" in capsys.readouterr().out
+        mock_probe.assert_not_called()
+
+        monkeypatch.setattr(os, "sep", "\\")
+        monkeypatch.setattr(os, "altsep", "/")
+        for bad_cfg in (f"{win_cfg}/", f"{win_cfg}\\"):
+            with patch.object(cjm, "check_multimodal") as mock_probe:
+                with pytest.raises(SystemExit) as exc:
+                    cjm.main(["--config", bad_cfg])
+            assert exc.value.code == 1 and "directory" in capsys.readouterr().out
+            mock_probe.assert_not_called()

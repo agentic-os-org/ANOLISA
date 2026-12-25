@@ -844,11 +844,12 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
-不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 会展开 `~` 并拒绝空白
-或含 NUL 字节的路径（状态码 2）。在 `scripts/check_judge_multimodal.py` 中，显式
-传入的 `--config`、`--model`、`--base-url` 和 `--api-key` 拒绝空白值（以及
-`--config` 中的 NUL 字节）并以状态码 1 退出，不再静默回退到配置文件、`JUDGE_*`
-环境变量或默认 Base URL，且 `--config` 支持展开 `~`。
+不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空
+时展开开头 `~`（保留字面空格与 `./~/...`），并在探测前拒绝空白、控制字符、
+目录、尾随路径分隔符或非目录父路径（状态码 2）。在 `scripts/check_judge_multimodal.py`
+中，显式传入的 `--config`、`--model`、`--base-url` 和 `--api-key` 拒绝空白值并
+以状态码 1 退出，不再静默回退到配置文件、`JUDGE_*` 环境变量或默认 Base URL，
+且 `--config` 会在读取配置或探测前执行相同的主目录可用性、控制字符和文件目标校验。
 
 例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
 请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
