@@ -25,27 +25,91 @@ The public API is kept as stubs so existing callers don't break.
 from __future__ import annotations
 
 import os
+import stat
+import unicodedata
 from pathlib import Path
 
-from ._common import task_agent_id, validate_task_id
 
-_DEFAULT_OPENCLAW_DIR = Path.home() / ".openclaw"
-_OPENCLAW_DIR = _DEFAULT_OPENCLAW_DIR
-_MCPORTER_DIR = _OPENCLAW_DIR / "mcporter"
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
 
 
-def _normalize_path_arg(value: str | Path | None) -> Path | None:
-    """Return an expanded Path for *value*, or None when unset/blank."""
+def _has_available_home() -> bool:
+    """Return True when a non-blank, control-free home directory is resolvable."""
+    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+        if key in os.environ:
+            if not os.environ[key].strip() or _has_control_chars(os.environ[key]):
+                return False
+            break
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        return False
+    return bool(home_str.strip()) and not _has_control_chars(home_str)
+
+
+def _expand_openclaw_path(value: str | Path, *, label: str = "path") -> Path:
+    """Validate and expand an OpenClaw path without misdirecting ``~`` or trimming spaces."""
+    raw = os.fsdecode(os.fspath(value))
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
+    if _has_control_chars(raw):
+        raise ValueError(f"{label} must not contain control characters")
+    if raw.startswith("~"):
+        if (raw == "~" or raw.startswith(("~/", "~\\"))) and not _has_available_home():
+            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+        try:
+            return Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
+    resolved = Path(raw)
+    if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
+        return Path.cwd() / resolved
+    return resolved
+
+
+def _validate_config_target(path: Path, raw: str | Path | None = None) -> None:
+    """Reject directory targets, trailing separators, and non-directory ancestors."""
+    if raw is not None and os.fsdecode(os.fspath(raw)).endswith(("/", "\\")):
+        raise ValueError(f"openclaw config path is a directory: {raw}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        for ancestor in path.parents:
+            try:
+                anc_st = os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(anc_st.st_mode) and not (stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()):
+                raise ValueError(f"openclaw config path has a non-directory ancestor: {ancestor}") from None
+            break
+        return
+    except NotADirectoryError as exc:
+        raise ValueError(f"openclaw config path has a non-directory ancestor: {path}") from exc
+    if stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and path.is_dir()):
+        raise ValueError(f"openclaw config path is a directory: {path}")
+
+
+_DEFAULT_OPENCLAW_DIR: Path | None = (Path.home() / ".openclaw") if _has_available_home() else None
+_OPENCLAW_DIR: str | Path | None = _DEFAULT_OPENCLAW_DIR
+_DEFAULT_MCPORTER_DIR: Path | None = (
+    (_DEFAULT_OPENCLAW_DIR / "mcporter") if _DEFAULT_OPENCLAW_DIR is not None else None
+)
+_MCPORTER_DIR: str | Path | None = _DEFAULT_MCPORTER_DIR
+
+
+def _normalize_path_arg(value: str | Path | None, *, label: str = "path") -> Path | None:
+    """Return a validated, expanded Path for *value*, or None when unset/blank."""
     if value is None:
         return None
-    raw = os.fspath(value)
-    if not str(raw).strip():
-        return None
-    return Path(raw).expanduser()
+    raw = os.fsdecode(os.fspath(value))
+    return _expand_openclaw_path(raw, label=label) if raw.strip() else None
 
 
 def _is_safe_task_id(task_id: object) -> bool:
     """Return True when *task_id* is a single-segment, non-traversing task ID."""
+    from ._common import validate_task_id
+
     try:
         validate_task_id(task_id)
     except ValueError:
@@ -83,19 +147,21 @@ def resolve_openclaw_dir(
     4. Parent directory of ``OPENCLAW_CONFIG`` environment variable
     5. Fallback to ``Path.home() / ".openclaw"``
     """
-    explicit_dir = _normalize_path_arg(openclaw_dir)
+    explicit_dir = _normalize_path_arg(openclaw_dir, label="openclaw_dir")
     if explicit_dir is not None:
         return explicit_dir
-    explicit_cfg = _normalize_path_arg(config_path)
+    explicit_cfg = _normalize_path_arg(config_path, label="config_path")
     if explicit_cfg is not None:
         return explicit_cfg.parent
     if _OPENCLAW_DIR != _DEFAULT_OPENCLAW_DIR:
-        patched = _normalize_path_arg(_OPENCLAW_DIR)
+        patched = _normalize_path_arg(_OPENCLAW_DIR, label="_OPENCLAW_DIR")
         if patched is not None:
             return patched
-    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"))
+    env_config = _normalize_path_arg(os.environ.get("OPENCLAW_CONFIG"), label="OPENCLAW_CONFIG")
     if env_config is not None:
         return env_config.parent
+    if not _has_available_home():
+        raise ValueError("Cannot resolve default openclaw directory: home directory is unavailable or blank")
     return Path.home() / ".openclaw"
 
 
@@ -111,25 +177,23 @@ def cleanup_task_skill(
     openclaw_dir: str | Path | None = None,
 ) -> None:
     """Remove any leftover TOOLS.md and mcporter config from previous runs."""
+    from ._common import task_agent_id, validate_task_id
+
     if not _is_safe_task_id(task_id):
         return
     safe_task_id = validate_task_id(task_id)
     agent_id = task_agent_id(safe_task_id)
-    explicit_dir = _normalize_path_arg(openclaw_dir)
-    explicit_cfg = _normalize_path_arg(config_path)
+    explicit_dir = _normalize_path_arg(openclaw_dir, label="openclaw_dir")
+    explicit_cfg = _normalize_path_arg(config_path, label="config_path")
     state_dir = resolve_openclaw_dir(
         config_path=explicit_cfg,
         openclaw_dir=explicit_dir,
     )
-    mcporter_dir = (
-        Path(_MCPORTER_DIR).expanduser()
-        if (
-            explicit_dir is None
-            and explicit_cfg is None
-            and _MCPORTER_DIR != _DEFAULT_OPENCLAW_DIR / "mcporter"
-        )
-        else state_dir / "mcporter"
-    )
+    if explicit_dir is None and explicit_cfg is None and _MCPORTER_DIR != _DEFAULT_MCPORTER_DIR:
+        patched_mcporter = _normalize_path_arg(_MCPORTER_DIR, label="_MCPORTER_DIR")
+        mcporter_dir = patched_mcporter if patched_mcporter is not None else state_dir / "mcporter"
+    else:
+        mcporter_dir = state_dir / "mcporter"
 
     mcporter = mcporter_dir / f"claw-eval-{safe_task_id.lower()}.json"
     _safe_unlink_file(mcporter, mcporter_dir)

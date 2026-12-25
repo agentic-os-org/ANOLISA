@@ -50,6 +50,11 @@ from ce_runner.infra import (configure_tools, cleanup_mock_services,
                               kill_mcp_bridges, reset_services,
                               start_mock_services, restart_gateway,
                               cleanup_config, check_gateway)
+from ce_runner.skill_generator import (  # noqa: E402
+    _expand_openclaw_path as _expand_path,
+    _has_available_home,
+    _validate_config_target,
+)
 
 DEFAULT_TASK = "T001zh_email_triage"
 DEFAULT_PROMPT = "查看邮件列表"
@@ -58,28 +63,22 @@ DEFAULT_TIMEOUT = 300
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
 
-def _expand_path(path: str | Path) -> Path:
-    raw = os.fspath(path)
-    try:
-        return Path(raw).expanduser()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:] if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        return Path(raw)
-
-
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
-    if config_path:
-        return _expand_path(config_path)
+    if config_path is not None:
+        return _expand_path(config_path, label="--config")
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return _expand_path(OPENCLAW_CONFIG)
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return _expand_path(env_config)
-    return _expand_path(OPENCLAW_CONFIG)
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None and raw_env.strip():
+        return _expand_path(raw_env, label="OPENCLAW_CONFIG")
+    if not _has_available_home():
+        raise ValueError(
+            "Cannot resolve default openclaw config path: home directory is unavailable or blank"
+        )
+    return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
 
 
 def _parse_assistant_response(session_file: str) -> str:
@@ -102,10 +101,11 @@ def _resolve_sessions_dir(
     resolved_config: Path,
 ) -> Path:
     """Resolve the agent sessions directory, honoring explicit/patched/env config isolation."""
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
     if (
-        config_path
+        (config_path is not None and os.fsdecode(os.fspath(config_path)).strip())
         or OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG
-        or os.environ.get("OPENCLAW_CONFIG", "").strip()
+        or (raw_env is not None and raw_env.strip())
     ):
         return resolved_config.parent / "agents" / agent_id.lower() / "sessions"
     from ce_runner._common import _agent_sessions_dir
@@ -192,7 +192,12 @@ def main():
         log(f"[ERROR] --timeout must be a positive integer, got {args.timeout}")
         sys.exit(1)
 
-    resolved_config = resolve_openclaw_config_path(args.config)
+    try:
+        resolved_config = resolve_openclaw_config_path(args.config)
+        _validate_config_target(resolved_config, args.config)
+    except (OSError, ValueError) as exc:
+        log(f"[ERROR] Invalid OpenClaw config path: {exc}")
+        sys.exit(1)
     resolved_config_str = str(resolved_config)
 
     task_path = args.task

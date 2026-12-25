@@ -145,3 +145,56 @@ def test_yml_task_file_is_not_rewritten_as_directory(
     assert exc.value.code == 1
     assert loaded_paths == [str(yml_file)]
     assert any("gateway is not running" in msg for msg in logs)
+
+
+def test_resolve_openclaw_config_path_guards_home_tilde_spaces_and_controls(
+    prompt_module, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, _, tmp_path = prompt_module
+    fake_home, work_dir = tmp_path / "home", tmp_path / "work"
+    fake_home.mkdir()
+    work_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(work_dir)
+    assert module.resolve_openclaw_config_path("./~/openclaw.json") == work_dir / "~" / "openclaw.json"
+    assert module.resolve_openclaw_config_path("~/openclaw.json") == fake_home / "openclaw.json"
+    spaced_cfg = tmp_path / "state dir " / "openclaw.json"
+    monkeypatch.setenv("OPENCLAW_CONFIG", str(spaced_cfg))
+    assert module.resolve_openclaw_config_path() == spaced_cfg
+    assert module.resolve_openclaw_config_path(str(spaced_cfg)) == spaced_cfg
+    monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
+    for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        monkeypatch.setenv(key, "   ")
+    assert module.resolve_openclaw_config_path(str(spaced_cfg)) == spaced_cfg
+    for arg in ("~/openclaw.json", None):
+        with pytest.raises(ValueError, match="home directory is unavailable or blank"):
+            module.resolve_openclaw_config_path(arg)
+    with pytest.raises(ValueError, match="must not be empty"):
+        module.resolve_openclaw_config_path("   ")
+    for bad in ("bad\x00.json", "bad\n.json", "bad\x85.json"):
+        with pytest.raises(ValueError, match="control characters"):
+            module.resolve_openclaw_config_path(bad)
+
+
+@pytest.mark.parametrize("case", ["blank", "control", "tilde_no_home", "dir", "trailing_sep", "non_dir_ancestor"])
+def test_main_rejects_invalid_config_path_before_gateway_or_task_load(
+    prompt_module, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    module, logs, tmp_path = prompt_module
+    (tmp_path / "task.yaml").write_text("task_id: T001\n", encoding="utf-8")
+    cfg_dir, blocker = tmp_path / "cfg_dir", tmp_path / "not_a_dir"
+    cfg_dir.mkdir()
+    blocker.write_text("x", encoding="utf-8")
+    if case == "tilde_no_home":
+        for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+            monkeypatch.setenv(key, "")
+    cfg_map = {
+        "blank": "   ", "control": "bad\x85.json", "tilde_no_home": "~/openclaw.json",
+        "dir": str(cfg_dir), "trailing_sep": f"{blocker}/", "non_dir_ancestor": str(blocker / "openclaw.json"),
+    }
+    monkeypatch.setattr(module, "load_task_yaml", lambda _p: pytest.fail("must not load task"))
+    monkeypatch.setattr(sys, "argv", ["prompt_task.py", str(tmp_path / "task.yaml"), "--config", cfg_map[case]])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 1 and any("Invalid OpenClaw config path" in msg for msg in logs)
