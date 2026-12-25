@@ -31,6 +31,60 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 
+_DUPLICATE = object()
+
+
+def _report_object(pairs):
+    # The default decoder keeps only the last value. Mark repeats so only
+    # fields consumed by this analyzer can invalidate the report.
+    fields = {}
+    for name, value in pairs:
+        fields[name] = _DUPLICATE if name in fields else value
+    return fields
+
+
+def _report_field(doc, field, path):
+    value = doc.get(field)
+    if value is _DUPLICATE:
+        raise SystemExit(f"invalid {field} in {path} (duplicate field)")
+    return value
+
+
+def _verdict_ids(doc, field, path, selected):
+    """Only resolved_ids is required. Validate other lists when supplied."""
+    if field not in doc and field != "resolved_ids":
+        return set()
+    values = _report_field(doc, field, path)
+    if not isinstance(values, list) or not all(
+        isinstance(iid, str) and iid for iid in values
+    ):
+        raise SystemExit(
+            f"invalid {field} in {path} (expected an array of nonempty task IDs)"
+        )
+    ids = set(values)
+    if len(ids) != len(values):
+        raise SystemExit(f"invalid {field} in {path} (duplicate task IDs)")
+    if selected is not None and not ids <= selected:
+        raise SystemExit(
+            f"invalid {field} in {path} "
+            f"(IDs outside the selected task set: {sorted(ids - selected)})"
+        )
+    return ids
+
+
+def _instance_count(doc, field, path, graded):
+    if field not in doc:
+        return None
+    count = _report_field(doc, field, path)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise SystemExit(f"invalid {field} in {path} (expected a nonnegative integer)")
+    if count < graded:
+        raise SystemExit(
+            f"invalid {field} in {path} (fewer than {graded} graded tasks)"
+        )
+    return count
+
+
 def valid_end_time(value: object) -> bool:
     # Keep in sync with reportgen/l4.py. Check offsets before
     # fromisoformat can silently carry an invalid minute into the next hour.
@@ -239,32 +293,42 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if os.path.basename(host_dir) == "eval":
             host_dir = os.path.dirname(host_dir)
         try:
-            doc = json.load(open(path))
-        except (OSError, json.JSONDecodeError):
-            continue
+            with open(path, encoding="utf-8") as report:
+                doc = json.load(report, object_pairs_hook=_report_object)
+        except (OSError, ValueError, RecursionError) as exc:
+            # This report passed the marker checks. Skipping it would replace
+            # the previous score with an unscored cell.
+            raise SystemExit(f"cannot read evaluation report {path}: {exc}") from None
+        if not isinstance(doc, dict):
+            raise SystemExit(f"invalid evaluation report object: {path}")
         selected, _ = selected_tasks(run_dir)
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
-        resolved = set(doc.get("resolved_ids") or [])
-        error = set(doc.get("error_ids") or [])
-        empty_patch = set(doc.get("empty_patch_ids") or [])
-        reported_unresolved = set(doc.get("unresolved_ids") or [])
-        if selected is not None:
-            for field, ids in (
-                ("resolved", resolved),
-                ("error", error),
-                ("empty_patch", empty_patch),
-                ("unresolved", reported_unresolved),
-            ):
-                if not ids <= selected:
-                    raise SystemExit(
-                        f"evaluation {field} IDs are outside the selected task set: "
-                        f"{sorted(ids - selected)} in {path}"
-                    )
-        if resolved & error:
+        resolved = _verdict_ids(doc, "resolved_ids", path, selected)
+        error = _verdict_ids(doc, "error_ids", path, selected)
+        empty_patch = _verdict_ids(doc, "empty_patch_ids", path, selected)
+        reported_unresolved = _verdict_ids(doc, "unresolved_ids", path, selected)
+        # Deriving failures from the selection would hide conflicting verdicts.
+        for field, ids in (
+            ("error_ids", error),
+            ("empty_patch_ids", empty_patch),
+            ("unresolved_ids", reported_unresolved),
+        ):
+            if overlap := resolved & ids:
+                raise SystemExit(
+                    f"conflicting resolved_ids and {field} in {path}: {min(overlap)!r}"
+                )
+        # Check each host before pooling. Only explicit verdicts count here:
+        # the derived failure list also includes tasks that never ran.
+        graded = len(resolved) + len(reported_unresolved)
+        submitted = _instance_count(doc, "submitted_instances", path, graded)
+        # A submission from another host or repeat cannot back this resolution.
+        if resolved and submitted is None:
+            raise SystemExit(f"missing submitted_instances in {path}")
+        completed = _instance_count(doc, "completed_instances", path, graded)
+        if completed is not None and submitted is not None and completed > submitted:
             raise SystemExit(
-                "evaluation report marks the same ID as both resolved and error: "
-                f"{sorted(resolved & error)} in {path}"
+                f"completed_instances exceeds submitted_instances in {path}"
             )
         if selected is not None:
             submitted_ids = submitted_task_ids(run_dir)
@@ -302,8 +366,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 else "legacy_unverified",
                 "repeat": int(m.group(1)),
                 "arm": m.group(2),
-                "submitted": doc.get("submitted_instances"),
-                "completed": doc.get("completed_instances"),
+                "submitted": submitted,
+                "completed": completed,
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
                 "empty_patch": sorted(empty_patch),

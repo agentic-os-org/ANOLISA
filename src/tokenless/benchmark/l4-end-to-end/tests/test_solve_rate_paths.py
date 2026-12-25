@@ -15,13 +15,15 @@ SOLVE_RATE = (
     Path(__file__).resolve().parents[1] / "assets" / "scripts" / "analyze_solve_rate.py"
 )
 
+OUTPUT = Path("reports") / "solve_rate.json"
+
 
 def write_json(path: Path, data: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def seed_run_tree(evals_root: Path, runs_root: Path, case_name: str) -> None:
+def seed_run_tree(evals_root: Path, runs_root: Path, case_name: str) -> Path:
     repeat = runs_root / "host1" / "out" / "repeat-1"
     solved = f"{case_name}-solved"
     predictions = repeat / "arm-a" / "run" / "preds.json"
@@ -34,20 +36,21 @@ def seed_run_tree(evals_root: Path, runs_root: Path, case_name: str) -> None:
         repeat / "arm-b" / "selection.json", {"instance_ids": [f"{case_name}-pending"]}
     )
     evaluation = evals_root / "host1" / "eval" / "repeat-1-arm-a"
+    path = evaluation / "evaluate" / "model.local-run.json"
     write_json(
-        evaluation / "evaluate" / "model.local-run.json",
+        path,
         {"resolved_ids": [solved], "submitted_instances": 1, "completed_instances": 1},
     )
     digest = hashlib.sha256(predictions.read_bytes()).hexdigest()
     (evaluation / ".eval-complete").write_text(
         f"{digest} local-run\n", encoding="utf-8"
     )
+    return path
 
 
-def solve_rate_cells(
+def run_solve_rate(
     work: Path, evals: str, runs: str | None = None
-) -> dict[str, dict[str, object]]:
-    output = Path("reports") / "solve_rate.json"
+) -> subprocess.CompletedProcess[str]:
     command = [
         sys.executable,
         "-X",
@@ -56,11 +59,11 @@ def solve_rate_cells(
         "--evals",
         evals,
         "--out",
-        str(output),
+        str(OUTPUT),
     ]
     if runs is not None:
         command.extend(("--runs", runs))
-    result = subprocess.run(
+    return subprocess.run(
         command,
         cwd=work,
         capture_output=True,
@@ -69,9 +72,281 @@ def solve_rate_cells(
         timeout=15,
         check=False,
     )
+
+
+def solve_rate_cells(
+    work: Path, evals: str, runs: str | None = None
+) -> dict[str, dict[str, object]]:
+    result = run_solve_rate(work, evals, runs)
     assert result.returncode == 0, result.stderr or result.stdout
-    report = json.loads((work / output).read_text(encoding="utf-8"))
+    report = json.loads((work / OUTPUT).read_text(encoding="utf-8"))
     return report["per_repeat_arm"]
+
+
+@pytest.mark.parametrize(
+    ("report", "diagnostic"),
+    [
+        ([], "invalid evaluation report object"),
+        ({}, "invalid resolved_ids"),
+        ({"resolved_ids": None}, "expected an array"),
+        ({"resolved_ids": [""]}, "expected an array"),
+        ({"resolved_ids": [["target-solved"]]}, "expected an array"),
+        ({"resolved_ids": {"target-solved": False}}, "expected an array"),
+        ({"resolved_ids": ["target-solved"] * 2}, "duplicate task IDs"),
+        (
+            {"resolved_ids": ["other-b", "other-a"]},
+            "outside the selected task set: ['other-a', 'other-b']",
+        ),
+        (
+            {"resolved_ids": [], "empty_patch_ids": {"target-timeout": False}},
+            "invalid empty_patch_ids",
+        ),
+        ({"resolved_ids": [], "empty_patch_ids": [3, "a"]}, "invalid empty_patch_ids"),
+        ({"resolved_ids": [], "unresolved_ids": None}, "invalid unresolved_ids"),
+        (
+            {"resolved_ids": [], "error_ids": ["target-timeout"] * 2},
+            "duplicate task IDs",
+        ),
+        ({"resolved_ids": [], "error_ids": ["other"]}, "outside the selected task set"),
+        *[
+            (
+                {"resolved_ids": ["target-solved"], field: ["target-solved"]},
+                f"conflicting resolved_ids and {field}",
+            )
+            for field in ("unresolved_ids", "empty_patch_ids", "error_ids")
+        ],
+        (
+            {"resolved_ids": [], "submitted_instances": "1"},
+            "invalid submitted_instances",
+        ),
+        (
+            {"resolved_ids": [], "submitted_instances": True},
+            "invalid submitted_instances",
+        ),
+        (
+            {"resolved_ids": [], "completed_instances": -1},
+            "invalid completed_instances",
+        ),
+        (
+            {"resolved_ids": [], "completed_instances": 1.5},
+            "invalid completed_instances",
+        ),
+        (
+            {"resolved_ids": ["target-solved"], "completed_instances": 0},
+            "invalid completed_instances",
+        ),
+        (
+            {
+                "resolved_ids": [],
+                "unresolved_ids": ["target-solved"],
+                "completed_instances": 0,
+            },
+            "invalid completed_instances",
+        ),
+        (
+            {"resolved_ids": [], "completed_instances": 2},
+            "completed_instances exceeds submitted_instances",
+        ),
+    ],
+)
+def test_solve_rate_preserves_output_for_invalid_verdicts(
+    tmp_path: Path, report: object, diagnostic: str
+) -> None:
+    evals = tmp_path / "collected"
+    source = seed_run_tree(evals, evals, "target")
+    if isinstance(report, dict):
+        report = {"submitted_instances": 1, "completed_instances": 1, **report}
+    write_json(source, report)
+    output = tmp_path / OUTPUT
+    output.parent.mkdir()
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+
+    result = run_solve_rate(tmp_path, str(evals))
+    assert result.returncode == 1, result.stderr or result.stdout
+    assert diagnostic in result.stderr
+    assert source.name in result.stderr
+    assert "Traceback" not in result.stderr
+    assert output.read_bytes() == previous
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["zero", "omitted"])
+def test_solve_rate_checks_submission_counts_before_pooling(
+    tmp_path: Path, missing: bool
+) -> None:
+    # A second host's submission can mask an impossible count in the first.
+    evals = tmp_path / "collected"
+    source = seed_run_tree(evals, evals, "target")
+    other = seed_run_tree(tmp_path / "other", tmp_path / "other", "peer")
+    write_json(
+        other,
+        {
+            "resolved_ids": [],
+            "unresolved_ids": ["peer-solved"],
+            "submitted_instances": 1,
+        },
+    )
+    (tmp_path / "other" / "host1").rename(evals / "host2")
+    cells = solve_rate_cells(tmp_path, str(evals))
+    assert cells["repeat1-arma"]["solve_rate_pct"] == 25.0
+    previous = (tmp_path / OUTPUT).read_bytes()
+
+    report: dict[str, object] = {"resolved_ids": ["target-solved"]}
+    if not missing:
+        report["submitted_instances"] = 0
+    write_json(source, report)
+    result = run_solve_rate(tmp_path, str(evals))
+    assert result.returncode == 1, result.stderr or result.stdout
+    reason = "missing" if missing else "invalid"
+    assert f"{reason} submitted_instances" in result.stderr
+    assert source.name in result.stderr
+    assert (tmp_path / OUTPUT).read_bytes() == previous
+
+
+@pytest.mark.parametrize(
+    ("field", "first", "last"),
+    [
+        ("resolved_ids", '["target-solved"]', "[]"),
+        ("resolved_ids", "[]", '["target-solved"]'),
+        ("unresolved_ids", "[]", "[]"),
+        ("empty_patch_ids", "null", "[]"),
+        ("error_ids", "[]", '["target-timeout"]'),
+        ("submitted_instances", "0", "1"),
+        ("completed_instances", "1", "0"),
+    ],
+)
+def test_solve_rate_rejects_duplicate_fields(
+    tmp_path: Path, field: str, first: str, last: str
+) -> None:
+    root = tmp_path / "collected"
+    source = seed_run_tree(root, root, "target")
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc.pop(field, None)
+    # A different spelling can decode to the same member name.
+    escaped = f"\\u{ord(field[0]):04x}{field[1:]}"
+    source.write_text(
+        json.dumps(doc)[:-1] + f', "{field}": {first}, "{escaped}": {last}}}',
+        encoding="utf-8",
+    )
+    output = tmp_path / OUTPUT
+    output.parent.mkdir()
+    output.write_bytes(b"previous report\n")
+
+    result = run_solve_rate(tmp_path, str(root))
+    assert result.returncode == 1
+    assert field in result.stderr and "duplicate field" in result.stderr
+    assert source.name in result.stderr
+    assert "Traceback" not in result.stderr
+    assert output.read_bytes() == b"previous report\n"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(b'{"resolved_ids":', id="truncated"),
+        pytest.param(b'{"resolved_ids":["\xff"]}', id="invalid-utf8"),
+        pytest.param(None, id="directory"),
+    ],
+)
+def test_solve_rate_preserves_output_for_unreadable_report(
+    tmp_path: Path, payload: bytes | None
+) -> None:
+    root = tmp_path / "collected"
+    source = seed_run_tree(root, root, "target")
+    # A stale file is irrelevant even when its JSON is incomplete.
+    source.with_name("model.old-run.json").write_bytes(b"{")
+    assert_target_cells(solve_rate_cells(tmp_path, str(root)))
+    previous = (tmp_path / OUTPUT).read_bytes()
+
+    if payload is None:
+        source.unlink()
+        source.mkdir()
+    else:
+        source.write_bytes(payload)
+
+    result = run_solve_rate(tmp_path, str(root))
+    assert result.returncode == 1
+    assert "cannot read evaluation report" in result.stderr
+    assert str(source) in result.stderr
+    assert "Traceback" not in result.stderr
+    assert (tmp_path / OUTPUT).read_bytes() == previous
+
+
+def test_solve_rate_ignores_duplicate_names_in_metadata(tmp_path: Path) -> None:
+    root = tmp_path / "collected"
+    source = seed_run_tree(root, root, "target")
+    report = source.read_text(encoding="utf-8")
+    source.write_text(
+        report[:-1] + ', "meta": {"resolved_ids": null, "resolved_ids": []}}',
+        encoding="utf-8",
+    )
+    result = run_solve_rate(tmp_path, str(root))
+    assert result.returncode == 0, result.stderr
+    cells = json.loads((tmp_path / OUTPUT).read_text())["per_repeat_arm"]
+    assert cells["repeat1-arma"]["solve_rate_pct"] == 50.0
+
+
+@pytest.mark.parametrize("errors", [[], ["target-solved"]], ids=["missing", "error"])
+def test_contradictory_regrade_preserves_incomplete_report(
+    tmp_path: Path, errors: list[str]
+) -> None:
+    root = tmp_path / "collected"
+    source = seed_run_tree(root, root, "target")
+    verdict = {"resolved_ids": [], "submitted_instances": 1, "error_ids": errors}
+    write_json(source, verdict)
+    cell = solve_rate_cells(tmp_path, str(root))["repeat1-arma"]
+    assert cell["unscored_ids"] == ["target-solved"]
+    assert cell["unresolved_ids"] == ["target-timeout"]
+    assert cell["solve_rate_pct"] is None
+
+    previous = (tmp_path / OUTPUT).read_bytes()
+    write_json(
+        source,
+        {"resolved_ids": ["target-solved"], "empty_patch_ids": ["target-solved"]},
+    )
+    result = run_solve_rate(tmp_path, str(root))
+    assert result.returncode == 1
+    assert "conflicting resolved_ids and empty_patch_ids" in result.stderr
+    assert (tmp_path / OUTPUT).read_bytes() == previous
+
+    # A clean regrade can explicitly mark the submitted patch unresolved.
+    write_json(
+        source, {**verdict, "error_ids": [], "unresolved_ids": ["target-solved"]}
+    )
+    restored = solve_rate_cells(tmp_path, str(root))["repeat1-arma"]
+    assert restored["unscored_ids"] == []
+    assert restored["solve_rate_pct"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [{"submitted_instances": 1, "completed_instances": 1}, {}],
+    ids=["recorded", "omitted"],
+)
+def test_solve_rate_accepts_an_explicit_empty_verdict_list(
+    tmp_path: Path, counts: dict[str, int]
+) -> None:
+    evals = tmp_path / "collected"
+    source = seed_run_tree(evals, evals, "target")
+    write_json(
+        source,
+        {
+            **counts,
+            "resolved_ids": [],
+            "unresolved_ids": ["target-solved"],
+            "empty_patch_ids": ["target-timeout"],
+            "error_ids": [],
+        },
+    )
+
+    scored = solve_rate_cells(tmp_path, str(evals))["repeat1-arma"]
+    assert scored["selected"] == 2
+    assert scored["resolved"] == 0
+    assert scored["unresolved_ids"] == ["target-solved", "target-timeout"]
+    assert scored["empty_patch_ids"] == ["target-timeout"]
+    assert scored["error_ids"] == []
+    assert scored["evaluation_complete"] is True
+    assert scored["solve_rate_pct"] == 0.0
 
 
 def assert_target_cells(cells: dict[str, dict[str, object]]) -> None:
