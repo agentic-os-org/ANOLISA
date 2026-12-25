@@ -502,6 +502,19 @@ of falling back to `/`), reject Unicode control characters, and keep relative
 Tokenless helper discovery resolves home paths lazily rather than freezing
 `Path.home()` at import time.
 
+Direct OpenClaw helpers and `RunReport` also validate paths and identifiers
+before disk, subprocess, or aggregation work: `write_evidence_json` and
+`write_headroom_evidence` require valid `output_dir` paths and single-component
+`subdir` names (no `.`, `..`, path separators, or `:`); `resolve_proxy_url` and
+`RunReport` / `RunReport.from_results` reject blank, control-character,
+unavailable `~`, directory, non-directory-ancestor, or trailing-separator file
+paths; `OpenClawClient` rejects blank or Unicode `Cc` control characters in
+`profile`, `agent_id`, `session_id`, and `cli_path` and validates path-like
+`cli_path` values while keeping bare command names for `PATH` lookup; and
+`build_openclaw_prompt` validates `instance_id` and `prompts_dir` up front even
+when `use_per_case_prompt=False`. Relative `./~/...` paths stay anchored to the
+working directory and literal spaces are preserved.
+
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.
 

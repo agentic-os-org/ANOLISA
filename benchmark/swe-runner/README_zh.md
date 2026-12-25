@@ -461,6 +461,17 @@ OpenClaw profile、session 和 sandbox agent。
 
 以 `~` 开头的路径以及默认的 `~/.openclaw` 和主目录 profile 链接根路径要求可用且非空的主目录（在准备工作区前直接报错，不会静默回退到 `/`），拒绝 Unicode 控制字符，并保持相对路径 `./~/...` 以当前工作目录为基准而不展开 `~`。宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
 
+直接调用 OpenClaw 辅助接口与 `RunReport` 时，也会在磁盘写入、子进程启动或结果汇总前
+校验路径与标识符：`write_evidence_json` 和 `write_headroom_evidence` 要求合法的
+`output_dir` 路径及单层安全的 `subdir` 名称（不允许 `.`、`..`、路径分隔符或 `:`）；
+`resolve_proxy_url` 与 `RunReport` / `RunReport.from_results` 会拒绝空白、控制字符、
+主目录不可用的 `~` 路径、目录路径、非目录祖先路径以及末尾带分隔符的文件路径；
+`OpenClawClient` 会拒绝 `profile`、`agent_id`、`session_id` 与 `cli_path` 中的空白和
+Unicode `Cc` 控制字符，并校验路径形式的 `cli_path`（同时保留裸命令名用于 `PATH` 查找）；
+`build_openclaw_prompt` 即使在 `use_per_case_prompt=False` 时也会前置校验
+`instance_id` 与 `prompts_dir`。相对路径 `./~/...` 仍锚定到当前工作目录，合法路径中的
+字面空格会原样保留。
+
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续
 按当前实例补充 sandbox 配置。
 
