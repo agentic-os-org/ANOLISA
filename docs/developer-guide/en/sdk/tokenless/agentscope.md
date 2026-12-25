@@ -37,13 +37,14 @@ listed in the [SDK overview](index.md); keep both package versions identical.
 
 ### Build from source
 
-Alternatively, build and install both same-version wheels from a source checkout:
+To build both wheels from source on Linux, follow the [SDK build prerequisites](index.md#build-from-source).
+Run these commands from the ANOLISA repository root with your virtual environment active:
 
 ```bash
-make python-wheel agentscope-wheel
+make -C src/tokenless python-wheel agentscope-wheel
 python -m pip install \
-  target/wheels/anolisa_tokenless-*.whl \
-  target/wheels/anolisa_tokenless_agentscope-*.whl
+  src/tokenless/target/wheels/anolisa_tokenless-*.whl \
+  src/tokenless/target/wheels/anolisa_tokenless_agentscope-*.whl
 ```
 
 ## AgentScope 1.x
@@ -191,10 +192,10 @@ host framework's responsibility.
 
 ## Validate the integration
 
-Run the installed-wheel and supported-version matrix tests from a source checkout:
+From the ANOLISA repository root, run the installed-wheel and supported-version matrix tests:
 
 ```bash
-make test-agentscope-integration
+make -C src/tokenless test-agentscope-integration
 ```
 
 Then exercise one successful, compressible tool response in the application. Confirm that the
