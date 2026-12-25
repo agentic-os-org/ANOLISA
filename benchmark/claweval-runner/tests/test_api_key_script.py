@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -206,3 +207,113 @@ def test_main_config_expands_tilde_and_preserves_spaces(script_mod, tmp_path, mo
         rc = script_mod.main(["--config", "~/my configs/probe config.yaml"])
     assert rc == 0
     assert mock_test.call_args.args[0]["model_id"] == "m-home"
+
+
+@pytest.mark.parametrize("blank_home", ["", "   ", "\x85bad", None])
+def test_main_rejects_tilde_config_when_home_unavailable_or_blank(
+    script_mod, tmp_path, monkeypatch, capsys, blank_home
+):
+    for var in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        if blank_home is None:
+            monkeypatch.delenv(var, raising=False)
+        else:
+            monkeypatch.setenv(var, blank_home)
+    if blank_home is None:
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home"))))
+    (tmp_path / "config.yaml").write_text(
+        "model:\n  api_key: sk-cwd\n  base_url: https://cwd/v1\n  model_id: m-cwd\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    with patch.object(script_mod, "test_one") as mock_test:
+        rc = script_mod.main(["--config", "~/config.yaml"])
+    assert rc == 2 and "home directory" in capsys.readouterr().err
+    mock_test.assert_not_called()
+
+
+def test_main_preserves_literal_dot_tilde_and_edge_spaces(
+    script_mod, tmp_path, monkeypatch
+):
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    (home_dir / "config.yaml").write_text(
+        "model:\n  api_key: sk-home\n  base_url: https://home/v1\n  model_id: m-home\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    work = tmp_path / "work"
+    literal = work / "~" / "config.yaml"
+    literal.parent.mkdir(parents=True)
+    literal.write_text(
+        "model:\n  api_key: sk-lit\n  base_url: https://lit/v1\n  model_id: m-lit\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(work)
+    fake_result = {"ok": True, "error": "", "latency_ms": 1, "reply": "pong"}
+    with patch.object(script_mod, "test_one", return_value=fake_result) as mock_test:
+        rc = script_mod.main(["--config", "./~/config.yaml"])
+    assert rc == 0 and mock_test.call_args.args[0]["model_id"] == "m-lit"
+    assert script_mod._expand_path("./~/config.yaml").is_absolute()
+    assert script_mod._expand_path("  spaced.yaml  ") == Path("  spaced.yaml  ")
+
+
+@pytest.mark.parametrize("bad_cfg", ["bad\ncfg.yaml", "bad\x1bcfg.yaml", "bad\x7fcfg.yaml", "bad\x85cfg.yaml"])
+def test_main_rejects_control_chars_in_config_before_probing(script_mod, capsys, bad_cfg):
+    with patch.object(script_mod, "test_one") as mock_test:
+        rc = script_mod.main([
+            "--config", bad_cfg, "--api-key", "sk-x", "--base-url", "https://a/v1", "--model-id", "m1",
+        ])
+    assert rc == 2 and "control characters" in capsys.readouterr().err
+    mock_test.assert_not_called()
+
+
+def test_main_rejects_trailing_sep_dir_and_nondir_ancestor_before_probing(
+    script_mod, tmp_path, capsys
+):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("model:\n  api_key: sk-x\n  base_url: https://a/v1\n  model_id: m1\n", encoding="utf-8")
+    for bad_cfg, expected in ((f"{cfg}/", "directory"), (str(tmp_path), "directory"), (str(cfg / "nested.yaml"), "non-directory ancestor")):
+        with patch.object(script_mod, "test_one") as mock_test:
+            rc = script_mod.main([
+                "--config", bad_cfg, "--api-key", "sk-x", "--base-url", "https://a/v1", "--model-id", "m1",
+            ])
+        assert rc == 2 and expected in capsys.readouterr().err
+        mock_test.assert_not_called()
+
+
+def test_main_trailing_backslash_uses_platform_separators(
+    script_mod, tmp_path, monkeypatch, capsys
+):
+    yaml_body = (
+        "model:\n  api_key: sk-bs\n  base_url: https://bs/v1\n  model_id: m-bs\n"
+    )
+    if os.name == "nt":
+        posix_cfg = tmp_path / "config.json"
+        raw_backslash = f"{posix_cfg}\\"
+    else:
+        posix_cfg = tmp_path / "config.json\\"
+        raw_backslash = str(posix_cfg)
+    posix_cfg.write_text(yaml_body, encoding="utf-8")
+    win_cfg = tmp_path / "win_config.json"
+    win_cfg.write_text(yaml_body, encoding="utf-8")
+
+    monkeypatch.setattr(os, "sep", "/")
+    monkeypatch.setattr(os, "altsep", None)
+    fake_result = {"ok": True, "error": "", "latency_ms": 1, "reply": "pong"}
+    with patch.object(script_mod, "test_one", return_value=fake_result) as mock_test:
+        rc = script_mod.main(["--config", raw_backslash])
+    assert rc == 0 and mock_test.call_args.args[0]["model_id"] == "m-bs"
+
+    with patch.object(script_mod, "test_one") as mock_test:
+        rc = script_mod.main(["--config", f"{posix_cfg}/"])
+    assert rc == 2 and "directory" in capsys.readouterr().err
+    mock_test.assert_not_called()
+
+    monkeypatch.setattr(os, "sep", "\\")
+    monkeypatch.setattr(os, "altsep", "/")
+    for bad_cfg in (f"{win_cfg}/", f"{win_cfg}\\"):
+        with patch.object(script_mod, "test_one") as mock_test:
+            rc = script_mod.main(["--config", bad_cfg])
+        assert rc == 2 and "directory" in capsys.readouterr().err
+        mock_test.assert_not_called()

@@ -35,6 +35,10 @@ import re
 import sys
 from pathlib import Path
 from credential_validation import CredentialError, clean_credential
+from probe_paths import (
+    expand_config_path as _expand_config_path,
+    validate_config_target as _validate_config_target,
+)
 
 # Phrases emitted by text-only models or image-stripping proxies that refuse
 # vision inputs without echoing the exact ``NO_IMAGE`` token.
@@ -152,25 +156,6 @@ def _clean_yaml_str(field: str, value: object) -> str:
         sys.exit(1)
 
 
-def _expand_config_path(config_path: str | Path) -> Path:
-    """Validate and expand a config path without stripping valid paths with spaces."""
-    raw = os.fspath(config_path)
-    if isinstance(raw, bytes):
-        raw = os.fsdecode(raw)
-    if not raw.strip():
-        raise ValueError("--config must not be empty.")
-    if "\x00" in raw:
-        raise ValueError("--config must not contain NUL bytes.")
-    try:
-        return Path(raw).expanduser()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:] if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        return Path(raw)
-
-
 def _validate_optional_cli_value(flag: str, value: str | None) -> str | None:
     """Return trimmed *value* when explicitly passed, or exit 1 if blank."""
     if value is None:
@@ -195,13 +180,11 @@ def _load_config_yaml(config_path: str | Path) -> dict:
         sys.exit(1)
     try:
         resolved = _expand_config_path(config_path)
-    except ValueError as exc:
+        _validate_config_target(resolved, raw=config_path)
+    except (ValueError, OSError) as exc:
         print(f"[ERROR] {exc}")
         sys.exit(1)
     try:
-        if resolved.is_dir():
-            print(f"[ERROR] Config path is a directory: {resolved}")
-            sys.exit(1)
         with open(resolved, encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -241,10 +224,12 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--api-key", help="Judge API key")
     args = parser.parse_args(argv)
 
+    resolved_config: Path | None = None
     if args.config is not None:
         try:
-            _expand_config_path(args.config)
-        except ValueError as exc:
+            resolved_config = _expand_config_path(args.config)
+            _validate_config_target(resolved_config, raw=args.config)
+        except (ValueError, OSError) as exc:
             print(f"[ERROR] {exc}")
             sys.exit(1)
 
@@ -252,8 +237,8 @@ def main(argv: list[str] | None = None):
     cli_base_url = _validate_optional_cli_value("--base-url", args.base_url)
     cli_api_key = _validate_optional_cli_value("--api-key", args.api_key)
 
-    if args.config is not None:
-        cfg = _load_config_yaml(args.config)
+    if resolved_config is not None:
+        cfg = _load_config_yaml(resolved_config)
         model = cli_model if cli_model is not None else cfg["model"]
         base_url = cli_base_url if cli_base_url is not None else cfg["base_url"]
         api_key = cli_api_key if cli_api_key is not None else cfg["api_key"]
