@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync, closeSync, cpSync, fstatSync, mkdtempSync, openSync, readFileSync,
@@ -286,6 +286,94 @@ if (!isMainThread) {
       denied("ELOOP");
       publish();
       run(() => check(1));
+    });
+
+    await t.test("the socket receiver rejects invalid packets and closes every FD", async (t) => {
+      const { connectSightSessionWriterSync } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+      const socketPath = join(temp, "handoff");
+      const peerUid = process.geteuid();
+      const server = spawn("python3", ["-c", `
+import json, socket, sys, tempfile, uuid
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, tempfile.TemporaryFile() as file:
+    server.bind(sys.argv[1])
+    server.listen()
+    server.settimeout(5)
+    print("ready", flush=True)
+    for count, size in [(-1, 0), (-1, 0), (0, 1), (1, 4097), (2, 1), (3, 1), (1, 1), (1, 0)]:
+        with server.accept()[0] as peer:
+            peer.settimeout(5)
+            if count >= 0:
+                status = dict(registration_id=str(uuid.uuid4()), instance_key=str(uuid.uuid4()), carrier_abi=3)
+                packet = b"x" * size or json.dumps([3, 1024, 64, status]).encode()
+                socket.send_fds(peer, [packet], [file.fileno()] * count)
+            assert peer.recv(1024) == b""
+`, socketPath], { timeout: 10000, stdio: ["ignore", "pipe", "inherit"] });
+      const exit = once(server, "exit");
+      t.after(() => server.kill());
+      await once(server.stdout, "data", { signal: AbortSignal.timeout(5000) });
+      const reject = (code, extra = {}) => {
+        const before = readdirSync("/proc/self/fd");
+        assert.throws(() => connectSightSessionWriterSync({ socketPath, peerUid, ...extra }), { code });
+        assert.deepEqual(readdirSync("/proc/self/fd"), before);
+      };
+      reject("tid_carrier_invalid_call", { socketPath: "relative" });
+      reject("tid_carrier_invalid_call", { timeoutMs: 0 });
+      reject("tid_carrier_binding_mismatch", { peerUid: peerUid + 1 });
+      reject("tid_carrier_handoff_failed", { timeoutMs: 20 });
+      for (let i = 0; i < 5; i++) reject("tid_carrier_invalid_handoff");
+      reject(process.arch === "x64" ? "tid_carrier_invalid_map" : "tid_carrier_bpf_architecture",
+        { awInstanceId: "worker" });
+      assert.deepEqual(await exit, [0, null]);
+    });
+
+    await t.test("the receipt identifies the registration and releases a failed handoff", async (t) => {
+      const { connectSightSessionWriterSync } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+      const native = createRequire(import.meta.url)(join(root, "tid-carrier.node"));
+      const registrationId = "00000000-0000-4000-8000-000000000010";
+      const instanceKey = "00000000-0000-4000-8000-000000000020";
+      const options = { peerUid: 1, awInstanceId: "worker" };
+      const status = { registration_id: registrationId, instance_key: instanceKey, carrier_abi: 3 };
+      const close = t.mock.fn();
+      const map = t.mock.method(native, "sightV3", () => close);
+      let fail = false;
+      let packet = status;
+      const connect = t.mock.method(native, "connectSight", (_path, _uid, _ms, receive) => {
+        const ack = receive(42, Buffer.from(JSON.stringify([3, 1024, 64, packet])));
+        assert.deepEqual(map.mock.calls.at(-1).arguments, [42, false]);
+        assert.deepEqual(JSON.parse(ack), { registration_id: registrationId, carrier_abi: 3 });
+        if (fail) throw new Error("send failed");
+      });
+      const original = process.env.AW_SIGHT_CARRIER_SOCKET;
+      t.after(() => {
+        if (original === undefined) delete process.env.AW_SIGHT_CARRIER_SOCKET;
+        else process.env.AW_SIGHT_CARRIER_SOCKET = original;
+      });
+      delete process.env.AW_SIGHT_CARRIER_SOCKET;
+      const mismatch = (extra = {}) => assert.throws(
+        () => connectSightSessionWriterSync({ ...options, ...extra }), { code: "tid_carrier_binding_mismatch" });
+      mismatch({ instanceKey: registrationId });
+      assert.equal(connect.mock.calls.at(-1).arguments[0], "/run/agent-sec-core/carrier.sock");
+      process.env.AW_SIGHT_CARRIER_SOCKET = "/from-env";
+      mismatch({ registrationId: instanceKey });
+      assert.equal(connect.mock.calls.at(-1).arguments[0], "/from-env");
+      mismatch({ socketPath: "/explicit", instanceKey: "" });
+      assert.equal(connect.mock.calls.at(-1).arguments[0], "/explicit");
+      for (const key of ["registration_id", "instance_key"]) {
+        for (const value of [undefined, "bad", "00000000-0000-0000-0000-000000000000"]) {
+          packet = { ...status, [key]: value };
+          if (key === "registration_id" && process.arch !== "x64") continue;
+          mismatch();
+        }
+      }
+      packet = status;
+      assert.equal(map.mock.callCount(), 0);
+      if (process.arch !== "x64") return;
+      connectSightSessionWriterSync(options).close();
+      connectSightSessionWriterSync({ ...options, registrationId, instanceKey }).close();
+      assert.equal(close.mock.callCount(), 2);
+      fail = true;
+      assert.throws(() => connectSightSessionWriterSync(options), /send failed/);
+      assert.equal(close.mock.callCount(), 3);
     });
 
     await t.test("Sight v3 publishes the dispatch digest and restores nested calls", async (t) => {

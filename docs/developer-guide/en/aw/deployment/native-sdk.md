@@ -888,6 +888,55 @@ on Linux x86_64. The published 0.3.1 SDKs lack this writer. The host supplies
 one unique key per session lifetime to both policy submission and tool dispatch.
 Keep the original key on queued work. Use a new key when a session is recreated.
 
+#### Receive a map directly at worker startup
+
+Call the optional SDK client once in the worker that writes the table, before
+tool dispatch. For Node.js, rebuild the [native addon](../providers/sec-core.md).
+Get the listener UID (`peer_uid` or `peerUid`) from trusted deployment settings.
+Use the admitted AW instance ID (`aw_id` or `awId`) for local task checks.
+
+```python
+from aw_sdk.sight_session_writer import SightSessionWriter
+
+writer = SightSessionWriter.connect(peer_uid=peer_uid, aw_instance_id=aw_id)
+```
+
+```js
+import { connectSightSessionWriterSync } from "@anolisa/aw-sdk/tid-carrier";
+
+const writer = connectSightSessionWriterSync({ peerUid, awInstanceId: awId });
+```
+
+The client uses the first configured path in this order. Use a trusted
+environment and protect the endpoint and its parent directory against replacement.
+
+1. An explicit absolute path (the first Python argument or Node.js `socketPath`).
+2. The `AW_SIGHT_CARRIER_SOCKET` environment variable.
+3. `/run/agent-sec-core/carrier.sock`.
+
+The worker connects with `AF_UNIX/SOCK_SEQPACKET` and checks the listener UID.
+The sender must authenticate the connecting process, verify its assignment and
+check the map ID and array layout before transfer. Send one `SCM_RIGHTS` FD with
+`[3, 1024, 64, status]` in one packet of at most 4096 UTF-8 JSON bytes.
+The worker needs shared write access to the map. It can run without access to
+`/proc/self/fdinfo` or `bpf()`.
+
+The SDK requires `status.carrier_abi = 3` and nonzero UUIDs for
+`status.registration_id` and `status.instance_key`. The sender supplies both
+values from the runtime registration. If the host has an independent record,
+pass either or both expected values as `registration_id` and `instance_key`
+(Python) or `registrationId` and `instanceKey` (Node.js). A mismatch stops delivery.
+
+After a successful mapping, the SDK sends `{registration_id, carrier_abi: 3}`
+on the same connection. It closes the socket and received FD. The receive
+timeout defaults to 1000 ms and accepts 1–60000 ms.
+
+On failure, keep protected work paused. The sender must verify the receipt.
+Wait for policy and coverage confirmation before using the writer as in
+steps 3–4 below.
+
+#### Use a descriptor from a trusted launcher
+
 1. Have the trusted launcher verify the recipient, PID namespace, instance,
    map ID and array shape. Require a writable `BPF_F_MMAPABLE` array with
    a 32-bit key and 1,024 entries of 64 bytes. Transfer the close-on-exec FD

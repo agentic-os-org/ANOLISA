@@ -1,14 +1,18 @@
 """Opt-in writer for the AgentSight session carrier v3 candidate on Linux."""
 
+import array
 import ctypes
 import hashlib
+import json
 import mmap
 import os
 import platform
+import socket
 import struct
 import threading
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 from uuid import UUID
 
@@ -48,8 +52,53 @@ def _digest(text: str) -> bytes:
     return hashlib.sha256(b"agentsight/session-carrier/v3\0" + raw).digest()
 
 
+def _valid_uuid(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return False
+    return bool(parsed.int) and str(parsed) == value
+
+
+def _status(handoff: list) -> dict:
+    if (
+        not isinstance(handoff, list)
+        or len(handoff) != 4
+        or handoff[:3] != [3, SLOTS, _STRIDE]
+        or not isinstance(handoff[3], dict)
+        or handoff[3].get("carrier_abi") != 3
+    ):
+        raise AwError("tid_carrier_invalid_abi")
+    return handoff[3]
+
+
+@contextmanager
+def _receive_map(peer: socket.socket) -> Iterator[tuple[int, list]]:
+    fds = array.array("i")
+    data, control, flags, _ = peer.recvmsg(
+        4096, socket.CMSG_SPACE(fds.itemsize), socket.MSG_CMSG_CLOEXEC
+    )
+    try:
+        for level, kind, value in control:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                fds.frombytes(value)
+        if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(fds) != 1:
+            raise AwError("tid_carrier_invalid_handoff")
+        try:
+            handoff = json.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise AwError("tid_carrier_invalid_handoff") from None
+        yield fds[0], handoff
+    finally:
+        # Alignment padding can accommodate a second FD even in a one-FD buffer.
+        for fd in fds:
+            os.close(fd)
+
+
 class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
-    """Bind a launcher-verified array to one SDK instance."""
+    """Bind a verified array to one SDK instance."""
 
     def __init__(
         self,
@@ -62,22 +111,9 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
     ) -> None:
         if platform.machine() != "x86_64" or ctypes.sizeof(ctypes.c_void_p) != 8:
             raise AwError("tid_carrier_bpf_architecture")
+        status = _status(handoff)
         if (
-            not isinstance(handoff, list)
-            or len(handoff) != 4
-            or handoff[:3] != [3, SLOTS, _STRIDE]
-            or not isinstance(handoff[3], dict)
-            or handoff[3].get("carrier_abi") != 3
-        ):
-            raise AwError("tid_carrier_invalid_abi")
-        status = handoff[3]
-        try:
-            registration = UUID(registration_id)
-        except (ValueError, AttributeError, TypeError) as error:
-            raise AwError("tid_carrier_binding_mismatch") from error
-        if (
-            not registration.int
-            or str(registration) != registration_id
+            not _valid_uuid(registration_id)
             or status.get("registration_id") != registration_id
             or not isinstance(aw_instance_id, str)
             or not aw_instance_id.strip()
@@ -87,7 +123,7 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
         self._instance = aw_instance_id
         self._active: dict[threading.Thread, object] = {}
         self._lock = threading.Lock()
-        self._region = map_region(fd, _STRIDE, launcher_verified=test_file is not True)
+        self._region = map_region(fd, _STRIDE, sender_verified=test_file is not True)
         try:
             self._region.madvise(mmap.MADV_DONTFORK)
             self._base = ctypes.addressof(ctypes.c_char.from_buffer(self._region))
@@ -95,6 +131,71 @@ class SightSessionWriter(_SyncPublication[SessionKeyIdentity]):
         except BaseException:
             self._region.close()
             raise
+
+    @classmethod
+    def connect(
+        cls,
+        socket_path: str | None = None,
+        *,
+        peer_uid: int,
+        aw_instance_id: str,
+        registration_id: str | None = None,
+        instance_key: str | None = None,
+        timeout_ms: int = 1000,
+    ) -> "SightSessionWriter":
+        """Receive a sender-verified map. Optional UUIDs pin a known assignment."""
+        if socket_path is None:
+            socket_path = os.environ.get(
+                "AW_SIGHT_CARRIER_SOCKET", "/run/agent-sec-core/carrier.sock"
+            )
+        if (
+            not isinstance(socket_path, str)
+            or not socket_path.startswith("/")
+            or "\0" in socket_path
+            or type(peer_uid) is not int
+            or not 0 <= peer_uid < 2**32 - 1
+            or type(timeout_ms) is not int
+            or not 1 <= timeout_ms <= 60_000
+        ):
+            raise AwError("tid_carrier_invalid_call")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                peer.settimeout(timeout_ms / 1000)
+                peer.connect(socket_path)
+                creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                if struct.unpack("=iII", creds)[1] != peer_uid:
+                    raise AwError("tid_carrier_binding_mismatch")
+                with _receive_map(peer) as (fd, handoff):
+                    status = _status(handoff)
+                    registration = status.get("registration_id")
+                    key = status.get("instance_key")
+                    if (
+                        not _valid_uuid(key)
+                        or (instance_key is not None and key != instance_key)
+                        or (
+                            registration_id is not None
+                            and registration != registration_id
+                        )
+                    ):
+                        raise AwError("tid_carrier_binding_mismatch")
+                    writer = cls(
+                        fd,
+                        handoff,
+                        registration_id=registration,
+                        aw_instance_id=aw_instance_id,
+                    )
+                    try:
+                        ack = dict(registration_id=registration, carrier_abi=3)
+                        packet = json.dumps(ack).encode()
+                        peer.setblocking(False)
+                        if peer.send(packet) != len(packet):
+                            raise AwError("tid_carrier_handoff_failed")
+                    except BaseException:
+                        writer.close()
+                        raise
+                    return writer
+        except OSError:
+            raise AwError("tid_carrier_handoff_failed") from None
 
     def _check_process(self) -> None:
         if self._pid != os.getpid():
