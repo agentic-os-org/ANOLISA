@@ -178,6 +178,9 @@ def test_run_evaluate_preserve_dot_tilde_spaces_and_models_reject_cc(tmp_path: P
     for bad_out in ("~", f"{tmp_path / 'report.json'}{os.sep}", str(blocker / "report.json")):
         with pytest.raises(CommandUsageError, match="Invalid --output:"):
             validate_token_report_inputs(profiles_dir=str(tmp_path), arm="a", output=bad_out)
+    for bad_profiles in (str(blocker), str(blocker / "sub")):
+        with pytest.raises(CommandUsageError, match="Invalid --profiles-dir:"):
+            validate_token_report_inputs(profiles_dir=bad_profiles, arm="a", output=str(tmp_path / "report.json"))
     monkeypatch.setattr(cli_commands.os, "sep", "/")
     monkeypatch.setattr(cli_commands.os, "altsep", None)
     with pytest.raises(CommandUsageError, match="Predictions file not found"):
@@ -185,3 +188,41 @@ def test_run_evaluate_preserve_dot_tilde_spaces_and_models_reject_cc(tmp_path: P
             predictions="preds\\", subset="lite", split="test", output=str(tmp_path / "ev"),
             workers=1, timeout=60, run_id="r1", cache_level="env", namespace="swebench", verbose=False,
         )
+
+
+def test_token_report_rejects_file_profiles_dir_and_output_symlink_loops_before_scanning(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    out_file = tmp_path / "report.json"
+
+    for bad_profiles in (blocker, blocker / "profiles"):
+        with patch("swe_runner.cli.build_usage_report") as mock_build:
+            res = runner.invoke(
+                app,
+                ["token-report", "--profiles-dir", str(bad_profiles), "--arm", "a", "--output", str(out_file)],
+            )
+        assert res.exit_code == 1
+        assert "Invalid --profiles-dir:" in res.output
+        mock_build.assert_not_called()
+
+    loop_a = tmp_path / "loop_a.json"
+    loop_b = tmp_path / "loop_b.json"
+    dangling_bad_parent = tmp_path / "dangling_bad_parent.json"
+    try:
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        dangling_bad_parent.symlink_to(blocker / "report.json")
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    for bad_out in (loop_a, dangling_bad_parent):
+        with patch("swe_runner.cli.build_usage_report") as mock_build:
+            res = runner.invoke(
+                app,
+                ["token-report", "--profiles-dir", str(profiles_dir), "--arm", "a", "--output", str(bad_out)],
+            )
+        assert res.exit_code == 1
+        assert "Invalid --output:" in res.output
+        mock_build.assert_not_called()
