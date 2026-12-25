@@ -786,6 +786,60 @@ def test_grade_trace_skips_llm_judge_when_config_empty(
     assert grader_env.grade_calls[0]["judge"] is None
 
 
+def test_regrade_without_judge_preserves_judged_trace(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = grader_env.module
+    args = [str(sample_trace), "task.yaml"]
+    module.grade_trace(*args, judge_config={"model": "original"})
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+    for key in ("JUDGE_MODEL_ID", "JUDGE_BASE_URL", "JUDGE_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    argv = ["grader_runner.py", "--trace", args[0], "--task-yaml", args[1]]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(ValueError, match="--judge-model"):
+        module.main()
+    assert sample_trace.read_bytes() == saved
+    assert not grader_env.grade_calls
+
+    # Retry with a configured judge. A real lower score must replace the pass.
+    monkeypatch.setenv("JUDGE_MODEL_ID", "retry")
+    monkeypatch.setattr(module, "compute_task_score", lambda scores: 0.2)
+    monkeypatch.setattr(module, "is_pass", lambda score: score >= 0.5)
+    module.main()
+    lines = sample_trace.read_bytes().splitlines()
+    end, result = map(json.loads, lines[-2:])
+    assert end["task_score"] == result["task_score"] == 0.2
+    assert not end["passed"] and not result["passed"]
+    assert result["judge_calls"] == [{"model_id": "retry"}]
+
+
+@pytest.mark.parametrize("config", [None, {}, {"model_id": "  ", "api_key": None}])
+def test_empty_judge_config_cannot_erase_prior_calls(
+    grader_env: SimpleNamespace, sample_trace: Path, config: dict | None
+) -> None:
+    grade = grader_env.module.grade_trace
+    args = [str(sample_trace), "task.yaml"]
+    grade(*args, judge_config={"model_id": "original"})
+    saved = sample_trace.read_bytes()
+    with pytest.raises(ValueError, match="judge_config"):
+        grade(*args, judge_config=config)
+    assert sample_trace.read_bytes() == saved
+    assert len(grader_env.grade_calls) == 1
+
+
+def test_rule_only_regrade_still_works_without_judge(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    for _ in range(2):
+        grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    assert [call["judge"] for call in grader_env.grade_calls] == [None, None]
+
+
 def test_grade_trace_accepts_model_alias_in_python_api(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:

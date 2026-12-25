@@ -519,6 +519,12 @@ the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
+If the previous grade recorded judge calls, configure a judge again
+before regrading. Use `JUDGE_MODEL_ID`, `JUDGE_BASE_URL` and `JUDGE_API_KEY`
+or pass `judge_config` to the Python API. With no judge configured, the
+runner keeps the previous grade and call log and reports an error.
+First grades and regrades without prior judge calls still work as before.
+
 The grading CLI and batch runner require a terminal event. If
 `trace_end` is missing, the CLI exits with status 75 before calling the judge
 or replacing the file. The runner reports `grader_rc_75`. Retry after the
