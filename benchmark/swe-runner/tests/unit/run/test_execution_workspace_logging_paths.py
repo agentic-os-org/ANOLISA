@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -189,3 +190,38 @@ def test_execution_apis_validate_output_dir_before_cleanup_or_prepare(
     assert lifecycle._output_dir == tmp_path / "~" / "anchored-out"
     assert lifecycle._output_store.output_dir == tmp_path / "~" / "anchored-out"
     assert orchestrator.run_batch([], "./~/empty-batch-out") == []
+
+
+def test_complete_instance_run_injected_store_ignores_unused_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_home_env(monkeypatch, "   ")
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    instance = _sample_instance()
+    settings = Settings(agent=AgentConfig(name="stub"))
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=0.1)
+    store = RunOutputStore(tmp_path / "injected-store")
+    bad_dirs: tuple[Path | str, ...] = (*_INVALID_PATHS, "~/out", blocker, blocker / "nested")
+
+    with patch("swe_runner.run.workspace.patches.extract_patch", return_value="diff --git a/x b/x\n"):
+        for bad in bad_dirs:
+            cleanup = Mock()
+            prepared = PreparedAgentRun(
+                instance=instance, settings=settings, work_dir=tmp_path, prompt="p",
+                timeout=60, max_turns=1, base_revision="abc", cleanup_callbacks=[cleanup],
+            )
+            result = complete_instance_run(
+                agent_name="stub",
+                prepared=prepared,
+                agent_result=agent_result,
+                output_dir=bad,
+                output_store=store,
+            )
+            assert result.success is True
+            cleanup.assert_called_once_with()
+
+    predictions = json.loads(store.predictions_path.read_text(encoding="utf-8"))
+    assert predictions["demo__1"]["model_patch"] == "diff --git a/x b/x\n"
+    assert (store.results_dir / "demo__1.json").exists()

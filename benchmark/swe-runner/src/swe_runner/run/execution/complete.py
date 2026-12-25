@@ -25,6 +25,24 @@ from swe_runner.run.execution.finalization import finalize_instance_result
 from swe_runner.run.io.output_store import RunOutputStore
 
 
+def _resolve_output_store(
+    output_dir: Path | str,
+    output_store: RunOutputStore | None,
+) -> RunOutputStore:
+    """Select the output store for a completed run.
+
+    An injected store is used as-is; its output directory was validated when
+    the store was constructed. Otherwise ``output_dir`` is validated before
+    finalization so an invalid path cannot destroy the prepared run.
+    ``InstanceRunLifecycle`` still validates ``output_dir`` because it uses
+    that path for input manifests and logging even when a store is injected.
+    """
+    if output_store is not None:
+        return output_store
+    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
+    return RunOutputStore(resolved_output_dir)
+
+
 def complete_instance_run(
     *,
     agent_name: str,
@@ -33,9 +51,13 @@ def complete_instance_run(
     output_dir: Path | str,
     output_store: RunOutputStore | None = None,
 ) -> InstanceResult:
-    """Extract the final patch, save outputs, and clean up prepared resources."""
-    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
-    store = output_store if output_store is not None else RunOutputStore(resolved_output_dir)
+    """Extract the final patch, save outputs, and clean up prepared resources.
+
+    ``output_dir`` is validated only when ``output_store`` is omitted; an
+    injected store is used as-is and the unused path is ignored. Default-store
+    callers keep the existing validation-before-finalization behavior.
+    """
+    store = _resolve_output_store(output_dir, output_store)
     result = finalize_instance_result(agent_name=agent_name, prepared=prepared, agent_result=agent_result)
     store.save_instance_result(result)
     return result
