@@ -763,8 +763,10 @@ do not override an otherwise completed task outcome.
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
 Nonzero scores must fit the range of a Python float without rounding to zero.
-All three paths must name files. A path that ends in `/`, `/.` or `/..` is
-rejected before any file is read or written.
+All three paths must name files, expand leading `~` only when a usable home
+directory is available (keeping literal spaces and `./~/...`), and reject blank,
+control-character, directory-style, or non-directory-ancestor paths before any
+file is read or written.
 On Windows, ordinary file names ending in a space or dot are also rejected
 because Windows can redirect them to a different file. Explicit `\\?\` paths
 retain their literal names.
@@ -1015,8 +1017,8 @@ and preserves its metadata/grouping/order.
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
 | `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
 | `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
-| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
-| `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV |
+| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records, validating `--root`/`--run`/`--csv` paths (including `~`, control chars, and non-directory ancestors) before scanning or writing |
+| `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV, validating `--baseline`/`--candidate`/`--output` paths before reading or writing |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths, rejects blank/directory/malformed `--config`, and validates `--trace-dir`/`--output-dir` before scanning or writing) |
 | `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG` before task loading or gateway checks, rejecting blank, control-character, directory, non-directory-ancestor, or unavailable-home `~` paths while preserving literal spaces and `./~/...`) |
 | `scripts/check_api_key.py` | Test API key connectivity |

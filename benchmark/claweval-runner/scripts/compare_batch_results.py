@@ -28,6 +28,11 @@ from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, TextIO
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from comparison_paths import resolve_file_path, validate_parent_ancestors  # noqa: E402
+
 COLUMNS = (
     "task_id",
     "outcome_change",
@@ -86,8 +91,12 @@ def _has_error(value: object, task_id: str, field: str = "error") -> bool:
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
+        resolved = resolve_file_path(
+            path, label="batch input", reject_windows_trailing_dot_space=True
+        )
+        validate_parent_ancestors(resolved, label="batch input")
         data = json.loads(
-            path.read_text(encoding="utf-8-sig"),
+            resolved.read_text(encoding="utf-8-sig"),
             object_pairs_hook=_unique_fields,
             parse_float=Decimal,
             parse_constant=Decimal,
@@ -219,17 +228,21 @@ def _write_rows(stream: TextIO, rows: list[dict[str, str]]) -> None:
     writer.writerows(rows)
 
 
-def write_comparison(
-    output: Path, sources: tuple[Path, Path], rows: list[dict[str, str]]
-) -> None:
-    """Publish a complete UTF-8 comparison through an owned temporary file."""
+def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
+    """Validate destination path, ancestors, aliasing, and type before I/O."""
     try:
+        resolved = resolve_file_path(
+            output, label="--output", reject_windows_trailing_dot_space=True
+        )
+        validate_parent_ancestors(resolved, label="--output")
+        resolved_target = resolved.resolve()
+        validate_parent_ancestors(resolved_target, label="--output")
         aliases_source = any(
-            output.resolve() == source.resolve()
-            or (output.exists() and output.samefile(source))
+            resolved_target == source.resolve()
+            or (resolved.exists() and source.exists() and resolved.samefile(source))
             for source in sources
         )
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise BatchComparisonError(
             f"Cannot resolve output path {output}: {error}"
         ) from error
@@ -238,12 +251,20 @@ def write_comparison(
     # Replacing a FIFO would disconnect its reader and leave an ordinary
     # CSV at the pipe path. File output requires a regular destination.
     try:
-        mode = output.stat().st_mode
+        mode = resolved.stat().st_mode
     except FileNotFoundError:
         pass
     else:
         if not stat.S_ISREG(mode):
             raise BatchComparisonError(f"Output is not a regular file: {output}")
+    return resolved
+
+
+def write_comparison(
+    output: Path, sources: tuple[Path, Path], rows: list[dict[str, str]]
+) -> None:
+    """Publish a complete UTF-8 comparison through an owned temporary file."""
+    output = _preflight_output(output, sources)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -271,23 +292,12 @@ def write_comparison(
 
 
 def _file_path(value: str) -> Path:
-    # Path() drops a trailing "/" or "/.", so "report.csv/" would name the file.
-    name = os.path.basename(value)
-    if name in ("", ".", ".."):
-        raise argparse.ArgumentTypeError(
-            f"must name a file, not a directory: {value!r}"
+    try:
+        return resolve_file_path(
+            value, label="path", reject_windows_trailing_dot_space=True
         )
-    # Win32 strips these characters before opening or replacing a file.
-    # Explicit extended-length paths preserve the caller's literal name.
-    if (
-        os.name == "nt"
-        and not value.startswith("\\\\?\\")
-        and name.endswith((" ", "."))
-    ):
-        raise argparse.ArgumentTypeError(
-            f"trailing space or dot in Windows file name: {value!r}"
-        )
-    return Path(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -312,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", newline="")
     try:
+        if args.output is not None:
+            _preflight_output(args.output, (args.baseline, args.candidate))
         rows = comparison_rows(load_batch(args.baseline), load_batch(args.candidate))
         if args.output is None:
             _write_rows(sys.stdout, rows)

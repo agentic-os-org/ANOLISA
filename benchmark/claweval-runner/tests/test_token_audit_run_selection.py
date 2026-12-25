@@ -1,12 +1,18 @@
 """Exercise explicit token-audit run selection through the real CLI."""
 
 import json
+import os
 import runpy
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import comparison_paths  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/compare_session_trace_tokens.py"
 
@@ -441,3 +447,46 @@ def test_read_error_preserves_other_token_audit_rows(
     assert "healthy,trial,ok," in output.read_text(encoding="utf-8")
     assert str(unreadable) in result.err
     assert "fixture denies this read" in result.err
+
+
+@pytest.mark.parametrize("option", ["--root", "--run", "--csv"])
+@pytest.mark.parametrize("bad", ["bad\npath", "bad\x7fpath", "bad\x85path"])
+def test_control_char_paths_are_rejected(tmp_path: Path, option: str, bad: str) -> None:
+    write_pair(tmp_path, "daily")
+    res = subprocess.run([sys.executable, str(SCRIPT), "--root", str(tmp_path), option, bad],
+                         capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 2 and option in res.stderr and "=== Summary ===" not in res.stdout
+
+
+def test_tilde_and_dot_tilde_paths_with_home_validation(tmp_path: Path) -> None:
+    home, work = tmp_path / "home", tmp_path / "work"
+    write_pair(home / "traces", "daily")
+    write_pair(work / "~" / "traces", "daily")
+    env_ok = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    cmd = [sys.executable, str(SCRIPT)]
+    assert subprocess.run([*cmd, "--root", "~/traces", "--csv", "~/audit.csv"],
+                          cwd=work, env=env_ok, capture_output=True, text=True, encoding="utf-8", check=False).returncode == 0
+    assert (home / "audit.csv").is_file() and not (work / "~" / "audit.csv").exists()
+    env_bad = {k: v for k, v in os.environ.items() if k not in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE")}
+    env_bad.update({"HOME": "/bad\x85home", "USERPROFILE": "/bad\x85home"})
+    bad = subprocess.run([*cmd, "--root", "~/traces"],
+                         cwd=work, env=env_bad, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert bad.returncode == 2 and "home directory" in bad.stderr
+    lit = subprocess.run([*cmd, "--root", "./~/traces", "--csv", "./~/audit.csv"],
+                         cwd=work, env=env_bad, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert lit.returncode == 0 and (work / "~" / "audit.csv").is_file()
+
+
+def test_csv_preflight_blocks_scan_stdout_and_preserves_posix_backslash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_pair(tmp_path, "daily")
+    blocker = tmp_path / "file"
+    blocker.write_text("x", encoding="utf-8")
+    for bad_csv in (str(tmp_path), str(blocker / "out.csv"), str(tmp_path / "daily" / "trial.jsonl")):
+        res = invoke(tmp_path, "--csv", bad_csv)
+        assert res.returncode == 2 and "--csv" in res.stderr and "=== Summary ===" not in res.stdout
+    monkeypatch.setattr(comparison_paths.os, "sep", "/")
+    monkeypatch.setattr(comparison_paths.os, "altsep", None)
+    monkeypatch.setattr(comparison_paths.os.path, "basename", lambda p: p.rsplit("/", 1)[-1])
+    assert comparison_paths.resolve_file_path("report\\", label="--csv") == Path("report\\")

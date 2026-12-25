@@ -689,3 +689,41 @@ def test_csv_publish_does_not_replace_a_pipe(tmp_path: Path) -> None:
     assert pipe.is_fifo()
     assert os.path.samestat(original, pipe.stat())
     assert not list(tmp_path.glob(".batch-comparison-*"))
+
+
+@pytest.mark.parametrize("option", ["--baseline", "--candidate", "--output"])
+@pytest.mark.parametrize("bad", ["", "   ", "bad\n.csv", "bad\x7f.csv", "bad\x85.csv"])
+def test_blank_and_control_char_paths_are_rejected(tmp_path: Path, option: str, bad: str) -> None:
+    args = {"--baseline": str(tmp_path / "b.json"), "--candidate": str(tmp_path / "c.json"), "--output": str(tmp_path / "o.csv")}
+    args[option] = bad
+    res = subprocess.run([sys.executable, str(SCRIPT), *(x for kv in args.items() for x in kv)],
+                         capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 2 and option in res.stderr
+
+
+def test_tilde_home_validation_and_dot_tilde_anchoring(tmp_path: Path) -> None:
+    home, work = tmp_path / "home", tmp_path / "work"
+    for d in (home, work / "~"):
+        d.mkdir(parents=True)
+        for name in ("b.json", "c.json"):
+            (d / name).write_text("[]", encoding="utf-8")
+    env_ok = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    cmd = [sys.executable, str(SCRIPT)]
+    assert subprocess.run([*cmd, "--baseline", "~/b.json", "--candidate", "~/c.json", "-o", "~/out.csv"],
+                          cwd=work, env=env_ok, capture_output=True, text=True, encoding="utf-8", check=False).returncode == 0
+    assert (home / "out.csv").is_file() and not (work / "~" / "out.csv").exists()
+    env_blank = {k: v for k, v in os.environ.items() if k not in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE")}
+    env_blank.update({"HOME": "  ", "USERPROFILE": "  "})
+    bad = subprocess.run([*cmd, "--baseline", "~/b.json", "--candidate", "~/c.json"],
+                         cwd=work, env=env_blank, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert bad.returncode == 2 and "home directory" in bad.stderr
+    lit = subprocess.run([*cmd, "--baseline", "./~/b.json", "--candidate", "./~/c.json", "-o", "./~/out.csv"],
+                         cwd=work, env=env_blank, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert lit.returncode == 0 and (work / "~" / "out.csv").is_file()
+
+
+def test_invalid_output_preflights_before_reading_inputs(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    res = run_comparison(tmp_path / "missing_a.json", tmp_path / "missing_b.json", "-o", str(blocker / "out.csv"))
+    assert res.returncode == 1 and "non-directory ancestor" in res.stderr and "missing_a.json" not in res.stderr
