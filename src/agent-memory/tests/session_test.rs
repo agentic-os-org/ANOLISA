@@ -186,6 +186,104 @@ fn promote_missing_scratch_file_returns_not_found() {
     assert!(matches!(err, MemoryError::NotFound(_)));
 }
 
+#[test]
+fn promote_rejects_symlinked_scratch_to_outside() {
+    let (_store_tmp, _session_tmp, svc) = setup_service();
+    let session = svc.session.as_ref().expect("session ready");
+    let outside = tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "OUTSIDE_TOKEN").unwrap();
+
+    std::fs::remove_dir(session.scratch_root()).unwrap();
+    std::os::unix::fs::symlink(outside.path(), session.scratch_root()).unwrap();
+
+    let err = svc.promote("secret.txt", "leaked.md").unwrap_err();
+    assert!(
+        matches!(err, MemoryError::PathOutsideMount(_)),
+        "expected PathOutsideMount, got {err:?}"
+    );
+    assert!(matches!(
+        svc.read("leaked.md"),
+        Err(MemoryError::NotFound(_))
+    ));
+}
+
+#[test]
+fn promote_rejects_symlinked_scratch_to_session_root() {
+    let (_store_tmp, _session_tmp, svc) = setup_service();
+    let session = svc.session.as_ref().expect("session ready");
+
+    std::fs::remove_dir(session.scratch_root()).unwrap();
+    std::os::unix::fs::symlink(session.display_root(), session.scratch_root()).unwrap();
+
+    let err = svc.promote("meta.toml", "leaked_meta.md").unwrap_err();
+    assert!(
+        matches!(err, MemoryError::PathOutsideMount(_)),
+        "expected PathOutsideMount, got {err:?}"
+    );
+    assert!(matches!(
+        svc.read("leaked_meta.md"),
+        Err(MemoryError::NotFound(_))
+    ));
+}
+
+#[test]
+fn promote_rejects_symlink_inside_scratch() {
+    let (_store_tmp, _session_tmp, svc) = setup_service();
+    let session = svc.session.as_ref().expect("session ready");
+    let outside = tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "OUTSIDE_TOKEN").unwrap();
+
+    std::os::unix::fs::symlink(&secret, session.scratch_root().join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), session.scratch_root().join("dirlink")).unwrap();
+
+    let err_file = svc.promote("link.txt", "leaked_file.md").unwrap_err();
+    assert!(
+        matches!(err_file, MemoryError::PathOutsideMount(_)),
+        "expected PathOutsideMount, got {err_file:?}"
+    );
+    let err_dir = svc
+        .promote("dirlink/secret.txt", "leaked_dir.md")
+        .unwrap_err();
+    assert!(
+        matches!(err_dir, MemoryError::PathOutsideMount(_)),
+        "expected PathOutsideMount, got {err_dir:?}"
+    );
+    assert!(matches!(
+        svc.read("leaked_file.md"),
+        Err(MemoryError::NotFound(_))
+    ));
+    assert!(matches!(
+        svc.read("leaked_dir.md"),
+        Err(MemoryError::NotFound(_))
+    ));
+}
+
+#[test]
+fn start_rejects_preexisting_symlinked_scratch() {
+    let base_tmp = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let sid_dir = base_tmp.path().join("ses_fixed");
+    std::fs::create_dir_all(&sid_dir).unwrap();
+    std::os::unix::fs::symlink(outside.path(), sid_dir.join("scratch")).unwrap();
+
+    let err = match SessionLogService::start(
+        base_tmp.path(),
+        SessionId::from_string("ses_fixed").unwrap(),
+        "alice",
+        Some("test"),
+        "user-alice",
+        None,
+    ) {
+        Ok(_) => panic!("expected SessionLogService::start to reject symlinked scratch"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, MemoryError::PathOutsideMount(_)),
+        "expected PathOutsideMount, got {err:?}"
+    );
+}
+
 // ---------- mem_session_log integration ----------
 
 #[test]
