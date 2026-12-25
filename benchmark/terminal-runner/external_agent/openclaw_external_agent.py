@@ -556,7 +556,7 @@ def _turn_failed(reply: dict[str, Any] | None) -> bool:
     kind = _dict_or_empty(meta.get("error")).get("kind")
     return (
         meta.get("aborted") is True
-        or meta.get("stopReason") in ("error", "aborted")
+        or meta.get("stopReason") in ("error", "aborted", "length")
         or (isinstance(kind, str) and bool(kind.strip()))
     )
 
