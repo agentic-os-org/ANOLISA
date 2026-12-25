@@ -14,6 +14,9 @@
 
 """Unit tests for RunSession and RunReport."""
 
+from __future__ import annotations
+
+import logging
 from collections import namedtuple
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -388,3 +391,25 @@ class TestRunSession:
         ):
             RunSession(settings).execute()
         write.assert_called_once()
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+    def test_partial_metadata_interrupt_does_not_replace_batch_error(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        interrupt: type[BaseException],
+    ) -> None:
+        settings = self._make_settings(tmp_path)
+        first = _make_result("first")
+        with (
+            patch("swe_runner.run.session.check_agent_environment"),
+            patch("swe_runner.run.session.get_agent"),
+            patch("swe_runner.run.session.load_dataset", return_value=[first.instance, _make_instance("second")]),
+            patch("swe_runner.run.session.Orchestrator.run_single", side_effect=[first, RuntimeError("batch failed")]),
+            patch.object(RunOutputStore, "write_run_metadata", side_effect=interrupt("metadata interrupted")) as write,
+            caplog.at_level(logging.ERROR, logger="swe_runner.run.session"),
+            pytest.raises(RuntimeError, match="batch failed"),
+        ):
+            RunSession(settings).execute()
+        write.assert_called_once()
+        assert "SESSION_PARTIAL_METADATA_FAILED" in caplog.text

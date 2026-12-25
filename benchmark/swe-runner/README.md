@@ -250,6 +250,8 @@ It tries to include completed attempts in `run/run_metadata.json` before
 exiting so a resume can skip them without losing their trace bindings.
 Queued cases that never started do not count as attempts. A hard process
 kill or an unwritable metadata file can still leave the record incomplete.
+If that metadata write fails, the runner logs the failure without replacing
+the original batch error.
 
 ### Docker Registry
 

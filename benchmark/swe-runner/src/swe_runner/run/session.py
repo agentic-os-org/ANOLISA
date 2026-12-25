@@ -125,7 +125,7 @@ class RunSession:
             if completed:
                 try:
                     self._save_report(completed, started_at_ns, output_dir=output_dir)
-                except Exception:
+                except BaseException:
                     logger.exception("SESSION_PARTIAL_METADATA_FAILED output_dir=%s", output_dir)
             raise
 
