@@ -604,7 +604,8 @@ for diagnosis and the summaries exclude it from the affected statistics.
 For example, if the input count is negative, a valid output count still
 contributes to the output average. Combined totals and averages require both counts
 to be valid in the same execution. Missing and blank counts still default
-to zero.
+to zero. If a mean exceeds the floating-point range, analysis uses decimal
+arithmetic for that mean and keeps the same two decimal places in the CSV.
 
 Each instance has a CSV under `trace_details/`. If instance IDs map to the
 same filename, the exporter gives the unchanged ID priority and adds a
