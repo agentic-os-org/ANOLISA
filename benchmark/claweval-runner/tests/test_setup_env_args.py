@@ -152,6 +152,49 @@ class SetupEnvArgsTests(unittest.TestCase):
         spaced = str(self.root / "state " / "openclaw.json")
         self.assertEqual(setup_env.resolve_openclaw_config_path(spaced), Path(spaced))
 
+    def test_unavailable_or_blank_home_rejected_before_setup_or_check(self):
+        for home_val in ("", "   "):
+            for cli_args in ((), ("--check",), ("--config", "~/openclaw.json")):
+                with self.subTest(home=home_val, args=cli_args):
+                    res = self.run_setup(*cli_args, extra_env={"HOME": home_val, "USERPROFILE": home_val})
+                    out = res.stdout + res.stderr
+                    self.assertEqual(res.returncode, 2, out)
+                    self.assertIn("home directory is unavailable or blank", out)
+                    self.assertNotIn("Checking prerequisites", out)
+
+        res_ok = self.run_setup(
+            "--check", "--config", str(self.root / "explicit-openclaw.json"),
+            extra_env={"HOME": "", "USERPROFILE": ""},
+        )
+        self.assertIn("Checking prerequisites", res_ok.stdout + res_ok.stderr)
+
+    def test_literal_dot_tilde_and_spaced_env_and_directory_config(self):
+        setup_env = _load_setup_env("setup_env_dot_tilde")
+        work_dir = self.root / "work"
+        work_dir.mkdir()
+        old_cwd, old_env = os.getcwd(), os.environ.copy()
+        try:
+            os.chdir(work_dir)
+            os.environ.update({"HOME": str(self.home), "USERPROFILE": str(self.home)})
+            resolved = setup_env.resolve_openclaw_config_path("./~/openclaw.json")
+            self.assertEqual(resolved.resolve(), (work_dir / "~" / "openclaw.json").resolve())
+            self.assertEqual(setup_env.resolve_openclaw_config_path(resolved), resolved)
+            self.assertEqual(setup_env._gateway_env(resolved)["OPENCLAW_CONFIG"], str(resolved))
+            spaced_env = f" {self.root / 'env dir' / 'openclaw.json'} "
+            os.environ["OPENCLAW_CONFIG"] = spaced_env
+            self.assertEqual(setup_env.resolve_openclaw_config_path(), Path(spaced_env))
+        finally:
+            os.chdir(old_cwd)
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        cfg_dir = self.root / "not-a-file"
+        cfg_dir.mkdir()
+        res = self.run_setup("--config", str(cfg_dir))
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("directory", res.stdout + res.stderr)
+        self.assertNotIn("Checking prerequisites", res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,36 +65,50 @@ import subprocess
 import time
 from pathlib import Path
 
-def _safe_home() -> Path:
+def _has_available_home() -> bool:
+    """Return True when a non-blank, NUL-free home directory is resolvable."""
+    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+        if key in os.environ:
+            if not os.environ[key].strip():
+                return False
+            break
     try:
-        return Path.home()
+        home_str = str(Path.home())
     except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        return Path(home_env) if home_env else Path.cwd()
+        return False
+    return bool(home_str.strip()) and "\x00" not in home_str
 
 
-def _expand_path(path: str | Path) -> Path:
-    raw = os.fspath(path)
-    try:
-        return Path(raw).expanduser()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:] if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        return Path(raw)
+def _expand_path(path: str | Path, *, label: str = "--config") -> Path:
+    raw = os.fsdecode(os.fspath(path))
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
+    if "\x00" in raw:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    if raw.startswith("~"):
+        if (raw == "~" or raw.startswith(("~/", "~\\"))) and not _has_available_home():
+            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+        try:
+            return Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
+    resolved = Path(raw)
+    if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
+        return Path.cwd() / resolved
+    return resolved
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
-_DEFAULT_OPENCLAW_CONFIG = _safe_home() / ".openclaw" / "openclaw.json"
+_DEFAULT_OPENCLAW_CONFIG = (Path.home() / ".openclaw" / "openclaw.json") if _has_available_home() else None
 
 
-def _initial_openclaw_config() -> Path:
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return _expand_path(env_config)
-    return _DEFAULT_OPENCLAW_CONFIG
+def _initial_openclaw_config() -> Path | None:
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    try:
+        return _expand_path(raw_env, label="OPENCLAW_CONFIG") if raw_env and raw_env.strip() else _DEFAULT_OPENCLAW_CONFIG
+    except ValueError:
+        return None
 
 
 _INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
@@ -124,13 +138,17 @@ def _nonblank_config_arg(value: str) -> str:
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
     if config_path is not None:
-        return _expand_path(_validate_explicit_config_path(config_path))
+        return _expand_path(_validate_explicit_config_path(config_path), label="--config")
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return _expand_path(OPENCLAW_CONFIG)
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return _expand_path(env_config)
-    return _safe_home() / ".openclaw" / "openclaw.json"
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None and raw_env.strip():
+        return _expand_path(raw_env, label="OPENCLAW_CONFIG")
+    if not _has_available_home():
+        raise ValueError("Cannot resolve default openclaw config path: home directory is unavailable or blank")
+    return Path.home() / ".openclaw" / "openclaw.json"
 
 
 def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
@@ -343,8 +361,8 @@ def ensure_uv():
         sys.exit(1)
 
     # The installer places the binary in ~/.local/bin (or ~/.cargo/bin on some systems)
-    home_dir = _safe_home()
-    for candidate in [home_dir / ".local" / "bin", home_dir / ".cargo" / "bin"]:
+    home_dir = Path.home() if _has_available_home() else None
+    for candidate in ([home_dir / ".local" / "bin", home_dir / ".cargo" / "bin"] if home_dir else []):
         if (candidate / "uv").exists():
             os.environ["PATH"] = str(candidate) + os.pathsep + os.environ.get("PATH", "")
             break
@@ -586,6 +604,9 @@ def setup_openclaw_config(config_path: str | Path | None = None):
     if not resolved_config.exists():
         log(f"ERROR: openclaw config not found at {resolved_config}")
         log("  Run 'openclaw' once to initialize, then re-run this script.")
+        sys.exit(1)
+    if resolved_config.is_dir():
+        log(f"ERROR: openclaw config path is a directory: {resolved_config}")
         sys.exit(1)
 
     # Pre-config health check: gateway must be startable with current config
@@ -1245,7 +1266,11 @@ def run_check_mode(config_path: str | Path | None = None):
     import importlib
     import socket
 
-    resolved_config = resolve_openclaw_config_path(config_path)
+    try:
+        resolved_config = resolve_openclaw_config_path(config_path)
+    except ValueError as exc:
+        print(f"[setup] ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
     config_suffix = (
         f" --config {shlex.quote(str(resolved_config))}"
         if config_path is not None
@@ -1585,6 +1610,14 @@ def run_check_mode(config_path: str | Path | None = None):
 
 
 def main(config_path: str | Path | None = None):
+    try:
+        config_path = resolve_openclaw_config_path(config_path)
+        if config_path.is_dir():
+            raise ValueError(f"openclaw config path is a directory: {config_path}")
+    except ValueError as exc:
+        print(f"[setup] ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
     print("=" * 60)
     print("  claw-eval + ce-runner Environment Setup")
     print("=" * 60)
