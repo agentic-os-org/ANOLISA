@@ -34,6 +34,7 @@ from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
 from .sandbox_helpers import resolve_sandbox_image
 from .snapshot_images import sandbox_reference_paths
+from .worker_paths import has_control_chars, validate_dir_path, validate_file_path
 
 if TYPE_CHECKING:
     from claw_eval.models.task import TaskDefinition
@@ -283,7 +284,7 @@ def _read_local_grader_file(task_root: Path, rel_path: object) -> bytes | None:
     if (
         not rel_path
         or not rel_path.strip()
-        or "\x00" in rel_path
+        or has_control_chars(rel_path)
         or rel_path.endswith(("/", "\\"))
     ):
         raise ValueError(f"Invalid local_grader_files path: {rel_path!r}")
@@ -357,18 +358,8 @@ def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> No
     if not raw_files:
         return
 
-    if not isinstance(task_dir, (str, os.PathLike)):
-        raise ValueError(
-            f"Invalid task directory for local_grader_files: {task_dir!r}"
-        )
-    raw_task_dir = os.fsdecode(os.fspath(task_dir))
-    if not raw_task_dir or not raw_task_dir.strip() or "\x00" in raw_task_dir:
-        raise ValueError(
-            f"Invalid task directory for local_grader_files: {task_dir!r}"
-        )
-
     try:
-        task_root = Path(raw_task_dir).resolve(strict=False)
+        task_root = validate_dir_path(task_dir, label="task_dir").resolve(strict=False)
     except (OSError, RuntimeError) as exc:
         raise ValueError(
             f"Invalid task directory for local_grader_files: {exc}"
@@ -387,10 +378,11 @@ def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> No
 
 def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
     """Save env_snapshot to JSON file alongside the trace. Returns the JSON path."""
+    resolved_trace = validate_file_path(trace_path, label="trace_path")
     if not snapshot:
         return ""
 
-    snapshot_dir = Path(trace_path).parent / f"{Path(trace_path).stem}_snapshot"
+    snapshot_dir = resolved_trace.parent / f"{resolved_trace.stem}_snapshot"
     snapshot_dir.mkdir(parents=True, exist_ok=True)
 
     # Save the full snapshot as JSON for grader
@@ -478,6 +470,11 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          *, on_unarchived_session: Callable[[str], None] | None = None) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
     resolved_image = resolve_sandbox_image(sandbox_image)
+    task_yaml = str(validate_file_path(task_yaml, label="task_yaml", must_exist=True))
+    task_dir = str(validate_dir_path(task_dir, label="task_dir", must_exist=True))
+    trace_dir = str(validate_dir_path(trace_dir, label="trace_dir"))
+    if config_path is not None:
+        config_path = str(validate_file_path(config_path, label="config_path"))
     from .infra import (_resolve_config_path, cleanup_mock_services,
                         configure_tools, kill_mcp_bridges, reset_services,
                         restart_gateway, start_mock_services)

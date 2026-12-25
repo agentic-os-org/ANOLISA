@@ -1,0 +1,78 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Regression tests for ce_runner.worker_paths and ToolInjector path validation."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from ce_runner import tool_injector, worker_paths  # noqa: E402
+
+
+def _clear_home(mp: pytest.MonkeyPatch) -> None:
+    for key in ("HOME", "USERPROFILE", "HOMEPATH", "HOMEDRIVE"):
+        mp.setenv(key, "   ")
+
+
+def test_worker_paths_and_tool_injector_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, existing_dir = tmp_path / "home", tmp_path / "dir_target"
+    home.mkdir()
+    existing_dir.mkdir()
+    blocker = tmp_path / "blocker.txt"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+
+    assert worker_paths.validate_file_path("~/openclaw.json", label="cfg") == home / "openclaw.json"
+    assert worker_paths.validate_file_path("./~/openclaw.json", label="cfg") == tmp_path / "~" / "openclaw.json"
+    spaced = tmp_path / " spaced dir " / " openclaw.json "
+    assert worker_paths.validate_file_path(str(spaced), label="cfg") == spaced
+    if os.name == "posix":
+        assert worker_paths.validate_file_path(str(tmp_path / "cfg\\"), label="cfg") == tmp_path / "cfg\\"
+
+    monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
+    for bad in ("", "   ", "bad\x00.json", "bad\n.json", "bad\x85.json", "~", existing_dir, f"{tmp_path / 'oc.json'}{os.sep}", blocker / "sub" / "oc.json"):
+        with pytest.raises(ValueError):
+            tool_injector.ToolInjector(bad)
+        with pytest.raises(ValueError):
+            tool_injector.resolve_openclaw_state_dir(bad)
+
+    monkeypatch.setenv("OPENCLAW_CONFIG", str(tmp_path / " env spaced " / "openclaw.json"))
+    assert tool_injector.resolve_openclaw_state_dir() == tmp_path / " env spaced "
+    monkeypatch.setenv("OPENCLAW_CONFIG", " \x85 ")
+    with pytest.raises(ValueError, match="control characters"):
+        tool_injector.ToolInjector()
+    monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
+
+    cfg, valid_task = tmp_path / "openclaw.json", tmp_path / "task.yaml"
+    cfg.write_text("{}", encoding="utf-8")
+    valid_task.write_text("task_id: T001\n", encoding="utf-8")
+    init_calls: list[str] = []
+    monkeypatch.setattr(tool_injector, "init_config_defaults", lambda *_a: init_calls.append("init"))
+    with pytest.raises(ValueError, match="must not be empty"):
+        tool_injector.ToolInjector(cfg).setup_parallel_workers([str(valid_task), ""], parallel=1)
+    assert init_calls == []
+
+    assert tool_injector._resolve_retained_path(None) is None and tool_injector._resolve_retained_path("") is None
+    retained = tool_injector._resolve_retained_path("./~/session.jsonl")
+    assert retained is not None and retained.resolved == (tmp_path / "~" / "session.jsonl").resolve()
+    _clear_home(monkeypatch)
+    for fn in (lambda: worker_paths.validate_file_path("~/oc.json", label="cfg"), tool_injector.resolve_openclaw_state_dir, lambda: tool_injector._resolve_retained_path("~/s.jsonl"), lambda: tool_injector._resolve_retained_path("bad\x85s.jsonl")):
+        with pytest.raises(ValueError):
+            fn()
+    assert tool_injector.ToolInjector(tmp_path / "explicit.json").config_path == str(tmp_path / "explicit.json")
