@@ -57,17 +57,19 @@ DEST="/backups/dotfiles"
 mkdir -p "$DEST"
 
 # --ignore-failed-read 会忽略不存在的文件
+# -C "$HOME" 让归档只含相对路径，换用户名或换机器也能直接恢复
 tar -czf "${DEST}/dotfiles_${TIMESTAMP}.tar.gz" \
     --ignore-failed-read \
-    ~/.bashrc \
-    ~/.bash_profile \
-    ~/.profile \
-    ~/.vimrc \
-    ~/.vim/ \
-    ~/.tmux.conf \
-    ~/.gitconfig \
-    ~/.ssh/config \
-    ~/.config/htop/ \
+    -C "$HOME" \
+    .bashrc \
+    .bash_profile \
+    .profile \
+    .vimrc \
+    .vim/ \
+    .tmux.conf \
+    .gitconfig \
+    .ssh/config \
+    .config/htop/ \
     2>/dev/null
 
 echo "dotfiles 备份完成：${DEST}/dotfiles_${TIMESTAMP}.tar.gz"
@@ -81,13 +83,9 @@ mkdir -p "$DEST"
 
 BACKUP_DIR="${DEST}/ssh_$(date +%Y%m%d_%H%M%S)"
 
-# 复制整个 .ssh 目录，保留权限
+# 复制整个 .ssh 目录，-p 保留各文件和子目录的权限
 cp -rp ~/.ssh "$BACKUP_DIR"
-
-# SSH 要求严格的文件权限，确保备份也保持正确
 chmod 700 "$BACKUP_DIR"
-chmod 600 "$BACKUP_DIR"/* 2>/dev/null
-chmod 644 "$BACKUP_DIR"/*.pub 2>/dev/null
 
 echo "SSH 密钥已备份到 $BACKUP_DIR"
 ```
@@ -103,14 +101,21 @@ DATESTAMP=$(date +%Y%m%d)
 # 导出公钥
 gpg --export --armor > "${DEST}/gpg_public_${DATESTAMP}.asc"
 
-# 导出私钥到临时文件
-gpg --export-secret-keys --armor > "${DEST}/gpg_private_${DATESTAMP}.asc"
+# 导出私钥到仅当前用户可读的临时文件
+PRIVATE_KEY="${DEST}/gpg_private_${DATESTAMP}.asc"
+install -m 600 /dev/null "$PRIVATE_KEY"
+gpg --export-secret-keys --armor > "$PRIVATE_KEY"
 
-# 立即对私钥文件加密，然后删除明文版本
-gpg --symmetric --cipher-algo AES256 "${DEST}/gpg_private_${DATESTAMP}.asc"
-rm "${DEST}/gpg_private_${DATESTAMP}.asc"
-
-echo "GPG 密钥已导出，私钥已加密保存"
+# 加密成功后才删除明文；取消输入口令也算失败
+if [ ! -s "$PRIVATE_KEY" ]; then
+    rm -f "$PRIVATE_KEY"
+    echo "[FAIL] 没有导出任何私钥" >&2
+elif gpg --symmetric --cipher-algo AES256 "$PRIVATE_KEY"; then
+    rm -f "$PRIVATE_KEY"
+    echo "GPG 密钥已导出，私钥已加密保存"
+else
+    echo "[FAIL] 私钥加密失败，明文保留在 $PRIVATE_KEY，请重新加密后再删除" >&2
+fi
 ```
 
 ### 方法五：rsync 同步到远程服务器
@@ -169,25 +174,38 @@ tar -tzf "$BACKUP" | head -30
 tar -xzf "$BACKUP" -C /
 
 # 或恢复到临时目录供选择性恢复
+mkdir -p /tmp/restore_preview
 tar -xzf "$BACKUP" -C /tmp/restore_preview/
 ```
 
 ### 从 dotfiles 备份恢复
 
 ```bash
-tar -xzf /backups/dotfiles/dotfiles_20240315.tar.gz -C ~
+BACKUP="/backups/dotfiles/dotfiles_20240315_143022.tar.gz"
+
+# 恢复前预览内容，确认路径形式（会覆盖同名文件）
+tar -tzf "$BACKUP"
+
+# 路径为 .bashrc 等相对家目录的形式
+tar -xzf "$BACKUP" -C ~
 
 # 重新加载 Shell 配置
 source ~/.bashrc
-echo "配置已重新加载"
 ```
+
+> 旧归档的路径以 `home/用户名/` 或 `root/` 开头，应改用 `tar -xzf "$BACKUP" -C /`，恢复到原用户的家目录。解压到 `~` 只会得到 `~/home/用户名/`，原配置不变。
 
 ### SSH 密钥恢复
 
 ```bash
-BACKUP_DIR="/backups/ssh/ssh_20240315"
+BACKUP_DIR="/backups/ssh/ssh_20240315_143022"
 
-cp -rp "$BACKUP_DIR" ~/.ssh
+# 先保留当前的 .ssh，便于回退
+[ ! -d ~/.ssh ] || cp -rp ~/.ssh ~/.ssh.bak_$(date +%Y%m%d_%H%M%S)
+
+# 末尾的 /. 表示复制目录内容；否则 ~/.ssh 已存在时，备份会变成它的子目录
+mkdir -p ~/.ssh
+cp -rpf "$BACKUP_DIR"/. ~/.ssh/
 
 # SSH 对权限要求严格，必须设置正确否则会拒绝使用密钥
 chmod 700 ~/.ssh
