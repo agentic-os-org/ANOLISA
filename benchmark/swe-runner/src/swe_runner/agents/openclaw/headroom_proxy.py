@@ -39,6 +39,7 @@ import urllib.request
 from pathlib import Path
 
 from swe_runner.agents.openclaw.evidence_probes import safe_is_file
+from swe_runner.common.path_validation import resolve_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -150,16 +151,17 @@ def _canonicalize_proxy_url(raw_url: object) -> str | None:
     return f"{scheme}://{canonical_host}:{effective_port}{path}"
 
 
-def resolve_proxy_url(config_path: Path) -> str | None:
+def resolve_proxy_url(config_path: Path | str) -> str | None:
     """Return the Headroom proxy URL declared in a per-instance OpenClaw config.
 
     Read from the plugin entry rather than from a runner flag so the probe can
     never disagree with the proxy the arm was actually pointed at.
     """
-    if not safe_is_file(config_path):
+    resolved_config_path = resolve_file_path(config_path, label="config_path")
+    if not safe_is_file(resolved_config_path):
         return None
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        config = json.loads(resolved_config_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(config, dict):

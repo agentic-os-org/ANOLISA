@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 
 from swe_runner.common.models import SWEInstance
-from swe_runner.run.prompting.prompt_resources import load_custom_prompt
+from swe_runner.run.prompting.prompt_resources import load_custom_prompt, validate_prompt_resources
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +63,15 @@ def build_openclaw_prompt(
     instance: SWEInstance,
     *,
     use_per_case_prompt: bool = False,
-    prompts_dir: Path | None = None,
+    prompts_dir: Path | str | None = None,
 ) -> str:
     """Build the OpenClaw user prompt for one SWE-bench instance."""
+    validate_prompt_resources(
+        instance.instance_id,
+        use_skill=False,
+        use_per_case_prompt=use_per_case_prompt,
+        prompts_dir=prompts_dir,
+    )
     prompt = f"""Solve the following issue.
 
 <pr_description>
