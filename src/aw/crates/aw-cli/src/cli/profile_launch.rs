@@ -14,13 +14,15 @@ use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
     fs::OpenOptions,
-    io::{Read, Write},
+    io::Write,
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
+
+mod helper;
 
 const BOOTSTRAP: &str = "AW_PROFILE_BOOTSTRAP";
 const PRELOAD: &str = r#"--import="@anolisa/aw-sdk/profile-preload""#;
@@ -66,19 +68,31 @@ fn service_paths(candidate: &PolicyCandidate) -> Result<ServicePaths> {
     )?)
 }
 
-fn start_or_reuse(configuration: &Path, bytes: &[u8]) -> Result<EnsuredService> {
-    super::connection::launch(
-        configuration,
-        bytes,
-        &std::env::current_exe()?,
-        false,
-        Instant::now() + Duration::from_secs(30),
-    )
+const SERVICE_READY: &str = "ready\n";
+const SERVICE_REJECTED: &str = "rejected: ";
+
+#[derive(Debug)]
+pub(super) struct CleanupUnconfirmed(pub(super) String);
+
+impl std::fmt::Display for CleanupUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-const SERVICE_READY: &str = "ready\n";
+impl std::error::Error for CleanupUnconfirmed {}
 
-pub(crate) fn ensure_service(config: &Path, snapshot: &Path, revision: &str) -> Result<Exit> {
+pub(crate) fn ensure_service(
+    executable: &Path,
+    config: &Path,
+    snapshot: &Path,
+    revision: &str,
+    deadline_ns: u64,
+) -> Result<Exit> {
+    // Leave the helper time to terminate and reap its unready child, then reply.
+    let deadline = aw_service::deadline::decode(deadline_ns)?
+        - launch_service::TERMINATION_GRACE
+        - Duration::from_secs(1);
     let bytes = super::read_file(snapshot, aw_config::MAX_DOCUMENT_BYTES)?;
     if launch_service::config_revision(&bytes) != revision {
         return Err("profile configuration changed before service startup".into());
@@ -88,7 +102,15 @@ pub(crate) fn ensure_service(config: &Path, snapshot: &Path, revision: &str) -> 
     if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
         return Err(std::io::Error::last_os_error().into());
     }
-    start_or_reuse(config, &bytes)?;
+    if let Err(error) = super::connection::launch(config, &bytes, executable, false, deadline) {
+        // Only a completed service rejection confirms that no new child was
+        // left behind. I/O errors can also come from cleanup or record.save.
+        if matches!(error.downcast_ref(), Some(aw_service::Error::Rejected(_))) {
+            writeln!(std::io::stdout(), "{SERVICE_REJECTED}{error}")?;
+            return Ok(Exit::Code(1));
+        }
+        return Err(error);
+    }
     std::io::stdout().write_all(SERVICE_READY.as_bytes())?;
     Ok(Exit::Code(0))
 }
@@ -98,29 +120,22 @@ fn start_service_helper(
     config: &Path,
     snapshot: &Path,
     revision: &str,
+    deadline: Instant,
 ) -> Result<()> {
     // Keep the caller's SIGCHLD disposition for its existing children. If the
     // kernel auto-reaps the helper, only its explicit reply confirms startup.
     let (reader, writer) = std::io::pipe()?;
-    let mut helper = Command::new(executable)
+    let helper = Command::new(executable)
         .args(["instance", "ensure-service"])
         .arg(config)
         .arg(snapshot)
         .arg(revision)
+        .arg(aw_service::deadline::encode(deadline)?.to_string())
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .spawn()?;
-    let reply = std::io::read_to_string(reader.take(64 * 1024));
-    let status = helper.wait();
-    let reply = reply?;
-    let failure = match status {
-        Ok(status) if !status.success() => status.to_string(),
-        Err(error) if error.raw_os_error() != Some(libc::ECHILD) => return Err(error.into()),
-        _ if reply == SERVICE_READY => return Ok(()),
-        _ => "did not confirm startup".into(),
-    };
-    Err(format!("service helper {failure}: {}", reply.trim()).into())
+    helper::confirm(helper, reader, deadline)
 }
 
 fn current_process_is_reaper() -> Result<bool> {
@@ -226,7 +241,13 @@ pub(super) enum Startup<'a> {
 
 impl Deployment {
     fn service(&self, configuration: &Path, bytes: &[u8]) -> Result<EnsuredService> {
-        let service = start_or_reuse(configuration, bytes)?;
+        let service = super::connection::launch(
+            configuration,
+            bytes,
+            &std::env::current_exe()?,
+            false,
+            Instant::now() + Duration::from_secs(30),
+        )?;
         if service.paths.semantic_socket() != Path::new(self.descriptor.endpoint()) {
             return Err("selected service differs from the profile endpoint".into());
         }
@@ -271,8 +292,26 @@ impl Deployment {
         )? {
             pid
         } else {
-            start_service_helper(executable, config, snapshot, &paths.config_revision)?;
-            probe()?
+            let deadline = Instant::now() + Duration::from_secs(30);
+            match start_service_helper(
+                executable,
+                config,
+                snapshot,
+                &paths.config_revision,
+                deadline,
+            ) {
+                Ok(()) => probe()?,
+                Err(error) if error.is::<CleanupUnconfirmed>() && Instant::now() < deadline => {
+                    // The service may have detached before the helper lost its
+                    // reply. Apply the same identity and record checks as reuse.
+                    let until = deadline.min(Instant::now() + Duration::from_secs(5));
+                    match super::connection::reuse_service(config, bytes, &paths, until) {
+                        Ok(Some(pid)) if check_service_ancestry(pid).is_ok() => return Ok(()),
+                        _ => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         };
         check_service_ancestry(pid)
     }
@@ -522,3 +561,6 @@ pub(super) fn guidance(runtime: Runtime, files: Vec<PathBuf>) -> Result<Value> {
         .collect::<Result<BTreeMap<_, _>>>()?;
     Ok(json!({"environment":environment, "files":files}))
 }
+
+#[cfg(test)]
+mod tests;

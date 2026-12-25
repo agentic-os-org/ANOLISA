@@ -186,7 +186,9 @@ fn terminate_service(state: &Path) -> io::Result<()> {
             continue;
         };
         let args: Vec<_> = command.split(|byte| *byte == 0).collect();
-        let [_, b"service", b"serve", b"--config", _, b"--state-dir", dir, b""] = args.as_slice()
+        // Only the on-demand service belongs to this fixture.
+        let [_, b"service", b"serve", b"--config", _, b"--state-dir", dir, b"--detach-on-ready", b""] =
+            args.as_slice()
         else {
             continue;
         };
