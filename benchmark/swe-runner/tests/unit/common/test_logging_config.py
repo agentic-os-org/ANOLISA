@@ -16,6 +16,8 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from swe_runner.common.logging_config import setup_logging
 
 
@@ -56,3 +58,32 @@ def test_reconfigure_closes_only_the_runners_log(tmp_path: Path) -> None:
             external.close()
             for handler in root.handlers:
                 handler.close()
+
+
+@pytest.mark.parametrize(
+    "close_error",
+    [OSError("disk full"), ValueError("stream is closed")],
+    ids=["oserror", "valueerror"],
+)
+def test_reconfigure_keeps_new_handler_and_detaches_external_when_close_fails(
+    tmp_path: Path, close_error: Exception
+) -> None:
+    root = logging.Logger("isolated")
+    with patch("swe_runner.common.logging_config.logging.getLogger", return_value=root):
+        setup_logging(tmp_path / "first")
+        previous = root.handlers[0]
+        external = logging.FileHandler(tmp_path / "host.log")
+        root.addHandler(external)
+        try:
+            with patch.object(previous, "flush", side_effect=close_error):
+                setup_logging(tmp_path / "second")
+            root.info("second run")
+            assert len(root.handlers) == 1
+            assert root.handlers[0] is not previous
+            assert external.stream is not None
+            assert "second run" in (tmp_path / "second" / "swe-runner.log").read_text()
+        finally:
+            external.close()
+            for handler in root.handlers:
+                handler.close()
+            previous.close()

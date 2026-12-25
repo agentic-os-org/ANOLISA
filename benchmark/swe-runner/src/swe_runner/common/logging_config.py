@@ -14,6 +14,7 @@
 
 """Logging configuration for swe-runner."""
 
+import contextlib
 import logging
 from pathlib import Path
 
@@ -46,6 +47,7 @@ def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = 
     for handler in root.handlers[:]:
         root.removeHandler(handler)
         if isinstance(handler, _RunFileHandler):
-            handler.close()
+            with contextlib.suppress(OSError, ValueError):
+                handler.close()
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     root.addHandler(file_handler)
