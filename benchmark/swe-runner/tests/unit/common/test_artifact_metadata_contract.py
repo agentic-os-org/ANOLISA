@@ -15,6 +15,7 @@
 """Compatibility contract for generic and adapter-specific artifact metadata."""
 
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -63,6 +64,25 @@ def test_updates_preserve_concrete_type_and_ignore_none(model: ArtifactType, kno
     assert unchanged is not original and updated is not original
     assert original.to_metadata() == unchanged.to_metadata() == {"custom": "keep", known: "original"}
     assert updated.to_metadata() == {"custom": "keep", known: "updated"}
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_updates_ignore_non_strings_before_serialization(model: ArtifactType, known: str) -> None:
+    original = model.from_metadata({known: "current", "plugin": "keep"})
+    invalid: dict[str, Any] = {known: 123, "plugin": {"bad": "value"}, "added": False}
+    updated = original.with_updates(**invalid)
+    restored = model.model_validate_json(updated.model_dump_json())
+    assert restored.to_metadata() == updated.to_metadata() == original.to_metadata()
+    assert getattr(updated, known) == "current"
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_clearing_known_field_drops_stale_overflow(model: ArtifactType, known: str) -> None:
+    original = model(**{known: "current"}, extra_metadata={known: "old", "plugin": "keep"})
+    cleared = original.with_updates(**{known: ""})
+    assert cleared.to_metadata() == {"plugin": "keep"}
+    assert cleared.extra_metadata == {"plugin": "keep"}
+    assert original.extra_metadata == {known: "old", "plugin": "keep"}
 
 
 @pytest.mark.parametrize(("model", "known"), MODEL_CASES)
