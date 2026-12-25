@@ -303,6 +303,12 @@ Behavior:
 - `openclaw` merges the skill text into each instance workspace `AGENTS.md`.
 - `cosh` adds a prompt instruction to use that skill.
 - If the file does not exist, runner skips skill injection and continues.
+- Direct prompt/skill loaders and `CoshAdapter` validate `skills_dir`,
+  `prompts_dir`, `cosh_path`, and `instance_id` before starting Docker
+  containers: blank or control-character values (including Unicode `Cc`),
+  non-directory resource roots/ancestors, unavailable `~` home prefixes, and
+  symlinks escaping `skills_dir` or `prompts_dir` are rejected, while `./~/...`
+  stays anchored under the working directory and literal spaces are preserved.
 
 #### Per-case Prompt
 

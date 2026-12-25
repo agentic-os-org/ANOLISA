@@ -236,3 +236,58 @@ def test_cosh_adapter_nonzero_exit_error_persists_in_result_summary(tmp_path: Pa
 def test_cosh_adapter_registered() -> None:
     agent_instance = get_agent("cosh")
     assert isinstance(agent_instance, CoshAdapter)
+
+
+# -- Path and pre-Docker resource validation --
+
+
+def test_cosh_adapter_path_validation_and_pre_docker_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for bad_path in ("", "   ", "cosh\x00", "cosh\n", "cosh\x7f", "cosh\x85"):
+        with pytest.raises(ValueError, match="cosh_path"):
+            CoshAdapter(cosh_path=bad_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    assert CoshAdapter(cosh_path="~/bin/cosh")._cosh_path == str(home / "bin" / "cosh")
+    assert CoshAdapter(cosh_path="./~/bin/cosh")._cosh_path == str(tmp_path / "~" / "bin" / "cosh")
+    assert CoshAdapter(cosh_path="./cosh")._cosh_path == "./cosh"
+    assert CoshAdapter(cosh_path=" my cosh ")._cosh_path == " my cosh "
+    for key in ("HOME", "USERPROFILE", "HOMEPATH"):
+        monkeypatch.setenv(key, "   ")
+    with pytest.raises(ValueError, match="home directory"):
+        CoshAdapter(cosh_path="~/bin/cosh")
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("file", encoding="utf-8")
+    inst = make_prepared().instance
+    for bad_inst, bad_cfg in (
+        (inst.model_copy(update={"instance_id": "../escape"}), AgentConfig(name="cosh", per_case_prompt=True)),
+        (inst.model_copy(update={"instance_id": "bad\x85id"}), AgentConfig(name="cosh", per_case_prompt=True)),
+        (inst, AgentConfig(name="cosh", use_skill=True, skills_dir=blocker)),
+        (inst, AgentConfig(name="cosh", per_case_prompt=True, prompts_dir=blocker / "sub")),
+    ):
+        with patch("swe_runner.agents.cosh.adapter.DockerManager") as mock_dm:
+            with pytest.raises(ValueError):
+                CoshAdapter().prepare(bad_inst, Settings(agent=bad_cfg))
+            mock_dm.assert_not_called()
+
+
+def test_cosh_adapter_prepare_validates_instance_id_with_default_guidance_flags() -> None:
+    inst = make_prepared().instance
+    settings = Settings(agent=AgentConfig(name="cosh"))
+    assert settings.agent.use_skill is False
+    assert settings.agent.per_case_prompt is False
+    for bad_id in ("", "   ", " id ", "bad\x00id", "bad\nid", "bad\x7fid", "bad\x85id", "../escape"):
+        bad_inst = inst.model_copy(update={"instance_id": bad_id})
+        with patch("swe_runner.agents.cosh.adapter.DockerManager") as mock_dm:
+            with pytest.raises(ValueError, match="Invalid instance_id"):
+                CoshAdapter().prepare(bad_inst, settings)
+            mock_dm.assert_not_called()
+            mock_dm.return_value.start.assert_not_called()
+    with patch("swe_runner.agents.cosh.adapter.DockerManager.start") as mock_start:
+        with pytest.raises(ValueError, match="Invalid instance_id"):
+            CoshAdapter().prepare(inst.model_copy(update={"instance_id": "bad\x85id"}), settings)
+        mock_start.assert_not_called()
