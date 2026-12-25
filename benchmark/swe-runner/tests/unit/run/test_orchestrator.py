@@ -684,3 +684,14 @@ def test_run_batch_concurrent_worker_error_skips_unstarted_instances(tmp_path: P
     assert shutdown_calls == [(True, True)] and set(started) == {"inst-0", "inst-1"}
     assert [result.instance.instance_id for result in completed] == ["inst-1"]
     mock_post.assert_called_once_with()
+
+
+def test_run_batch_progress_escapes_instance_id(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    orchestrator = Orchestrator(FakeAdapter(output=SAMPLE_DIFF))
+    instance = make_instance("case\nnext")
+    with patch.object(orchestrator, "run_single", return_value=_ok_result(instance)):
+        orchestrator.run_batch([instance], tmp_path)
+
+    captured = capsys.readouterr()
+    assert "case\\x0anext" in captured.out
+    assert "case\nnext" not in captured.out
