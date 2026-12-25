@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import test from "node:test";
+import { diagnostics } from "../src/transport.mjs";
 import { allowed, decodeJSON, decodeNativeFrame, directCatalog, frameLimit, frameLines, frames, verifyInventory, verifyLiveInventory } from "../src/codex-worker-rpc.mjs";
 
 const cwd = "/workspace", provider = "gateway", aw = "/opt/aw";
@@ -279,7 +280,7 @@ test("an early gateway item waits for the worker turn and retains its original i
 
 test("unrepresentable tool events preserve observation gaps, selected checks and approvals", async t => {
   const { checkUnrepresentableTool } = await import("../src/codex-worker.mjs");
-  const log = t.mock.method(process.stderr, "write", () => true);
+  const log = t.mock.method(diagnostics, "write", () => true);
   const shadow = { event_tools: ["*"], step_tools: ["native:codex:read"], only: false };
   const hooks = [{ step_tools: ["write"], shadow }];
   checkUnrepresentableTool(hooks, "other");

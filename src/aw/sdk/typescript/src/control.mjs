@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
-import { AwError, rpc, sameIdentity } from "./transport.mjs";
+import { AwError, diagnostics, rpc, sameIdentity } from "./transport.mjs";
 
 const VERSION = "aw-sdk-control/v1";
 export async function processOwner() {
@@ -134,7 +134,7 @@ export class Controller {
         throw error;
       // A failed discovery poll says nothing about installed Task policy.
       // Keep the existing reconnect intent and retry on the next control tick.
-      if (!this.pollFailed) process.stderr.write("AW attachment control poll failed\n");
+      if (!this.pollFailed) diagnostics.write("AW attachment control poll failed\n");
       this.pollFailed = true;
       return;
     }
@@ -356,7 +356,7 @@ export function throwCleanup(failures) {
   const first = errors.find((error) => error?.name === "AbortError") ?? errors[0];
   for (const error of errors)
     if (error !== first)
-      process.stderr.write(`AW cleanup error suppressed; cause=${
+      diagnostics.write(`AW cleanup error suppressed; cause=${
         /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "cleanup_failed"}\n`);
   throw first;
 }
@@ -406,7 +406,7 @@ export async function shutdownInstance(instance) {
   if (!released) instance.connection = instance.retired = instance.pending = undefined;
   else if (released.unavailable && !stopped && !children.length) {
     // Offline shutdown is best effort. Retain the handle for a later close.
-    process.stderr.write("AW registration release pending\n");
+    diagnostics.write("AW registration release pending\n");
     return;
   }
   throwCleanup([stopped, ...children, released]);

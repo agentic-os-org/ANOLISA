@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptsToolReply, enforcesTool, eventHooks, protectsResult, requiresBefore, selectsTool } from "./source-helpers.mjs";
 import { Admission, degradesAttachment, Instance } from "./client.mjs";
-import { AwError } from "./transport.mjs";
+import { AwError, diagnostics } from "./transport.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { approvalGate, isApproval } from "./codex-worker-approval.mjs";
 import { gatewayArgs } from "./codex-gateway.mjs";
@@ -25,9 +25,9 @@ export function checkUnrepresentableTool(hooks, name, approvalRequired = false) 
   if (approvalRequired || hooks.some(hook => enforcesTool(hook, name, "codex")))
     throw Error("Unrepresentable Codex tool event");
   if (hooks.some(hook => hook.shadow && selectsTool(hook.shadow, name, "codex")))
-    process.stderr.write("AW shadow evaluation skipped: unrepresentable Codex tool event\n");
+    diagnostics.write("AW shadow evaluation skipped: unrepresentable Codex tool event\n");
   else if (hooks.some(hook => hook.step === "$aw.observe"))
-    process.stderr.write("AW Codex observation skipped: unrepresentable tool event\n");
+    diagnostics.write("AW Codex observation skipped: unrepresentable tool event\n");
 }
 
 const nativeNames = {
@@ -128,7 +128,7 @@ export async function startCodexWorker({
         return await handleHook(event, payload, identityOnly);
       } catch (error) {
         if (event === "session.start" || event === "turn.stop") {
-          process.stderr.write("AW Codex lifecycle observation unavailable\n");
+          diagnostics.write("AW Codex lifecycle observation unavailable\n");
           return { code: 0, data: "{}" };
         }
         throw error;
@@ -189,11 +189,11 @@ export async function startCodexWorker({
       try {
         response = await task.invoke(hook, payload, deadline);
       } catch {
-        process.stderr.write("AW Codex callback unavailable\n");
+        diagnostics.write("AW Codex callback unavailable\n");
         return unavailable();
       }
       const { code, stdout, stderr } = response;
-      if (code !== 2 && stderr.length) process.stderr.write(stderr);
+      if (code !== 2 && stderr.length) diagnostics.write(stderr);
       if (tool && !acceptsToolReply(hook, name, "codex")) continue;
       if (code === 2) return { code, data: stderr };
       const reply = JSON.parse(stdout);

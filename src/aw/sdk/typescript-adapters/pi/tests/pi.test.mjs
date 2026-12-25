@@ -1,4 +1,5 @@
 import test from "node:test";
+import { diagnostics } from "../../../typescript/src/transport.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { writeDescriptor } from "../../../typescript/tests/service-fixture.mjs";
@@ -399,7 +400,7 @@ test(
     // A permanent deployment error is diagnosed once; both prompts still reply
     // and the unverifiable tool is refused locally.
     const invalid = new AwError("sdk_protocol_version");
-    const reports = t.mock.method(process.stderr, "write", () => true);
+    const reports = t.mock.method(diagnostics, "write", () => true);
     const listen = t.mock.method(Instance.prototype, "listen", function () {
       this.lastError = invalid;
     });
