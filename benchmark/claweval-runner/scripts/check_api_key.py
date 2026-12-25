@@ -41,6 +41,7 @@ Exit codes:
 from __future__ import annotations
 import argparse
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -116,7 +117,7 @@ def collect_targets_from_config(path: Path | str) -> list[dict]:
             f"config root must be a YAML mapping, got {type(data).__name__}"
         )
 
-    targets: list[dict] = []
+    sections: dict[str, dict] = {}
     for role in ROLE_KEYS:
         section = data.get(role)
         if section is None:
@@ -125,17 +126,32 @@ def collect_targets_from_config(path: Path | str) -> list[dict]:
             raise ValueError(
                 f"section '{role}' must be a mapping, got {type(section).__name__}"
             )
-        api_key = _clean_credential_field(role, "api_key", section.get("api_key"))
-        base_url = _clean_credential_field(role, "base_url", section.get("base_url"))
-        model_id = _clean_credential_field(role, "model_id", section.get("model_id"))
-        if not (api_key and base_url and model_id):
+        sections[role] = {
+            field: _clean_credential_field(role, field, section.get(field))
+            for field in ("api_key", "base_url", "model_id")
+        }
+
+    judge = sections.get("judge", {})
+    targets: list[dict] = []
+    for role in ROLE_KEYS:
+        if role not in sections:
             continue
-        targets.append({
-            "role": role,
-            "api_key": api_key,
-            "base_url": base_url,
-            "model_id": model_id,
-        })
+        fields = sections[role]
+        if role == "user_agent_model":
+            env_fallbacks = {
+                "api_key": "JUDGE_API_KEY",
+                "base_url": "JUDGE_BASE_URL",
+                "model_id": "JUDGE_MODEL_ID",
+            }
+            fields = {
+                field: fields[field]
+                or judge.get(field, "")
+                or _clean_credential_field(role, field, os.environ.get(env_fallbacks[field]))
+                for field in ("api_key", "base_url", "model_id")
+            }
+        if not all(fields.values()):
+            continue
+        targets.append({"role": role, **fields})
     return targets
 
 

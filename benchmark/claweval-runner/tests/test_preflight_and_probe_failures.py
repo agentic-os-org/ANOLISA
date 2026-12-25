@@ -543,6 +543,46 @@ class TestCheckApiKeyFailures:
         deduped = api_key_mod.dedupe_targets(api_key_mod.collect_targets_from_config(cfg))
         assert len(deduped) == 1 and deduped[0]["role"] == "model+judge"
 
+    def test_user_agent_model_partial_section_uses_judge_fallback(self, api_key_mod, tmp_path):
+        cfg = _write_yaml(
+            tmp_path / "ua_partial.yaml",
+            "model:\n  api_key: sk-model\n  base_url: https://m/v1\n  model_id: m1\n"
+            "judge:\n  api_key: sk-judge\n  base_url: https://j/v1\n  model_id: j1\n"
+            "user_agent_model:\n  model_id: ua1\n",
+        )
+        targets = api_key_mod.collect_targets_from_config(cfg)
+        assert targets[-1] == {
+            "role": "user_agent_model",
+            "api_key": "sk-judge",
+            "base_url": "https://j/v1",
+            "model_id": "ua1",
+        }
+
+    def test_user_agent_model_blank_fields_fall_back_to_judge_and_dedupe(
+        self, api_key_mod, tmp_path
+    ):
+        cfg = _write_yaml(
+            tmp_path / "ua_blank.yaml",
+            "model:\n  api_key: sk-model\n  base_url: https://m/v1\n  model_id: m1\n"
+            "judge:\n  api_key: sk-judge\n  base_url: https://j/v1\n  model_id: j1\n"
+            "user_agent_model:\n  api_key: '   '\n  base_url: '  '\n  model_id: ''\n",
+        )
+        deduped = api_key_mod.dedupe_targets(api_key_mod.collect_targets_from_config(cfg))
+        assert [t["role"] for t in deduped] == ["model", "judge+user_agent_model"]
+        assert deduped[1]["api_key"] == "sk-judge"
+
+    def test_user_agent_model_non_string_field_returns_exit_2(
+        self, api_key_mod, tmp_path, capsys
+    ):
+        cfg = _write_yaml(
+            tmp_path / "ua_bad_type.yaml",
+            "judge:\n  api_key: sk-judge\n  base_url: https://j/v1\n  model_id: j1\n"
+            "user_agent_model:\n  api_key: 12345\n  model_id: ua1\n",
+        )
+        assert api_key_mod.main(["--config", str(cfg)]) == 2
+        err = capsys.readouterr().err
+        assert "section 'user_agent_model' field 'api_key' must be a string" in err
+
 
 # ---------------------------------------------------------------------------
 # scripts/check_judge_multimodal.py: vision refusals, empty choices, YAML null

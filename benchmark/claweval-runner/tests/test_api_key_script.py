@@ -317,3 +317,36 @@ def test_main_trailing_backslash_uses_platform_separators(
             rc = script_mod.main(["--config", bad_cfg])
         assert rc == 2 and "directory" in capsys.readouterr().err
         mock_test.assert_not_called()
+
+
+def test_collect_targets_resolves_partial_user_agent_model_from_judge(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "model:\n  api_key: k1\n  base_url: https://a/v1\n  model_id: m1\n"
+        "judge:\n  api_key: k2\n  base_url: https://b/v1\n  model_id: m2\n"
+        "user_agent_model:\n  model_id: m3\n"
+    )
+    targets = script_mod.collect_targets_from_config(cfg)
+    assert [t["role"] for t in targets] == ["model", "judge", "user_agent_model"]
+    assert targets[2] == {
+        "role": "user_agent_model",
+        "api_key": "k2",
+        "base_url": "https://b/v1",
+        "model_id": "m3",
+    }
+
+
+def test_main_probes_resolved_user_agent_model_target(script_mod, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "model:\n  api_key: k1\n  base_url: https://a/v1\n  model_id: m1\n"
+        "judge:\n  api_key: k2\n  base_url: https://b/v1\n  model_id: m2\n"
+        "user_agent_model:\n  model_id: m3\n"
+    )
+    fake_result = {"ok": True, "error": "", "latency_ms": 1, "reply": "x"}
+    with patch.object(script_mod, "test_one", return_value=fake_result) as mock_test:
+        rc = script_mod.main(["--config", str(cfg)])
+    assert rc == 0
+    assert mock_test.call_count == 3
+    assert mock_test.call_args_list[2].args[0]["model_id"] == "m3"
+    assert mock_test.call_args_list[2].args[0]["api_key"] == "k2"
