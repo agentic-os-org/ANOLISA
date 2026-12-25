@@ -549,6 +549,60 @@ def test_background_lookup_needs_confirmed_success(tmp_path, outcome):
     assert calls[1]["response_status"] == 500
 
 
+@pytest.mark.parametrize("drained", [False, True])
+@pytest.mark.parametrize(
+    "output, status",
+    [
+        ('{"status_code":404,"content":"not found"}', 200),
+        ('{"status_code":200,"content":"article"}', 200),
+        ('{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}', 422),
+        ("Error: no reply", 500),
+    ],
+)
+def test_background_result_uses_process_output(
+    tmp_path: Path, drained: bool, output: str, status: int
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    if drained:
+        _background_call(rows, "one", {"status": "running"}, text=output)
+    terminal = "(no new output)" if drained else output
+    display = terminal + "\n\nProcess exited with code 0."
+    done = {"status": "completed", "exitCode": 0, "aggregated": output}
+    _background_call(rows, "one", done, text=display)
+
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[0]["response_body"] == "waiting"
+    assert calls[-1]["response_body"] == display
+    assert calls[1]["tool_name"] == "lookup"
+    assert calls[1]["response_body"] == output
+    assert calls[1]["response_status"] == status
+
+
+@pytest.mark.parametrize("aggregated", [None, "", "   ", 42, {"unexpected": True}])
+def test_background_result_without_output_keeps_poll_text(
+    tmp_path: Path, aggregated: Any
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0, "aggregated": aggregated}
+    _background_call(rows, "one", done, text="found")
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[1]["response_body"] == "found"
+
+
+def test_background_output_cannot_clear_a_poll_error(tmp_path: Path) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0, "aggregated": "partial"}
+    _background_call(rows, "one", done, text="Error: no reply")
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[1]["response_status"] == 500
+
+
 def test_background_polls_resolve_only_their_own_lookup(tmp_path):
     rows = []
     done = {"status": "completed", "exitCode": 0}

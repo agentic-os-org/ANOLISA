@@ -886,6 +886,11 @@ A standalone background call reported as `running` needs a terminal
 Without that confirmation the virtual call counts as unanswered. Reconvert
 the recorded session before regrading. The original tool records stay intact.
 
+For a completed background call, the virtual tool record uses the terminal
+poll's nonempty `details.aggregated` output when available. This preserves
+page status codes even if a previous poll consumed the output. Older
+sessions without that field still use the poll text.
+
 The standalone converter reads audits directly from these loopback workers,
 ignoring HTTPX proxy and certificate environment settings for those requests.
 A failing required audit stops conversion even when a proxy could return
