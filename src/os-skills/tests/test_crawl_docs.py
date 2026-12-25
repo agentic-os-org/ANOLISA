@@ -906,6 +906,7 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             )
             self.assertEqual(rc_fail, 1)
             self.assertTrue(err_fail.strip())
+            self.assertIn("  - faq: 获取页面失败", err_fail)
 
             rc_partial, err_partial = self._run_main(
                 ref_dir,
@@ -917,6 +918,8 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             )
             self.assertEqual(rc_partial, 1)
             self.assertIn("1/2", err_partial)
+            self.assertIn("  - bad: 获取页面失败", err_partial)
+            self.assertNotIn("  - good:", err_partial)
 
             rc_ok, err_ok = self._run_main(
                 ref_dir,

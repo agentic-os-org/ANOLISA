@@ -77,6 +77,27 @@ class TestRunCrawlVerdict(unittest.TestCase):
 
         self.assertFalse(self._run_crawl(failed))
 
+    def test_non_zero_exit_keeps_stdout_and_stderr_failure_reasons(self):
+        write_cache(self.target, datetime.now())
+        failed = subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stderr="错误: 1/13 篇文档爬取失败\n",
+            stdout="[faq] /zh/alinux/faq\n  ❌ 获取失败: HTTPSConnectionPool(...)\n",
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(check_docs, "ensure_venv", return_value=Path(sys.executable)),
+            mock.patch.object(check_docs.subprocess, "run", return_value=failed),
+            contextlib.redirect_stdout(out),
+        ):
+            ok = check_docs.run_crawl(self.target)
+
+        text = out.getvalue()
+        self.assertFalse(ok)
+        self.assertIn("错误: 1/13 篇文档爬取失败", text)
+        self.assertIn("❌ 获取失败: HTTPSConnectionPool", text)
+
 
 class TestCrawlTimeoutBudget(unittest.TestCase):
     def test_timeout_covers_the_crawler_worst_case(self):
