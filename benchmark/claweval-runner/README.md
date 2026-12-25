@@ -178,6 +178,13 @@ ce-runner supports three task prefixes with different execution modes:
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
 
+The converter records a `media_load` event for each image with nonempty
+base64 data in the initial user prompt. It uses the recorded bytes for the
+size and SHA-256. Attachment paths alone and images in later turns do not
+count. Skipped and failed image loads remain in native traces for diagnosis
+but receive no image credit. Reconvert the original OpenClaw session
+before regrading. Regrading an old trace alone cannot restore these events.
+
 For an image prompt, the runner checks the gateway response before accepting
 the session. A top-level error or a stream ending before `[DONE]` fails the
 trial even under HTTP 200. If a streamed or JSON reply reports `finish_reason`

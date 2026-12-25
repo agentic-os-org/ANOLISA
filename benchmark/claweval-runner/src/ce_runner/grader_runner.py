@@ -704,7 +704,13 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     params = inspect.signature(grader.grade).parameters
     kwargs = {"audit_data": audit_data, "judge": judge}
     if "media_events" in params:
-        kwargs["media_events"] = media_events
+        # Some graders count any image event, even a failed or skipped
+        # load. Retain those attempts in the trace for diagnosis only.
+        kwargs["media_events"] = [
+            event
+            for event in media_events
+            if event.modality != "image" or event.status == "loaded"
+        ]
     if "env_snapshot" in params:
         kwargs["env_snapshot"] = env_snapshot_data
 

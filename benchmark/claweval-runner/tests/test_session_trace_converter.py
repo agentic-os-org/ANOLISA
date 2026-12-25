@@ -30,6 +30,7 @@ Task type coverage:
 - C tasks: multi-turn user messages ([user_agent] prefix)
 """
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -246,7 +247,7 @@ class TestMultimodalContent:
     def test_convert_image_content(self, tmp_path):
         """Convert image content block with base64 data."""
         from ce_runner.session_trace_converter import convert_session_to_trace
-        
+
         session_file = tmp_path / "session.jsonl"
         session_file.write_text(
             '{"type": "message", "timestamp": "2024-01-15T10:00:00.000Z", '
@@ -255,25 +256,102 @@ class TestMultimodalContent:
             '{"type": "image", "data": "iVBORw0KGgo=", '
             '"mime_type": "image/png"}]}}\n'
         )
-        
+
         task_yaml = tmp_path / "task.yaml"
         task_yaml.write_text("task_id: M001\nservices: []\ntools: []\n")
-        
+
         output_file = tmp_path / "output.jsonl"
         from ce_runner._common import load_task_yaml
 
         task = load_task_yaml(str(task_yaml))
 
         convert_session_to_trace(str(session_file), task, str(output_file))
-        
-        events = [json.loads(line) for line in output_file.read_text().strip().split('\n')]
+
+        events = [
+            json.loads(line) for line in output_file.read_text().strip().split("\n")
+        ]
         user_events = [e for e in events if e.get("message", {}).get("role") == "user"]
-        
-        if user_events:
-            content = user_events[0]["message"]["content"]
-            image_blocks = [c for c in content if c.get("type") == "image"]
-            assert len(image_blocks) > 0
-            assert image_blocks[0]["data"] == "iVBORw0KGgo="
+
+        assert len(user_events) == 1
+        content = user_events[0]["message"]["content"]
+        (image,) = [c for c in content if c.get("type") == "image"]
+        assert image["data"] == "iVBORw0KGgo="
+        (load,) = [event for event in events if event["type"] == "media_load"]
+        assert load["mime_type"] == "image/png"
+
+
+def _convert_images(tmp_path, *rows):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    session.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    trace = tmp_path / "trace.jsonl"
+    task = {"task_id": "M100", "prompt": {"attachments": ["declared.jpg"]}}
+    convert_session_to_trace(str(session), task, str(trace), preloaded_audit_data={})
+    return [json.loads(line) for line in trace.read_text().splitlines()]
+
+
+def _image_turn(second, *blocks, role="user"):
+    return {
+        "type": "message",
+        "timestamp": f"2026-01-01T00:00:0{second}Z",
+        "message": {"role": role, "content": list(blocks)},
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_prompt_images_have_native_load_evidence(tmp_path, reverse):
+    image = {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+    second = dict(image, source_path="plot.png")
+    prompt = _image_turn(1, {"type": "text", "text": "Compare"}, image, second)
+    answer = _image_turn(2, {"type": "text", "text": "Same"}, role="assistant")
+    rows = [answer, prompt] if reverse else [prompt, answer]
+    events = _convert_images(tmp_path, *rows)
+    assert [e["type"] for e in events[:4]] == [
+        "trace_start",
+        "media_load",
+        "media_load",
+        "message",
+    ]
+    user = events[3]
+    assert user["message"]["content"][1]["data"] == image["data"]
+    expected = {
+        "type": "media_load",
+        "trace_id": events[0]["trace_id"],
+        "timestamp": user["timestamp"],
+        "modality": "image",
+        "mime_type": "image/png",
+        "source_path": "",
+        "size_bytes": 8,
+        "sha256": hashlib.sha256(b"\x89PNG\r\n\x1a\n").hexdigest(),
+        "status": "loaded",
+    }
+    assert [e for e in events if e["type"] == "media_load"] == [
+        expected,
+        dict(expected, source_path="plot.png"),
+    ]
+
+
+def test_only_loaded_images_in_the_active_prompt_count(tmp_path):
+    image = {"type": "image", "data": "iVBORw0KGgo=", "mime_type": "image/png"}
+    prompt = _image_turn(
+        1,
+        {"type": "text", "text": "Describe"},
+        dict(image, data=""),
+        dict(image, data="invalid!"),
+        dict(image, mime_type="text/plain"),
+    )
+    reply = _image_turn(4, {"type": "text", "text": "Done"}, role="assistant")
+    rows = [
+        dict(_image_turn(0, image), id="old", parentId=None),
+        dict(prompt, id="new", parentId=None),
+        dict(_image_turn(2, image, role="assistant"), id="answer", parentId="new"),
+        dict(_image_turn(3, image), id="later", parentId="answer"),
+        dict(reply, id="end", parentId="later"),
+    ]
+    events = _convert_images(tmp_path, *rows)
+    assert not any(e["type"] == "media_load" for e in events)
+    assert len([e for e in events if e["type"] == "message"]) == 4
 
 
 class TestUserAgentMessages:
