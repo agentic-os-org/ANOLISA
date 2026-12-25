@@ -175,6 +175,7 @@ def _load_config_yaml(config_path: str | Path) -> dict:
     """Load judge config from a claw-eval config YAML file."""
     try:
         import yaml
+        from yaml_safety import UniqueKeyLoader
     except ImportError:
         print("[ERROR] pyyaml required; install with: pip install pyyaml")
         sys.exit(1)
@@ -186,7 +187,7 @@ def _load_config_yaml(config_path: str | Path) -> dict:
         sys.exit(1)
     try:
         with open(resolved, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = yaml.load(f, Loader=UniqueKeyLoader)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         print(f"[ERROR] Failed to load config {resolved}: {exc}")
         sys.exit(1)
