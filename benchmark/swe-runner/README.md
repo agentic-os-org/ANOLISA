@@ -761,6 +761,14 @@ retain the store-wide check. This check also applies when there are no
 billed turns, so missing turns cannot hide nonzero usage. Multiple billed
 sessions remain an error.
 
+`token-report` validates `--arm` (non-empty and free of control characters),
+`--profiles-dir`, and `--output` (non-empty, free of NUL bytes, and `--output`
+must not point to an existing non-regular file such as a directory) before
+scanning SQLite stores or writing `report.json`. Leading `~` paths require an
+available home directory and are rejected when home is empty or unavailable;
+relative paths such as `./~/...` stay under the current working directory, and
+literal spaces in paths are preserved.
+
 ## Output Layout
 
 The default output root is `./output`. Each command writes to its own subdir:

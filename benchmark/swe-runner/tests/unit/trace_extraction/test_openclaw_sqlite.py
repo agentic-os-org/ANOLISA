@@ -513,3 +513,31 @@ def test_token_report_rejects_unusable_billed_sequence(tmp_path: Path, seq: obje
         db.execute("UPDATE transcript_events SET seq=? WHERE seq=1", (seq,))
     with pytest.raises(SqliteUsageError, match="invalid billed sequence"):
         read_store_usage(store)
+
+
+@pytest.mark.parametrize(
+    "bad_arm", ["", "   ", "\t", "arm\nnext", "arm\x00id", "arm\x7f", "arm\u0085next", "arm\u009fid"]
+)
+def test_build_usage_report_rejects_invalid_arm_before_scanning_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_arm: str
+) -> None:
+    calls: list[Path] = []
+    monkeypatch.setattr(
+        "swe_runner.trace_extraction.openclaw_sqlite.read_profiles_usage",
+        lambda root: calls.append(root) or {},
+    )
+    missing_profiles = tmp_path / "does-not-exist"
+    with pytest.raises(ValueError, match="non-empty string without control characters"):
+        build_usage_report(arm=bad_arm, profiles_root=missing_profiles)
+    assert calls == []
+
+
+@pytest.mark.parametrize("arm_label", ["实验-A", "café-β", "arm-🚀"])
+def test_build_usage_report_preserves_printable_unicode_arm(tmp_path: Path, arm_label: str) -> None:
+    _write_store(
+        _profile_store(tmp_path, "case"),
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    report = build_usage_report(arm=arm_label, profiles_root=tmp_path)
+    assert report["arm"] == arm_label

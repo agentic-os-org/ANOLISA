@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -351,13 +352,21 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
     return usages
 
 
+def validate_report_arm(arm: str) -> str:
+    """Validate the arm label recorded in a token usage report."""
+    if not isinstance(arm, str) or not arm.strip() or any(unicodedata.category(ch) == "Cc" for ch in arm):
+        raise ValueError("arm must be a non-empty string without control characters")
+    return arm
+
+
 def build_usage_report(*, arm: str, profiles_root: Path) -> dict[str, object]:
     """Build the per-arm token report that downstream comparisons are computed from."""
+    validated_arm = validate_report_arm(arm)
     usages = read_profiles_usage(profiles_root)
     instances = {instance_id: usage.to_dict() for instance_id, usage in sorted(usages.items())}
     return {
         "schema_version": 1,
-        "arm": arm,
+        "arm": validated_arm,
         "profiles_root": str(profiles_root),
         # metric_definition travels with the numbers on purpose: the same totals
         # support opposite readings depending on whether requests are shown.
