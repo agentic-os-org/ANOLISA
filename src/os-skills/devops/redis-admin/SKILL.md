@@ -308,6 +308,10 @@ means the arguments were rejected before running `redis-cli` (password
 flags such as `-a`/`--pass`/`--askpass`, an unsupported URI scheme, or an
 unexpected argument).
 
+Use the directory only after a successful query. If `redis-cli` exits
+non-zero after printing a path, the helper discards it and the command
+above skips `df`.
+
 Reading it:
 
 - `rdb_last_bgsave_status: err` means the last `BGSAVE` failed - check the
