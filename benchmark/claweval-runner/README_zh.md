@@ -688,6 +688,9 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
 就被判定为调用失败。
+对于 `gmail_get_message`、`notes_get` 等查询，如果固定版本的模拟服务
+只返回与请求 ID 完全匹配的记录不存在错误，首次评分和重新评分都会把
+这次查询计为失败。后续查询成功仍可获得恢复分。轨迹保留原始 HTTP 响应。
 对 `web_fetch`，首次评分和重新评分都会读取 JSON 结果文本中的页面
 `status_code`，找不到的页面不会再获得成功读取的分数。轨迹保留原始文本
 和 HTTP 状态码。

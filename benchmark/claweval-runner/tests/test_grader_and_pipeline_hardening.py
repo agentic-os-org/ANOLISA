@@ -169,6 +169,69 @@ def sample_trace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize(
+    ("tool", "field", "resource"),
+    [
+        ("notes_get", "note_id", "Note"),
+        ("gmail_get_message", "message_id", "Message"),
+        ("inventory_get_item", "product_id", "Product"),
+    ],
+)
+def test_missing_record_does_not_earn_read_credit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    field: str,
+    resource: str,
+    as_text: bool,
+) -> None:
+    module = grader_env.module
+    miss = {"error": f"{resource} 007 not found"}
+    raw = json.dumps(miss) if as_text else miss
+    lookup = SimpleNamespace(
+        tool_name=tool,
+        request_body={field: "007"},
+        response_status=200,
+        response_body=raw,
+    )
+    found = SimpleNamespace(**{**vars(lookup), "response_body": {field: "007"}})
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [lookup, found], media, end, audit),
+    )
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    attempts = grader_env.grade_calls[0]["dispatches"]
+    assert [call.response_status for call in attempts] == [404, 200]
+    assert lookup.response_status == 200 and lookup.response_body == raw
+    assert attempts[1] is found
+
+
+def test_unrelated_errors_keep_their_recorded_status(
+    grader_env: SimpleNamespace,
+) -> None:
+    miss = {"error": "Note 007 not found"}
+    for tool, key, body, status in [
+        ("notes_get", "008", miss, 200),
+        ("notes_get", "007", {**miss, "note_id": "007"}, 200),
+        ("notes_get", "007", {"error": "unavailable"}, 200),
+        ("notes_get", "007", miss, 503),
+        ("custom_lookup", "007", miss, 200),
+    ]:
+        call = SimpleNamespace(
+            tool_name=tool,
+            request_body={"note_id": key},
+            response_status=status,
+            response_body=body,
+        )
+        assert grader_env.module._grading_dispatch(call) is call
+
+
 @pytest.mark.parametrize("status", [404, 503, 200])
 def test_grader_sees_page_status_without_changing_the_trace(
     grader_env, sample_trace, monkeypatch, status
