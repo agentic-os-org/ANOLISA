@@ -22,11 +22,51 @@ from pathlib import Path
 from swe_runner.run.workspace.git import (
     GitCommandError,
     cached_diff,
+    run_git,
     stage_all,
 )
 from swe_runner.run.workspace.patch_policy import PATCH_DIFF_EXCLUDE_PATHSPECS, clean_model_patch_diff
 
 logger = logging.getLogger(__name__)
+
+
+_GIT_PROBE_TIMEOUT = 5
+
+
+def _has_git_entry(repo_dir: Path) -> bool:
+    try:
+        return (repo_dir / ".git").exists()
+    except OSError as exc:
+        logger.warning("PATCH_EXTRACT_NESTED_REPO_PROBE_FAILED path=%s error=%s", repo_dir / ".git", exc)
+        return True
+
+
+def _unborn_nested_repo_excludes(work_dir: Path) -> tuple[str, ...]:
+    """Return literal exclude pathspecs for untracked nested repos without a commit."""
+    root_result = run_git(["rev-parse", "--show-toplevel"], work_dir=work_dir, timeout=_GIT_PROBE_TIMEOUT)
+    root_text = root_result.stdout.strip()
+    if root_result.returncode != 0 or not root_text:
+        return ()
+    root = Path(root_text)
+    listed = run_git(
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        work_dir=root,
+        timeout=_GIT_PROBE_TIMEOUT,
+        preserve_stdout_bytes=True,
+    )
+    if listed.returncode != 0:
+        return ()
+    excludes: list[str] = []
+    for entry in listed.stdout.split("\0"):
+        if not entry.endswith("/"):
+            continue
+        repo_dir = root / entry.rstrip("/")
+        if not _has_git_entry(repo_dir):
+            continue
+        head = run_git(["rev-parse", "--verify", "HEAD"], work_dir=repo_dir, timeout=_GIT_PROBE_TIMEOUT)
+        if head.returncode != 0:
+            excludes.append(f":(top,exclude,literal){entry.rstrip('/')}")
+    return tuple(excludes)
 
 
 def extract_patch(
@@ -47,11 +87,18 @@ def extract_patch(
     """
     if work_dir is not None:
         try:
-            # ``git add -A`` without an explicit pathspec keeps the existing
-            # contract of honouring ``.gitignore`` / ``.git/info/exclude`` and
-            # avoids noisy ``paths are ignored`` warnings that would flip the
-            # exit code to 1 on otherwise-healthy repos.
-            stage_all(work_dir)
+            excludes = _unborn_nested_repo_excludes(work_dir)
+            if excludes:
+                # ``git add -A`` cannot index a nested repository without a
+                # commit; exclude those root-relative directories so the real
+                # edits are staged.
+                run_git(["add", "-A", "--", ":/", *excludes], work_dir=work_dir, check=True)
+            else:
+                # ``git add -A`` without an explicit pathspec keeps the existing
+                # contract of honouring ``.gitignore`` / ``.git/info/exclude`` and
+                # avoids noisy ``paths are ignored`` warnings that would flip the
+                # exit code to 1 on otherwise-healthy repos.
+                stage_all(work_dir)
             # Intentionally NO ``--binary``: produce a text-only diff.
             raw = cached_diff(
                 work_dir,

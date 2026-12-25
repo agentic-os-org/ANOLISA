@@ -296,3 +296,17 @@ class TestExtractPatch:
         assert result is not None
         assert _SAMPLE_DIFF_FRAGMENT in result
         assert "verify_local.py" not in result
+
+    def test_extract_patch_keeps_edits_when_agent_leaves_unborn_nested_repo(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        _run_git(scratch, "init")
+        (tmp_path / "foo.py").write_text("print('new')\n", encoding="utf-8")
+
+        result = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+
+        assert result is not None
+        assert _SAMPLE_DIFF_FRAGMENT in result
+        assert "+print('new')" in result
+        assert "scratch" not in result

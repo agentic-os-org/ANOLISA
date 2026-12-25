@@ -701,3 +701,26 @@ def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Pa
     assert not (clean_checkout / "nested_lib").exists()
     assert not (clean_checkout / "repro.py").exists()
     assert not (clean_checkout / "verify_patch.py").exists()
+
+
+def test_extract_patch_with_unborn_nested_repo_applies_to_clean_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "work"
+    base_rev = _init_repo(repo, {"app.py": "VERSION = 1\n"})
+    nested = repo / "pkg" / "scratch"
+    nested.mkdir(parents=True)
+    _run_git(nested, "init")
+    (repo / "app.py").write_text("VERSION = 2\n", encoding="utf-8")
+
+    extracted = extract_patch(work_dir=repo, base_revision=base_rev)
+
+    assert extracted is not None
+    assert "diff --git a/app.py b/app.py" in extracted
+    assert "pkg/scratch" not in extracted
+
+    clean_checkout = tmp_path / "clean"
+    subprocess.run(["git", "clone", str(repo), str(clean_checkout)], capture_output=True, text=True, check=True)
+    _run_git(clean_checkout, "checkout", base_rev)
+    patch_file = tmp_path / "pred.patch"
+    patch_file.write_text(extracted, encoding="utf-8", newline="\n")
+    _run_git(clean_checkout, "apply", str(patch_file))
+    assert (clean_checkout / "app.py").read_text(encoding="utf-8") == "VERSION = 2\n"
