@@ -35,6 +35,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -642,6 +644,41 @@ def _check_branch_audit(
             )
 
 
+def _prompt_media_loads(first: dict) -> Iterator[dict]:
+    """Mirror the native runner's loaded images before the initial prompt."""
+    message = first.get("message", {})
+    if message.get("role") != "user":
+        return
+    blocks = message["content"]
+    if blocks and blocks[0].get("text", "").startswith("[user_agent]\n"):
+        return
+    for block in blocks:
+        if block["type"] != "image":
+            continue
+        data, mime = block["data"], block["mime_type"]
+        if not data or not isinstance(data, str):
+            continue
+        if not isinstance(mime, str) or not mime.startswith("image/"):
+            continue
+        try:
+            payload = base64.b64decode(data, validate=True)
+        except ValueError:
+            # Even an error event counts as an image in some graders.
+            continue
+        source = block["source_path"]
+        yield {
+            "type": "media_load",
+            "trace_id": first["trace_id"],
+            "timestamp": first["timestamp"],
+            "modality": "image",
+            "source_path": source if isinstance(source, str) else "",
+            "mime_type": mime,
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "status": "loaded",
+        }
+
+
 def _usage_count(usage: dict, field: str) -> int:
     """Keep the audit's integral counts usable by the integer-only grading reader."""
     value = usage.get(field, 0)
@@ -1115,6 +1152,8 @@ def convert_session_to_trace(
     ]
     if env_snapshot_id:
         output_events[0]["env_snapshot_id"] = env_snapshot_id
+    if body_events:
+        output_events.extend(_prompt_media_loads(body_events[0]))
     output_events.extend(body_events)
 
     final_text = ""

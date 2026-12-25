@@ -168,6 +168,31 @@ def sample_trace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("status", ["skipped", "error", "loaded"])
+def test_grader_only_credits_loaded_images(
+    grader_env, sample_trace, monkeypatch, status
+):
+    module = grader_env.module
+    image = SimpleNamespace(modality="image", status=status)
+    audio = SimpleNamespace(modality="audio", status="loaded")
+    start, messages, calls, _, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, calls, [image, audio], end, audit),
+    )
+    rows = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    event = {"type": "media_load", "trace_id": start.trace_id, **vars(image)}
+    rows.insert(1, event)
+    sample_trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    expected = [image, audio] if status == "loaded" else [audio]
+    assert grader_env.grade_calls[0]["media_events"] == expected
+    assert json.loads(sample_trace.read_bytes().splitlines()[1]) == event
+
+
 @pytest.mark.parametrize(
     "raw_cfg",
     [
