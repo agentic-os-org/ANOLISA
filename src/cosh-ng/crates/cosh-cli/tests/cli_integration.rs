@@ -1017,6 +1017,35 @@ fn test_audit_operational_commands_use_bounded_json_envelopes() {
     assert_eq!(prune_json["meta"]["dry_run"], true);
 }
 
+#[test]
+fn test_audit_prune_reports_unrepresentable_retention_days_as_json_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    let config_dir = dir.path().join(".copilot-shell");
+    std::fs::create_dir(&config_dir).unwrap();
+    // The config layer only rejects zero; the largest u32 reaches the planner.
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[audit]\nretention_days = 4294967295\n",
+    )
+    .unwrap();
+
+    let output = cosh_bin_with_audit_sandbox(&log)
+        .args(["audit", "prune", "--dry-run"])
+        .output()
+        .unwrap();
+
+    // `assert_audit_failure` pins `dry_run` to false; prune reports true.
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error"]["code"], "InvalidInput");
+    assert_eq!(json["error"]["subsystem"], "audit");
+    assert_eq!(json["meta"]["dry_run"], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[cfg(unix)]
 #[test]
 fn test_audit_status_reports_degraded_for_unsafe_and_symlink_roots() {
