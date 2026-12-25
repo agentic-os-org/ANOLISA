@@ -111,9 +111,41 @@ def get_git_status_porcelain(work_dir: Path, *, timeout: float | None = 5) -> st
     return _successful_stdout(["status", "--porcelain"], work_dir=work_dir, timeout=timeout, empty_as_none=False)
 
 
+def _unborn_repo_exclusions(work_dir: Path) -> list[str]:
+    # Without --directory, ls-files reports ordinary files individually and
+    # untracked embedded repositories as directories. Keep names relative
+    # to work_dir, even when the caller is below the repository root.
+    listing = run_git(
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", ":/"],
+        work_dir=work_dir,
+        preserve_stdout_bytes=True,
+    )
+    if listing.returncode:
+        return []
+
+    exclusions = []
+    for name in listing.stdout.split("\0"):
+        if not name.endswith("/") or not (work_dir / name / ".git").exists():
+            continue
+        head = run_git(["rev-parse", "--verify", "--quiet", "HEAD"], work_dir=work_dir / name)
+        if head.returncode == 1:
+            exclusions.append(f":(exclude,literal){name[:-1]}")
+    return exclusions
+
+
 def stage_all(work_dir: Path) -> None:
-    """Stage all tracked and untracked changes in *work_dir*."""
-    run_git(["add", "-A"], work_dir=work_dir, check=True)
+    """Stage parent edits even if a nested repository has no commit yet."""
+    try:
+        run_git(["add", "-A"], work_dir=work_dir, check=True)
+    except GitCommandError as exc:
+        # An unborn repository has no object ID to stage as a gitlink.
+        # Retry only when we find one, without parsing localized Git errors.
+        if exc.returncode != 128:
+            raise
+        exclusions = _unborn_repo_exclusions(work_dir)
+        if not exclusions:
+            raise
+        run_git(["add", "-A", "--", ":/", *exclusions], work_dir=work_dir, check=True)
 
 
 def cached_diff(
