@@ -135,9 +135,11 @@ def test_parse_command_preserves_quoted_arguments() -> None:
 # ── parallel.py ──────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("platform", ["posix", "nt"])
 def test_parallel_start_handles_nullables_quoted_cmd_and_stringifies_env(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, platform: str
 ) -> None:
+    monkeypatch.setattr(parallel, "os", SimpleNamespace(name=platform, environ=os.environ, path=os.path))
     task_yaml = _write_yaml(
         tmp_path,
         """
@@ -177,10 +179,14 @@ services:
     ]
     assert len(spawned_calls) == 1
     argv, env = spawned_calls[0]
-    assert argv[2:] == ["python", "-c", "import time; time.sleep(1)"]
+    command = ["python", "-c", "import time; time.sleep(1)"]
+    if platform == "nt":
+        assert argv == command
+    else:
+        assert argv == [parallel._PYTHON, str(Path(_service_exec.__file__)), *command]
     assert env["PORT"] == "9150"
     assert env["COUNT"] == "42"
-    assert env["DATA_PATH"] == os.path.join(str(tmp_path), "tasks/T001/data.json")
+    assert Path(env["DATA_PATH"]) == tmp_path / "tasks" / "T001" / "data.json"
     assert "IGNORED" not in env
 
 

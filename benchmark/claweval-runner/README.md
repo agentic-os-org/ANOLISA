@@ -799,6 +799,10 @@ Each task agent is configured with three tool policies working together:
 
 On POSIX systems, both launchers parse quoted arguments and escaped spaces in a service `command` string. They pass the arguments directly, without shell expansion or pipelines. An unmatched quote fails before launch. Use a YAML list to pass literal arguments.
 
+On Windows, the runner starts each mock service directly so it can wait
+for readiness and stop the service if startup fails. On POSIX, the
+launcher still applies the address-space limit before running the service.
+
 ### Two MCP Servers Per Task
 
 | Server | Purpose | Tool Examples |

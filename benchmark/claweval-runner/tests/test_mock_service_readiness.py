@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -57,7 +60,32 @@ def test_ready_service_short_circuits_without_spawn(tmp_path, monkeypatch) -> No
     popen.assert_not_called()
 
 
+def test_windows_readiness_reports_the_service_exit_code(tmp_path, monkeypatch) -> None:
+    """Exercise the Windows launch path without depending on the host's POSIX limits."""
+    monkeypatch.setattr(parallel, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
+    popen = MagicMock(wraps=parallel.subprocess.Popen)
+    monkeypatch.setattr(parallel.subprocess, "Popen", popen)
+    task_dir = tmp_path / "tasks" / "probe"
+    task_dir.mkdir(parents=True)
+    (tmp_path / "probe.py").write_text("raise SystemExit(23)\n", encoding="utf-8")
+    task_yaml = task_dir / "task.yaml"
+    service = {
+        "name": "probe",
+        "port": 8010,
+        "command": [sys.executable, "probe.py"],
+        "health_check": "http://localhost:8010/healthz",
+        "ready_timeout": 5,
+    }
+    task_yaml.write_text(json.dumps({"services": [service]}), encoding="utf-8")
+    monkeypatch.setattr(parallel, "_probe_health", MagicMock(return_value=MagicMock(status_code=503)))
+
+    with pytest.raises(RuntimeError, match="process exited prematurely with code 23"):
+        parallel.start_mock_services_with_offset(str(task_yaml), str(task_dir), 0)
+    assert popen.call_args.args[0] == service["command"]
+
+
 def test_spawn_applies_address_space_limit_without_preexec_callback(tmp_path, monkeypatch):
+    pytest.importorskip("resource", reason="RLIMIT_AS is a POSIX resource limit")
     task_dir = tmp_path / "tasks" / "probe"
     task_dir.mkdir(parents=True)
     probe = tmp_path / "probe.py"
