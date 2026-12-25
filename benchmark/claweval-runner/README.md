@@ -283,7 +283,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--parallel N` | 4 | Number of parallel agent workers |
 | `--trials N` | 1 | Trials per task (for pass@k) |
 | `--timeout N` | 600 | Agent timeout in seconds |
-| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox |
+| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox (when supplied, must be non-blank with no whitespace, control characters, or leading `-`; validated before `--dry-run`, config writes, or container startup) |
 | `--tasks-file` | — | UTF-8 file (optional BOM) with exact task directory names (one per line; path is trimmed, `~`-expanded, and must be a file) |
 | `--tasks-string` | — | Comma-separated exact single-segment task directory names under `--tasks-dir` (mutually exclusive with `--tasks-file`) |
 | `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |

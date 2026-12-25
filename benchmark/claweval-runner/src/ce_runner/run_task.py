@@ -44,6 +44,7 @@ import yaml
 from . import batch_runner
 from .sandbox import (_atomic_write_json, execute_task_sandbox,
                       convert_and_grade_sandbox)
+from .sandbox_helpers import validate_sandbox_image
 from .infra import (_resolve_config_path, check_gateway, cleanup_config,
                     cleanup_mock_services, kill_mcp_bridges)
 
@@ -214,7 +215,16 @@ def run_single(args):
     task_path = args.task
     timeout = args.timeout
     raw_config_path = getattr(args, "config", None)
-    sandbox_image = getattr(args, "sandbox_image", None)
+    raw_sandbox_image = getattr(args, "sandbox_image", None)
+    try:
+        sandbox_image = (
+            None
+            if raw_sandbox_image is None
+            else validate_sandbox_image(raw_sandbox_image)
+        )
+    except ValueError as exc:
+        log(f"[ERROR] Invalid --sandbox-image: {exc}")
+        sys.exit(1)
     try:
         trace_prefix = validate_trace_prefix(getattr(args, "trace_prefix", "openclaw"))
     except ValueError as exc:
@@ -433,6 +443,14 @@ def _trace_prefix_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _sandbox_image_arg(value: str) -> str:
+    """Parse an explicit Docker sandbox image reference."""
+    try:
+        return validate_sandbox_image(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _positive_int(value: str) -> int:
     """Parse an execution limit that must be at least one."""
     parsed = int(value)
@@ -475,7 +493,7 @@ def main():
                        help="(deprecated) Always-sandbox mode is now the default")
     p_run.add_argument("--mcp-server", action="store_true", default=False,
                        help="(deprecated) MCP server mode is now the default")
-    p_run.add_argument("--sandbox-image", default=None,
+    p_run.add_argument("--sandbox-image", type=_sandbox_image_arg, default=None,
                        help="Docker image for sandbox (default: claw-eval-agent:latest)")
     p_run.add_argument("--trace-prefix", type=_trace_prefix_arg, default="openclaw",
                        help="Prefix for trace directory name (default: openclaw)")
@@ -559,7 +577,7 @@ Task filtering examples:
               "request). For C tasks each round gets its own budget, so the worst-case "
               "total wall is approximately this x max_rounds (configured in task.yaml)."))
     p_batch.add_argument("--trials", type=_positive_int, default=1, help="Number of trials per task (default: 1)")
-    p_batch.add_argument("--sandbox-image", default=None,
+    p_batch.add_argument("--sandbox-image", type=_sandbox_image_arg, default=None,
                          help="Docker image for sandbox (default: claw-eval-agent:latest)")
     p_batch.add_argument("--sandbox", action="store_true", default=False,
                          help="(deprecated) Always-sandbox mode is now the default")

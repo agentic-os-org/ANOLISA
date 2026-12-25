@@ -239,7 +239,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--parallel N` | 4 | 并行 agent worker 数 |
 | `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
 | `--timeout N` | 600 | agent 超时(秒) |
-| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像 |
+| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像（指定时不可为空白，且禁止空白字符、控制字符或以 `-` 开头；会在 `--dry-run`、配置写入与容器启动前校验） |
 | `--tasks-file` | — | UTF-8 文本文件（兼容 BOM），每行一个精确任务目录名（路径自动去首尾空白并展开 `~`，禁止目录） |
 | `--tasks-string` | — | 逗号分隔的单段精确任务目录名（限定在 `--tasks-dir` 下，与 `--tasks-file` 互斥） |
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |

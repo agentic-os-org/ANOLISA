@@ -69,6 +69,7 @@ from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        load_task_yaml, log,
                        mock_mcp_name, sandbox_mcp_name, task_agent_id,
                        validate_task_dir_name, validate_task_id)
+from .sandbox_helpers import resolve_sandbox_image
 from .skill_generator import cleanup_task_skill
 
 # Fixed sandbox tool names (from mcp_sandbox_tools.py)
@@ -664,6 +665,7 @@ class ToolInjector:
         """
         if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1:
             raise ValueError(f"parallel must be a positive integer, got {parallel!r}")
+        resolved_image = resolve_sandbox_image(sandbox_image)
 
         # Refuse an unusable config before loading tasks or running configure_openclaw.py.
         _load_openclaw_config(self.config_path)
@@ -726,7 +728,7 @@ class ToolInjector:
             from claw_eval.runner.sandbox_runner import SandboxRunner
 
             task_def = TaskDefinition.from_yaml(task_yaml)
-            sandbox_cfg = SandboxConfig(image=sandbox_image or "claw-eval-agent:latest")
+            sandbox_cfg = SandboxConfig(image=resolved_image)
             runner = SandboxRunner(sandbox_cfg)
 
             # Compute a deterministic host port for this task slot
@@ -748,7 +750,7 @@ class ToolInjector:
             slot_info["sandbox_host_port"] = sandbox_host_port
             slot_info["sandbox_runner"] = runner
             slot_info["task_def"] = task_def
-            slot_info["sandbox_image"] = sandbox_image or "claw-eval-agent:latest"
+            slot_info["sandbox_image"] = resolved_image
 
             task_slots[task_yaml] = slot_info
 
