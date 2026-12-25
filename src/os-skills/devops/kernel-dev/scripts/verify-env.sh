@@ -427,6 +427,7 @@ EOF
         wait "$make_pid" || exit 2
         make_pid=""
         [ -f "test_module.ko" ] || exit 3
+        [ -s "test_module.ko" ] || exit 3
         [ -r "test_module.ko" ] || exit 4
     ) &
     COMPILE_PID=$!

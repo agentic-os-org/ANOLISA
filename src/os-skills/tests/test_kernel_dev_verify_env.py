@@ -63,7 +63,7 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
             '  echo "GNU Make 4.3"\n'
             "  exit 0\n"
             "fi\n"
-            ": > test_module.ko\n"
+            "echo module > test_module.ko\n"
             "exit 0\n"
         ),
         "kmod": '#!/bin/sh\necho "kmod version 28"\n',
@@ -119,9 +119,12 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
 
 
 def run_verify_env(
-    root: Path, bash: str, *, build_dir_mode: str, probe=None
+    root: Path, bash: str, *, build_dir_mode: str, probe=None, empty_module=False
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
+    if empty_module:
+        make = bindir / "make"
+        make.write_text(make.read_text().replace("echo module >", ": >"))
     if probe is not None:
         # Only override --version: a successful mock build must not hide a bad probe.
         tool, banner, status = probe
@@ -185,6 +188,15 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertIn("Build directory exists:", proc.stdout)
         self.assertIn("Kbuild Makefile exists", proc.stdout)
         self.assertIn("Environment is ready for kernel development", proc.stdout)
+
+    def test_empty_module_is_not_a_successful_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_verify_env(
+                Path(tmp).resolve(), self.bash, build_dir_mode="valid_symlink", empty_module=True
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Test module compilation produced no output", proc.stdout)
+        self.assertNotIn("Test module compiled successfully", proc.stdout)
 
     def check_probe(self, tool, banner, status, error=None):
         with tempfile.TemporaryDirectory() as tmp:

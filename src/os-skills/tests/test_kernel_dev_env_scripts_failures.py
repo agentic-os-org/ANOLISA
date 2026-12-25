@@ -116,7 +116,7 @@ def build_verify_fixture(
         "rpm": '#!/bin/sh\necho "1.0.0"\nexit 0\n',
         "gcc": f'#!/bin/sh\n[ "$1" = "-print-file-name=plugin" ] && {{ echo "{plugin_dir}"; exit 0; }}\necho "gcc (GCC) 12.3.1"\n',
         "cc": "#!/bin/sh\nexit 0\n",
-        "make": '#!/bin/sh\n[ "$1" = "--version" ] && { echo "GNU Make 4.3"; exit 0; }\n: > test_module.ko\nexit 0\n',
+        "make": '#!/bin/sh\n[ "$1" = "--version" ] && { echo "GNU Make 4.3"; exit 0; }\necho module > test_module.ko\nexit 0\n',
         "kmod": '#!/bin/sh\necho "kmod version 28"\n',
         "git": '#!/bin/sh\necho "git version 2.43.0"\n',
         "ccache": '#!/bin/sh\necho "ccache version 4.9"\n',
@@ -357,7 +357,7 @@ class TestVerifyEnvFailures(unittest.TestCase):
             rec = root / "recorded-makefile"
             proc = run_verify(
                 root, self.bash, extra_env={"TMPDIR": str(spaced)},
-                stub_overrides={"make": f'#!/bin/sh\n[ "$1" = "--version" ] && {{ echo "GNU Make 4.3"; exit 0; }}\ncat Makefile > {shlex.quote(str(rec))}\n: > test_module.ko\nexit 0\n'},
+                stub_overrides={"make": f'#!/bin/sh\n[ "$1" = "--version" ] && {{ echo "GNU Make 4.3"; exit 0; }}\ncat Makefile > {shlex.quote(str(rec))}\necho module > test_module.ko\nexit 0\n'},
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn('$(MAKE) -C "$(KERNEL_DIR)" M="$(CURDIR)" modules', rec.read_text(encoding="utf-8"))
@@ -401,7 +401,7 @@ class TestVerifyEnvFailures(unittest.TestCase):
                 "#!/bin/sh\n"
                 '[ "$1" = "--version" ] && { echo "GNU Make 4.3"; exit 0; }\n'
                 f"printf '%s\\n%s\\n' \"$PWD\" \"$TMPDIR\" > {shlex.quote(str(recorded))}\n"
-                ": > test_module.ko\n"
+                "printf module > test_module.ko\n"
                 "exit 0\n"
             )
             proc = run_verify(

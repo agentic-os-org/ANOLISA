@@ -48,7 +48,8 @@ make() {
     case "$MODE" in
         compile-fails) echo "fixture build error" >&2; return 2 ;;
         no-output) return 0 ;;
-        *) touch test_module.ko ;;
+        zero-output) touch test_module.ko ;;
+        *) printf module > test_module.ko ;;
     esac
 }
 """
@@ -84,7 +85,7 @@ make() {
                     self.assertTrue(workspace.is_dir())
                 self.assertEqual(calls, [], result.stdout + result.stderr)
                 self.assertIn("counts 0 1", result.stdout)
-            elif mode in ("compile-fails", "no-output"):
+            elif mode in ("compile-fails", "no-output", "zero-output"):
                 self.assertEqual(calls, [str(workspace)])
                 self.assertIn("counts 0 1", result.stdout)
                 self.assertFalse(workspace.exists())
@@ -110,6 +111,9 @@ make() {
 
     def test_failed_build_is_reported_and_cleaned(self):
         self.check("compile-fails")
+
+    def test_empty_artifact_is_reported_and_cleaned(self):
+        self.check("zero-output")
 
     def test_build_without_artifact_is_reported_and_cleaned(self):
         self.check("no-output")
