@@ -418,15 +418,20 @@ def derive_response_status(
                 for item in detail
             ):
                 return 422
-            error = parsed.get("error")
             if (
-                isinstance(error, str)
-                and error.strip()
-                and isinstance(call_name, str)
+                isinstance(call_name, str)
                 and call_name.startswith("ce-sb-")
                 and "__" in call_name
             ):
-                return 500
+                error = parsed.get("error")
+                if isinstance(error, str) and error.strip():
+                    return 500
+                # /exec returns -1 for timeout and -N for a signal. Positive
+                # codes are completed commands, e.g. grep finding no match.
+                if call_name.endswith("__Bash"):
+                    code = parsed.get("exit_code")
+                    if type(code) is int and code < 0:
+                        return 500
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return 500 if is_error else 200

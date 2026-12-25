@@ -844,6 +844,9 @@ If its JSON reply contains a nonblank top-level `error` string, the trace
 keeps the reply and records a failed tool result and dispatch (status 500).
 A later successful retry remains a separate success. Text inside a file
 read by `Read` does not set the operation status.
+For sandbox `Bash`, a negative `exit_code` means a timeout or termination
+by a signal. Reconvert affected sessions so these attempts count as failures.
+A positive exit code still counts as a completed command.
 
 Gateway health checks, including polling after a restart, and local mock service
 resets bypass HTTP proxies set in the environment. Set `gateway.port` in

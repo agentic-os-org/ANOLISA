@@ -154,6 +154,14 @@ def test_virtual_dispatch_respects_joined_results(
 @pytest.mark.parametrize(
     ("name", "payload", "failed"),
     [
+        ("ce-sb-T093__Bash", {"exit_code": -1, "stderr": "Timed out"}, True),
+        ("ce-sb-T093__Bash", {"exit_code": -9, "stdout": ""}, True),
+        ("ce-sb-T093__Bash", {"exit_code": 0, "stdout": "exit_code: -1"}, False),
+        ("ce-sb-T093__Bash", {"exit_code": 1}, False),
+        ("ce-sb-T093__Bash", {"exit_code": "-1"}, False),
+        ("ce-sb-T093__Read", {"exit_code": -1}, False),
+        ("ce-mock-T093__Bash", {"exit_code": -1}, False),
+        ("Bash", {"exit_code": -1}, False),
         ("ce-sb-T093__Read", {"error": "File not found"}, True),
         ("ce-sb-T093__Edit", {"error": "No matching text"}, True),
         ("ce-sb-T093__Read", {"content": '{"error":"file data"}'}, False),
