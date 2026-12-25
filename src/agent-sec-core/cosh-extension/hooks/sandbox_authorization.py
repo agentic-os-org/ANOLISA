@@ -407,13 +407,27 @@ BLOCK_PATTERNS = [
     (r":\(\)\s*\{", "fork bomb"),
 ]
 
-# Match leading sudo prefix with common non-interactive options (not -i/-s).
+# Match a leading sudo prefix with its common non-interactive options.
+#   sudo cmd
+#   sudo -n cmd
+#   sudo -u root cmd
+#   sudo -E -n cmd
+#   sudo -- cmd
+# Interactive invocations (-i/-s) are intentionally left unstripped.
+_SUDO_LONG_ARG_NAMES = r"(?:user|group|host|prompt|chroot|chdir)"
+_SUDO_OPT_VAL = r"(?:'[^']*'|\"(?:\\.|[^\"\\])*\"|[^\s'\"]+)"
 _SUDO_PREFIX_RE = re.compile(
     r"^sudo\s+"
-    r"(?:(?:-[nEbkKHPvA]+|--(?:non-interactive|preserve-env|reset-timestamp))\s+)*"
-    r"(?:(?:-[uUgcCTt])\s+\S+\s+)*"
-    r"(?:--\s+)?"
+    r"(?:"
+    r"(?:-[nEbkKHPvA]+|--(?:non-interactive|preserve-env|reset-timestamp))\s+"
+    rf"|(?:--{_SUDO_LONG_ARG_NAMES}={_SUDO_OPT_VAL})\s+"
+    rf"|(?:(?:-[uUgcCTthpr]|--{_SUDO_LONG_ARG_NAMES})\s+{_SUDO_OPT_VAL}\s+)"
+    r")*"
+    r"(?:(--)\s+)?"
 )
+
+
+_SUDO_PREFIX_SUBSTITUTION_MARKERS = ("$(", "`", "<(", ">(")
 
 _COSH_RC_MAC_DOMAIN = b"cosh-rc-v1\x00"
 _COSH_RC_KEY_SIZE = 32
@@ -427,12 +441,30 @@ def matches_block_pattern(command: str) -> bool:
 
 
 def strip_sudo(command: str) -> tuple[str, bool]:
-    """Strip a leading non-interactive ``sudo`` prefix from *command*."""
+    """Strip a leading sudo prefix and its non-interactive options.
+
+    Refuse to strip when a prefix option contains a shell-executable
+    command/process substitution (``$(...)``, backticks, ``<(...)``,
+    ``>(...)``) or when an unresolved sudo option remains, preserving the
+    original semantics.
+
+    Returns:
+        (stripped_command, had_sudo): the stripped command and whether a
+        sudo prefix was present.
+    """
     cmd = command.strip()
     m = _SUDO_PREFIX_RE.match(cmd)
     if m:
+        prefix = cmd[: m.end()]
+        if any(marker in prefix for marker in _SUDO_PREFIX_SUBSTITUTION_MARKERS):
+            return command, False
         rest = cmd[m.end() :].strip()
-        if rest and not re.match(r"^-[is]\b", rest):
+        # Keep the command body and reject unresolved interactive options.
+        if (
+            rest
+            and not re.match(r"^-[is]\b", rest)
+            and (m.group(1) or not rest.startswith("-"))
+        ):
             return rest, True
     return command, False
 
