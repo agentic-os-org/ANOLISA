@@ -90,6 +90,8 @@ Judge 失败日志保留原错误码，并在 `diagnostic=` 后追加有界 JSON
 
 `plan` 或 `run` 因错误退出时，标准错误中的 `[skill-score] Command failed: diagnostic=` 行记录操作、原因和已知的系统错误号，运行时就绪检查失败时，操作字段可以区分清单解析、版本核验、镜像回执核验和本地镜像检查。文件名限于预定义名称。探针未完整执行时，`report.execution[]` 可包含失败类型 `failure_kind` 和采证原因列表 `collection_errors`。业务完成情况和评分仍由原有字段表示。
 
+配套的 Worker 与 CLI 支持在 `run` 中逐条校验执行事件，整次请求仍共享证据预算。探针证据被拒绝时，可在标准错误中查找 `[skill-score] Evidence rejected: diagnostic=`。该行 JSON 包含文件类别和拒绝原因，例如 `json_record_limit_exceeded` 表示单条结构超限，`json_request_budget_exceeded` 表示本次请求的剩余预算不足。已知时还会记录行号、尝试序号和计数。后续重试可能成功，执行状态以最终报告为准。
+
 ## 生成计划并执行
 
 ```sh
@@ -102,6 +104,8 @@ agent-sec-cli skillsec score run \
 ```
 
 `plan` 接受含 `SKILL.md` 的目录，生成 `agent-sec-skill-score/task-v1`。内容摘要覆盖完整执行输入，包括二进制、依赖目录、路径和可执行权限。符号链接、特殊文件和超出支持边界的输入会被拒绝；模型文本审阅范围另行记录。`run` 创建并核验新的私有快照，再执行该快照。旧预览版使用部分内容摘要的任务须重新规划，不会静默升级。两个阶段之间保留 Skill 路径和内容。
+
+如果脱敏会改写某个探针的证据引用，`plan` 会给该探针分配一个无冲突的 ID。如果 `run` 提示旧任务存在这类冲突，请重新执行 `plan` 生成新的任务文件。
 
 `run -` 从 stdin 读取。输出文件必须不存在；证据目录必须不存在或为空。输出位于 Skill 之外，不能与内部证据文件重叠。stdout 输出一个公开 JSON，进度写入 stderr；平台会截断命令输出时使用文件传输。
 
