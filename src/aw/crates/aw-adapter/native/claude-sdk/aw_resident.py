@@ -36,13 +36,13 @@ else:
 
 _active: set[ManagedClient] = set()
 _poisoned = False
+_launcher_group: int | None = None
 
 
 def fail_stop(group: int) -> None:
     """Terminate the resident worker group when native cleanup cannot be confirmed."""
     if group != os.getpgrp():
         raise RuntimeError("Resident SDK host left its owned process group")
-    # Only aw run owns the foreground group.
     os.killpg(group, signal.SIGKILL)
 
 
@@ -202,10 +202,11 @@ class ManagedClient(ClaudeSDKClient):
         group = os.getpgrp()
         if scope_factory is None:
             if int(os.environ["AW_CLAUDE_RESIDENT_GROUP"]) != group:
-                raise RuntimeError("Resident clients require the AW-owned foreground group")
+                raise RuntimeError("Resident clients require the prepared foreground group")
         elif self._aw_pid != group or os.getsid(0) != group:
             raise RuntimeError("Cooperative Claude requires an isolated process started with setsid")
         self._aw_cooperative = scope_factory is not None
+        self._aw_owns_group = not self._aw_cooperative and group == _launcher_group
         self._aw_bridge = ResidentBridge(
             group, None if scope_factory is None else scope_factory(self._aw_install_routes)
         )
@@ -493,7 +494,7 @@ class ManagedClient(ClaudeSDKClient):
                 await self._aw_bridge.invocations.drain()
             except BaseException as error:
                 await self._aw_bridge._fail_and_stop("tool.after")
-                if isinstance(error, TimeoutError) and not self._aw_cooperative and (
+                if isinstance(error, TimeoutError) and self._aw_owns_group and (
                     self._aw_bridge.invocations.pending or
                     (self._aw_relay is not None and self._aw_relay.exchanges)
                 ):
@@ -554,7 +555,7 @@ class ManagedClient(ClaudeSDKClient):
                 flush=True,
             )
             # During teardown, disconnect still has a chance to stop the CLI.
-            if not self._aw_cooperative and self._aw_state not in {"closing", "closed"}:
+            if self._aw_owns_group and self._aw_state not in {"closing", "closed"}:
                 fail_stop(self._aw_bridge.group)
             raise
 
@@ -625,7 +626,7 @@ class ManagedClient(ClaudeSDKClient):
                     except Exception as error:
                         print(f"AW scope cleanup failed: {type(error).__name__}", file=sys.stderr)
         except BaseException:
-            if not native_drained and not self._aw_cooperative:
+            if not native_drained and self._aw_owns_group:
                 _poisoned = True
                 fail_stop(self._aw_bridge.group)
             raise
@@ -649,25 +650,29 @@ class ManagedClient(ClaudeSDKClient):
                 await self._aw_cleanup()
 
 
-async def prepare_native() -> None:
-    """Confirm a prepared native host before its first managed SDK client."""
+def _resident_bridge(*, native: bool) -> Bridge:
     if sys.version_info < (3, 11):
         raise RuntimeError("AW resident Claude SDK requires Python >=3.11")
     if os.getpid() != os.getpgrp():
-        raise RuntimeError("Native Claude host requires its own process group; start it with setsid")
+        raise RuntimeError("Resident Claude host requires its own process group; start it with setsid")
     bridge = Bridge()
-    if not bridge.config.get("resident_policy_reload"):
+    if native and not bridge.config.get("resident_policy_reload"):
         raise RuntimeError("Native Claude startup requires aw instance prepare")
     os.environ["AW_CLAUDE_RESIDENT_GROUP"] = str(os.getpgrp())
     os.environ["AW_CLAUDE_RESIDENT"] = "1"
+    return bridge
+
+
+async def prepare_native() -> None:
+    """Confirm a prepared native host before its first managed SDK client."""
+    bridge = _resident_bridge(native=True)
     await Scope(bridge.config).ready()
     bridge.ready()
 
 
 def main() -> None:
     """Start a script/module host without creating a model client during readiness."""
-    if sys.version_info < (3, 11):
-        raise RuntimeError("AW resident Claude SDK requires Python >=3.11")
+    global _launcher_group
     args = sys.argv[1:]
     if args[:1] == ["--"]:
         args = args[1:]
@@ -675,20 +680,20 @@ def main() -> None:
         raise ValueError("Use python -m aw_claude -- script.py or -m application")
     if args[0] != "-m" and not args[0].endswith(".py"):
         raise ValueError("Resident hosts require a Python script or -m module")
-    if os.getpid() != os.getpgrp():
-        raise RuntimeError("Resident bootstrap requires aw run foreground group ownership")
-    os.environ["AW_CLAUDE_RESIDENT_GROUP"] = str(os.getpgrp())
-    os.environ["AW_CLAUDE_RESIDENT"] = "1"
-    bridge = Bridge()
+    bridge = _resident_bridge(native=False)
     if bridge.config.get("resident_policy_reload"):
         asyncio.run(Scope(bridge.config).ready())
     bridge.ready()
-    if args[0] == "-m":
-        sys.argv = args[1:]
-        runpy.run_module(args[1], run_name="__main__", alter_sys=True)
-    else:
-        sys.argv = args
-        sys.path.insert(0, str(Path(args[0]).resolve().parent))
-        runpy.run_path(args[0], run_name="__main__")
+    _launcher_group = os.getpgrp()
+    try:
+        if args[0] == "-m":
+            sys.argv = args[1:]
+            runpy.run_module(args[1], run_name="__main__", alter_sys=True)
+        else:
+            sys.argv = args
+            sys.path.insert(0, str(Path(args[0]).resolve().parent))
+            runpy.run_path(args[0], run_name="__main__")
+    finally:
+        _launcher_group = None
     if _active or _poisoned:
         raise RuntimeError("Resident host exited with unclosed or failed SDK tasks")

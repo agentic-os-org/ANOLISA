@@ -78,9 +78,10 @@ Claude client rules:
 - **Client shutdown**: During `disconnect()`, AW still tries to stop the SDK
   subprocess and drain callbacks if the interrupt fails. If native work cannot
   drain, AW terminates the foreground group managed by `aw run`. Configure the
-  supervisor to restart that group. With [cooperative attach](../agents/claude-sdk.md),
-  AW closes only the affected client and reports the error. The host group stays
-  alive. After native work drains, AW logs unconfirmed session or Scope cleanup
+  supervisor to restart that group.
+  With [native startup or cooperative attach](../agents/claude-sdk.md),
+  AW reports the error and retires only the affected client. The host group stays alive.
+  After native work drains, AW logs unconfirmed session or Scope cleanup
   to stderr and preserves the disconnect result.
 - **Planned shutdown**: Drain active requests before sending a termination signal.
   Set `shutdown_grace_ms` on the target to allow time for cleanup. The default

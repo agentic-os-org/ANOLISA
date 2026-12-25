@@ -398,6 +398,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                         client = await connected()
                         bridge = client._aw_bridge
                         client._aw_cooperative = fault not in ("release", "managed", "managed-stop", "finish", "pending")
+                        client._aw_owns_group = not client._aw_cooperative
                         client._aw_observe_sessions = True
                         client._aw_relay = SimpleNamespace(close=AsyncMock())
                         bridge.session_disconnected = AsyncMock()

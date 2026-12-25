@@ -191,10 +191,12 @@ Runtime rules:
 > [!IMPORTANT]
 > Start the dedicated host in its own process group with `setsid python native_host.py`.
 > AW rejects hosts without their own process group before readiness.
-> Like `aw run`, `prepare_native()` uses managed clients. AW can send `SIGKILL`
-> to the dedicated group only if native work cannot drain. During disconnect,
-> AW still tries to stop the CLI and drain callbacks after an interrupt failure.
-> Once they drain, AW logs unconfirmed Scope cleanup and preserves the native result.
+> With `prepare_native()`, the application owns the group. If an interrupt or
+> callback drain fails, AW withholds the unconfirmed result and reports the
+> error. Disconnect the affected client. The host and other clients can continue.
+> AW still tries to stop the CLI and drain callbacks during disconnect.
+> If native work cannot drain, the task reservation can block idle policy updates.
+> After native work drains, AW logs unconfirmed Scope cleanup and preserves the native result.
 
 1. Add one-time AW preparation to your Python host, keep `aw_claude.create_client`
    for every client, close every client, and release the binding in `finally`:
