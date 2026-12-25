@@ -117,7 +117,7 @@ def check_map(fd: int, stride: int = STRIDE) -> None:
 
 
 def map_region(
-    fd: int, stride: int = STRIDE, *, launcher_verified: bool = False
+    fd: int, stride: int = STRIDE, *, sender_verified: bool = False
 ) -> mmap.mmap:
     """Validate and map the same open file, even if the caller reuses its FD."""
     if type(fd) is not int or not 0 <= fd < 2**31:
@@ -128,8 +128,8 @@ def map_region(
         if fcntl.fcntl(owned, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR:
             raise AwError("tid_carrier_invalid_map")
         info = os.fstat(owned)
-        if launcher_verified:
-            # A BPF array uses an anonymous inode. The launcher must verify
+        if sender_verified:
+            # A BPF array uses an anonymous inode. The sender must verify
             # its ID and shape before delegation to a worker without fdinfo.
             if stat.S_IFMT(info.st_mode):
                 raise AwError("tid_carrier_invalid_map")

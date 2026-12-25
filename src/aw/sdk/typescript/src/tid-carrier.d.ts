@@ -79,3 +79,17 @@ export function createSightSessionWriter(fd: number, handoff: unknown, binding: 
   ): T;
   close(): void;
 };
+
+/** Block during worker setup until one authenticated v3 handoff or an error. */
+export function connectSightSessionWriterSync(options: {
+  /** Defaults to AW_SIGHT_CARRIER_SOCKET or /run/agent-sec-core/carrier.sock. */
+  socketPath?: string;
+  /** Expected listener UID from trusted deployment settings. */
+  peerUid: number;
+  /** Optional expected UUIDs from an independent registration record. */
+  registrationId?: string;
+  instanceKey?: string;
+  awInstanceId: string;
+  /** Receive timeout in milliseconds, from 1 to 60000. Default 1000. */
+  timeoutMs?: number;
+}): ReturnType<typeof createSightSessionWriter>;

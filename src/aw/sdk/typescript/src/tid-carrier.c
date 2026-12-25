@@ -4,12 +4,15 @@
 #include <limits.h>
 #include <linux/bpf.h>
 #include <node_api.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -267,7 +270,7 @@ static napi_value create(napi_env env, napi_callback_info call) {
     if (mode)
         stride = sizeof(struct digest_entry);
     carrier->size = AW_TID_SLOTS * stride;
-    /* The v3 launcher verifies the anonymous map before delegation. Its
+    /* The v3 sender verifies the anonymous map before delegation. Its
      * worker can lack both fdinfo and permission to issue bpf(2). */
     if (pinned ? (mode || valid_map(fd, stride)) : valid_fixture(fd, carrier->size))
         carrier->entries = mmap(NULL, carrier->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -282,13 +285,115 @@ static napi_value create(napi_env env, napi_callback_info call) {
     return fn;
 }
 
+/* Linux can fit two FDs in CMSG_SPACE(sizeof(int)). Close all installed
+ * descriptors even when the payload or control record was truncated. */
+static int receive_one(int sock, char *bytes, size_t capacity, size_t *length) {
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct iovec data = {bytes, capacity};
+    struct msghdr msg = {
+        .msg_iov = &data, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    ssize_t size = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    if (size < 0)
+        return -1;
+    bool ok = size > 0 && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+    int fd = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
+            ok = false;
+            continue;
+        }
+        size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < count; i++) {
+            int next;
+            memcpy(&next, CMSG_DATA(c) + i * sizeof(int), sizeof(next));
+            if (fd < 0)
+                fd = next;
+            else {
+                close(next);
+                ok = false;
+            }
+        }
+    }
+    if (!ok && fd >= 0) {
+        close(fd);
+        return -1;
+    }
+    *length = (size_t)size;
+    return fd;
+}
+
+/* Own both descriptors across the synchronous JS mapping callback. A failed
+ * callback sends nothing. JS releases the mapping if the final send fails. */
+static napi_value connect_sight(napi_env env, napi_callback_info cb) {
+    napi_value args[4], self, values[2], ack;
+    size_t argc = 4, len;
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    uint32_t uid;
+    int32_t timeout;
+    if (napi_get_cb_info(env, cb, &argc, args, &self, NULL) != napi_ok || argc != 4 ||
+        napi_get_value_string_utf8(env, args[0], NULL, 0, &len) != napi_ok ||
+        len >= sizeof(addr.sun_path) ||
+        napi_get_value_string_utf8(env, args[0], addr.sun_path, sizeof(addr.sun_path), &len) != napi_ok ||
+        addr.sun_path[0] != '/' || strlen(addr.sun_path) != len ||
+        napi_get_value_uint32(env, args[1], &uid) != napi_ok ||
+        napi_get_value_int32(env, args[2], &timeout) != napi_ok || timeout < 1 || timeout > 60000)
+        return fail(env, "tid_carrier_invalid_call");
+
+    int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+        return fail(env, "tid_carrier_handoff_failed");
+    int fd = -1;
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    struct pollfd event = {.fd = sock, .events = POLLIN};
+    char packet[4096], reply[160];
+    const char *error = "tid_carrier_handoff_failed";
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) ||
+        getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof(peer))
+        goto done;
+    if (peer.uid != uid) {
+        error = "tid_carrier_binding_mismatch";
+        goto done;
+    }
+    if (poll(&event, 1, timeout) <= 0)
+        goto done;
+    fd = receive_one(sock, packet, sizeof(packet), &len);
+    if (fd < 0) {
+        error = "tid_carrier_invalid_handoff";
+        goto done;
+    }
+    if (napi_create_int32(env, fd, &values[0]) != napi_ok ||
+        napi_create_buffer_copy(env, len, packet, NULL, &values[1]) != napi_ok ||
+        napi_call_function(env, self, args[3], 2, values, &ack) != napi_ok ||
+        napi_get_value_string_utf8(env, ack, reply, sizeof(reply), &len) != napi_ok ||
+        !len || len >= sizeof(reply) - 1 || send(sock, reply, len, MSG_NOSIGNAL) != (ssize_t)len)
+        goto done;
+    error = NULL;
+done:
+    if (fd >= 0)
+        close(fd);
+    close(sock);
+    bool pending = false;
+    napi_is_exception_pending(env, &pending);
+    if (pending)
+        return NULL;
+    return error ? fail(env, error) : self;
+}
+
 NAPI_MODULE_INIT() {
     (void)exports;
     static char digest_mode;
-    napi_value fn, digest;
+    napi_value fn, digest, connect_fn;
     if (napi_create_function(env, "create", NAPI_AUTO_LENGTH, create, NULL, &fn) != napi_ok ||
         napi_create_function(env, "sightV3", NAPI_AUTO_LENGTH, create, &digest_mode, &digest) != napi_ok ||
-        napi_set_named_property(env, fn, "sightV3", digest) != napi_ok)
+        napi_set_named_property(env, fn, "sightV3", digest) != napi_ok ||
+        napi_create_function(env, "connectSight", NAPI_AUTO_LENGTH, connect_sight, NULL, &connect_fn) != napi_ok ||
+        napi_set_named_property(env, fn, "connectSight", connect_fn) != napi_ok)
         return NULL;
     return fn;
 }

@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { AwError, Task } from "./client.mjs";
+import { parseExactJson } from "./transport.mjs";
 import { AsyncPublication } from "./async-publication.mjs";
 import { takeWorkerBinding } from "./profile-call.mjs";
 
@@ -320,7 +321,13 @@ class SyncPublication {
   }
 }
 
-/** Borrow the launcher-verified AgentSight v3 table for this runtime. */
+function validUuid(value) {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(value) &&
+    value !== "00000000-0000-0000-0000-000000000000";
+}
+
+/** Borrow the sender-verified AgentSight v3 table for this runtime. */
 export function createSightSessionWriter(fd, handoff, binding) {
   if (process.arch !== "x64" || process.platform !== "linux")
     throw new AwError("tid_carrier_bpf_architecture");
@@ -329,9 +336,7 @@ export function createSightSessionWriter(fd, handoff, binding) {
       handoff[3]?.carrier_abi !== 3)
     throw new AwError("tid_carrier_invalid_abi");
   const { registrationId, awInstanceId } = binding ?? {};
-  if (typeof registrationId !== "string" ||
-      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(registrationId) ||
-      registrationId === "00000000-0000-0000-0000-000000000000" ||
+  if (!validUuid(registrationId) ||
       handoff[3].registration_id !== registrationId ||
       typeof awInstanceId !== "string" || !awInstanceId.trim())
     throw new AwError("tid_carrier_binding_mismatch");
@@ -364,4 +369,41 @@ export function createSightSessionWriter(fd, handoff, binding) {
   };
   publish.close = () => write();
   return publish;
+}
+
+/** Receive one map at worker startup, before admitting any tool calls. */
+export function connectSightSessionWriterSync({
+  socketPath = process.env.AW_SIGHT_CARRIER_SOCKET ?? "/run/agent-sec-core/carrier.sock",
+  peerUid, registrationId, instanceKey, awInstanceId, timeoutMs = 1000,
+}) {
+  if (typeof socketPath !== "string" || !socketPath.isWellFormed() ||
+      !Number.isInteger(peerUid) || peerUid < 0 || peerUid >= 0xffffffff ||
+      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
+    throw new AwError("tid_carrier_invalid_call");
+  const { connectSight } = addon();
+  if (!connectSight) throw new AwError("tid_carrier_native_unavailable");
+  let writer;
+  try {
+    connectSight(socketPath, peerUid, timeoutMs, (fd, packet) => {
+      let handoff;
+      try {
+        handoff = parseExactJson(new TextDecoder("utf-8", { fatal: true }).decode(packet));
+      } catch {
+        throw new AwError("tid_carrier_invalid_handoff");
+      }
+      const status = handoff?.[3];
+      if (!validUuid(status?.instance_key) ||
+          (instanceKey !== undefined && status.instance_key !== instanceKey) ||
+          (registrationId !== undefined && status.registration_id !== registrationId))
+        throw new AwError("tid_carrier_binding_mismatch");
+      writer = createSightSessionWriter(fd, handoff, {
+        registrationId: status.registration_id, awInstanceId,
+      });
+      return JSON.stringify({ registration_id: status.registration_id, carrier_abi: 3 });
+    });
+    return writer;
+  } catch (error) {
+    writer?.close();
+    throw error;
+  }
 }

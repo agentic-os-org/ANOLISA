@@ -676,6 +676,50 @@ SDK 在本地计算 SHA-256，AW 仅收到
 已发布的 0.3.1 SDK 尚未提供此写入器。宿主为每次会话生命周期提供唯一键，
 向策略下发端和工具派发端传递同一个键。排队任务保留原键。重建会话时使用新键。
 
+#### 在工作进程启动时直接接收标记表
+
+在实际写表的工作进程中，派发工具前调用一次可选的 SDK 客户端。
+Node.js 需重新[编译原生扩展](../providers/sec-core.md)。
+从可信部署配置取得监听方 UID（`peer_uid` 或 `peerUid`）。
+使用已准入的 AW 实例 ID（`aw_id` 或 `awId`）在本地核对任务归属。
+
+```python
+from aw_sdk.sight_session_writer import SightSessionWriter
+
+writer = SightSessionWriter.connect(peer_uid=peer_uid, aw_instance_id=aw_id)
+```
+
+```js
+import { connectSightSessionWriterSync } from "@anolisa/aw-sdk/tid-carrier";
+
+const writer = connectSightSessionWriterSync({ peerUid, awInstanceId: awId });
+```
+
+客户端按下列顺序选用首个已配置的路径。使用可信的运行环境，保护端点及其父目录，防止其他进程替换端点。
+
+1. 显式指定的绝对路径（Python 首个位置参数或 Node.js 的 `socketPath`）。
+2. 环境变量 `AW_SIGHT_CARRIER_SOCKET`。
+3. `/run/agent-sec-core/carrier.sock`。
+
+工作进程通过 `AF_UNIX/SOCK_SEQPACKET` 连接并核验监听方 UID。
+发送方须先核验连接进程、登记归属、Map ID 和数组规格。
+在一个报文中通过 `SCM_RIGHTS` 发送一个 FD，并附上 `[3, 1024, 64, status]`。
+UTF-8 JSON 正文最多 4096 字节。工作进程须能建立共享可写映射，无需读取
+`/proc/self/fdinfo` 或调用 `bpf()`。
+
+SDK 要求 `status.carrier_abi = 3`，且 `status.registration_id` 和
+`status.instance_key` 均为非零 UUID。发送方从 Runtime 登记记录提供这两个值。
+宿主有独立登记记录时，可传入一个或两个预期值。Python 使用 `registration_id` 和
+`instance_key`，Node.js 使用 `registrationId` 和 `instanceKey`。不匹配时停止交付。
+
+映射成功后，SDK 在同一连接发送 `{registration_id, carrier_abi: 3}`，
+随即关闭连接及收到的 FD。接收超时默认为 1000 毫秒，取值范围为 1 至 60000 毫秒。
+
+失败时保持受保护任务暂停。发送方须核验回执。等待策略生效并确认防护覆盖后，
+按下方第 3、4 步使用和关闭写入器。
+
+#### 使用可信启动器交付的描述符
+
 1. 由可信启动器核验接收方、PID 命名空间、实例、Map ID 和数组规格。
    使用带 `BPF_F_MMAPABLE` 的可写数组，键为 32 位，共 1,024 项，每项 64 字节。
    通过私有通道交付设有 close-on-exec 的 FD 和 `[3, 1024, 64, status]`。
