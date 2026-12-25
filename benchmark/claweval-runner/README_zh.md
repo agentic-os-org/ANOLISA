@@ -1075,6 +1075,12 @@ Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。�
 只要任务总分或双方都有记录的任一维度分数不同，两个汇总工具都会略去旧报告的失败原因，
 并保留当前的分数和判定结果。旧报告缺少的分数不参与比较。
 
+`scripts/analyze.py` 或 `scripts/summarize_results.py` 读取逐次试验报告时，如果某个报告
+在加载时抛出 `OSError`、`ValueError` 或 `RecursionError`，会跳过该文件并在 stderr 输出
+`Skipping <path>: <error>` 警告。这包括无效 UTF-8、重复字段以及深层嵌套的 JSON 元数据
+（`RecursionError`）。格式错误的 JSON 会被直接跳过而不输出警告。同目录下其他可读报告
+仍会正常加载并纳入汇总。
+
 在表格和 CSV 汇总中，如果同一任务的每次试验都有唯一的正整数编号，Trial 列会沿用这些编号。
 例如，使用 `--retry-failed` 时，如果第 1 次试验仍在等待重试，首行可能显示为 #2。
 如果编号不满足上述条件，两个脚本都会按文件中的行序从 #1 开始为该任务编号。
