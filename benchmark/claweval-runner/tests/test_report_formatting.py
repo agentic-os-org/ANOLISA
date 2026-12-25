@@ -568,6 +568,132 @@ def test_load_reports_isolates_unreadable_json(
     assert "good.json" not in warning
 
 
+def _raise_recursion_when_loading(
+    target: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Inject RecursionError for target without relying on JSON depth limits."""
+    original_load = json.load
+    loaded: list[str] = []
+    target_path = target.resolve()
+
+    def load(stream, *args, **kwargs):
+        name = getattr(stream, "name", None)
+        if name is not None:
+            loaded.append(Path(name).name)
+            if Path(name).resolve() == target_path:
+                raise RecursionError(
+                    "maximum recursion depth exceeded while decoding a JSON object"
+                )
+        return original_load(stream, *args, **kwargs)
+
+    monkeypatch.setattr(json, "load", load)
+    return loaded
+
+
+def _run_cli(entrypoint: ModuleType) -> None:
+    try:
+        entrypoint.main()
+    except SystemExit as error:
+        assert error.code in (None, 0), error.code
+
+
+def test_load_reports_isolates_deeply_nested_json(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nested = tmp_path / "nested.json"
+    nested.write_text(json.dumps({"trace_file": "nested.jsonl"}), encoding="utf-8")
+    valid = {"trace_file": "good.jsonl", "status": "succ"}
+    (tmp_path / "good.json").write_text(json.dumps(valid), encoding="utf-8")
+    loaded = _raise_recursion_when_loading(nested, monkeypatch)
+
+    assert entrypoint.load_reports(str(tmp_path)) == {"good.jsonl": valid}
+    assert sorted(loaded) == ["good.json", "nested.json"]
+    warning = capsys.readouterr().err
+    assert "Skipping" in warning and "nested.json" in warning
+    assert "maximum recursion depth exceeded" in warning
+    assert "good.json" not in warning
+
+
+def test_report_cli_keeps_readable_report_next_to_nested_json(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = {
+        "task_id": "T001",
+        "task_name": "Nested report",
+        "difficulty": "easy",
+        "avg_passed": False,
+        "trials": [{"trace": "T001_abc.jsonl", "passed": False, "task_score": 0}],
+    }
+    report = {
+        "trace_file": "T001_abc.jsonl",
+        "status": "fail",
+        "failure_classification": {
+            "category": "tool_error",
+            "key_reason_zh": "timeout",
+        },
+    }
+    if hasattr(entrypoint, "build_summary_table"):
+        trace_dir = tmp_path / "traces" / "batch"
+        trace_dir.mkdir(parents=True)
+        (trace_dir / "batch_results.json").write_text(
+            json.dumps([task]), encoding="utf-8"
+        )
+        output = tmp_path / "results"
+        reports = output / "batch" / "reports"
+        reports.mkdir(parents=True)
+        monkeypatch.setattr(
+            entrypoint,
+            "load_config",
+            lambda *args: {
+                "trace_dir": str(trace_dir),
+                "tasks_dir": str(tmp_path),
+                "judge_api_key": "offline",
+                "judge_model_id": "offline-model",
+                "judge_base_url": "",
+            },
+        )
+        monkeypatch.setattr(entrypoint, "generate_reports", lambda **kwargs: None)
+        argv = [
+            "analyze.py",
+            "--trace-dir",
+            str(trace_dir),
+            "--output-dir",
+            str(output),
+        ]
+    else:
+        batch = tmp_path / "batch_results.json"
+        batch.write_text(json.dumps([task]), encoding="utf-8")
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        argv = [
+            "summarize_results.py",
+            "--input",
+            str(batch),
+            "--report-dir",
+            str(reports),
+        ]
+    (reports / "good.json").write_text(json.dumps(report), encoding="utf-8")
+    nested = reports / "nested.json"
+    nested.write_text(json.dumps({"trace_file": "nested.jsonl"}), encoding="utf-8")
+    loaded = _raise_recursion_when_loading(nested, monkeypatch)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    _run_cli(entrypoint)
+
+    assert "nested.json" in loaded and "good.json" in loaded
+    captured = capsys.readouterr()
+    assert "nested.json" in captured.err
+    assert "good.json" not in captured.err
+    assert "maximum recursion depth exceeded" in captured.err
+    assert "tool_error | timeout" in captured.out
+
+
 @pytest.mark.parametrize(
     "payload",
     [

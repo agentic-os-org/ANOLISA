@@ -1552,6 +1552,14 @@ shared dimension score differs, even when both grades failed. The trial
 keeps its current scores and verdict. Missing scores in older reports do
 not count as mismatches.
 
+When `scripts/analyze.py` or `scripts/summarize_results.py` loads trial
+reports, a report that raises `OSError`, `ValueError` or `RecursionError`
+is skipped with a `Skipping <path>: <error>` warning on stderr. This
+includes invalid UTF-8, duplicate fields and deeply nested JSON metadata
+(`RecursionError`). Malformed JSON is skipped without a warning. Other
+readable reports in the same directory are still loaded and included in
+the summary.
+
 In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
