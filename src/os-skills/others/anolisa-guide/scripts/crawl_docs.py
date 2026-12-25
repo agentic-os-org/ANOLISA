@@ -428,8 +428,8 @@ def _fence_language(pre: Any) -> str:
                 return name[len("language-"):]
     return ""
 def _sanitize_link_title(title: str) -> str:
-    """Keep control characters in a link title from breaking Markdown."""
-    return re.sub(r"[\x00-\x1f\x7f]", " ", title)
+    """Keep control characters and backslashes in a link title from breaking Markdown."""
+    return re.sub(r"[\x00-\x1f\x7f]", " ", title).replace("\\", "\\\\")
 
 
 def _html_int_attribute(tag: Any, attribute: str) -> int | None:
