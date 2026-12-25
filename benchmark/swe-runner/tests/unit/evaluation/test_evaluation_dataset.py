@@ -206,7 +206,40 @@ def test_duplicate_dataset_rows_cannot_share_a_verdict(tmp_path: Path, suffix: s
         assert backend.call_args.kwargs["instance_ids"] == ["case-1"]
 
 
-def test_resume_checks_newly_selected_ids_in_unchanged_dataset(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
+def test_missing_selected_row_does_not_bind_run_id(tmp_path: Path, suffix: str) -> None:
+    source = _predictions(tmp_path)
+    first = json.loads(source.read_bytes())[0]
+    source.write_text(json.dumps([first, {**first, "instance_id": "case-2"}]), encoding="utf-8")
+    dataset = tmp_path / f"tasks{suffix}"
+    rows = [{"instance_id": "case-1"}, {"instance_id": "unselected"}]
+    _write_cases(dataset, rows)
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"previous")
+    run = output / "logs/run_evaluation/manual"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+
+    with patch("swebench.run_evaluation") as backend:
+        rejected = CliRunner().invoke(app, args)
+        assert rejected.exit_code == 1, rejected.output
+        assert "missing" in rejected.output.lower() and "case-2" in rejected.output
+        backend.assert_not_called()
+        assert not run.exists()
+        assert not (output / "prediction-inputs").exists()
+        assert latest.read_bytes() == b"previous"
+
+        _write_cases(dataset, [*rows, {"instance_id": "case-2"}])
+        retry = CliRunner().invoke(app, args)
+        assert retry.exit_code == 0, retry.exception
+        backend.assert_called_once()
+        assert backend.call_args.kwargs["instance_ids"] == ["case-1", "case-2"]
+        assert (run / "local-dataset.sha256").read_text() == hashlib.sha256(dataset.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("new_id", ["case-2", "missing-case"])
+def test_resume_checks_newly_selected_ids_in_unchanged_dataset(tmp_path: Path, new_id: str) -> None:
     source = _predictions(tmp_path)
     dataset = tmp_path / "tasks.jsonl"
     _write_cases(dataset, [{"instance_id": k} for k in ("case-1", "case-2", "case-2")])
@@ -215,11 +248,14 @@ def test_resume_checks_newly_selected_ids_in_unchanged_dataset(tmp_path: Path) -
         assert CliRunner().invoke(app, args).exit_code == 0
         latest = tmp_path / "evaluate/predictions.normalized.json"
         saved = latest.read_bytes()
-        source.write_bytes(source.read_bytes().replace(b"case-1", b"case-2"))
+        digest = tmp_path / "evaluate/logs/run_evaluation/manual/local-dataset.sha256"
+        saved_digest = digest.read_bytes()
+        source.write_bytes(source.read_bytes().replace(b"case-1", new_id.encode()))
         result = CliRunner().invoke(app, args)
-        assert result.exit_code == 1 and "case-2" in result.output
+        assert result.exit_code == 1 and new_id in result.output
         backend.assert_called_once()
         assert latest.read_bytes() == saved
+        assert digest.read_bytes() == saved_digest
 
 
 @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
@@ -261,7 +297,7 @@ def test_local_dataset_revision_cannot_reuse_a_pass(tmp_path: Path, suffix: str)
 def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, damage: str) -> None:
     source = _predictions(tmp_path)
     dataset = tmp_path / "cases.json"
-    dataset.write_bytes(b"[]")
+    _write_cases(dataset, [{"instance_id": "case-1"}])
     args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
     run = tmp_path / "evaluate/logs/run_evaluation/manual"
     with patch("swebench.run_evaluation") as backend:
@@ -286,7 +322,7 @@ def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, dama
 def test_do_not_certify_an_old_local_run_with_todays_data(tmp_path: Path) -> None:
     source = _predictions(tmp_path)
     dataset = tmp_path / "cases.json"
-    dataset.write_bytes(b"[]")
+    _write_cases(dataset, [{"instance_id": "case-1"}])
     run = tmp_path / "evaluate/logs/run_evaluation/manual"
     run.mkdir(parents=True)
     (run / "run.json").write_text(json.dumps({"dataset": str(dataset.resolve()), "split": "test"}))
@@ -300,7 +336,7 @@ def test_do_not_certify_an_old_local_run_with_todays_data(tmp_path: Path) -> Non
 def test_concurrent_local_run_keeps_the_first_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = _predictions(tmp_path)
     dataset = tmp_path / "cases.json"
-    dataset.write_bytes(b"[]")
+    _write_cases(dataset, [{"instance_id": "case-1"}])
     record = tmp_path / "evaluate/logs/run_evaluation/manual/local-dataset.sha256"
     original_open = Path.open
 

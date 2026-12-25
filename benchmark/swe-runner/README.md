@@ -522,8 +522,10 @@ still use the per-instance checks.
 
 For a local `.json`, `.jsonl` or `.parquet` file, keep one dataset row per
 instance ID you evaluate. Two rows with the same ID would share one verdict.
-If a selected ID occurs twice, `evaluate` stops before publishing predictions.
-Duplicates outside the selection do not block grading.
+If a selected ID is missing or repeated, `evaluate` stops before publishing
+predictions or recording a dataset digest. Correct the inputs and retry
+with the same ID if this was a new run. Duplicates outside the selection
+do not block grading.
 
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
