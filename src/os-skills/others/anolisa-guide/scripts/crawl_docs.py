@@ -236,6 +236,62 @@ def _link_base(soup, page_url):
     return base if base.startswith(("http://", "https://")) else page_url
 
 
+def _mark_task_items(body: Any) -> None:
+    """Convert a leading checkbox when its list item has an inline label."""
+    def first_child(tag: Any) -> Any:
+        return next(
+            (child for child in tag.children if not isinstance(child, str) or child.strip()),
+            None,
+        )
+
+    def enclosing_item(control: Any) -> Any:
+        parent = control.parent
+        while parent is not None and parent.name != "li":
+            parent = parent.parent
+        return parent
+
+    for item in body.find_all("li"):
+        control = first_child(item)
+        while getattr(control, "name", None) in ("p", "label"):
+            control = first_child(control)
+        if (
+            getattr(control, "name", None) != "input"
+            or str(control.get("type", "")).lower() != "checkbox"
+            or sum(enclosing_item(node) is item for node in item.find_all("input")) != 1
+        ):
+            continue
+
+        # Keep the marker with its inline label. An empty control paragraph
+        # must not produce a marker on its own line before a later paragraph.
+        prefix = []
+        label = None
+        siblings = iter(control.parent.children)
+        for sibling in siblings:
+            if sibling is control:
+                break
+        for sibling in siblings:
+            if getattr(sibling, "name", None) == "br" or (
+                isinstance(sibling, str) and not sibling.strip()
+            ):
+                prefix.append(sibling)
+                continue
+            if isinstance(sibling, str) or getattr(sibling, "name", None) in (
+                "a", "b", "code", "em", "i", "img", "label", "span", "strong", "s", "del",
+            ):
+                label = sibling
+            break
+        if label is None:
+            continue
+        for sibling in prefix:
+            if isinstance(sibling, str):
+                sibling.replace_with("")
+            else:
+                sibling.decompose()
+        if isinstance(label, str):
+            label.replace_with(label.lstrip())
+        control.replace_with("[x] " if "checked" in control.attrs else "[ ] ")
+
+
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     _load_crawl_dependencies()
@@ -325,6 +381,7 @@ def extract_markdown(html, url, final_url=None):
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
+    _mark_task_items(markdown_body)
 
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式

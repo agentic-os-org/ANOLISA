@@ -61,6 +61,20 @@ class _FakeResponse:
             )
 
 
+class _SimpleText(str):
+    """NavigableString stand-in that can replace itself in the DOM."""
+
+    def __new__(cls, value: str, parent: _SimpleTag):
+        node = super().__new__(cls, value)
+        node.parent = parent
+        return node
+
+    def replace_with(self, value: str) -> None:
+        siblings = self.parent.children
+        index = next(i for i, sibling in enumerate(siblings) if sibling is self)
+        siblings[index] = _SimpleText(value, self.parent)
+
+
 class _SimpleTag:
     """Minimal BeautifulSoup Tag stand-in backed by stdlib html.parser."""
 
@@ -114,6 +128,14 @@ class _SimpleTag:
             self.parent.children.remove(self)
         self.children.clear()
 
+    @property
+    def next_sibling(self) -> _SimpleTag | str | None:
+        if self.parent is None:
+            return None
+        siblings = self.parent.children
+        index = siblings.index(self) + 1
+        return siblings[index] if index < len(siblings) else None
+
     def __str__(self) -> str:
         inner = "".join(str(c) for c in self.children)
         if self.name == "[document]":
@@ -143,7 +165,8 @@ class _SimpleSoupParser(html.parser.HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
-        self._stack[-1].children.append(data)
+        parent = self._stack[-1]
+        parent.children.append(_SimpleText(data, parent))
 
 
 def _simple_soup(markup: str, _parser: str = "html.parser") -> _SimpleTag:
@@ -325,6 +348,46 @@ class CrawlDocsDestinationTests(unittest.TestCase):
                 self.assertEqual(link.get("href"), crawler.BASE_URL + "/manual")
                 self.assertEqual(link.find("img").get("src"), crawler.BASE_URL + "/guide.png")
                 self.assertEqual(link.find("img").get("alt"), alt)
+
+    def test_checklist_dom_without_optional_packages(self) -> None:
+        crawler = _load_crawl_docs()
+        body = _simple_soup(
+            '<ul><li><p><input type="checkbox" checked>Install</p></li>'
+            '<li><label><input type="CHECKBOX">Restart</label></li>'
+            '<li>Extra <input type="checkbox"></li>'
+            '<li><input type="checkbox">A <input type="checkbox" checked>B</li></ul>'
+        )
+        crawler._mark_task_items(body)
+        items = body.find_all("li")
+        self.assertEqual(items[0].get_text(), "[x] Install")
+        self.assertEqual(items[1].get_text(), "[ ] Restart")
+        self.assertEqual(len(items[2].find_all("input")), 1)
+        self.assertEqual(len(items[3].find_all("input")), 2)
+
+    def test_nested_checklist_keeps_each_items_own_control(self) -> None:
+        crawler = _load_crawl_docs()
+        body = _simple_soup(
+            '<ul><li><input type="checkbox" checked> Parent'
+            '<ul><li><p><input type="checkbox"> Child</p></li></ul></li></ul>'
+        )
+        crawler._mark_task_items(body)
+        parent, child = body.find_all("li")
+        self.assertEqual(parent.children[0], "[x] ")
+        self.assertEqual(child.find("p").get_text(), "[ ] Child")
+        self.assertEqual(body.find_all("input"), [])
+
+    def test_checklist_only_joins_leading_breaks_in_the_label(self) -> None:
+        crawler = _load_crawl_docs()
+        body = _simple_soup(
+            '<ul><li><p><input type="checkbox" checked> <br>  Run<br>then wait</p></li>'
+            '<li><p><input type="checkbox"></p><p>Separate paragraph</p></li></ul>'
+        )
+        crawler._mark_task_items(body)
+        joined, separate = body.find_all("li")
+        self.assertEqual(joined.find("p").get_text(), "[x] Runthen wait")
+        self.assertEqual(len(joined.find_all("br")), 1)
+        self.assertIsNotNone(separate.find("input"))
+        self.assertEqual(separate.get_text(), "Separate paragraph")
 
     def test_table_images_keep_their_sources_and_links(self) -> None:
         crawler = _load_crawl_docs()
