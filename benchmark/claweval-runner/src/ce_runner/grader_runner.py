@@ -61,11 +61,11 @@ from claw_eval.trace.reader import load_trace
 
 if __name__ == "__main__" and not __package__:
     from audit_actions import audit_for_action
-    from session_order import decode_event
+    from session_order import INTERRUPTED_STOP_REASONS, decode_event
     from snapshot_images import has_reference_image, sandbox_reference_paths
 else:
     from ce_runner.audit_actions import audit_for_action
-    from ce_runner.session_order import decode_event
+    from ce_runner.session_order import INTERRUPTED_STOP_REASONS, decode_event
     from ce_runner.snapshot_images import has_reference_image, sandbox_reference_paths
 
 
@@ -574,7 +574,23 @@ def _grading_dispatch(dispatch: Any) -> Any:
 
 
 def _grading_messages(messages: list, events: list[dict]) -> list:
-    """Keep blank assistant rows in the trace, outside the final answer."""
+    """Exclude interrupted drafts and blank trailing rows from grading."""
+    # The trace reader keeps message order but drops runner-specific fields.
+    # Some graders search the entire conversation for the first tagged answer.
+    rows = (
+        event
+        for event in events
+        if isinstance(event, dict) and event.get("type") == "message"
+    )
+    interrupted = {
+        i
+        for i, row in enumerate(rows)
+        if row.get("openclaw_stop_reason") in INTERRUPTED_STOP_REASONS
+        and row["message"].get("role") == "assistant"
+    }
+    if interrupted:
+        messages = [m for i, m in enumerate(messages) if i not in interrupted]
+
     # The pinned reader drops final_text. Only shorten the grading input
     # when the converter's answer matches the adjacent visible response.
     for event in reversed(events):
@@ -748,7 +764,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     dispatches = [_grading_dispatch(call) for call in dispatches]
     with _track_completions(judge, grader):
         scores = grader.grade(history, dispatches, task, **kwargs)
-    # The pinned graders count assistant rows, including the omitted tail.
+    # Count recorded assistant turns even when their text was excluded.
     if history is not messages and scores.efficiency_turns:
         scores.efficiency_turns += len(messages) - len(history)
     if judge is not None and judge.failed_method:

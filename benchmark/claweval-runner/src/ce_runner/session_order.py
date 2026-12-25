@@ -198,7 +198,8 @@ def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | No
 
 
 # A length stop can leave visible text even though the reply is incomplete.
-FAILED_STOP_REASONS = ("aborted", "error", "length")
+INTERRUPTED_STOP_REASONS = ("aborted", "error")
+FAILED_STOP_REASONS = (*INTERRUPTED_STOP_REASONS, "length")
 
 
 class FailedTurn(ValueError):

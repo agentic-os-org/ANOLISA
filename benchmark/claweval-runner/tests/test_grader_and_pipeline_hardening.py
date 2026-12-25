@@ -1112,6 +1112,82 @@ def test_grade_visible_answer_before_blank_rows(
     assert graded[-1]["scores"]["efficiency_turns"] == turns
 
 
+@pytest.mark.parametrize("reason", ["aborted", "error", "stop"])
+def test_retry_keeps_interrupted_answer_out_of_grader(
+    grader_env: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    from ce_runner import agent
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    module = grader_env.module
+    rows = [
+        {"role": "user", "content": "Compute the change."},
+        {"role": "assistant", "content": "Reading data", "stopReason": "stop"},
+        {
+            "role": "assistant",
+            "content": "<FINAL_ANSWER>9.99</FINAL_ANSWER>",
+            "stopReason": reason,
+            "usage": {"output": 25},
+        },
+        {
+            "role": "assistant",
+            "content": "<FINAL_ANSWER>0.24</FINAL_ANSWER>",
+            "stopReason": "stop",
+        },
+    ]
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        "".join(json.dumps({"type": "message", "message": row}) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    history = agent._build_conversation_for_user_agent(str(session))
+    expected = [row["content"] for row in rows]
+    if reason != "stop":
+        del expected[2]
+    assert [row["text"] for row in history] == expected
+
+    trace = tmp_path / "trace.jsonl"
+    convert_session_to_trace(
+        str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+    )
+    events = list(map(json.loads, trace.read_bytes().splitlines()))
+    messages = []
+    for event in events:
+        if event["type"] == "message":
+            msg = event["message"]
+            block = SimpleNamespace(**msg["content"][0])
+            payload = SimpleNamespace(
+                role=msg["role"], text=block.text, content=[block]
+            )
+            messages.append(SimpleNamespace(message=payload))
+    start = SimpleNamespace(**events[0])
+    monkeypatch.setattr(
+        module, "load_trace", lambda path: (start, messages, [], [], {}, {})
+    )
+
+    def grade(history, *args, **kwargs):
+        # OfficeQA reads the first tagged answer across all assistant text.
+        texts = [m.message.text for m in history if m.message.role == "assistant"]
+        assert texts[0] == "Reading data"
+        answer = re.search(r"<FINAL_ANSWER>(.*?)</FINAL_ANSWER>", "\n".join(texts))
+        assert answer and answer[1] == ("9.99" if reason == "stop" else "0.24")
+        grader_env.scores.efficiency_turns = len(texts)
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **k: SimpleNamespace(grade=grade)
+    )
+    for _ in range(2):
+        module.grade_trace(str(trace), "task.yaml")
+        result = list(map(json.loads, trace.read_bytes().splitlines()))
+        assert result[:-2] == events[:-1]
+        assert result[-2]["output_tokens"] == 25
+        assert result[-1]["scores"]["efficiency_turns"] == 3
+
+
 def test_grade_trace_skips_llm_judge_when_config_empty(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:
