@@ -317,7 +317,7 @@ def load_reports(report_dir: str) -> dict:
             index_trial_report(reports, conflicts, trace_file, report)
         except (json.JSONDecodeError, KeyError):
             continue
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             print(f"Skipping {rp}: {error}", file=sys.stderr)
             continue
     return reports

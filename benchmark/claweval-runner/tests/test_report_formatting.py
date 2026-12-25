@@ -541,6 +541,51 @@ def test_load_reports_isolates_unreadable_json(
     assert "good.json" not in warning
 
 
+def test_load_reports_isolates_deeply_nested_json(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    nested = '{"extra":' + "[" * 5000 + "0" + "]" * 5000 + "}"
+    (tmp_path / "nested.json").write_text(nested, encoding="utf-8")
+    valid = {"trace_file": "good.jsonl", "status": "succ"}
+    (tmp_path / "good.json").write_text(json.dumps(valid), encoding="utf-8")
+
+    assert entrypoint.load_reports(str(tmp_path)) == {"good.jsonl": valid}
+    warning = capsys.readouterr().err
+    assert "nested.json" in warning
+    assert "good.json" not in warning
+
+
+def test_summary_cli_keeps_readable_report_next_to_nested_json(tmp_path: Path) -> None:
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "good.json").write_text(
+        json.dumps({"trace_file": "A_1.jsonl", "status": "succ"}), encoding="utf-8"
+    )
+    (reports / "nested.json").write_text(
+        '{"extra":' + "[" * 5000 + "0" + "]" * 5000 + "}", encoding="utf-8"
+    )
+    batch = tmp_path / "batch_results.json"
+    batch.write_text("[]", encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "summarize_results.py"),
+            "--input",
+            str(batch),
+            "--report-dir",
+            str(reports),
+        ],
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "nested.json" in result.stderr
+
+
 @pytest.mark.parametrize(
     "payload",
     [

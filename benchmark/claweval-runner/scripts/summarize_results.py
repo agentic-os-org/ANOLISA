@@ -195,7 +195,7 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
                 sources.append(rp)
         except (json.JSONDecodeError, KeyError):
             continue
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             print(f"Skipping {rp}: {error}", file=sys.stderr)
             continue
     return reports
