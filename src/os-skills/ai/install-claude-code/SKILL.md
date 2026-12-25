@@ -38,6 +38,10 @@ For manual installation, check `/etc/os-release` and use the commands for your s
 
 **Debian and Ubuntu**
 
+On multiarch systems the installer checks `libc6` and `libstdc++6` for the
+native architecture reported by `dpkg --print-architecture`. A foreign
+copy alone does not satisfy the runtime requirement.
+
 ```bash
 sudo apt-get update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y curl git tar gzip libc6 libstdc++6

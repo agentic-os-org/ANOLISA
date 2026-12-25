@@ -159,6 +159,45 @@ echo 'ok installed'""",
             ["update noninteractive", "install -y git libstdc++6 noninteractive"],
         )
 
+    @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
+    def test_multiarch_checks_only_native_runtimes(self) -> None:
+        self.stub("dpkg", '[ "$1" = --print-architecture ] && echo amd64')
+        admindir = self._write_dpkg_status(
+            {name: "install ok installed" for name in ("curl", "git", "tar", "gzip")}
+        )
+        self.stub(
+            "dpkg-query",
+            f'echo "$3" >> "$HOME/log"\n'
+            f'exec "{shutil.which("dpkg-query")}" --admindir="{admindir}" "$@"',
+        )
+        self.stub("apt-get", 'echo "$*" >> "$HOME/log"')
+
+        def runtime(package: str, arch: str, status: str) -> str:
+            return (
+                f"Package: {package}\nArchitecture: {arch}\nStatus: {status}\n"
+                "Multi-Arch: same\nVersion: 1.0\nMaintainer: Test <test@example.org>\n"
+                "Description: test runtime\n\n"
+            )
+
+        with (admindir / "status").open("a", encoding="utf-8") as stream:
+            for package in ("libc6", "libstdc++6"):
+                stream.write(runtime(package, "i386", "install ok installed"))
+            stream.write(runtime("libc6", "amd64", "hold ok installed"))
+
+        # Two rows for libc6, but only the foreign copy of libstdc++6.
+        calls = self.install()
+        self.assertEqual(
+            [line for line in calls if line.startswith(("update", "install"))],
+            ["update", "install -y libstdc++6"],
+        )
+        (self.home / "log").unlink()
+        with (admindir / "status").open("a", encoding="utf-8") as stream:
+            stream.write(runtime("libstdc++6", "amd64", "install ok installed"))
+        self.assertCountEqual(
+            self.install(),
+            ["curl", "git", "tar", "gzip", "libc6:amd64", "libstdc++6:amd64"],
+        )
+
     def test_failed_update_stops_before_install(self) -> None:
         self.stub_debian(update_status=42)
         (self.home / "missing").touch()

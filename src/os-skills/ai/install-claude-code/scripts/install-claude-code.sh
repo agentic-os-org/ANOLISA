@@ -258,14 +258,22 @@ check_alinux() {
 
 install_sys_deps() {
   info "Checking system prerequisites..."
-  local manager="" pkg status
+  local manager="" pkg status query native_arch=""
   local pkgs_to_install=() elevate=()
 
   if command_exists apt-get && command_exists dpkg-query; then
     manager=apt-get
+    if command_exists dpkg; then
+      native_arch=$(dpkg --print-architecture 2>/dev/null) || native_arch=""
+    fi
     for pkg in curl git tar gzip libc6 libstdc++6; do
+      # Unqualified Multi-Arch: same queries return one row per architecture.
+      query=$pkg
+      if [[ -n "$native_arch" && ( "$pkg" == libc6 || "$pkg" == libstdc++6 ) ]]; then
+        query="$pkg:$native_arch"
+      fi
       # A hold changes the requested action, not the installed state.
-      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) ||
+      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$query" 2>/dev/null) ||
          [[ "$status" != "ok installed" ]]; then
         pkgs_to_install+=("$pkg")
       fi
