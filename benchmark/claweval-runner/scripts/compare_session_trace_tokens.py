@@ -23,6 +23,7 @@ import os
 import stat
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
@@ -256,6 +257,70 @@ def trace_totals(path: Path) -> dict:
     return out
 
 
+def _join_worker_copies(run_dir: Path, pairs: list[tuple]) -> list[tuple]:
+    """Recover a batch's saved worker copy when the same-stem archive failed."""
+    sessions = {
+        f"sessions/{session.name}": (stem, session)
+        for stem, session, trace in pairs
+        if session is not None and trace is None
+    }
+    traces = {
+        trace.name: (stem, trace)
+        for stem, session, trace in pairs
+        if trace is not None and session is None
+    }
+    if not sessions or not traces:
+        return pairs
+    mapping = run_dir / "session_map.json"
+    try:
+        with mapping.open(encoding="utf-8-sig") as stream:
+            data = json.load(stream, object_pairs_hook=_unique_fields)
+    except FileNotFoundError:
+        return pairs
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"{mapping}: cannot read session map: {exc}", file=sys.stderr)
+        return pairs
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return pairs
+
+    # Look up only local files already discovered by the audit. Do not
+    # open original_session_path or resolve paths supplied by an archive.
+    by_session: Counter[str] = Counter()
+    by_trace: Counter[str] = Counter()
+    candidates = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        source, target = item.get("session_file"), item.get("trace_file")
+        if not isinstance(source, str) or not isinstance(target, str):
+            continue
+        by_session[source] += 1
+        by_trace[target] += 1
+        if source not in sessions or target not in traces:
+            continue
+        task, trial = item.get("task_id"), item.get("trial")
+        if not isinstance(task, str) or not task or type(trial) is not int:
+            continue
+        # Batch worker and converter choose independent random suffixes.
+        if (
+            sessions[source][0].rsplit("_", 1)[0] == f"{task}_t{trial}"
+            and traces[target][0].rsplit("_", 1)[0] == task
+        ):
+            candidates.append((source, target))
+
+    joined = []
+    used = set()
+    for source, target in candidates:
+        if by_session[source] != 1 or by_trace[target] != 1:
+            continue
+        session_stem, session = sessions[source]
+        trace_stem, trace = traces[target]
+        used.update((session_stem, trace_stem))
+        joined.append((trace_stem, session, trace))
+    return [pair for pair in pairs if pair[0] not in used] + joined
+
+
 def find_pairs(run_dir: Path):
     sess_dir = run_dir / "sessions"
     sessions = {
@@ -279,6 +344,7 @@ def find_pairs(run_dir: Path):
                 if record.get("type") == "trace_start":
                     pairs.append((trace.stem, None, trace))
                 break
+    pairs = _join_worker_copies(run_dir, pairs)
     pairs.sort(key=lambda pair: pair[0])
     return pairs
 
@@ -385,6 +451,9 @@ def main():
 
     for run_dir in runs:
         pairs = find_pairs(run_dir)
+        mapping = run_dir / "session_map.json"
+        if args.csv and mapping.is_file():
+            sources.append(mapping)
         if not pairs:
             if args.run is not None:
                 ap.error(f"no session/trace pairs found in selected run: {args.run}")
