@@ -1097,3 +1097,12 @@ def test_run_session_rejects_mutated_invalid_docker_pull_registry_before_env_che
 
     mock_get_agent.assert_not_called()
     mock_env_check.assert_not_called()
+
+
+def test_run_and_evaluate_cli_render_bracketed_paths_literally_in_errors(tmp_path: Path) -> None:
+    missing_ids = tmp_path / "ids[bold]1.txt"
+    missing_preds = tmp_path / "preds[bold]1.json"
+    run_res = CliRunner().invoke(app, ["run", "--agent", "cosh", "--instances-file", str(missing_ids)])
+    eval_res = CliRunner().invoke(app, ["evaluate", "--predictions", str(missing_preds)])
+    assert run_res.exit_code == 1 and "ids[bold]1.txt" in run_res.output
+    assert eval_res.exit_code == 1 and "preds[bold]1.json" in eval_res.output

@@ -90,8 +90,14 @@ def command_output_dir(output_root: str | Path, command_name: str) -> Path:
     return _resolve_cli_path(output_root, option="--output") / command_name
 
 
-def _read_instance_list(path: Path) -> list[str]:
-    expanded_path = path.expanduser()
+def _read_instance_list(path: str | Path) -> list[str]:
+    expanded_path = _resolve_cli_path(path, option="--instances-file")
+    _validate_file_target(
+        path,
+        expanded_path,
+        option="--instances-file",
+        directory_error=f"Cannot read --instances-file {expanded_path}: path is a directory",
+    )
     try:
         text = expanded_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
@@ -109,22 +115,22 @@ def run_instances_command(
     agent: str,
     subset: str,
     split: str,
-    output: Path,
+    output: str | Path,
     timeout: int,
     step_limit: int,
     slice_range: str | None,
     filter_regex: str | None,
     instance_id: str | None,
-    instances_file: Path | None = None,
+    instances_file: str | Path | None = None,
     workers: int,
     docker_pull_registry: str | None,
     use_skill: bool,
-    skills_dir: Path | None = None,
+    skills_dir: str | Path | None = None,
     tokenless: bool,
     headroom: bool = False,
     per_case_prompt: bool,
-    prompts_dir: Path | None = None,
-    base_config: Path | None = None,
+    prompts_dir: str | Path | None = None,
+    base_config: str | Path | None = None,
     temperature: float | None = None,
     seed: int | None = None,
     redo: bool,
@@ -168,22 +174,22 @@ def build_run_settings(
     agent: str,
     subset: str,
     split: str,
-    output: Path,
+    output: str | Path,
     timeout: int,
     step_limit: int,
     slice_range: str | None,
     filter_regex: str | None,
     instance_id: str | None,
-    instances_file: Path | None = None,
+    instances_file: str | Path | None = None,
     workers: int,
     docker_pull_registry: str | None,
     use_skill: bool,
-    skills_dir: Path | None = None,
+    skills_dir: str | Path | None = None,
     tokenless: bool,
     headroom: bool = False,
     per_case_prompt: bool,
-    prompts_dir: Path | None = None,
-    base_config: Path | None = None,
+    prompts_dir: str | Path | None = None,
+    base_config: str | Path | None = None,
     temperature: float | None = None,
     seed: int | None = None,
 ) -> Settings:
@@ -207,6 +213,12 @@ def build_run_settings(
         )
     except ValueError as exc:
         raise CommandUsageError(str(exc)) from exc
+
+    run_output_dir = command_output_dir(output, RUN_OUTPUT_SUBDIR)
+    _validate_directory_target(run_output_dir, option="--output")
+    resolved_skills_dir = _resolve_cli_dir(skills_dir, option="--skills-dir")
+    resolved_prompts_dir = _resolve_cli_dir(prompts_dir, option="--prompts-dir")
+    resolved_base_config = _resolve_cli_file(base_config, option="--base-config")
 
     if filter_regex:
         try:
@@ -232,12 +244,12 @@ def build_run_settings(
                 workers=workers,
                 docker_pull_registry=docker_pull_registry,
                 use_skill=use_skill,
-                skills_dir=skills_dir,
+                skills_dir=resolved_skills_dir,
                 tokenless=tokenless,
                 headroom=headroom,
                 per_case_prompt=per_case_prompt,
-                prompts_dir=prompts_dir,
-                base_config=base_config,
+                prompts_dir=resolved_prompts_dir,
+                base_config=resolved_base_config,
                 temperature=temperature,
                 seed=seed,
             ),
@@ -248,7 +260,7 @@ def build_run_settings(
                 slice_range=slice_range,
                 instance_ids=instance_ids,
             ),
-            output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
+            output=OutputConfig(output_dir=run_output_dir),
         )
     except ValidationError as exc:
         raise CommandUsageError(_format_settings_validation_error(exc)) from exc
@@ -286,10 +298,10 @@ def build_evaluation_config(
 
 def evaluate_patches_command(
     *,
-    predictions: Path,
+    predictions: str | Path,
     subset: str,
     split: str,
-    output: Path,
+    output: str | Path,
     workers: int,
     timeout: int,
     run_id: str | None,
@@ -307,13 +319,16 @@ def evaluate_patches_command(
         cache_level=cache_level,
         namespace=namespace,
     )
-    expanded_predictions = predictions.expanduser()
+    expanded_predictions = _resolve_cli_path(predictions, option="--predictions")
+    _validate_file_target(predictions, expanded_predictions, option="--predictions")
+    expanded_output = _resolve_cli_path(output, option="--output")
+    evaluate_output = expanded_output / EVALUATE_OUTPUT_SUBDIR
+    _validate_directory_target(evaluate_output, option="--output")
+
     if not expanded_predictions.exists():
         raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
     resolved_predictions = expanded_predictions.resolve()
-    expanded_output = output.expanduser()
-    evaluate_output = command_output_dir(expanded_output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
@@ -436,6 +451,11 @@ def _contains_control_chars(raw: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in raw)
 
 
+def _path_separators() -> tuple[str, ...]:
+    """Return active platform path separators."""
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
 def _validate_directory_target(path: Path, *, option: str) -> None:
     """Reject *path* when it or any existing ancestor is not a directory."""
     current: Path | None = path
@@ -461,6 +481,64 @@ def _validate_directory_target(path: Path, *, option: str) -> None:
         return
 
 
+def _is_directory_syntax(raw: str, path: Path) -> bool:
+    """Return True when *raw* or *path* syntactically denotes a directory target."""
+    seps = _path_separators()
+    return (
+        raw == "~"
+        or raw.endswith(seps)
+        or raw in (".", "..")
+        or any(raw.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
+        or os.fspath(path).endswith(seps)
+    )
+
+
+def _resolve_cli_dir(value: str | Path | None, *, option: str) -> Path | None:
+    if value is None:
+        return None
+    path = _resolve_cli_path(value, option=option)
+    _validate_directory_target(path, option=option)
+    return path
+
+
+def _resolve_cli_file(value: str | Path | None, *, option: str) -> Path | None:
+    if value is None:
+        return None
+    path = _resolve_cli_path(value, option=option)
+    _validate_file_target(value, path, option=option)
+    return path
+
+
+def _validate_file_target(
+    raw_value: str | Path,
+    path: Path,
+    *,
+    option: str,
+    directory_error: str | None = None,
+) -> None:
+    """Reject *path* when it names a directory or sits under a non-directory ancestor."""
+    raw = os.fspath(raw_value)
+    dir_message = directory_error or f"Invalid {option}: {path} must be a file path, not a directory"
+    if _is_directory_syntax(raw, path):
+        raise CommandUsageError(dir_message)
+    try:
+        lstat_info = os.lstat(path)
+    except NotADirectoryError as exc:
+        raise CommandUsageError(f"Invalid {option}: parent of {path} is not a directory") from exc
+    except FileNotFoundError:
+        if path.parent != path:
+            _validate_directory_target(path.parent, option=option)
+        return
+    except OSError:
+        return
+    if stat.S_ISLNK(lstat_info.st_mode):
+        if path.is_dir():
+            raise CommandUsageError(dir_message)
+        return
+    if stat.S_ISDIR(lstat_info.st_mode):
+        raise CommandUsageError(dir_message)
+
+
 def _resolve_cli_path(value: str | Path, *, option: str) -> Path:
     """Validate and expand a CLI path without trimming spaces or expanding './~/...'."""
     raw = os.fspath(value)
@@ -484,9 +562,16 @@ def _resolve_cli_path(value: str | Path, *, option: str) -> Path:
     if expanded.startswith("~"):
         home_env = os.environ.get("HOME", "")
         seps = ("/", "\\") if os.name == "nt" else ("/",)
-        if os.name == "nt" and home_env.strip() and (raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)):
+        if (
+            os.name == "nt"
+            and home_env.strip()
+            and not _contains_control_chars(home_env)
+            and (raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps))
+        ):
             suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
             return Path(home_env) / suffix if suffix else Path(home_env)
+        raise CommandUsageError(f"Invalid {option}: cannot expand home directory in {raw!r}")
+    if _contains_control_chars(expanded):
         raise CommandUsageError(f"Invalid {option}: cannot expand home directory in {raw!r}")
     return Path(expanded)
 
@@ -505,9 +590,13 @@ def validate_token_report_inputs(
 
     expanded_profiles_dir = _resolve_cli_path(profiles_dir, option="--profiles-dir")
     expanded_output = _resolve_cli_path(output, option="--output")
+    if _is_directory_syntax(os.fspath(output), expanded_output):
+        raise CommandUsageError(f"Invalid --output: {expanded_output} must be a file path, not a directory")
     destination = expanded_output.resolve()
     if destination.exists() and not destination.is_file():
         raise OSError(f"report output is not a regular file: {expanded_output}")
+    if not destination.exists() and expanded_output.parent != expanded_output:
+        _validate_directory_target(expanded_output.parent, option="--output")
     return expanded_profiles_dir, validated_arm, expanded_output
 
 

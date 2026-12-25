@@ -1,0 +1,187 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Path validation tests for `swe-runner run`, `evaluate`, and shared models."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from swe_runner import cli_commands
+from swe_runner.cli import app
+from swe_runner.cli_commands import (
+    CommandUsageError,
+    build_run_settings,
+    evaluate_patches_command,
+    validate_token_report_inputs,
+)
+from swe_runner.common.dataset_registry import expand_home_path, resolve_dataset_source
+from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig
+from swe_runner.run.io.report import RunReport
+
+runner = CliRunner()
+
+
+def _write_preds(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"i1": {"instance_id": "i1", "model_name_or_path": "cosh", "model_patch": "d"}}), encoding="utf-8")
+
+
+def _invoke_guarded(args: list[str]):
+    with (
+        patch("swe_runner.cli_commands.setup_logging", side_effect=AssertionError("unexpected setup_logging")),
+        patch("swe_runner.cli_commands.RunSession", side_effect=AssertionError("unexpected RunSession")),
+        patch("swe_runner.cli_commands.run_patch_evaluation", side_effect=AssertionError("unexpected eval")),
+    ):
+        return runner.invoke(app, args)
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "bad\x00p", "bad\np", "bad\x7fp", "bad\u0085p"])
+@pytest.mark.parametrize("flag", ["--output", "--instances-file", "--skills-dir", "--prompts-dir", "--base-config"])
+def test_run_rejects_blank_and_control_paths_before_side_effects(tmp_path: Path, bad: str, flag: str) -> None:
+    out = tmp_path / "existing"
+    run_log = out / "run" / "swe-runner.run.log"
+    run_log.parent.mkdir(parents=True)
+    run_log.write_text("keep\n", encoding="utf-8")
+    args = ["run", "--agent", "openclaw", "--output", bad] if flag == "--output" else ["run", "--agent", "openclaw", "--output", str(out), flag, bad]
+    res = _invoke_guarded(args)
+    assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and run_log.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_run_and_evaluate_reject_target_mismatches_and_bad_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocker, existing_dir, preds = tmp_path / "blocker", tmp_path / "dir", tmp_path / "preds.json"
+    blocker.write_text("f", encoding="utf-8")
+    existing_dir.mkdir()
+    _write_preds(preds)
+    out_file_run, out_file_eval, eval_out = tmp_path / "o-run", tmp_path / "o-eval", tmp_path / "keep-eval"
+    out_file_run.mkdir()
+    (out_file_run / "run").write_text("f", encoding="utf-8")
+    out_file_eval.mkdir()
+    (out_file_eval / "evaluate").write_text("f", encoding="utf-8")
+    eval_log = eval_out / "evaluate" / "swe-runner.evaluate.log"
+    eval_log.parent.mkdir(parents=True)
+    eval_log.write_text("keep\n", encoding="utf-8")
+    o = str(tmp_path / "o")
+    for args, expected in [
+        (["run", "--agent", "openclaw", "--output", str(blocker)], "Invalid --output:"),
+        (["run", "--agent", "openclaw", "--output", str(blocker / "sub")], "Invalid --output:"),
+        (["run", "--agent", "openclaw", "--output", str(out_file_run)], "Invalid --output:"),
+        (["run", "--agent", "openclaw", "--output", o, "--skills-dir", str(blocker)], "Invalid --skills-dir:"),
+        (["run", "--agent", "openclaw", "--output", o, "--prompts-dir", str(blocker / "s")], "Invalid --prompts-dir:"),
+        (["run", "--agent", "openclaw", "--output", o, "--base-config", str(existing_dir)], "Invalid --base-config:"),
+        (["run", "--agent", "openclaw", "--output", o, "--base-config", f"{tmp_path / 'c.json'}{os.sep}"], "Invalid --base-config:"),
+        (["run", "--agent", "openclaw", "--output", o, "--base-config", str(blocker / "c.json")], "Invalid --base-config:"),
+        (["run", "--agent", "openclaw", "--output", o, "--instances-file", f"{tmp_path / 'ids.txt'}{os.sep}"], "Cannot read --instances-file"),
+        (["run", "--agent", "openclaw", "--output", o, "--instances-file", str(blocker / "ids.txt")], "Invalid --instances-file:"),
+        (["evaluate", "--predictions", "", "--output", str(eval_out)], "Invalid --predictions:"),
+        (["evaluate", "--predictions", "bad\u0085p.json", "--output", str(eval_out)], "Invalid --predictions:"),
+        (["evaluate", "--predictions", str(existing_dir), "--output", str(eval_out)], "Invalid --predictions:"),
+        (["evaluate", "--predictions", f"{preds}{os.sep}", "--output", str(eval_out)], "Invalid --predictions:"),
+        (["evaluate", "--predictions", str(blocker / "p.json"), "--output", str(eval_out)], "Invalid --predictions:"),
+        (["evaluate", "--predictions", str(preds), "--output", ""], "Invalid --output:"),
+        (["evaluate", "--predictions", str(preds), "--output", "bad\x7fo"], "Invalid --output:"),
+        (["evaluate", "--predictions", str(preds), "--output", str(blocker)], "Invalid --output:"),
+        (["evaluate", "--predictions", str(preds), "--output", str(out_file_eval)], "Invalid --output:"),
+    ]:
+        res = _invoke_guarded(args)
+        assert res.exit_code == 1 and expected in res.output
+    assert eval_log.read_text(encoding="utf-8") == "keep\n"
+    for bad_home in ("", "   ", "bad\u0085home"):
+        monkeypatch.setenv("HOME", bad_home)
+        monkeypatch.setenv("USERPROFILE", bad_home)
+        monkeypatch.delenv("HOMEPATH", raising=False)
+        for args, flag in [
+            (["run", "--agent", "openclaw", "--output", "~/out"], "--output"),
+            (["run", "--agent", "openclaw", "--output", o, "--instances-file", "~/ids.txt"], "--instances-file"),
+            (["run", "--agent", "openclaw", "--output", o, "--skills-dir", "~/skills"], "--skills-dir"),
+            (["run", "--agent", "openclaw", "--output", o, "--prompts-dir", "~/prompts"], "--prompts-dir"),
+            (["run", "--agent", "openclaw", "--output", o, "--base-config", "~/cfg.json"], "--base-config"),
+            (["evaluate", "--predictions", "~/preds.json", "--output", o], "--predictions"),
+            (["evaluate", "--predictions", str(preds), "--output", "~/eval-out"], "--output"),
+        ]:
+            res = _invoke_guarded(args)
+            assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and "cannot expand home directory" in res.output
+
+
+def test_run_evaluate_preserve_dot_tilde_spaces_and_models_reject_cc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, cwd_tilde, blocker = tmp_path / "home", tmp_path / "~", tmp_path / "blocker"
+    home.mkdir()
+    cwd_tilde.mkdir()
+    blocker.write_text("f", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    (cwd_tilde / "ids.txt").write_text("case-cwd\n", encoding="utf-8")
+    (home / "ids.txt").write_text("case-home\n", encoding="utf-8")
+    _write_preds(cwd_tilde / "preds.json")
+    _write_preds(home / "preds.json")
+    report = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+    for home_val in (str(home), ""):
+        monkeypatch.setenv("HOME", home_val)
+        monkeypatch.setenv("USERPROFILE", home_val)
+        monkeypatch.delenv("HOMEPATH", raising=False)
+        with (
+            patch("swe_runner.cli_commands.setup_logging") as run_log,
+            patch("swe_runner.run.session.RunSession.execute", autospec=True, return_value=report) as execute,
+        ):
+            res = runner.invoke(app, ["run", "--agent", "openclaw", "--output", "./~/r", "--instances-file", "./~/ids.txt", "--skills-dir", "./~/sk", "--base-config", "./~/c.json"])
+        assert res.exit_code == 0, res.output
+        settings = execute.call_args.args[0]._settings
+        assert run_log.call_args.args[0] == cwd_tilde / "r" / "run" and settings.dataset.instance_ids == ["case-cwd"]
+        assert (settings.agent.skills_dir, settings.agent.base_config) == (cwd_tilde / "sk", cwd_tilde / "c.json")
+        with patch("swe_runner.cli_commands.setup_logging") as ev_log, patch("swe_runner.cli_commands.run_patch_evaluation") as mock_ev:
+            ev = runner.invoke(app, ["evaluate", "--predictions", "./~/preds.json", "--output", "./~/ev"])
+        assert ev.exit_code == 0 and ev_log.call_args.args[0] == cwd_tilde / "ev" / "evaluate"
+        assert mock_ev.call_args.args[:2] == ((cwd_tilde / "preds.json").resolve(), cwd_tilde / "ev" / "evaluate")
+        assert not (home / "r").exists() and not (home / "ev").exists()
+
+    spaced = build_run_settings(
+        agent="openclaw", subset="lite", split="test", output=" s out ", timeout=60, step_limit=0, slice_range=None,
+        filter_regex=None, instance_id=None, workers=1, docker_pull_registry=None, use_skill=False, skills_dir=" s sk ",
+        tokenless=False, per_case_prompt=False, prompts_dir=" s pr ", base_config=" s cfg.json ",
+    )
+    assert (spaced.output.output_dir, spaced.agent.skills_dir, spaced.agent.prompts_dir, spaced.agent.base_config) == (
+        Path(" s out ") / "run", Path(" s sk "), Path(" s pr "), Path(" s cfg.json ")
+    )
+    for bad in ("bad\nv", "bad\x7fv", "bad\u0085v"):
+        with pytest.raises(ValueError, match="control characters"):
+            expand_home_path(bad)
+        with pytest.raises(ValueError, match="control characters"):
+            resolve_dataset_source(bad)
+        for cls_fn in (
+            lambda b=bad: OutputConfig(output_dir=b),
+            lambda b=bad: AgentConfig(name="openclaw", skills_dir=b),
+            lambda b=bad: DatasetConfig(subset=b),
+            lambda b=bad: EvaluationConfig(run_id=b),
+            lambda b=bad: EvaluationConfig(namespace=f"org/{b}"),
+        ):
+            with pytest.raises(ValidationError):
+                cls_fn()
+    with pytest.raises(ValidationError, match="file path"):
+        AgentConfig(name="openclaw", base_config=f"cfg.json{os.sep}")
+    for bad_out in ("~", f"{tmp_path / 'report.json'}{os.sep}", str(blocker / "report.json")):
+        with pytest.raises(CommandUsageError, match="Invalid --output:"):
+            validate_token_report_inputs(profiles_dir=str(tmp_path), arm="a", output=bad_out)
+    monkeypatch.setattr(cli_commands.os, "sep", "/")
+    monkeypatch.setattr(cli_commands.os, "altsep", None)
+    with pytest.raises(CommandUsageError, match="Predictions file not found"):
+        evaluate_patches_command(
+            predictions="preds\\", subset="lite", split="test", output=str(tmp_path / "ev"),
+            workers=1, timeout=60, run_id="r1", cache_level="env", namespace="swebench", verbose=False,
+        )
