@@ -624,6 +624,13 @@ If multiple paths point to the same OpenClaw profile directory, collection
 reads it once per invocation. Distinct profile directories still count
 separately even when they contain matching session IDs.
 
+In linked OpenClaw JSONL sessions, `analyze-traces` follows the last entry's
+`parentId` chain. If OpenClaw replaces a tool result, only the turns on that
+path contribute to the trace and CSV metrics. Flat sessions keep file order.
+For linked logs the reader indexes IDs and reads the file a second time.
+If links are ambiguous or the file changes during analysis, retry with a
+complete, stable copy.
+
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
 to zero if none is usable. An explicit zero still takes precedence.

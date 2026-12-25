@@ -28,7 +28,7 @@ from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_time_value
@@ -82,25 +82,70 @@ def _unique_session_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
-    """Yield decoded records without retaining the entire raw transcript."""
+def _records(handle: TextIO, path: Path, *, warn: bool = True) -> Generator[dict[str, Any], None, None]:
     line_number = 0
-    with path.open("r", encoding="utf-8-sig", errors="surrogateescape") as handle:
-        for physical_line in handle:
-            for raw_line in _logical_records(physical_line):
-                line_number += 1
-                try:
-                    line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
-                    if not line:
-                        continue
-                    entry = json.loads(line, object_pairs_hook=_unique_session_fields)
-                except (ValueError, RecursionError) as exc:
+    for physical_line in handle:
+        for raw_line in _logical_records(physical_line):
+            line_number += 1
+            try:
+                line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
+                if not line:
+                    continue
+                entry = json.loads(line, object_pairs_hook=_unique_session_fields)
+            except (ValueError, RecursionError) as exc:
+                if warn:
                     logger.warning(
                         "Skipping malformed OpenClaw JSONL line file=%s line=%s error=%s", path, line_number, exc
                     )
-                    continue
-                if isinstance(entry, dict):
-                    yield entry
+                continue
+            if isinstance(entry, dict):
+                yield entry
+
+
+def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
+    """Stream flat logs directly. Index links, not message bodies, for branched sessions."""
+    with path.open("r", encoding="utf-8-sig", errors="surrogateescape") as handle:
+        initial = os.fstat(handle.fileno())
+        linked = None
+        parents: dict[str, str | None] = {}
+        leaf: str | None = None
+        for entry in _records(handle, path):
+            if entry.get("type") == "session":
+                yield entry
+                continue
+            if linked is None:
+                linked = "parentId" in entry
+            if linked != ("parentId" in entry):
+                raise ExtractionError(f"Mixed linked and flat OpenClaw entries in {path}")
+            if not linked:
+                yield entry
+                continue
+            key, parent = entry.get("id"), entry["parentId"]
+            if not isinstance(key, str) or not key or key in parents:
+                raise ExtractionError(f"Missing or duplicate OpenClaw entry ID in {path}")
+            # Parents precede children, so the walk below cannot encounter a cycle.
+            if parent is not None and (not isinstance(parent, str) or parent not in parents):
+                raise ExtractionError(f"Invalid OpenClaw parent in {path}")
+            parents[key] = parent
+            leaf = key
+
+        if leaf is None:
+            return
+        active: set[str] = set()
+        while leaf is not None:
+            active.add(leaf)
+            leaf = parents[leaf]
+        del parents
+
+        # Reuse the descriptor so a renamed file cannot supply a different suffix.
+        handle.seek(0)
+        for entry in _records(handle, path, warn=False):
+            key = entry.get("id")
+            if entry.get("type") != "session" and isinstance(key, str) and key in active:
+                yield entry
+        final = os.fstat(handle.fileno())
+        if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
+            raise ExtractionError(f"OpenClaw session changed during analysis: {path}")
 
 
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
