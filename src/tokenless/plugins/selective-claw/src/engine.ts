@@ -364,25 +364,30 @@ export class SelectiveContextEngine implements ContextEngine {
       matchLen++;
     }
     let overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
-    // Only revisit the ambiguous user at a divergent prefix boundary. If its
-    // archived turn already has a response and the incoming response differs,
-    // a distinct timestamp can indicate a later repeated question. Do not
-    // discard earlier matched turns or an unfinished archived user message.
-    // Without a stable host ID, identical-timestamp or re-stamped rewritten
-    // responses cannot always be distinguished from genuine repeated turns.
+    // Revisit the user at the start of a partially matched turn, not just
+    // when divergence occurs immediately after the user. A later repeated
+    // turn can share several assistant/tool messages before diverging.
+    // Preserve earlier complete turns and an unfinished archived turn that
+    // is simply extended. Timestamps alone cannot distinguish rewritten,
+    // re-stamped responses from genuinely repeated turns in every case.
     if (compareWindowTimes && matchLen > 0 &&
       matchLen < incoming.length && matchLen < stored.length &&
-      incoming[matchLen - 1].role === "user" &&
-      incoming[matchLen - 1].timestampIsIdentity &&
-      stored[matchLen - 1].timestampIsIdentity &&
       incoming[matchLen].role !== "user" && incoming[matchLen].role !== "system" &&
-      records[matchLen].turnSeq === records[matchLen - 1].turnSeq &&
-      stored[matchLen - 1].userTimestamp !== incoming[matchLen - 1].userTimestamp) {
-      // An overlap starting at the reply might belong to another user turn.
-      // Recompute from the user boundary, so a coherent archived suffix is
-      // reused but an unrelated reply alone cannot swallow the new question.
-      matchLen--;
-      overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
+      records[matchLen].turnSeq === records[matchLen - 1].turnSeq) {
+      let turnStart = matchLen - 1;
+      while (turnStart > 0 &&
+        records[turnStart - 1].turnSeq === records[matchLen].turnSeq) {
+        turnStart--;
+      }
+      if (incoming[turnStart].role === "user" &&
+        incoming[turnStart].timestampIsIdentity &&
+        stored[turnStart].timestampIsIdentity &&
+        stored[turnStart].userTimestamp !== incoming[turnStart].userTimestamp) {
+        // Recompute from the user boundary to avoid attaching the unmatched
+        // tail to another turn. A coherent archived suffix is still reused.
+        matchLen = turnStart;
+        overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
+      }
     }
     const toImport = messages.slice(matchLen + overlap);
     this.importMessages(sessionId, toImport);

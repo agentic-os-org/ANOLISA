@@ -249,3 +249,62 @@ it("retains a repeated prompt after a complete prefix even when its reply overla
   await engine.afterTurn({ sessionId: "s", messages: delivery });
   expect(engine.getStore().getMessages("s")).toEqual(rows);
 });
+
+it.each([
+  { changedCall: true, completePrefix: false },
+  { changedCall: false, completePrefix: false },
+  { changedCall: true, completePrefix: true },
+  { changedCall: false, completePrefix: true },
+])("preserves repeated multi-message turns (%j)", async ({ changedCall, completePrefix }) => {
+  const lead: AgentMessage[] = completePrefix ? [
+    { role: "user", content: "Inspect the logs.", timestamp: firstTime - 2 },
+    { role: "assistant", content: "Done.", timestamp: firstTime - 1 },
+  ] : [];
+  const old: AgentMessage[] = [
+    initial[0],
+    { role: "assistant", content: "Checking.", toolCallId: "c1", timestamp: firstTime + 1 },
+    { role: "toolResult", content: "Ready", toolCallId: "c1", timestamp: firstTime + 2 },
+    { ...initial[1], timestamp: firstTime + 3 },
+  ];
+  const laterTime = nextTime + 100;
+  const call = changedCall ? "c2" : "c1";
+  const repeat: AgentMessage[] = [
+    { ...old[0], timestamp: laterTime },
+    { ...old[1], toolCallId: call, timestamp: laterTime + 1 },
+    { ...old[2], toolCallId: call, timestamp: laterTime + 2 },
+    { ...recent[1], timestamp: laterTime + 3 },
+  ];
+  const archive = [...lead, ...old, ...initial.slice(2)];
+  await engine.bootstrap({ sessionId: "s", messages: archive });
+  const before = engine.getStore().getMessages("s");
+  const prefix = lead.map(message => ({ ...message, timestamp: message.timestamp! + 10 }));
+  const delivery = [...prefix, ...repeat];
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  const rows = engine.getStore().getMessages("s");
+  const newTurn = completePrefix ? 4 : 3;
+  expect(rows.slice(0, before.length)).toEqual(before);
+  expect(rows.slice(before.length).map(row => row.turnSeq)).toEqual([newTurn, newTurn, newTurn, newTurn]);
+  expect(rows.slice(before.length).map(row => JSON.parse(row.rawMessage!))).toEqual(repeat);
+  const replay = repeat.map(message => ({ ...message, timestamp: message.timestamp! + 500_000 }));
+  for (const messages of [delivery, [...archive, ...repeat], [...prefix, ...replay]]) {
+    await engine.afterTurn({ sessionId: "s", messages });
+    expect(engine.getStore().getMessages("s")).toEqual(rows);
+  }
+});
+
+it("retains an unfinished multi-message turn when a re-stamped replay appends the final reply", async () => {
+  const partial: AgentMessage[] = [
+    initial[0],
+    { role: "assistant", content: "Checking.", toolCallId: "c1", timestamp: firstTime + 1 },
+    { role: "toolResult", content: "Ready", toolCallId: "c1", timestamp: firstTime + 2 },
+  ];
+  await engine.bootstrap({ sessionId: "s", messages: partial });
+  const before = engine.getStore().getMessages("s");
+  const delivery = [...partial.map(message => ({ ...message, timestamp: message.timestamp! + 500_000 })), recent[1]];
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  const rows = engine.getStore().getMessages("s");
+  expect(rows.slice(0, before.length)).toEqual(before);
+  expect(rows.map(row => row.turnSeq)).toEqual([1, 1, 1, 1]);
+  await engine.afterTurn({ sessionId: "s", messages: delivery });
+  expect(engine.getStore().getMessages("s")).toEqual(rows);
+});
