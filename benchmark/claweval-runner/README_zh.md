@@ -696,6 +696,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 对象。单独指定的键值对覆盖 JSON 中的同名字段。若旧轨迹缺少 `job_id` 等
 请求字段，请先重新转换原始会话，再评分。转换过程不会执行命令或读取参数文件。
 
+`--config` 等全局选项可放在 `call` 前后。例如，
+`mcporter --config run.json call lookup` 和
+`mcporter call --config run.json lookup` 现在生成相同的工具记录，
+并执行相同的分支检查。请在评分前重新转换受影响的会话。
+
 单独执行 `mcporter call` 时，如果 OpenClaw 报告执行失败或返回非零整数退出码，
 转换器会将原本判为成功的虚拟工具调用记为 500，保留原始 exec 记录。
 复合命令的退出码可能来自其他进程，因此仍沿用已有的诊断信息判断。

@@ -35,10 +35,10 @@ TASK = {
 }
 
 
-def _session(tmp_path: Path, *, rewrite=False, mcporter=False) -> str:
+def _session(tmp_path: Path, *, rewrite=False, command=None) -> str:
     call = {"type": "toolCall", "name": "ce-mock-test__create", "id": "create"}
-    if mcporter:
-        call.update(name="exec", arguments={"command": "mcporter call create"})
+    if command:
+        call.update(name="exec", arguments={"command": command})
     rows = [{"type": "session", "version": 3, "id": "one"}]
 
     def add(key, parent, role, content, **extra):
@@ -68,9 +68,11 @@ def _session(tmp_path: Path, *, rewrite=False, mcporter=False) -> str:
 
 
 @pytest.mark.parametrize("saved", [True, False])
-@pytest.mark.parametrize("mcporter", [True, False])
+@pytest.mark.parametrize(
+    "command", [None, "mcporter call create", "mcporter --config run.json call create"]
+)
 def test_discarded_creation_cannot_credit_a_new_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool, mcporter: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool, command: str | None
 ) -> None:
     audit = {
         "calendar": {
@@ -83,7 +85,7 @@ def test_discarded_creation_cannot_credit_a_new_answer(
     trace.write_bytes(b"previous")
     with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
         converter.convert_session_to_trace(
-            _session(tmp_path, mcporter=mcporter),
+            _session(tmp_path, command=command),
             TASK,
             str(trace),
             mock_port_offset=20,
@@ -251,7 +253,8 @@ def _call_entry(block: dict) -> dict:
 def test_shared_endpoint_does_not_hide_a_discarded_action(
     tmp_path: Path, mcporter: bool
 ) -> None:
-    session = Path(_session(tmp_path, mcporter=mcporter))
+    command = "mcporter call create" if mcporter else None
+    session = Path(_session(tmp_path, command=command))
     rows = [json.loads(s) for s in session.read_bytes().splitlines()]
     old = rows[2]["message"]["content"][0]
     old["arguments"] = (
@@ -331,7 +334,7 @@ def test_mcporter_write_requires_matching_active_request(
         ],
         "expected_actions": [{"service": "inventory", "action_key": "orders"}],
     }
-    session = Path(_session(tmp_path, mcporter=True))
+    session = Path(_session(tmp_path, command="mcporter call create"))
     rows = [json.loads(s) for s in session.read_bytes().splitlines()]
     old = rows[2]["message"]["content"][0]
 
