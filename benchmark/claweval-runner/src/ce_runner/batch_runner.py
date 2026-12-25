@@ -62,8 +62,14 @@ from .infra import (check_gateway, cleanup_mock_services,
 from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
-from .preflight import find_missing_fixtures, run_preflight_checks
+from .preflight import (
+    _resolve_fixture_path,
+    _resolve_project_root,
+    find_missing_fixtures,
+    run_preflight_checks,
+)
 from .sandbox import (
+    _read_local_grader_file,
     attach_local_grader_files,
     collect_env_snapshot,
     convert_and_grade_sandbox,
@@ -140,6 +146,36 @@ def _prompt_file_digests(task: dict, task_yaml: str) -> list[str | None]:
     return digests
 
 
+def _grader_file_digests(task: dict, task_yaml: str) -> list[str | None]:
+    """Fingerprint the answer keys in declaration order, without saving paths."""
+    local = task.get("local_grader_files", [])
+    sandbox = task.get("sandbox_grader_files", [])
+    for files in (local, sandbox):
+        if not isinstance(files, list) or not all(isinstance(n, str) for n in files):
+            raise ValueError(f"{task_yaml}: expected lists of grader file paths")
+    if not local and not sandbox:
+        return []
+
+    root = Path(task_yaml).parent.resolve()
+    digests: list[str | None] = []
+    for name in local:
+        data = _read_local_grader_file(root, name)
+        digests.append(None if data is None else hashlib.sha256(data).hexdigest())
+
+    if sandbox:
+        # SandboxRunner falls back to the project root for shared fixtures.
+        project = _resolve_project_root(root)
+        for name in sandbox:
+            path = _resolve_fixture_path(root, name, project)
+            if path is None and not (root / name).exists():
+                path = _resolve_fixture_path(project, name, project)
+            if path is None:
+                raise ValueError(f"{task_yaml}: invalid sandbox grader file: {name!r}")
+            with path.open("rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+    return digests
+
+
 def _collect_task_inputs(
     task_dirs: list[str],
     *,
@@ -189,6 +225,9 @@ def _collect_task_inputs(
         if isinstance(dialogue, dict) and dialogue.get("enabled"):
             metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
+            references = _grader_file_digests(task, task_yaml)
+            if references:
+                metadata[task_id]["task_grader_files_sha256"] = references
             attachments = _prompt_file_digests(task, task_yaml)
             if attachments:
                 metadata[task_id]["task_attachment_sha256"] = attachments
@@ -488,6 +527,13 @@ def _run_batch(
             raise ValueError(
                 f"Task definition changed for {expected} after selection. "
                 f"Restore {path} before resuming or start a new batch."
+            )
+        if _grader_file_digests(task, path) != task_meta[expected].get(
+            "task_grader_files_sha256", []
+        ):
+            raise ValueError(
+                f"Grader files changed for {expected} after selection. "
+                "Restore the original files or start a new batch."
             )
         if _prompt_file_digests(task, path) != task_meta[expected].get(
             "task_attachment_sha256", []
