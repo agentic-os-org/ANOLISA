@@ -72,7 +72,16 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 在未应用 ClawEval 默认设置的情况下继续。`ce_runner.infra` 与
 `ce_runner.skill_generator` 解析运行时 OpenClaw 配置及状态目录时，会在探测网关或写入前
 拒绝空白显式路径、Unicode 控制字符、目录或非目录父路径目标，以及主目录为空白/不可用时的
-`~` 或默认路径回退，同时保留字面空格并将 `./~/...` 锚定在当前目录。设置 `OPENCLAW_CONFIG`
+`~` 或默认路径回退，同时保留字面空格并将 `./~/...` 锚定在当前目录。同样地，
+`ce_runner.tool_injector`、`ce_runner.parallel` 与 `ce_runner.sandbox` 会在磁盘读写、
+子进程、HTTP 调用或容器启动前预先校验 `config_path`（含 `OPENCLAW_CONFIG` 与默认
+`~/.openclaw/openclaw.json`）、`task_yaml`/`task_yamls`、`task_dir`、`trace_path`、
+`trace_dir` 及 `preserve_session_file`：仅在主目录可用、非空白且无控制字符时展开前导
+`~`，将 `./~/...` 锚定在当前目录，保留字面空格并允许尚不存在的输出文件路径，同时拒绝
+显式空白路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录/文件类型不匹配、非目录祖先及
+已存在的损坏符号链接；不过保留两项回退行为：空的 `preserve_session_file`（`""`）仍与
+`None` 一样表示不保留会话（仅空白字符的 `preserve_session_file` 会被拒绝），空或仅含空白的
+`OPENCLAW_CONFIG`（不含其他 `Cc` 控制字符时）仍回退到 `~/.openclaw/openclaw.json`。设置 `OPENCLAW_CONFIG`
 时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
 按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
 

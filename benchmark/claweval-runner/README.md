@@ -84,7 +84,20 @@ config or state directories in `ce_runner.infra` and `ce_runner.skill_generator`
 explicit blank paths, Unicode control characters, directory or non-directory-ancestor
 targets, and `~` / default-home fallback under a blank or unavailable home
 directory are rejected before gateway probes or writes, while literal spaces and
-`./~/...` paths (anchored to the current directory) are preserved. When
+`./~/...` paths (anchored to the current directory) are preserved. Likewise,
+`ce_runner.tool_injector`, `ce_runner.parallel`, and `ce_runner.sandbox` validate
+`config_path` (including `OPENCLAW_CONFIG` and default `~/.openclaw/openclaw.json`),
+`task_yaml`/`task_yamls`, `task_dir`, `trace_path`, `trace_dir`, and
+`preserve_session_file` before disk I/O, subprocesses, HTTP calls, or container
+startup: leading `~` expands only when a non-blank, control-free home directory
+is available, `./~/...` stays anchored to the current directory, literal spaces
+and missing output file paths are allowed, and blank explicit paths, Unicode `Cc`
+control characters, trailing platform separators, directory/file type mismatches,
+non-directory ancestors, and existing broken symlinks are rejected. As fallback
+exceptions, an empty `preserve_session_file` (`""`) still skips session
+preservation (like `None`, whereas whitespace-only `preserve_session_file` is
+rejected), and an empty or whitespace-only `OPENCLAW_CONFIG` (without other `Cc`
+control characters) still falls back to `~/.openclaw/openclaw.json`. When
 `OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
 requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
 UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank.
