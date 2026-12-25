@@ -415,6 +415,14 @@ def _run_batch(
         log(f"[ERROR] Invalid --sandbox-image: {error}")
         sys.exit(1)
 
+    resume_from_arg = getattr(args, "resume_from", None)
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    try:
+        resume_dir = validate_resume_args(resume_from_arg, retry_failed)
+    except ValueError as error:
+        log(f"[ERROR] {error}")
+        sys.exit(1)
+
     raw_tasks_dir = getattr(args, "tasks_dir", None)
     if raw_tasks_dir is None:
         tasks_dir = os.path.join(_REPO_DIR, "claw-eval", "tasks")
@@ -538,14 +546,6 @@ def _run_batch(
         for task_dir in task_dirs:
             log(f"  {os.path.basename(task_dir)}")
         return
-
-    resume_from_arg = getattr(args, "resume_from", None)
-    retry_failed = bool(getattr(args, "retry_failed", False))
-    try:
-        resume_dir = validate_resume_args(resume_from_arg, retry_failed)
-    except ValueError as error:
-        log(f"[ERROR] {error}")
-        sys.exit(1)
 
     # Load config only after task selection so dry runs need no credentials.
     raw_config_path = config_path

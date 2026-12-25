@@ -20,8 +20,10 @@ import copy
 import json
 import math
 import os
+import stat
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,21 +74,109 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
                 pass
 
 
-def validate_resume_args(resume_from: str | None, retry_failed: bool) -> str | None:
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _has_available_home() -> bool:
+    """Return True when a non-blank, control-free home directory is resolvable."""
+    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+        if key in os.environ:
+            if not os.environ[key].strip() or _has_control_chars(os.environ[key]):
+                return False
+            break
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        return False
+    return bool(home_str.strip()) and not _has_control_chars(home_str)
+
+
+def _coerce_resume_path(resume_from: object) -> str | None:
+    if isinstance(resume_from, str):
+        return resume_from
+    if isinstance(resume_from, os.PathLike):
+        raw = os.fspath(resume_from)
+        return raw if isinstance(raw, str) else None
+    return None
+
+
+def normalize_resume_path(resume_from: str | os.PathLike[str]) -> str:
+    """Validate syntax and expand leading ``~`` for ``--resume-from`` without trimming."""
+    raw = _coerce_resume_path(resume_from)
+    if raw is None or not raw.strip():
+        raise ValueError("--resume-from must be a non-empty directory path")
+    if _has_control_chars(raw):
+        raise ValueError("--resume-from must not contain control characters")
+    if raw.startswith("~"):
+        tilde_prefixes = tuple(f"~{sep}" for sep in (os.sep, os.altsep) if sep)
+        if (raw == "~" or raw.startswith(tilde_prefixes)) and not _has_available_home():
+            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+        try:
+            expanded = str(Path(raw).expanduser())
+        except RuntimeError as exc:
+            raise ValueError(
+                "Cannot resolve --resume-from: home directory is unavailable or blank"
+            ) from exc
+        if not expanded.strip() or _has_control_chars(expanded):
+            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+        return expanded
+    # Preserve literal whitespace and anchor ./~/... to cwd so downstream ~ expansion cannot misdirect.
+    candidate = Path(raw)
+    if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
+        return str(Path.cwd() / candidate)
+    return raw
+
+
+def _check_missing_resume_ancestors(candidate: Path, resume_from: object) -> None:
+    for ancestor in candidate.parents:
+        try:
+            anc_st = os.lstat(ancestor)
+            anc_is_dir = stat.S_ISDIR(anc_st.st_mode) or (
+                stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()
+            )
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+        if not anc_is_dir:
+            raise ValueError(f"Resume path has a non-directory ancestor: {ancestor}") from None
+        break
+
+
+def validate_resume_args(
+    resume_from: str | os.PathLike[str] | None, retry_failed: bool
+) -> str | None:
     """Validate --resume-from and --retry-failed CLI arguments before batch setup."""
-    if retry_failed and not (isinstance(resume_from, str) and resume_from.strip()):
+    raw = _coerce_resume_path(resume_from)
+    if retry_failed and (raw is None or not raw.strip()):
         raise ValueError("--retry-failed requires --resume-from DIR")
     if resume_from is None:
         return None
-    if not isinstance(resume_from, str) or not resume_from.strip():
-        raise ValueError("--resume-from must be a non-empty directory path")
-    # Whitespace can distinguish two different checkpoint directories.
-    candidate = Path(resume_from)
-    if not candidate.exists():
-        raise ValueError(f"Resume directory not found: {resume_from}")
-    if not candidate.is_dir():
+    candidate = Path(normalize_resume_path(resume_from))
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        _check_missing_resume_ancestors(candidate, resume_from)
+        raise ValueError(f"Resume directory not found: {resume_from}") from None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
         raise ValueError(f"Resume path is not a directory: {resume_from}")
-    return str(candidate.resolve())
+    try:
+        resolved = candidate.resolve(strict=True)
+        is_dir = resolved.is_dir()
+    except FileNotFoundError:
+        raise ValueError(f"Resume directory not found: {resume_from}") from None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not is_dir:
+        raise ValueError(f"Resume path is not a directory: {resume_from}")
+    return str(resolved)
 
 
 def _validated_task_id(task_id: Any, source: str) -> str:
@@ -257,7 +347,11 @@ def load_resume_state(
     if not isinstance(trials, int) or isinstance(trials, bool) or trials < 1:
         raise ValueError(f"Invalid --trials value: {trials!r} (expected integer >= 1)")
 
-    root = Path(resume_dir)
+    if resume_dir is None:
+        raise ValueError("--resume-from must be a non-empty directory path")
+    resolved_resume_dir = validate_resume_args(resume_dir, False)
+    assert resolved_resume_dir is not None
+    root = Path(resolved_resume_dir)
     checkpoint_path = root / CHECKPOINT_FILENAME
     results_path = root / "batch_results.json"
 

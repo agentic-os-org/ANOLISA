@@ -297,8 +297,8 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trace-prefix` | `openclaw` | Single-segment prefix for trace directory name under `claw-eval/traces/` (trimmed; no blanks, path separators, drive prefixes, control characters, or leading dots) |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
-| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
-| `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank home directory), preserves literal leading/trailing spaces and `./~/...`, and rejects blank values, control characters, missing paths, files, and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
+| `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); retains non-errored trials and re-runs errored and unattempted trials |
 
 Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-file`,
 `--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain

@@ -42,6 +42,7 @@ from pathlib import Path
 import yaml
 
 from . import batch_runner
+from .batch_resume import normalize_resume_path
 from .sandbox import (_atomic_write_json, execute_task_sandbox,
                       convert_and_grade_sandbox)
 from .sandbox_helpers import validate_sandbox_image
@@ -451,6 +452,14 @@ def _sandbox_image_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _resume_from_arg(value: str) -> str:
+    """Parse a --resume-from directory path without trimming literal spaces."""
+    try:
+        return normalize_resume_path(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _positive_int(value: str) -> int:
     """Parse an execution limit that must be at least one."""
     parsed = int(value)
@@ -591,7 +600,7 @@ Task filtering examples:
                          help="Skip openclaw plugins + docker pre-flight checks")
     p_batch.add_argument("--dry-run", action="store_true", default=False,
                          help="Preview selected tasks and trial count without evaluation setup")
-    p_batch.add_argument("--resume-from", default=None, metavar="DIR",
+    p_batch.add_argument("--resume-from", type=_resume_from_arg, default=None, metavar="DIR",
                          help="Resume an interrupted or partial batch run in an existing trace directory")
     p_batch.add_argument("--retry-failed", action="store_true", default=False,
                          help="With --resume-from, re-run trials that recorded an error alongside unattempted trials")
@@ -604,6 +613,8 @@ Task filtering examples:
     args = parser.parse_args(argv)
 
     if args.command == "batch":
+        if args.retry_failed and args.resume_from is None:
+            parser.error("--retry-failed requires --resume-from DIR")
         batch_runner.run_batch(
             args,
             get_judge_config=get_judge_config,
