@@ -61,6 +61,27 @@ pub fn memory_search(
     category: Option<&str>,
     agent_scope: Option<&str>,
 ) -> Result<Vec<SearchHit>> {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    memory_search_with_client(
+        svc,
+        query,
+        top_k,
+        mode,
+        category,
+        agent_scope,
+        client_name.as_deref(),
+    )
+}
+
+fn memory_search_with_client(
+    svc: &MemoryService,
+    query: &str,
+    top_k: usize,
+    mode: Option<&str>,
+    category: Option<&str>,
+    agent_scope: Option<&str>,
+    client_name: Option<&str>,
+) -> Result<Vec<SearchHit>> {
     let index = match svc.index.as_ref() {
         Some(i) => i,
         None => {
@@ -81,46 +102,43 @@ pub fn memory_search(
             )));
         }
     };
-    if let Some(scope) = agent_scope {
+
+    // Determine and validate effective agent scope before touching the index:
+    // neither an explicit override nor a configured `[memory].agent_scope` may
+    // silently widen the visibility domain to unscoped search.
+    let config_scope_owned;
+    let scope_ref = if let Some(scope) = agent_scope {
         crate::index::store::validate_agent_scope(scope)
             .map_err(|e| audit_index_error(svc, mode, query, e))?;
-    }
+        Some(scope)
+    } else {
+        let config_scope = svc.config.memory.agent_scope.as_str();
+        if config_scope.is_empty() || config_scope == "shared" {
+            None
+        } else if !matches!(config_scope, "isolated" | "filter") {
+            let err = MemoryError::InvalidArgument(format!(
+                "[memory].agent_scope={config_scope:?} is not a recognised value \
+                 (expected \"shared\", \"isolated\", or \"filter\"); \
+                 refusing unscoped search"
+            ));
+            return Err(audit_index_error(svc, mode, query, err));
+        } else if let Some(agent_id) = client_name.filter(|s| !s.trim().is_empty()) {
+            config_scope_owned = format!("{config_scope}:{agent_id}");
+            crate::index::store::validate_agent_scope(&config_scope_owned)
+                .map_err(|e| audit_index_error(svc, mode, query, e))?;
+            Some(config_scope_owned.as_str())
+        } else {
+            let err = MemoryError::InvalidArgument(format!(
+                "[memory].agent_scope={config_scope:?} requires a non-empty MCP_CLIENT_NAME; \
+                 refusing unscoped search"
+            ));
+            return Err(audit_index_error(svc, mode, query, err));
+        }
+    };
+
     index
         .check_search_health()
         .map_err(|e| audit_index_error(svc, mode, query, e))?;
-
-    // Determine effective agent scope from parameter or config.
-    // We never silently widen the visibility domain: an explicitly configured
-    // `isolated`/`filter` scope with no `MCP_CLIENT_NAME` is a misconfiguration,
-    // so we warn and run the search *unscoped* (shared semantics) rather than
-    // erroring on every request — the operator-facing warn surfaces the
-    // misconfiguration, while still letting the agent read its shared memory.
-    let config_scope_owned;
-    let scope_ref = if let Some(s) = agent_scope {
-        Some(s)
-    } else {
-        let config_scope = &svc.config.memory.agent_scope;
-        if config_scope.is_empty() || config_scope == "shared" {
-            None
-        } else if !matches!(config_scope.as_str(), "isolated" | "filter") {
-            tracing::warn!(
-                "memory.agent_scope={config_scope:?} is not a recognised value \
-                 (expected \"shared\", \"isolated\", or \"filter\"); \
-                 falling back to shared (unscoped) search."
-            );
-            None
-        } else if let Ok(agent_id) = std::env::var("MCP_CLIENT_NAME") {
-            config_scope_owned = format!("{config_scope}:{agent_id}");
-            Some(config_scope_owned.as_str())
-        } else {
-            tracing::warn!(
-                "memory.agent_scope={config_scope:?} requires MCP_CLIENT_NAME but it is unset; \
-                 falling back to shared (unscoped) search. Set MCP_CLIENT_NAME or switch \
-                 agent_scope to \"shared\" to silence this warning."
-            );
-            None
-        }
-    };
 
     match mode {
         "bm25" => {
@@ -263,4 +281,136 @@ fn filter_by_category(
             h.path.split('/').nth(1) == Some(cat)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use std::path::Path;
+
+    fn indexed_service_in(base: &Path, agent_scope: &str) -> MemoryService {
+        let mut config = AppConfig::default();
+        config.memory.paths.base_dir = base.to_string_lossy().to_string();
+        config.memory.session.base_dir = base.join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = true;
+        config.memory.git.enabled = false;
+        config.memory.consolidation.enabled = false;
+        config.memory.agent_scope = agent_scope.to_string();
+        MemoryService::new(config).unwrap()
+    }
+
+    fn write_and_index(svc: &MemoryService, path: &str, content: &str, agent_id: Option<&str>) {
+        svc.write(path, content, true).unwrap();
+        let index = svc.index.as_ref().expect("index enabled");
+        index
+            .reindex_file(path, content, 1, content.len() as u64, agent_id)
+            .unwrap();
+    }
+
+    #[test]
+    fn configured_isolated_scope_fails_closed_when_client_name_missing_or_blank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated");
+        write_and_index(
+            &svc,
+            "notes/alpha.md",
+            "alpha secret codename zephyr",
+            Some("alpha"),
+        );
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret codename quasar",
+            Some("beta"),
+        );
+
+        for bad_client in [None, Some(""), Some("   ")] {
+            let err =
+                memory_search_with_client(&svc, "quasar", 5, Some("bm25"), None, None, bad_client)
+                    .unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(ref msg) if msg.contains("MCP_CLIENT_NAME")),
+                "expected InvalidArgument for client={bad_client:?}, got {err:?}"
+            );
+        }
+
+        // Control: valid client name hides beta's note and still returns alpha's own note.
+        let beta_hits =
+            memory_search_with_client(&svc, "quasar", 5, Some("bm25"), None, None, Some("alpha"))
+                .unwrap();
+        assert!(
+            beta_hits.is_empty(),
+            "isolated alpha must not see beta: {beta_hits:?}"
+        );
+        let own_hits =
+            memory_search_with_client(&svc, "zephyr", 5, Some("bm25"), None, None, Some("alpha"))
+                .unwrap();
+        assert_eq!(own_hits.len(), 1, "isolated alpha must see own note");
+        assert_eq!(own_hits[0].path, "notes/alpha.md");
+
+        // Positive control for unscoped modes: shared and empty scope return both agents' notes.
+        for unscoped in ["shared", ""] {
+            let tmp_u = tempfile::tempdir().unwrap();
+            let svc_u = indexed_service_in(tmp_u.path(), unscoped);
+            write_and_index(
+                &svc_u,
+                "notes/alpha.md",
+                "common sharedtoken alpha",
+                Some("alpha"),
+            );
+            write_and_index(
+                &svc_u,
+                "notes/beta.md",
+                "common sharedtoken beta",
+                Some("beta"),
+            );
+            let hits = memory_search_with_client(
+                &svc_u,
+                "sharedtoken",
+                10,
+                Some("bm25"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                hits.len(),
+                2,
+                "unscoped agent_scope={unscoped:?} should return both notes: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_malformed_agent_scope_fails_closed_even_if_mutated_post_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut svc = indexed_service_in(tmp.path(), "shared");
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret codename quasar",
+            Some("beta"),
+        );
+
+        for bad_scope in ["isolated:alpha", "Isolated", "strict"] {
+            svc.config.memory.agent_scope = bad_scope.to_string();
+            let err = memory_search_with_client(
+                &svc,
+                "quasar",
+                5,
+                Some("bm25"),
+                None,
+                None,
+                Some("alpha"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(ref msg) if msg.contains("agent_scope")),
+                "expected InvalidArgument for scope={bad_scope:?}, got {err:?}"
+            );
+        }
+    }
 }

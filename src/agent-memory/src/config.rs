@@ -558,6 +558,13 @@ impl AppConfig {
                  live snapshot state"
             )));
         }
+        let agent_scope = self.memory.agent_scope.as_str();
+        if !matches!(agent_scope, "" | "shared" | "isolated" | "filter") {
+            return Err(MemoryError::InvalidArgument(format!(
+                "[memory].agent_scope = {agent_scope:?} is not a recognised value; \
+                 expected \"shared\", \"isolated\", or \"filter\""
+            )));
+        }
         Ok(())
     }
 
@@ -1222,6 +1229,35 @@ mod tests {
                 "the env override accepts {candidate} but validate() rejects it (or vice versa), \
                  so MEMORY_SNAPSHOT_RECLAIM_MIN_AGE={candidate} and TOML-configured \
                  {candidate} disagree"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unrecognised_configured_agent_scope() {
+        for valid in ["", "shared", "isolated", "filter"] {
+            let mut cfg = AppConfig::default();
+            cfg.memory.agent_scope = valid.to_string();
+            assert!(
+                cfg.validate().is_ok(),
+                "expected agent_scope={valid:?} to validate"
+            );
+        }
+        for invalid in ["isolated:alpha", "Isolated", "filter:alpha", "strict", " "] {
+            let mut cfg = AppConfig::default();
+            cfg.memory.agent_scope = invalid.to_string();
+            let err = cfg
+                .validate()
+                .expect_err(&format!("agent_scope={invalid:?} must be rejected"));
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(ref msg) if msg.contains("agent_scope")),
+                "expected InvalidArgument mentioning agent_scope for {invalid:?}, got {err:?}"
+            );
+            let toml_err = load_toml_file(&format!("[memory]\nagent_scope = {invalid:?}\n"))
+                .expect_err(&format!("TOML load must reject agent_scope={invalid:?}"));
+            assert!(
+                toml_err.to_string().contains("agent_scope"),
+                "TOML load error for agent_scope={invalid:?} must mention agent_scope, got {toml_err:?}"
             );
         }
     }
