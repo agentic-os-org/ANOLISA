@@ -1126,6 +1126,22 @@ impl BM25Store {
         Ok(out)
     }
 
+    /// Relative paths visible under `agent_scope` (`isolated:<id>` or
+    /// `filter:<id>`). Returns `Ok(None)` for unscoped (`None` / `shared`).
+    pub fn scoped_paths(&self, agent_scope: Option<&str>) -> Result<Option<HashSet<String>>> {
+        let Some((kind, id)) = resolve_agent_scope(agent_scope)? else {
+            return Ok(None);
+        };
+        let sql = match kind {
+            ScopeKind::Isolated => "SELECT path FROM files WHERE agent_id = ?1",
+            ScopeKind::Filter => "SELECT path FROM files WHERE agent_id = ?1 OR agent_id IS NULL",
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        let out = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
+        Ok(Some(out))
+    }
+
     /// Paths present in the `files` (BM25) table that have no matching row
     /// in `files_vec`. Used by full_scan's backfill pass to compute vectors
     /// for files that exist on disk and are BM25-indexed but were never
@@ -3406,5 +3422,29 @@ mod tests {
         assert!(superseded.contains("facts/promoted/old.md"));
         assert!(!superseded.contains("facts/promoted/cur.md"));
         assert_eq!(superseded.len(), 1);
+    }
+
+    #[test]
+    fn scoped_paths_respects_isolated_filter_and_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = open_store_at_mount(tmp.path()).unwrap();
+        s.upsert("notes/alpha.md", 0, 10, "alpha", Some("alpha"))
+            .unwrap();
+        s.upsert("notes/beta.md", 0, 10, "beta", Some("beta"))
+            .unwrap();
+        s.upsert("notes/shared.md", 0, 10, "shared", None).unwrap();
+
+        assert!(s.scoped_paths(None).unwrap().is_none());
+        assert!(s.scoped_paths(Some("shared")).unwrap().is_none());
+
+        let isolated = s.scoped_paths(Some("isolated:alpha")).unwrap().unwrap();
+        assert!(isolated.contains("notes/alpha.md"));
+        assert!(!isolated.contains("notes/beta.md"));
+        assert!(!isolated.contains("notes/shared.md"));
+
+        let filtered = s.scoped_paths(Some("filter:alpha")).unwrap().unwrap();
+        assert!(filtered.contains("notes/alpha.md"));
+        assert!(filtered.contains("notes/shared.md"));
+        assert!(!filtered.contains("notes/beta.md"));
     }
 }

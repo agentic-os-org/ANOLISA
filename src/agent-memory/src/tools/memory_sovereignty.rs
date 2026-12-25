@@ -28,12 +28,23 @@ use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 
 /// Search for all memories related to a topic.
 pub fn memory_about(svc: &MemoryService, topic: &str, limit: usize) -> Result<String> {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    memory_about_with_client(svc, topic, limit, client_name.as_deref())
+}
+
+fn memory_about_with_client(
+    svc: &MemoryService,
+    topic: &str,
+    limit: usize,
+    client_name: Option<&str>,
+) -> Result<String> {
     let index = svc
         .index
         .as_ref()
         .ok_or_else(|| MemoryError::NotImplemented("index required for memory_about"))?;
 
-    let hits = index.search(topic, limit.max(1))?;
+    let scope = resolve_configured_agent_scope(svc, client_name, "memory_about")?;
+    let hits = index.search_scoped(topic, limit.max(1), scope.as_deref(), None)?;
 
     if hits.is_empty() {
         return Ok(format!("I have no memories about '{topic}'."));
@@ -65,14 +76,16 @@ pub fn memory_about(svc: &MemoryService, topic: &str, limit: usize) -> Result<St
 
 // ── memory_forget ───────────────────────────────────────────────
 
-/// Resolve `[memory].agent_scope` for destructive `memory_forget`.
+/// Resolve `[memory].agent_scope` for scoped memory tools (`memory_about`,
+/// `memory_get_context`, `memory_forget`).
 ///
-/// Unlike read-only `memory_search` (which warns and falls back to unscoped
-/// search when `MCP_CLIENT_NAME` is unset), `memory_forget` deletes files on
-/// disk and must fail closed whenever a scoped policy cannot be enforced.
-fn resolve_forget_agent_scope(
+/// Fails closed whenever a non-shared scope cannot be enforced (unknown scope
+/// value, missing/blank `MCP_CLIENT_NAME`, or invalid characters in the client
+/// name) so another agent's memories are never leaked or modified.
+pub(crate) fn resolve_configured_agent_scope(
     svc: &MemoryService,
     client_name: Option<&str>,
+    tool: &str,
 ) -> Result<Option<String>> {
     let config_scope = svc.config.memory.agent_scope.as_str();
     if config_scope.is_empty() || config_scope == "shared" {
@@ -82,7 +95,7 @@ fn resolve_forget_agent_scope(
         return Err(MemoryError::InvalidArgument(format!(
             "memory.agent_scope={config_scope:?} is not a recognised value \
              (expected \"shared\", \"isolated\", or \"filter\"); \
-             refusing destructive memory_forget"
+             refusing unscoped {tool}"
         )));
     }
     let agent_id = client_name
@@ -90,10 +103,12 @@ fn resolve_forget_agent_scope(
         .ok_or_else(|| {
             MemoryError::InvalidArgument(format!(
                 "memory.agent_scope={config_scope:?} requires a non-empty MCP_CLIENT_NAME \
-                 for memory_forget; refusing unscoped deletion"
+                 for {tool}; refusing unscoped access"
             ))
         })?;
-    Ok(Some(format!("{config_scope}:{agent_id}")))
+    let scoped = format!("{config_scope}:{agent_id}");
+    crate::index::store::validate_agent_scope(&scoped)?;
+    Ok(Some(scoped))
 }
 
 /// Search and optionally delete memories about a topic.
@@ -113,7 +128,7 @@ fn memory_forget_with_client(
         .as_ref()
         .ok_or_else(|| MemoryError::NotImplemented("index required for memory_forget"))?;
 
-    let scope = resolve_forget_agent_scope(svc, client_name)?;
+    let scope = resolve_configured_agent_scope(svc, client_name, "memory_forget")?;
     let hits = index.search_scoped(topic, 20, scope.as_deref(), None)?;
 
     // BM25 scores are negative (closer to 0 = better match). We rely on the
@@ -942,5 +957,69 @@ mod tests {
         let res = memory_forget_with_client(&svc, "sharedtopic", true, None).unwrap();
         assert!(res.contains("notes/beta.md"));
         assert!(svc.read("notes/beta.md").is_err());
+    }
+
+    #[test]
+    fn memory_about_isolated_hides_other_agent_and_unscoped_memories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated");
+
+        write_and_index(
+            &svc,
+            "notes/alpha.md",
+            "alpha secret zephyr projectx",
+            Some("alpha"),
+        );
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret quasar projectx",
+            Some("beta"),
+        );
+        write_and_index(
+            &svc,
+            "notes/shared.md",
+            "unscoped shared quasar projectx",
+            None,
+        );
+
+        let no_beta = memory_about_with_client(&svc, "quasar", 10, Some("alpha")).unwrap();
+        assert!(
+            no_beta.contains("no memories about 'quasar'"),
+            "isolated memory_about leaked beta/unscoped note: {no_beta}"
+        );
+
+        let own = memory_about_with_client(&svc, "projectx", 10, Some("alpha")).unwrap();
+        assert!(own.contains("notes/alpha.md"), "missing alpha note: {own}");
+        assert!(!own.contains("notes/beta.md"), "leaked beta note: {own}");
+        assert!(
+            !own.contains("notes/shared.md"),
+            "leaked unscoped note: {own}"
+        );
+    }
+
+    #[test]
+    fn memory_about_filter_includes_own_and_unscoped_but_hides_other_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "filter");
+
+        write_and_index(&svc, "notes/alpha.md", "filterabout alpha", Some("alpha"));
+        write_and_index(&svc, "notes/beta.md", "filterabout beta", Some("beta"));
+        write_and_index(&svc, "notes/shared.md", "filterabout shared", None);
+
+        let out = memory_about_with_client(&svc, "filterabout", 10, Some("alpha")).unwrap();
+        assert!(out.contains("notes/alpha.md"));
+        assert!(out.contains("notes/shared.md"));
+        assert!(!out.contains("notes/beta.md"), "leaked beta note: {out}");
+    }
+
+    #[test]
+    fn memory_about_fails_closed_when_scoped_identity_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated");
+        write_and_index(&svc, "notes/beta.md", "beta secret quasar", Some("beta"));
+
+        let err = memory_about_with_client(&svc, "quasar", 10, None).unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
     }
 }

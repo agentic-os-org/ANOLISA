@@ -4,11 +4,13 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
-use crate::error::Result;
+use crate::error::{MemoryError, Result};
 use crate::index::extractor::is_indexable;
 use crate::ns::paths::relative_to_mount;
 use crate::safe_fs;
 use crate::service::MemoryService;
+
+use super::memory_sovereignty::resolve_configured_agent_scope;
 
 const TOOL: &str = "memory_get_context";
 const PER_FILE_PREVIEW_BYTES: usize = 256;
@@ -21,6 +23,25 @@ const TOKEN_TO_BYTES: usize = 4;
 /// This is a deliberately simple heuristic: it doesn't hit the index — it
 /// walks the file tree, sorts by mtime desc, and emits markdown sections.
 pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<String> {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    memory_get_context_with_client(svc, max_tokens, client_name.as_deref())
+}
+
+fn memory_get_context_with_client(
+    svc: &MemoryService,
+    max_tokens: usize,
+    client_name: Option<&str>,
+) -> Result<String> {
+    let scope = resolve_configured_agent_scope(svc, client_name, TOOL)?;
+    let allowed_paths = if let Some(scope_str) = scope.as_deref() {
+        let index = svc.index.as_ref().ok_or_else(|| {
+            MemoryError::NotImplemented("index required for scoped memory_get_context")
+        })?;
+        index.scoped_paths(Some(scope_str))?
+    } else {
+        None
+    };
+
     let max_bytes = max_tokens.saturating_mul(TOKEN_TO_BYTES);
     let meta_dir = svc.mount.meta_dir.clone();
 
@@ -51,6 +72,11 @@ pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<Stri
             continue;
         }
         let rel = relative_to_mount(&svc.mount, entry.path());
+        if let Some(allowed) = allowed_paths.as_ref() {
+            if !allowed.contains(&rel) {
+                continue;
+            }
+        }
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(_) => continue,
@@ -115,4 +141,97 @@ fn take_chars(s: &str, max_bytes: usize) -> String {
         idx -= 1;
     }
     s[..idx].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn indexed_service_in(base: &Path, agent_scope: &str, index_enabled: bool) -> MemoryService {
+        let mut config = AppConfig::default();
+        config.memory.paths.base_dir = base.to_string_lossy().to_string();
+        config.memory.session.base_dir = base.join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = index_enabled;
+        config.memory.git.enabled = false;
+        config.memory.consolidation.enabled = false;
+        config.memory.agent_scope = agent_scope.to_string();
+        MemoryService::new(config).unwrap()
+    }
+
+    fn write_and_index(svc: &MemoryService, path: &str, content: &str, agent_id: Option<&str>) {
+        svc.write(path, content, true).unwrap();
+        let index = svc.index.as_ref().expect("index enabled");
+        index
+            .reindex_file(path, content, 1, content.len() as u64, agent_id)
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_get_context_isolated_hides_other_agent_and_unscoped_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated", true);
+
+        write_and_index(
+            &svc,
+            "notes/alpha.md",
+            "alpha secret codename zephyr",
+            Some("alpha"),
+        );
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret codename quasar",
+            Some("beta"),
+        );
+        write_and_index(&svc, "notes/shared.md", "unscoped shared note", None);
+
+        let ctx = memory_get_context_with_client(&svc, 2048, Some("alpha")).unwrap();
+        assert!(ctx.contains("zephyr"), "missing alpha note: {ctx}");
+        assert!(!ctx.contains("quasar"), "leaked beta note: {ctx}");
+        assert!(
+            !ctx.contains("unscoped shared note"),
+            "leaked unscoped note: {ctx}"
+        );
+    }
+
+    #[test]
+    fn memory_get_context_filter_keeps_own_and_unscoped_but_hides_other_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "filter", true);
+
+        write_and_index(&svc, "notes/alpha.md", "alpha filter body", Some("alpha"));
+        write_and_index(&svc, "notes/beta.md", "beta secret quasar", Some("beta"));
+        write_and_index(&svc, "notes/shared.md", "shared filter body", None);
+
+        let ctx = memory_get_context_with_client(&svc, 2048, Some("alpha")).unwrap();
+        assert!(ctx.contains("alpha filter body"), "missing alpha: {ctx}");
+        assert!(ctx.contains("shared filter body"), "missing shared: {ctx}");
+        assert!(!ctx.contains("quasar"), "leaked beta note: {ctx}");
+    }
+
+    #[test]
+    fn memory_get_context_fails_closed_when_scoped_identity_or_index_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_indexed = indexed_service_in(tmp.path(), "isolated", true);
+        write_and_index(
+            &svc_indexed,
+            "notes/beta.md",
+            "beta secret quasar",
+            Some("beta"),
+        );
+
+        let err_missing = memory_get_context_with_client(&svc_indexed, 2048, None).unwrap_err();
+        assert!(matches!(err_missing, MemoryError::InvalidArgument(_)));
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let svc_no_idx = indexed_service_in(tmp2.path(), "isolated", false);
+        svc_no_idx
+            .write("notes/beta.md", "beta secret quasar", true)
+            .unwrap();
+        let err_no_idx =
+            memory_get_context_with_client(&svc_no_idx, 2048, Some("alpha")).unwrap_err();
+        assert!(matches!(err_no_idx, MemoryError::NotImplemented(_)));
+    }
 }
