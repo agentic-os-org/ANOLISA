@@ -20,14 +20,20 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
 
-from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files
-from swe_runner.trace_extraction.helpers import ExtractionError, _format_metric, _mean, sanitize_path_component
+from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files, validate_trim_ratio
+from swe_runner.trace_extraction.helpers import (
+    ExtractionError,
+    _format_metric,
+    _mean,
+    resolve_trace_io_path,
+    sanitize_path_component,
+)
 
 _DETAIL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("用例ID", "instance_id"),
@@ -155,17 +161,25 @@ def write_trace_analysis_csvs(
     trace_root: str | Path,
     output_dir: str | Path,
     trim_ratio: float = 0.1,
-    trace_files: list[Path] | None = None,
+    trace_files: Sequence[str | Path] | None = None,
 ) -> tuple[Path, Path]:
     """Write trace summary CSVs plus a separate detailed trace metrics CSV."""
+    validate_trim_ratio(trim_ratio)
+    output_path = resolve_trace_io_path(output_dir, label="output_dir", expect_dir=True)
+    resolved_files: list[Path] | None = None
+    resolved_root: str | Path = trace_root
+    if trace_files is not None:
+        resolved_files = [resolve_trace_io_path(path, label="trace_files", expect_file=True) for path in trace_files]
+    else:
+        resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
+
     per_trace_rows, per_instance_rows = analyze_trace_files(
-        trace_root,
+        resolved_root,
         trim_ratio=trim_ratio,
-        trace_files=trace_files,
+        trace_files=resolved_files,
         include_metrics=True,
     )
 
-    output_path = Path(output_dir)
     try:
         output_path.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output_path, prefix=".trace-csv-") as temp:

@@ -19,7 +19,7 @@ import logging
 import os
 import stat
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from swe_runner.trace_extraction.helpers import (
     _read_unique_json,
     _safe_int,
     _trimmed_mean,
+    resolve_trace_io_path,
     sanitize_path_component,
 )
 
@@ -104,7 +105,7 @@ def _trace_identity(trace_file: Path) -> tuple[int, int] | Path:
 
 def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     """Yield trace JSON files under <trace_root>/<instance_id>/trace*.json."""
-    root = Path(trace_root)
+    root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
     try:
         children = sorted(root.iterdir())
     except FileNotFoundError as exc:
@@ -132,10 +133,11 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
             yield instance_dir.name, trace_file
 
 
-def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, Path]]:
+def _iter_selected_trace_files(trace_files: Sequence[str | Path]) -> Iterator[tuple[str, Path]]:
     """Count a selected path once per instance, even across overlapping selections."""
+    resolved_files = [resolve_trace_io_path(path, label="trace_files", expect_file=True) for path in trace_files]
     seen: set[tuple[str, tuple[int, int] | Path]] = set()
-    for trace_file in sorted(trace_files):
+    for trace_file in sorted(resolved_files):
         instance_id = trace_file.absolute().parent.name
         key = (instance_id, _trace_identity(trace_file))
         if key in seen:
@@ -234,7 +236,7 @@ def _usage_samples(rows: list[dict[str, str | int]]) -> tuple[list[int], list[in
 def analyze_trace_files(
     trace_root: str | Path,
     trim_ratio: float = 0.1,
-    trace_files: list[Path] | None = None,
+    trace_files: Sequence[str | Path] | None = None,
     include_metrics: bool = False,
 ) -> tuple[list[dict[str, str | int]], list[dict[str, str | int]]]:
     """Analyze trace JSON files and return per-trace and per-instance rows."""
@@ -244,7 +246,12 @@ def analyze_trace_files(
     grouped_rows: dict[str, list[dict[str, str | int]]] = {}
     grouped_counters: dict[str, dict[str, Counter[str]]] = {}
 
-    file_iter = _iter_selected_trace_files(trace_files) if trace_files is not None else _iter_trace_files(trace_root)
+    if trace_files is not None:
+        resolved_files = [resolve_trace_io_path(path, label="trace_files", expect_file=True) for path in trace_files]
+        file_iter = _iter_selected_trace_files(resolved_files)
+    else:
+        resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
+        file_iter = _iter_trace_files(resolved_root)
 
     for directory, trace_file in file_iter:
         trace_data = _read_trace_object(trace_file)

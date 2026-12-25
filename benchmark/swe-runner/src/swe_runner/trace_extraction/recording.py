@@ -24,6 +24,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from swe_runner.trace_extraction.helpers import resolve_trace_io_path, sanitize_path_component
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
     iter_openclaw_jsonl_traces,
@@ -77,9 +78,8 @@ def _publish_trace(staged: Path, target: Path) -> None:
 
 def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
     """Write one session trace under the instance trace directory."""
-    from swe_runner.trace_extraction.helpers import sanitize_path_component
-
-    issue_dir = Path(trace_root) / sanitize_path_component(instance_id)
+    resolved_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
+    issue_dir = resolved_root / sanitize_path_component(instance_id)
     issue_dir.mkdir(parents=True, exist_ok=True)
     # An analyzer may enumerate trace*.json while serialization is in flight.
     # Close the complete document before it acquires a numbered name.
@@ -129,6 +129,7 @@ class OpenClawJsonlTraceRecorder:
         session_instances: dict[str, str] | None = None,
     ) -> list[Path]:
         """Record OpenClaw JSONL traces by explicit session id or time window."""
+        resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
         recorded: list[Path] = []
         for trace_data in iter_openclaw_jsonl_traces(
             profiles_root=self._profiles_root,
@@ -148,7 +149,7 @@ class OpenClawJsonlTraceRecorder:
             instance_id = trace_data.get("issue_id")
             if not isinstance(instance_id, str) or not instance_id.strip():
                 continue
-            recorded.append(_write_trace_file(instance_id, trace_root, trace_data))
+            recorded.append(_write_trace_file(instance_id, resolved_trace_root, trace_data))
         return recorded
 
 

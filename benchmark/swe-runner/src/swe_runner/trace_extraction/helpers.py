@@ -16,13 +16,18 @@
 
 import json
 import logging
+import os
 import re
+import stat
 import time
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from math import floor, isfinite
 from pathlib import Path
 from typing import Any
+
+from swe_runner.common.dataset_registry import expand_home_path
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +155,81 @@ def extract_issue_id(text: str | None) -> str | None:
     if match:
         return match.group(1).strip() or None
     return None
+
+
+def _probe_path_is_dir(
+    entry: Path,
+    *,
+    label: str,
+    target: Path,
+    allow_broken_symlink: bool = False,
+) -> bool | None:
+    """Return True for a dir/dir-symlink, False for non-dir, None if absent."""
+    try:
+        info = os.lstat(entry)
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as exc:
+        raise ExtractionError(f"Invalid {label}: ancestor of {target} is not a directory") from exc
+    except OSError as exc:
+        raise ExtractionError(f"Invalid {label}: cannot access {target}: {exc}") from exc
+
+    if not stat.S_ISLNK(info.st_mode):
+        return stat.S_ISDIR(info.st_mode)
+    try:
+        return stat.S_ISDIR(os.stat(entry).st_mode)
+    except FileNotFoundError:
+        return None if allow_broken_symlink else False
+    except NotADirectoryError as exc:
+        raise ExtractionError(f"Invalid {label}: ancestor of {target} is not a directory") from exc
+    except OSError as exc:
+        raise ExtractionError(f"Invalid {label}: cannot access {target}: {exc}") from exc
+
+
+def resolve_trace_io_path(
+    value: str | Path,
+    *,
+    label: str,
+    expect_dir: bool = False,
+    expect_file: bool = False,
+) -> Path:
+    """Validate and resolve a trace I/O path before disk scans or writes."""
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ExtractionError(f"Invalid {label}: path must be non-empty")
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ExtractionError(f"Invalid {label}: path must not contain control characters")
+    if not raw.startswith("~"):
+        path = Path(raw)
+        if str(path).startswith("~"):
+            path = Path.cwd() / path
+    else:
+        try:
+            path = expand_home_path(raw)
+        except (ValueError, RuntimeError) as exc:
+            raise ExtractionError(f"Invalid {label}: {exc}") from exc
+        if any(unicodedata.category(ch) == "Cc" for ch in str(path)):
+            raise ExtractionError(f"Invalid {label}: path must not contain control characters")
+
+    if not expect_dir and not expect_file:
+        return path
+
+    is_dir = _probe_path_is_dir(path, label=label, target=path, allow_broken_symlink=expect_file)
+    if is_dir is None:
+        for ancestor in path.parents:
+            anc_is_dir = _probe_path_is_dir(ancestor, label=label, target=path)
+            if anc_is_dir is None:
+                continue
+            if not anc_is_dir:
+                raise ExtractionError(f"Invalid {label}: ancestor {ancestor} is not a directory")
+            break
+        return path
+
+    if expect_dir and not is_dir:
+        raise ExtractionError(f"Invalid {label}: expected a directory, got {path}")
+    if expect_file and is_dir:
+        raise ExtractionError(f"Invalid {label}: expected a file, got directory {path}")
+    return path
 
 
 def sanitize_path_component(value: str | None) -> str:
