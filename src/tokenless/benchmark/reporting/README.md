@@ -57,6 +57,11 @@ row-based formats are optional and require the version of the producer that
 emits them. No unpublished branch or external converter is required for
 aggregate input. Missing row-level information stays unmeasured. L3 rates above
 100% are refused; negative savings represent legitimate output expansion.
+Both reports show finite L2 aggregate rates as percentages, even when multiplying
+by 100 would exceed the floating-point range.
+The comparison report shows the mean difference in savings in percentage
+points with three decimal places. Its 95% interval uses one decimal place
+per endpoint. A single pair has no interval.
 
 Statistical summaries count identical input bytes once per product, mode and
 processing condition even when multiple sample aliases refer to them. Aliases
