@@ -190,6 +190,9 @@ def _load_config_yaml(config_path: str | Path) -> dict:
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         print(f"[ERROR] Failed to load config {resolved}: {exc}")
         sys.exit(1)
+    except RecursionError:
+        print(f"[ERROR] Failed to load config {resolved}: YAML nesting is too deep")
+        sys.exit(1)
     if data is None:
         data = {}
     if not isinstance(data, dict):

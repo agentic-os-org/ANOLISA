@@ -330,6 +330,9 @@ Examples:
         except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             print(f"Error: invalid config: {exc}", file=sys.stderr)
             return 2
+        except RecursionError:
+            print(f"Error: invalid config: YAML nesting is too deep in {config_path}", file=sys.stderr)
+            return 2
         if not targets:
             print(f"Error: no model/judge/user_agent_model entries in {config_path}",
                   file=sys.stderr)
