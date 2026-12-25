@@ -57,6 +57,7 @@ if sys.version_info < (3, 11):
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -1257,6 +1258,15 @@ def _residual_artifact_errors(
     return errors
 
 
+def _has_config_value(value: object) -> bool:
+    """Match ce_runner._common.clean_config_value without importing the runner during setup."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def run_check_mode(config_path: str | Path | None = None):
     """Read-only environment validation: pass = ce-runner batch will work.
 
@@ -1543,12 +1553,17 @@ def run_check_mode(config_path: str | Path | None = None):
                         )
                         continue
                     section = raw_section if isinstance(raw_section, dict) else {}
-                    api_key = section.get("api_key") or os.environ.get(f"{env_prefix}_API_KEY", "")
-                    base_url = section.get("base_url") or os.environ.get(f"{env_prefix}_BASE_URL", "")
-                    model_id = section.get("model_id") or os.environ.get(f"{env_prefix}_MODEL_ID", "")
-                    missing = [k for k, v in {
-                        "api_key": api_key, "base_url": base_url, "model_id": model_id
-                    }.items() if not v]
+                    fallbacks = {
+                        "api_key": f"{env_prefix}_API_KEY",
+                        "base_url": f"{env_prefix}_BASE_URL",
+                        "model_id": "MODEL_ID" if role == "model" else "JUDGE_MODEL_ID",
+                    }
+                    missing = [
+                        field
+                        for field, variable in fallbacks.items()
+                        if not _has_config_value(section.get(field))
+                        and not _has_config_value(os.environ.get(variable))
+                    ]
                     if missing:
                         model_cfg_errors.append(
                             f"{role} config missing: {missing}. "

@@ -111,6 +111,11 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。
 `--config-dir` 会在交互输入或写入前拒绝空白值、Unicode `Cc` 控制字符、已存在的非目录路径、非目录父路径以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
 
+运行 `python scripts/setup_env.py --check` 时仍需保留 `claw-eval/config.yaml`。
+当字段缺失或只有空白时，检查脚本会为被测模型读取 `MODEL_API_KEY`、
+`MODEL_BASE_URL`、`MODEL_ID`，为评判模型读取 `JUDGE_API_KEY`、
+`JUDGE_BASE_URL`、`JUDGE_MODEL_ID`。只含空白的环境变量也视为未设置。
+
 如果目录中有多个配置名通过符号链接指向同一个文件，例如
 `config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
 所需的全部角色，包括 `user_agent_model`。

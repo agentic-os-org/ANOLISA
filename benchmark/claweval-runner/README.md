@@ -132,6 +132,12 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
 `--config-dir` rejects blank values, Unicode `Cc` control characters, existing non-directory paths, non-directory ancestors, and leading `~` paths when no non-blank, control-free home directory is available before prompting or writing, while preserving literal spaces and `./~/...` paths.
 
+When you run `python scripts/setup_env.py --check`, keep `claw-eval/config.yaml`
+in place. For missing or blank fields, the check uses `MODEL_API_KEY`,
+`MODEL_BASE_URL` and `MODEL_ID` for the model, and `JUDGE_API_KEY`,
+`JUDGE_BASE_URL` and `JUDGE_MODEL_ID` for the judge. A whitespace-only
+environment value cannot satisfy a missing field.
+
 If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once
 and writes every role that any of the names needs, including `user_agent_model`.
