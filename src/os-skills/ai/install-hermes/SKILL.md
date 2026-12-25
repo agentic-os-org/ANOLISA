@@ -54,6 +54,17 @@ hermes doctor      # 验证
 | `--with-setup` | 安装完后启动配置向导 |
 | `--skip-tokenless` | 跳过 tokenless 插件自动安装 |
 
+### Tokenless 适配器位置
+
+安装脚本依次检查以下目录，使用第一个包含 `manifest.json` 的目录：
+
+1. 环境变量 `ANOLISA_TOKENLESS_ADAPTER_DIR`。可以是相对路径，以启动脚本时的目录为准
+2. `/usr/share/anolisa/adapters/tokenless`
+3. `~/.local/share/anolisa/adapters/tokenless`
+4. 脚本所在源码树的 `src/tokenless/adapters/tokenless`。通过管道运行脚本时不检查这一项
+
+都找不到时，脚本提示 `tokenless adapter not found` 并跳过插件，不影响 Hermes 安装。
+
 ### 首次配置
 
 ```bash
