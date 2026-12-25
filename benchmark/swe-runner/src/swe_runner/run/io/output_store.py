@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from swe_runner.common.models import InstanceResult, Prediction
+from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
 from swe_runner.run.io.instance_result_summary import build_instance_result_summary
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot, merge_run_metadata
 
@@ -113,11 +114,12 @@ def _result_files(root: Path) -> Iterator[Path]:
 class RunOutputStore:
     """Filesystem-backed store for one run output directory."""
 
-    def __init__(self, output_dir: Path) -> None:
-        self.output_dir = output_dir
-        self.predictions_path = output_dir / _PREDICTIONS_FILE
-        self.results_dir = output_dir / _RESULTS_DIR
-        self.run_metadata_path = output_dir / _RUN_METADATA_FILE
+    def __init__(self, output_dir: Path | str) -> None:
+        resolved = resolve_directory_path(output_dir, label="output_dir")
+        self.output_dir = resolved
+        self.predictions_path = resolved / _PREDICTIONS_FILE
+        self.results_dir = resolved / _RESULTS_DIR
+        self.run_metadata_path = resolved / _RUN_METADATA_FILE
 
     def write_prediction(self, prediction: Prediction) -> None:
         """Write or replace one SWE-bench prediction in ``preds.json``."""
@@ -287,9 +289,10 @@ class RunOutputStore:
         return payload
 
 
-def load_run_metadata(path: Path) -> dict[str, Any]:
+def load_run_metadata(path: Path | str) -> dict[str, Any]:
     """Load run metadata JSON from disk."""
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    resolved = resolve_file_path(path, label="run_metadata")
+    payload = json.loads(resolved.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
-        raise ValueError(f"Run metadata must be a JSON object: {path}")
+        raise ValueError(f"Run metadata must be a JSON object: {resolved}")
     return payload
