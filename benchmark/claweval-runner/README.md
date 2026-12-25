@@ -1232,10 +1232,13 @@ If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover
 the exact mean used in the batch score.
 
-Keep the original task order
-in `batch_results.json`. Like the runner, the script adds unrounded task
-means in file order, skips tasks with no valid trials and rounds the
-final average to four decimal places. Reordering can change the last digit.
+New summaries also record `"task_mean_sum": "fsum"`. The runner and
+analyzer use `math.fsum` across unrounded task means so grader completion
+order does not change the batch score. They skip tasks with no valid
+trials and round the final average to four decimal places. Keep the
+original order in `batch_results.json` for older summaries without this
+field. Their averages used sequential addition in file order, even when
+`trial_score_sum` was present.
 
 For runner summaries with `trials_per_task` and `mean_pass_at_1`, the
 analyzer also checks `total_wall_time_s` when present and every trial

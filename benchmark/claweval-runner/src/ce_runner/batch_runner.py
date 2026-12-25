@@ -1362,8 +1362,7 @@ def _finish_batch(
     tasks_with_pass = 0
     n_pass_hat_1 = 0
     n_errored = 0
-    score_sum = 0.0
-    finished_tasks = 0
+    task_means = []
 
     for score in scores.values():
         attempts = score.result["trials"]
@@ -1372,14 +1371,14 @@ def _finish_batch(
         if score.has_errors:
             n_errored += 1
         if score.mean is not None:
-            score_sum += score.mean
-            finished_tasks += 1
+            task_means.append(score.mean)
         if score.passes:
             tasks_with_pass += 1
         if score.passes == len(attempts):
             n_pass_hat_1 += 1
 
-    avg_score_final = score_sum / finished_tasks if finished_tasks > 0 else 0.0
+    # Graders can finish in any order. Sum unrounded means before rounding once.
+    avg_score_final = math.fsum(task_means) / len(task_means) if task_means else 0.0
 
     # Average per-task single-draw estimates, giving each task equal weight.
     mean_pass_at_1 = (
@@ -1405,6 +1404,7 @@ def _finish_batch(
                 "mean_pass_at_1": mean_pass_at_1,
                 "errored": n_errored,
                 "trial_score_sum": "fsum",
+                "task_mean_sum": "fsum",
                 "avg_score": round(avg_score_final, 4),
                 "total_wall_time_s": round(total_wall_time, 2),
             },

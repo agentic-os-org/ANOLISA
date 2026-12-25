@@ -1017,8 +1017,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 如果有任务缺少试验明细，分析脚本仍会核对通过指标，但会跳过 `avg_score` 的重算。
 任务均分经过舍入，无法还原计算整批分数时用的精确均值。
 
-请保留 `batch_results.json` 中的原始任务顺序。脚本与运行器都会按文件顺序累加未经舍入的
-任务均分，跳过没有有效试验的任务，最后将总平均分保留四位小数。调整顺序可能改变最后一位小数。
+新汇总还会记录 `"task_mean_sum": "fsum"`。运行器和分析脚本使用 `math.fsum`
+累加未经舍入的任务均分，避免评分完成顺序影响整批分数。两者都跳过没有有效试验的任务，
+最后将总平均分保留四位小数。对于缺少该字段的旧汇总，请保留 `batch_results.json`
+中的原始任务顺序。即使有 `trial_score_sum`，旧版仍按文件顺序逐项累加任务均分。
 
 当运行器的汇总含有 `trials_per_task`、`mean_pass_at_1` 和 `total_wall_time_s`，
 且每次试验都记录了 `wall_time_s` 时，分析工具还会核对总耗时。
