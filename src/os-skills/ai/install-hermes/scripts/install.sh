@@ -4,14 +4,14 @@
 set -e
 
 # Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-MAGENTA='\033[0;35m'
-CYAN='\033[0;36m'
-NC='\033[0m' # No Color
-BOLD='\033[1m'
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[0;33m'
+BLUE=$'\033[0;34m'
+MAGENTA=$'\033[0;35m'
+CYAN=$'\033[0;36m'
+NC=$'\033[0m' # No Color
+BOLD=$'\033[1m'
 
 # Configuration
 REPO_URL_SSH="git@gitcode.com:GitHub_Trending/he/hermes-agent.git"
@@ -154,29 +154,29 @@ fi
 
 print_banner() {
     echo ""
-    echo -e "${MAGENTA}${BOLD}"
+    printf '%s\n' "${MAGENTA}${BOLD}"
     echo "┌─────────────────────────────────────────────────────────┐"
     echo "│             ⚕ Hermes Agent Installer                    │"
     echo "├─────────────────────────────────────────────────────────┤"
     echo "│  An open source AI agent by Nous Research.              │"
     echo "└─────────────────────────────────────────────────────────┘"
-    echo -e "${NC}"
+    printf '%s\n' "${NC}"
 }
 
 log_info() {
-    echo -e "${CYAN}→${NC} $1"
+    printf '%s\n' "${CYAN}→${NC} $1"
 }
 
 log_success() {
-    echo -e "${GREEN}✓${NC} $1"
+    printf '%s\n' "${GREEN}✓${NC} $1"
 }
 
 log_warn() {
-    echo -e "${YELLOW}⚠${NC} $1"
+    printf '%s\n' "${YELLOW}⚠${NC} $1"
 }
 
 log_error() {
-    echo -e "${RED}✗${NC} $1"
+    printf '%s\n' "${RED}✗${NC} $1"
 }
 
 can_use_tty() {
@@ -2321,41 +2321,41 @@ install_tokenless_plugin() {
 
 print_success() {
     echo ""
-    echo -e "${GREEN}${BOLD}"
+    printf '%s\n' "${GREEN}${BOLD}"
     echo "┌─────────────────────────────────────────────────────────┐"
     echo "│              ✓ Installation Complete!                   │"
     echo "└─────────────────────────────────────────────────────────┘"
-    echo -e "${NC}"
+    printf '%s\n' "${NC}"
     echo ""
 
     # Show file locations
-    echo -e "${CYAN}${BOLD}📁 Your files (all in ~/.hermes/):${NC}"
+    printf '%s\n' "${CYAN}${BOLD}📁 Your files (all in ~/.hermes/):${NC}"
     echo ""
-    echo -e "   ${YELLOW}Config:${NC}    ~/.hermes/config.yaml"
-    echo -e "   ${YELLOW}API Keys:${NC}  ~/.hermes/.env"
-    echo -e "   ${YELLOW}Data:${NC}      ~/.hermes/cron/, sessions/, logs/"
-    echo -e "   ${YELLOW}Code:${NC}      ~/.hermes/hermes-agent/"
-    echo ""
-
-    echo -e "${CYAN}─────────────────────────────────────────────────────────${NC}"
-    echo ""
-    echo -e "${CYAN}${BOLD}🚀 Commands:${NC}"
-    echo ""
-    echo -e "   ${GREEN}hermes${NC}              Start chatting"
-    echo -e "   ${GREEN}hermes setup${NC}        Configure API keys & settings"
-    echo -e "   ${GREEN}hermes config${NC}       View/edit configuration"
-    echo -e "   ${GREEN}hermes config edit${NC}  Open config in editor"
-    echo -e "   ${GREEN}hermes gateway install${NC} Install gateway service (messaging + cron)"
-    echo -e "   ${GREEN}hermes update${NC}       Update to latest version"
+    printf '%s\n' "   ${YELLOW}Config:${NC}    ~/.hermes/config.yaml"
+    printf '%s\n' "   ${YELLOW}API Keys:${NC}  ~/.hermes/.env"
+    printf '%s\n' "   ${YELLOW}Data:${NC}      ~/.hermes/cron/, sessions/, logs/"
+    printf '%s\n' "   ${YELLOW}Code:${NC}      ~/.hermes/hermes-agent/"
     echo ""
 
-    echo -e "${CYAN}─────────────────────────────────────────────────────────${NC}"
+    printf '%s\n' "${CYAN}─────────────────────────────────────────────────────────${NC}"
+    echo ""
+    printf '%s\n' "${CYAN}${BOLD}🚀 Commands:${NC}"
+    echo ""
+    printf '%s\n' "   ${GREEN}hermes${NC}              Start chatting"
+    printf '%s\n' "   ${GREEN}hermes setup${NC}        Configure API keys & settings"
+    printf '%s\n' "   ${GREEN}hermes config${NC}       View/edit configuration"
+    printf '%s\n' "   ${GREEN}hermes config edit${NC}  Open config in editor"
+    printf '%s\n' "   ${GREEN}hermes gateway install${NC} Install gateway service (messaging + cron)"
+    printf '%s\n' "   ${GREEN}hermes update${NC}       Update to latest version"
+    echo ""
+
+    printf '%s\n' "${CYAN}─────────────────────────────────────────────────────────${NC}"
     echo ""
     if [ "$DISTRO" = "termux" ]; then
-        echo -e "${YELLOW}⚡ 'hermes' was linked into $(get_command_link_display_dir), which is already on PATH in Termux.${NC}"
+        printf '%s\n' "${YELLOW}⚡ 'hermes' was linked into $(get_command_link_display_dir), which is already on PATH in Termux.${NC}"
         echo ""
     elif [ "${#HERMES_PATH_CONFIGS[@]}" -gt 0 ]; then
-        echo -e "${YELLOW}⚡ Reload your shell to use 'hermes' command:${NC}"
+        printf '%s\n' "${YELLOW}⚡ Reload your shell to use 'hermes' command:${NC}"
         echo ""
         local reload_config reload_display
         for reload_config in "${HERMES_PATH_CONFIGS[@]}"; do
@@ -2367,16 +2367,16 @@ print_success() {
         done
         echo ""
     elif [ "$HERMES_PATH_ON_PATH" = true ]; then
-        echo -e "${YELLOW}⚡ ~/.local/bin is already on PATH; 'hermes' is ready to use.${NC}"
+        printf '%s\n' "${YELLOW}⚡ ~/.local/bin is already on PATH; 'hermes' is ready to use.${NC}"
         echo ""
     else
-        echo -e "${YELLOW}⚡ Add ~/.local/bin to PATH, then reload your shell to use 'hermes'.${NC}"
+        printf '%s\n' "${YELLOW}⚡ Add ~/.local/bin to PATH, then reload your shell to use 'hermes'.${NC}"
         echo ""
     fi
 
     # Show Node.js warning if auto-install failed
     if [ "$HAS_NODE" = false ]; then
-        echo -e "${YELLOW}"
+        printf '%s\n' "${YELLOW}"
         echo "Note: Node.js could not be installed automatically."
         echo "Browser tools need Node.js. Install manually:"
         if [ "$DISTRO" = "termux" ]; then
@@ -2384,12 +2384,12 @@ print_success() {
         else
             echo "  https://nodejs.org/en/download/"
         fi
-        echo -e "${NC}"
+        printf '%s\n' "${NC}"
     fi
 
     # Show ripgrep note if not installed
     if [ "$HAS_RIPGREP" = false ]; then
-        echo -e "${YELLOW}"
+        printf '%s\n' "${YELLOW}"
         echo "Note: ripgrep (rg) was not found. File search will use"
         echo "grep as a fallback. For faster search in large codebases,"
         case "$DISTRO" in
@@ -2406,7 +2406,7 @@ print_success() {
             *)
                 echo "install ripgrep: sudo apt install ripgrep (or brew install ripgrep)" ;;
         esac
-        echo -e "${NC}"
+        printf '%s\n' "${NC}"
     fi
 }
 
