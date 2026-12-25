@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use url::Url;
 
+use crate::client::violations::VIOLATIONS_PATH;
+
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -16,7 +18,7 @@ const MAX_BASE_URL_BYTES: usize = 2048;
 /// HTTP methods required by the current `AgentSight` integration slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSightHttpMethod {
-    /// Retrieve health state.
+    /// Retrieve health state or local violation events.
     Get,
     /// Submit a target Binding.
     Post,
@@ -102,7 +104,7 @@ pub enum AgentSightClientConfigError {
 pub struct UreqAgentSightTransport {
     agent: ureq::Agent,
     base_url: String,
-    authorization: String,
+    authorization: Option<String>,
 }
 
 impl fmt::Debug for UreqAgentSightTransport {
@@ -129,8 +131,29 @@ impl UreqAgentSightTransport {
                 .redirects(0)
                 .build(),
             base_url,
-            authorization: format!("Bearer {bearer_token}"),
+            authorization: Some(format!("Bearer {bearer_token}")),
         })
+    }
+
+    pub(crate) fn local_diagnostics(base_url: &str) -> Result<Self, AgentSightClientConfigError> {
+        // URL validation allows plain HTTP only on literal loopback addresses.
+        let base_url = normalize_base_url(base_url)?;
+        if !base_url.starts_with("http://") {
+            return Err(AgentSightClientConfigError::InvalidBaseUrl);
+        }
+        Ok(Self {
+            agent: ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .timeout(Duration::from_millis(60))
+                .build(),
+            base_url,
+            authorization: None,
+        })
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.base_url
     }
 
     /// Creates a transport by reading the configured Bearer-token file.
@@ -174,12 +197,22 @@ impl AgentSightTransport for UreqAgentSightTransport {
             "AgentSight HTTP request started"
         );
         let url = format!("{}{}", self.base_url, request.path);
-        let builder = match request.method {
-            AgentSightHttpMethod::Get => self.agent.get(&url),
-            AgentSightHttpMethod::Post => self.agent.post(&url),
-            AgentSightHttpMethod::Delete => self.agent.delete(&url),
+        let builder = match (
+            self.authorization.as_deref(),
+            request.method,
+            request.path.as_str(),
+        ) {
+            (None, AgentSightHttpMethod::Get, VIOLATIONS_PATH) => self.agent.get(&url),
+            (None, _, _) | (_, _, VIOLATIONS_PATH) => {
+                return Err(AgentSightTransportError::InvalidRequest);
+            }
+            (Some(authorization), method, _) => match method {
+                AgentSightHttpMethod::Get => self.agent.get(&url),
+                AgentSightHttpMethod::Post => self.agent.post(&url),
+                AgentSightHttpMethod::Delete => self.agent.delete(&url),
+            }
+            .set("Authorization", authorization),
         }
-        .set("Authorization", &self.authorization)
         .set("Accept", "application/json");
 
         let result = match request.method {
@@ -206,7 +239,7 @@ impl AgentSightTransport for UreqAgentSightTransport {
     }
 }
 
-pub(crate) fn normalize_base_url(base_url: &str) -> Result<String, AgentSightClientConfigError> {
+fn normalize_base_url(base_url: &str) -> Result<String, AgentSightClientConfigError> {
     if base_url.is_empty()
         || base_url.len() > MAX_BASE_URL_BYTES
         || base_url
@@ -298,6 +331,37 @@ fn read_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_diagnostics_and_management_reject_each_others_requests() {
+        assert_eq!(
+            UreqAgentSightTransport::local_diagnostics("https://example.com/api").unwrap_err(),
+            AgentSightClientConfigError::InvalidBaseUrl
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let diagnostics = UreqAgentSightTransport::local_diagnostics(&base).unwrap();
+        let management = UreqAgentSightTransport::new(&base, "fixture").unwrap();
+        let request = |method, path: &str| AgentSightHttpRequest {
+            method,
+            path: path.into(),
+            body: (method == AgentSightHttpMethod::Post).then(Vec::new),
+        };
+        for result in [
+            diagnostics.send(&request(
+                AgentSightHttpMethod::Get,
+                crate::ENFORCEMENT_HEALTH_PATH,
+            )),
+            diagnostics.send(&request(
+                AgentSightHttpMethod::Post,
+                crate::ENFORCEMENT_BINDINGS_PATH,
+            )),
+            diagnostics.send(&request(AgentSightHttpMethod::Delete, VIOLATIONS_PATH)),
+            management.send(&request(AgentSightHttpMethod::Get, VIOLATIONS_PATH)),
+        ] {
+            assert_eq!(result, Err(AgentSightTransportError::InvalidRequest));
+        }
+    }
 
     #[test]
     fn bearer_credentials_require_tls_outside_literal_loopback() {

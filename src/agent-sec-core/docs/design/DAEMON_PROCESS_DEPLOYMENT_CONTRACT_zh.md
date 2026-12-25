@@ -856,7 +856,7 @@ DPROC-QRY-001 源码 fixture：
 不算该启动场景通过。QRY-001..011 的逐项 fixture 映射见查询设计 §8，验证范围见 §9.2。
 
 
-DPROC-QRY-001 查询身份补充：所有查询的授权范围由 UDS peer UID 决定；
+DPROC-QRY-001 查询身份补充：管理 socket 上的查询授权范围由 UDS peer UID 决定；
 root 为 All，普通用户固定 Own(peer_uid)。sec 按原始 session ID 筛选，root 返回所有
 UID 下的匹配记录；root 返回中的 `UID_session_id` 仅用于区分同名会话。
 obs 仍使用服务端解析的组合名称下钻；组合名称有歧义时拒绝。
@@ -865,6 +865,105 @@ obs 仍使用服务端解析的组合名称下钻；组合名称有歧义时拒�
 组合名称、普通用户隔离和歧义拒绝；`v2/apps/asc-daemon/tests/sec_query_protocol.rs` 与
 `v2/apps/asc-cli/tests/events_dual_uid.rs` 验证 sec 的真实 UDS UID、原始 session ID 查询与返回标签。
 以上不替代安装态不同 UID/systemd 验收。
+
+## [TARGET V2] 同一 Host PID 视图下的进程文件拒绝诊断（DPROC-PID-001）
+
+可直接按存活进程查询最近的文件拒绝，也可在一次工具失败后按执行区间查询。
+接口不需要 Hook、工具参数或错误信息。V1 没有对应接口。V2 的 AgentSight
+后端在设置 `AGENT_SEC_PROCESS_DIAGNOSTIC_DIR` 后启用独立的 `file-denial.sock`。
+该目录须使用规范绝对路径，由 daemon 所有且为空，沿用管理 socket 的目录和祖先安全检查。
+请使用 `0700` 或仅向受信查询组开放的 `0750`。不要将管理 socket 或 Sight 控制 socket 放在此目录。
+若绑定失败，daemon 记录告警，仍可进行策略下发。正常停止时删除诊断 socket，
+异常退出后需确认遗留文件无活动监听者再清理。去掉配置并重启 daemon 即可回退。
+策略部署、数据库结构和管理 RPC 的 UID 鉴权保持原样。
+
+**可达该 socket 的用户都可以指定进程跨 UID 查询拒绝事件，包括未经脱敏的 `reason`。**
+即使 `resource` 为 `null`，`reason` 仍可能包含完整路径或其他敏感信息。PID 是公开的查询条件。
+部署方须限制目录可达范围，不向业务暴露管理接口、enforcer socket 或 dashboard token。
+调用方、SecCore 和 Sight 必须处于同一 Host PID 视图，使用相同的内核单调时钟基准。
+不做 PID 转换。每连接一行 JSON 对象，最大 512 字节加换行。拒绝位置数组、重复键、未知字段和显式 `null`。
+daemon 核对当前线程、主线程及两者的子进程时间命名空间一致，并要求单调时钟偏移为零。
+仅当命名空间目录可读且相关时间命名空间条目和偏移文件均不存在时，才按内核未启用此功能处理。
+
+| 请求字段 | 必填条件 | 取值与约束 |
+| --- | --- | --- |
+| `method` | 必填 | 固定为 `violations.query` |
+| `pid` | 必填 | 正整数，表示查询时该 PID 对应的进程及其可核验后代 |
+| `start_ns`、`end_ns` | 选填，须成对提供 | 单调时钟纳秒闭区间，`0 < start_ns <= end_ns`，结束时间在最近 10 秒内且不晚于当前时间。长调用保留完整区间 |
+
+只传 PID 时，查询最近 5 秒的拒绝。每次最多返回 3 条。
+
+```json
+{"method":"violations.query","pid":30}
+```
+
+已知执行区间时可给出起止时间。以下为示例值。
+
+```json
+{"method":"violations.query","pid":30,"start_ns":100,"end_ns":200}
+```
+
+daemon 解析请求后、派发查询前打开 `/proc/<pid>/stat`，在检索后读取同一文件句柄。
+同时复核查询进程及其祖先链的启动时刻、PID 命名空间和主机启动标识。
+即使同一个时钟刻度内 PID 被复用，新进程也不能替代已打开的记录。
+若打开前 PID 就已复用，仅凭 PID 无法确定调用方原本指代的实例。
+该查询只反映进程树内同期发生的拒绝，不能证明某次调用的失败原因。拒绝格式错误的请求时直接断开连接。
+
+1. 核验启动标识、命名空间及进程启动时刻，从当前进程沿 PPID 向上查到最多 128 个可核验的实例。
+   按字节跳过进程和线程 `stat` 中的 `comm`，避免名称含非 UTF-8 字节时丢失有效身份。
+   遇到不可读、退出或命名空间边界即停止。按完整身份在 SQLite 单次读事务内查找有效 Scope
+   中仍有部署记录的候选 Binding，超过 16 条时跳过。`PENDING_DELETE`、`DELETING`、
+   `DELETE_FAILED` 只表示撤回进度，不能证明执行端已停止拦截。
+2. 根据实际部署记录中的目标 ID 查询 enforcer v5 `list_bindings`。确认目标由
+   SecCore Binding ID 和部署版本生成，核对进程、策略和 enforced 状态。
+   诊断客户端仅直连 `http://127.0.0.1:7396/api/enforcement/violations`，用 GET 读取最近 100 条。
+   不读管理令牌文件，不发送凭据，不使用代理或跟随重定向。若服务要求鉴权，返回空结果。
+   本机 HTTP 监听方须可信。部署客户端仍使用管理凭据。每次响应限制 1 MiB，仅在 daemon 内处理原始事件。
+   enforcer 路径由 `AGENTSIGHT_ENFORCER_SOCKET` 指定，默认 `/run/agentsight/enforcer.sock`。
+3. 接收请求时固定时间窗，按一次采样的时钟偏移对齐 `occurred_at_ns`。
+   核验实际阻断、Sight 目标 Binding ID、策略 ID 与版本、结构化规则编号和对应的精确文件目标。
+   支持 `read`、`ordinary_write`、`unlink`，分别返回 `read`、`write`、`delete`。
+   结构化目标须按路径严格递增，保证规则序号能对应 Sight 规范化后的目标。
+   精确文件读写按 inode 执行。若 Sight 只报告了不同的文件名，仍可按规则和动作返回摘要，
+   但 `resource` 为 `null`。事件缺少设备号及 inode，无法确认硬链接关系。
+   路径明确冲突或删除操作的名称不匹配时跳过。
+   事件进程须为查询进程或仍可验证的后代。共享祖先本身不足以判定，无法核验的已退出进程不匹配。
+   进程树按线程组长的启动时刻核验。Binding 根进程的事件须匹配登记的启动时刻。
+   对于后代进程，Sight 可能返回进程 PID 和触发拒绝的线程启动时刻。
+   若事件中的启动时刻晚于线程组长，限时检查 `/proc/<pid>/task` 的前 128 个条目，
+   只有同一线程组中有启动时刻匹配的存活任务才接受。早于组长或无法核实的记录均跳过。
+4. 未命中时每隔 10 毫秒重查，最多读取 5 次，总交付预算 250 毫秒。
+   每次处理一个连接，读取请求最多 20 毫秒。超时断开，未结束的阻塞操作完成前不派发下一次查询。
+   交付前复核部署、查询进程链和各事件进程。查询进程链或命中部署变化时丢弃整次结果。
+   单个事件进程失效时只跳过该事件，从同一页的后续候选中补足结果并重新判断是否截断。
+   `reason` 原样返回 Sight 的 `ViolationEvent.reason`，例如
+   `structured file protection target 1 (exact_file /data/report.csv)`。字段缺失或为
+   `null` 时返回 `null`，空字符串保留。该文本不参与匹配。
+   `AGENT_SEC_DIAGNOSTIC_PUBLIC_FILE` 只控制 `resource`。仅匹配该路径的单精确只读拒绝策略
+   在此字段提供文件名和路径摘要，其他已核验操作的 `resource` 为 `null`。
+5. 候选按发生时间从新到旧排列，同一 Binding 可返回多条。超过 3 条时只返回前
+   3 条，并在响应顶层加 `"truncated":true`。调用方不能凭截断结果判定唯一命中。
+   未截断时省略该字段。重复读取不消费事件，空数组不能证明没有拦截。
+   源事件仅覆盖最近 100 条，系统时钟跳变、同进程并发或同 ID 重装也会影响匹配。
+
+响应示例中，`binding_id` 是 Sight 实际部署的目标 UUID。`policy_id` 仅返回合法 UUID，
+其他标识为 `null`。未配置公开文件时仍原样返回 `reason`。
+
+```json
+{"violations":[{"binding_id":"d525d62c-2a3d-570b-9c25-d29c336c1d87","policy_id":"00000000-0000-4000-8000-000000000002","policy_revision":1,"operation":"read","reason":"structured file protection target 1 (exact_file /data/report.csv)","resource":null}]}
+```
+
+在 `src/agent-sec-core/v2` 运行 `cargo test --locked -p asc-daemon --bin agent-sec-daemon dproc_pid_001`。
+测试启动真实 Linux 子进程，使用临时 SQLite、Cedar 翻译器和独立诊断 socket，
+模拟 Sight enforcer 和 HTTP 接口。覆盖请求边界、祖先和兄弟进程、延迟创建的工作线程、
+查询时进程退出、启动时刻不匹配、更新失败保旧、交付前换代、长调用、迟到、截断、
+原文透传和管理请求隔离。
+
+内核验收需在同一 PID 视图的隔离测试实例中运行支持文件读拒绝的 AgentSight 和 V2 daemon。
+为常驻进程的父进程部署仅禁止读取一个临时文件的策略，确认策略生效前该文件可读。
+记录子进程读取前后的单调时钟纳秒值，保持子进程存活，在 10 秒内用同一窗口重复查询。
+将返回摘要与 Sight 的事件及生效版本核对。兄弟进程查询、子进程退出后查询和成功换代后的旧事件查询
+均应无匹配。模拟结果不能证明内核拦截。
 
 ## 14. [TARGET V2] Secret Gateway 进程、权限与数据目录（DPROC-GW）
 

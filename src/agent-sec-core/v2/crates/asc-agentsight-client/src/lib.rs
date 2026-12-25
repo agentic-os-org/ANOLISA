@@ -1,8 +1,9 @@
 //! Independent `AgentSight` deployment Client for `AgentSecCore` V2.
 //!
 //! The Client consumes the versioned target plan emitted by the `AgentSight`
-//! Adapter. Process trees use the server HTTP API. Verified Kubernetes containers
-//! use the enforcer's private cgroup control socket. Neither route reads
+//! Adapter. Process deployments use the server HTTP API. Diagnostics also
+//! read live Bindings from the private enforcer socket. Verified Kubernetes
+//! containers use the private cgroup control socket. Neither route reads
 //! Binding repository state, owns reconciliation, or translates policy snapshots.
 //! Its `TargetDeploymentClient` implementation prepares stable requests and
 //! wraps AgentSight-specific replacement/partial-result semantics.
@@ -16,7 +17,8 @@ mod transport;
 pub use client::{
     AGENTSIGHT_PREPARED_APPLY_FORMAT, AgentSightClient, AgentSightClientError,
     AgentSightClientErrorKind, AgentSightClientFactory, CGROUP_ROUTE, CgroupClient,
-    CgroupRegistration, DEFAULT_AGENTSIGHT_ROUTE, DEFAULT_ENFORCER_SOCKET,
+    CgroupRegistration, DEFAULT_AGENTSIGHT_ROUTE, DEFAULT_ENFORCER_SOCKET, FileDenial,
+    ProcessFileQuery,
 };
 pub use process::{ProcProcessIdentityResolver, ProcessIdentityError, ProcessIdentityResolver};
 pub use transport::{

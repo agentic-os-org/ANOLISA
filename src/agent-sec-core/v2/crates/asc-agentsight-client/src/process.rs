@@ -1,6 +1,8 @@
 //! Linux process identity resolution required by `AgentSight`.
 
+use asc_policy_types::process_discovery::ProcessIdentity;
 use std::fs;
+use std::time::Instant;
 
 /// Failure while resolving the PID-reuse-resistant process identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -27,6 +29,18 @@ pub trait ProcessIdentityResolver: Send + Sync {
     /// Returns a stable local resolution category.
     fn process_start_time(&self, pid: i32) -> Result<u64, ProcessIdentityError>;
 
+    /// Return parent PID and start ticks from one live stat record. Resolvers
+    /// without an ancestry source cannot participate in diagnostic lookups.
+    fn parent_and_start(&self, _pid: i32) -> Option<(u32, u64)> {
+        None
+    }
+
+    /// Verify a live task in this thread group when Sight reports a worker's
+    /// start ticks alongside the process ID. Missing evidence fails closed.
+    fn has_live_thread(&self, _pid: u32, _start: u64, _deadline: Instant) -> bool {
+        false
+    }
+
     /// Host boot identity used to fence prepared requests across reboots.
     /// # Errors
     /// Returns a stable local resolution category.
@@ -47,7 +61,7 @@ impl ProcessIdentityResolver for ProcProcessIdentityResolver {
         if pid <= 0 {
             return Err(ProcessIdentityError::InvalidPid);
         }
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
+        let stat = fs::read(format!("/proc/{pid}/stat")).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 ProcessIdentityError::Exited
             } else {
@@ -55,6 +69,31 @@ impl ProcessIdentityResolver for ProcProcessIdentityResolver {
             }
         })?;
         parse_process_start_time(&stat)
+    }
+
+    fn parent_and_start(&self, pid: i32) -> Option<(u32, u64)> {
+        if pid <= 0 {
+            return None;
+        }
+        let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parse_parent_and_start(&stat)
+    }
+
+    fn has_live_thread(&self, pid: u32, start: u64, deadline: Instant) -> bool {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return false;
+        };
+        // A large thread pool must not exhaust the entire lookup budget.
+        tasks
+            .take(128)
+            .take_while(|_| Instant::now() < deadline)
+            .any(|entry| {
+                entry
+                    .ok()
+                    .and_then(|task| fs::read(task.path().join("stat")).ok())
+                    .and_then(|stat| parse_parent_and_start(&stat))
+                    .is_some_and(|(_, ticks)| ticks == start)
+            })
     }
 
     fn pid_namespace(&self, pid: i32) -> Result<String, ProcessIdentityError> {
@@ -84,17 +123,71 @@ impl ProcessIdentityResolver for ProcProcessIdentityResolver {
     }
 }
 
-fn parse_process_start_time(stat: &str) -> Result<u64, ProcessIdentityError> {
-    let command_start = stat.find('(').ok_or(ProcessIdentityError::Malformed)?;
-    let command_end = stat.rfind(')').ok_or(ProcessIdentityError::Malformed)?;
-    if command_start >= command_end {
+/// Read a bounded, live prefix from the supplied process toward PID 1.
+/// Never cross a namespace boundary or treat an unreadable parent as a match.
+#[must_use]
+pub(crate) fn process_lineage(
+    resolver: &dyn ProcessIdentityResolver,
+    expected: &ProcessIdentity,
+) -> Option<Vec<ProcessIdentity>> {
+    let current = i32::try_from(std::process::id()).ok()?;
+    if resolver.pid_namespace(current).ok()? != expected.pid_namespace
+        || resolver.boot_id().ok()? != expected.boot_id
+    {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut pid = expected.pid;
+    while pid != 0 && chain.len() < 128 {
+        let Ok(id) = i32::try_from(pid) else {
+            return None;
+        };
+        if resolver.pid_namespace(id).ok().as_ref() != Some(&expected.pid_namespace) {
+            break;
+        }
+        let Some((parent, start_time)) = resolver.parent_and_start(id) else {
+            break;
+        };
+        if chain.iter().any(|p: &ProcessIdentity| p.pid == pid) {
+            return None;
+        }
+        chain.push(ProcessIdentity {
+            pid,
+            start_time,
+            ..expected.clone()
+        });
+        pid = parent;
+    }
+    (chain.first() == Some(expected)).then_some(chain)
+}
+
+fn parse_parent_and_start(stat: &[u8]) -> Option<(u32, u64)> {
+    let mut fields = stat_fields(stat).ok()?.split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    Some((
+        fields.next()?.parse().ok()?,
+        parse_process_start_time(stat).ok()?,
+    ))
+}
+
+fn stat_fields(stat: &[u8]) -> Result<&str, ProcessIdentityError> {
+    // Linux comm may contain ')' and arbitrary bytes, including truncated UTF-8.
+    // Only the fields following the last ')' are text we need to decode.
+    let command_end = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .ok_or(ProcessIdentityError::Malformed)?;
+    if !stat[..command_end].contains(&b'(') {
         return Err(ProcessIdentityError::Malformed);
     }
-    let fields_after_command = stat
-        .get(command_end + 1..)
-        .ok_or(ProcessIdentityError::Malformed)?;
-    let start_time = fields_after_command
-        .split_whitespace()
+    std::str::from_utf8(&stat[command_end + 1..]).map_err(|_| ProcessIdentityError::Malformed)
+}
+
+fn parse_process_start_time(stat: &[u8]) -> Result<u64, ProcessIdentityError> {
+    let start_time = stat_fields(stat)?
+        .split_ascii_whitespace()
         .nth(19)
         .ok_or(ProcessIdentityError::Malformed)?
         .parse::<u64>()
@@ -122,16 +215,20 @@ mod tests {
     fn parser_uses_field_22_after_a_command_containing_spaces_and_parentheses() {
         let stat =
             "42 (agent worker (one)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20";
-        assert_eq!(parse_process_start_time(stat).unwrap(), 987_654);
+        assert_eq!(parse_parent_and_start(stat.as_bytes()), Some((1, 987_654)));
+        assert_eq!(
+            parse_parent_and_start(stat.replace(" S ", " Z ").as_bytes()),
+            None
+        );
     }
 
     #[test]
     fn parser_rejects_missing_and_zero_start_times() {
         assert_eq!(
-            parse_process_start_time("42 agent S 1 2").unwrap_err(),
+            parse_process_start_time(b"42 agent S 1 2").unwrap_err(),
             ProcessIdentityError::Malformed
         );
-        let stat = "42 (agent) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0";
+        let stat = b"42 (agent) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0";
         assert_eq!(
             parse_process_start_time(stat).unwrap_err(),
             ProcessIdentityError::Malformed

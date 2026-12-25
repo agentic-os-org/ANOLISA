@@ -21,12 +21,8 @@ pub(super) struct RuntimeLease {
 }
 
 impl RuntimeLease {
-    /// Validates the existing directory and locks `daemon.lock` without reopening it.
-    ///
-    /// # Errors
-    /// Rejects unsafe paths, owners, modes, linked/non-regular lock files, an
-    /// already held lock, and operating-system failures. Never creates directories.
-    pub(super) fn acquire(socket_path: &Path) -> Result<Self, RuntimePathError> {
+    /// Validate both the dedicated socket directory and its ancestors.
+    pub(super) fn socket_directory(socket_path: &Path) -> Result<File, RuntimePathError> {
         if !socket_path.is_absolute()
             || socket_path
                 .components()
@@ -59,6 +55,17 @@ impl RuntimeLease {
         if metadata.uid() != uid || !matches!(metadata.mode() & 0o777, 0o700 | 0o750 | 0o755) {
             return Err(RuntimePathError::UnsafeDirectory);
         }
+        Ok(directory)
+    }
+
+    /// Validates the existing directory and locks `daemon.lock` without reopening it.
+    ///
+    /// # Errors
+    /// Rejects unsafe paths, owners, modes, linked/non-regular lock files, an
+    /// already held lock, and operating-system failures. Never creates directories.
+    pub(super) fn acquire(socket_path: &Path) -> Result<Self, RuntimePathError> {
+        let directory = Self::socket_directory(socket_path)?;
+        let uid = geteuid().as_raw();
         let lock = File::from(openat(
             &directory,
             "daemon.lock",
