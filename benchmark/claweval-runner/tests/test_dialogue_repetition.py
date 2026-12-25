@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The repetition guard should retain distinct answers in mixed-script replies."""
 
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -27,7 +28,16 @@ def test_dialogue_repetition_guard(
         '{"type":"message","message":{"role":"assistant","content":"Which group?"}}\n',
         encoding="utf-8",
     )
-    followup = Mock(return_value=str(session))
+
+    def record_turn(session_id, message, *args, **kwargs):
+        # Repeated answers still count when the follow-up was recorded.
+        with session.open("a", encoding="utf-8") as stream:
+            for role, text in [("user", message), ("assistant", "Which group?")]:
+                msg = {"role": role, "content": text}
+                stream.write(json.dumps({"type": "message", "message": msg}) + "\n")
+        return str(session)
+
+    followup = Mock(side_effect=record_turn)
     monkeypatch.setattr(agent, "run_agent", Mock(return_value=str(session)))
     monkeypatch.setattr(agent, "_call_user_agent_llm", Mock(side_effect=replies))
     monkeypatch.setattr(agent, "_run_agent_continue", followup)

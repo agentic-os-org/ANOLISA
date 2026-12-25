@@ -265,6 +265,9 @@ and thinking-only assistant messages do not answer a prompt or replace a
 visible reply or pending tool call in the same turn. The runner checks
 the first turn and each follow-up, including the last allowed round.
 It skips grading so `--retry-failed` can rerun the trial.
+A metadata update or a copy under a new session ID cannot complete
+a follow-up if the visible conversation is unchanged. The same answer
+to a newly recorded question still counts as a reply.
 
 If the latest assistant reply in the transcript ends with `stopReason`
 `length`, `error` or `aborted`, the live dialogue stops before another

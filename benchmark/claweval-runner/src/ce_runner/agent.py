@@ -1055,6 +1055,7 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     # Multi-round loop
     ua_replies: list[str] = []
     repetition_count = 0
+    previous_conversation = None
 
     # Check the initial turn and every continuation, including the last
     # permitted one. A fresh transcript can end at the user's question.
@@ -1064,7 +1065,13 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
         except session_order.FailedTurn as exc:
             _set_agent_error(f"dialogue_turn_{exc}")
             return ""
-        if pending_tools is None:
+        # A file update or session rotation can replay the previous answer.
+        # Compare the visible history, not the answer alone. A new question
+        # can legitimately receive the same words, even on the last round.
+        conversation = _build_conversation_for_user_agent(session_file)
+        if pending_tools is None or (
+            not pending_tools and conversation == previous_conversation
+        ):
             _set_agent_error("dialogue_reply_missing")
             return ""
         if progress is not None:
@@ -1076,8 +1083,7 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
             break
 
         round_num = completed + 1
-        # Build conversation and call UserAgent
-        conversation = _build_conversation_for_user_agent(session_file)
+        previous_conversation = conversation
         log(f"  [user-agent] Round {round_num}/{max_rounds}: calling UserAgent LLM...")
 
         ua_reply = _call_user_agent_llm(ua_config, persona, conversation)
