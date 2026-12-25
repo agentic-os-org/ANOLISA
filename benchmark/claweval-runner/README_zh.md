@@ -601,7 +601,7 @@ python scripts/compare_batch_results.py \
 
 两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
 或超范围评分会明确报错。非零评分必须在 Python 浮点数范围内，且转换后仍然非零。
-三个路径参数都必须指向文件。以 `/`、`/.` 或 `/..` 结尾的路径会在读写文件前报错。
+三个路径参数都必须指向文件，仅在主目录可用时展开开头的 `~`（保留字面空格与 `./~/...`），并在读写任何文件前拒绝空白、控制字符、目录形式或非目录父路径。
 在 Windows 上，普通路径的文件名若以空格或点结尾，命令也会拒绝该路径，
 以免系统去掉末尾字符后读写另一个文件。显式使用 `\\?\` 前缀的路径保留原文件名。
 不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
@@ -824,8 +824,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
 | `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
 | `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
-| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
-| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
+| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
+| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
 | `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |

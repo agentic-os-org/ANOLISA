@@ -29,6 +29,16 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
 # Keep this standalone audit free of the runner's optional runtime imports.
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from comparison_paths import (  # noqa: E402
+    expand_validated_path,
+    has_control_chars,
+    resolve_file_path,
+    validate_parent_ancestors,
+)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "ce_runner"))
 try:
     from session_order import InvalidBranch, active_entries
@@ -283,22 +293,30 @@ def find_pairs(run_dir: Path):
     return pairs
 
 
+def _check_csv_target(
+    target: Path, display_name: str, sources: list[Path], ap: argparse.ArgumentParser
+) -> os.stat_result | None:
+    """Verify destination type and non-aliasing before creating dirs or writing."""
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(previous.st_mode):
+        ap.error(f"--csv expected a regular file: {display_name}")
+    for source in sources:
+        if os.path.samestat(previous, source.stat()):
+            ap.error(f"--csv would overwrite input file {source}")
+    return previous
+
+
 @contextmanager
-def _csv_output(name: str, sources: list[Path], ap: argparse.ArgumentParser) -> Iterator[TextIO]:
+def _csv_output(
+    target: Path, display_name: str, sources: list[Path], ap: argparse.ArgumentParser
+) -> Iterator[TextIO]:
     """Publish beside the resolved target so replacing it keeps the link intact."""
     try:
-        target = Path(name).resolve()
+        previous = _check_csv_target(target, display_name, sources, ap)
         target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            previous = target.stat()
-        except FileNotFoundError:
-            previous = None
-        if previous is not None:
-            if not stat.S_ISREG(previous.st_mode):
-                ap.error(f"--csv expected a regular file: {name}")
-            for source in sources:
-                if os.path.samestat(previous, source.stat()):
-                    ap.error(f"--csv would overwrite input file {source}")
 
         fd, tmp = tempfile.mkstemp(dir=target.parent)
         try:
@@ -312,7 +330,7 @@ def _csv_output(name: str, sources: list[Path], ap: argparse.ArgumentParser) -> 
         finally:
             Path(tmp).unlink(missing_ok=True)
     except (OSError, RuntimeError, ValueError) as exc:
-        ap.error(f"--csv {name}: {exc}")
+        ap.error(f"--csv {display_name}: {exc}")
 
 
 def main():
@@ -323,14 +341,10 @@ def main():
     ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
-    for option, value in (("--root", args.root), ("--run", args.run), ("--csv", args.csv)):
-        if value is not None and (not value.strip() or "\0" in value):
-            ap.error(f"{option} requires a non-blank path without NUL bytes")
-    # Path.resolve() would turn "report.csv/." into "report.csv".
-    if args.csv and (args.csv.endswith(("/", "\\")) or os.path.basename(args.csv) in (".", "..")):
-        ap.error("--csv must name a file")
     try:
-        root = Path(args.root).resolve()
+        root_candidate = expand_validated_path(args.root, label="--root")
+        validate_parent_ancestors(root_candidate, label="--root")
+        root = root_candidate.resolve()
         if not root.is_dir():
             ap.error(f"--root: no such dir: {root}")
         if args.run is None:
@@ -352,6 +366,8 @@ def main():
         ap.error(f"--root: {exc}")
 
     if args.run is not None:
+        if not args.run.strip() or has_control_chars(args.run):
+            ap.error("--run requires a non-blank name without control characters")
         if (
             args.run in {".", ".."} or "/" in args.run or "\\" in args.run
             or PureWindowsPath(args.run).drive
@@ -366,6 +382,17 @@ def main():
         except (OSError, RuntimeError, ValueError) as exc:
             ap.error(f"--run: {exc}")
         runs = [run_dir]
+
+    csv_target: Path | None = None
+    if args.csv is not None:
+        try:
+            csv_path = resolve_file_path(args.csv, label="--csv")
+            validate_parent_ancestors(csv_path, label="--csv")
+            csv_target = csv_path.resolve()
+            validate_parent_ancestors(csv_target, label="--csv")
+            _check_csv_target(csv_target, args.csv, [], ap)
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.error(f"--csv {args.csv}: {exc}")
 
     rows = []
     sources: list[Path] = []
@@ -439,6 +466,12 @@ def main():
                 summary["matched"] += 1
             rows.append((run_dir.name, stem, srow, trow, ",".join(issues) if issues else "ok"))
 
+    if csv_target is not None:
+        try:
+            _check_csv_target(csv_target, args.csv, sources, ap)
+        except OSError as exc:
+            ap.error(f"--csv {args.csv}: {exc}")
+
     print("=== Summary ===")
     for k, v in summary.items():
         print(f"  {k}: {v}")
@@ -471,10 +504,10 @@ def main():
             print(f"  [{why}] {run}/{stem}  s_in={(s or {}).get('input')} s_out={(s or {}).get('output')} "
                   f"t_in={(t or {}).get('input')} t_out={(t or {}).get('output')}")
 
-    if args.csv:
+    if csv_target is not None:
         import csv
 
-        with _csv_output(args.csv, sources, ap) as f:
+        with _csv_output(csv_target, args.csv, sources, ap) as f:
             w = csv.writer(f)
             w.writerow([
                 "run", "trial", "status",
