@@ -21,6 +21,7 @@ use crate::{
 
 const PROTOCOL: &str = "agent-sec-skill-score/worker-v1";
 
+mod events;
 mod lease;
 #[cfg(test)]
 mod report_tests;
@@ -166,15 +167,14 @@ impl Runtime {
         }
         // Collection runs even if logs or the worker failed; raw evidence must never survive rejection.
         let logs = collect_logs(call.root, call.model, readers);
-        if let Err(error) = sanitize_or_discard(call.root, call.model) {
-            return Err(match error {
-                Error::UnsafeEvidence { .. } => Error::UnsafeEvidence {
-                    request_id: request.id,
-                    compose_project: request.project,
-                },
-                other => other,
-            });
-        }
+        let identify = |error| match error {
+            Error::UnsafeEvidence { .. } => Error::UnsafeEvidence {
+                request_id: request.id.clone(),
+                compose_project: request.project.clone(),
+            },
+            other => other,
+        };
+        let events = sanitize_or_discard(call.root, call.model).map_err(identify)?;
         logs?;
         journal?;
         let status = execution?;
@@ -189,8 +189,13 @@ impl Runtime {
             &request,
             status,
             call.model,
-            call.probe.map(|probe| text(probe, "id")),
+            call.probe.map(|p| text(p, "id")),
+            events,
         )
+        .map_err(|error| match error {
+            Error::Evidence { .. } => identify(discard(call.root, &error, "worker_events", None)),
+            other => other,
+        })
     }
 
     fn record_cleanup(&mut self, id: &str, complete: bool) {
@@ -224,9 +229,12 @@ impl Runtime {
         let ownership = json!({"request_id":id,"compose_project":project,"created":false,"cleanup_status":"pending"});
         private_json(&call.root.join("ownership.json"), &ownership)?;
         self.resources.push(ownership);
-        let request = json!({"schema_version":PROTOCOL,"request_id":id,"operation":call.operation,"skill_path":call.snapshot,"root":call.root,
+        let mut request = json!({"schema_version":PROTOCOL,"request_id":id,"operation":call.operation,"skill_path":call.snapshot,"root":call.root,
             "timeout":remaining.as_secs_f64(),"deadline_unix_ms":deadline_ms,"compose_project":project,"probe":call.probe,"image_ids":image_ids,
             "config":{"model":call.model.model(),"docker_image":image_ids["work"],"claude_version":"2.1.143","timeout_seconds":600,"agentsight_traces":{}}});
+        if call.operation == "run" {
+            request["event_format"] = events::FORMAT.into();
+        }
         let input = call.root.join("worker-input.json");
         let output = call.root.join("worker-output.json");
         private_json(&input, &request)?;
@@ -587,8 +595,9 @@ fn read_response(
     status: std::process::ExitStatus,
     model: &RemoteModel,
     probe_id: Option<&str>,
+    records: Option<Vec<Value>>,
 ) -> Result<Value> {
-    let response = read_json(&request.output, 32 * 1024 * 1024).map_err(|error| {
+    let mut response = read_json(&request.output, 32 * 1024 * 1024).map_err(|error| {
         // Do not echo rejected JSON or change an invalid worker response into an input error.
         let cause = match error {
             Error::File { source, .. } | Error::Io(source) => source.to_string(),
@@ -611,6 +620,9 @@ fn read_response(
         ));
     }
     if !status.success() || response.get("error").is_some_and(|e| !e.is_null()) {
+        if response["error"]["code"] == "event_export_failed" {
+            return Err(Error::evidence("invalid_transport"));
+        }
         return Err(Error::Runtime(format!(
             "worker {}: {}",
             text(&response["error"], "stage"),
@@ -618,15 +630,24 @@ fn read_response(
         )));
     }
     let result = response
-        .get("result")
+        .get_mut("result")
         .filter(|r| r.is_object())
+        .map(Value::take)
         .ok_or_else(|| Error::Runtime("worker result is not an object".into()))?;
     if probe_id.is_some() && result["probe_id"].as_str() != probe_id {
         return Err(Error::Runtime(
             "worker result probe identity mismatch".into(),
         ));
     }
-    Ok(result.clone())
+    if let Some(probe) = probe_id {
+        let root = request
+            .output
+            .parent()
+            .ok_or_else(|| Error::evidence("invalid_transport"))?;
+        events::restore(root, probe, result, records)
+    } else {
+        Ok(result)
+    }
 }
 
 fn log_reader(mut input: impl Read + Send + 'static) -> LogReceiver {
@@ -792,21 +813,43 @@ fn reject_unreclaimed(root: &Path, request: &Request) -> Result<Value> {
     )))
 }
 
-fn sanitize_or_discard(root: &Path, model: &RemoteModel) -> Result<()> {
+fn sanitize_or_discard(root: &Path, model: &RemoteModel) -> Result<Option<Vec<Value>>> {
     sanitize_with_budget(root, model, EvidenceBudget::default())
 }
 
-fn sanitize_with_budget(root: &Path, model: &RemoteModel, budget: EvidenceBudget) -> Result<()> {
-    if validate_evidence_tree(root, model, budget).is_err() {
-        remove_request_tree(root).map_err(|_| Error::UnsafeEvidence {
+fn sanitize_with_budget(
+    root: &Path,
+    model: &RemoteModel,
+    mut budget: EvidenceBudget,
+) -> Result<Option<Vec<Value>>> {
+    if let Err(error) = validate_evidence_tree(root, model, &mut budget) {
+        return Err(discard(root, &error, budget.file, budget.line));
+    }
+    Ok(budget.events)
+}
+
+fn discard(root: &Path, error: &Error, file: &'static str, line: Option<usize>) -> Error {
+    discard_with_log(root, error, file, line, std::io::stderr())
+}
+
+fn discard_with_log(
+    root: &Path,
+    error: &Error,
+    file: &'static str,
+    line: Option<usize>,
+    mut log: impl Write,
+) -> Error {
+    // A full log volume must not prevent cleanup or mask a failed removal.
+    let cleanup = remove_request_tree(root);
+    let event = events::diagnostic(root, error, file, line);
+    let _ = writeln!(log, "[skill-score] Evidence rejected: diagnostic={event}");
+    if cleanup.is_err() {
+        return Error::UnsafeEvidence {
             request_id: String::new(),
             compose_project: String::new(),
-        })?;
-        return Err(Error::Runtime(
-            "unsafe or oversized evidence rejected; raw request directory removed".into(),
-        ));
+        };
     }
-    Ok(())
+    Error::Runtime("unsafe or oversized evidence rejected; raw request directory removed".into())
 }
 
 fn remove_request_tree(root: &Path) -> Result<()> {
@@ -857,7 +900,7 @@ fn remove_owned_entry(parent: &File, name: &std::ffi::OsStr, depth: usize) -> Re
 fn validate_evidence_tree(
     root: &Path,
     model: &RemoteModel,
-    mut budget: EvidenceBudget,
+    budget: &mut EvidenceBudget,
 ) -> Result<()> {
     use rustix::fs::{Mode, OFlags, openat};
     let directory = File::from(openat(
@@ -868,7 +911,8 @@ fn validate_evidence_tree(
     )?);
     let mut manifest = JsonOutput::new(budget.output_limit());
     manifest.write_all(MANIFEST_PREFIX)?;
-    collect_evidence(&directory, Path::new(""), model, &mut budget, &mut manifest)?;
+    collect_evidence(&directory, Path::new(""), model, budget, &mut manifest)?;
+    budget.file = "directory";
     manifest.write_all(b"]}")?;
     budget.account_output(&manifest.bytes, model)?;
     let descriptor = std::os::fd::AsRawFd::as_raw_fd(&directory);
@@ -883,6 +927,10 @@ const MAX_EVIDENCE_FILE: usize = 64 * 1024 * 1024;
 const MAX_EVIDENCE_REQUEST: usize = 256 * 1024 * 1024;
 
 struct EvidenceBudget {
+    // Carry only records from the fixed, controller-owned file through validation.
+    events: Option<Vec<Value>>,
+    file: &'static str,
+    line: Option<usize>,
     bytes: u64,
     entries: usize,
     json: JsonBudget,
@@ -893,6 +941,9 @@ struct EvidenceBudget {
 impl Default for EvidenceBudget {
     fn default() -> Self {
         Self {
+            events: None,
+            file: "directory",
+            line: None,
             bytes: 0,
             entries: 0,
             json: JsonBudget::default(),
@@ -909,12 +960,14 @@ impl EvidenceBudget {
 
     fn account_output(&mut self, bytes: &[u8], model: &RemoteModel) -> Result<()> {
         if bytes.len() > self.output_limit() {
-            return Err(Error::Runtime("evidence exceeds output size limit".into()));
+            return Err(Error::limit(
+                "byte_limit_exceeded",
+                bytes.len() as u64,
+                self.output_limit() as u64,
+            ));
         }
         if model.contains_secret(bytes) {
-            return Err(Error::Runtime(
-                "serialized evidence contains a resolved credential".into(),
-            ));
+            return Err(Error::evidence("credential"));
         }
         self.output_remaining -= bytes.len();
         Ok(())
@@ -937,9 +990,7 @@ fn redact_evidence(
         .is_some_and(|name| name == "claude-code.txt");
     let Ok(content) = std::str::from_utf8(&bytes) else {
         if lines || claude_stream {
-            return Err(Error::Runtime(
-                "structured evidence stream is not UTF-8".into(),
-            ));
+            return Err(Error::evidence("invalid_record"));
         }
         model.redact_bytes(&mut bytes);
         return Ok(bytes);
@@ -962,16 +1013,24 @@ fn redact_evidence(
         };
         let mut offset = 0;
         let mut text_start = 0;
-        for line in content.split_inclusive('\n') {
+        let capture = path == Path::new(events::FILE);
+        if capture {
+            budget.events = Some(Vec::new());
+        }
+        for (index, line) in content.split_inclusive('\n').enumerate() {
+            budget.line = Some(index + 1);
             let start = offset;
             offset += line.len();
             let trimmed = line.trim();
+            if capture && (trimmed.is_empty() || !line.ends_with('\n')) {
+                return Err(Error::evidence("invalid_record"));
+            }
             if trimmed.is_empty() || (!lines && !trimmed.starts_with(['{', '[', '"'])) {
                 continue;
             }
             let Some(mut record) = budget.json.parse(trimmed)? else {
                 if lines {
-                    return Err(Error::Runtime("invalid JSON Lines record".into()));
+                    return Err(Error::evidence("invalid_record"));
                 }
                 continue;
             };
@@ -979,11 +1038,18 @@ fn redact_evidence(
             write_text(&mut output, &content[text_start..start])?;
             crate::redaction::redact_with_budget(&mut record, model, &mut budget.json)?;
             output.append(&record)?;
+            if capture && let Some(events) = &mut budget.events {
+                if !record.is_object() {
+                    return Err(Error::evidence("invalid_record"));
+                }
+                events.push(record);
+            }
             if line.ends_with('\n') {
                 output.write_all(b"\n")?;
             }
             text_start = offset;
         }
+        budget.line = None;
         write_text(&mut output, &content[text_start..])?;
     }
     Ok(output.bytes)
@@ -1003,14 +1069,28 @@ fn collect_evidence(
     for entry in entries {
         let name = entry?.file_name();
         let path = relative.join(&name);
+        budget.file = match path.to_str() {
+            Some(events::FILE) => "worker_events",
+            Some("worker-output.json") => "worker_output",
+            _ => "artifact",
+        };
         if model.contains_secret(path.as_os_str().as_bytes()) {
-            return Err(Error::Runtime(
-                "evidence filename contains a resolved credential".into(),
-            ));
+            return Err(Error::evidence("credential"));
         }
         budget.entries += 1;
-        if budget.entries > 20_000 || path.components().count() > 64 {
-            return Err(Error::Runtime("evidence exceeds entry/depth limit".into()));
+        if budget.entries > 20_000 {
+            return Err(Error::limit(
+                "entry_limit_exceeded",
+                budget.entries as u64,
+                20_000,
+            ));
+        }
+        if path.components().count() > 64 {
+            return Err(Error::limit(
+                "entry_limit_exceeded",
+                path.components().count() as u64,
+                64,
+            ));
         }
         let opened = openat(
             directory,
@@ -1042,9 +1122,7 @@ fn collect_evidence(
             file.write_all(&redacted)?;
             file.set_len(redacted.len() as u64)?;
             if file.metadata()?.nlink() != 1 {
-                return Err(Error::Runtime(
-                    "evidence acquired an external hard link".into(),
-                ));
+                return Err(Error::evidence("unsafe_file"));
             }
         }
         if manifest.bytes.len() > MANIFEST_PREFIX.len() {
@@ -1059,13 +1137,22 @@ fn read_evidence_file(file: &mut File, budget: &mut EvidenceBudget) -> Result<Ve
     use std::os::unix::fs::MetadataExt as _;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(Error::Runtime(
-            "evidence contains special files or hard links".into(),
-        ));
+        return Err(Error::evidence("unsafe_file"));
     }
     budget.bytes += metadata.len();
-    if metadata.len() > MAX_EVIDENCE_FILE as u64 || budget.bytes > MAX_EVIDENCE_REQUEST as u64 {
-        return Err(Error::Runtime("evidence exceeds size limits".into()));
+    if metadata.len() > MAX_EVIDENCE_FILE as u64 {
+        return Err(Error::limit(
+            "byte_limit_exceeded",
+            metadata.len(),
+            MAX_EVIDENCE_FILE as u64,
+        ));
+    }
+    if budget.bytes > MAX_EVIDENCE_REQUEST as u64 {
+        return Err(Error::limit(
+            "byte_limit_exceeded",
+            budget.bytes,
+            MAX_EVIDENCE_REQUEST as u64,
+        ));
     }
     let mut bytes = Vec::new();
     std::io::Read::by_ref(file)
@@ -1080,7 +1167,7 @@ fn read_evidence_file(file: &mut File, budget: &mut EvidenceBudget) -> Result<Ve
         || after.ctime() != metadata.ctime()
         || after.ctime_nsec() != metadata.ctime_nsec()
     {
-        return Err(Error::Runtime("evidence changed during collection".into()));
+        return Err(Error::evidence("unsafe_file"));
     }
     Ok(bytes)
 }
@@ -1324,6 +1411,7 @@ mod tests {
             std::process::ExitStatus::from_raw(256),
             &model,
             None,
+            None,
         )
         .unwrap_err();
         assert!(matches!(&error, Error::Runtime(_)), "{error}");
@@ -1341,6 +1429,7 @@ mod tests {
             std::process::ExitStatus::from_raw(256),
             &model,
             None,
+            None,
         )
         .unwrap_err();
         assert!(matches!(&error, Error::Runtime(_)), "{error}");
@@ -1350,12 +1439,12 @@ mod tests {
         assert!(text.contains("no valid bounded response"), "{text}");
         std::fs::remove_file(&request.output)?;
         let mut response = json!({"schema_version": PROTOCOL, "request_id": request.id,
-            "resources": {"compose_project":request.project}, "result": {}});
+            "resources": {"compose_project":request.project}, "result": {"events":[],"catalog":{}}});
         for actual in [None, Some("other"), Some("baseline")] {
             response["result"]["probe_id"] = json!(actual);
             private_json(&request.output, &response)?;
             let status = std::process::ExitStatus::from_raw(0);
-            let result = read_response(&request, status, &model, Some("baseline"));
+            let result = read_response(&request, status, &model, Some("baseline"), None);
             if actual == Some("baseline") {
                 assert_eq!(result?, response["result"]);
             } else {
@@ -1407,11 +1496,15 @@ mod tests {
         let target = external.path().join("private");
         std::fs::write(&target, "worker-test-key-value")?;
         std::os::unix::fs::symlink(external.path(), root.path().join("subdir"))?;
-        assert!(validate_evidence_tree(root.path(), &model()?, EvidenceBudget::default()).is_err());
+        assert!(
+            validate_evidence_tree(root.path(), &model()?, &mut EvidenceBudget::default()).is_err()
+        );
         assert_eq!(std::fs::read_to_string(&target)?, "worker-test-key-value");
         std::fs::remove_file(root.path().join("subdir"))?;
         std::fs::hard_link(&target, root.path().join("linked"))?;
-        assert!(validate_evidence_tree(root.path(), &model()?, EvidenceBudget::default()).is_err());
+        assert!(
+            validate_evidence_tree(root.path(), &model()?, &mut EvidenceBudget::default()).is_err()
+        );
         assert_eq!(std::fs::read_to_string(&target)?, "worker-test-key-value");
         Ok(())
     }
@@ -1423,7 +1516,7 @@ mod tests {
         let raw =
             br#"{"authorization":"Bearer arbitrary-secret","message":"worker-test-key-value"}"#;
         std::fs::write(root.path().join("nested/event.json"), raw)?;
-        validate_evidence_tree(root.path(), &model()?, EvidenceBudget::default())?;
+        validate_evidence_tree(root.path(), &model()?, &mut EvidenceBudget::default())?;
         let stored = std::fs::read_to_string(root.path().join("nested/event.json"))?;
         assert!(!stored.contains("arbitrary-secret"));
         assert!(!stored.contains("worker-test-key-value"));
@@ -1536,6 +1629,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_rejection_log_preserves_the_cleanup_result() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("request");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("raw.json"), "private")?;
+        let rejected = Error::evidence("invalid_record");
+        // A fixed-size writer accepts the prefix, then fails with WriteZero.
+        let mut prefix = [0; b"[skill-score]".len()];
+        let error = discard_with_log(&root, &rejected, "artifact", None, &mut prefix[..]);
+        assert_eq!(&prefix, b"[skill-score]");
+        assert!(matches!(error, Error::Runtime(_)));
+        assert!(!root.exists());
+
+        // The removed parent cannot be opened to confirm cleanup of this path.
+        let child = root.join("child");
+        let error = discard_with_log(&child, &rejected, "artifact", None, &mut prefix[..]);
+        assert!(matches!(error, Error::UnsafeEvidence { .. }));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_lines_and_oversized_top_or_nested_json_discard_the_request() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let model = model()?;
@@ -1544,6 +1658,10 @@ mod tests {
             ("nested", "event.json", r#"{"body":"[0,0,0,0]"}"#, 6),
             ("cumulative", "events.jsonl", "[0,0]\n[0,0]\n", 5),
             ("broken", "events.ndjson", "{}\nnot JSON\n", 100),
+            ("torn", events::FILE, "{}\n{}", 100),
+            ("blank", events::FILE, "{}\n\n", 100),
+            ("scalar", events::FILE, "null\n", 100),
+            ("over", events::FILE, "{}\n{}\n", 3),
         ] {
             let root = parent.path().join(name);
             std::fs::create_dir(&root)?;
