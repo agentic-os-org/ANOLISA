@@ -50,6 +50,69 @@ pub(crate) fn check_path(state: &DaemonState, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn journaled_reserved_paths(
+    state: &DaemonState,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut journals = vec![JOURNAL.to_owned()];
+    if state.state_dir.try_exists()? {
+        let mut entries = fs::read_dir(&state.state_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            if let Some(name) = name.to_str().filter(|s| {
+                (s.starts_with(PRUNE_PREFIX) || s.starts_with(DELETE_PREFIX))
+                    && s.ends_with(".json")
+            }) {
+                journals.push(name.to_owned());
+            }
+        }
+    }
+    let mut reserved = Vec::new();
+    for name in journals {
+        let Some(op) = lineage::read::<Operation>(&state.state_dir.join(&name)).await? else {
+            continue;
+        };
+        ensure!(
+            name == JOURNAL || name == op.journal_name(),
+            "mismatched workspace journal {name}"
+        );
+        match op.plan.action {
+            WorkspaceAction::Prune => op.validate_prune()?,
+            WorkspaceAction::Delete => op.validate_delete_header()?,
+            WorkspaceAction::Promote => anyhow::bail!("unexpected operation in {name}"),
+        }
+        for member in op.members().chain(std::iter::once(&op.plan.root)) {
+            let member_path = Path::new(&member.path);
+            let clean = crate::state::normalize_registration_path(member_path)
+                .unwrap_or_else(|_| member_path.to_path_buf());
+            reserved.push((member.ws_id.clone(), clean));
+        }
+    }
+    Ok(reserved)
+}
+
+pub(crate) fn check_reserved_entries(
+    state: &DaemonState,
+    ws_id: &str,
+    path: &Path,
+    journaled: &[(String, PathBuf)],
+) -> Result<()> {
+    check_path(state, path)?;
+    ensure!(
+        !state.mutation_reserved(ws_id),
+        "workspace recovery pending for {ws_id}, inspect daemon logs and restart after repair"
+    );
+    let normalized = crate::state::normalize_registration_path(path)?;
+    for (reserved_id, reserved) in journaled {
+        ensure!(
+            reserved_id != ws_id
+                && !normalized.starts_with(reserved)
+                && !reserved.starts_with(&normalized),
+            "workspace recovery pending at {reserved:?}, inspect daemon logs and restart after repair"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Storage {
     live: [u8; 16],
@@ -71,7 +134,7 @@ async fn inspect(state: &DaemonState, node: &WorkspaceTreeNode, uid: u32) -> Res
         "detached workspace {id}"
     );
     ensure!(
-        !state.index_dir(id).join("fork-pending.json").try_exists()?,
+        !crate::fork_recovery::has_pending_marker(&state.index_dir(id))?,
         "unfinished fork {id}"
     );
     ensure!(
@@ -345,7 +408,7 @@ impl Operation {
         Ok(())
     }
 
-    async fn delete_scope(&self, state: &DaemonState) -> Result<Vec<WorkspaceTreeNode>> {
+    fn validate_delete_header(&self) -> Result<()> {
         let target = &self.plan.target;
         let id = &target.ws_id;
         let path = Path::new(&target.path);
@@ -374,6 +437,14 @@ impl Operation {
         for name in self.storage[id].snapshots.keys() {
             ws_ckpt_common::validate_snapshot_id(name).map_err(anyhow::Error::msg)?;
         }
+        Ok(())
+    }
+
+    async fn delete_scope(&self, state: &DaemonState) -> Result<Vec<WorkspaceTreeNode>> {
+        self.validate_delete_header()?;
+        let target = &self.plan.target;
+        let id = &target.ws_id;
+        let path = Path::new(&target.path);
 
         // The manifest can already omit the target and point its children
         // at their new parent. Restore the old edge only in this view, so

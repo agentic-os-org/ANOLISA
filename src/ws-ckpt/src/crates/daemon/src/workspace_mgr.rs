@@ -4869,6 +4869,380 @@ mod tests {
         assert!(!pending.exists());
     }
 
+    async fn restart_from_disk_without_manifest(state: Arc<DaemonState>) -> Arc<DaemonState> {
+        let config = state.config_snapshot();
+        let backend = state.backend.clone();
+        let state_dir = state.state_dir.clone();
+        drop(state);
+        let _ = tokio::fs::remove_file(state_dir.join("state.json")).await;
+        Arc::new(
+            DaemonState::rebuild_from_disk(config, backend, state_dir)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_verifies_pending_forks_before_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, source, destination) = fork_fixture(&temp).await;
+        let id = fork_with_blocked_manifest(&state, &destination).await;
+
+        // Unpublished destination must not be adopted or created during disk rebuild.
+        tokio::fs::remove_file(&destination).await.unwrap();
+        let rebuilt = restart_from_disk_without_manifest(state).await;
+        crate::util::ensure_symlinks(&rebuilt).await;
+        assert!(rebuilt.get_by_wsid(&id).is_none());
+        assert!(tokio::fs::symlink_metadata(&destination).await.is_err());
+        assert!(rebuilt
+            .index_dir(&id)
+            .join(crate::fork_recovery::PENDING_FILE)
+            .is_file());
+
+        // Retargeted destination claimed by another path must stay untouched.
+        tokio::fs::symlink(&source, &destination).await.unwrap();
+        let rebuilt = restart_from_disk_without_manifest(rebuilt).await;
+        crate::util::ensure_symlinks(&rebuilt).await;
+        assert!(rebuilt.get_by_wsid(&id).is_none());
+        assert_eq!(tokio::fs::read_link(&destination).await.unwrap(), source);
+        assert!(rebuilt
+            .index_dir(&id)
+            .join(crate::fork_recovery::PENDING_FILE)
+            .is_file());
+
+        // Once the destination points to the live fork subvolume, disk rebuild adopts it.
+        tokio::fs::remove_file(&destination).await.unwrap();
+        tokio::fs::symlink(backend.data_root().join(&id), &destination)
+            .await
+            .unwrap();
+        let rebuilt = restart_from_disk_without_manifest(rebuilt).await;
+        assert!(rebuilt.get_by_wsid(&id).is_some());
+        assert!(!rebuilt
+            .index_dir(&id)
+            .join(crate::fork_recovery::PENDING_FILE)
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn fork_recovery_rejects_invalid_provenance_symlinks_and_reserved_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _, _, destination) = fork_fixture(&temp).await;
+        let id = fork_with_blocked_manifest(&state, &destination).await;
+        let dir = state.index_dir(&id);
+        let pending = dir.join(crate::fork_recovery::PENDING_FILE);
+        let origin_path = dir.join(FORK_ORIGIN_FILE);
+        let valid_origin: ForkOrigin =
+            serde_json::from_slice(&tokio::fs::read(&origin_path).await.unwrap()).unwrap();
+
+        for bad_origin in [
+            ForkOrigin {
+                source_ws_id: String::new(),
+                ..valid_origin.clone()
+            },
+            ForkOrigin {
+                source_ws_id: id.clone(),
+                ..valid_origin.clone()
+            },
+            ForkOrigin {
+                source_snapshot_id: "../escape".into(),
+                ..valid_origin.clone()
+            },
+        ] {
+            tokio::fs::write(&origin_path, serde_json::to_vec(&bad_origin).unwrap())
+                .await
+                .unwrap();
+            let rebuilt = restart_from_manifest(state.clone()).await;
+            assert!(rebuilt.get_by_wsid(&id).is_none());
+            assert!(pending.is_file());
+        }
+
+        // Symlinked provenance or pending marker is refused without clearing the record.
+        let external_origin = temp.path().join("external-origin.json");
+        tokio::fs::write(&external_origin, serde_json::to_vec(&valid_origin).unwrap())
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&origin_path).await.unwrap();
+        tokio::fs::symlink(&external_origin, &origin_path)
+            .await
+            .unwrap();
+        let rebuilt = restart_from_manifest(state.clone()).await;
+        assert!(rebuilt.get_by_wsid(&id).is_none());
+        tokio::fs::remove_file(&origin_path).await.unwrap();
+        tokio::fs::write(&origin_path, serde_json::to_vec(&valid_origin).unwrap())
+            .await
+            .unwrap();
+
+        let pending_bytes = tokio::fs::read(&pending).await.unwrap();
+        let external_pending = temp.path().join("external-pending.json");
+        tokio::fs::write(&external_pending, &pending_bytes)
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&pending).await.unwrap();
+        tokio::fs::symlink(&external_pending, &pending)
+            .await
+            .unwrap();
+        let rebuilt = restart_from_manifest(state.clone()).await;
+        assert!(rebuilt.get_by_wsid(&id).is_none());
+        assert!(tokio::fs::symlink_metadata(&pending)
+            .await
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        tokio::fs::remove_file(&pending).await.unwrap();
+        tokio::fs::write(&pending, &pending_bytes).await.unwrap();
+
+        // Reserved workspace-action path blocks fork recovery until action repair completes.
+        let fresh = Arc::new(DaemonState::new(
+            state.config_snapshot(),
+            state.backend.clone(),
+            state.state_dir.clone(),
+        ));
+        fresh
+            .reserved_members
+            .insert("ws-reserved".into(), destination.clone());
+        crate::fork_recovery::reconcile(&fresh).await.unwrap();
+        assert!(fresh.get_by_wsid(&id).is_none());
+        assert!(pending.is_file());
+    }
+
+    #[tokio::test]
+    async fn pending_forks_preserve_lineage_snapshot_rebuild_and_fail_closed_io() {
+        // 1. P1-1: Pending published parent B with staged removal retains C -> B on disk rebuild.
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _, src, _) = fork_fixture(&temp).await;
+        let (_, _, parent_b, child_c) = fork_chain(&temp, &state, &src).await;
+        let b_path = state
+            .get_by_wsid(&parent_b)
+            .unwrap()
+            .read()
+            .await
+            .path
+            .clone();
+        crate::fork_recovery::prepare(&state, &parent_b, &b_path)
+            .await
+            .unwrap();
+        // Dangling symlink at fork-pending.json still reports recovery_pending (P2-5).
+        let c_pending = state
+            .index_dir(&child_c)
+            .join(crate::fork_recovery::PENDING_FILE);
+        tokio::fs::symlink(temp.path().join("missing-marker"), &c_pending)
+            .await
+            .unwrap();
+        let inv = crate::workspace_tree::inventory(&state).await.unwrap();
+        assert!(inv[&child_c].recovery_pending);
+        tokio::fs::remove_file(&c_pending).await.unwrap();
+
+        let _ = crate::lineage::stage(&state, &parent_b).await.unwrap();
+        let rebuilt = restart_from_disk_without_manifest(state).await;
+        assert!(rebuilt.get_by_wsid(&parent_b).is_some());
+        assert!(rebuilt.get_by_wsid(&child_c).is_some());
+        let c_origin = crate::lineage::origin(&rebuilt, &child_c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_origin.source_ws_id, parent_b);
+        assert!(!rebuilt
+            .index_dir(&parent_b)
+            .join(crate::fork_recovery::PENDING_FILE)
+            .exists());
+
+        // 2. P1-2 & P2-4: Pending child C with empty index reconstructs snapshots and
+        //    survives parent B's reconnection journal on both persisted and disk rebuilds.
+        let temp2 = tempfile::tempdir().unwrap();
+        let (state2, _, src2, _) = fork_fixture(&temp2).await;
+        let (_, _, b2, c2) = fork_chain(&temp2, &state2, &src2).await;
+        let c2_path = state2.get_by_wsid(&c2).unwrap().read().await.path.clone();
+        crate::fork_recovery::prepare(&state2, &c2, &c2_path)
+            .await
+            .unwrap();
+        // Empty C's index.json while keeping snapshots/C/fork-initial on disk (P2-4).
+        let mut empty_c_index = index_store::load(&state2.index_dir(&c2)).await.unwrap();
+        empty_c_index.snapshots.clear();
+        empty_c_index.head = None;
+        index_store::save(&state2.index_dir(&c2), &empty_c_index)
+            .await
+            .unwrap();
+
+        let _ = crate::lineage::stage(&state2, &b2).await.unwrap();
+        state2.persist_unregister_workspace(&b2).await.unwrap();
+        // Rewrite state.json omitting C to simulate crash before C's manifest save.
+        let mut manifest = ws_ckpt_common::persist::load_state(&state2.state_dir)
+            .unwrap()
+            .unwrap();
+        manifest.workspaces.retain(|w| w.ws_id != c2);
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        tokio::fs::write(state2.state_dir.join("state.json"), manifest_bytes)
+            .await
+            .unwrap();
+
+        let persisted = restart_from_manifest(state2).await;
+        assert!(persisted.get_by_wsid(&c2).is_some());
+        assert_eq!(
+            crate::lineage::origin(&persisted, &c2)
+                .await
+                .unwrap()
+                .unwrap()
+                .source_ws_id,
+            "ws-source"
+        );
+        assert!(persisted
+            .get_by_wsid(&c2)
+            .unwrap()
+            .read()
+            .await
+            .index
+            .snapshots
+            .contains_key(FORK_INITIAL_SNAPSHOT_ID));
+
+        // 3. P1-3: EISDIR I/O failure on a pending fork's index.json aborts disk rebuild.
+        let temp3 = tempfile::tempdir().unwrap();
+        let (state3, _, _, dest3) = fork_fixture(&temp3).await;
+        let id3 = fork_with_blocked_manifest(&state3, &dest3).await;
+        let idx3 = state3.index_dir(&id3).join("index.json");
+        tokio::fs::remove_file(&idx3).await.unwrap();
+        tokio::fs::create_dir(&idx3).await.unwrap();
+        let cfg3 = state3.config_snapshot();
+        let backend3 = state3.backend.clone();
+        let sdir3 = state3.state_dir.clone();
+        drop(state3);
+        let _ = tokio::fs::remove_file(sdir3.join("state.json")).await;
+        assert!(DaemonState::rebuild_from_disk(cfg3, backend3, sdir3)
+            .await
+            .is_err());
+
+        // 4. Failed lineage reconciliation or malformed action journal never commits an
+        //    incomplete manifest or consumes reconnect.json prematurely.
+        let temp4 = tempfile::tempdir().unwrap();
+        let (state4, _, src4, _) = fork_fixture(&temp4).await;
+        let (_, _, b4, c4) = fork_chain(&temp4, &state4, &src4).await;
+        let b4_path = state4.get_by_wsid(&b4).unwrap().read().await.path.clone();
+        crate::fork_recovery::prepare(&state4, &b4, &b4_path)
+            .await
+            .unwrap();
+        let _ = crate::lineage::stage(&state4, &b4).await.unwrap();
+
+        // 4a. Unrelated malformed action journal aborts before lineage::reconcile runs.
+        let bad_journal = state4.state_dir.join("workspace-delete-unrelated.json");
+        tokio::fs::write(&bad_journal, b"{").await.unwrap();
+        let cfg4 = state4.config_snapshot();
+        let backend4 = state4.backend.clone();
+        let sdir4 = state4.state_dir.clone();
+        drop(state4);
+        let _ = tokio::fs::remove_file(sdir4.join("state.json")).await;
+        assert!(
+            DaemonState::rebuild_from_disk(cfg4.clone(), backend4.clone(), sdir4.clone())
+                .await
+                .is_err()
+        );
+        assert!(!sdir4.join("state.json").exists());
+        assert!(sdir4.join("reconnect.json").is_file());
+        tokio::fs::remove_file(&bad_journal).await.unwrap();
+
+        // 4b. Unverified pending parent B (e.g. corrupt fork-pending.json) blocks consuming
+        //     reconnect.json so C -> B is preserved once B's marker is repaired.
+        let b4_pending = sdir4
+            .join("indexes")
+            .join(&b4)
+            .join(crate::fork_recovery::PENDING_FILE);
+        let b4_pending_saved = tokio::fs::read(&b4_pending).await.unwrap();
+        tokio::fs::write(&b4_pending, b"{").await.unwrap();
+        assert!(
+            DaemonState::rebuild_from_disk(cfg4.clone(), backend4.clone(), sdir4.clone())
+                .await
+                .is_err()
+        );
+        assert!(!sdir4.join("state.json").exists());
+        assert!(sdir4.join("reconnect.json").is_file());
+        tokio::fs::write(&b4_pending, b4_pending_saved)
+            .await
+            .unwrap();
+
+        // 4c. Unsearchable data_root (non-NotFound metadata error) also keeps B unresolved.
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(backend4.data_root(), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let denied =
+                DaemonState::rebuild_from_disk(cfg4.clone(), backend4.clone(), sdir4.clone()).await;
+            std::fs::set_permissions(backend4.data_root(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(denied.is_err());
+            assert!(sdir4.join("reconnect.json").is_file());
+        }
+
+        // 4d. Temporarily missing C index fails lineage::reconcile without writing state.json.
+        let c4_idx = sdir4.join("indexes").join(&c4).join("index.json");
+        let c4_saved = tokio::fs::read(&c4_idx).await.unwrap();
+        tokio::fs::remove_file(&c4_idx).await.unwrap();
+        assert!(
+            DaemonState::rebuild_from_disk(cfg4.clone(), backend4.clone(), sdir4.clone())
+                .await
+                .is_err()
+        );
+        assert!(!sdir4.join("state.json").exists());
+        assert!(sdir4
+            .join("indexes")
+            .join(&b4)
+            .join(crate::fork_recovery::PENDING_FILE)
+            .is_file());
+
+        // Restoring C's index now recovers the entire A -> B -> C chain cleanly.
+        tokio::fs::write(&c4_idx, c4_saved).await.unwrap();
+        let recovered = DaemonState::rebuild_from_disk(cfg4, backend4, sdir4)
+            .await
+            .unwrap();
+        assert!(recovered.get_by_wsid(&b4).is_some());
+        assert!(recovered.get_by_wsid(&c4).is_some());
+        assert_eq!(
+            crate::lineage::origin(&recovered, &c4)
+                .await
+                .unwrap()
+                .unwrap()
+                .source_ws_id,
+            b4
+        );
+
+        // 5. Recovering parent B while B still carries a leftover fork-pending.json marker
+        //    succeeds, reconnects C -> A, and restarts cleanly from state.json.
+        let temp5 = tempfile::tempdir().unwrap();
+        let (state5, _, _, dest_b5) = fork_fixture(&temp5).await;
+        let b5 = fork_with_blocked_manifest(&state5, &dest_b5).await;
+        let dest_c5 = temp5.path().canonicalize().unwrap().join("work/fork-c5");
+        let resp_c5 = fork(
+            &state5,
+            &b5,
+            FORK_INITIAL_SNAPSHOT_ID,
+            &dest_c5.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp_c5, Response::ForkOk { .. }), "{resp_c5:?}");
+        let c5 = state5.wsid_for_exact_registration_path(&dest_c5).unwrap();
+        assert!(state5
+            .index_dir(&b5)
+            .join(crate::fork_recovery::PENDING_FILE)
+            .is_file());
+
+        let rec_resp = recover_workspace(&state5, &dest_b5.to_string_lossy(), None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(rec_resp, Response::RecoverOk { .. }),
+            "{rec_resp:?}"
+        );
+        let restarted5 = restart_from_manifest(state5).await;
+        assert!(restarted5.get_by_wsid(&b5).is_none());
+        assert!(restarted5.get_by_wsid(&c5).is_some());
+        assert_eq!(
+            crate::lineage::origin(&restarted5, &c5)
+                .await
+                .unwrap()
+                .unwrap()
+                .source_ws_id,
+            "ws-source"
+        );
+    }
+
     #[tokio::test]
     async fn fork_initial_checkpoint_failure_rolls_back_publication() {
         let temp = tempfile::tempdir().unwrap();

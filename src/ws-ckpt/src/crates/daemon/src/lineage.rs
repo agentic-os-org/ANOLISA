@@ -1,7 +1,7 @@
 //! Reconnect children under the lifecycle lock. The manifest decides whether
 //! an interrupted recover/unregister keeps the old or new edges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -107,7 +107,20 @@ impl Change {
 }
 
 pub(crate) async fn reconcile(state: &DaemonState) -> Result<()> {
+    reconcile_with_unresolved(state, &BTreeSet::new()).await
+}
+
+pub(crate) async fn reconcile_with_unresolved(
+    state: &DaemonState,
+    unresolved_pending: &BTreeSet<String>,
+) -> Result<()> {
     if let Some(change) = read::<Change>(&state.state_dir.join(JOURNAL)).await? {
+        ensure!(
+            change.children.is_empty() || !unresolved_pending.contains(&change.removed),
+            "pending fork {} is unresolved, inspect {:?} before reconnecting children",
+            change.removed,
+            state.index_dir(&change.removed)
+        );
         change.finish(state).await?;
     }
     Ok(())

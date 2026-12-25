@@ -61,10 +61,7 @@ pub(crate) async fn inventory(state: &DaemonState) -> Result<BTreeMap<String, Wo
             ws_id.clone(),
             WorkspaceTreeNode {
                 recovery_pending: state.mutation_reserved(&ws_id)
-                    || state
-                        .index_dir(&ws_id)
-                        .join("fork-pending.json")
-                        .try_exists()?,
+                    || crate::fork_recovery::has_pending_marker(&state.index_dir(&ws_id))?,
                 ws_id,
                 path,
                 snapshot_count,
