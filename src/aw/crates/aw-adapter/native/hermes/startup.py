@@ -5,13 +5,19 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import select
 from pathlib import Path
 import selectors
+import signal
 import stat
 import subprocess
 import sys
 import time
 from typing import Any
+
+
+# Cover the full ten-second CLI release deadline plus one second for local work.
+_RELEASE_TIMEOUT = 11
 
 
 def _private_json(path: str) -> Any:
@@ -100,29 +106,33 @@ def prepare(descriptor: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
         sys.argv = native_args
         os.environ.pop("AW_INSTANCE_BOOTSTRAP", None)
         return options, reply, guard
-    except BaseException as error:
-        _release(options, reply, error)
+    except BaseException:
+        _release(options, reply)
         raise
 
 
-def _release(options: dict[str, Any], reply: dict[str, Any],
-             active: BaseException | None = None) -> None:
+def _release(options: dict[str, Any], reply: dict[str, Any]) -> None:
+    """Keep the owner alive for the CLI's authenticated release and local cleanup."""
     try:
         binding = reply.get("binding")
         if not isinstance(binding, str) or not Path(binding).is_absolute():
-            raise ValueError("AW native preparation returned an invalid binding")
-        result = subprocess.run([
-            options["binary"], "instance", "release", "--binding", binding,
-        ], stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
-        if result.returncode:
-            raise RuntimeError("AW native Hermes release failed after shutdown")
-    except Exception as error:
-        if active is None or isinstance(active, SystemExit) and active.code in (None, 0):
-            raise
-        # Keep the native exit status or traceback while exposing failed cleanup.
-        message = f"AW native Hermes cleanup failed: {error}"
-        active.add_note(message)
-        print(message, file=sys.stderr)
+            raise ValueError("Invalid AW binding")
+        result = subprocess.run(
+            [options["binary"], "instance", "release", "--binding", binding],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=_RELEASE_TIMEOUT, check=False,
+        )
+        if not result.returncode and not result.stderr:
+            return
+    except Exception:
+        # Preserve the native outcome and keep paths and helper output private.
+        pass
+    try:
+        # A broken pipe can appear writable and deliver SIGPIPE before EPIPE.
+        if signal.getsignal(signal.SIGPIPE) == signal.SIG_IGN and select.select([], [2], [], 0)[1]:
+            os.write(2, b"AW: instance_release_unconfirmed\n")
+    except OSError:
+        pass
 
 
 def _wrap(native: Any, prepared: tuple[dict[str, Any], dict[str, Any], Path] | None = None) -> None:
@@ -130,10 +140,9 @@ def _wrap(native: Any, prepared: tuple[dict[str, Any], dict[str, Any], Path] | N
         return
     original = native.main
 
-    def dispatch() -> None:
+    def dispatch() -> Any:
         native.main = original
         options, reply, selected = prepared or prepare(os.environ.get("AW_INSTANCE_BOOTSTRAP"))
-        failure = None
         try:
             spec = importlib.util.spec_from_file_location("aw_hermes_guard", selected)
             module = importlib.util.module_from_spec(spec)
@@ -141,12 +150,9 @@ def _wrap(native: Any, prepared: tuple[dict[str, Any], dict[str, Any], Path] | N
             sys.argv.insert(0, str(selected))
             sys.path.insert(0, str(selected.parent))
             # Reuse argument integrity, registration, skill and post-tool guards.
-            module.main()
-        except BaseException as error:
-            failure = error
-            raise
+            return module.main()
         finally:
-            _release(options, reply, failure)
+            _release(options, reply)
 
     dispatch._aw_native_startup = True
     native.main = dispatch
@@ -172,8 +178,8 @@ class _Startup(importlib.abc.MetaPathFinder):
                     original.exec_module(module)
                     _wrap(module, prepared)
                     sys.meta_path.remove(startup)
-                except BaseException as error:
-                    _release(prepared[0], prepared[1], error)
+                except BaseException:
+                    _release(prepared[0], prepared[1])
                     raise
 
         spec.loader = Loader()
