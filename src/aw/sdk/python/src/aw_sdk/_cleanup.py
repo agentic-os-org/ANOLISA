@@ -8,6 +8,25 @@ from aw_sdk.transport import AwError, callback_command, same_identity
 
 if TYPE_CHECKING:
     from aw_sdk.client import Instance, Task
+    from aw_sdk.sources import LanguageSource, SourceSession
+
+
+async def close_source_context(
+    source: "LanguageSource", owner: "SourceSession | LanguageSource"
+) -> None:
+    """Preserve the native outcome unless the caller cancels during close."""
+    owner._stop_admission()
+    # A caller can handle cancellation and raise a different exception.
+    # Keep cleanup cancellation in the result and let caller cancellation propagate.
+    try:
+        (error,) = await asyncio.shield(asyncio.gather(owner.close(), return_exceptions=True))
+    except asyncio.CancelledError:
+        source.last_cleanup_code = "source_cleanup_unconfirmed"
+        raise
+    if error is not None:
+        source.last_cleanup_code = (
+            error.code if isinstance(error, AwError) else "source_cleanup_unconfirmed"
+        )
 
 
 def fresh_error(error: BaseException) -> Exception:

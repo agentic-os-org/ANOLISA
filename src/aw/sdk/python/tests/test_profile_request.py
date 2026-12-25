@@ -331,8 +331,11 @@ class ProfileRequestTests(ProfileFixture):
                     self.assertTrue(await asyncio.to_thread(entered.wait, 2))
                     if cancel:
                         owner.cancel()
-                    with self.assertRaisesRegex(AwError, "source_close_pending"):
-                        await asyncio.wait_for(owner, 2)
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(owner, 2)
+                    else:
+                        self.assertIsNone(await asyncio.wait_for(owner, 2))
+                    self.assertEqual(language.last_cleanup_code, "source_close_pending")
                     self.assertTrue(existing.closed)
                     self.assertFalse(existing.task.closed)
                     finish.set()

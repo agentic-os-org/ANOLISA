@@ -606,7 +606,12 @@ export class LanguageSource {
         await session.prepare();
       return await callback(session);
     } finally {
-      await session.close();
+      try {
+        await session.close();
+      } catch (error) {
+        // Retain only the latest code, without keeping the native request alive.
+        this.lastCleanupCode = error instanceof AwError ? error.code : "source_cleanup_unconfirmed";
+      }
     }
   }
 
