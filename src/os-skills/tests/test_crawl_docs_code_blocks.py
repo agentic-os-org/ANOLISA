@@ -54,6 +54,38 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
                 doc = f"Continue here.\n\n{start}. Install"
                 self.assertEqual(self.crawl_docs.post_process_markdown(doc), doc)
 
+    def test_prose_placeholders_remain_visible_in_commonmark(self) -> None:
+        try:
+            for package in ('markdownify', 'requests', 'bs4'):
+                importlib.import_module(package)
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest('Requires crawler dependencies and markdown-it-py')
+
+        crawler = _load_crawl_docs()
+        markdown = MarkdownIt().enable('table')
+        plain = '&lt;instance-id&gt;'
+        literal = '`&lt;ID&gt;`'
+        for body, expected_code in (
+            (f'<p>Replace &lt;region&gt; and {plain}.</p>', None),
+            (f'<p>Pass <code>&lt;region&gt;</code> as {plain}.</p>',
+             '&lt;region&gt;'),
+            (f'<p><a href="/help">Set {plain}</a></p>', None),
+            (f'<p>Pass {literal} as {plain}.</p>', '&lt;ID&gt;'),
+            (f'<p><a href="/help">Use {literal} as {plain}</a></p>',
+             '&lt;ID&gt;'),
+            (f'<table><tr><th>Option</th></tr>'
+             f'<tr><td>Use {literal} as {plain}.</td></tr></table>',
+             '&lt;ID&gt;'),
+        ):
+            with self.subTest(body=body):
+                html = f'<div class="markdown-body">{body}</div>'
+                content = crawler.extract_markdown(html, '/guide')['content']
+                rendered = markdown.render(content)
+                self.assertIn(plain, rendered)
+                if expected_code is not None:
+                    self.assertIn(f'<code>{expected_code}</code>', rendered)
+
     def test_html_list_start_survives_commonmark(self) -> None:
         try:
             for package in ('markdownify', 'requests', 'bs4'):
