@@ -423,6 +423,39 @@ mod tests {
     }
 
     #[test]
+    fn balanced_requires_approval_for_hostname_set_and_ss_kill_or_dump() {
+        for cmd in [
+            "hostname newname",
+            "hostname -F /tmp/name",
+            "hostname --file=/tmp/name",
+            "hostname -b newname",
+            "hostname -y nisdomain",
+            "ss -K dst 10.0.0.1",
+            "ss -tK",
+            "ss --kill",
+            "ss -D /tmp/dump",
+            "ss -tD/tmp/dump",
+            "ss --diag=/tmp/dump",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "hostname",
+            "hostname -f",
+            "hostname -I",
+            "hostname --fqdn",
+            "ss",
+            "ss -tlnp",
+            "ss -s",
+            "ss -f inet",
+            "ss -A tcp",
+            "ss -tn state established",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
     fn balanced_rejects_uniq_output_operand_across_option_spellings() {
         for cmd in [
             "uniq /etc/hosts /tmp/out",
