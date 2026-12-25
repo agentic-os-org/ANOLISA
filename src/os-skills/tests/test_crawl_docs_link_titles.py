@@ -57,6 +57,32 @@ class CrawlDocsLinkTitleTests(unittest.TestCase):
                 self.assertNotIn("line one\n", markdown)
                 self.assertNotIn("&#", markdown)
 
+    def test_backslashes_in_link_and_image_titles_are_escaped(self) -> None:
+        for raw_title, expected_title in (
+            ("C:\\", r"C:\\"),
+            ("C:\\\\", r"C:\\\\"),
+            ("C:\\\\\\", r"C:\\\\\\"),
+            (r"a\*b", r"a\\*b"),
+            (r"a\&quot;b", r"a\\\"b"),
+            (r"a\\&quot;b", r"a\\\\\"b"),
+            ("line one&#10;line two\\", r"line one line two\\"),
+        ):
+            with self.subTest(title=raw_title):
+                markdown = self._markdown(
+                    f'<a href="https://example.com/page" '
+                    f'title="{raw_title}">link</a>'
+                    f'<img src="https://example.com/pic.png" '
+                    f'title="{raw_title}">'
+                )
+                self.assertIn(
+                    f'[link](https://example.com/page "{expected_title}")',
+                    markdown,
+                )
+                self.assertIn(
+                    f'![](https://example.com/pic.png "{expected_title}")',
+                    markdown,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
