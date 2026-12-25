@@ -502,3 +502,36 @@ class TestToolInjectorIntegration:
         assert f"{mock_b}__*" in deny_entries
         assert f"{sb_b}__*" in deny_entries
         assert f"{mock_a}__*" not in deny_entries
+
+
+class TestGatewaySanitizedTaskIds:
+    """Task IDs with characters gateway rewrites must still isolate tools."""
+
+    @pytest.mark.parametrize(
+        "task_id",
+        ["M084_v2.1-alpha", "T001 demo", "T001@home", "任务001"],
+    )
+    def test_unsafe_task_ids_produce_gateway_stable_keys(self, task_id):
+        from ce_runner._common import mock_mcp_name, sandbox_mcp_name
+
+        for func in (mock_mcp_name, sandbox_mcp_name):
+            key = func(task_id)
+            assert len(key) <= 30
+            assert sanitize_server_name(key) == key
+
+    def test_deny_pattern_matches_after_gateway_sanitizes_unsafe_task_id(self):
+        from ce_runner._common import mock_mcp_name
+
+        task_self = "T001.a"
+        task_other = "T002.b"
+        self_key = mock_mcp_name(task_self)
+        other_key = mock_mcp_name(task_other)
+        assert sanitize_server_name(self_key) == self_key
+        assert sanitize_server_name(other_key) == other_key
+
+        tool_self = build_safe_tool_name(self_key, "gmail_list_messages")
+        tool_other = build_safe_tool_name(other_key, "gmail_list_messages")
+        deny = [compile_glob_pattern(f"{other_key}{TOOL_NAME_SEPARATOR}*")]
+
+        assert matches_any_glob(tool_other.lower(), deny)
+        assert not matches_any_glob(tool_self.lower(), deny)
