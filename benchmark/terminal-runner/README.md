@@ -244,6 +244,11 @@ the previous reply's non-prompt bytes, then uses up to seven eighths of the
 remaining space for feedback. This leaves room for a longer next reply.
 Larger increases can still hit the limit.
 
+For each command the next turn receives up to 2,000 characters of stdout
+and 500 of stderr, including any omission marker. The runner takes both
+ends from the original output so the final diagnostic can reach the agent
+even if it falls outside the prefix saved in `harbor_executions`.
+
 The runner marks omissions with `[truncated]` and keeps the start and end
 of shortened fields. If even the labels take too much space, it keeps both
 ends of the batch. The records in `harbor_executions` retain their usual limits.
