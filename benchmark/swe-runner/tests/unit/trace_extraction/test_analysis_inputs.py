@@ -134,6 +134,33 @@ def test_valid_trace_results_are_preserved(tmp_path: Path) -> None:
     assert summaries[0]["avg_total_tokens"] == "12.00"
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_hardlinked_trace_counts_once_per_case(tmp_path: Path, selected: bool) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    first = case / "trace-1.json"
+    first.write_text('{"total_input_tokens":100,"total_output_tokens":0}', encoding="utf-8")
+    second = case / "trace-2.json"
+    second.write_text('{"total_input_tokens":300,"total_output_tokens":0}', encoding="utf-8")
+    alias = case / "trace-latest.json"
+    other = tmp_path / "other" / first.name
+    other.parent.mkdir()
+    try:
+        alias.hardlink_to(first)
+        other.hardlink_to(first)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+    copy = other.with_name(second.name)
+    copy.write_bytes(first.read_bytes())
+
+    files = [other, copy, alias, second, first] if selected else None
+    details, summaries = analyze_trace_files(tmp_path, trace_files=files)
+
+    assert [row["total_input_tokens"] for row in details] == [100, 300, 100, 100]
+    assert [row["execution_count"] for row in summaries] == [2, 2]
+    assert [row["avg_input_tokens"] for row in summaries] == ["200.00", "100.00"]
+
+
 def test_directory_scan_deduplicates_symlink_aliases_per_case(tmp_path: Path) -> None:
     case = tmp_path / "case"
     case.mkdir()

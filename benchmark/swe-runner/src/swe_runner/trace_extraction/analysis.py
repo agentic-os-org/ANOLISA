@@ -86,12 +86,20 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
     return ";".join(step_models)
 
 
-def _resolved_trace_path(trace_file: Path) -> Path:
-    """Resolve a trace path without leaking an unnamed OS error."""
+def _trace_identity(trace_file: Path) -> tuple[int, int] | Path:
+    """Include hard links in alias detection where file IDs are available."""
     try:
-        return trace_file.resolve()
+        resolved = trace_file.resolve()
     except OSError as exc:
         raise ExtractionError(f"Cannot resolve trace file {trace_file}: {exc}") from exc
+    try:
+        info = resolved.stat()
+    except FileNotFoundError:
+        # Leave missing-file diagnostics to the trace reader.
+        return resolved
+    except OSError as exc:
+        raise ExtractionError(f"Cannot identify trace file {trace_file}: {exc}") from exc
+    return (info.st_dev, info.st_ino) if info.st_ino else resolved
 
 
 def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
@@ -106,7 +114,7 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
     except OSError as exc:
         raise ExtractionError(f"Cannot scan trace directory {root}: {exc}") from exc
 
-    seen: set[tuple[str, Path]] = set()
+    seen: set[tuple[str, tuple[int, int] | Path]] = set()
     for instance_dir in children:
         # glob can hide scan errors. An unreadable case would look empty,
         # causing the exporter to retire its previous detail CSV.
@@ -117,7 +125,7 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
         except OSError as exc:
             raise ExtractionError(f"Cannot scan trace directory {instance_dir}: {exc}") from exc
         for trace_file in traces:
-            key = (instance_dir.name, _resolved_trace_path(trace_file))
+            key = (instance_dir.name, _trace_identity(trace_file))
             if key in seen:
                 continue
             seen.add(key)
@@ -126,10 +134,10 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
 
 def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, Path]]:
     """Count a selected path once per instance, even across overlapping selections."""
-    seen: set[tuple[str, Path]] = set()
+    seen: set[tuple[str, tuple[int, int] | Path]] = set()
     for trace_file in sorted(trace_files):
         instance_id = trace_file.absolute().parent.name
-        key = (instance_id, _resolved_trace_path(trace_file))
+        key = (instance_id, _trace_identity(trace_file))
         if key in seen:
             continue
         seen.add(key)

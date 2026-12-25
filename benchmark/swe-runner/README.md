@@ -629,6 +629,11 @@ analysis stops and reports the file path and field name. Both normal and
 can appear in both `session_ids` and `openclaw_profile_dirs`, but only once
 in each object.
 
+Within each case, analysis counts a trace file once even if several names
+point to it. This covers symbolic links and, on file systems that expose
+file IDs, hard links. Separate files with identical contents still count
+as separate executions.
+
 Case and model summaries count every execution. When a trace JSON file
 contains a negative or unreadable count, the detail CSV keeps the value
 for diagnosis and the summaries exclude it from the affected statistics.
