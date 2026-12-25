@@ -196,6 +196,68 @@ def test_latest_ignores_stale_index_entry_for_new_custom_transcript(tmp_path):
     assert snapshot.latest() == str(custom)
 
 
+def test_latest_ignores_stale_index_entry_for_requested_prefix(tmp_path):
+    (tmp_path / "sessions.json").write_text(
+        json.dumps(
+            {"agent:worker:openai:turn": {"sessionId": "old", "updatedAt": 42}}
+        ),
+        encoding="utf-8",
+    )
+    snapshot = SessionSnapshot(tmp_path)
+    custom = tmp_path / "custom.jsonl"
+    _write_header(custom, "current")
+    _stamp(custom, 1)
+    assert snapshot.latest("agent:worker:openai:") == str(custom)
+
+
+def test_latest_keeps_requested_prefix_for_fresh_index_entries(tmp_path):
+    index = tmp_path / "sessions.json"
+    index.write_text(
+        json.dumps(
+            {
+                "agent:worker:openai:turn": {"sessionId": "old", "updatedAt": 41},
+                "agent:main:openai:turn": {"sessionId": "old-main", "updatedAt": 41},
+            }
+        ),
+        encoding="utf-8",
+    )
+    snapshot = SessionSnapshot(tmp_path)
+    main = tmp_path / "main.jsonl"
+    _write_header(main, "main-session")
+    _stamp(main, 1)
+    index.write_text(
+        json.dumps(
+            {
+                "agent:worker:openai:turn": {
+                    "sessionId": "worker-session",
+                    "updatedAt": 42,
+                },
+                "agent:main:openai:turn": {
+                    "sessionId": "main-session",
+                    "updatedAt": 43,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert snapshot.latest("agent:worker:openai:") == ""
+    assert snapshot.latest("agent:main:openai:") == str(main)
+
+
+def test_latest_rejects_fresh_index_without_requested_prefix(tmp_path):
+    snapshot = SessionSnapshot(tmp_path)
+    main = tmp_path / "main.jsonl"
+    _write_header(main, "main-session")
+    _stamp(main, 1)
+    (tmp_path / "sessions.json").write_text(
+        json.dumps(
+            {"agent:main:openai:turn": {"sessionId": "main-session", "updatedAt": 42}}
+        ),
+        encoding="utf-8",
+    )
+    assert snapshot.latest("agent:worker:openai:") == ""
+
+
 def test_latest_uses_fresh_index_entry_over_stale_entry(tmp_path):
     index = tmp_path / "sessions.json"
     index.write_text(

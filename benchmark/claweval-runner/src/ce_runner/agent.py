@@ -388,7 +388,7 @@ def _run_first_turn_via_api(text: str,
 
     session_file = _find_new_session_by_timestamp(before, key_prefix, max_ts_before)
     if not session_file:
-        session_file = before.latest()
+        session_file = before.latest(key_prefix)
     if not session_file:
         _set_agent_error("session_file_missing")
     return session_file

@@ -123,18 +123,24 @@ def _index_entries(directory: Path) -> list[tuple[str, int | float, object]]:
 def _indexed_session_id(
     directory: Path,
     before: dict[str, tuple[int | float, object]] | None = None,
-) -> str:
-    """Return the newest valid session ID from fresh sessions.json entries."""
+    key_prefix: str = "",
+) -> tuple[bool, str]:
+    """Return whether fresh entries exist and the newest matching session ID."""
     entries = []
     for key, (ts, sid) in _index_state(directory).items():
         if before is not None and before.get(key) == (ts, sid):
             continue
         if not isinstance(sid, str) or not valid_session_id(sid):
             continue
-        entries.append((_index_prefix(key), ts, sid))
-    if len({prefix for prefix, _, _ in entries}) != 1:
-        return ""
-    return max(entries, key=lambda item: item[1])[2]
+        entries.append((key, ts, sid))
+    if not entries:
+        return False, ""
+    matching = [entry for entry in entries if entry[0].startswith(key_prefix)]
+    if not matching:
+        return True, ""
+    if len({_index_prefix(key) for key, _, _ in matching}) != 1:
+        return True, ""
+    return True, max(matching, key=lambda item: item[1])[2]
 
 
 def _next_session_id(directory: Path, invalid_id: str) -> str:
@@ -247,9 +253,13 @@ class SessionSnapshot:
             return ""
         return str(fallback[0][0]) if len(fallback) == 1 else ""
 
-    def latest(self) -> str:
+    def latest(self, key_prefix: str = "") -> str:
         """Fall back to a changed transcript when the gateway assigns a new ID."""
-        expected = _indexed_session_id(self.directory, self._index_before)
+        has_fresh, expected = _indexed_session_id(
+            self.directory, self._index_before, key_prefix
+        )
+        if has_fresh and not expected:
+            return ""
         if expected and not valid_session_id(expected):
             return ""
         changed = self._changed()

@@ -263,3 +263,39 @@ def test_http_first_turn_rejects_conflict_with_fresh_index_entry(first_turn):
 
     assert run(write, "current") == ""
     assert agent.last_agent_error() == "session_file_missing"
+
+
+@pytest.mark.parametrize("first_turn", ["http"], indirect=True)
+def test_http_first_turn_keeps_requested_prefix_for_fresh_index(first_turn):
+    sessions, run = first_turn
+    (sessions / "sessions.json").write_text(
+        json.dumps(
+            {
+                "agent:worker:openai:turn": {"sessionId": "old", "updatedAt": 41},
+                "agent:main:openai:turn": {"sessionId": "old-main", "updatedAt": 41},
+            }
+        )
+    )
+
+    def write():
+        main = sessions / "main.jsonl"
+        main.write_text(
+            json.dumps({"type": "session", "version": 3, "id": "main-session"}) + "\n"
+        )
+        (sessions / "sessions.json").write_text(
+            json.dumps(
+                {
+                    "agent:worker:openai:turn": {
+                        "sessionId": "worker-session",
+                        "updatedAt": 42,
+                    },
+                    "agent:main:openai:turn": {
+                        "sessionId": "main-session",
+                        "updatedAt": 43,
+                    },
+                }
+            )
+        )
+
+    assert run(write, "") == ""
+    assert agent.last_agent_error() == "session_file_missing"
