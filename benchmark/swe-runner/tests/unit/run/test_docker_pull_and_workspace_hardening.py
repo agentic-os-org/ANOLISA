@@ -20,7 +20,7 @@ import logging
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -46,6 +46,40 @@ def test_pull_docker_image_rejects_blank_image_name(blank_image: str) -> None:
         pull_docker_image(blank_image)
 
     mock_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "image", ["img:v1\n", "\timg:v1", "img\r:v1", "im\x00g", "img\x1b", "img\x7f", "img\x85"]
+)
+@pytest.mark.parametrize("entry", ["pull", "prepare", "construct", "start"])
+def test_raw_image_rejected_before_docker_or_workspace_changes(
+    tmp_path: Path, image: str, entry: str
+) -> None:
+    work_dir = tmp_path / "checkout"
+    work_dir.mkdir()
+    marker = work_dir / "keep"
+    marker.write_text("unchanged", encoding="utf-8")
+    reset = Mock()
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=AssertionError("unexpected Docker call")) as run,
+        patch("swe_runner.run.workspace.docker._remove_path") as remove,
+        pytest.raises(ValueError, match="control characters"),
+    ):
+        if entry == "pull":
+            pull_docker_image(image)
+        elif entry == "prepare":
+            prepare_workspace_from_image(image, instance_id="case", work_dir=work_dir, reset_workspace=reset)
+        elif entry == "construct":
+            DockerManager(image, work_dir=work_dir)
+        else:
+            manager = DockerManager("img:v1", work_dir=work_dir)
+            manager.image_name = image
+            manager.start()
+
+    reset.assert_not_called()
+    run.assert_not_called()
+    remove.assert_not_called()
+    assert marker.read_text(encoding="utf-8") == "unchanged"
 
 
 def test_pull_docker_image_strips_whitespace_without_retagging() -> None:
