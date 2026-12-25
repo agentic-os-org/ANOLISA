@@ -1300,10 +1300,20 @@ install_python_packages() {
     if [ "$apt_family" = true ]; then
         local need_build_tools=false
         for pkg in gcc python3-dev libffi-dev; do
-            if ! dpkg -s "$pkg" &>/dev/null; then
+            local dpkg_info=""
+            if ! dpkg_info="$(dpkg -s "$pkg" 2>/dev/null)"; then
                 need_build_tools=true
                 break
             fi
+            # dpkg -s exits 0 for removed config-files and broken states;
+            # accept only packages that are fully installed (or held installed).
+            case $'\n'"$dpkg_info"$'\n' in
+                *$'\nStatus: install ok installed\n'*|*$'\nStatus: hold ok installed\n'*) ;;
+                *)
+                    need_build_tools=true
+                    break
+                    ;;
+            esac
         done
         if [ "$need_build_tools" = true ]; then
             log_info "Some build tools may be needed for Python packages..."
