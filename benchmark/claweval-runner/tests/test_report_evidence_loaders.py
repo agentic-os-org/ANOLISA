@@ -26,6 +26,10 @@ import pytest
 import yaml
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import report_evidence
 
 
 @pytest.fixture(params=["analyze", "generate_trial_reports"])
@@ -746,3 +750,26 @@ def test_task_metadata_lists_drop_blank_and_non_string_dimensions(reporter, tmp_
     info = reporter.load_task_info("calendar", str(tmp_path / "tasks"))
     assert info["scoring_components"] == [{"name": "accuracy", "weight": 1}]
     assert info["primary_dimensions"] == ["accuracy", "communication"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, True, ["x"], {"name": "x"}])
+def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
+    task_dir = tmp_path / "calendar"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "calendar",
+                "task_name": bad,
+                "category": bad,
+                "difficulty": bad,
+                "judge_rubric": bad,
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = report_evidence.load_task_info("calendar", str(tmp_path))
+    assert info["task_name"] == ""
+    assert info["category"] == ""
+    assert info["difficulty"] == ""
+    assert info["judge_rubric"] == ""
