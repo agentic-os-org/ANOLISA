@@ -88,6 +88,35 @@ def test_sandbox_helpers_probe_exec_handles_high_attempts_and_non_dict_body(
     assert sleeps == [1, 2, 4, 4, 4]
 
 
+def test_sandbox_helpers_probe_exec_retries_unreadable_json_and_invalid_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replies = [
+        SimpleNamespace(
+            status_code=200,
+            json=lambda: (_ for _ in ()).throw(RecursionError("deep")),
+        ),
+        sandbox_helpers.httpx.InvalidURL("Invalid port"),
+        SimpleNamespace(status_code=200, json=lambda: {"stdout": "ok", "exit_code": 0}),
+    ]
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _fake_post(*_a, **_kw):
+        idx = calls["n"]
+        calls["n"] += 1
+        reply = replies[idx]
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(sandbox_helpers.httpx, "post", _fake_post)
+    monkeypatch.setattr(sandbox_helpers.time, "sleep", sleeps.append)
+    sandbox_helpers._probe_exec("http://127.0.0.1:18080", max_attempts=3)
+    assert calls["n"] == 3
+    assert sleeps == [1, 2]
+
+
 def test_sandbox_helpers_start_releases_container_when_health_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

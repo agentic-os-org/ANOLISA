@@ -57,3 +57,15 @@ still passes `task_name`/`difficulty` through unchanged.
 
 List metadata keeps its existing rules: `scoring_components` is preserved when
 it is a list, and `primary_dimensions` keeps only non-blank string entries.
+
+# ClawEval sandbox readiness probe
+
+`ce_runner.sandbox_helpers._probe_exec()` sends `echo ok` to a fresh
+container's `/exec` endpoint and retries with backoff until the shell
+executor is ready.
+
+Transport failures and unreadable probe replies are retryable: HTTP errors,
+invalid URLs, OS errors, and JSON decoding failures (including deeply nested
+replies that raise `RecursionError`) count as failed attempts. A 200 reply
+succeeds only when `stdout.strip() == "ok"` and `exit_code` is absent or `0`;
+an explicit non-zero exit code fails.

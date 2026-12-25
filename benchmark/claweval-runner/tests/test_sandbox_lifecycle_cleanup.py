@@ -224,3 +224,27 @@ def test_startup_failure_remains_primary_after_cleanup_interrupt(sandbox, stage)
         "stop",
         "remove",
     ]
+
+
+def test_probe_exec_retries_oserror_from_json_until_timeout(
+    sandbox: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = [
+        SimpleNamespace(
+            status_code=200,
+            json=lambda: (_ for _ in ()).throw(OSError("read failed")),
+        ),
+        SimpleNamespace(
+            status_code=200,
+            json=lambda: (_ for _ in ()).throw(PermissionError("denied")),
+        ),
+    ]
+    post = Mock(side_effect=replies)
+    monkeypatch.setattr(sandbox.module.httpx, "post", post)
+    with pytest.raises(TimeoutError, match="after 2 attempts"):
+        sandbox.probe_exec("http://localhost:9200", max_attempts=2)
+    assert post.call_count == 2
+    assert post.call_args_list[0].args[0] == "http://localhost:9200/exec"
+    assert post.call_args_list[0].kwargs["json"]["command"] == "echo ok"
+    assert post.call_args_list[0].kwargs["json"]["timeout_seconds"] == 5
+    assert [args[0] for name, args, _ in sandbox.events if name == "sleep"] == [1]
