@@ -17,7 +17,7 @@ from reportgen.model import combine, digest
 from reportgen.privacy import check_output
 from reportgen.render import comparisons, report
 from reportgen.semantic import attach
-from reportgen.statistics import summary
+from reportgen.statistics import percentile, summary
 
 
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
@@ -1703,6 +1703,68 @@ def test_same_input_aliases_preserve_rows_but_count_once():
     assert result["measured"] == 1 and result["weighted"] == 0.4
     assert result["rates"]["ci95"] is None
     assert result["latency_ms"]["median"] == 2
+
+
+@pytest.mark.parametrize("rate", [-(2**1020), -(2.0**1020)], ids=["integer", "float"])
+def test_reports_preserve_large_finite_aggregate_percentages(tmp_path, rate):
+    source = save(
+        tmp_path / "aggregate.json",
+        {
+            "summary": {},
+            "categories": [{"category": "json", "tokenless": {"n": 3, "compression_mean": rate}}],
+            "tasks": [],
+            "quality_gate": [],
+        },
+    )
+    output = tmp_path / "report"
+    generate(parser().parse_args(["--l2", str(source), "--out", str(output)]))
+
+    # The two JSON numbers represent the same exact power of two.
+    for name in ("tokenless-report_zh.md", "comparison-report_zh.md"):
+        text = (output / name).read_text(encoding="utf-8")
+        assert f"| {-100 * 2**1020}.0% | 3 |" in text
+
+
+@pytest.mark.parametrize("signs", [(1, 1), (-1, -1), (1, -1)])
+def test_paired_percentage_points_keep_finite_means_and_intervals(tmp_path, signs):
+    magnitude = 3 * 2**1022
+    rows = []
+    for index, sign in enumerate(signs):
+        sample = f"pair-{index}"
+        common = {"tokens_before": 1, "output": "result"}
+        rows.append(
+            {
+                **common,
+                "case": {"id": sample, "input": sample, "domain": "json"},
+                "tokens_after": magnitude if sign < 0 else 0,
+            }
+        )
+        rows.append(
+            {
+                **common,
+                "sample_id": sample,
+                "domain": "json",
+                "input": sample,
+                "tokens_after": magnitude if sign > 0 else 0,
+            }
+        )
+    source = save(tmp_path / "paired.json", {"rows": rows})
+    output = tmp_path / "report"
+    generate(parser().parse_args(["--l1", str(source), "--out", str(output)]))
+
+    text = (output / "comparison-report_zh.md").read_text(encoding="utf-8")
+    (pair,) = [line.split(" | ") for line in text.splitlines() if line.startswith("| L1 |")]
+    # With two samples the seeded bootstrap interval reaches both endpoints.
+    points = magnitude * 100
+    assert pair[3] == "2"
+    assert pair[6] == f"{sum(signs) * points // 2}.000"
+    assert pair[7] == f"[{min(signs) * points}.0, {max(signs) * points}.0]"
+
+
+def test_percentile_interpolates_across_large_opposite_differences():
+    values = [-sys.float_info.max, sys.float_info.max]
+    assert percentile(values, 0.5) == 0
+    assert percentile(values, 0.25) == pytest.approx(-sys.float_info.max / 2)
 
 
 def test_report_keeps_finite_latency_aggregates(tmp_path):

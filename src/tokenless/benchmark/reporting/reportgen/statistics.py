@@ -15,7 +15,12 @@ def percentile(values, share):
     position = (len(values) - 1) * share
     left = int(position)
     right = min(left + 1, len(values) - 1)
-    return values[left] + (values[right] - values[left]) * (position - left)
+    fraction = position - left
+    span = values[right] - values[left]
+    if math.isinf(span):
+        # Finite paired differences can have opposite signs and overflow the span.
+        return values[left] * (1 - fraction) + values[right] * fraction
+    return values[left] + span * fraction
 
 
 def _mean(values):
@@ -41,20 +46,27 @@ def finite_median(values):
     return midpoint
 
 
+def mean_and_ci95(values):
+    """Compute the mean and bootstrap interval of a nonempty sample."""
+    mean = _mean(values)
+    if len(values) == 1:
+        return mean, None
+    rng = random.Random(42)
+    samples = [_mean(rng.choices(values, k=len(values))) for _ in range(1000)]
+    return mean, [percentile(samples, 0.025), percentile(samples, 0.975)]
+
+
 def describe(values):
     if not values:
         return None
-    rng = random.Random(42)
-    samples = sorted(_mean(rng.choices(values, k=len(values))) for _ in range(1000))
+    mean, interval = mean_and_ci95(values)
     return {
         "n": len(values),
-        "mean": _mean(values),
+        "mean": mean,
         "median": finite_median(values),
         "std": statistics.stdev(values) if len(values) > 1 else None,
         "iqr": [percentile(values, 0.25), percentile(values, 0.75)],
-        "ci95": [percentile(samples, 0.025), percentile(samples, 0.975)]
-        if len(values) > 1
-        else None,
+        "ci95": interval,
     }
 
 

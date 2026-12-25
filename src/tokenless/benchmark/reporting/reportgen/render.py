@@ -2,11 +2,12 @@
 # Licensed under the Apache License, Version 2.0.
 """两份独立结果报告：四项指标、优势不足与未测范围同时呈现。"""
 
+import math
 import re
 from collections import defaultdict
 
 from .privacy import anonymous, safe_choice
-from .statistics import describe, finite_median, independent, percentile, summary
+from .statistics import finite_median, independent, mean_and_ci95, percentile, summary
 from .terms import (
     CATEGORIES,
     DISPOSITIONS,
@@ -19,8 +20,16 @@ from .terms import (
 )
 
 
+def _percentage_points(value, digits=1):
+    scaled = value * 100
+    if isinstance(scaled, int) or (math.isinf(scaled) and math.isfinite(value)):
+        # A float large enough to overflow here has no fractional bits left.
+        return f"{int(value) * 100}.{'0' * digits}"
+    return f"{scaled:.{digits}f}"
+
+
 def pct(value):
-    return "未测/不适用" if value is None else f"{value * 100:.1f}%"
+    return "未测/不适用" if value is None else _percentage_points(value) + "%"
 
 
 def fixed(value, unit=""):
@@ -379,8 +388,8 @@ def comparisons(rows):
             tl_after = sum(tl[key].after for key in pairs)
             hr_after = sum(hr[key].after for key in pairs)
             differences = [tl[key].rate - hr[key].rate for key in pairs]
-            desc = describe(differences) or {}
-            interval = desc.get("ci95")
+            # Opposite differences can overflow a standard deviation the table never uses.
+            mean, interval = mean_and_ci95(differences)
             lines.append(
                 [
                     a[0].upper(),
@@ -389,8 +398,8 @@ def comparisons(rows):
                     len(pairs),
                     pct(1 - tl_after / before),
                     pct(1 - hr_after / before),
-                    fixed(desc.get("mean") * 100 if desc else None),
-                    f"[{interval[0] * 100:.1f}, {interval[1] * 100:.1f}]"
+                    _percentage_points(mean, digits=3),
+                    f"[{_percentage_points(interval[0])}, {_percentage_points(interval[1])}]"
                     if interval
                     else "样本不足",
                     dataset_name(groups[a][0]),
