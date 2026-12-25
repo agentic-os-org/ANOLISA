@@ -14,6 +14,10 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
+from swe_runner.run.workspace.git import cached_diff
 from swe_runner.run.workspace.patch_policy import (
     PATCH_DIFF_EXCLUDE_PATHSPECS,
     REPO_EXCLUDE_RULES,
@@ -26,6 +30,50 @@ def test_policy_keeps_repo_exclude_and_diff_pathspec_rules_in_one_place() -> Non
     assert "AGENTS.md" in REPO_EXCLUDE_RULES
     assert ":(exclude,glob).openclaw/**" in PATCH_DIFF_EXCLUDE_PATHSPECS
     assert ":(exclude,glob)AGENTS.md" in PATCH_DIFF_EXCLUDE_PATHSPECS
+
+
+def test_every_root_anchored_exclude_also_applies_at_nested_depth() -> None:
+    patterns = [spec.removeprefix(":(exclude,glob)") for spec in PATCH_DIFF_EXCLUDE_PATHSPECS]
+    assert all(spec.startswith(":(exclude,glob)") for spec in PATCH_DIFF_EXCLUDE_PATHSPECS)
+    assert len(patterns) == len(set(patterns))
+    missing = [pattern for pattern in patterns if not pattern.startswith("**/") and f"**/{pattern}" not in patterns]
+    assert missing == []
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def test_cached_diff_excludes_nested_policy_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    kept = "pkg/src/app.py"
+    excluded = [
+        "pkg/tests/test_app.py",
+        "pkg/test/test_helper.py",
+        "pkg/foo.patch",
+        "pkg/build/lib/out.py",
+        "pkg/pyproject.toml",
+        "pkg/Makefile",
+        "pkg/docs/guide.txt",
+        "pkg/requirements.txt",
+        "tests/test_root.py",
+        "pyproject.toml",
+    ]
+    for rel in [kept, *excluded]:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("content\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+
+    raw = cached_diff(repo, pathspecs=PATCH_DIFF_EXCLUDE_PATHSPECS)
+
+    assert f"diff --git a/{kept} b/{kept}" in raw
+    for rel in excluded:
+        assert f"diff --git a/{rel} b/{rel}" not in raw
 
 
 def test_clean_model_patch_diff_returns_none_for_empty_or_filtered_diff() -> None:

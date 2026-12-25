@@ -143,6 +143,20 @@ swe-runner
 6. Extracts the workspace diff as `model_patch`. An untracked nested Git repository without a commit is skipped so edits in the parent project are retained.
 7. Writes per-instance results, `preds.json`, input manifests, and run metadata.
 
+### Patch extraction scope
+
+`model_patch` extraction applies the same exclude policy at the repository
+root and at nested paths: every root-anchored exclude rule has a `**/`
+counterpart. Nested paths such as `pkg/foo.patch`, `pkg/build/lib/x.py`,
+`pkg/pyproject.toml`, and `pkg/docs/guide.md` are therefore dropped just
+like their root-level counterparts, while production source such as
+`pkg/src/app.py` is kept. This intentionally also drops nested project/build
+configuration (`pyproject.toml`, `setup.py`, `Makefile`, `Dockerfile`,
+`package.json`, lockfiles) and documentation (`docs/**`, `doc/**`, `*.md`,
+`*.rst`) from the submitted `model_patch`, matching the root-level policy.
+Root-level behavior, binary and gitlink stripping, and `REPO_EXCLUDE_RULES`
+are unchanged.
+
 ### Datasets
 
 `--subset` supports four built-in aliases:
