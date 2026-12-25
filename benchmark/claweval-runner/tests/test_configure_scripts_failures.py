@@ -817,3 +817,60 @@ def test_configure_model_cli_multi_file_update_is_all_or_nothing_under_save_fail
     assert "Updated:" not in captured.out
     assert first.read_bytes() == first_original
     assert second.read_bytes() == second_original
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+def test_configure_openclaw_rejects_unavailable_home_for_default_and_tilde_paths(
+    tmp_path: Path, blank_home: str
+) -> None:
+    blank_env = {
+        "HOME": blank_home, "USERPROFILE": blank_home,
+        "HOMEPATH": blank_home, "HOMEDRIVE": "", "OPENCLAW_CONFIG": "",
+    }
+    cases = (
+        ([], blank_env),
+        (["--config", "~/openclaw.json"], blank_env),
+        ([], {**blank_env, "OPENCLAW_CONFIG": "~/openclaw.json"}),
+    )
+    for cli_args, env_overrides in cases:
+        res = _run_script(CONFIGURE_OPENCLAW_SCRIPT, *cli_args, env_overrides=env_overrides, cwd=tmp_path)
+        assert res.returncode == 1
+        assert "cannot expand home directory" in res.stderr
+        assert "Traceback" not in res.stderr
+
+    explicit_cfg = tmp_path / "explicit.json"
+    explicit_cfg.write_text('{"gateway": {"port": 18789}}', encoding="utf-8")
+    assert _run_script(CONFIGURE_OPENCLAW_SCRIPT, "--config", str(explicit_cfg), env_overrides=blank_env).returncode == 0
+
+
+def test_configure_openclaw_preserves_literal_spaces_dot_tilde_and_rejects_blank_or_nul(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_script("configure_openclaw_paths", CONFIGURE_OPENCLAW_SCRIPT)
+    monkeypatch.setattr(module, "OPENCLAW_CONFIG", module._DEFAULT_OPENCLAW_CONFIG)
+
+    with pytest.raises(ValueError, match="--config must not be empty"):
+        module.resolve_config_path("")
+    with pytest.raises(SystemExit) as nul_exc:
+        module.main(["--config", "bad\x00openclaw.json"])
+    assert nul_exc.value.code == 1
+    assert "NUL bytes" in capsys.readouterr().err
+
+    spaced = str(tmp_path / "openclaw.json ")
+    monkeypatch.setenv("OPENCLAW_CONFIG", spaced)
+    assert str(module.resolve_config_path()) == spaced
+    monkeypatch.delenv("OPENCLAW_CONFIG", raising=False)
+
+    fake_home = tmp_path / "home"
+    home_cfg = fake_home / "openclaw.json"
+    home_cfg.parent.mkdir(parents=True)
+    home_cfg.write_text('{"gateway": {"port": 19001}}', encoding="utf-8")
+    local_tilde = tmp_path / "~" / "openclaw.json"
+    local_tilde.parent.mkdir(parents=True)
+    local_tilde.write_text('{"gateway": {"port": 19002}}', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    module.main(["--config", "./~/openclaw.json"])
+    assert json.loads(local_tilde.read_text(encoding="utf-8"))["agents"]["defaults"]["skipBootstrap"] is True
+    assert json.loads(home_cfg.read_text(encoding="utf-8")) == {"gateway": {"port": 19001}}

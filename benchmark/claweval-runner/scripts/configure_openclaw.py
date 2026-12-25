@@ -40,24 +40,59 @@ import tempfile
 from pathlib import Path
 
 
-def _safe_home() -> Path:
+def _has_available_home(raw: str) -> bool:
+    """Return True if the home directory referenced by a leading '~' is available."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if os.name == "nt":
+        for key in ("USERPROFILE", "HOMEPATH"):
+            if key in os.environ:
+                return bool(os.environ[key].strip())
+        return is_current and bool(os.environ.get("HOME", "").strip())
+    if is_current and "HOME" in os.environ:
+        return bool(os.environ["HOME"].strip())
     try:
-        return Path.home()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        return Path(home_env) if home_env else Path.cwd()
+        import pwd
+
+        entry = (
+            pwd.getpwuid(os.getuid())
+            if is_current
+            else pwd.getpwnam(raw[1:].split("/", 1)[0])
+        )
+        return bool(entry.pw_dir.strip())
+    except (ImportError, KeyError, AttributeError):
+        return False
 
 
-def _expand_path(path: str | Path) -> Path:
-    raw = os.fspath(path)
-    try:
-        return Path(raw).expanduser()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:] if len(raw) > 1 else ""
+def _expand_path(path: str | Path, *, label: str = "config path") -> Path:
+    raw = os.fsdecode(os.fspath(path))
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
+    if "\x00" in raw:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    if not raw.startswith("~"):
+        candidate = Path(raw)
+        return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
+    if not _has_available_home(raw):
+        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        if os.name == "nt" and home_env.strip() and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
             return Path(home_env) / suffix if suffix else Path(home_env)
-        return Path(raw)
+        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+    return Path(expanded)
+
+
+def _safe_home() -> Path:
+    """Best-effort home path for import-time sentinel initialization only."""
+    if _has_available_home("~"):
+        try:
+            return _expand_path("~")
+        except ValueError:
+            pass
+    return Path.cwd()
 
 
 OPENCLAW_CONFIG = _safe_home() / ".openclaw" / "openclaw.json"
@@ -77,14 +112,14 @@ def _configure_stdio() -> None:
 
 def resolve_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > monkeypatched global > env > default."""
-    if config_path:
-        return _expand_path(config_path)
+    if config_path is not None:
+        return _expand_path(config_path, label="--config")
     if OPENCLAW_CONFIG != _DEFAULT_OPENCLAW_CONFIG:
-        return _expand_path(OPENCLAW_CONFIG)
-    env_path = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_path:
-        return _expand_path(env_path)
-    return _safe_home() / ".openclaw" / "openclaw.json"
+        return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
+    env_path = os.environ.get("OPENCLAW_CONFIG")
+    if env_path is not None and env_path.strip():
+        return _expand_path(env_path, label="OPENCLAW_CONFIG")
+    return _expand_path("~", label="default config path") / ".openclaw" / "openclaw.json"
 
 
 resolve_openclaw_config_path = resolve_config_path
@@ -214,10 +249,11 @@ def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     _configure_stdio()
     args = _parse_cli_args(argv)
-    if args.config is not None and not str(args.config).strip():
-        print("Error: --config must not be empty", file=sys.stderr)
+    try:
+        config_path = resolve_config_path(args.config)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
-    config_path = resolve_config_path(args.config)
     try:
         with open(config_path, encoding="utf-8") as f:
             config = json.load(
