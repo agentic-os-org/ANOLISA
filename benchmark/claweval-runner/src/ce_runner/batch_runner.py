@@ -340,7 +340,7 @@ def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
 
 
 def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> None:
-    """Check the fields used by the final report before starting pending work."""
+    """Check fields used by the final report and session map before pending work."""
     fields = ["wall_time_s"]
     if trials == 1:
         fields.extend(("completion", "robustness", "communication", "safety"))
@@ -351,6 +351,12 @@ def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> Non
         for key in ("passed", "task_score"):
             if key not in trial:
                 raise ValueError(f"{source}: missing {key}")
+        # The session map converts these paths to relative paths after the
+        # checkpoint and results have already been published.
+        for key in ("trace_file", "session_archive_file"):
+            path = trial.get(key)
+            if path is not None and not isinstance(path, str):
+                raise ValueError(f"{source}: expected a string or null for {key}")
         for key in fields:
             value = trial.get(key)
             try:
