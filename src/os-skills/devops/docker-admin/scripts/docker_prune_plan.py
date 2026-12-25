@@ -12,11 +12,23 @@ import calendar
 import re
 import sys
 
-DURATION_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+\Z")
+_MAX_INT64 = 2**63 - 1
+_DURATION_UNIT_NS = {
+    "ns": 1,
+    "us": 1_000,
+    "µs": 1_000,
+    "μs": 1_000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60 * 1_000_000_000,
+    "h": 3600 * 1_000_000_000,
+}
+DURATION_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))+\Z")
+DURATION_PART_RE = re.compile(r"([0-9]+)(?:\.([0-9]+))?(ns|us|µs|μs|ms|s|m|h)")
 _HOUR_MINUTE = r"(?:[01]\d|2[0-3]):[0-5]\d"
 TIMESTAMP_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})"
-    rf"(?:T{_HOUR_MINUTE}(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]{_HOUR_MINUTE})?)?\Z",
+    rf"(?:T{_HOUR_MINUTE}(?::[0-5]\d(?:\.\d{{1,9}})?)?(?:Z|[+-]{_HOUR_MINUTE})?)?\Z",
     re.ASCII,
 )
 UNIX_RE = re.compile(r"^([0-9]{9,})(?:\.[0-9]{1,9})?\Z")
@@ -30,19 +42,41 @@ INVENTORY_COMMANDS = [
 VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}' | grep -E '^[0-9a-f]{64}$'"
 
 
+def _duration_fits_go_int64(value):
+    """Return True when a Go duration string fits within signed int64 nanoseconds."""
+    total_ns = 0
+    for whole_str, frac_str, unit in DURATION_PART_RE.findall(value):
+        unit_ns = _DURATION_UNIT_NS[unit]
+        whole_digits = whole_str.lstrip("0") or "0"
+        if len(whole_digits) > 19:
+            return False
+        total_ns += int(whole_digits) * unit_ns
+        if total_ns > _MAX_INT64:
+            return False
+        if frac_str:
+            # Largest unit is 3.6e12 ns, so 14 fractional digits suffice for exact
+            # integer-nanosecond truncation without unbounded int() conversion.
+            frac_prefix = frac_str[:14]
+            total_ns += (int(frac_prefix) * unit_ns) // (10 ** len(frac_prefix))
+            if total_ns > _MAX_INT64:
+                return False
+    return True
+
+
 def validate_until(value):
     if value is None:
         return None
     if not isinstance(value, str) or not value:
         raise ValueError("--until requires a non-empty duration or timestamp")
     if DURATION_RE.match(value):
-        return value
+        if _duration_fits_go_int64(value):
+            return value
     unix = UNIX_RE.match(value)
     if unix:
         # Docker parses seconds as int64. Bound the conversion and leave the
         # fractional part untouched so nanoseconds survive plan rendering.
         seconds = unix.group(1).lstrip("0") or "0"
-        if len(seconds) <= 19 and int(seconds) <= 2**63 - 1:
+        if len(seconds) <= 19 and int(seconds) <= _MAX_INT64:
             return value
     stamp = TIMESTAMP_RE.match(value)
     if stamp:

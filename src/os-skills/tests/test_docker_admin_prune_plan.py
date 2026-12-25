@@ -108,6 +108,11 @@ class PrunePlanUnitTests(unittest.TestCase):
             "1700000000.",
             "1700000000.1234567890",
             "1700000000.\uff11",
+            "2024-02-29T23:59:59.1234567890+08:00",
+            "2562048h",
+            "2562047h47m16.854775808s",
+            "9223372036854775808ns",
+            "9" * 5000 + "h",
             "9" * 5000,
             "24h; rm -rf /",
             "24h\n",
@@ -125,6 +130,11 @@ class PrunePlanUnitTests(unittest.TestCase):
             "24h",
             "30m",
             "1h30m",
+            "500\u00b5s",
+            "500\u03bcs",
+            "2562047h47m16.854775807s",
+            "9223372036854775807ns",
+            "0." + "0" * 5000 + "1s",
             "2026-12-24T00:00:00Z",
             "2026-12-24",
             "2000-02-29",
@@ -189,7 +199,12 @@ class PrunePlanCliTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
     def test_invalid_unix_cutoff_prints_no_prune_steps(self) -> None:
-        for cutoff in ("170000000\uff10", "9223372036854775808"):
+        for cutoff in (
+            "170000000\uff10",
+            "9223372036854775808",
+            "2562048h",
+            "2024-02-29T23:59:59.1234567890Z",
+        ):
             with self.subTest(cutoff=cutoff):
                 result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
                 self.assertEqual(result.returncode, 2)
