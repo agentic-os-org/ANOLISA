@@ -225,9 +225,9 @@ def dialogue_messages(
 
 
 # A length stop can leave visible text even though the reply is incomplete.
-INTERRUPTED_STOP_REASONS = ("aborted", "error")
+INTERRUPTED_STOP_REASONS = ("aborted", "error", "length")
 # A tool request is expected mid-turn, but cannot be the final reply.
-FAILED_STOP_REASONS = (*INTERRUPTED_STOP_REASONS, "length", "toolUse")
+FAILED_STOP_REASONS = (*INTERRUPTED_STOP_REASONS, "toolUse")
 
 
 class FailedTurn(ValueError):
