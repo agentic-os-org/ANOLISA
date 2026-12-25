@@ -336,6 +336,7 @@ def load_resume_state(
     retry_failed: bool = False,
     task_meta: Mapping[str, Mapping[str, Any]] | None = None,
     judge_model: str | None = None,
+    agent_model: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -442,11 +443,12 @@ def load_resume_state(
             entry = _normalize_entry(
                 item.get("task_id"), item.get("trial"), trials, str(checkpoint_path)
             )
-            if "user_agent_model" in item:
-                model = item["user_agent_model"]
-                if not isinstance(model, str) or not model.strip():
-                    raise ValueError(f"{checkpoint_path}: invalid user_agent_model")
-                entry["user_agent_model"] = model
+            for field in ("agent_model", "user_agent_model"):
+                if field in item:
+                    model = item[field]
+                    if not isinstance(model, str) or not model.strip():
+                        raise ValueError(f"{checkpoint_path}: invalid {field}")
+                    entry[field] = model
             if "web_real_warned" in item:
                 entry["web_real_warned"] = item["web_real_warned"] is True
             raw_entries.append(entry)
@@ -513,6 +515,18 @@ def load_resume_state(
     for key, entry in latest_by_key.items():
         if retry_failed and entry["trial"].get("error"):
             continue
+        # Per-trial provenance lets older, unidentified grades coexist
+        # with identifiable retries without relabelling the older results.
+        if (
+            agent_model is not None
+            and "agent_model" in entry
+            and entry["agent_model"] != agent_model
+            and not entry["trial"].get("error")
+        ):
+            raise ValueError(
+                f"Agent model mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original agent model or start a new trace directory."
+            )
         # A failing grade still came from the judge. An execution error
         # has no grade to protect, even when retained on ordinary resume.
         if (
@@ -707,13 +721,12 @@ def write_batch_checkpoint(
         {
             "task_id": item["task_id"],
             "trial": copy.deepcopy(item["trial"]),
-            # Retained legacy grades have no known simulator. Never infer it
-            # from this run, even if another trial of the same task used it.
-            **(
-                {"user_agent_model": item["user_agent_model"]}
-                if "user_agent_model" in item
-                else {}
-            ),
+            # Never infer either model from the batch rewriting this checkpoint.
+            **{
+                field: item[field]
+                for field in ("agent_model", "user_agent_model")
+                if field in item
+            },
             "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),
         }
         for item in list(batch_results)

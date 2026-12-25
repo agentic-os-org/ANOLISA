@@ -466,6 +466,14 @@ Imported helpers and other external fixtures are outside its scope.
 Check other unrecorded inputs before the first resume, since the next
 checkpoint records them as the baseline.
 
+Keep the same configured agent model when resuming a batch. New graded
+trials store the resolved `model.model_id` (or `MODEL_ID`) as `agent_model`
+in the checkpoint. If a retained grade names a different model, restore
+that ID or start a fresh batch. This includes low scores. You can rotate
+credentials or switch models when only execution errors remain. Check older
+grades manually. They keep their unknown model on retry. This check compares
+configured IDs and cannot identify a deployment or gateway fallback.
+
 New checkpoints also record the judge model ID. To reuse grades, including
 failed grades retained by `--retry-failed`, keep that ID or start a new batch.
 You can rotate credentials or switch models when only errors remain. The

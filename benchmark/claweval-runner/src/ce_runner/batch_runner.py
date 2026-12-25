@@ -649,6 +649,7 @@ def _run_batch(
                 retry_failed=retry_failed,
                 task_meta=task_meta,
                 judge_model=judge_config["model"],
+                agent_model=model_config.get("model_id"),
             )
             _validate_retained_trials(retained_entries, trials)
         except (OSError, ValueError) as error:
@@ -932,9 +933,11 @@ def _run_batch(
                 if field in result:
                     entry[field] = result[field]
             recorded_trial = {"task_id": task_id, "trial": entry}
-            simulator = task_meta[task_id].get("user_agent_model")
-            if simulator and not entry["error"]:
-                recorded_trial["user_agent_model"] = simulator
+            if not entry["error"]:
+                recorded_trial["agent_model"] = model_config["model_id"]
+                simulator = task_meta[task_id].get("user_agent_model")
+                if simulator:
+                    recorded_trial["user_agent_model"] = simulator
             with results_lock:
                 batch_results.append(recorded_trial)
             del grade_futures[fut]
