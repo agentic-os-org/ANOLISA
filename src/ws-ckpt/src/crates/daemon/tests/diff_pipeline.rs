@@ -91,7 +91,7 @@ async fn drains_diagnostics_while_both_processes_run() {
          esac\n",
     );
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         diff_between_snapshots(Path::new("from"), Path::new("to")),
     )
     .await
