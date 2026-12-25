@@ -743,49 +743,65 @@ def _find_session_file(
     return before.by_id(session_id) or (before.latest() if first_turn else "")
 
 
+def _read_user_agent_session(session_file: str) -> tuple[bool | None, list[dict[str, str]]]:
+    """Derive turn state and conversation from the same ordered dialogue."""
+    rows = []
+    timed = True
+
+    warned = False
+
+    def warn() -> None:
+        nonlocal warned
+        if not warned:
+            log(f"  [WARNING] Invalid session record in {session_file}")
+            warned = True
+
+    try:
+        for instant, msg in session_order.dialogue_messages(session_file, on_invalid=warn):
+            if instant is None:
+                timed = False
+            reason = session_order.failed_stop_reason(msg)
+            if reason:
+                rows.append((instant, None, msg["role"], None, reason))
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                valid = [
+                    block for block in content
+                    if isinstance(block, dict) and isinstance(block.get("type"), str)
+                    and (block["type"] != "text" or isinstance(block.get("text"), str))
+                ]
+                if len(valid) != len(content):
+                    warn()
+                    if not valid and msg["role"] == "assistant":
+                        continue
+                content = valid
+            elif msg["role"] == "assistant" and not isinstance(content, str):
+                continue
+            flag = None
+            if msg["role"] == "assistant":
+                flag = isinstance(content, list) and any(block["type"] == "toolCall" for block in content)
+            rows.append((instant, flag, msg["role"], session_order.message_text(msg), None))
+    except session_order.InvalidBranch as exc:
+        log(f"  [WARNING] Invalid session branch in {session_file}: {exc}")
+        return None, []
+    except (OSError, ValueError) as exc:
+        log(f"  [WARNING] Failed to read {session_file}: {exc}")
+        timed = False
+    if timed:
+        rows.sort(key=lambda row: row[0])
+    if rows and rows[-1][4]:
+        raise session_order.FailedTurn(rows[-1][4])
+    conversation = [{"role": role, "text": text} for _, _, role, text, _ in rows if text]
+    return (rows[-1][1] if rows else None), conversation
+
+
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
-    """Return None for no reply and raise FailedTurn for a failed reply."""
-
-    def turn(msg: dict) -> dict | None:
-        if (
-            msg["role"] == "user"
-            or session_order.failed_stop_reason(msg)
-            or isinstance(msg.get("content"), (str, list))
-        ):
-            return msg
-        return None
-
-    latest = session_order.latest_value(session_file, turn, None)
-    if latest is None or latest["role"] == "user":
-        return None
-    # Check after ordering so a completed retry can supersede a failure.
-    reason = session_order.failed_stop_reason(latest)
-    if reason:
-        raise session_order.FailedTurn(reason)
-    content = latest["content"]
-    return isinstance(content, list) and any(
-        isinstance(block, dict) and block.get("type") == "toolCall" for block in content
-    )
+    return _read_user_agent_session(session_file)[0]
 
 
 def _build_conversation_for_user_agent(session_file: str) -> list:
-    """Keep file order unless every dialogue message has a usable time."""
-    messages = []
-    timed = True
-    try:
-        for instant, msg in session_order.dialogue_messages(session_file):
-            if instant is None:
-                timed = False
-            text = session_order.message_text(msg)
-            if text:
-                messages.append((instant, {"role": msg["role"], "text": text}))
-    except session_order.InvalidBranch:
-        return []
-    except (OSError, ValueError):
-        timed = False
-    if timed:
-        messages.sort(key=lambda row: row[0])
-    return [message for _, message in messages]
+    return _read_user_agent_session(session_file)[1]
 
 
 def _call_user_agent_llm(ua_config: dict, persona: str,
@@ -1037,7 +1053,7 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
     # permitted one. A fresh transcript can end at the user's question.
     for completed in range(max_rounds + 1):
         try:
-            pending_tools = _get_last_assistant_has_tool_calls(session_file)
+            pending_tools, conversation = _read_user_agent_session(session_file)
         except session_order.FailedTurn as exc:
             _set_agent_error(f"dialogue_turn_{exc}")
             return ""
@@ -1054,7 +1070,6 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
 
         round_num = completed + 1
         # Build conversation and call UserAgent
-        conversation = _build_conversation_for_user_agent(session_file)
         log(f"  [user-agent] Round {round_num}/{max_rounds}: calling UserAgent LLM...")
 
         ua_reply = _call_user_agent_llm(ua_config, persona, conversation)
