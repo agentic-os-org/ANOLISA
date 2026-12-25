@@ -65,7 +65,8 @@ class NativeStartupTests(unittest.TestCase):
             "sys.argv = " + repr(args or ["hermes", "chat", "--cli"]) + "\n"
             "spec = importlib.util.spec_from_file_location('aw_startup', " + repr(str(SOURCE)) + ")\n"
             "module = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\n"
-            "module.install()\nmodule.install()\nfrom hermes_cli import main\nmodule.install()\nmain.main()\n"
+            "module._RELEASE_TIMEOUT = 1\n"
+            "module.install()\nmodule.install()\nfrom hermes_cli import main\nmodule.install()\nsys.exit(main.main())\n"
         )
         return subprocess.run([sys.executable, "-B", "-c", script], cwd=self.root,
             env={**os.environ, "AW_INSTANCE_BOOTSTRAP": str(self.descriptor),
@@ -107,17 +108,51 @@ class NativeStartupTests(unittest.TestCase):
 
     def test_cleanup_failure_is_visible_and_preserves_original_exit(self) -> None:
         self.binary.write_text(self.binary.read_text().replace("raise SystemExit(0)", "raise SystemExit(3)"))
+        for body, expected in [
+            ("return", 0), ("return 19", 19), ("raise SystemExit(0)", 0),
+            ("raise SystemExit(7)", 7), ("raise LookupError('native failure')", 1),
+        ]:
+            with self.subTest(body=body):
+                self.guard.write_text("def main():\n    " + body + "\n")
+                result = self.run_native()
+                self.assertEqual(result.returncode, expected, result.stderr.decode())
+                self.assertEqual(result.stderr.count(b"AW: instance_release_unconfirmed"), 1)
+                self.assertNotIn(str(self.binary).encode(), result.stderr)
+                if expected == 1:
+                    self.assertIn(b"LookupError: native failure", result.stderr)
+                self.assertTrue((self.root / "release.json").is_file())
+                (self.root / "release.json").unlink()
+
+    def test_closed_diagnostic_descriptor_preserves_the_native_result(self) -> None:
+        self.guard.write_text("import os\ndef main():\n    os.close(2)\n    return 19\n")
+        self.binary.write_text(self.binary.read_text().replace("raise SystemExit(0)", "raise SystemExit(3)"))
         result = self.run_native()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"release failed", result.stderr)
-        self.guard.write_text("def main():\n    raise SystemExit(0)\n")
+        self.assertEqual(result.returncode, 19)
+        self.assertEqual(result.stderr, b"")
+        self.assertTrue((self.root / "release.json").is_file())
+
+    def test_broken_diagnostic_pipe_preserves_the_native_exit(self) -> None:
+        self.binary.write_text(self.binary.read_text().replace("raise SystemExit(0)", "raise SystemExit(3)"))
+        for disposition in ("SIG_IGN", "SIG_DFL"):
+            with self.subTest(disposition=disposition):
+                self.guard.write_text(
+                    "import os, signal\ndef main():\n"
+                    f"    signal.signal(signal.SIGPIPE, signal.{disposition})\n"
+                    "    reader, writer = os.pipe()\n    os.close(reader)\n"
+                    "    os.dup2(writer, 2)\n    os.close(writer)\n    return 19\n"
+                )
+                self.assertEqual(self.run_native().returncode, 19)
+                (self.root / "release.json").unlink()
+
+    def test_stalled_release_is_reaped_without_changing_the_result(self) -> None:
+        self.binary.write_text(self.binary.read_text().replace(
+            "raise SystemExit(0)", "Path('pid').write_text(str(os.getpid()))\n    import time; time.sleep(20)",
+        ))
+        self.guard.write_text("def main():\n    return 19\n")
         result = self.run_native()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"release failed", result.stderr)
-        self.guard.write_text("def main():\n    raise SystemExit(7)\n")
-        result = self.run_native()
-        self.assertEqual(result.returncode, 7)
-        self.assertIn(b"cleanup failed", result.stderr)
+        self.assertEqual(result.returncode, 19, result.stderr.decode())
+        self.assertEqual(result.stderr, b"AW: instance_release_unconfirmed\n")
+        self.assertFalse(Path("/proc", (self.root / "pid").read_text()).exists())
 
     def test_preparation_failure_cannot_dispatch_native_main(self) -> None:
         self.binary.write_text("#!" + sys.executable + "\nraise SystemExit(1)\n")

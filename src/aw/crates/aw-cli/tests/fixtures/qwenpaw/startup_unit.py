@@ -22,6 +22,42 @@ STARTUP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STARTUP)
 
 
+def dispatch(original, binary):
+    native = types.SimpleNamespace(cli=original)
+    package = types.ModuleType("qwenpaw.cli")
+    package.main = native
+    reply = {"binding": "/binding", "command": {"program": "/venv/bin/qwenpaw", "args": ["app"]}}
+    with patch.dict(sys.modules, {"qwenpaw.cli": package}), \
+            patch.object(sys, "argv", ["/venv/bin/qwenpaw", "app"]), \
+            patch.object(STARTUP, "_prepare", return_value=({"binary": binary}, reply)), \
+            patch.object(STARTUP, "_wire"):
+        STARTUP.install()
+        return native.cli()
+
+
+def terminate(mode, binary):
+    def custom(*_):
+        print("called", flush=True)
+
+    previous = {"custom": custom, "ignore": signal.SIG_IGN}.get(mode, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, previous)
+
+    def original():
+        if mode == "uvicorn":
+            # The server captures SIGTERM, completes shutdown and re-raises it.
+            captured = []
+            prior = signal.signal(signal.SIGTERM, lambda number, _: captured.append(number))
+            signal.raise_signal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, prior)
+            assert captured == [signal.SIGTERM]
+        signal.raise_signal(signal.SIGTERM)
+        return 19
+
+    result = dispatch(original, binary) if binary else original()
+    assert signal.getsignal(signal.SIGTERM) is previous
+    return result
+
+
 class StartupTests(unittest.TestCase):
     def test_plugin_directory_and_ready_receipt_gate_native_build(self):
         class Loader:
@@ -86,7 +122,7 @@ class StartupTests(unittest.TestCase):
         with patch.dict(sys.modules, {"qwenpaw.cli": package, "qwenpaw.cli.main": native}), \
                 patch.object(sys, "argv", ["/venv/bin/qwenpaw", "app", "--workers", "2"]), \
                 patch.object(STARTUP, "_prepare", return_value=({"binary": "/aw"}, reply)), \
-                patch.object(STARTUP.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as release:
+                patch.object(STARTUP.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as release:
             STARTUP.install()
             installed = native.cli
             STARTUP.install()
@@ -111,24 +147,70 @@ class StartupTests(unittest.TestCase):
                 patch.object(sys, "argv", ["/venv/bin/python", "unrelated.py"]):
             STARTUP.install()
 
+    def test_release_failure_preserves_native_outcome(self):
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired("release", 11),
+                        subprocess.CompletedProcess([], 3, stderr=b"private helper output")):
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(STARTUP.subprocess, "run", side_effect=[failure] * 4) as release, \
+                    patch.object(STARTUP.select, "select", return_value=([], [2], [])), \
+                    patch.object(STARTUP.os, "write") as diagnostic:
+                value = object()
+                self.assertIs(dispatch(lambda: value, "/aw"), value)
+                for error in (LookupError("native"), SystemExit(0), SystemExit(7)):
+                    def fail(cause=error):
+                        raise cause
+
+                    with self.assertRaises(type(error)) as raised:
+                        dispatch(fail, "/aw")
+                    self.assertIs(raised.exception, error)
+                self.assertEqual(release.call_count, 4)
+                self.assertEqual(diagnostic.call_count, 4)
+                diagnostic.assert_called_with(2, b"AW: instance_release_unconfirmed\n")
+
+    def test_broken_diagnostic_pipe_preserves_the_native_exit(self):
+        for disposition in ("SIG_IGN", "SIG_DFL"):
+            with self.subTest(disposition=disposition):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as stderr:
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c",
+                         "from startup_unit import dispatch; import signal, sys; "
+                         f"signal.signal(signal.SIGPIPE, signal.{disposition}); "
+                         "sys.exit(dispatch(lambda: 19, '/bin/false'))"],
+                        cwd=Path(__file__).parent, stderr=stderr, timeout=5,
+                    )
+                self.assertEqual(result.returncode, 19)
+
     def test_native_sigterm_unwinds_binding_release(self):
-        native = types.ModuleType("qwenpaw.cli.main")
-        native.cli = lambda: signal.raise_signal(signal.SIGTERM)
-        package = types.ModuleType("qwenpaw.cli")
-        package.main = native
-        reply = {"binding": "/binding", "command": {"program": "/venv/bin/qwenpaw", "args": ["app"]}}
-        previous = signal.getsignal(signal.SIGTERM)
-        with patch.dict(sys.modules, {"qwenpaw.cli": package, "qwenpaw.cli.main": native}), \
-                patch.object(sys, "argv", ["/venv/bin/qwenpaw", "app"]), \
-                patch.object(STARTUP, "_prepare", return_value=({"binary": "/aw"}, reply)), \
-                patch.object(STARTUP, "_wire"), \
-                patch.object(STARTUP.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as release:
-            STARTUP.install()
-            with self.assertRaises(SystemExit) as stopped:
-                native.cli()
-            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
-            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
-            self.assertEqual(release.call_args.args[0], ["/aw", "instance", "release", "--binding", "/binding"])
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "aw"
+            calls = Path(directory) / "calls"
+            binary.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                f"with open({str(calls)!r}, 'a') as log: print(*sys.argv[1:], file=log)\n"
+                "raise SystemExit(3)\n"
+            )
+            binary.chmod(0o700)
+            for mode in ("default", "uvicorn", "custom", "ignore"):
+                with self.subTest(mode=mode):
+                    def run(helper):
+                        return subprocess.run(
+                            [sys.executable, "-B", "-c",
+                             "from startup_unit import terminate; import sys; sys.exit(terminate(*sys.argv[1:]))",
+                             mode, helper],
+                            cwd=Path(__file__).parent, capture_output=True, timeout=5,
+                        )
+
+                    control = run("")
+                    result = run(str(binary))
+                    expected = 19 if mode in ("custom", "ignore") else -signal.SIGTERM
+                    self.assertEqual(control.returncode, expected, control.stderr)
+                    self.assertEqual(result.returncode, control.returncode, result.stderr)
+                    self.assertEqual(result.stdout, control.stdout)
+                    self.assertEqual(result.stderr, b"AW: instance_release_unconfirmed\n")
+                    self.assertEqual(calls.read_text(), "instance release --binding /binding\n")
+                    calls.unlink()
 
     def test_descriptor_rejects_public_files_and_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:
