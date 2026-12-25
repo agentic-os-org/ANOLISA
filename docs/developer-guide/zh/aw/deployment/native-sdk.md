@@ -329,6 +329,19 @@ Promise 或迭代器，SDK 会在工具执行后报错。若异常的 `tool_exec
 
 ### 验证顺序与边界事项
 
+Python 限制同步 Profile 调用等待事件循环的时间。Node.js 限制每次等待 Profile Worker 回复的时间。
+取消异步调用后，调用方结束等待。Worker 保留 Scope，直到已取消的 RPC 清理完成。
+未收到回复时，SDK 可能报告 `source_unavailable`。重试前请检查执行标记。
+
+使用 `native_fallback` 时，如果已准入的后置观察在本地等待超时，SDK 可为默认的
+`$aw.observe` 步骤和配置了 `best_effort` 的步骤保留当前可交付的结果。
+所有受影响步骤都必须使用 `on_error: report` 且没有控制效果。
+SDK 仍传递 Hook 明确返回的错误和取消原因。受保护的结果须通过强制检查后才能交付。
+
+在 Python 中检查 `ProfileSource.last_bridge_code`，在 Node.js 中检查 `ProfileSource.lastBridgeCode`。
+初始值分别为 `None` 和 `undefined`。SDK 在上述超时后交付结果时，将该值设为 `source_unavailable`。
+同一 Profile 的所有并发调用共享该值。后续调用成功时保留该值。
+
 - **固定阶段顺序**：双语言 SDK 均按 `probe()`（检查声明与已加载目标）-> `install()`（安装导入钩子）->
   `verify()`（加载自定义模块并核验指纹和包装；内置目标仍按需加载）-> `activate()`（注册前复查绑定）执行。
   任一不匹配都会终止启动。

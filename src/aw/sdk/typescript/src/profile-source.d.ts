@@ -85,6 +85,8 @@ export class ProfileSource {
     | "draining"
     | "closed";
   readonly activation_epoch: number;
+  /** Latest optional Worker timeout across this profile. Success does not clear it. */
+  readonly lastBridgeCode: "source_unavailable" | undefined;
   static probe(
     profile: InstrumentationProfile | string | Uint8Array,
     options?: ProfileProbeOptions,
