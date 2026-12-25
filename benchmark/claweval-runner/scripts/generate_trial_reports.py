@@ -70,6 +70,12 @@ REPO_DIR = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
 from report_formatting import unique_batch_fields
+from task_paths import (  # noqa: E402
+    expand_script_path,
+    has_control_chars,
+    validate_dir_target,
+    validate_file_target,
+)
 
 FAILURE_CATEGORIES = [
     "search_unavailable",    # Web search returns empty; web_fetch returns 404/403/DNS
@@ -352,7 +358,12 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
 
 def write_report_atomically(report: dict, out_path: Path | str) -> None:
     """Publish a single trial report JSON atomically without truncating prior output."""
-    target = Path(out_path)
+    target = validate_file_target(
+        expand_script_path(out_path, label="report output path", anchor_relative_tilde=True),
+        label="report output path",
+        raw=out_path,
+        must_exist=False,
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=".ce-report-", suffix=".tmp", dir=str(target.parent)
@@ -403,6 +414,16 @@ def main():
                         help="Generate local reports without LLM classification or judge credentials")
     args = parser.parse_args()
 
+    for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir"), ("output_dir", "--output-dir")):
+        raw_dir = getattr(args, attr)
+        if raw_dir is not None:
+            if "\x00" in raw_dir:
+                parser.error(f"{flag} must not contain NUL bytes")
+            if has_control_chars(raw_dir):
+                parser.error(f"{flag} must not contain control characters")
+            if not raw_dir.strip():
+                parser.error(f"{flag} must not be empty")
+
     try:
         settings = load_config(args.config, args)
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError) as error:
@@ -422,14 +443,18 @@ def main():
         print("Error: judge model_id is not configured. Set it via --config YAML or --judge-model.", file=sys.stderr)
         sys.exit(1)
 
-    trace_dir_path = Path(trace_dir)
     try:
-        is_trace_dir = trace_dir_path.is_dir()
+        trace_dir_path = validate_dir_target(expand_script_path(trace_dir, label="--trace-dir"), label="--trace-dir", must_exist=True)
+        tasks_dir_path = validate_dir_target(expand_script_path(settings["tasks_dir"], label="--tasks-dir"), label="--tasks-dir")
+        output_dir_path = validate_dir_target(expand_script_path(output_dir, label="--output-dir"), label="--output-dir")
+    except (ValueError, NotADirectoryError) as error:
+        parser.error(str(error))
     except OSError as error:
-        print(f"Error: cannot access --trace-dir {trace_dir}: {error}", file=sys.stderr)
+        print(f"Error: cannot access report directories: {error}", file=sys.stderr)
         sys.exit(1)
-    if not is_trace_dir:
-        parser.error(f"--trace-dir is not a directory: {trace_dir}")
+
+    settings["tasks_dir"] = str(tasks_dir_path)
+    output_dir = str(output_dir_path)
 
     # Match only filenames and keep skipping hidden traces as glob.glob did.
     try:
@@ -445,11 +470,8 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
-    output_dir_path = Path(output_dir)
     try:
-        if output_dir_path.exists() and not output_dir_path.is_dir():
-            parser.error(f"--output-dir is not a directory: {output_dir}")
-        os.makedirs(output_dir, exist_ok=True)
+        os.makedirs(output_dir_path, exist_ok=True)
     except OSError as error:
         print(f"Error: cannot prepare --output-dir {output_dir}: {error}", file=sys.stderr)
         sys.exit(1)
@@ -496,7 +518,7 @@ def main():
         out_path = os.path.join(output_dir, out_name)
         try:
             write_report_atomically(report, out_path)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             print(f"Error: failed to write report {out_path}: {error}", file=sys.stderr)
             sys.exit(1)
 

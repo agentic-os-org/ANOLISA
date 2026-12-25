@@ -73,7 +73,7 @@ from report_formatting import (
 from report_paths import (
     expand_report_path,
     find_latest_batch_dir,
-    has_non_space_control_chars,
+    has_control_chars,
     validate_dir_target,
     validate_file_target,
 )
@@ -780,7 +780,7 @@ Examples:
         for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir")):
             raw_dir = getattr(args, attr)
             if raw_dir is not None and (
-                raw_dir == "" or raw_dir.strip() or has_non_space_control_chars(raw_dir)
+                raw_dir == "" or has_control_chars(raw_dir) or raw_dir.strip(" ")
             ):
                 resolved_dir = expand_report_path(raw_dir, flag=flag)
                 validate_dir_target(resolved_dir, flag=flag)

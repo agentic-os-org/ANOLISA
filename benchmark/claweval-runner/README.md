@@ -1109,7 +1109,7 @@ and preserves its metadata/grouping/order.
 | `scripts/summarize_results.py` | Summarize batch results. Validates `--input`, `--config`, `--report-dir`, and `--output` up front (blank/control-char/unavailable-home `~`/trailing-separator/target checks before reading inputs) and reports CLI I/O errors cleanly. With `--config`, relative `defaults.trace_dir` (default: `traces`) resolves from the YAML directory. |
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records, validating `--root`/`--run`/`--csv` paths (including `~`, control chars, and non-directory ancestors) before scanning or writing |
 | `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV, validating `--baseline`/`--candidate`/`--output` paths before reading or writing |
-| `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths, rejects blank/directory/malformed `--config`, and validates `--trace-dir`/`--output-dir` before scanning or writing) |
+| `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths when home is usable, anchors `./~/...` to `cwd`, rejects blank/control-character/directory/non-directory-ancestor `--config` and `--trace-dir`/`--tasks-dir`/`--output-dir` flags before scanning or writing) |
 | `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG` before task loading or gateway checks, rejecting blank, control-character, directory, non-directory-ancestor, or unavailable-home `~` paths while preserving literal spaces and `./~/...`) |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
@@ -1248,15 +1248,23 @@ category. If no explanation is available, the field stays absent.
 
 When `--config` is passed to `generate_trial_reports.py` or `analyze.py`,
 leading `~` is expanded when a home directory is available (and rejected if
-home is unavailable or blank) while preserving the original path (without
-trimming leading or trailing spaces), and blank values, directories, or NUL
+home is unavailable, blank, or contains Unicode `Cc` control characters) while
+preserving the original path (without trimming leading or trailing spaces) and
+anchoring `./~/...` to the current directory. Blank values, Unicode `Cc` control
+characters (including tabs, newlines, and C1 characters such as `U+0085`),
+trailing platform path separators, directories, non-directory ancestors, or NUL
 bytes are rejected instead of falling back to repository defaults. Leading `~`
 in `defaults.trace_dir`, `defaults.tasks_dir`, and explicit `--trace-dir` /
 `--tasks-dir` / `--output-dir` overrides is expanded rather than joined under
-the config directory, and rejected when home is unavailable or blank.
-`generate_trial_reports.py` verifies `--trace-dir` before scanning traces or
-checking `--task-id`, rejects an existing non-directory `--output-dir`, and
-reports configuration or filesystem I/O errors without a traceback.
+the config directory, and rejected when home is unavailable, blank, or contains
+control characters. In YAML `defaults.*` and direct overrides, only empty or
+ASCII space-only values fall back; values containing control characters
+(including tab- or newline-only strings) fail validation.
+`generate_trial_reports.py` rejects explicit blank or control-character
+`--trace-dir`, `--tasks-dir`, and `--output-dir` flags with status 2, verifies
+directory targets and ancestors (plus report output paths) before scanning
+traces, checking `--task-id`, or creating output directories, and reports
+configuration or filesystem I/O errors without a traceback.
 
 Both report commands use the task's `primary_dimensions` to explain failures.
 For example, M016 records a zero communication score under `ignored_dimensions`
@@ -1300,10 +1308,13 @@ Names mode emits exact directory names for `--tasks-file`, including when a YAML
 `task_id` differs from its directory. Empty selections produce `[]` JSON or an empty
 names stream. Both machine formats write UTF-8, including when the console's default
 encoding cannot represent task names. Both `scripts/list_tasks.py` and
-`scripts/task_index_map.py` expand `~` in `--tasks-dir` (preserving literal spaces in
-non-blank paths) and exit with status 2 on blank or NUL-byte `--tasks-dir` values
-instead of scanning the current working directory; `scripts/task_index_map.py` also
-rejects blank `--prefix` values with status 2 instead of emitting an unfiltered index.
+`scripts/task_index_map.py` expand leading `~` in `--tasks-dir` only when a
+non-blank, control-free home directory is available (preserving literal spaces
+and anchoring `./~/...` to the current directory), exit with status 2 on blank,
+NUL-byte, or Unicode `Cc` control-character `--tasks-dir` values instead of
+scanning the current working directory, and reject non-directory `--tasks-dir`
+targets or ancestors; `scripts/task_index_map.py` also rejects blank `--prefix`
+values with status 2 instead of emitting an unfiltered index.
 
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json

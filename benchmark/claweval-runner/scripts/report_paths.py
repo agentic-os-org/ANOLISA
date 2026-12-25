@@ -27,10 +27,6 @@ def has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in text)
 
 
-def has_non_space_control_chars(text: str) -> bool:
-    return any(ch != "\t" and unicodedata.category(ch) == "Cc" for ch in text)
-
-
 def _platform_separators() -> tuple[str, ...]:
     return tuple(s for s in (os.sep, os.altsep) if s)
 
@@ -71,12 +67,12 @@ def expand_report_path(
 ) -> Path:
     """Validate and expand *path* without misdirecting ``~`` or trimming spaces."""
     raw = os.fsdecode(os.fspath(path))
-    if not raw.strip():
-        raise ValueError(f"{flag} must not be empty")
     if "\x00" in raw:
         raise ValueError(f"{flag} must not contain NUL bytes")
     if has_control_chars(raw):
         raise ValueError(f"{flag} must not contain control characters")
+    if not raw.strip():
+        raise ValueError(f"{flag} must not be empty")
     if raw.startswith("~"):
         tilde_prefixes = tuple(f"~{sep}" for sep in _platform_separators())
         if raw == "~" or raw.startswith(tilde_prefixes) or os.name != "nt":
