@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 
 import swe_runner.run.workspace.patches as patches
 from swe_runner.agents import PreparedAgentRun
@@ -34,6 +33,7 @@ def finalize_instance_result(
 ) -> InstanceResult:
     """Extract the final patch, build the prediction/result, and clean up prepared resources."""
     completed = False
+    aborted = False
     try:
         patch = patches.extract_patch(
             prepared.work_dir,
@@ -88,8 +88,11 @@ def finalize_instance_result(
             ),
             success=False,
         )
+    except BaseException:
+        aborted = True
+        raise
     finally:
-        if completed and sys.exception() is None:
+        if completed and not aborted:
             _cleanup_after_result(prepared)
         else:
             prepared.cleanup_after_abort()
