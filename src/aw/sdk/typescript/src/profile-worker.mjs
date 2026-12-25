@@ -51,7 +51,7 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
   const cancel = new AbortController();
   port.once("message", () => {
     cancel.abort();
-    if (wait && operation === "acquire")
+    if (operation === "acquire")
       release(args[0]).catch((error) => { cleanupFailure ??= error; });
   });
   try {
@@ -69,6 +69,11 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
         value = profileStatus(session);
       } else if (operation === "acquire") {
         const active = await acquire(cancel.signal);
+        // A cancellation can arrive before acquisition has published its key.
+        if (cancel.signal.aborted) {
+          try { await active.close(); } catch (error) { cleanupFailure ??= error; }
+          cancel.signal.throwIfAborted();
+        }
         requests.set(args[0], active);
         value = profileStatus(active);
       } else if (operation === "threadBinding") {
@@ -100,6 +105,6 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
   } finally {
     if (wait) notify();
     // The caller closes its end after reading the reply or posting a late cancel.
-    if (!wait || operation !== "acquire") port.close();
+    if (operation !== "acquire") port.close();
   }
 });

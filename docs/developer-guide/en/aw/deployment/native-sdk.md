@@ -425,6 +425,25 @@ or `toolExecuted` (TypeScript) set to true, do not retry the tool.
 
 ### Verification lifecycle and edge cases
 
+Python limits the time a synchronous Profile call waits for its event loop.
+Node.js limits the wait for each Profile Worker reply. Cancelling an
+asynchronous call ends the wait. The Worker keeps the Scope until the
+cancelled RPC drains. A missing reply can cause `source_unavailable`.
+Check the execution marker before you retry.
+
+With `native_fallback`, a local timeout for an admitted post-call
+observation preserves the available result for the default `$aw.observe`
+step and for configured `best_effort` steps. All affected steps must use
+`on_error: report` and have no control effects.
+The SDK still propagates explicit Hook errors and cancellation. It withholds
+a protected result until the required checks succeed.
+
+Check `ProfileSource.last_bridge_code` in Python or `ProfileSource.lastBridgeCode`
+in Node.js. The value starts as `None` or `undefined`. It becomes
+`source_unavailable` when the SDK returns a result after this timeout.
+The value covers all concurrent calls on the Profile. A later success
+leaves it unchanged.
+
 - **Fixed phase order**: Both SDKs run `probe()` (check declarations and loaded
   targets) -> `install()` (install import hooks) -> `verify()` (run custom
   module initializers and check fingerprints/wrappers; builtin targets still

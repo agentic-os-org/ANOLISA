@@ -99,17 +99,18 @@ export async function installProfile(t, document, options) {
 
 export async function policyFixture(t, root, hooks = [
   { event: "session.start", step: "record", budget_ms: 1000 },
-]) {
+], { holdCallback = false, admissionDelay = 0 } = {}) {
   const endpoint = join(root, "sock");
   const log = join(root, "facts.jsonl");
   writeFileSync(log, "");
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { endpoint, log, hooks },
+    workerData: { endpoint, log, hooks, holdCallback, admissionDelay },
   });
   t.after(() => worker.terminate().then(() => {}));
   await once(worker, "message");
   return {
     endpoint,
+    worker,
     released() {
       return readFileSync(log + ".releases", "utf8").trim().split("\n").filter(Boolean);
     },
@@ -215,7 +216,18 @@ if (!isMainThread) {
         if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
       });
     }
-    send({ api_version: SERVICE, identity, error: null, result: dispatch(operation) });
+    const reply = { api_version: SERVICE, identity, error: null, result: dispatch(operation) };
+    if (workerData.holdCallback && operation.method === "sdk_callback") {
+      parentPort.postMessage(operation.close ? "draining" : "started");
+      if (operation.close) parentPort.once("message", () => send(reply));
+      return;
+    }
+    if (workerData.admissionDelay && (operation.command?.action === "ready" ||
+        ["open_scope", "scope_policy", "acknowledge_scope"].includes(operation.method))) {
+      setTimeout(() => send(reply), workerData.admissionDelay);
+      return;
+    }
+    send(reply);
   });
   parentPort.postMessage("ready");
 }
