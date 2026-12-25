@@ -119,7 +119,7 @@ class ProviderApiValidationTests(unittest.TestCase):
                 sys.executable, "-B", str(SCRIPT),
                 "--config", str(self.config),
                 "--api-key", "provider-api-validation-placeholder",
-                "--provider-api", "  openai-completions  ",
+                "--provider-api", "  custom-unsupported-api  ",
                 "--skip-install-openclaw", "--skip-gateway",
             ],
             env=self.env,
@@ -129,8 +129,8 @@ class ProviderApiValidationTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("unsupported provider api: openai-completions", result.stdout)
-        self.assertNotIn("  openai-completions  ", result.stdout, result.stdout)
+        self.assertIn("unsupported provider api: custom-unsupported-api", result.stdout)
+        self.assertNotIn("  custom-unsupported-api  ", result.stdout, result.stdout)
 
     def test_padded_value_is_normalized_for_config_preflight_and_summary(self) -> None:
         """A padded --provider-api must not desync the config, pre-flight and summary."""
