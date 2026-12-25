@@ -237,21 +237,21 @@ def evaluate(
 
 @app.command("analyze-traces")
 def analyze_traces(
-    trace_root: Path | None = typer.Option(
+    trace_root: str | None = typer.Option(
         None,
         "--trace-root",
         help="Trace JSON root directory (default: <output>/analyze-traces/traces)",
     ),
-    output: Path = typer.Option(Path("./output"), "--output", "-o", help="Output root directory"),
+    output: str = typer.Option("./output", "--output", "-o", help="Output root directory"),
     trim_ratio: float = typer.Option(0.1, "--trim-ratio", help="Tail trim ratio for trimmed means"),
-    openclaw_profiles_dir: Path | None = typer.Option(
+    openclaw_profiles_dir: str | None = typer.Option(
         None,
         "--openclaw-profiles-dir",
         help="OpenClaw local profiles directory containing <profile>/agents/<agent>/sessions/*.jsonl",
     ),
     start: str | None = typer.Option(None, "--start", help="Trace window start timestamp (ISO-8601 or epoch)"),
     end: str = typer.Option("now", "--end", help="Trace window end timestamp (default: now)"),
-    run_metadata: Path | None = typer.Option(None, "--run-metadata", help="Path to run_metadata.json from run command"),
+    run_metadata: str | None = typer.Option(None, "--run-metadata", help="Path to run_metadata.json from run command"),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -271,7 +271,7 @@ def analyze_traces(
             run_metadata=run_metadata,
             dry_run=dry_run,
         )
-    except ExtractionError as e:
+    except (CommandUsageError, ExtractionError, OSError) as e:
         console.print(f"Error: {e}", style="red", markup=False, emoji=False)
         raise typer.Exit(code=1) from None
 

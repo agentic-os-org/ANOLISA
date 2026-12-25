@@ -738,6 +738,14 @@ bindings.
 Both normal and `--dry-run` invocations reject invalid collection options before
 creating output directories, writing logs, or analyzing existing traces.
 
+`analyze-traces` also validates `--output`, `--trace-root`,
+`--openclaw-profiles-dir`, `--run-metadata`, and recorded
+`openclaw_profile_dirs` entries before setting up logs, collecting sessions,
+or exporting CSVs (including in `--dry-run`): paths must be non-empty and free
+of control characters, directory targets and their existing ancestors cannot be
+non-directories, leading `~` paths require an available home directory, and
+relative `./~/...` paths and literal spaces are preserved.
+
 ### Analyze Options
 
 | Option | Default | Description |

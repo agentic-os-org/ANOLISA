@@ -21,6 +21,8 @@ import importlib
 import logging
 import os
 import re
+import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -83,9 +85,9 @@ class TraceAnalysisCommandResult:
         return self.summary_csv.with_name(MODEL_SUMMARY_FILENAME)
 
 
-def command_output_dir(output_root: Path, command_name: str) -> Path:
+def command_output_dir(output_root: str | Path, command_name: str) -> Path:
     """Return the per-command output directory under an output root."""
-    return output_root.expanduser() / command_name
+    return _resolve_cli_path(output_root, option="--output") / command_name
 
 
 def _read_instance_list(path: Path) -> list[str]:
@@ -340,24 +342,38 @@ def evaluate_patches_command(
 
 def analyze_traces_command(
     *,
-    trace_root: Path | None,
-    output: Path,
+    trace_root: str | Path | None,
+    output: str | Path,
     trim_ratio: float,
-    openclaw_profiles_dir: Path | None,
+    openclaw_profiles_dir: str | Path | None,
     start: str | None,
     end: str,
-    run_metadata: Path | None,
+    run_metadata: str | Path | None,
     dry_run: bool = False,
 ) -> TraceAnalysisCommandResult | dict[str, object]:
     """Collect available traces and export analysis CSV files."""
     # Collection publishes numbered traces that a retry would count again.
     validate_trim_ratio(trim_ratio)
-    expanded_output = output.expanduser()
-    expanded_trace_root = trace_root.expanduser() if trace_root is not None else None
-    expanded_profiles_dir = openclaw_profiles_dir.expanduser() if openclaw_profiles_dir is not None else None
-    expanded_run_metadata = run_metadata.expanduser() if run_metadata is not None else None
-    analyze_output = command_output_dir(expanded_output, ANALYZE_TRACES_OUTPUT_SUBDIR)
-    effective_trace_root = expanded_trace_root or analyze_output / "traces"
+    expanded_output = _resolve_cli_path(output, option="--output")
+    expanded_trace_root = _resolve_cli_path(trace_root, option="--trace-root") if trace_root is not None else None
+    expanded_profiles_dir = (
+        _resolve_cli_path(openclaw_profiles_dir, option="--openclaw-profiles-dir")
+        if openclaw_profiles_dir is not None
+        else None
+    )
+    expanded_run_metadata = (
+        _resolve_cli_path(run_metadata, option="--run-metadata") if run_metadata is not None else None
+    )
+    analyze_output = expanded_output / ANALYZE_TRACES_OUTPUT_SUBDIR
+    effective_trace_root = expanded_trace_root if expanded_trace_root is not None else analyze_output / "traces"
+
+    _validate_directory_target(analyze_output, option="--output")
+    _validate_directory_target(
+        effective_trace_root,
+        option="--trace-root" if expanded_trace_root is not None else "--output",
+    )
+    if expanded_profiles_dir is not None:
+        _validate_directory_target(expanded_profiles_dir, option="--openclaw-profiles-dir")
 
     plan = TraceCollectionPlan.resolve(
         start=start,
@@ -415,18 +431,56 @@ def _has_available_home(raw: str) -> bool:
         return False
 
 
+def _contains_control_chars(raw: str) -> bool:
+    """Return True when *raw* contains any Unicode Cc control character."""
+    return any(unicodedata.category(ch) == "Cc" for ch in raw)
+
+
+def _validate_directory_target(path: Path, *, option: str) -> None:
+    """Reject *path* when it or any existing ancestor is not a directory."""
+    current: Path | None = path
+    while current is not None:
+        try:
+            lstat_info = os.lstat(current)
+        except NotADirectoryError as exc:
+            raise CommandUsageError(f"Invalid {option}: parent of {path} is not a directory") from exc
+        except OSError:
+            parent = current.parent
+            current = None if parent == current else parent
+            continue
+        if stat.S_ISLNK(lstat_info.st_mode):
+            try:
+                target_info = current.stat()
+            except OSError as exc:
+                raise CommandUsageError(f"Invalid {option}: {current} is not an accessible directory") from exc
+            if not stat.S_ISDIR(target_info.st_mode):
+                raise CommandUsageError(f"Invalid {option}: {current} is not a directory")
+            return
+        if not stat.S_ISDIR(lstat_info.st_mode):
+            raise CommandUsageError(f"Invalid {option}: {current} is not a directory")
+        return
+
+
 def _resolve_cli_path(value: str | Path, *, option: str) -> Path:
     """Validate and expand a CLI path without trimming spaces or expanding './~/...'."""
     raw = os.fspath(value)
     if not raw.strip():
         raise CommandUsageError(f"Invalid {option}: path must be non-empty")
-    if "\x00" in raw:
-        raise CommandUsageError(f"Invalid {option}: path must not contain NUL bytes")
+    if _contains_control_chars(raw):
+        raise CommandUsageError(f"Invalid {option}: path must not contain control characters")
     if not raw.startswith("~"):
-        return Path(raw)
+        path = Path(raw)
+        # Path("./~/out") drops "./", leaving a leading "~" that downstream
+        # .expanduser() calls would misinterpret as HOME; anchor it to cwd.
+        if str(path).startswith("~"):
+            return Path.cwd() / path
+        return path
     if not _has_available_home(raw):
         raise CommandUsageError(f"Invalid {option}: cannot expand home directory in {raw!r}")
-    expanded = os.path.expanduser(raw)
+    try:
+        expanded = os.path.expanduser(raw)
+    except RuntimeError as exc:
+        raise CommandUsageError(f"Invalid {option}: cannot expand home directory in {raw!r}") from exc
     if expanded.startswith("~"):
         home_env = os.environ.get("HOME", "")
         seps = ("/", "\\") if os.name == "nt" else ("/",)
@@ -459,8 +513,8 @@ def validate_token_report_inputs(
 
 def build_trace_analysis_preview(
     *,
-    trace_root: Path | None,
-    output: Path,
+    trace_root: str | Path | None,
+    output: str | Path,
     plan: TraceCollectionPlan,
 ) -> dict[str, object]:
     """Build the JSON-serializable dry-run preview of a trace analysis command.
@@ -469,7 +523,9 @@ def build_trace_analysis_preview(
     report paths without collecting traces, setting up logging, or writing files.
     """
     analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
-    effective_trace_root = trace_root.expanduser() if trace_root is not None else analyze_output / "traces"
+    effective_trace_root = (
+        _resolve_cli_path(trace_root, option="--trace-root") if trace_root is not None else analyze_output / "traces"
+    )
     return {
         "trace_root": str(effective_trace_root),
         "planned_report_paths": {

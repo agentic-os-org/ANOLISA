@@ -658,6 +658,11 @@ swe-runner analyze-traces \
 `--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
 正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。
 
+`analyze-traces` 也会在初始化日志、采集会话或导出 CSV 之前（包括 `--dry-run`）校验
+`--output`、`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata` 以及元数据中的
+`openclaw_profile_dirs`：路径必须非空且不含控制字符，目录目标及其已有祖先路径不能是
+非目录，以 `~` 开头的路径要求可用的主目录，且 `./~/...` 相对路径与路径中的字面空格会原样保留。
+
 ### Analyze 参数速查
 
 | 参数 | 默认值 | 说明 |

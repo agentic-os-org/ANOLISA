@@ -14,9 +14,11 @@
 
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -1353,3 +1355,125 @@ def test_token_report_prints_markup_brackets_literally_in_errors(tmp_path: Path)
     )
     assert result.exit_code == 1
     assert "run[bold]1" in result.output
+
+
+def _invoke_analyze_no_side_effects(args: list[str]) -> Any:
+    with (
+        patch("swe_runner.cli_commands.setup_logging", side_effect=AssertionError("unexpected setup_logging")),
+        patch("swe_runner.trace_extraction.plan.TraceCollectionPlan.collect", side_effect=AssertionError("unexpected collect")),
+        patch("swe_runner.cli_commands.write_trace_analysis_csvs", side_effect=AssertionError("unexpected export")),
+    ):
+        return runner.invoke(app, ["analyze-traces", *args])
+
+
+def _write_openclaw_jsonl(root: Path, case_id: str, session_id: str, input_tokens: int, *, issue_prompt: str) -> None:
+    session = root / case_id / "agents" / case_id / "sessions" / f"{session_id}.jsonl"
+    session.parent.mkdir(parents=True)
+    rows = [
+        {"type": "session", "id": session_id, "timestamp": 1000},
+        {"role": "user", "content": issue_prompt, "timestamp": 1000},
+        {"role": "assistant", "model": "demo", "usage": {"input": input_tokens, "output": 3}, "timestamp": 1001},
+    ]
+    session.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("bad_value", ["", "   ", "bad\x00path", "bad\npath", "bad\x7fpath", "bad\u0085path"])
+@pytest.mark.parametrize("flag", ["--output", "--trace-root", "--openclaw-profiles-dir", "--run-metadata"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_blank_or_control_paths_before_side_effects(
+    tmp_path: Path, bad_value: str, flag: str, dry_run: bool
+) -> None:
+    extra = ["--start", "1000"] if flag == "--openclaw-profiles-dir" else []
+    base = ["--output", bad_value] if flag == "--output" else ["--output", str(tmp_path / "out"), *extra, flag, bad_value]
+    res = _invoke_analyze_no_side_effects([*base, *(["--dry-run"] if dry_run else [])])
+    assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_non_directory_targets_and_ancestors_before_logging(tmp_path: Path, dry_run: bool) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    out_file_traces = tmp_path / "out-file-traces"
+    (out_file_traces / "analyze-traces").mkdir(parents=True)
+    (out_file_traces / "analyze-traces" / "traces").write_text("file", encoding="utf-8")
+    cases = [
+        (["--output", str(blocker)], "--output"),
+        (["--output", str(blocker / "nested")], "--output"),
+        (["--output", str(out_file_traces)], "--output"),
+        (["--output", str(tmp_path / "o1"), "--trace-root", str(blocker)], "--trace-root"),
+        (["--output", str(tmp_path / "o2"), "--trace-root", str(blocker / "sub")], "--trace-root"),
+        (["--output", str(tmp_path / "o3"), "--start", "1000", "--openclaw-profiles-dir", str(blocker)], "--openclaw-profiles-dir"),
+    ]
+    for extra, flag in cases:
+        res = _invoke_analyze_no_side_effects([*extra, *(["--dry-run"] if dry_run else [])])
+        assert res.exit_code == 1 and f"Invalid {flag}:" in res.output
+    assert not (out_file_traces / "analyze-traces" / "swe-runner.analyze-traces.log").exists()
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("platform_name", ["posix", "nt"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_tilde_paths_when_home_is_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank_home: str, platform_name: str, dry_run: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "name", platform_name)
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    out = str(tmp_path / "out")
+    for extra, flag in [
+        (["--output", "~/out"], "--output"),
+        (["--output", out, "--trace-root", "~/traces"], "--trace-root"),
+        (["--output", out, "--start", "1000", "--openclaw-profiles-dir", "~/profiles"], "--openclaw-profiles-dir"),
+        (["--output", out, "--run-metadata", "~/run_metadata.json"], "--run-metadata"),
+    ]:
+        res = _invoke_analyze_no_side_effects([*extra, *(["--dry-run"] if dry_run else [])])
+        assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and "cannot expand home directory" in res.output
+
+
+def test_analyze_traces_preserves_dot_slash_tilde_spaces_and_validates_collection_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swe_runner.trace_extraction import ExtractionError
+    from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    _write_openclaw_jsonl(tmp_path / "~" / "profiles", "case-1", "s1", 11, issue_prompt="Issue ID: repo__case-1")
+    args = ["analyze-traces", "--start", "900", "--end", "1100", "--openclaw-profiles-dir", "./~/profiles", "--trace-root", "./~/traces", "--output", "./~/out"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert (tmp_path / "~" / "out" / "analyze-traces" / "trace_summary.csv").is_file()
+    assert not (home / "out").exists() and not (home / "traces").exists()
+
+    meta = tmp_path / "run_metadata.json"
+    meta.write_text(json.dumps({"started_at_ns": 1, "ended_at_ns": 2, "instance_ids": ["case-1"], "session_ids": {"case-1": "s1"}, "openclaw_profile_dirs": {"case-1": "./~/profiles/case-1"}}), encoding="utf-8")
+    assert runner.invoke(app, ["analyze-traces", "--run-metadata", str(meta), "--output", str(tmp_path / "ok-out")]).exit_code == 0
+    assert ",11," in (tmp_path / "ok-out" / "analyze-traces" / "trace_details" / "case-1.csv").read_text(encoding="utf-8")
+
+    spaced = json.loads(runner.invoke(app, ["analyze-traces", "--dry-run", "--output", " spaced out ", "--trace-root", " spaced traces "]).output)
+    assert spaced["trace_root"] == str(Path(" spaced traces "))
+    assert spaced["planned_report_paths"]["summary_csv"] == str(Path(" spaced out ") / "analyze-traces" / "trace_summary.csv")
+
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setenv("USERPROFILE", "")
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    preview = json.loads(runner.invoke(app, [*args, "--dry-run"]).output)
+    assert preview["trace_root"] == str(tmp_path / "~" / "traces")
+    assert preview["collection_plan"]["profiles_root"] == str(tmp_path / "~" / "profiles")
+
+    for bad_dir in ("~/profiles/case-1", "", "   ", "bad\u0085dir"):
+        meta.write_text(json.dumps({"started_at_ns": 1, "ended_at_ns": 2, "instance_ids": ["case-1"], "session_ids": {"case-1": "s1"}, "openclaw_profile_dirs": {"case-1": bad_dir}}), encoding="utf-8")
+        for extra in ([], ["--dry-run"]):
+            bad_res = _invoke_analyze_no_side_effects(["--run-metadata", str(meta), "--output", str(tmp_path / "bad-out"), *extra])
+            assert bad_res.exit_code == 1 and "openclaw_profile_dirs" in bad_res.output
+    assert not (tmp_path / "bad-out").exists()
+
+    for root_arg, dirs_arg in [("", None), ("bad\u0085root", None), ("~/missing-home", None), (None, [""]), (None, ["~/missing-home"])]:
+        with pytest.raises(ExtractionError):
+            iter_openclaw_jsonl_traces(profiles_root=root_arg, profile_dirs=dirs_arg, start_ns=0, end_ns=10)
+    direct = iter_openclaw_jsonl_traces(profiles_root="./~/profiles", start_ns=0, end_ns=10**20, session_ids={"s1"})
+    assert len(direct) == 1 and direct[0]["session_id"] == "s1"
