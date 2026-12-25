@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import inspect
 import json
@@ -429,11 +430,14 @@ def run_evaluation(
 
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
-    dataset_name = resolve_dataset_source(subset, anchor_local=True)
+    source = resolve_dataset_source(subset, anchor_local=True)
+    # SWE-bench passes Parquet paths to Datasets as glob patterns and records
+    # that argument in run.json. Hash the literal file, not the pattern.
+    dataset_name = glob.escape(source) if source.endswith(".parquet") else source
 
     _verify_run_dataset(output_dir, run_id, dataset_name, split)
     _verify_completed_patches(output_dir, run_id, predictions)
-    _check_local_dataset(output_dir, run_id, dataset_name)
+    _check_local_dataset(output_dir, run_id, source)
 
     from swebench import run_evaluation as swebench_run_evaluation
 

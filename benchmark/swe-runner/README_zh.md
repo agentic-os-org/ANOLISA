@@ -461,6 +461,15 @@ SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变�
 也要换用新的 `--run-id`。评测过程中请勿修改文件。此检查不适用于 Hub 数据集、
 目录或未记录摘要的旧运行。
 
+使用单个 Parquet 文件进行评测需要 SWE-bench 5.0.0 或更高版本。
+使用 SWE-bench 4.x 时，请为 `evaluate` 提供本地 JSON 数组或 JSONL 文件。
+`swe-runner run` 读取 Parquet 文件不受此版本要求限制。
+
+请用引号包住单个 Parquet 文件的路径，例如 `--subset './cases[1].parquet'`，
+避免 Shell 展开通配符。评测工具会选择指定的文件，并在向 SWE-bench 传递
+路径时转义模式字符。如果旧运行的路径中含有 `[`、`?` 或 `*`，请换用新的
+`--run-id`，避免复用其他文件的评测结果。
+
 已保存的 `report.json` 若含重复字段，无法确认唯一判分结果。请更换运行 ID 重新评分。
 
 复用 `--run-id` 时，已完成实例的补丁必须保持不变。SWE-bench 会跳过已有

@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
@@ -106,6 +109,61 @@ def test_resume_compares_the_dataset_passed_to_the_harness(
     assert result.exit_code == 0, result.exception
     assert backend.call_args.kwargs["dataset_name"] == dataset
     assert backend.call_args.kwargs["split"] == "dev"
+
+
+@pytest.mark.parametrize(
+    ("selected", "other"),
+    [("cases[1].parquet", "cases1.parquet"), ("set[1]/tasks.parquet", "set1/tasks.parquet")],
+)
+def test_evaluate_reads_the_parquet_file_it_fingerprints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, other: str
+) -> None:
+    pytest.importorskip("swebench", minversion="5.0.0", reason="Single-file Parquet evaluation requires SWE-bench 5")
+    from swebench.harness.utils import load_swebench_dataset
+
+    monkeypatch.chdir(tmp_path)
+    source = _predictions(tmp_path)
+    dataset = tmp_path / selected
+    for path, patch_text in [(dataset, "requested"), (tmp_path / other, "sibling")]:
+        path.parent.mkdir(exist_ok=True)
+        pq.write_table(pa.Table.from_pylist([{"instance_id": "case-1", "test_patch": patch_text}]), path)
+
+    run = tmp_path / "evaluate/logs/run_evaluation/manual"
+    loaded = []
+
+    def read_dataset(*, dataset_name: str, split: str, instance_ids: list[str], **kwargs: object) -> None:
+        loaded.extend(load_swebench_dataset(dataset_name, split, instance_ids))
+        (run / "run.json").write_text(json.dumps({"dataset": dataset_name, "split": split}), encoding="utf-8")
+
+    monkeypatch.setattr("swebench.run_evaluation", read_dataset)
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", selected, "--run-id", "manual"]
+    for _ in range(2):
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, result.exception
+    assert loaded == [{"instance_id": "case-1", "test_patch": "requested"}] * 2
+    assert (run / "local-dataset.sha256").read_text() == hashlib.sha256(dataset.read_bytes()).hexdigest()
+
+    dataset.write_bytes(b"changed")
+    changed = CliRunner().invoke(app, args)
+    assert changed.exit_code == 1 and "--run-id" in changed.output
+    assert len(loaded) == 2
+
+
+def test_reject_ambiguous_prior_parquet_run(tmp_path: Path) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / "cases[1].parquet"
+    dataset.touch()
+    run = tmp_path / "evaluate/logs/run_evaluation/manual"
+    run.mkdir(parents=True)
+    metadata = json.dumps({"dataset": str(dataset.resolve()), "split": "test"})
+    (run / "run.json").write_text(metadata, encoding="utf-8")
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1 and "--run-id" in result.output
+    backend.assert_not_called()
+    assert (run / "run.json").read_text(encoding="utf-8") == metadata
+    assert not (tmp_path / "evaluate/predictions.normalized.json").exists()
 
 
 @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
