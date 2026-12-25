@@ -1888,6 +1888,28 @@ def test_legacy_resume_tolerates_summary_permission_error(
     assert pending == {"T001": [2], "T002": [1, 2]}
 
 
+def test_legacy_resume_tolerates_summary_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = [{"task_id": "T001", "trials": [_trial_entry("T001", 1)["trial"]]}]
+    (tmp_path / "batch_results.json").write_text(json.dumps(results), encoding="utf-8")
+    summary = tmp_path / "batch_summary.json"
+    summary.write_text(json.dumps({"trials_per_task": 5}), encoding="utf-8")
+
+    original_load = batch_resume.json.load
+
+    def guarded_load(handle: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(handle, "name", "") == str(summary):
+            raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+        return original_load(handle, *args, **kwargs)
+
+    monkeypatch.setattr(batch_resume.json, "load", guarded_load)
+
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001", "T002"], trials=2)
+    assert [(e["task_id"], e["trial"]["trial"]) for e in retained] == [("T001", 1)]
+    assert pending == {"T001": [2], "T002": [1, 2]}
+
+
 def test_checkpoint_resume_ignores_damaged_summary(tmp_path: Path) -> None:
     batch_resume.write_batch_checkpoint(
         tmp_path,

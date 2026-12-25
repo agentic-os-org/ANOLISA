@@ -187,7 +187,7 @@ def _read_optional_json(path: Path) -> Any:
         if not path.is_file():
             return None
         return _read_json_file(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
