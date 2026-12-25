@@ -27,6 +27,7 @@ from typing import Any
 
 from swe_runner.common.commands import run_command
 from swe_runner.common.models import validate_docker_pull_registry
+from swe_runner.common.path_validation import resolve_replaceable_directory_path
 from swe_runner.run.workspace.docker_refs import (
     build_pull_image_name,
     default_work_dir,
@@ -200,13 +201,17 @@ def prepare_workspace_from_image(
     image_name: str,
     *,
     instance_id: str,
-    work_dir: Path | None = None,
+    work_dir: Path | str | None = None,
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     pull_registry: str | None = None,
     reset_workspace: Callable[[], None] | None = None,
 ) -> Path:
     """Copy `/testbed` from a SWE-bench image into a host work directory."""
-    target_dir = work_dir or _default_work_dir(instance_id)
+    target_dir = (
+        resolve_replaceable_directory_path(work_dir, label="work_dir")
+        if work_dir is not None
+        else _default_work_dir(instance_id)
+    )
     container_name = f"swe-prep-{_safe_docker_name(instance_id)}"
 
     canonical_image = image_name.strip()
@@ -267,14 +272,18 @@ class DockerManager:
         image_name: str,
         *,
         instance_id: str = "unknown",
-        work_dir: Path | None = None,
+        work_dir: Path | str | None = None,
         container_timeout: str = "2h",
         pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
         pull_registry: str | None = None,
     ) -> None:
         self.image_name = image_name
         self.instance_id = instance_id
-        self.work_dir = work_dir or _default_work_dir(instance_id)
+        self.work_dir = (
+            resolve_replaceable_directory_path(work_dir, label="work_dir")
+            if work_dir is not None
+            else _default_work_dir(instance_id)
+        )
         self.container_timeout = container_timeout
         self.pull_timeout = pull_timeout
         self.pull_registry = pull_registry
@@ -303,6 +312,7 @@ class DockerManager:
 
     def start(self) -> Path:
         """Pull image, start container, copy /testbed to work_dir, return work_dir."""
+        self.work_dir = resolve_replaceable_directory_path(self.work_dir, label="work_dir")
         canonical_image = self.image_name.strip()
         logger.info(
             "DOCKER_START instance=%s image=%s pull_registry=%s container=%s work_dir=%s pull_timeout=%ss container_timeout=%s",

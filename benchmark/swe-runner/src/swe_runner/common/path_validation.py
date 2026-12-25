@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared filesystem path validation for evaluation and run I/O APIs."""
+"""Shared filesystem path validation for runner APIs."""
 
 from __future__ import annotations
 
@@ -31,6 +31,23 @@ def has_control_chars(value: str) -> bool:
 
 def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
     return path.is_dir() if stat.S_ISLNK(st.st_mode) else stat.S_ISDIR(st.st_mode)
+
+
+def _path_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _check_existing_ancestors(target: Path, *, raw: str, label: str) -> None:
+    for ancestor in target.parents:
+        try:
+            anc_st = os.lstat(ancestor)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError as exc:
+            raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+        if not _is_dir_entry(ancestor, anc_st):
+            raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from None
+        break
 
 
 def resolve_io_path(value: Path | str, *, label: str) -> Path:
@@ -57,21 +74,12 @@ def resolve_io_path(value: Path | str, *, label: str) -> Path:
 def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> Path:
     target = resolve_io_path(value, label=label)
     raw = os.fspath(value)
-    if not expect_dir and raw.endswith(tuple(sep for sep in (os.sep, os.altsep) if sep)):
+    if not expect_dir and raw.endswith(_path_separators()):
         raise ValueError(f"{label} must be a file path, not a directory path: {raw!r}")
     try:
         st = os.lstat(target)
     except FileNotFoundError:
-        for ancestor in target.parents:
-            try:
-                anc_st = os.lstat(ancestor)
-            except FileNotFoundError:
-                continue
-            except NotADirectoryError as exc:
-                raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
-            if not _is_dir_entry(ancestor, anc_st):
-                raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from None
-            break
+        _check_existing_ancestors(target, raw=raw, label=label)
         return target
     except NotADirectoryError as exc:
         raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
@@ -85,6 +93,24 @@ def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> 
 def resolve_directory_path(value: Path | str, *, label: str) -> Path:
     """Validate *value* as a directory path before creating or reading files."""
     return _resolve_target_path(value, label=label, expect_dir=True)
+
+
+def resolve_replaceable_directory_path(value: Path | str, *, label: str) -> Path:
+    """Validate *value* as a directory path whose target entry itself may be replaced."""
+    target = resolve_io_path(value, label=label)
+    raw = os.fspath(value)
+    if target == target.parent:
+        raise ValueError(f"{label} must not be a root or current directory: {raw!r}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        _check_existing_ancestors(target, raw=raw, label=label)
+        return target
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    if raw.endswith(_path_separators()) and not _is_dir_entry(target, st):
+        raise ValueError(f"{label} must be a directory: {raw!r}")
+    return target
 
 
 def resolve_file_path(value: Path | str, *, label: str) -> Path:
