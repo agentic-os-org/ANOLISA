@@ -16,7 +16,7 @@ BOLD='\033[1m'
 # Configuration
 REPO_URL_SSH="git@gitcode.com:GitHub_Trending/he/hermes-agent.git"
 REPO_URL_HTTPS="https://gitcode.com/GitHub_Trending/he/hermes-agent.git"
-export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_HOME="${HERMES_HOME:-}"
 INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 PYTHON_VERSION="3.11"
 NODE_VERSION="22"
@@ -109,6 +109,22 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+validate_home_dir() {
+    if [ -z "${HOME:-}" ]; then
+        printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+    fi
+    case "$HOME" in
+        /*) ;;
+        *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+    esac
+    if [ ! -d "$HOME" ]; then
+        printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+    fi
+}
+
+validate_home_dir
+export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 
 # Default the checkout under the selected HERMES_HOME unless overridden via
 # --dir or HERMES_INSTALL_DIR, and keep HERMES_HOME exported for child tools.

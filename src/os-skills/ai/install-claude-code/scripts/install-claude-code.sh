@@ -95,6 +95,19 @@ parse_args() {
 # --- Helpers ---
 command_exists() { command -v "$1" &>/dev/null; }
 
+validate_home_dir() {
+  if [ -z "${HOME:-}" ]; then
+    printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+  fi
+  case "$HOME" in
+    /*) ;;
+    *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+  esac
+  if [ ! -d "$HOME" ]; then
+    printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+  fi
+}
+
 node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
@@ -1132,6 +1145,7 @@ install_tokenless_plugin() {
 # =============================================================================
 main() {
   parse_args "$@"
+  validate_home_dir
 
   echo ""
   echo "============================================"
