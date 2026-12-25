@@ -72,6 +72,7 @@ if __package__:
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .session_order import (
         FAILED_STOP_REASONS,
+        INTERRUPTED_STOP_REASONS,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -85,6 +86,7 @@ else:  # Also support running session_trace_converter.py directly.
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from session_order import (
         FAILED_STOP_REASONS,
+        INTERRUPTED_STOP_REASONS,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -1122,6 +1124,9 @@ def convert_session_to_trace(
 
             # A blank stop cannot complete an earlier failed or pending turn.
             reason = msg.get("stopReason")
+            if reason in INTERRUPTED_STOP_REASONS:
+                # Keep failed generations for inspection, including usage.
+                body_events[-1]["openclaw_stop_reason"] = reason
             meaningful = (
                 reason in FAILED_STOP_REASONS
                 or reason == "toolUse"

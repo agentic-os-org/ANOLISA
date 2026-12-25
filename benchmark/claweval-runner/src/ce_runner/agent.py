@@ -794,6 +794,11 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
         for instant, msg in session_order.dialogue_messages(session_file):
             if instant is None:
                 timed = False
+            if (
+                session_order.failed_stop_reason(msg)
+                in session_order.INTERRUPTED_STOP_REASONS
+            ):
+                continue
             text = session_order.message_text(msg)
             if text and (msg["role"] == "user" or text.strip()):
                 messages.append((instant, {"role": msg["role"], "text": text}))
