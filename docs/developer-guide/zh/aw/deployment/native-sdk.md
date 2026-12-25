@@ -254,7 +254,8 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    空闲时可用 `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` 断开。
    应用退出后删除 `setup` 列出的启动文件。
 
-   使用 Worker 的 Node.js Profile 可在异步调用返回后继续清理。预加载入口保留应用退出状态。
+   在 Node.js 中，自动释放 Scope 失败时，SDK 保留同步或异步调用的结果、异常或取消原因。
+   Worker 可在异步调用返回后继续清理。预加载入口保留应用退出状态。
    如需在退出前确认清理完成，从 `@anolisa/aw-sdk/profile-preload` 导入
    `preloadedProfileSource`，执行 `await preloadedProfileSource.teardown()`。
    单独处理 `source_cleanup_unconfirmed`，保留原调用结果。
@@ -576,9 +577,14 @@ asyncio.run(main())
   再恢复插桩方法并释放 Task。Python 会取消阻塞中的原生读取；Node 请将 `session.signal` 传给阻塞读取
   （需合并调用方取消时用 `AbortSignal.any` 合并后同时传给读取与 `extractSignal`；直接作为参数传入的
   `AbortSignal` 按引用保留）。若超过关闭超时（默认取会话超时，可用 `{ timeoutMs }`／`timeout_ms` 覆盖），
-  关闭报 `source_close_pending` 并保持插桩与 Task；解除阻塞后可再次等待关闭（Source 持有 Instance 时重试
+  显式关闭报 `source_close_pending` 并保持插桩与 Task；解除阻塞后可再次等待关闭（Source 持有 Instance 时重试
   `source.close()`，期间发生的原生清理失败会在重试时抛出）。`source.close()` 开始后，现有会话并发关闭，
   新会话报 `source_closed`。
+- **自动关闭**。在 Python 中用 `async with` 管理 Source 或会话，在 TypeScript 中用
+  `source.withSession()` 管理会话。清理失败时，SDK 保留原返回值、异常或取消。
+  读取 `source.last_cleanup_code` 或 `source.lastCleanupCode` 查看最近一次自动关闭失败的
+  AW 错误码或 `source_cleanup_unconfirmed`。后续成功不会清除此记录。
+  保留会话对象，调用 `await session.close()` 核实该会话的清理结果。方法恢复失败时，停用受影响的对象。
 - **单会话插桩**：同一对象实例的同一方法同一时刻仅允许一个活动 `SourceSession` 插桩
   （重复报 `source_already_instrumented`）。并发会话请按请求创建对象实例或直接包装函数。
 

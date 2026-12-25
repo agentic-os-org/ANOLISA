@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
@@ -147,6 +147,33 @@ test(
     assert.equal(releases, 3);
   },
 );
+
+for (const outcome of ["return", "throw", "abort"]) {
+  test(`failed cooperative release preserves a synchronous ${outcome}`, { timeout: 5000 }, async (t) => {
+    const { root, entry } = appFixture(t, { "main.cjs": "exports.sync = fn => fn();" });
+    const service = await policyFixture(t, root);
+    const source = await ProfileSource.probe(profile([target("sync")]), { resolveFrom: entry });
+    await source.install().verify();
+    await source.activate({ endpoint: service.endpoint, target: "fixture", cooperative: true, timeoutMs: 300 });
+    const { sync } = createRequire(entry)("profile-fixture");
+    const controller = new AbortController();
+    const failure = new Error("native");
+    let calls = 0;
+    const invoke = () => sync(() => {
+      calls++;
+      unlinkSync(service.endpoint);
+      if (outcome === "throw") throw failure;
+      if (outcome === "abort") controller.abort(failure);
+      return 42;
+    }, { signal: controller.signal });
+    if (outcome === "return") assert.equal(invoke(), 42);
+    else assert.throws(invoke, (error) => error === failure);
+    if (outcome === "abort") assert.equal(failure.toolExecuted, true);
+    assert.equal(calls, 1);
+    assert.equal(source._hasCleanupFailure, true);
+    await assert.rejects(source.teardown(), { code: "source_cleanup_unconfirmed" });
+  });
+}
 
 for (const mode of ["natural exit", "explicit exit", "closed stderr"]) {
   test(

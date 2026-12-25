@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
+from aw_sdk._cleanup import close_source_context
 from aw_sdk._execution_context import ExecutionContext, current_execution_context
 from aw_sdk._source_helpers import (
     ActiveStream,
@@ -486,11 +487,14 @@ class SourceSession:
         self._instrumentations.append(handle)
         return handle
 
+    def _stop_admission(self) -> None:
+        self.closed = True
+
     async def close(self, *, timeout_ms: int | None = None) -> None:
         """Drain admitted work, restore patches and release the Task."""
         budget_ms = self.admission.timeout_ms if timeout_ms is None else timeout_ms
         _check_attach_timeout(budget_ms)
-        self.closed = True
+        self._stop_admission()
         if self._closing is None:
             self._closing = asyncio.create_task(self._drain())
         done, _ = await asyncio.wait({self._closing}, timeout=budget_ms / 1000)
@@ -534,12 +538,12 @@ class SourceSession:
                 await self.prepare()
             except BaseException:
                 # Python skips __aexit__ when entry fails or is cancelled.
-                await self.close()
+                await close_source_context(self._source, self)
                 raise
         return self
 
     async def __aexit__(self, *_: Any) -> None:
-        await self.close()
+        await close_source_context(self._source, self)
 
 
 class LanguageSource:
@@ -554,6 +558,7 @@ class LanguageSource:
         self._sessions: set[SourceSession] = set()
         self._closed = False
         self._drain_error: BaseException | None = None
+        self.last_cleanup_code: str | None = None
 
     @classmethod
     def create(
@@ -636,17 +641,20 @@ class LanguageSource:
             environment=environment,
         )
 
+    def _stop_admission(self) -> None:
+        self._closed = True
+        for session in self._sessions:
+            session._stop_admission()
+
     async def close(
         self, *, close_instance: bool | None = None, timeout_ms: int | None = None
     ) -> None:
         """Close active sessions and optionally close the underlying Instance."""
         if timeout_ms is not None:
             _check_attach_timeout(timeout_ms)
-        self._closed = True
+        self._stop_admission()
         errors: list[BaseException] = []
         active = list(self._sessions)
-        for session in active:
-            session.closed = True
         if active:
             results = await asyncio.gather(
                 *(session.close(timeout_ms=timeout_ms) for session in active),
@@ -679,4 +687,4 @@ class LanguageSource:
         return self
 
     async def __aexit__(self, *_: Any) -> None:
-        await self.close()
+        await close_source_context(self, self)
