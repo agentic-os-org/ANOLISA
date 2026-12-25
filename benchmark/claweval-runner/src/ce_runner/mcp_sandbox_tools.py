@@ -85,12 +85,23 @@ _HTTP_TIMEOUT_GRACE_S = 30.0
 _MAX_ERROR_BODY_CHARS = 300
 
 
+def _finite_number(value: object) -> float | None:
+    """Return value as a finite float, rejecting booleans and NaN/inf."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(number):
+            return number
+    return None
+
+
 def _positive_finite_number(value: object) -> float | None:
     """Return value as a positive finite float, rejecting booleans and NaN/inf."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        number = float(value)
-        if math.isfinite(number) and number > 0:
-            return number
+    number = _finite_number(value)
+    if number is not None and number > 0:
+        return number
     return None
 
 
@@ -168,6 +179,18 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                                 f"(HTTP {resp.status_code}): {snippet}"
                             )
                         }
+                    )
+                if resp.status_code >= 400:
+                    if isinstance(body, dict) and body.get("error"):
+                        return json.dumps(body, ensure_ascii=False, indent=2)
+                    return json.dumps(
+                        {
+                            "error": f"Container returned HTTP {resp.status_code}",
+                            "status_code": resp.status_code,
+                            "detail": body,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
                     )
                 return json.dumps(body, ensure_ascii=False, indent=2)
         except _TRANSIENT_ERRORS as e:
@@ -260,12 +283,20 @@ def _align_max_frames(max_frames: int, fps: float, start_time: float,
     frames than ``max_frames`` to be covered at ``fps``. Auto-expansion is
     capped at ``_MAX_SAFE_FRAMES`` without shrinking an explicit caller limit.
     """
-    if end_time is None or fps <= 0:
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int):
         return max_frames
-    span = end_time - start_time
-    if span <= 0:
+    fps_val = _positive_finite_number(fps)
+    start_val = _finite_number(start_time)
+    end_val = _finite_number(end_time) if end_time is not None else None
+    if fps_val is None or start_val is None or end_val is None:
         return max_frames
-    needed = math.ceil(span * fps)
+    span = end_val - start_val
+    if not math.isfinite(span) or span <= 0:
+        return max_frames
+    raw_needed = span * fps_val
+    if not math.isfinite(raw_needed):
+        return max(max_frames, _MAX_SAFE_FRAMES)
+    needed = math.ceil(raw_needed)
     if needed <= max_frames:
         return max_frames
     return min(needed, max(max_frames, _MAX_SAFE_FRAMES))
@@ -280,7 +311,10 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
     hitting ``max_frames``. Returns ``None`` when no truncation is detected or the
     response can't be inspected.
     """
-    if requested_end_time is None:
+    end_val = _finite_number(requested_end_time) if requested_end_time is not None else None
+    if end_val is None:
+        return None
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int):
         return None
     try:
         data = json.loads(raw)
@@ -309,14 +343,15 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
 
     first_ts = min(timestamps)
     last_ts = max(timestamps)
-    tol = (1.0 / fps) if fps > 0 else 1.5
-    if last_ts >= requested_end_time - tol:
+    fps_val = _positive_finite_number(fps)
+    tol = (1.0 / fps_val) if fps_val is not None else 1.5
+    if last_ts >= end_val - tol:
         return None
 
     return (
         f"WARNING: max_frames ({max_frames}) limit reached. "
         f"Actual coverage {first_ts}-{last_ts}s, but you requested up to "
-        f"{requested_end_time}s. Increase max_frames or narrow the time window "
+        f"{end_val}s. Increase max_frames or narrow the time window "
         f"to cover the full range."
     )
 
