@@ -647,8 +647,23 @@ def _matches_request(args: dict, request: Any, mcporter: bool) -> bool:
     return True
 
 
+def _dispatch_tool_name(name: str, task_id: str) -> str:
+    """Strip the complete task server key before interpreting the delimiter."""
+    # A readable key may contain '__' or end in '_'. Older sessions also
+    # used the full task ID for long keys. Hashed keys contain no underscores.
+    if task_id:
+        for prefix in (f"ce-mock-{task_id}__", f"ce-sb-{task_id}__"):
+            if name.startswith(prefix):
+                return name[len(prefix) :]
+    return name.split("__", 1)[-1]
+
+
 def _branch_calls(
-    records: list[dict], active: list[dict], tools: set[str], urls: dict
+    records: list[dict],
+    active: list[dict],
+    tools: set[str],
+    urls: dict,
+    task_id: str,
 ) -> dict:
     """Index the original call entries, including ancestors of shortened results."""
     active_ids = {event.get("id") for event in active}
@@ -676,7 +691,7 @@ def _branch_calls(
                     continue
                 name, args, _ = parsed
             else:
-                name = name.split("__", 1)[-1]
+                name = _dispatch_tool_name(name, task_id)
             if name in tools and isinstance(urls.get(name), str):
                 path = urlsplit(urls[name])[:3]
                 calls[path].append((event.get("id") in active_ids, args, mcporter))
@@ -917,7 +932,9 @@ def convert_session_to_trace(
 
     branch_calls = {}
     if len(records) != len(session_events) and _required_audit_services(task):
-        branch_calls = _branch_calls(records, session_events, task_tools, endpoint_urls)
+        branch_calls = _branch_calls(
+            records, session_events, task_tools, endpoint_urls, server_task_id
+        )
     del records
 
     # --- mcporter extraction helper ---
@@ -971,11 +988,7 @@ def convert_session_to_trace(
 
     def _make_tool_dispatch(tool_id: str, tc_info: dict):
         """Build a tool_dispatch event from tool_call_map entry."""
-        raw_name = tc_info["name"]
-        if "__" in raw_name:
-            tool_name = raw_name.split("__", 1)[1]
-        else:
-            tool_name = raw_name
+        tool_name = _dispatch_tool_name(tc_info["name"], server_task_id)
 
         endpoint_url = endpoint_urls.get(tool_name, "") if tool_name in task_tools else ""
 
