@@ -136,8 +136,13 @@ def release_dir_lock(fd) -> None:
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 _JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
@@ -223,7 +228,7 @@ def _restore_or_cleanup_failed_venv(
             if _is_link_or_junction(venv_dir) or venv_dir.exists():
                 _remove_venv_entry(venv_dir)
         except OSError:
-            return
+            pass
     if backup_dir is not None:
         try:
             if not _is_link_or_junction(backup_dir) and backup_dir.exists():

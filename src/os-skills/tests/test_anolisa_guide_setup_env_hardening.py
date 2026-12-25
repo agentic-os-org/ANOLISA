@@ -424,6 +424,69 @@ class TestSetupEnvHardening(unittest.TestCase):
         self.assertTrue(mod._probe_unsafe_venv_subdirs(lib_junc_venv))
         (lib_junc_venv / "lib").unlink()
 
+    def test_restore_restores_backup_after_partial_venv_cleanup_raises(self) -> None:
+        mod = _load_setup_env()
+        _make_fake_venv(self.venv_dir, "backup-venv")
+        backup_dir = mod._stage_existing_venv_backup(self.venv_dir)
+        self.assertIsNotNone(backup_dir)
+        self.venv_dir.mkdir(parents=True)
+
+        def remove_then_fail(path: Path) -> None:
+            path.rmdir()
+            raise PermissionError(13, "denied", str(path))
+
+        with mock.patch.object(mod, "_remove_venv_entry", side_effect=remove_then_fail):
+            mod._restore_or_cleanup_failed_venv(
+                self.venv_dir, backup_dir, clean_partial=True
+            )
+
+        self.assertFalse(backup_dir.exists())
+        self.assertEqual(
+            (self.venv_dir / "sentinel.txt").read_text(encoding="utf-8"),
+            "backup-venv",
+        )
+
+    def test_restore_keeps_backup_when_partial_venv_cannot_be_cleared(self) -> None:
+        mod = _load_setup_env()
+        _make_fake_venv(self.venv_dir, "backup-venv")
+        backup_dir = mod._stage_existing_venv_backup(self.venv_dir)
+        self.assertIsNotNone(backup_dir)
+        self.venv_dir.mkdir(parents=True)
+        (self.venv_dir / "partial.txt").write_text("partial", encoding="utf-8")
+
+        with mock.patch.object(
+            mod, "_remove_venv_entry", side_effect=PermissionError(13, "denied")
+        ):
+            mod._restore_or_cleanup_failed_venv(
+                self.venv_dir, backup_dir, clean_partial=True
+            )
+
+        self.assertTrue(backup_dir.exists())
+        self.assertEqual(
+            (backup_dir / "sentinel.txt").read_text(encoding="utf-8"),
+            "backup-venv",
+        )
+
+    def test_release_dir_lock_ignores_flock_and_close_oserror(self) -> None:
+        mod = _load_setup_env()
+        closed: list[int] = []
+        fake_fcntl = SimpleNamespace(
+            LOCK_UN=8,
+            flock=mock.Mock(side_effect=OSError("unlock failed")),
+        )
+        with (
+            mock.patch.object(mod, "fcntl", fake_fcntl),
+            mock.patch.object(mod.os, "close", side_effect=closed.append),
+        ):
+            mod.release_dir_lock(41)
+        self.assertEqual(closed, [41])
+
+        with (
+            mock.patch.object(mod, "fcntl", fake_fcntl),
+            mock.patch.object(mod.os, "close", side_effect=OSError("bad fd")),
+        ):
+            mod.release_dir_lock(42)
+
 
 if __name__ == "__main__":
     unittest.main()
