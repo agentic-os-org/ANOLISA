@@ -463,7 +463,7 @@ Shows which Agent processes are running and which rules exist.
 ```
 FLAGS:
         --list-known    List all known agents and show currently matched PIDs
-        --json          Output discovery results as a JSON array (includes matched numeric `pids`)
+        --json          Output as JSON
     -v, --verbose       Show detailed output including executable path
 
 OPTIONS:
