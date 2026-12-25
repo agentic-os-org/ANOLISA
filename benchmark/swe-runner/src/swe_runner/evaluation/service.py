@@ -518,6 +518,14 @@ def run_evaluation(
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
     source = resolve_dataset_source(subset, anchor_local=True)
+    # The harness also passes <directory>/<split>.parquet to a glob reader.
+    # Escaping the directory itself would break its literal existence check.
+    # Pin just these ambiguous splits to the single-file path below.
+    directory = Path(source)
+    if directory.is_absolute() and directory.is_dir():
+        parquet = directory / f"{split}.parquet"
+        if glob.escape(str(parquet)) != str(parquet) and parquet.is_file():
+            source = str(parquet)
     # SWE-bench 4 writes in the working directory, 5 in report_dir. Both use this name.
     model = next(iter(predictions.values()))["model_name_or_path"]
     report = output_dir / f"{model.replace('/', '__')}.{run_id}.json"
