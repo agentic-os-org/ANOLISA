@@ -260,7 +260,7 @@ top -n 1
 ./scripts/verify-env.sh
 ```
 
-When testing kernel modules with `./scripts/test-module.sh <module_name>`, Step 6 (`tail -n 10`) and Step 10 (`tail -n 5`) filter `dmesg` by bounded module token (including its underscore-normalized kernel name) before truncation so unrelated kernel log bursts do not hide module logs or match similarly named modules. Step 5 resolves `DEVICE_NAME`/`PROC_NAME` from the example Makefile or C source, so `char_device` checks `/dev/chardev` and `proc_module` checks `/proc/hello_proc`; when an example declares an entry that is missing, the script exits 1 instead of reporting "No device or proc entry".
+When testing kernel modules with `./scripts/test-module.sh <module_name>`, Step 6 (`tail -n 10`) and Step 10 (`tail -n 5`) filter `dmesg` by bounded module token (including its underscore-normalized kernel name) before truncation so unrelated kernel log bursts do not hide module logs or match similarly named modules. Step 5 resolves `DEVICE_NAME`/`PROC_NAME` from the example Makefile or C source, so `char_device` checks `/dev/chardev` and `proc_module` checks `/proc/hello_proc`; when an example declares an entry that is missing, the script exits 1 instead of reporting "No device or proc entry". The `Invalid module name` and `Module file not found` diagnostics print the rejected name and path literally, so backslash sequences such as `\c`, `\n` or `\033[31m` in an argument or directory name are not interpreted as terminal escapes.
 
 ## Quick Recovery
 

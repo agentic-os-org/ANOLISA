@@ -16,7 +16,7 @@ NC='\033[0m'
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
 if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
-    echo -e "${RED}✗ Invalid module name: $MODULE_NAME${NC}" >&2
+    printf '%b✗ Invalid module name: %s%b\n' "$RED" "$MODULE_NAME" "$NC" >&2
     exit 1
 fi
 # Kbuild normalizes dashes in loaded names, but the .ko filename keeps them.
@@ -110,7 +110,7 @@ echo ""
 
 # Check if module file exists
 if [ ! -f "$MODULE_FILE" ]; then
-    echo -e "${RED}✗ Module file not found: $MODULE_FILE${NC}"
+    printf '%b✗ Module file not found: %s%b\n' "$RED" "$MODULE_FILE" "$NC"
     echo "Please compile the module first: make"
     exit 1
 fi
