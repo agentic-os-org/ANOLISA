@@ -36,7 +36,17 @@ import tempfile
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
-from credential_validation import CredentialError, clean_credential
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from config_paths import (  # noqa: E402
+    expand_config_path as _expand_config_path,
+    validate_dir_target as _validate_dir_target,
+    validate_file_target as _validate_file_target,
+)
+from credential_validation import CredentialError, clean_credential  # noqa: E402
 
 try:
     import yaml
@@ -150,68 +160,38 @@ def _clean_credential(field: str, value: str | None) -> str:
         sys.exit(1)
 
 
-def _has_available_home(raw: str) -> bool:
-    """Return True if the home directory referenced by a leading '~' is available."""
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
-    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
-    if os.name == "nt":
-        for key in ("USERPROFILE", "HOMEPATH"):
-            if key in os.environ:
-                return bool(os.environ[key].strip())
-        return is_current and bool(os.environ.get("HOME", "").strip())
-    if is_current and "HOME" in os.environ:
-        return bool(os.environ["HOME"].strip())
-    try:
-        import pwd
-
-        entry = (
-            pwd.getpwuid(os.getuid())
-            if is_current
-            else pwd.getpwnam(raw[1:].split("/", 1)[0])
-        )
-        return bool(entry.pw_dir.strip())
-    except (ImportError, KeyError, AttributeError):
-        return False
-
-
 def _expand_path(path: str | Path, *, label: str = "config path") -> Path:
-    raw = os.fsdecode(os.fspath(path))
-    if not raw.strip():
-        raise ConfigFileError(f"{label} must not be empty")
-    if "\x00" in raw:
-        raise ConfigFileError(f"{label} must not contain NUL bytes")
-    if not raw.startswith("~"):
-        candidate = Path(raw)
-        return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
-    if not _has_available_home(raw):
-        raise ConfigFileError(f"Cannot expand home directory in {label}: {raw!r}")
-    expanded = os.path.expanduser(raw)
-    if expanded.startswith("~"):
-        home_env = os.environ.get("HOME", "")
-        if os.name == "nt" and home_env.strip() and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        raise ConfigFileError(f"Cannot expand home directory in {label}: {raw!r}")
-    return Path(expanded)
+    try:
+        return _expand_config_path(path, label=label)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("cannot expand home directory"):
+            msg = "C" + msg[1:]
+        raise ConfigFileError(msg) from exc
+
+
+def _validate_config_file(expanded: Path, *, raw: str | Path) -> None:
+    try:
+        _validate_file_target(expanded, raw=raw, label="Config path")
+    except (ValueError, OSError) as exc:
+        raise ConfigFileError(str(exc)) from exc
 
 
 def _resolve_config_dir(config_dir: str | Path) -> Path:
     """Resolve a non-blank config directory before any file is read or written."""
     resolved = _expand_path(config_dir, label="--config-dir")
     try:
-        if (resolved.exists() or resolved.is_symlink()) and not resolved.is_dir():
-            raise ConfigFileError(f"--config-dir is not a directory: {resolved}")
-    except OSError as exc:
-        raise ConfigFileError(f"Invalid --config-dir {resolved}: {exc}") from exc
+        _validate_dir_target(resolved, label="--config-dir")
+    except (ValueError, OSError) as exc:
+        raise ConfigFileError(str(exc)) from exc
     return resolved
 
 
 def load_yaml(path: Path | str) -> dict:
     expanded = _expand_path(path)
+    _validate_config_file(expanded, raw=path)
     if not expanded.exists() and not expanded.is_symlink():
         return {}
-    if expanded.is_dir():
-        raise ConfigFileError(f"Config path is a directory: {expanded}")
     try:
         with open(expanded, encoding="utf-8") as f:
             loaded = yaml.load(f, Loader=_UniqueKeyLoader)
@@ -228,6 +208,7 @@ def load_yaml(path: Path | str) -> dict:
 
 def save_yaml(path: Path | str, data: dict) -> None:
     expanded = _expand_path(path)
+    _validate_config_file(expanded, raw=path)
     target = expanded.resolve() if expanded.is_symlink() else expanded
     if target.is_dir():
         raise ConfigFileError(f"Config path is a directory: {target}")
@@ -366,6 +347,7 @@ def update_config_files(paths: list[Path | str], model: dict, judge: dict,
     shared: dict[str, list[Path]] = {}
     for path in paths:
         expanded_path = _expand_path(path)
+        _validate_config_file(expanded_path, raw=path)
         # realpath() also accepts a symlink loop, which load_yaml() then reports.
         shared.setdefault(os.path.realpath(expanded_path), []).append(expanded_path)
 

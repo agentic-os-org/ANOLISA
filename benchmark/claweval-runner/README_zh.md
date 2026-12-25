@@ -61,7 +61,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 请修正该数字后重新运行。同一个对象内出现重复键（例如两个顶层 `agents`）时也会这样
 处理，因为重写后只会留下最后一项。请合并这些内容，或删除不需要的一项。报错不会显示
 键名，许多编辑器会标出 JSON 中的重复键。解析 `--config`、`OPENCLAW_CONFIG` 或默认
-`~/.openclaw/openclaw.json` 时，脚本会拒绝空白显式路径、NUL 字节以及主目录不可用或为空白时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
+`~/.openclaw/openclaw.json` 时，脚本会拒绝空白显式路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径目标，以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格并将 `./~/...` 锚定在当前目录。
 
 `ce-runner` 注册或移除任务工具时遵循同样的规则：配置含有这类内容时不会启动任务；
 清理时会记录错误，并保持 `openclaw.json`、`openclaw.json.last-good` 和
@@ -81,8 +81,9 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 只读取配置，接受这样的文件。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
-`--config` / `-c`、含 NUL 字节的 `--config`、完整 setup 下的目录型 `--config`，或在主目录
-为空白/不可用时解析 `~/...` 或默认配置路径，都会在执行搭建或清理前以状态码 2 报错退出。
+`--config` / `-c`、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径型
+`--config`，或在主目录为空白、含控制字符或不可用时解析 `~/...` 或默认配置路径，
+都会在执行搭建、探测或清理前以状态码 2 报错退出。
 省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
 解析；字面相对路径 `./~/...` 会锚定在当前目录，不会被展开到 `$HOME`。
 
@@ -108,7 +109,7 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 ```
 
 未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。
-`--config-dir` 会拒绝空白值、NUL 字节、已存在的非目录路径以及主目录不可用或为空白时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
+`--config-dir` 会在交互输入或写入前拒绝空白值、Unicode `Cc` 控制字符、已存在的非目录路径、非目录父路径以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
 
 如果目录中有多个配置名通过符号链接指向同一个文件，例如
 `config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
