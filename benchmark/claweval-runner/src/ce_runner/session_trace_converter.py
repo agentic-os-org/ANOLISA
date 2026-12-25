@@ -1158,7 +1158,6 @@ def convert_session_to_trace(
                 body_events[-1]["openclaw_stop_reason"] = reason
             meaningful = (
                 reason in FAILED_STOP_REASONS
-                or reason == "toolUse"
                 or any(b["type"] == "tool_use" or b["text"].strip() for b in ce_content)
             )
             key = _event_sort_key(body_events[-1])
@@ -1247,7 +1246,7 @@ def convert_session_to_trace(
         del messages, calls_by_message
 
     # The model still owes a final reply after receiving a tool result.
-    if last_stop_reason in FAILED_STOP_REASONS or last_stop_reason == "toolUse":
+    if last_stop_reason in FAILED_STOP_REASONS:
         raise ValueError(
             f"Final assistant turn ended with stopReason={last_stop_reason}"
         )

@@ -230,9 +230,10 @@ transcript stops the dialogue with `session_file_missing` before grading.
 The runner never substitutes another recently written file on a follow-up.
 
 On initial and follow-up CLI turns, OpenClaw can report a length limit,
-abort or error in its JSON result even when the process exits with code zero.
-The runner skips grading and reports `cli_turn_length`, `cli_turn_aborted`
-or `cli_turn_error`. Diagnostic lines around the JSON reply do not hide
+abort, error or pending tool call in its JSON result even when the process
+exits with code zero. The runner skips grading and reports `cli_turn_length`,
+`cli_turn_aborted`, `cli_turn_error` or `cli_turn_toolUse` respectively.
+Diagnostic lines around the JSON reply do not hide
 its outcome or session ID. If the CLI emits no usable JSON, the runner
 still checks the transcript for changes.
 
@@ -267,9 +268,11 @@ the first turn and each follow-up, including the last allowed round.
 It skips grading so `--retry-failed` can rerun the trial.
 
 If the latest assistant reply in the transcript ends with `stopReason`
-`length`, `error` or `aborted`, the live dialogue stops before another
-simulated user turn. Retry the trial on `dialogue_turn_length`,
-`dialogue_turn_error` or `dialogue_turn_aborted`.
+`length`, `error`, `aborted` or `toolUse`, the live dialogue stops before
+another simulated user turn. A pending tool request can include text
+even if there is no tool call block. Retry the trial on
+`dialogue_turn_length`, `dialogue_turn_error`, `dialogue_turn_aborted`
+or `dialogue_turn_toolUse`.
 `scripts/prompt_task.py` reports no response for that turn. A later
 successful reply already in the transcript still counts.
 
