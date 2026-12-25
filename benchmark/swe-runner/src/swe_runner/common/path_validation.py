@@ -116,3 +116,19 @@ def resolve_replaceable_directory_path(value: Path | str, *, label: str) -> Path
 def resolve_file_path(value: Path | str, *, label: str) -> Path:
     """Validate *value* as a file path before opening or probing disk."""
     return _resolve_target_path(value, label=label, expect_dir=False)
+
+
+def resolve_filesystem_path(value: Path | str, *, label: str) -> Path:
+    """Validate *value* as a file or directory path before probing disk."""
+    target = resolve_io_path(value, label=label)
+    raw = os.fspath(value)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        _check_existing_ancestors(target, raw=raw, label=label)
+        return target
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    if raw.endswith(_path_separators()) and not _is_dir_entry(target, st):
+        raise ValueError(f"{label} must be a directory: {raw!r}")
+    return target

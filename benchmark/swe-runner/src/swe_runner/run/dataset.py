@@ -18,21 +18,44 @@ from __future__ import annotations
 
 import glob
 import logging
+import os
 import re
 from pathlib import Path
 
 import datasets as hf_datasets
 
-from swe_runner.common.dataset_registry import resolve_dataset_source
+from swe_runner.common.dataset_registry import DATASET_MAPPING, resolve_dataset_source
 from swe_runner.common.models import DatasetConfig, SWEInstance
+from swe_runner.common.path_validation import has_control_chars, resolve_filesystem_path
 
 logger = logging.getLogger(__name__)
+_LOCAL_DATASET_SUFFIXES = frozenset({".json", ".jsonl", ".parquet"})
+
+
+def _resolve_dataset_load_path(subset: str) -> str:
+    if not isinstance(subset, str) or not subset.strip() or has_control_chars(subset):
+        raise ValueError("Dataset subset must be a non-empty string without control characters")
+    if subset in DATASET_MAPPING:
+        return resolve_dataset_source(subset)
+    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    local_prefixes = tuple(f"{dot}{sep}" for dot in (".", "..") for sep in seps)
+    raw_path = Path(subset)
+    is_local = (
+        subset.startswith("~")
+        or subset.startswith(local_prefixes)
+        or raw_path.is_absolute()
+        or subset.endswith(seps)
+        or raw_path.suffix in _LOCAL_DATASET_SUFFIXES
+    )
+    if not is_local:
+        return resolve_dataset_source(subset)
+    return str(resolve_filesystem_path(subset, label="dataset subset"))
 
 
 def load_dataset(config: DatasetConfig) -> list[SWEInstance]:
-    if not isinstance(config.split, str) or not config.split.strip() or "\x00" in config.split:
-        raise ValueError("Dataset split must be a non-empty string without NUL bytes")
-    path = resolve_dataset_source(config.subset)
+    if not isinstance(config.split, str) or not config.split.strip() or has_control_chars(config.split):
+        raise ValueError("Dataset split must be a non-empty string without control characters")
+    path = _resolve_dataset_load_path(config.subset)
     logger.info(
         "DATASET_LOAD_START instance=global subset=%s resolved_path=%s split=%s",
         config.subset,

@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from swe_runner.agents import get_agent
 from swe_runner.agents.env_checks import check_agent_environment
 from swe_runner.agents.registry import requested_agent_run_options, validate_agent_run_options
 from swe_runner.common.models import InstanceResult, Settings, validate_docker_pull_registry
+from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
 from swe_runner.run.dataset import load_dataset
 from swe_runner.run.execution.orchestrator import Orchestrator
 from swe_runner.run.io.output_store import RunOutputStore
@@ -58,7 +60,6 @@ class RunSession:
 
         agent_cfg = self._settings.agent
         agent_name = agent_cfg.name
-        output_dir = self._settings.output.output_dir
 
         logger.info("SESSION_AGENT_RESOLVE agent=%s", agent_name)
         validate_agent_run_options(
@@ -74,10 +75,38 @@ class RunSession:
         validate_docker_pull_registry(agent_cfg.docker_pull_registry)
         agent_instance = get_agent(agent_name)
 
+        output_dir = resolve_directory_path(self._settings.output.output_dir, label="output_dir")
+        skills_dir = (
+            resolve_directory_path(agent_cfg.skills_dir, label="skills_dir") if agent_cfg.skills_dir is not None else None
+        )
+        prompts_dir = (
+            resolve_directory_path(agent_cfg.prompts_dir, label="prompts_dir")
+            if agent_cfg.prompts_dir is not None
+            else None
+        )
+        base_config = (
+            resolve_file_path(agent_cfg.base_config, label="base_config") if agent_cfg.base_config is not None else None
+        )
+        effective_settings = self._settings
+        if (
+            output_dir != self._settings.output.output_dir
+            or skills_dir != agent_cfg.skills_dir
+            or prompts_dir != agent_cfg.prompts_dir
+            or base_config != agent_cfg.base_config
+        ):
+            effective_settings = self._settings.model_copy(
+                update={
+                    "agent": agent_cfg.model_copy(
+                        update={"skills_dir": skills_dir, "prompts_dir": prompts_dir, "base_config": base_config}
+                    ),
+                    "output": self._settings.output.model_copy(update={"output_dir": output_dir}),
+                }
+            )
+
         logger.info("SESSION_ENV_CHECK agent=%s output_dir=%s", agent_name, output_dir)
         check_agent_environment(agent_name, disk_path=output_dir)
 
-        instances = load_dataset(self._settings.dataset)
+        instances = load_dataset(effective_settings.dataset)
         logger.info("SESSION_DATASET_READY instances=%s agent=%s", len(instances), agent_name)
 
         if not instances:
@@ -85,7 +114,7 @@ class RunSession:
 
         completed: list[InstanceResult] = []
         orchestrator = Orchestrator(
-            agent_instance, self._settings, redo=self._redo, retry_failed=self._retry_failed, on_result=completed.append
+            agent_instance, effective_settings, redo=self._redo, retry_failed=self._retry_failed, on_result=completed.append
         )
         started_at_ns = time.time_ns()
         try:
@@ -95,12 +124,12 @@ class RunSession:
             # recover their session bindings or the original trace window.
             if completed:
                 try:
-                    self._save_report(completed, started_at_ns)
+                    self._save_report(completed, started_at_ns, output_dir=output_dir)
                 except Exception:
                     logger.exception("SESSION_PARTIAL_METADATA_FAILED output_dir=%s", output_dir)
             raise
 
-        report = self._save_report(results, started_at_ns)
+        report = self._save_report(results, started_at_ns, output_dir=output_dir)
         logger.info(
             "SESSION_END agent=%s succeeded=%s failed=%s total=%s",
             agent_name,
@@ -110,7 +139,13 @@ class RunSession:
         )
         return report
 
-    def _save_report(self, results: list[InstanceResult], started_at_ns: int) -> RunReport:
+    def _save_report(
+        self,
+        results: list[InstanceResult],
+        started_at_ns: int,
+        *,
+        output_dir: Path | None = None,
+    ) -> RunReport:
         from swe_runner.run.io.report import RunReport
 
         report = RunReport.from_results(results, started_at_ns=started_at_ns, ended_at_ns=time.time_ns())
@@ -118,7 +153,12 @@ class RunSession:
             # A fully resumed batch made no attempts and must not extend the run window.
             return report
 
-        metadata_path = RunOutputStore(self._settings.output.output_dir).write_run_metadata(
+        target_output_dir = (
+            resolve_directory_path(self._settings.output.output_dir, label="output_dir")
+            if output_dir is None
+            else output_dir
+        )
+        metadata_path = RunOutputStore(target_output_dir).write_run_metadata(
             RunMetadataSnapshot(
                 started_at_ns=report.started_at_ns,
                 ended_at_ns=report.ended_at_ns,
