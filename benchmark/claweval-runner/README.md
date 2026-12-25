@@ -1081,9 +1081,14 @@ If a trace contains several `trace_end` records, the audit checks every
 supplied count. Repeating a correct count is harmless. A later record
 cannot hide an invalid count or a mismatch with the message totals.
 
-For `scripts/compare_session_trace_tokens.py --csv`, choose a separate output
-file. If the destination is a selected session or trace, even through a hard
-link or symlink, the command exits with an error and preserves the input.
+If a batch keeps the worker's original copy after the second archive copy
+fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
+uses its relative paths to match otherwise unpaired files for the same task
+and trial. Same-stem pairs take precedence. Ambiguous links stay unpaired.
+
+For `--csv`, choose a separate output file. If the destination is a selected
+session, trace or session map, even through a hard link or symlink, the
+command exits with an error and preserves the input.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.
