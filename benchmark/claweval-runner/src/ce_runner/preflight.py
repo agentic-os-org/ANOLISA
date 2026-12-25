@@ -223,9 +223,10 @@ def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
     """Report declared ``sandbox_files`` that cannot be resolved on disk.
 
     For each task directory, resolves every declared sandbox file the same
-    way ``SandboxRunner.inject_files`` does: first relative to the task dir,
-    then relative to the project root (the nearest ``tasks/`` ancestor). Also
-    honours the legacy ``environment.fixtures`` fallback.
+    way ``SandboxRunner.inject_files`` does: using the declared name literally
+    (no trimming), first relative to the task dir, then relative to the
+    project root (the nearest ``tasks/`` ancestor). Also honours the legacy
+    ``environment.fixtures`` fallback.
 
     Returns a mapping ``{task_yaml_path: [missing_rel_paths]}`` containing
     only tasks that have at least one unresolvable file. Only regular files
@@ -259,14 +260,9 @@ def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
             if not isinstance(entry, str) or not entry.strip():
                 not_found.append(entry if isinstance(entry, str) else repr(entry))
                 continue
-            candidates = [entry]
-            stripped = entry.strip()
-            if stripped != entry:
-                candidates.append(stripped)
-            if any(
-                _fixture_exists_within_root(task_root, rel_path, allowed_root)
-                or _fixture_exists_within_root(project_root, rel_path, allowed_root)
-                for rel_path in candidates
+            if (
+                _fixture_exists_within_root(task_root, entry, allowed_root)
+                or _fixture_exists_within_root(project_root, entry, allowed_root)
             ):
                 continue
             not_found.append(entry)
