@@ -78,3 +78,64 @@ def test_preserves_non_utf8_existing_entries(tmp_path: Path, original: bytes) ->
     assert all(pattern.encode("utf-8") in lines for pattern in REPO_EXCLUDE_RULES)
     install_repo_exclude_rules(repo, instance_id="inst")
     assert exclude_path.read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    ("existing_line", "recognized"),
+    [
+        (b"*.pyo\n", True),
+        (b"*.pyo\r\n", True),
+        (b"*.pyo \n", True),
+        (b"*.pyo\x00ignored\n", True),
+        (b"*.pyo\t\n", False),
+        (b"*.pyo\x1c\n", False),
+        (b"*.pyo\\ \n", False),
+    ],
+    ids=[
+        "plain",
+        "crlf",
+        "trailing-space",
+        "nul-terminated",
+        "trailing-tab",
+        "control-char",
+        "escaped-trailing-space",
+    ],
+)
+def test_rule_matching_matches_git_line_handling(
+    tmp_path: Path, existing_line: bytes, recognized: bool
+) -> None:
+    repo = tmp_path / "repo"
+    info_dir = repo / ".git" / "info"
+    info_dir.mkdir(parents=True)
+    exclude_path = info_dir / "exclude"
+    exclude_path.write_bytes(existing_line)
+
+    install_repo_exclude_rules(repo, instance_id="inst")
+
+    first = exclude_path.read_bytes()
+    assert first.startswith(existing_line)
+    appended = first[len(existing_line):].splitlines()
+    assert (b"*.pyo" not in appended) is recognized
+    install_repo_exclude_rules(repo, instance_id="inst")
+    assert exclude_path.read_bytes() == first
+
+
+def test_bare_cr_does_not_split_rules_and_bom_prefix_is_ignored(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    info_dir = repo / ".git" / "info"
+    info_dir.mkdir(parents=True)
+    exclude_path = info_dir / "exclude"
+    existing = b"\xef\xbb\xbf.runner/\n*.pyc\r*.pyo\n .local/\n"
+    exclude_path.write_bytes(existing)
+
+    install_repo_exclude_rules(repo, instance_id="inst")
+
+    data = exclude_path.read_bytes()
+    assert data.startswith(existing)
+    appended = data[len(existing):].splitlines()
+    assert b".runner/" not in appended
+    assert b"*.pyc" in appended
+    assert b"*.pyo" in appended
+    assert b".local/" in appended
+    install_repo_exclude_rules(repo, instance_id="inst")
+    assert exclude_path.read_bytes() == data
