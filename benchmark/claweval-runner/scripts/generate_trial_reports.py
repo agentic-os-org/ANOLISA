@@ -402,24 +402,18 @@ def main():
                         help="Generate local reports without LLM classification or judge credentials")
     args = parser.parse_args()
 
-    settings = load_config(args.config, args)
+    try:
+        settings = load_config(args.config, args)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError) as error:
+        print(f"Error: failed to load configuration: {error}", file=sys.stderr)
+        sys.exit(1)
 
     trace_dir = settings["trace_dir"]
     output_dir = settings["output_dir"]
 
-    # Match only filenames and keep skipping hidden traces as glob.glob did.
-    trace_files = sorted(
-        str(path) for path in Path(trace_dir).glob("*.jsonl")
-        if not path.name.startswith(".") and path.is_file()
-    )
-    try:
-        trace_files = select_task_traces(trace_files, args.task_id)
-    except ValueError as error:
-        parser.error(str(error))
-
     settings["classify_failures"] = not args.no_llm
 
-    # Validate judge config
+    # Validate judge config before scanning traces or creating output.
     if settings["classify_failures"] and not settings["judge_api_key"]:
         print("Error: judge api_key is not configured. Set it via --config YAML or --judge-api-key.", file=sys.stderr)
         sys.exit(1)
@@ -427,10 +421,37 @@ def main():
         print("Error: judge model_id is not configured. Set it via --config YAML or --judge-model.", file=sys.stderr)
         sys.exit(1)
 
-    if not Path(trace_dir).is_dir():
+    trace_dir_path = Path(trace_dir)
+    try:
+        is_trace_dir = trace_dir_path.is_dir()
+    except OSError as error:
+        print(f"Error: cannot access --trace-dir {trace_dir}: {error}", file=sys.stderr)
+        sys.exit(1)
+    if not is_trace_dir:
         parser.error(f"--trace-dir is not a directory: {trace_dir}")
 
-    os.makedirs(output_dir, exist_ok=True)
+    # Match only filenames and keep skipping hidden traces as glob.glob did.
+    try:
+        trace_files = sorted(
+            str(path) for path in trace_dir_path.glob("*.jsonl")
+            if not path.name.startswith(".") and path.is_file()
+        )
+    except OSError as error:
+        print(f"Error: failed to scan --trace-dir {trace_dir}: {error}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        trace_files = select_task_traces(trace_files, args.task_id)
+    except ValueError as error:
+        parser.error(str(error))
+
+    output_dir_path = Path(output_dir)
+    try:
+        if output_dir_path.exists() and not output_dir_path.is_dir():
+            parser.error(f"--output-dir is not a directory: {output_dir}")
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError as error:
+        print(f"Error: cannot prepare --output-dir {output_dir}: {error}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Found {len(trace_files)} trace files")
 
@@ -440,9 +461,23 @@ def main():
     llm_ok = 0
     llm_err = 0
 
-    task_info_by_id = index_report_tasks(settings["tasks_dir"], {resolve_task_id(os.path.basename(p)) for p in trace_files})
+    try:
+        task_info_by_id = index_report_tasks(
+            settings["tasks_dir"],
+            {resolve_task_id(os.path.basename(p)) for p in trace_files},
+        )
+    except OSError as error:
+        print(
+            f"Error: failed to read task metadata from {settings['tasks_dir']}: {error}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     for i, trace_path in enumerate(trace_files, 1):
-        trace_filename, report = process_one_trace(trace_path, settings, task_info_by_id)
+        try:
+            trace_filename, report = process_one_trace(trace_path, settings, task_info_by_id)
+        except OSError as error:
+            print(f"Error: failed to read trace {trace_path}: {error}", file=sys.stderr)
+            sys.exit(1)
 
         if report["status"] == "succ":
             succ_count += 1
@@ -458,7 +493,11 @@ def main():
 
         out_name = Path(trace_filename).with_suffix(".json").name
         out_path = os.path.join(output_dir, out_name)
-        write_report_atomically(report, out_path)
+        try:
+            write_report_atomically(report, out_path)
+        except OSError as error:
+            print(f"Error: failed to write report {out_path}: {error}", file=sys.stderr)
+            sys.exit(1)
 
         if i % 20 == 0:
             print(f"  Processed {i}/{len(trace_files)} (succ={succ_count}, fail={fail_count}, err={error_count})")

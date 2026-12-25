@@ -906,7 +906,7 @@ and preserves its metadata/grouping/order.
 | `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV |
-| `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
+| `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths, rejects blank/directory/malformed `--config`, and validates `--trace-dir`/`--output-dir` before scanning or writing) |
 | `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
@@ -994,6 +994,18 @@ This mode exports UTF-8 JSON with the recorded status, scores, task metadata,
 failure reasons, and execution timing. It omits `failure_classification` and
 requires neither judge credentials nor the OpenAI SDK. Classification remains
 enabled by default.
+
+When `--config` is passed to `generate_trial_reports.py` or `analyze.py`,
+leading `~` is expanded when a home directory is available (and rejected if
+home is unavailable or blank) while preserving the original path (without
+trimming leading or trailing spaces), and blank values, directories, or NUL
+bytes are rejected instead of falling back to repository defaults. Leading `~`
+in `defaults.trace_dir`, `defaults.tasks_dir`, and explicit `--trace-dir` /
+`--tasks-dir` / `--output-dir` overrides is expanded rather than joined under
+the config directory, and rejected when home is unavailable or blank.
+`generate_trial_reports.py` verifies `--trace-dir` before scanning traces or
+checking `--task-id`, rejects an existing non-directory `--output-dir`, and
+reports configuration or filesystem I/O errors without a traceback.
 
 Both report commands use the task's `primary_dimensions` to explain failures.
 For example, M016 records a zero communication score under `ignored_dimensions`

@@ -316,3 +316,115 @@ def test_default_cli_still_requires_judge_config(
     assert result.returncode == 1
     assert message in result.stderr
     assert not (tmp_path / "reports").exists()
+
+
+@pytest.mark.parametrize("bad_config", ["", "   ", "missing.yaml", "dir", "bad.yaml"])
+def test_invalid_config_exits_cleanly_without_traceback(
+    tmp_path: Path, reporter: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], bad_config: str,
+) -> None:
+    if bad_config == "dir":
+        arg = str(tmp_path)
+    elif bad_config == "bad.yaml":
+        malformed = tmp_path / "bad.yaml"
+        malformed.write_text("judge: [unterminated\n", encoding="utf-8")
+        arg = str(malformed)
+    elif bad_config == "missing.yaml":
+        arg = str(tmp_path / "missing.yaml")
+    else:
+        arg = bad_config
+    destination = tmp_path / "reports"
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--no-llm", "--config", arg, "--output-dir", str(destination),
+    ])
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 1
+    assert "failed to load configuration" in capsys.readouterr().err
+    assert not destination.exists()
+
+
+def test_missing_trace_dir_is_reported_before_task_id_selection(
+    tmp_path: Path, reporter: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing-traces"
+    destination = tmp_path / "reports"
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--no-llm", "--trace-dir", str(missing),
+        "--task-id", "T001_example", "--output-dir", str(destination),
+    ])
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 2
+    assert "--trace-dir is not a directory" in capsys.readouterr().err
+    assert not destination.exists()
+
+
+def test_output_dir_file_and_write_oserror_fail_cleanly(
+    tmp_path: Path, reporter: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tasks, traces = _inputs(tmp_path)
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("occupied", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--no-llm", "--trace-dir", str(traces),
+        "--tasks-dir", str(tasks), "--output-dir", str(blocker),
+    ])
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 2
+    assert "--output-dir is not a directory" in capsys.readouterr().err
+
+    destination = tmp_path / "reports"
+    monkeypatch.setattr(
+        reporter, "write_report_atomically",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("read-only")),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--no-llm", "--trace-dir", str(traces),
+        "--tasks-dir", str(tasks), "--output-dir", str(destination),
+    ])
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 1
+    assert "failed to write report" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        ["--config", "~/config.yaml"],
+        ["--trace-dir", "~/traces"],
+        ["--output-dir", "~/reports"],
+    ],
+    ids=["config", "trace-dir", "output-dir"],
+)
+def test_blank_home_tilde_paths_fail_cleanly_before_output(
+    tmp_path: Path,
+    reporter: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    blank_home: str,
+    cli_args: list[str],
+) -> None:
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    destination = tmp_path / "reports"
+    argv = [str(SCRIPT), "--no-llm", *cli_args]
+    if "--output-dir" not in cli_args:
+        argv.extend(["--output-dir", str(destination)])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as error:
+        reporter.main()
+    assert error.value.code == 1
+    err = capsys.readouterr().err
+    assert "failed to load configuration" in err
+    assert "home directory is unavailable" in err
+    assert not destination.exists()
