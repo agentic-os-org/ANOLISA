@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
-from swe_runner.trace_extraction import openclaw_sqlite, plan, recording
+from swe_runner.trace_extraction import openclaw_sqlite, recording
 from swe_runner.trace_extraction.helpers import ExtractionError
 from swe_runner.trace_extraction.openclaw_sqlite import SqliteUsageError
 from swe_runner.trace_extraction.plan import TraceCollectionPlan
@@ -265,14 +265,50 @@ def test_read_profiles_usage_wraps_oserror_in_sqlite_usage_error(
     profile = profiles_root / "inst-1"
     profile.mkdir()
 
-    with patch.object(Path, "iterdir", side_effect=PermissionError(13, "denied")):
-        with pytest.raises(SqliteUsageError, match="cannot access profiles root"):
-            openclaw_sqlite.read_profiles_usage(profiles_root)
-
-    with patch.object(
-        openclaw_sqlite,
-        "find_agent_stores",
-        side_effect=PermissionError(13, "denied"),
+    with (
+        patch.object(Path, "iterdir", side_effect=PermissionError(13, "denied")),
+        pytest.raises(SqliteUsageError, match="cannot access profiles root"),
     ):
-        with pytest.raises(SqliteUsageError, match="cannot scan profile"):
-            openclaw_sqlite.read_profiles_usage(profiles_root)
+        openclaw_sqlite.read_profiles_usage(profiles_root)
+
+    with (
+        patch.object(
+            openclaw_sqlite,
+            "find_agent_stores",
+            side_effect=PermissionError(13, "denied"),
+        ),
+        pytest.raises(SqliteUsageError, match="cannot scan profile"),
+    ):
+        openclaw_sqlite.read_profiles_usage(profiles_root)
+
+
+def test_sqlite_skips_deep_event_rows(tmp_path: Path) -> None:
+    store = _create_store(
+        tmp_path / "openclaw-agent.sqlite",
+        rows=[
+            (
+                "s1",
+                1,
+                {
+                    "message": {
+                        "role": "assistant",
+                        "usage": {"input": 10, "output": 2, "cacheRead": 3},
+                    }
+                },
+            )
+        ],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    deep = "[" * 10000 + "]" * 10000
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            ("s1", 2, deep, "2026-12-21T00:00:00Z"),
+        )
+        connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (deep,))
+
+    usage = openclaw_sqlite.read_store_usage(store)
+
+    assert usage.requests == 1
+    assert usage.input_tokens == 10
+    assert usage.aggregate_agrees is True
