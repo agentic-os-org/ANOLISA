@@ -87,13 +87,14 @@ def test_resolve_openclaw_config_path_ignores_whitespace_env_var(
     assert resolved == home / ".openclaw" / "openclaw.json"
 
 
-def test_resolve_openclaw_config_path_strips_surrounding_env_whitespace(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_resolve_openclaw_config_path_preserves_surrounding_env_spaces(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = tmp_path / "custom.json"
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", f"  {cfg}  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", " config.json ")
 
-    assert resolve_openclaw_config_path() == cfg
+    resolved = resolve_openclaw_config_path()
+    assert resolved == Path(" config.json ")
+    assert resolved != Path("config.json")
 
 
 def test_resolve_openclaw_config_path_from_env_handles_blank_tilde_and_nul(
@@ -107,7 +108,7 @@ def test_resolve_openclaw_config_path_from_env_handles_blank_tilde_and_nul(
     assert resolve_openclaw_config_path_from_env() is None
     monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "  \t\n  ")
     assert resolve_openclaw_config_path_from_env() is None
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "  ~/env-openclaw.json  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "~/env-openclaw.json")
     assert resolve_openclaw_config_path_from_env() == home / "env-openclaw.json"
     real_getenv = openclaw_config.os.getenv
     monkeypatch.setattr(

@@ -32,10 +32,13 @@ from unicodedata import normalize
 
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.openclaw.config import (
+    _has_control_char,
     resolve_openclaw_config_path,
     resolve_openclaw_config_path_from_env,
+    resolve_openclaw_home_dir,
 )
 from swe_runner.agents.openclaw.identifiers import safe_session_component
+from swe_runner.common.dataset_registry import expand_home_path
 
 logger = logging.getLogger(__name__)
 
@@ -191,19 +194,50 @@ def active_profile_dirs(root: Path) -> dict[str, Path]:
     return active
 
 
+def _resolve_profile_path(value: Path | str, label: str) -> Path:
+    """Validate and expand a profile-manager path without misresolving home or './~/...'."""
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip():
+        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: path must be non-empty")
+    if _has_control_char(raw):
+        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: path must not contain control characters")
+    try:
+        expanded = expand_home_path(raw)
+    except ValueError as exc:
+        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: {exc}") from exc
+    if _has_control_char(str(expanded)):
+        raise AgentEnvironmentError(f"Invalid OpenClaw {label}: path must not contain control characters")
+    return expanded
+
+
+def _resolve_default_profile_link_root() -> Path:
+    try:
+        return resolve_openclaw_home_dir()
+    except RuntimeError as exc:
+        raise AgentEnvironmentError(str(exc)) from exc
+
+
 class OpenClawCaseProfileManager:
     """Create a run-local OpenClaw profile and expose it via OpenClaw's profile path."""
 
     def __init__(
         self,
         *,
-        output_dir: Path,
-        base_config_path: Path | None = None,
-        profile_link_root: Path | None = None,
+        output_dir: Path | str,
+        base_config_path: Path | str | None = None,
+        profile_link_root: Path | str | None = None,
     ) -> None:
-        self._output_dir = output_dir.expanduser().resolve()
+        self._output_dir = _resolve_profile_path(output_dir, "output directory").resolve()
         self._base_config_path = base_config_path
-        self._profile_link_root = profile_link_root or Path.home()
+        self._profile_link_root = (
+            _resolve_profile_path(profile_link_root, "profile link root")
+            if profile_link_root is not None
+            else _resolve_default_profile_link_root()
+        )
+
+    def resolve_base_config_path(self) -> Path:
+        """Resolve and validate the host base OpenClaw config path."""
+        return resolve_openclaw_config_path(self._base_config_path)
 
     def prepare(
         self,
@@ -323,7 +357,7 @@ class OpenClawCaseProfileManager:
                         logger.warning("Could not remove OpenClaw staging directory %s", scratch, exc_info=True)
 
     def _copy_base_config(self, target_config_path: Path) -> None:
-        source_config_path = resolve_openclaw_config_path(self._base_config_path)
+        source_config_path = self.resolve_base_config_path()
         if source_config_path.exists():
             if not source_config_path.is_file():
                 raise AgentEnvironmentError(f"OpenClaw base config is not a file: {source_config_path}")
