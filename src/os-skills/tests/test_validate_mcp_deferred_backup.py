@@ -121,6 +121,68 @@ class TestDeferredMalformedBackup(unittest.TestCase):
             self.assertNotIn("Original kept at", stderr)
             self._assert_untouched(root, config, ["settings.json", "settings.json.bak"])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks are required")
+    def test_target_replace_failure_restores_bak_symlink_and_retry_succeeds(self) -> None:
+        cases = (
+            ("absolute", True),
+            ("relative", True),
+            ("dangling", False),
+        )
+        for kind, create_victim in cases:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root, config, backup = self._make_config(tmp)
+                victim = root / "victim.txt"
+                expected_names = ["settings.json", "settings.json.bak"]
+                if create_victim:
+                    victim.write_bytes(b"victim-content")
+                    expected_names.append("victim.txt")
+                if kind == "absolute":
+                    link_target = str(victim)
+                elif kind == "relative":
+                    link_target = "victim.txt"
+                else:
+                    link_target = "missing-target.txt"
+                os.symlink(link_target, backup)
+
+                fail = _fail_on_target(config, os.replace, "device busy")
+                with mock.patch.object(MODULE.os, "replace", side_effect=fail):
+                    stderr = self._merge_expect_exit(config)
+                self.assertIn("ERROR: Cannot write", stderr)
+                self.assertNotIn("Original kept at", stderr)
+                self.assertTrue(backup.is_symlink())
+                self.assertEqual(os.readlink(backup), link_target)
+                self._assert_untouched(root, config, sorted(expected_names))
+                if create_victim:
+                    self.assertEqual(victim.read_bytes(), b"victim-content")
+
+                retry_err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(retry_err):
+                    MODULE.merge(PAYLOAD, str(config))
+                self.assertIn("Original kept at", retry_err.getvalue())
+                self.assertFalse(backup.is_symlink())
+                self.assertEqual(backup.read_bytes(), MALFORMED)
+                self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+                if create_victim:
+                    self.assertEqual(victim.read_bytes(), b"victim-content")
+                self.assertIn("fresh", json.loads(config.read_bytes())["mcpServers"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks are required")
+    def test_symlink_restore_oserror_preserves_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, config, backup = self._make_config(tmp)
+            victim = root / "victim.txt"
+            victim.write_bytes(b"victim-content")
+            os.symlink(str(victim), backup)
+
+            fail_replace = _fail_on_target(config, os.replace, "rename failed")
+            with mock.patch.object(MODULE.os, "replace", side_effect=fail_replace), \
+                    mock.patch.object(MODULE.os, "symlink", side_effect=OSError("symlink denied")):
+                stderr = self._merge_expect_exit(config)
+            self.assertIn("rename failed", stderr)
+            self.assertNotIn("Original kept at", stderr)
+            self.assertEqual(config.read_bytes(), MALFORMED)
+            self.assertEqual(victim.read_bytes(), b"victim-content")
+
 
 if __name__ == "__main__":
     unittest.main()
