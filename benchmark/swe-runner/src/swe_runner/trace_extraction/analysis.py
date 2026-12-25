@@ -60,19 +60,24 @@ _TRACE_NUMERIC_FIELDS = (
 _TRACE_COUNTER_FIELDS = ("tool_call_counts", "tool_result_counts")
 
 
+def _escape_model_name(name: str) -> str:
+    """Escape model-list delimiters inside one literal model name."""
+    return name.replace("\\", "\\\\").replace(";", "\\;")
+
+
 def _extract_model_value(trace_data: dict[str, Any]) -> str:
-    """Extract a stable model display value from trace JSON."""
+    """Extract a stable, unambiguous model display value from trace JSON."""
     models = trace_data.get("models") or []
     if isinstance(models, str) and models.strip():
-        return models
+        return _escape_model_name(models)
     if isinstance(models, list):
         names = [name for name in models if isinstance(name, str) and name.strip()]
         if names:
-            return ";".join(dict.fromkeys(names))
+            return ";".join(_escape_model_name(name) for name in dict.fromkeys(names))
 
     single_model = trace_data.get("model")
     if isinstance(single_model, str) and single_model.strip():
-        return single_model
+        return _escape_model_name(single_model)
 
     steps = trace_data.get("steps")
     if not isinstance(steps, list):
@@ -84,7 +89,7 @@ def _extract_model_value(trace_data: dict[str, Any]) -> str:
         model = step.get("model")
         if isinstance(model, str) and model.strip() and model not in step_models:
             step_models.append(model)
-    return ";".join(step_models)
+    return ";".join(_escape_model_name(model) for model in step_models)
 
 
 def _trace_identity(trace_file: Path) -> tuple[int, int] | Path:
