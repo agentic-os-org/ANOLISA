@@ -963,3 +963,57 @@ class TestContainerCallTimeoutsAndMediaHardening:
         assert isinstance(ok_result[1], ImageContent)
         actual_mime = getattr(ok_result[1], "mimeType", getattr(ok_result[1], "mime_type", None))
         assert actual_mime == "image/jpeg"
+
+    def test_http_error_json_without_error_key_is_wrapped(self, monkeypatch):
+        """HTTP 4xx/5xx JSON payloads without an 'error' key must not look like success."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        responses = [
+            mst.httpx.Response(422, json={"detail": "missing path"}),
+            mst.httpx.Response(500, json={"error": "explicit container failure"}),
+            mst.httpx.Response(500, json=["raw-list-error"]),
+        ]
+        idx = 0
+
+        def handle(request):
+            nonlocal idx
+            resp = responses[idx]
+            idx += 1
+            return resp
+
+        client = mst.httpx.Client
+        monkeypatch.setattr(
+            mst.httpx,
+            "Client",
+            lambda **kw: client(transport=mst.httpx.MockTransport(handle), **kw),
+        )
+
+        wrapped_422 = json.loads(mst._call_container("http://sandbox.test", "Read", {}))
+        assert "422" in wrapped_422["error"]
+        assert wrapped_422["status_code"] == 422
+        assert wrapped_422["detail"] == {"detail": "missing path"}
+
+        preserved_500 = json.loads(mst._call_container("http://sandbox.test", "Read", {}))
+        assert preserved_500 == {"error": "explicit container failure"}
+
+        wrapped_list = json.loads(mst._call_container("http://sandbox.test", "Read", {}))
+        assert "500" in wrapped_list["error"]
+        assert wrapped_list["detail"] == ["raw-list-error"]
+
+    def test_read_media_helpers_ignore_non_finite_and_boolean_windows(self):
+        """Non-finite or boolean fps/timestamps must not raise OverflowError/ValueError."""
+        import ce_runner.mcp_sandbox_tools as mst
+
+        assert mst._align_max_frames(8, float("inf"), 0.0, 10.0) == 8
+        assert mst._align_max_frames(8, float("nan"), 0.0, 10.0) == 8
+        assert mst._align_max_frames(8, 1.0, 0.0, float("inf")) == 8
+        assert mst._align_max_frames(8, 1.0, float("-inf"), 10.0) == 8
+        assert mst._align_max_frames(8, True, 0.0, 10.0) == 8
+        assert mst._align_max_frames(8, 1e308, 0.0, 1e308) == mst._MAX_SAFE_FRAMES
+
+        raw = json.dumps({"frames": [{"timestamp_s": 0.0}, {"timestamp_s": 1.0}]})
+        assert mst._coverage_warning(raw, float("inf"), 2, 1.0) is None
+        assert mst._coverage_warning(raw, float("nan"), 2, 1.0) is None
+        assert mst._coverage_warning(raw, True, 2, 1.0) is None
+        warning = mst._coverage_warning(raw, 20.0, 2, float("inf"))
+        assert warning is not None and "20.0s" in warning
