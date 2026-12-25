@@ -1307,6 +1307,12 @@ show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
 `null` for that task. Scores and individual trial results stay unchanged.
 
+A failed trial can record an explicit `"trace": null` in `batch_results.json`
+instead of omitting the key. Both summary tools treat it like a missing trace,
+keeping the trial with an empty Trial ID, its verdict and its failure reason in
+the table, CSV and `report.json`. Other non-string `trace` values remain
+invalid and fail the summary.
+
 After regrading, use reports from the same run as `batch_results.json`.
 Both summary tools omit a saved failure reason if the task score or any
 shared dimension score differs, even when both grades failed. The trial
