@@ -9,8 +9,11 @@ import sys
 from pathlib import Path
 
 
-def _is_link(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+def _is_link(info: os.stat_result) -> bool:
+    # Windows junctions are reparse points even before Path.is_junction (3.12).
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def _check_tree(root: Path) -> None:
@@ -21,12 +24,12 @@ def _check_tree(root: Path) -> None:
         with os.scandir(current) as entries:
             for entry in entries:
                 child = Path(entry.path)
-                if _is_link(child):
+                info = child.lstat()
+                if _is_link(info):
                     raise ValueError(f"installation tree contains a symlink: {child}")
-                child_mode = child.lstat().st_mode
-                if stat.S_ISDIR(child_mode):
+                if stat.S_ISDIR(info.st_mode):
                     stack.append(child)
-                elif not stat.S_ISREG(child_mode):
+                elif not stat.S_ISREG(info.st_mode):
                     raise ValueError(
                         f"installation tree contains a special file: {child}"
                     )
@@ -34,10 +37,15 @@ def _check_tree(root: Path) -> None:
 
 def check_ancestors(path: Path) -> None:
     """Reject linked ancestors without inspecting unrelated directory contents."""
-    for current in (path, *path.parents):
-        if _is_link(current):
+    # Check parents first so probing a child never requires crossing a junction.
+    for current in (*reversed(path.parents), path):
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return  # The remainder of a fresh installation path is absent.
+        if _is_link(info):
             raise ValueError(f"installation path must not be a symlink: {current}")
-        if current != path and current.exists() and not current.is_dir():
+        if current != path and not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"installation ancestor is not a directory: {current}")
 
 

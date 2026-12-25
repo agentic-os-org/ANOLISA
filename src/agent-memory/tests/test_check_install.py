@@ -200,7 +200,9 @@ class CheckInstallTests(unittest.TestCase):
 
             # 8. Special file (e.g., FIFO) at file target & nested inside tree rejected
             orig_lstat = Path.lstat
-            fifo_stat = mock.Mock(st_mode=stat.S_IFIFO | 0o600)
+            fifo_stat = mock.Mock(
+                st_mode=stat.S_IFIFO | 0o600, st_file_attributes=0
+            )
 
             def fake_lstat(path_self: Path, **kwargs):
                 if path_self in (bin_file, nested_file):
@@ -318,6 +320,37 @@ class CheckInstallTests(unittest.TestCase):
                 ValueError, "installation tree contains a symlink"
             ):
                 MOD.validate(dest_str, ["tree:/usr/share/adapters"])
+
+    def test_rejects_reparse_points_without_pathlib_junction_support(self) -> None:
+        with self._virtual_posix_root() as (dest_str, stage, _):
+            tree = stage / "share/adapters"
+            tree.mkdir(parents=True)
+            leaf = tree / "config.json"
+            leaf.write_text("{}", encoding="utf-8")
+            original = Path.lstat
+
+            def with_reparse_point(path: Path):
+                if marked in path.parents:
+                    self.fail(f"probed a descendant of a reparse point: {path}")
+                info = original(path)
+                if path == marked:
+                    return mock.Mock(
+                        st_mode=info.st_mode,
+                        st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    )
+                return info
+
+            for marked, target, message in (
+                (stage / "share", "file:/share/adapters/config.json", "must not be"),
+                (leaf, "file:/share/adapters/config.json", "must not be"),
+                (leaf, "tree:/share/adapters", "tree contains"),
+            ):
+                with (
+                    self.subTest(marked=marked, target=target),
+                    mock.patch.object(Path, "lstat", with_reparse_point),
+                    self.assertRaisesRegex(ValueError, message + " a symlink"),
+                ):
+                    MOD.validate(dest_str, [target])
 
     @unittest.skipUnless(os.name == "nt", "Windows NTFS junction test")
     def test_rejects_windows_junction_in_ancestors_and_tree(self) -> None:
