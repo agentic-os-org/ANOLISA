@@ -474,10 +474,35 @@ When IDs map to the same directory name, the runner gives each a separate
 profile. It adds a suffix if a file, symlink, or directory without matching
 ownership already occupies the path. Only an exact instance ID match allows
 `--redo` to replace a profile. Find the actual paths in `openclaw_profile_dirs`
-in `run_metadata.json`. Before workspace setup, the adapter requires at least
-one letter or digit in each ID and rejects control characters and standalone
-`.` or `..` segments separated by either slash or backslash. IDs such as
-`org/repo__1` and `.v1-test` remain valid.
+in `run_metadata.json`. Before pulling Docker images or setting up workspaces,
+the adapter validates each `instance_id` with `ValueError`: it rejects untrimmed
+IDs (leading or trailing whitespace), requires at least one letter or digit, and
+rejects control characters and standalone `.` or `..` segments separated by
+either slash or backslash. IDs such as `org/repo__1` and `.v1-test` remain valid.
+
+`OpenClawAdapter` also validates `cli_path` on initialization with `ValueError`,
+rejecting blank values, control characters (including Unicode `Cc`), bare `~`,
+trailing-separator or `.`/`..` directory paths, and explicit paths pointing to
+an existing directory (for example `./openclaw` when that directory exists in
+the working directory). Leading `~/` expands against a non-blank home directory,
+`./~/...` stays anchored to the current working directory without expanding `~`,
+and bare command names such as `openclaw` still resolve via `PATH` even if a
+same-named directory exists locally.
+
+On both non-zero OpenClaw exits and watchdog timeouts (`AgentTimeoutError`), the
+adapter saves a per-instance diagnostic log under `<output>/run/openclaw-errors/`
+(prefixed with `instance_id=` and `session_id=`). Distinct instance IDs whose
+sanitized stems collide or exceed filename limits write to separate bounded
+SHA-256 fallback files rather than overwriting another instance's log, while
+reruns for the same `instance_id` update its existing file in place. Watchdog
+timeouts record `openclaw_returncode: "timeout"` (distinguishing them from
+numeric exit codes and pre-run failures) and still write requested `--tokenless`
+partial-output evidence and `--headroom` proxy counter deltas under
+`openclaw-tokenless-evidence/` and `openclaw-headroom-evidence/` using the same
+collision-safe naming. Check `openclaw_error_log`,
+`metadata.openclaw_tokenless_evidence_path`, and
+`metadata.openclaw_headroom_evidence_path` in `run/results/*.json` for the exact
+artifact paths.
 
 For baseline and single-treatment runs, the runner disables any inherited
 `tokenless` or `headroom` plugin the run did not request. It removes the plugin
@@ -876,7 +901,9 @@ output/
 │   │   └── <instance_id>/
 │   ├── openclaw-errors/
 │   │   └── <instance_id>.log
-│   └── openclaw-tokenless-evidence/
+│   ├── openclaw-tokenless-evidence/
+│   │   └── <instance_id>.json
+│   └── openclaw-headroom-evidence/
 │       └── <instance_id>.json
 ├── evaluate/
 │   ├── swe-runner.evaluate.log
@@ -912,8 +939,9 @@ exact ID. Use the recorded `input_manifest_path` / `manifest_path` to locate fil
 New writes use this convention; older recorded paths remain valid and no legacy
 directories are removed automatically.
 | `run/openclaw-profiles/` | OpenClaw local per-instance profiles and session artifacts |
-| `run/openclaw-errors/*.log` | stdout/stderr for non-zero OpenClaw local exits |
-| `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs |
+| `run/openclaw-errors/*.log` | Per-instance stdout/stderr for non-zero OpenClaw local exits and timeout diagnostics (including partial output) for watchdog timeouts; colliding or overlong stems use bounded SHA-256 suffixes (exact path in `openclaw_error_log` inside `run/results/*.json`) |
+| `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs, including partial-output hook markers captured on watchdog timeouts (collision-safe filenames; exact path in `metadata.openclaw_tokenless_evidence_path`) |
+| `run/openclaw-headroom-evidence/*.json` | Configuration and proxy-delta evidence for `--headroom` runs, including counter deltas captured on watchdog timeouts (collision-safe filenames; exact path in `metadata.openclaw_headroom_evidence_path`) |
 | `evaluate/<model>.<run_id>.json` | SWE-bench evaluation summary report |
 | `evaluate/prediction-inputs/<sha256>.json` | Exact normalized predictions passed to the harness. The evaluation log records the path and run ID. |
 | `evaluate/predictions.normalized.json` | Latest published normalized predictions, for compatibility |
@@ -1012,8 +1040,39 @@ Check:
 - `which openclaw`
 - `OPENCLAW_CONFIG_PATH`
 - `~/.openclaw/openclaw.json`
-- `output/run/openclaw-profiles/<profile_dir>/openclaw.json`
-- `output/run/openclaw-errors/<instance_id>.log`
+- `output/run/openclaw-profiles/<profile_dir>/openclaw.json` (find the exact
+  `<profile_dir>` via `openclaw_profile_dirs` in `output/run/run_metadata.json`)
+- `output/run/results/*.json` (inspect `error`, `openclaw_returncode`,
+  `openclaw_error_log`, and `metadata.openclaw_tokenless_evidence_path` /
+  `metadata.openclaw_headroom_evidence_path`)
+- `output/run/openclaw-errors/` (use the exact file from `openclaw_error_log`;
+  colliding or overlong sanitized stems receive bounded SHA-256 fallback
+  filenames instead of overwriting `<stem>.log`, and symlinked `output_dir` or
+  `openclaw-errors/` directories are skipped)
+- `output/run/openclaw-tokenless-evidence/` and
+  `output/run/openclaw-headroom-evidence/` when `--tokenless` or `--headroom`
+  was requested (use the paths in `metadata` from `output/run/results/*.json`)
+
+How to distinguish failure types:
+
+- **Watchdog timeout vs. non-zero exit**: Watchdog timeouts record
+  `openclaw_returncode: "timeout"` in `output/run/results/*.json`, save the
+  timeout message and any captured partial output to `openclaw_error_log`, and
+  still emit requested `--tokenless` / `--headroom` evidence files and metadata
+  (if evidence collection itself failed, `metadata` records
+  `openclaw_tokenless_evidence_error` or `openclaw_headroom_evidence_error`).
+  Non-zero CLI exits record a numeric `openclaw_returncode` alongside
+  `openclaw_error_log`.
+- **Fast-fail CLI path or instance ID validation (`ValueError`)**: Invalid
+  `cli_path` values (blank strings, control characters, bare `~`, `.`/`..`,
+  trailing-separator paths, or explicit paths to an existing directory such as
+  `./openclaw`) fail immediately with `ValueError` when constructing
+  `OpenClawAdapter`, distinct from a missing executable on `PATH` (bare command
+  names like `openclaw` still resolve via `PATH`). Untrimmed `instance_id`
+  values (leading/trailing whitespace) and unsafe IDs fail fast with
+  `ValueError` in `prepare()` before Docker image pulls, recording a
+  `Prepare error:` in `output/run/results/*.json` with no `openclaw_returncode`
+  or `openclaw-errors/` log.
 
 The OpenClaw adapter does not mutate the base config file. It copies the base
 config and modifies only the per-instance profile config.

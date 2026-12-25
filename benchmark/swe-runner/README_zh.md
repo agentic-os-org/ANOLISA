@@ -440,9 +440,26 @@ OpenClaw profile、session 和 sandbox agent。
 如果路径已被文件、符号链接或归属不符或不明的目录占用，runner 会给目录名加上后缀。
 只有原始实例 ID 完全匹配时，`--redo` 才会替换原有 profile。
 可在 `run_metadata.json` 的 `openclaw_profile_dirs` 中查看实际路径。
-适配器在准备工作区前检查 ID 是否至少含一个字母或数字。ID 不能含控制字符，
-也不能含以正斜杠或反斜杠分隔的独立 `.` 或 `..` 路径段。
-`org/repo__1` 和 `.v1-test` 等 ID 仍然有效。
+适配器在拉取 Docker 镜像或准备工作区前会校验 `instance_id`，无效时抛出 `ValueError`：
+拒绝首尾含空白字符的未裁剪 ID，要求至少含一个字母或数字，且不能含控制字符或以正斜杠、
+反斜杠分隔的独立 `.` 或 `..` 路径段。`org/repo__1` 和 `.v1-test` 等 ID 仍然有效。
+
+`OpenClawAdapter` 在初始化时也会校验 `cli_path`，无效时直接抛出 `ValueError`：
+拒绝空白值、控制字符（含 Unicode `Cc`）、单独的 `~`、带末尾分隔符或 `.`/`..` 的目录路径，
+以及显式指向已有目录的路径（例如当前工作目录下存在同名目录时的 `./openclaw`）。
+以 `~/` 开头的路径会按非空主目录展开，`./~/...` 保持锚定到当前工作目录而不展开 `~`，
+而 `openclaw` 这类裸命令名即使当前目录存在同名文件夹，仍按 `PATH` 解析。
+
+在 OpenClaw 非零退出或触发 watchdog 超时（`AgentTimeoutError`）时，适配器都会在
+`<output>/run/openclaw-errors/` 下写入带 `instance_id=` 和 `session_id=` 头部的单实例
+诊断日志。不同实例 ID 规范化后的文件名冲突或超长时，会使用长度受限的 SHA-256 后缀文件
+分别保存而不会互相覆盖；同一 `instance_id` 重跑时会原地更新其已有日志。Watchdog 超时会
+将 `openclaw_returncode` 记录为 `"timeout"`（区别于数字退出码和准备阶段失败），并继续
+把本次启用的 `--tokenless` 部分输出标记或 `--headroom` 代理计数增量写入
+`openclaw-tokenless-evidence/` 和 `openclaw-headroom-evidence/`（同样防文件名冲突）。
+排查时请以 `run/results/*.json` 中的 `openclaw_error_log`、
+`metadata.openclaw_tokenless_evidence_path` 和
+`metadata.openclaw_headroom_evidence_path` 为准定位具体产物。
 
 在基线和单插件实验中，如果基础配置包含本次未指定的 `tokenless` 或 `headroom`，
 运行器会在实例配置中禁用该插件，从 `plugins.allow` 中移除其 ID，并从
@@ -770,7 +787,9 @@ output/
 │   │   └── <instance_id>/
 │   ├── openclaw-errors/
 │   │   └── <instance_id>.log
-│   └── openclaw-tokenless-evidence/
+│   ├── openclaw-tokenless-evidence/
+│   │   └── <instance_id>.json
+│   └── openclaw-headroom-evidence/
 │       └── <instance_id>.json
 ├── evaluate/
 │   ├── swe-runner.evaluate.log
@@ -802,8 +821,9 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 `input_manifest_path` / `manifest_path` 定位文件。新写入采用此规则，旧记录路径仍有效，
 不会自动删除既有目录。
 | `run/openclaw-profiles/` | OpenClaw local 每实例 profile 和 session 产物 |
-| `run/openclaw-errors/*.log` | OpenClaw local 非零退出时的 stdout/stderr |
-| `run/openclaw-tokenless-evidence/*.json` | `--tokenless` 运行的配置和运行期证据摘要 |
+| `run/openclaw-errors/*.log` | OpenClaw local 非零退出时的 stdout/stderr，以及 watchdog 超时的诊断日志（含已捕获的部分输出）；文件名冲突或超长时追加受限 SHA-256 后缀（精确路径见 `run/results/*.json` 中的 `openclaw_error_log`） |
+| `run/openclaw-tokenless-evidence/*.json` | `--tokenless` 运行的配置和运行期证据摘要，包含 watchdog 超时时从部分输出提取的 hook 标记（防冲突命名，精确路径见 `metadata.openclaw_tokenless_evidence_path`） |
+| `run/openclaw-headroom-evidence/*.json` | `--headroom` 运行的配置和代理计数增量证据摘要，包含 watchdog 超时时的代理流量/压缩增量（防冲突命名，精确路径见 `metadata.openclaw_headroom_evidence_path`） |
 | `evaluate/*.json` | SWE-bench evaluation 汇总报告 |
 | `analyze-traces/trace_details/*.csv` | 每条 trace 的基础指标 |
 | `analyze-traces/trace_summary.csv` | 每个实例的汇总指标 |
@@ -898,8 +918,33 @@ which openclaw
 - `which openclaw`
 - `OPENCLAW_CONFIG_PATH`
 - `~/.openclaw/openclaw.json`
-- `output/run/openclaw-profiles/<profile_dir>/openclaw.json`
-- `output/run/openclaw-errors/<instance_id>.log`
+- `output/run/openclaw-profiles/<profile_dir>/openclaw.json`（可通过
+  `output/run/run_metadata.json` 中的 `openclaw_profile_dirs` 查到精确的 `<profile_dir>`）
+- `output/run/results/*.json`（核对 `error`、`openclaw_returncode`、`openclaw_error_log`
+  以及 `metadata.openclaw_tokenless_evidence_path` /
+  `metadata.openclaw_headroom_evidence_path`）
+- `output/run/openclaw-errors/`（按 `openclaw_error_log` 记录的精确文件打开；规范化名冲突
+  或超长的实例 ID 会使用受限 SHA-256 后缀而非覆盖 `<stem>.log`；符号链接形式的
+  `output_dir` 或 `openclaw-errors/` 目录会被拒绝写入）
+- `output/run/openclaw-tokenless-evidence/` 与 `output/run/openclaw-headroom-evidence/`
+  （启用 `--tokenless` 或 `--headroom` 时按 `output/run/results/*.json` 的 `metadata`
+  路径查找）
+
+如何区分失败类型：
+
+- **Watchdog 超时 vs. 非零退出**：Watchdog 超时会在 `output/run/results/*.json` 中将
+  `openclaw_returncode` 记为 `"timeout"`，将超时信息及已捕获的部分输出写入
+  `openclaw_error_log`，并继续生成本次请求的 `--tokenless` / `--headroom` 证据文件与
+  元数据（若证据采集本身失败，`metadata` 中会记录 `openclaw_tokenless_evidence_error` 或
+  `openclaw_headroom_evidence_error`）。普通 CLI 非零退出则记录数字形式的
+  `openclaw_returncode` 并关联 `openclaw_error_log`。
+- **CLI 路径或实例 ID 快速失败校验（`ValueError`）**：非法的 `cli_path`（空白字符串、
+  控制字符、单独的 `~`、`.`/`..`、带末尾分隔符的路径，或 `./openclaw` 等显式指向已有目录
+  的路径）会在构造 `OpenClawAdapter` 时立即抛出 `ValueError`，区别于 `PATH` 中找不到可执行
+  文件（`openclaw` 等裸命令名仍通过 `PATH` 查找）。首尾带空白的未裁剪 `instance_id` 及不安全
+  ID 会在 `prepare()` 拉取 Docker 镜像前直接抛出 `ValueError`，批量运行结果会在
+  `output/run/results/*.json` 中记为 `Prepare error:`，且不产生 `openclaw_returncode` 或
+  `openclaw-errors/` 日志。
 
 OpenClaw adapter 不会改写基础配置文件；它只复制基础配置并修改每个实例自己的
 profile 配置。
