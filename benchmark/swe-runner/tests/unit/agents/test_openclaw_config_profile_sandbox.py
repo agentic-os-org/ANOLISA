@@ -35,6 +35,7 @@ from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
 from swe_runner.agents.openclaw.sandbox import (
     OpenClawSandboxManager,
     OpenClawSandboxSpec,
+    _configure_arm_plugins,
     validate_staged_openclaw_profile,
 )
 from swe_runner.common.commands import CommandResult
@@ -308,3 +309,23 @@ def test_sandbox_configure_preserves_valid_null_slots_and_json5_comments(tmp_pat
     assert written["agents"]["defaults"]["params"] == {"temperature": 0.0, "top_p": 1, "seed": 0}
     assert written["plugins"]["slots"] is None
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    ("tokenless", "headroom", "expected_slots"),
+    [
+        (False, False, None),
+        (True, False, None),
+        (False, True, {"contextEngine": "headroom"}),
+    ],
+)
+def test_configure_arm_plugins_treats_null_slots_as_an_empty_slot_map(
+    tokenless: bool, headroom: bool, expected_slots: dict[str, str] | None
+) -> None:
+    config: dict[str, object] = {"agents": {"list": []}, "plugins": {"slots": None}}
+
+    _configure_arm_plugins(config, tokenless=tokenless, headroom=headroom)
+
+    plugins = config["plugins"]
+    assert isinstance(plugins, dict)
+    assert plugins["slots"] == expected_slots

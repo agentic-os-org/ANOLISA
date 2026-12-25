@@ -507,7 +507,7 @@ def _configure_arm_plugins(config: dict[str, object], *, tokenless: bool, headro
     allowed = _plugin_list(plugins, "allow")
     denied = _plugin_list(plugins, "deny")
     slots = plugins.get("slots", {})
-    if slots is None and not headroom:
+    if slots is None:
         slots = {}
     if not isinstance(slots, dict):
         raise RuntimeError("Invalid OpenClaw config: plugins.slots must be an object")
