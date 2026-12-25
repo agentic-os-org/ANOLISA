@@ -523,6 +523,17 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     # Configure LLM judge
     judge = None
     normalized_judge = _normalize_judge_config(judge_config)
+    if not normalized_judge and any(
+        isinstance(event, dict)
+        and event.get("type") == "grading_result"
+        and event.get("judge_calls")
+        for event in _existing
+    ):
+        # Some graders return only robustness points when judge is None.
+        raise ValueError(
+            "The previous grade used a judge. To regrade, supply --judge-model "
+            "and connection settings, JUDGE_* variables or judge_config."
+        )
     if normalized_judge:
         try:
             configured = LLMJudge(
