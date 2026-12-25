@@ -31,10 +31,16 @@ import argparse
 import ipaddress
 import json
 import math
+import os
 import sys
 from urllib.parse import urlsplit
 
 from mcp.types import ImageContent, TextContent
+
+if __package__:
+    from .runtime_paths import validate_runtime_file_path
+else:  # Also support running mcp_sandbox_tools.py directly.
+    from runtime_paths import validate_runtime_file_path  # type: ignore[no-redef]
 
 try:
     import httpx
@@ -359,6 +365,26 @@ def _format_browser_screenshot_result(raw: str) -> list:
     return result if result else [TextContent(type="text", text=raw)]
 
 
+def _load_sandbox_task_id(task_yaml: str | os.PathLike[str] | None) -> str:
+    """Validate an optional ``--task-yaml`` path and extract its task_id."""
+    if task_yaml is None:
+        return "sandbox"
+    task_path = validate_runtime_file_path(
+        task_yaml, label="--task-yaml", must_exist=True
+    )
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        with open(task_path, encoding="utf-8-sig") as f:
+            task_data = yaml.safe_load(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Failed to read --task-yaml {task_path}: {exc}") from exc
+    if not isinstance(task_data, dict):
+        raise ValueError(f"--task-yaml must contain a YAML mapping: {task_path}")
+    raw_id = task_data.get("task_id")
+    return raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "sandbox"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sandbox-url", required=True,
@@ -370,15 +396,10 @@ def main():
     sandbox_url = args.sandbox_url
 
     # Derive task ID for MCP server naming
-    task_id = "sandbox"
-    if args.task_yaml:
-        try:
-            import yaml
-            with open(args.task_yaml) as f:
-                task_data = yaml.safe_load(f)
-            task_id = task_data.get("task_id", "sandbox")
-        except Exception:
-            pass
+    try:
+        task_id = _load_sandbox_task_id(args.task_yaml)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     print(f"[mcp-sandbox] Starting MCP sandbox bridge", file=sys.stderr)
     print(f"[mcp-sandbox] Container URL: {sandbox_url}", file=sys.stderr)

@@ -49,6 +49,11 @@ except ImportError:
     print("pyyaml required: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
 
+if __package__:
+    from .runtime_paths import validate_runtime_file_path
+else:  # Also support running mcp_mock_services.py directly.
+    from runtime_paths import validate_runtime_file_path  # type: ignore[no-redef]
+
 
 _JSON_TYPE_MAP = {
     "string": str,
@@ -304,7 +309,10 @@ class MockServiceManager:
     """Manages claw-eval mock service processes + exposes them via HTTP and MCP."""
 
     def __init__(self, task_yaml_path: str | Path, port_offset: int = 0) -> None:
-        self.task_yaml_path = Path(task_yaml_path).resolve()
+        validated_path = validate_runtime_file_path(
+            task_yaml_path, label="--task-yaml", must_exist=True
+        )
+        self.task_yaml_path = validated_path.resolve()
         self.task_dir = self.task_yaml_path.parent
         # task YAML is at: claw-eval/tasks/<ID>/task.yaml
         # project root (claw-eval/) is parent.parent.parent
@@ -313,8 +321,13 @@ class MockServiceManager:
         if self.port_offset < 0:
             raise ValueError(f"port_offset must be non-negative, got {self.port_offset!r}")
 
-        with open(self.task_yaml_path, encoding="utf-8") as f:
-            loaded = yaml.safe_load(f)
+        try:
+            with open(self.task_yaml_path, encoding="utf-8-sig") as f:
+                loaded = yaml.safe_load(f)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ValueError(
+                f"Failed to read --task-yaml {self.task_yaml_path}: {exc}"
+            ) from exc
         self.task = loaded if isinstance(loaded, dict) else {}
 
         self.services = _validate_services_list(self.task.get("services"))
@@ -799,7 +812,13 @@ def main():
                         help="Offset for all service ports (enables parallel runs)")
     args = parser.parse_args()
 
-    manager = MockServiceManager(args.task_yaml, port_offset=args.port_offset)
+    try:
+        task_path = validate_runtime_file_path(
+            args.task_yaml, label="--task-yaml", must_exist=True
+        )
+        manager = MockServiceManager(task_path, port_offset=args.port_offset)
+    except ValueError as exc:
+        parser.error(str(exc))
     task_id = manager.task.get("task_id", "?")
     print(f"[mcp-mock] Task: {task_id}", file=sys.stderr)
     print(f"[mcp-mock] Services: {len(manager.services)}, Tools: {len(manager.tool_endpoints)}", file=sys.stderr)
