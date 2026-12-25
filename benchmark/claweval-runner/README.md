@@ -615,10 +615,19 @@ conversion, dialogue history and prompt output ignore it only at the start
 of the file. If an older trace lacks the first message or its token counts,
 convert the original session again.
 
-For standalone trace conversion, give `--output` a path separate from
-`--session`, `--task-yaml` and `--audit-data`. The converter rejects aliases
-of these inputs and replaces an existing trace only after writing the
-complete JSONL file. A symlink to a separate destination keeps its target.
+For standalone trace conversion (`python -m ce_runner.session_trace_converter`),
+give `--output` a path separate from `--session`, `--task-yaml` and
+`--audit-data`. Before reading files, fetching HTTP audits or creating
+directories, the CLI validates all supplied file paths (including an explicit
+blank `--audit-data ""`) and exits with status 2 on blank values, Unicode `Cc`
+control characters, trailing platform separators (preserving POSIX literal
+trailing `\`), unavailable/blank home directories for leading `~`, directories,
+broken symlinks, non-regular files, non-directory ancestors, unreadable or
+non-mapping `--task-yaml`, unreadable or non-object `--audit-data`, or
+`--output` aliasing an input; literal spaces are preserved and `./~/...` stays
+anchored to the current directory. The converter replaces an existing trace only
+after writing the complete JSONL file. A symlink to a separate destination keeps
+its target.
 
 Use the task YAML from the same run. If a native mock or sandbox call and
 its result identify a different task's MCP server, conversion stops before
@@ -964,6 +973,17 @@ launcher still applies the address-space limit before running the service.
 |--------|---------|---------------|
 | `claw-eval-mock-<task_id>` | Mock services (email, calendar, etc.) running on host | `gmail_list_messages`, `calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | Sandbox bridge routing to Docker container | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` |
+
+Both MCP bridge CLIs (`python -m ce_runner.mcp_mock_services` and
+`python -m ce_runner.mcp_sandbox_tools`) validate `--task-yaml` before starting
+mock services or FastMCP and exit with status 2 on blank, control-character,
+directory, broken-symlink, non-regular, non-directory-ancestor,
+unavailable-home `~`, or unreadable YAML paths (plus missing `--task-yaml` in
+`mcp_mock_services` and existing non-mapping YAML in `mcp_sandbox_tools`).
+Literal spaces and POSIX trailing `\` are preserved, `./~/...` stays anchored
+to the current directory, and omitting `--task-yaml` or passing a missing
+regular file path in `mcp_sandbox_tools` continues to default to the `sandbox`
+server name.
 
 The sandbox bridge retries connection setup failures. If the connection
 resets or the HTTP response breaks after delivery, it only retries `Read`,

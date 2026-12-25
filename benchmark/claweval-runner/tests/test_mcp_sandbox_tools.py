@@ -503,33 +503,37 @@ class TestMcpToolDiscoveryDiagnostic:
         """Diagnostic: ce_runner.mcp_sandbox_tools module can be imported."""
         import ce_runner.mcp_sandbox_tools  # noqa: F401
 
-    def test_diag_mcp_sandbox_tools_starts_without_container(self):
+    def test_diag_mcp_sandbox_tools_starts_without_container(self, tmp_path):
         """Diagnostic: MCP sandbox tools process starts (even without container).
 
         The process should start and stay alive for stdin/stdout MCP transport,
         even if the sandbox URL is unreachable. Gateway starts the process and
         queries tools; tool *calls* will fail but *discovery* should succeed.
         """
+        task_yaml = tmp_path / "task.yaml"
+        task_yaml.write_text(f"task_id: {TEST_TASK_ID}\n", encoding="utf-8")
         proc = subprocess.Popen(
             [_PYTHON, "-m", "ce_runner.mcp_sandbox_tools",
              "--sandbox-url", "http://localhost:99999",
-             "--task-yaml", TEST_TASK_YAML],
+             "--task-yaml", str(task_yaml)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        time.sleep(2)
+        try:
+            time.sleep(2)
 
-        poll = proc.poll()
-        if poll is not None:
-            stderr = proc.stderr.read().decode()
-            pytest.fail(
-                f"MCP sandbox process exited immediately (code={poll}). "
-                f"stderr: {stderr[:500]}"
-            )
-
-        proc.terminate()
-        proc.wait(timeout=5)
+            poll = proc.poll()
+            if poll is not None:
+                stderr = proc.stderr.read().decode()
+                pytest.fail(
+                    f"MCP sandbox process exited immediately (code={poll}). "
+                    f"stderr: {stderr[:500]}"
+                )
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
         print("[OK] mcp_sandbox_tools process starts and stays alive")
 
     def test_diag_tool_naming_convention(self):

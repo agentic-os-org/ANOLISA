@@ -32,13 +32,20 @@ import ipaddress
 import json
 import math
 import os
+import stat
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from mcp.types import ImageContent, TextContent
 
-from .worker_paths import has_control_chars, validate_file_path
+if __package__:
+    from .worker_paths import has_control_chars, validate_file_path
+else:  # Also support running mcp_sandbox_tools.py directly.
+    from worker_paths import (  # type: ignore[no-redef]
+        has_control_chars,
+        validate_file_path,
+    )
 
 try:
     import httpx
@@ -424,16 +431,24 @@ def _resolve_sandbox_task_id(task_yaml: str | os.PathLike[str] | None) -> str:
     if not os.path.lexists(validated):
         return "sandbox"
     try:
+        target_st = os.stat(validated)
+    except FileNotFoundError as exc:
+        raise ValueError(f"--task-yaml is a broken symlink: {validated}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid --task-yaml {validated}: {exc}") from exc
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"--task-yaml must be a regular file: {validated}")
+    try:
         import yaml  # type: ignore[import-untyped]
-        with open(validated, encoding="utf-8") as f:
+
+        with open(validated, encoding="utf-8-sig") as f:
             task_data = yaml.safe_load(f)
-        if isinstance(task_data, dict):
-            raw_id = task_data.get("task_id")
-            if isinstance(raw_id, str) and raw_id.strip():
-                return raw_id
-    except Exception:
-        pass
-    return "sandbox"
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Failed to read --task-yaml {validated}: {exc}") from exc
+    if not isinstance(task_data, dict):
+        raise ValueError(f"--task-yaml must contain a YAML mapping: {validated}")
+    raw_id = task_data.get("task_id")
+    return raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "sandbox"
 
 
 def main():
@@ -453,7 +468,10 @@ def main():
     sandbox_url = args.sandbox_url
 
     # Derive task ID for MCP server naming
-    task_id = _resolve_sandbox_task_id(args.task_yaml)
+    try:
+        task_id = _resolve_sandbox_task_id(args.task_yaml)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     print(f"[mcp-sandbox] Starting MCP sandbox bridge", file=sys.stderr)
     print(f"[mcp-sandbox] Container URL: {sandbox_url}", file=sys.stderr)
