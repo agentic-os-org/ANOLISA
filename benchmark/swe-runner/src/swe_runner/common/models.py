@@ -86,6 +86,40 @@ def _is_valid_repository_segment(segment: str) -> bool:
     return bool(_REPOSITORY_SEGMENT_RE.fullmatch(segment))
 
 
+_DOCKER_PULL_REGISTRY_ERROR = (
+    "must be a valid Docker pull registry "
+    "(explicit registry host[:port] with optional lowercase repository path segments)"
+)
+
+
+def _is_explicit_registry_host(segment: str) -> bool:
+    return (segment.lower() == "localhost" or any(ch in segment for ch in ".:[]")) and _is_valid_registry(segment)
+
+
+def validate_docker_pull_registry(value: str | None) -> str | None:
+    """Validate and normalize an optional Docker pull registry override."""
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or "\\" in value
+        or "://" in value
+        or any(ch in "?#@" for ch in value)
+    ):
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    candidate = value[:-1] if value.endswith("/") else value
+    if not candidate:
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    registry, *repository_segments = candidate.split("/")
+    if not _is_explicit_registry_host(registry):
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    if not all(_is_valid_repository_segment(segment) for segment in repository_segments):
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    return candidate
+
+
 def _split_namespace_parts(value: str) -> tuple[str | None, list[str]]:
     segments = value.split("/")
     first = segments[0]
@@ -215,6 +249,11 @@ class AgentConfig(BaseModel):
         if self.tokenless and self.headroom:
             raise ValueError("tokenless and headroom are mutually exclusive")
         return self
+
+    @field_validator("docker_pull_registry")
+    @classmethod
+    def validate_pull_registry(cls, value: str | None) -> str | None:
+        return validate_docker_pull_registry(value)
 
     @field_validator("skills_dir", "prompts_dir", "base_config")
     @classmethod

@@ -234,8 +234,11 @@ swe-runner run --agent cosh --subset lite --redo
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用
-`--docker-pull-registry`。runner 会先从该 registry 拉取镜像，再 tag
-回原始镜像名供后续流程使用。
+`--docker-pull-registry`。runner 会在创建日志、环境检查或拉取镜像之前校验该值：
+它必须是显式 registry 主机（可选 `:port`，例如 `registry.example.com`、
+`localhost:5000`、`127.0.0.1:5000` 或 `[::1]:5000`）及可选的小写仓库路径段，
+不允许 URL 协议头、tag、digest、空白字符或空值/纯斜杠；单个末尾 `/` 会被规范化去掉。
+校验通过后，runner 会先从该 registry 拉取镜像，再 tag 回原始镜像名供后续流程使用。
 
 ```bash
 swe-runner run \
@@ -346,7 +349,7 @@ Host 二进制必须是可执行的普通文件（包括指向可执行文件的
 | `--instance-id, -i` | 无 | 指定实例 ID，多个用逗号分隔 |
 | `--instances-file` | 无 | UTF-8 ID 文件，一行一个，与 `--instance-id` 互斥 |
 | `--workers, -w` | `1` | 并发 worker 数 |
-| `--docker-pull-registry` | 无 | Docker pull 时使用的 registry host |
+| `--docker-pull-registry` | 无 | Docker pull 使用的显式 registry `host[:port]`（可选小写仓库路径前缀） |
 | `--use-skill` | `false` | 从 `--skills-dir` 读取 skill 资源 |
 | `--skills-dir` | 无 | skill 资源根目录 |
 | `--per-case-prompt` | `false` | 从 `--prompts-dir` 读取 per-instance prompt |

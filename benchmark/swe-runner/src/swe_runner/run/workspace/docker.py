@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from swe_runner.common.commands import run_command
+from swe_runner.common.models import validate_docker_pull_registry
 from swe_runner.run.workspace.docker_refs import (
     build_pull_image_name,
     default_work_dir,
@@ -149,7 +150,8 @@ def pull_docker_image(
     canonical_image = image_name.strip()
     if not canonical_image:
         raise ValueError("Docker image name must not be empty")
-    pull_image_name = build_pull_image_name(canonical_image, pull_registry)
+    normalized_registry = validate_docker_pull_registry(pull_registry)
+    pull_image_name = build_pull_image_name(canonical_image, normalized_registry)
     pull_error: str | None = None
     try:
         pull = run_command(["docker", "pull", pull_image_name], timeout=pull_timeout)

@@ -244,8 +244,13 @@ kill or an unwritable metadata file can still leave the record incomplete.
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.
-Runner pulls from that registry first, then tags the image back to the original
-name used by the rest of the workflow.
+Runner validates the value before creating logs, running environment checks, or
+pulling images: it must be an explicit registry host with optional `:port` (for
+example `registry.example.com`, `localhost:5000`, `127.0.0.1:5000`, or
+`[::1]:5000`) plus optional lowercase repository path segments, without URL
+schemes, tags, digests, whitespace, or blank/slash-only values. A single
+trailing `/` is normalized away. Runner pulls from that registry first, then
+tags the image back to the original name used by the rest of the workflow.
 
 ```bash
 swe-runner run \
@@ -363,7 +368,7 @@ injected files are written; source permissions are preserved when copied.
 | `--instance-id, -i` | none | Instance ID, or comma-separated instance IDs |
 | `--instances-file` | none | UTF-8 ID file, one per line; excludes `--instance-id` |
 | `--workers, -w` | `1` | Number of parallel workers |
-| `--docker-pull-registry` | none | Registry host used as the Docker pull source |
+| `--docker-pull-registry` | none | Explicit registry host[:port] (with optional lowercase repo prefix) used as the Docker pull source |
 | `--use-skill` | `false` | Load skill resources from `--skills-dir` |
 | `--skills-dir` | none | Skill resource root directory |
 | `--per-case-prompt` | `false` | Load per-instance prompt files from `--prompts-dir` |
