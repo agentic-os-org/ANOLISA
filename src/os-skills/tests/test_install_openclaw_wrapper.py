@@ -250,6 +250,24 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
                 self.assertIn("missing value for --provider", proc.stderr)
                 self.assertIsNone(captured)
 
+    def test_whitespace_only_apikey_value_is_rejected(self) -> None:
+        for value in ("   ", "\t", "\u00a0", "\u3000", " \u00a0 "):
+            for argv in (["--apikey", value], [f"--apikey={value}"]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv, locale="C")
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("missing value for --apikey", proc.stderr)
+                    self.assertIsNone(captured)
+
+    def test_provider_alias_with_embedded_or_trailing_control_chars_is_rejected(self) -> None:
+        for value in ("coding\n", "\ncoding", "payg\r", "token\x1c", "custom\n"):
+            for argv in (["--provider", value], [f"--provider={value}"]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv, locale="C")
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("control characters", proc.stderr)
+                    self.assertIsNone(captured)
+
     def test_unicode_space_padded_alias_keeps_its_plan_endpoint_in_the_c_locale(self) -> None:
         config = self._run_real_wrapper("\u00a0coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", locale="C")
         providers = config["models"]["providers"]

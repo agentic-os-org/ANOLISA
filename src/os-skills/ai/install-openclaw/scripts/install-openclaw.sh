@@ -62,11 +62,17 @@ append_option() {
 append_provider() {
   local provider="$1"
   local normalized
-  normalized="$(trim_provider_value "$provider" | tr 'A-Z' 'a-z')"
+  normalized="$(trim_provider_value "$provider" | LC_ALL=C tr 'A-Z' 'a-z')"
   [ -n "$normalized" ] || {
     echo "missing value for --provider" >&2
     exit 1
   }
+  case "$provider" in
+    *$'\n'*|*$'\r'*|*$'\v'*|*$'\f'*|*$'\x1c'*|*$'\x1d'*|*$'\x1e'*|*$'\x1f'*)
+      echo "invalid value for --provider: must not contain control characters" >&2
+      exit 1
+      ;;
+  esac
   case "$normalized" in
     aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
@@ -83,6 +89,16 @@ append_provider() {
   esac
 }
 
+require_nonblank_apikey() {
+  local value="$1"
+  local trimmed
+  trimmed="$(trim_provider_value "$value")"
+  if [ -z "$trimmed" ]; then
+    echo "missing value for --apikey" >&2
+    exit 1
+  fi
+}
+
 args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -92,19 +108,17 @@ while [ "$#" -gt 0 ]; do
       break
       ;;
     --apikey)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+      if [ "$#" -lt 2 ]; then
         echo "missing value for --apikey" >&2
         exit 1
       fi
+      require_nonblank_apikey "$2"
       append_option --api-key "$2"
       shift 2
       ;;
     --apikey=*)
       apikey="${1#--apikey=}"
-      if [ -z "$apikey" ]; then
-        echo "missing value for --apikey" >&2
-        exit 1
-      fi
+      require_nonblank_apikey "$apikey"
       append_option --api-key "$apikey"
       shift
       ;;
