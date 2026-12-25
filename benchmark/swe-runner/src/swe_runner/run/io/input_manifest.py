@@ -26,6 +26,7 @@ from typing import Any
 
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.agents.input_manifest import collect_input_manifest
+from swe_runner.common.path_validation import resolve_directory_path
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.io.manifest_records import (
     canonical_json_bytes,
@@ -176,11 +177,12 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
     return manifest
 
 
-def write_input_manifest(output_dir: Path, *, agent_name: str, prepared: PreparedAgentRun) -> Path:
+def write_input_manifest(output_dir: Path | str, *, agent_name: str, prepared: PreparedAgentRun) -> Path:
     """Write ``input-manifests/<instance_id>/input_manifest.json`` atomically and return its path."""
-    path = _manifest_path(output_dir, prepared.instance.instance_id)
-    manifests_root = output_dir / _INPUT_MANIFESTS_DIR
-    for target in (output_dir, manifests_root, path.parent, path):
+    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
+    path = _manifest_path(resolved_output_dir, prepared.instance.instance_id)
+    manifests_root = resolved_output_dir / _INPUT_MANIFESTS_DIR
+    for target in (resolved_output_dir, manifests_root, path.parent, path):
         if target.is_symlink():
             raise ValueError(f"Refusing to write input manifest through symlink path: {target}")
     payload = build_input_manifest(agent_name=agent_name, prepared=prepared, manifest_path=path)

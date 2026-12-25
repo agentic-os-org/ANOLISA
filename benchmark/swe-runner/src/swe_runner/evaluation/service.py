@@ -36,8 +36,9 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from swe_runner.common.dataset_registry import resolve_dataset_source
+from swe_runner.common.dataset_registry import _has_available_home, resolve_dataset_source
 from swe_runner.common.models import EvaluationConfig
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 from swe_runner.evaluation.models import EvalReport
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ class PredictionInputError(ValueError):
     """The predictions file is unreadable or cannot be evaluated."""
 
 
-def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
+def _load_normalized_predictions(preds_path: Path | str) -> dict[str, dict[str, Any]]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
     swebench's own parser accepts both an instance_id-keyed mapping and a
@@ -75,6 +76,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     skipped entry once, and evaluate the survivors; the caller writes the
     result out and keeps the user's file untouched.
     """
+    preds_path = resolve_file_path(preds_path, label="preds_path")
     if not preds_path.exists():
         raise FileNotFoundError(f"Predictions file not found: {preds_path}")
 
@@ -420,41 +422,56 @@ def _install_swebench_rootless_copy_patch() -> None:
 
 
 def _ensure_docker_host_for_rootless_context(
-    docker_config: Path | None = None,
-    rootless_socket: Path | None = None,
+    docker_config: Path | str | None = None,
+    rootless_socket: Path | str | None = None,
 ) -> None:
     if os.environ.get("DOCKER_HOST"):
         return
 
-    docker_config = docker_config or Path.home() / ".docker" / "config.json"
+    try:
+        if docker_config is None:
+            if not _has_available_home("~"):
+                return
+            home = Path.home()
+            if has_control_chars(str(home)):
+                return
+            resolved_config = home / ".docker" / "config.json"
+        else:
+            resolved_config = resolve_file_path(docker_config, label="docker_config")
+        if rootless_socket is not None:
+            resolved_socket: Path | None = resolve_file_path(rootless_socket, label="rootless_socket")
+        else:
+            resolved_socket = None
+    except (RuntimeError, ValueError):
+        return
     # os.getuid 在原生 Windows 等平台不存在：默认 socket 探测按平台跳过，
     # 而不是 AttributeError 打断每次 evaluate 调用
-    if rootless_socket is None:
+    if resolved_socket is None:
         if not hasattr(os, "getuid"):
             return
-        rootless_socket = Path(f"/run/user/{os.getuid()}/docker.sock")
+        resolved_socket = Path(f"/run/user/{os.getuid()}/docker.sock")
 
     try:
         # A docker config is optional and user-owned: it can be missing, be
         # written in the platform code page, or hold a bare ``null``. Probing it
         # must never raise out of evaluation setup, so every decode and shape
         # failure maps to "no rootless context to detect".
-        config = json.loads(docker_config.read_text(encoding="utf-8"))
+        config = json.loads(resolved_config.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
 
     if not isinstance(config, dict):
         return
-    if config.get("currentContext") != "rootless" or not rootless_socket.exists():
+    if config.get("currentContext") != "rootless" or not resolved_socket.exists():
         return
 
-    os.environ["DOCKER_HOST"] = f"unix://{rootless_socket}"
+    os.environ["DOCKER_HOST"] = f"unix://{resolved_socket}"
     logger.info("EVAL_DOCKER_HOST_ROOTLESS docker_host=%s", os.environ["DOCKER_HOST"])
 
 
 def run_evaluation(
-    preds_path: Path,
-    output_dir: Path,
+    preds_path: Path | str,
+    output_dir: Path | str,
     *,
     subset: str = "lite",
     split: str = "test",
@@ -484,6 +501,9 @@ def run_evaluation(
         msg = str(first.get("msg", exc))
         raise ValueError(f"Invalid evaluation {field}: {msg}" if field else msg) from exc
 
+    preds_path = resolve_file_path(preds_path, label="preds_path")
+    output_dir = resolve_directory_path(output_dir, label="output_dir").resolve()
+
     try:
         predictions = _load_normalized_predictions(preds_path)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -494,7 +514,6 @@ def run_evaluation(
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
     _verify_report_model(predictions)
     instance_ids = list(predictions)
-    output_dir = output_dir.resolve()
 
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
@@ -595,7 +614,8 @@ def generate_report_text(report: EvalReport) -> str:
     return buf.getvalue()
 
 
-def save_report_json(report: EvalReport, output_dir: Path) -> Path:
+def save_report_json(report: EvalReport, output_dir: Path | str) -> Path:
+    output_dir = resolve_directory_path(output_dir, label="output_dir")
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "eval_report.json"
     # A short write must not destroy the previous evaluation.
