@@ -105,6 +105,45 @@ def _profile_store(profiles_root: Path, instance_id: str) -> Path:
     return profiles_root / instance_id / "agents" / instance_id / "agent" / "openclaw-agent.sqlite"
 
 
+@pytest.mark.parametrize("aggregate", [False, True])
+@pytest.mark.parametrize(
+    ("fields", "key"),
+    [
+        (r'"usage":{"input":900,"\u0069nput":12,"output":3,"cacheRead":0}', "input"),
+        ('"usage":{},"usage":{"input":12,"output":3,"cacheRead":0}', "usage"),
+    ],
+)
+def test_ambiguous_usage_cannot_corroborate_billing(tmp_path: Path, aggregate: bool, fields: str, key: str) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        if aggregate:
+            event = '{"type":"model.completed","data":{' + fields + "}}"
+            connection.execute("UPDATE trajectory_runtime_events SET event_json = ?", (event,))
+        else:
+            event = '{"message":{"role":"assistant",' + fields + "}}"
+            connection.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 1", (event,))
+
+    with pytest.raises(SqliteUsageError, match="duplicate") as error:
+        read_store_usage(store)
+    assert str(store) in str(error.value)
+    assert repr(key) in str(error.value)
+
+
+def test_duplicate_tool_fields_do_not_invalidate_usage(tmp_path: Path) -> None:
+    counters = {"input": 12, "output": 3, "cacheRead": 0}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        event = '{"message":{"role":"tool","usage":{"input":5,"input":8}}}'
+        connection.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 0", (event,))
+        other = '{"type":"progress","data":{},"data":{}}'
+        connection.execute("INSERT INTO trajectory_runtime_events VALUES (?)", (other,))
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.aggregate_agrees is True
+
+
 def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cache_read(tmp_path: Path) -> None:
     store = _write_store(
         tmp_path / "openclaw-agent.sqlite",
