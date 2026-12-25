@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -508,6 +509,44 @@ def test_setup_parallel_workers_rejects_worker_id_collision_without_writing_conf
     with (
         patch("ce_runner.tool_injector.init_config_defaults"),
         pytest.raises(ValueError, match="Duplicate ClawEval worker ID"),
+    ):
+        injector.setup_parallel_workers([str(t1), str(t2)], parallel=2)
+
+    assert cfg.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    ("prefix_len", "first_id", "second_id"),
+    [
+        (22, "x" * 30, hashlib.md5(("x" * 30).encode(), usedforsecurity=False).hexdigest()[:22]),
+        (24, "y" * 30, hashlib.md5(("y" * 30).encode(), usedforsecurity=False).hexdigest()[:24]),
+    ],
+)
+def test_setup_parallel_workers_rejects_effective_mcp_key_collision_without_writing_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix_len: int,
+    first_id: str,
+    second_id: str,
+) -> None:
+    _install_fake_claw_eval_modules(monkeypatch)
+    cfg = tmp_path / "openclaw.json"
+    original = json.dumps(
+        {"mcp": {"servers": {"keep": {}}}, "agents": {"list": [{"id": "user-main"}]}}
+    )
+    cfg.write_text(original, encoding="utf-8")
+
+    assert first_id != second_id
+    assert first_id.lower() != second_id.lower()
+    assert len(second_id) == prefix_len
+
+    t1 = _write_task_yaml(tmp_path / "a" / "task.yaml", first_id)
+    t2 = _write_task_yaml(tmp_path / "b" / "task.yaml", second_id)
+
+    injector = ToolInjector(cfg)
+    with (
+        patch("ce_runner.tool_injector.init_config_defaults"),
+        pytest.raises(ValueError, match="Duplicate effective MCP server key"),
     ):
         injector.setup_parallel_workers([str(t1), str(t2)], parallel=2)
 

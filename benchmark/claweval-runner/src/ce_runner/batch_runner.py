@@ -56,6 +56,7 @@ from .batch_resume import (
     validate_resume_args,
     write_batch_checkpoint,
 )
+from .mcp_names import mock_mcp_name, sandbox_mcp_name
 from .infra import (check_gateway, cleanup_mock_services,
                     ensure_user_session_persistent, kill_mcp_bridges,
                     reap_orphan_agent_processes, restart_gateway,
@@ -301,16 +302,25 @@ def _collect_task_inputs(
 def _validate_chunk_worker_ids(
     chunk_tasks: list[str], yaml_to_task_id: dict[str, str]
 ) -> None:
-    """Reject worker-ID collisions among tasks registered in one chunk."""
+    """Reject worker-ID and effective MCP-key collisions within one chunk."""
     seen_worker_ids: dict[str, str] = {}
+    seen_mcp_keys: dict[str, str] = {}
     for task_yaml in chunk_tasks:
-        worker_id = task_agent_id(yaml_to_task_id[task_yaml])
+        task_id = yaml_to_task_id[task_yaml]
+        worker_id = task_agent_id(task_id)
         if worker_id in seen_worker_ids:
             raise ValueError(
                 f"Duplicate ClawEval worker ID {worker_id!r}: "
                 f"{seen_worker_ids[worker_id]} and {task_yaml}"
             )
         seen_worker_ids[worker_id] = task_yaml
+        for mcp_key in (mock_mcp_name(task_id), sandbox_mcp_name(task_id)):
+            if mcp_key in seen_mcp_keys:
+                raise ValueError(
+                    f"Duplicate effective MCP server key {mcp_key!r}: "
+                    f"{seen_mcp_keys[mcp_key]} and {task_yaml}"
+                )
+            seen_mcp_keys[mcp_key] = task_yaml
 
 
 def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
