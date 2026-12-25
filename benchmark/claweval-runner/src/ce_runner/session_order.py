@@ -19,7 +19,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import TypeVar
+from typing import Any, TypeVar
 
 
 def normalize_timestamp(ts: str) -> str:
@@ -98,7 +98,11 @@ def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
 T = TypeVar("T")
 
 
-class InvalidBranch(ValueError):
+class InvalidHistory(ValueError):
+    """The conversation cannot be recovered from a partial read."""
+
+
+class InvalidBranch(InvalidHistory):
     """A linked transcript cannot establish its active history."""
 
 
@@ -143,11 +147,24 @@ def active_entries(
     yield from reversed(branch)
 
 
+def decode_event(line: str, line_number: int) -> Any:
+    """Reject repeated fields before a session or trace loses evidence."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            # Even the key could contain private tool or message data.
+            raise InvalidHistory(f"Duplicate JSON field at line {line_number}")
+        return fields
+
+    return json.loads(line, object_pairs_hook=unique_fields)
+
+
 def _dialogue_records(path: str) -> Iterator[dict]:
     with open(path, encoding="utf-8-sig") as stream:
-        for line in stream:
+        for number, line in enumerate(stream, start=1):
             try:
-                event = json.loads(line)
+                event = decode_event(line, number)
             except json.JSONDecodeError:
                 continue
             if isinstance(event, dict):
@@ -226,5 +243,5 @@ def latest_value(
     except (OSError, ValueError) as exc:
         if on_error is not None:
             on_error(exc)
-        return default if isinstance(exc, InvalidBranch) else last
+        return default if isinstance(exc, InvalidHistory) else last
     return latest if timed else last

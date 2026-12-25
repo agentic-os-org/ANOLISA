@@ -74,6 +74,7 @@ if __package__:
         _event_time,
         _session_timestamp,
         active_entries,
+        decode_event,
         normalize_timestamp,
     )
 else:  # Also support running session_trace_converter.py directly.
@@ -86,6 +87,7 @@ else:  # Also support running session_trace_converter.py directly.
         _event_time,
         _session_timestamp,
         active_entries,
+        decode_event,
         normalize_timestamp,
     )
 
@@ -704,7 +706,7 @@ def convert_session_to_trace(
             line = line.strip()
             if line:
                 try:
-                    event = json.loads(line)
+                    event = decode_event(line, line_number)
                 except json.JSONDecodeError:
                     # Ignore plain diagnostics, but never grade a partial session.
                     if line.startswith("{"):

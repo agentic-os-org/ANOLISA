@@ -138,6 +138,36 @@ def test_mixed_trace_rejected_before_grading(
     assert trace.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        '{"type":"tool_dispatch","response_status":503,"response_status":200}',
+        r'{"type":"tool_dispatch","response_status":200,"response_st\u0061tus":503}',
+        '{"type":"message","message":{"private":"one","private":"two"}}',
+        '{"type":"trace_end","failure_modes":["error"],"failure_modes":[]}',
+    ],
+)
+def test_regrade_rejects_duplicate_evidence_before_grader_lookup(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    index = 2 if "failure_modes" in row else 1
+    lines[index] = "\n" + row
+    trace.write_text("\n".join(lines), encoding="utf-8")
+    original = trace.read_bytes()
+
+    def unexpected_lookup(*args, **kwargs):
+        pytest.fail("ambiguous evidence reached the grader")
+
+    monkeypatch.setattr(grader_module, "get_grader", unexpected_lookup)
+    with pytest.raises(
+        ValueError, match=f"Duplicate JSON field at line {index + 2}"
+    ) as e:
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert "private" not in str(e.value)
+    assert trace.read_bytes() == original
+
+
 def test_concatenated_trials_preserve_both_grades(
     grader_module: ModuleType, trace: Path
 ) -> None:

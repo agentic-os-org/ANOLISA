@@ -981,6 +981,50 @@ def test_session_headers_keep_tool_evidence_and_answers_in_one_trial(
     assert trace.read_bytes() == saved
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"content":"report","content":"private"',
+        r'"cont\u0065nt":"private","content":"report"',
+        '"content":[{"type":"text","text":"report","text":"private"}]',
+    ],
+)
+def test_duplicate_answer_preserves_prior_trace(tmp_path: Path, fields: str) -> None:
+    from ce_runner.session_order import dialogue_messages
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        'diagnostic\n\n{"type":"message","message":{"role":"assistant",'
+        + fields
+        + "}}",
+        encoding="utf-8",
+    )
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous grade")
+    with pytest.raises(ValueError, match="Duplicate JSON field at line 3") as error:
+        convert_session_to_trace(
+            str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+        )
+    assert "private" not in str(error.value)
+    assert trace.read_bytes() == b"previous grade"
+    with pytest.raises(ValueError, match="Duplicate JSON field at line 3"):
+        list(dialogue_messages(str(session)))
+
+
+def test_conflicting_tail_cannot_expose_an_earlier_answer(tmp_path: Path) -> None:
+    from ce_runner import agent
+
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        '{"type":"message","message":{"role":"assistant","content":"draft"}}\n'
+        '{"type":"message","message":{"role":"assistant","content":"a","content":"b"}}',
+        encoding="utf-8",
+    )
+    assert agent._get_last_assistant_has_tool_calls(str(session)) is None
+    assert agent._build_conversation_for_user_agent(str(session)) == []
+
+
 def _turn(role: str, text: str, second: int | None, **extra: str) -> dict:
     event: dict = {
         "type": "message",
