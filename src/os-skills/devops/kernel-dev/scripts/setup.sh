@@ -20,7 +20,7 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-OS_RELEASE_FILE="/etc/os-release"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Detect architecture
 ARCH=$(uname -m)
@@ -89,34 +89,35 @@ echo ""
 
 # Install dependencies
 echo -e "${BLUE}Step 4: Installing Dependencies${NC}"
-if command -v dnf &>/dev/null; then
-    PKG_MGR="dnf"
-elif command -v yum &>/dev/null; then
-    PKG_MGR="yum"
-else
-    echo -e "  ${RED}✗${NC} No supported RPM package manager found (dnf or yum)" >&2
+if ! PKG_MGR=$(detect_package_manager); then
     exit 1
 fi
+set_package_lists
+if [ "$PKG_MGR" = apt-get ]; then
+    echo "  Updating package index..."
+    update_package_index > /dev/null 2>&1 || {
+        echo -e "  ${RED}✗${NC} Failed to update package index" >&2
+        exit 1
+    }
+    echo -e "  ${GREEN}✓${NC} Package index updated"
+fi
 echo "  Installing common packages..."
-$SUDO_CMD "$PKG_MGR" install -y \
-    gcc gcc-c++ make binutils \
-    flex bison \
-    libelf-devel openssl-devel ncurses-devel \
-    pahole perl python3 python3-devel \
-    git ccache dwarves wget curl kmod \
-    > /dev/null 2>&1 || {
+install_packages "${COMMON_PACKAGES[@]}" > /dev/null 2>&1 || {
     echo -e "  ${RED}✗${NC} Failed to install common packages" >&2
     exit 1
 }
 echo -e "  ${GREEN}✓${NC} Common packages installed"
 echo ""
 
-# Install kernel-devel
+# Install kernel development packages
 echo "  Installing kernel development packages..."
-$SUDO_CMD "$PKG_MGR" install -y "kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER" \
-    > /dev/null 2>&1 || {
-    echo -e "  ${RED}✗${NC} Failed to install kernel-devel packages"
-    echo "  Please check if your kernel version is available in the repository."
+install_packages "${KERNEL_PACKAGES[@]}" > /dev/null 2>&1 || {
+    if [ "$PKG_MGR" = apt-get ]; then
+        echo -e "  ${RED}✗${NC} Failed to install kernel development packages (${KERNEL_PACKAGES[*]})" >&2
+    else
+        echo -e "  ${RED}✗${NC} Failed to install kernel-devel packages" >&2
+    fi
+    echo "  Please check if your kernel version is available in the repository." >&2
     exit 1
 }
 echo -e "  ${GREEN}✓${NC} Kernel development packages installed"
@@ -125,6 +126,9 @@ echo ""
 # Verify installation
 echo -e "${BLUE}Step 5: Verification${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    BUILD_DIR="$KERNEL_BUILD_DIR"
+fi
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
    && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
@@ -160,7 +164,7 @@ if command -v gcc &>/dev/null; then
     if [ -z "${GCC_VERSION//[[:space:]]/}" ]; then
         echo -e "  ${RED}✗${NC} gcc --version failed" >&2
         echo "  The compiler binary is present but could not be executed." >&2
-        echo "  Reinstall gcc ($PKG_MGR reinstall -y gcc) and re-run this script." >&2
+        echo "  Reinstall gcc ($(reinstall_package_command gcc)) and re-run this script." >&2
         exit 1
     fi
     echo -e "  ${GREEN}✓${NC} Compiler: $GCC_VERSION"
