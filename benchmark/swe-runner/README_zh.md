@@ -139,6 +139,18 @@ swe-runner
 6. 从工作区提取 Git 差异作为 `model_patch`。若工作区内有未跟踪且尚无提交的嵌套 Git 仓库，提取时会跳过该仓库，保留父项目的修改。
 7. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
 
+### 补丁提取范围
+
+提取 `model_patch` 时，仓库根目录与嵌套路径使用同一套排除策略：每条锚定
+仓库根目录的排除规则都有对应的 `**/` 形式。因此 `pkg/foo.patch`、
+`pkg/build/lib/x.py`、`pkg/pyproject.toml` 和 `pkg/docs/guide.md` 等嵌套
+路径会像根目录下的同名路径一样被丢弃，而 `pkg/src/app.py` 等生产源码会保留。
+该策略会有意同时从提交的 `model_patch` 中丢弃嵌套的项目/构建配置
+（`pyproject.toml`、`setup.py`、`Makefile`、`Dockerfile`、`package.json`、
+lockfiles）和文档（`docs/**`、`doc/**`、`*.md`、`*.rst`），与根目录策略
+一致。根目录行为、二进制与 gitlink 剥离以及 `REPO_EXCLUDE_RULES` 均保持
+不变。
+
 ### 数据集
 
 `--subset` 支持四个内置别名：
