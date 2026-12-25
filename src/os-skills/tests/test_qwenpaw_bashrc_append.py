@@ -98,6 +98,45 @@ class QwenPawBashrcAppendTests(unittest.TestCase):
         updated = self._run_fresh_install(existing.encode("utf-8"))
         self.assertEqual(updated, existing)
 
+    def test_commented_lookalike_and_non_path_entries_still_append(self) -> None:
+        cases = [
+            '# export PATH="$HOME/.qwenpaw/bin:$PATH"\n',
+            'export PATH="$HOME/.qwenpaw/bin2:$PATH"\n',
+            'export OTHER_PATH="$HOME/.qwenpaw/bin:$PATH"\n',
+            'alias ll="ls -l" # export PATH="$HOME/.qwenpaw/bin:$PATH"\n',
+            'echo "$HOME/.qwenpaw/bin"\n',
+        ]
+        for existing in cases:
+            with self.subTest(existing=existing):
+                updated = self._run_fresh_install(existing.encode("utf-8"))
+                self.assertEqual(updated, f"{existing}{PATH_LINE}\n")
+
+    def test_non_expanding_quoted_literal_entries_still_append(self) -> None:
+        cases = [
+            "export PATH='$HOME/.qwenpaw/bin:$PATH'\n",
+            'export PATH="~/.qwenpaw/bin:$PATH"\n',
+            "export PATH='~/.qwenpaw/bin:$PATH'\n",
+            'export PATH="\\$HOME/.qwenpaw/bin:$PATH"\n',
+            'export PATH="$PATH:~/.qwenpaw/bin"\n',
+        ]
+        for existing in cases:
+            with self.subTest(existing=existing):
+                updated = self._run_fresh_install(existing.encode("utf-8"))
+                self.assertEqual(updated, f"{existing}{PATH_LINE}\n")
+
+    def test_valid_expanding_path_variants_are_not_duplicated(self) -> None:
+        cases = [
+            'export PATH="${HOME}/.qwenpaw/bin:$PATH"\n',
+            'export PATH="$HOME/.qwenpaw/bin/:$PATH"\n',
+            "export PATH=~/.qwenpaw/bin:$PATH\n",
+            "export PATH=$PATH:~/.qwenpaw/bin\n",
+            'PATH="$HOME/.qwenpaw/bin:$PATH"; export PATH\n',
+        ]
+        for existing in cases:
+            with self.subTest(existing=existing):
+                updated = self._run_fresh_install(existing.encode("utf-8"))
+                self.assertEqual(updated, existing)
+
     def test_missing_bashrc_creates_clean_file(self) -> None:
         updated = self._run_fresh_install(None)
         self.assertEqual(updated, f"{PATH_LINE}\n")

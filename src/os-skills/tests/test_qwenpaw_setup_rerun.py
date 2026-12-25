@@ -95,6 +95,20 @@ class QwenPawSetupRerunTests(unittest.TestCase):
         self.assertNotIn("unexpected-download", events)
         self.assertEqual(rc_file.read_text(encoding="utf-8"), rc_text)
 
+    def test_non_login_rerun_persists_missing_bashrc_path_entry(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        rc_file = self.home / ".bashrc"
+
+        events = self.run_setup()
+        self.assertIn("local:--version", events)
+        self.assertIn("local:app", events)
+        self.assertNotIn("package-install", events)
+        self.assertTrue(rc_file.is_file())
+        self.assertEqual(
+            rc_file.read_text(encoding="utf-8"),
+            'export PATH="$HOME/.qwenpaw/bin:$PATH"\n',
+        )
+
     def test_explicit_path_executable_keeps_precedence(self):
         self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
         self.make_qwenpaw(self.stubs / "qwenpaw", "custom")

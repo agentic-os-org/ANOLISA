@@ -110,14 +110,382 @@ fi
 
 # ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
 echo "[2/6] 安装 QwenPaw..."
+_bashrc_rhs_contains_dir() {
+  local rhs="$1"
+  local target="${2%/}"
+  target="${target:-/}"
+  local home_dir="${HOME%/}"
+  local seg="" in_sq=0 in_dq=0 i=0 len=${#rhs} ch next rest
+  local at_seg_start=1 found=0
+
+  while (( i < len )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [ "$ch" = "'" ]; then
+        in_sq=0
+      elif [ "$ch" = ":" ]; then
+        while [[ "$seg" == */ && "$seg" != "/" ]]; do seg="${seg%/}"; done
+        if [ "$seg" = "$target" ]; then
+          found=1
+        fi
+        seg=""
+        at_seg_start=1
+      else
+        seg+="$ch"
+        at_seg_start=0
+      fi
+      i=$((i + 1))
+      continue
+    fi
+
+    if (( in_dq )); then
+      if [ "$ch" = '"' ]; then
+        in_dq=0
+        i=$((i + 1))
+      elif [ "$ch" = '\' ] && (( i + 1 < len )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          \"|\\|\$|\`)
+            seg+="$next"
+            at_seg_start=0
+            i=$((i + 2))
+            ;;
+          *)
+            seg+="$ch"
+            at_seg_start=0
+            i=$((i + 1))
+            ;;
+        esac
+      elif [ "$ch" = ":" ]; then
+        while [[ "$seg" == */ && "$seg" != "/" ]]; do seg="${seg%/}"; done
+        if [ "$seg" = "$target" ]; then
+          found=1
+        fi
+        seg=""
+        at_seg_start=1
+        i=$((i + 1))
+      elif [ "$ch" = '$' ]; then
+        rest="${rhs:i}"
+        if [[ "$rest" == '${HOME}'* ]]; then
+          seg+="$home_dir"
+          at_seg_start=0
+          i=$((i + 7))
+        elif [[ "$rest" == '$HOME'* ]]; then
+          next="${rest:5:1}"
+          case "$next" in
+            [A-Za-z0-9_])
+              seg+="$ch"
+              at_seg_start=0
+              i=$((i + 1))
+              ;;
+            *)
+              seg+="$home_dir"
+              at_seg_start=0
+              i=$((i + 5))
+              ;;
+          esac
+        else
+          seg+="$ch"
+          at_seg_start=0
+          i=$((i + 1))
+        fi
+      else
+        seg+="$ch"
+        at_seg_start=0
+        i=$((i + 1))
+      fi
+      continue
+    fi
+
+    if [ "$ch" = "'" ]; then
+      in_sq=1
+      at_seg_start=0
+      i=$((i + 1))
+    elif [ "$ch" = '"' ]; then
+      in_dq=1
+      at_seg_start=0
+      i=$((i + 1))
+    elif [ "$ch" = '\' ] && (( i + 1 < len )); then
+      next="${rhs:i+1:1}"
+      if [ "$next" = ":" ]; then
+        while [[ "$seg" == */ && "$seg" != "/" ]]; do seg="${seg%/}"; done
+        if [ "$seg" = "$target" ]; then
+          found=1
+        fi
+        seg=""
+        at_seg_start=1
+      else
+        seg+="$next"
+        at_seg_start=0
+      fi
+      i=$((i + 2))
+    elif [ "$ch" = ":" ]; then
+      while [[ "$seg" == */ && "$seg" != "/" ]]; do seg="${seg%/}"; done
+      if [ "$seg" = "$target" ]; then
+        found=1
+      fi
+      seg=""
+      at_seg_start=1
+      i=$((i + 1))
+    elif (( at_seg_start )) && [ "$ch" = '~' ]; then
+      next=""
+      if (( i + 1 < len )); then
+        next="${rhs:i+1:1}"
+      fi
+      if [ -z "$next" ] || [ "$next" = "/" ] || [ "$next" = ":" ]; then
+        seg+="$home_dir"
+      else
+        seg+="$ch"
+      fi
+      at_seg_start=0
+      i=$((i + 1))
+    elif [ "$ch" = '$' ]; then
+      rest="${rhs:i}"
+      if [[ "$rest" == '${HOME}'* ]]; then
+        seg+="$home_dir"
+        at_seg_start=0
+        i=$((i + 7))
+      elif [[ "$rest" == '$HOME'* ]]; then
+        next="${rest:5:1}"
+        case "$next" in
+          [A-Za-z0-9_])
+            seg+="$ch"
+            at_seg_start=0
+            i=$((i + 1))
+            ;;
+          *)
+            seg+="$home_dir"
+            at_seg_start=0
+            i=$((i + 5))
+            ;;
+        esac
+      else
+        seg+="$ch"
+        at_seg_start=0
+        i=$((i + 1))
+      fi
+    else
+      seg+="$ch"
+      at_seg_start=0
+      i=$((i + 1))
+    fi
+  done
+
+  if (( in_sq || in_dq )); then
+    return 1
+  fi
+  while [[ "$seg" == */ && "$seg" != "/" ]]; do seg="${seg%/}"; done
+  if [ "$seg" = "$target" ] || (( found )); then
+    return 0
+  fi
+  return 1
+}
+
+_bashrc_cmd_sets_path_dir() {
+  local target="$1"
+  shift
+  local idx=1 argc=$# tok rhs parse_opts=1
+
+  while (( idx <= argc )); do
+    tok="${!idx}"
+    case "$tok" in
+      then|do|else|elif|\{|!)
+        idx=$((idx + 1))
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if (( idx > argc )); then
+    return 1
+  fi
+
+  tok="${!idx}"
+  case "$tok" in
+    export|declare|typeset)
+      idx=$((idx + 1))
+      while (( idx <= argc )); do
+        tok="${!idx}"
+        if (( parse_opts )); then
+          if [ "$tok" = "--" ]; then
+            parse_opts=0
+            idx=$((idx + 1))
+            continue
+          elif [[ "$tok" == -* ]]; then
+            idx=$((idx + 1))
+            continue
+          fi
+          parse_opts=0
+        fi
+        case "$tok" in
+          PATH=*)
+            rhs="${tok#PATH=}"
+            _bashrc_rhs_contains_dir "$rhs" "$target" && return 0
+            ;;
+          PATH+=*)
+            rhs="${tok#PATH+=}"
+            _bashrc_rhs_contains_dir "$rhs" "$target" && return 0
+            ;;
+        esac
+        idx=$((idx + 1))
+      done
+      return 1
+      ;;
+  esac
+
+  local check_idx="$idx"
+  while (( check_idx <= argc )); do
+    tok="${!check_idx}"
+    if ! [[ "$tok" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?= ]]; then
+      return 1
+    fi
+    check_idx=$((check_idx + 1))
+  done
+
+  while (( idx <= argc )); do
+    tok="${!idx}"
+    case "$tok" in
+      PATH=*)
+        rhs="${tok#PATH=}"
+        _bashrc_rhs_contains_dir "$rhs" "$target" && return 0
+        ;;
+      PATH+=*)
+        rhs="${tok#PATH+=}"
+        _bashrc_rhs_contains_dir "$rhs" "$target" && return 0
+        ;;
+    esac
+    idx=$((idx + 1))
+  done
+  return 1
+}
+
+_bashrc_has_path_dir() {
+  local rc="$1"
+  local target="$2"
+  if [ ! -f "$rc" ] || [ ! -r "$rc" ]; then
+    return 1
+  fi
+
+  local line i len ch in_sq in_dq tok
+  local -a tokens=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    i=0
+    len=${#line}
+    in_sq=0
+    in_dq=0
+    tok=""
+    tokens=()
+    while (( i < len )); do
+      ch="${line:i:1}"
+      if (( in_sq )); then
+        tok+="$ch"
+        if [ "$ch" = "'" ]; then
+          in_sq=0
+        fi
+        i=$((i + 1))
+      elif (( in_dq )); then
+        if [ "$ch" = '\' ] && (( i + 1 < len )); then
+          tok+="${line:i:2}"
+          i=$((i + 2))
+        else
+          tok+="$ch"
+          if [ "$ch" = '"' ]; then
+            in_dq=0
+          fi
+          i=$((i + 1))
+        fi
+      else
+        case "$ch" in
+          "'")
+            in_sq=1
+            tok+="$ch"
+            i=$((i + 1))
+            ;;
+          '"')
+            in_dq=1
+            tok+="$ch"
+            i=$((i + 1))
+            ;;
+          '\')
+            if (( i + 1 < len )); then
+              tok+="${line:i:2}"
+              i=$((i + 2))
+            else
+              tok+="$ch"
+              i=$((i + 1))
+            fi
+            ;;
+          ' '|$'\t')
+            if [ -n "$tok" ]; then
+              tokens+=("$tok")
+              tok=""
+            fi
+            i=$((i + 1))
+            ;;
+          '#')
+            if [ -z "$tok" ]; then
+              break
+            fi
+            tok+="$ch"
+            i=$((i + 1))
+            ;;
+          ';'|'&'|'|'|'('|')')
+            if [ -n "$tok" ]; then
+              tokens+=("$tok")
+              tok=""
+            fi
+            if (( ${#tokens[@]} > 0 )); then
+              _bashrc_cmd_sets_path_dir "$target" "${tokens[@]}" && return 0
+              tokens=()
+            fi
+            i=$((i + 1))
+            ;;
+          *)
+            tok+="$ch"
+            i=$((i + 1))
+            ;;
+        esac
+      fi
+    done
+    if (( ! in_sq && ! in_dq )); then
+      if [ -n "$tok" ]; then
+        tokens+=("$tok")
+      fi
+      if (( ${#tokens[@]} > 0 )); then
+        _bashrc_cmd_sets_path_dir "$target" "${tokens[@]}" && return 0
+      fi
+    fi
+  done < "$rc"
+  return 1
+}
+
+_ensure_qwenpaw_bashrc_path() {
+  local target="${HOME%/}/.qwenpaw/bin"
+  if ! _bashrc_has_path_dir "$HOME/.bashrc" "$target"; then
+    # A read-only ~/.bashrc must not abort the remaining steps under set -e.
+    if ! { { [ ! -s "$HOME/.bashrc" ] || [ -z "$(tail -c 1 "$HOME/.bashrc")" ] ||
+             printf '\n' >> "$HOME/.bashrc"; } &&
+           printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"; } 2>/dev/null; then
+      echo '  警告: 无法写入 ~/.bashrc，请手动添加: export PATH="$HOME/.qwenpaw/bin:$PATH"' >&2
+    fi
+  fi
+}
+
 # Non-login shells may not have read the PATH entry written by setup.
+used_local_bin_fallback=0
 if ! command -v qwenpaw &>/dev/null \
   && [ -n "${QWENPAW_DIR:-}" ] \
   && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
   && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
   export PATH="$PATH:${QWENPAW_DIR}/bin"
+  used_local_bin_fallback=1
 fi
 if qwenpaw_version="$(qwenpaw --version 2>/dev/null)" && [ -n "$qwenpaw_version" ]; then
+  if (( used_local_bin_fallback )); then
+    _ensure_qwenpaw_bashrc_path
+  fi
   echo "  qwenpaw 已安装: $qwenpaw_version"
 else
   uv_pip_args=(pip install qwenpaw)
@@ -136,14 +504,7 @@ else
     exit 1
   fi
   # 写入 bashrc（如果还没有的话）
-  if ! grep -qF -- '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
-    # A read-only ~/.bashrc must not abort the remaining steps under set -e.
-    if ! { { [ ! -s "$HOME/.bashrc" ] || [ -z "$(tail -c 1 "$HOME/.bashrc")" ] ||
-             printf '\n' >> "$HOME/.bashrc"; } &&
-           printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"; } 2>/dev/null; then
-      echo '  警告: 无法写入 ~/.bashrc，请手动添加: export PATH="$HOME/.qwenpaw/bin:$PATH"' >&2
-    fi
-  fi
+  _ensure_qwenpaw_bashrc_path
   echo "  安装完成: $qwenpaw_version"
 fi
 
