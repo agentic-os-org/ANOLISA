@@ -67,6 +67,10 @@ build:
 	@echo "os-skills has no compile step"
 
 install: check-layout check-python
+	@if [ -L "$(DESTDIR)$(MANIFEST)" ]; then \
+		echo "error: $(DESTDIR)$(MANIFEST) is a symlink; refusing to write through it" >&2; \
+		exit 1; \
+	fi
 	@if [ -e "$(DESTDIR)$(MANIFEST)" ] && [ ! -f "$(DESTDIR)$(MANIFEST)" ]; then \
 		echo "error: $(DESTDIR)$(MANIFEST) exists but is not a regular file" >&2; \
 		exit 1; \
@@ -178,6 +182,10 @@ install: check-layout check-python
 	rm -rf "$$stage"
 
 uninstall: check-layout
+	@if [ -L "$(DESTDIR)$(MANIFEST)" ]; then \
+		echo "error: $(DESTDIR)$(MANIFEST) is a symlink; refusing to remove through it" >&2; \
+		exit 1; \
+	fi
 	@if [ ! -f "$(DESTDIR)$(MANIFEST)" ]; then \
 		echo "error: no os-skills install manifest at $(DESTDIR)$(MANIFEST); nothing removed" >&2; \
 		echo "error: os-skills removes only the skills recorded by its own install" >&2; \
@@ -189,7 +197,7 @@ uninstall: check-layout
 	fi
 	@echo "==> Removing os-skills from $(DESTDIR)$(SKILLS_DIR)"; \
 	status=0; \
-	while IFS= read -r skill_name; do \
+	while IFS= read -r skill_name || [ -n "$$skill_name" ]; do \
 		case "$$skill_name" in ''|'#'*) continue ;; esac; \
 		case "$$skill_name" in \
 		'.'|'..'|.*|*[!a-zA-Z0-9_.-]*) \
@@ -199,7 +207,7 @@ uninstall: check-layout
 	if [ $$status -ne 0 ]; then \
 		echo "error: fix $(DESTDIR)$(MANIFEST) before uninstalling; nothing removed" >&2; exit 1; \
 	fi; \
-	while IFS= read -r skill_name; do \
+	while IFS= read -r skill_name || [ -n "$$skill_name" ]; do \
 		case "$$skill_name" in ''|'#'*) continue ;; esac; \
 		if ! rm -rf "$(DESTDIR)$(SKILLS_DIR)/$$skill_name"; then \
 			echo "error: cannot remove $(DESTDIR)$(SKILLS_DIR)/$$skill_name" >&2; status=1; \
