@@ -134,21 +134,53 @@ def _backup_privately(src_path, dst_path):
                 pass
 
 
-def _ensure_backup_writable(config_path: str, backup_path: str) -> bool:
-    """Abort if a regular recovery backup exists; return True when absent."""
+def _inspect_backup_slot(config_path: str, backup_path: str) -> tuple:
+    """Abort if a non-symlink backup exists; return (absent, symlink_target)."""
     # Regular .bak files hold earlier recovery copies and must not be replaced;
     # symlinks are replaced atomically without following their target.
     try:
         st = os.lstat(backup_path)
     except FileNotFoundError:
-        return True
+        return True, None
     except OSError as err:
         print(f"ERROR: Cannot back up {config_path}: {err}", file=sys.stderr)
         sys.exit(1)
     if not stat.S_ISLNK(st.st_mode):
         print(f"ERROR: Cannot back up {config_path}: backup already exists at {backup_path}; refusing to overwrite it", file=sys.stderr)
         sys.exit(1)
-    return False
+    try:
+        return False, os.readlink(backup_path)
+    except FileNotFoundError:
+        return True, None
+    except OSError as err:
+        print(f"ERROR: Cannot back up {config_path}: {err}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _ensure_backup_writable(config_path: str, backup_path: str) -> bool:
+    """Abort if a regular recovery backup exists; return True when absent."""
+    absent, _ = _inspect_backup_slot(config_path, backup_path)
+    return absent
+
+
+def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
+    """Best-effort restore of a pre-existing .bak symlink after a failed publish."""
+    dst_dir = os.path.dirname(os.path.abspath(backup_path)) or "."
+    try:
+        with tempfile.TemporaryDirectory(
+            dir=dst_dir, prefix=f".{os.path.basename(backup_path)}."
+        ) as tmp_dir:
+            staged_link = os.path.join(tmp_dir, "link")
+            os.symlink(link_target, staged_link)
+            os.replace(staged_link, backup_path)
+            return
+    except OSError:
+        pass
+    try:
+        os.remove(backup_path)
+        os.symlink(link_target, backup_path)
+    except OSError:
+        pass
 
 
 def _try_merge_lock(target: str) -> int:
@@ -440,8 +472,11 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
         if keep_mode != 0o600 and not hasattr(os, "fchmod"):
             os.chmod(staging, keep_mode)
         backup_created = False
+        previous_backup_symlink = None
         if backup_path is not None:
-            backup_created = _ensure_backup_writable(config_path, backup_path)
+            backup_created, previous_backup_symlink = _inspect_backup_slot(
+                config_path, backup_path
+            )
             try:
                 _backup_privately(config_path, backup_path)
             except OSError as backup_error:
@@ -456,6 +491,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                     os.remove(backup_path)
                 except OSError:
                     pass
+            elif previous_backup_symlink is not None:
+                _restore_backup_symlink(backup_path, previous_backup_symlink)
             raise
         if backup_path is not None:
             print(f"WARNING: Original kept at {backup_path}", file=sys.stderr)
