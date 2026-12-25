@@ -243,6 +243,39 @@ class _TrialJudge:
         return checked
 
 
+def _verdict_context_error(content: str, start: int, end: int) -> str | None:
+    """Check the text around the first object without scanning its reasoning."""
+    # A prefix like "[Verdict]" is fine. A JSON array containing the
+    # object makes it a criterion, not the top-level verdict.
+    decoder = json.JSONDecoder()
+    pos = content.find("[", 0, start)
+    while pos != -1:
+        try:
+            _, stop = decoder.raw_decode(content, pos)
+        except (ValueError, RecursionError):
+            closing = content.find("]", pos, start)
+            if closing == -1:
+                return "malformed verdict array"
+            stop = closing + 1
+        if stop > start:
+            return "missing overall score"
+        pos = content.find("[", stop, start)
+
+    # Two verdicts in one completion cannot be resolved by their order.
+    pos = content.find("{", end)
+    while pos != -1:
+        try:
+            extra, stop = decoder.raw_decode(content, pos)
+        except (ValueError, RecursionError):
+            # Allow trailing prose with literal braces, e.g. "{name}".
+            stop = pos + 1
+        else:
+            if "score" in extra:
+                return "multiple verdicts"
+        pos = content.find("{", stop)
+    return None
+
+
 def _prepare_judge_score(choice: Any) -> str | None:
     """Keep the pinned judge's flat-object parser on the overall verdict."""
     message = getattr(choice, "message", None)
@@ -261,6 +294,10 @@ def _prepare_judge_score(choice: Any) -> str | None:
         # Even a normal stop can leave a numeric prefix or a complete
         # subscore that the pinned parser accepts as the final verdict.
         return "malformed verdict object"
+
+    error = _verdict_context_error(content, start, end)
+    if error:
+        return error
 
     flatten = selected.span() != (start, end)
     scores = [value for key, value in pairs if key == "score"]

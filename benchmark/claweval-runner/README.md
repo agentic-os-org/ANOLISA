@@ -597,6 +597,11 @@ cannot stand in for a missing or invalid overall score. Literal braces
 in the judge's explanation, such as `{name}`, stay in the call log and
 no longer cause retries.
 
+Supply one overall verdict per reply. A list of criterion scores or
+two separate verdict objects can change the grade when reordered.
+In either case, grading stops and keeps the previous result. For a
+breakdown, put the criteria inside the object with the overall `score`.
+
 Even after a normal stop, the judge must supply a complete JSON object.
 A score fragment such as `"score":1/10` or a missing outer brace can
 otherwise turn a partial score into a full pass. If the final attempt
