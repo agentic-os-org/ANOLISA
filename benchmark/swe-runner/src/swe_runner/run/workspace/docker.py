@@ -58,14 +58,18 @@ def _default_work_dir(instance_id: str) -> Path:
 
 def _remove_path(path: Path) -> bool:
     """Best-effort removal of a directory, file, symlink, or junction; return whether removed."""
-    if not path.is_symlink() and not path.is_junction() and not path.exists():
+    try:
+        is_link = path.is_symlink() or path.is_junction()
+        if not is_link and not path.exists():
+            return False
+        if is_link or not path.is_dir():
+            with contextlib.suppress(OSError):
+                path.unlink()
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+        return not path.is_symlink() and not path.is_junction() and not path.exists()
+    except OSError:
         return False
-    if path.is_symlink() or path.is_junction() or not path.is_dir():
-        with contextlib.suppress(OSError):
-            path.unlink()
-    else:
-        shutil.rmtree(path, ignore_errors=True)
-    return not path.is_symlink() and not path.is_junction() and not path.exists()
 
 
 def _force_remove_container(
@@ -230,7 +234,8 @@ def prepare_workspace_from_image(
             raise cleanup_interrupt
         install_repo_exclude_rules(target_dir, instance_id=instance_id)
     except BaseException:
-        _remove_path(target_dir)
+        with contextlib.suppress(OSError):
+            _remove_path(target_dir)
         raise
     return target_dir
 
@@ -363,7 +368,8 @@ class DockerManager:
                 instance_id=self.instance_id,
             )
             self._container_id = None
-            _remove_path(self.work_dir)
+            with contextlib.suppress(OSError):
+                _remove_path(self.work_dir)
             raise
 
         return self.work_dir
@@ -470,9 +476,10 @@ class DockerManager:
                 logger.info("DOCKER_STOP_DONE instance=%s container=%s", self.instance_id, self.container_name)
         finally:
             self._container_id = None
-            if _remove_path(self.work_dir):
-                with contextlib.suppress(BaseException):
-                    logger.info("DOCKER_WORKDIR_REMOVED instance=%s work_dir=%s", self.instance_id, self.work_dir)
+            with contextlib.suppress(OSError):
+                if _remove_path(self.work_dir):
+                    with contextlib.suppress(BaseException):
+                        logger.info("DOCKER_WORKDIR_REMOVED instance=%s work_dir=%s", self.instance_id, self.work_dir)
 
         if pending_interrupt is not None:
             raise pending_interrupt
