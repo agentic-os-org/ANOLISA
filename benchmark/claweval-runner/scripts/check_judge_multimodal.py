@@ -171,32 +171,38 @@ def _validate_optional_cli_value(flag: str, value: str | None) -> str | None:
     return cleaned
 
 
-def _load_config_yaml(config_path: str | Path) -> dict:
-    """Load judge config from a claw-eval config YAML file."""
+def _read_yaml_mapping(resolved: Path) -> dict:
+    """Read a YAML mapping, reporting decode and recursion failures cleanly."""
     try:
         import yaml
     except ImportError:
         print("[ERROR] pyyaml required; install with: pip install pyyaml")
         sys.exit(1)
     try:
-        resolved = _expand_config_path(config_path)
-        _validate_config_target(resolved, raw=config_path)
-    except (ValueError, OSError) as exc:
-        print(f"[ERROR] {exc}")
-        sys.exit(1)
-    try:
         with open(resolved, encoding="utf-8") as f:
             data = yaml.safe_load(f)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
         print(f"[ERROR] Failed to load config {resolved}: {exc}")
         sys.exit(1)
     if data is None:
-        data = {}
+        return {}
     if not isinstance(data, dict):
         print(
             f"[ERROR] Invalid config {resolved}: root must be a YAML mapping"
         )
         sys.exit(1)
+    return data
+
+
+def _load_config_yaml(config_path: str | Path) -> dict:
+    """Load judge config from a claw-eval config YAML file."""
+    try:
+        resolved = _expand_config_path(config_path)
+        _validate_config_target(resolved, raw=config_path)
+    except (ValueError, OSError) as exc:
+        print(f"[ERROR] {exc}")
+        sys.exit(1)
+    data = _read_yaml_mapping(resolved)
     judge = data.get("judge")
     if judge is None:
         judge = {}

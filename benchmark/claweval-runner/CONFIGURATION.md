@@ -26,3 +26,10 @@ uv run pytest --noconftest -q \
   tests/test_configure_openclaw_numbers.py \
   tests/test_configure_scripts_failures.py
 ```
+
+## Judge multimodal config loading
+
+`scripts/check_judge_multimodal.py` reports a config that PyYAML cannot decode
+because it is nested too deeply through the same `[ERROR] Failed to load
+config ...` diagnostic and exit 1 as malformed YAML, instead of printing a
+`RecursionError` traceback. Readable configs keep their existing behavior.

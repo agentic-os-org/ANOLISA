@@ -158,6 +158,38 @@ class TestCliFlagValidation:
         assert "NUL" in capsys.readouterr().out
         mock_probe.assert_not_called()
 
+    def test_deeply_nested_yaml_exits_cleanly_without_traceback(
+        self, tmp_path, capsys
+    ):
+        cfg = tmp_path / "deep.yaml"
+        cfg.write_text(
+            "judge: " + "[" * 2000 + "0" + "]" * 2000, encoding="utf-8"
+        )
+        with patch.object(cjm, "check_multimodal") as mock_probe, pytest.raises(
+            SystemExit
+        ) as exc:
+            cjm.main(["--config", str(cfg)])
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "Failed to load config" in out
+        assert "RecursionError" not in out
+        mock_probe.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "body",
+        ["judge: [", "judge: 1\n", "judge:\n  model_id: 1\n"],
+    )
+    def test_invalid_yaml_config_exits_cleanly(self, tmp_path, capsys, body):
+        cfg = tmp_path / "bad.yaml"
+        cfg.write_text(body, encoding="utf-8")
+        with patch.object(cjm, "check_multimodal") as mock_probe, pytest.raises(
+            SystemExit
+        ) as exc:
+            cjm.main(["--config", str(cfg)])
+        assert exc.value.code == 1
+        assert capsys.readouterr().out
+        mock_probe.assert_not_called()
+
     def test_config_expands_tilde_and_preserves_spaces(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
