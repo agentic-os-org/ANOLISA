@@ -186,6 +186,11 @@ class TestDangerousPatterns:
             ("rm -r -f old_dir", "递归/强制删除"),
             ("chmod 777 /etc/shadow", "修改系统路径权限"),
             ("chmod 0644 /usr/bin/test", "修改系统路径权限"),
+            ("chmod -R 777 /etc", "修改系统路径权限"),
+            ("chmod --recursive 0777 /usr/lib", "修改系统路径权限"),
+            ("chmod -R -v 777 /etc", "修改系统路径权限"),
+            ("chmod 777 -R /etc", "修改系统路径权限"),
+            ("chmod -- 777 /etc", "修改系统路径权限"),
             ("chown root:root file.txt", "修改文件所有者"),
             ("cp config.yaml /etc/myapp/", "cp/mv 操作 /etc"),
             ("mv old.conf /etc/nginx/nginx.conf", "cp/mv 操作 /etc"),
@@ -208,6 +213,8 @@ class TestDangerousPatterns:
             "rm file.txt",  # 单文件删除不触发
             "rm -i important.log",  # 交互式删除不触发
             "chmod 644 ./local_file",  # 相对路径不触发
+            "chmod -R 755 ./build",  # 递归但相对路径不触发
+            "chmod -x /etc/init.d/demo",  # 符号模式不在本规则范围
             "cp a.txt b.txt",  # 不涉及系统目录
             "mv old.py new.py",  # 本地重命名
             "ls /etc/hosts",  # 只是读取

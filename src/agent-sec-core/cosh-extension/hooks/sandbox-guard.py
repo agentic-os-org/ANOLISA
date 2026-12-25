@@ -124,7 +124,11 @@ LINUX_SANDBOX = _find_linux_sandbox()
 DANGEROUS_PATTERNS = [
     # rm 危险操作：-rf、-fr、-r -f、--recursive、--force 各种写法
     (r"\brm\b.*(-[a-zA-Z]*[rf]|-[a-zA-Z]*[fr]|--recursive|--force)", "递归/强制删除"),
-    (r"\bchmod\s+[0-7]{3,4}\s+/", "修改系统路径权限"),
+    # chmod 允许在模式前后带选项：-R、--recursive、-- 等
+    (
+        r"\bchmod\s+(?:-[-a-zA-Z]+\s+)*[0-7]{3,4}\s+(?:-[-a-zA-Z]+\s+)*/",
+        "修改系统路径权限",
+    ),
     (r"\bchown\b", "修改文件所有者"),
     (r"\b(cp|mv)\s+.*\s+/etc/", "cp/mv 操作 /etc"),
     (r"\b(cp|mv)\s+.*\s+/usr/", "cp/mv 操作 /usr"),
