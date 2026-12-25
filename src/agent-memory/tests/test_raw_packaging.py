@@ -238,6 +238,40 @@ class RawPackaging(unittest.TestCase):
         self.assertIn("version", self.run_package(success=False).stderr)
         self.assertEqual(json.loads(path.read_text())["version"], "0.0.0")
 
+    def test_ascii_locale_uses_utf8_reads(self) -> None:
+        env = dict(
+            os.environ,
+            LC_ALL="C",
+            LANG="C",
+            PYTHONUTF8="0",
+            PYTHONCOERCECLOCALE="0",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PACKAGER),
+                "--source-dir",
+                str(self.source),
+                "--bin-dir",
+                str(self.bin),
+                "--plugin-dir",
+                str(self.plugin),
+                "--metadata",
+                str(self.metadata),
+                "--target-arch",
+                "x86_64",
+                "--output-dir",
+                str(self.work / "out-ascii"),
+                "--epoch",
+                "1700000000",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("agent-memory", Path(result.stdout.strip()).name)
+
     def test_shared_output_is_not_used(self) -> None:
         shared = self.source / "target/release"
         shared.mkdir(parents=True)
