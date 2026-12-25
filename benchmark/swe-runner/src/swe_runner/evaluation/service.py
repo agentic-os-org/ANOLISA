@@ -145,6 +145,31 @@ def _verify_report_model(predictions: dict[str, dict]) -> None:
             )
 
 
+def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -> None:
+    """Check the summary SWE-bench opens for writing after grading."""
+    remedy = "Use a different --run-id or --output directory."
+    # The latest copy may not exist yet, even on a case-insensitive filesystem.
+    if report.name.casefold() == "predictions.normalized.json":
+        raise PredictionInputError(f"The report would replace predictions.normalized.json. {remedy}")
+    error = f"Cannot verify the report destination. {remedy}"
+    try:
+        info = report.lstat()
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        raise PredictionInputError(error) from exc
+    # Do not follow a symlink to a file that has yet to be published.
+    if not stat.S_ISREG(info.st_mode):
+        raise PredictionInputError(f"The report destination must be a regular file. {remedy}")
+    try:
+        if os.path.samestat(info, predictions.stat()) or (
+            dataset.is_absolute() and dataset.is_file() and os.path.samestat(info, dataset.stat())
+        ):
+            raise PredictionInputError(f"The report would overwrite an evaluation input. {remedy}")
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+
+
 def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str) -> None:
     """Check the run-wide grading source before SWE-bench overwrites its metadata."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
@@ -431,6 +456,10 @@ def run_evaluation(
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
     source = resolve_dataset_source(subset, anchor_local=True)
+    # SWE-bench 4 writes in the working directory, 5 in report_dir. Both use this name.
+    model = next(iter(predictions.values()))["model_name_or_path"]
+    report = output_dir / f"{model.replace('/', '__')}.{run_id}.json"
+    _verify_report_destination(report, preds_path, Path(source))
     # SWE-bench passes Parquet paths to Datasets as glob patterns and records
     # that argument in run.json. Hash the literal file, not the pattern.
     dataset_name = glob.escape(source) if source.endswith(".parquet") else source

@@ -84,3 +84,66 @@ def test_evaluate_checks_models_only_for_submitted_patches(tmp_path: Path, mocke
     assert backend.call_args.kwargs["instance_ids"] == ["i1", "i2"]
     snapshot = Path(backend.call_args.kwargs["predictions_path"])
     assert json.loads(snapshot.read_text(encoding="utf-8")) == {"i1": _PRED_I1, "i2": _PRED_I2}
+
+
+@pytest.mark.parametrize("kind", ["predictions", "dataset", "hardlink", "symlink"])
+def test_summary_cannot_overwrite_grading_inputs(tmp_path: Path, mocker: MockerFixture, kind: str) -> None:
+    output = tmp_path / "out/evaluate"
+    output.mkdir(parents=True)
+    report = output / "org__model.dev.json"
+    source = report if kind == "predictions" else tmp_path / "preds.json"
+    dataset = report if kind == "dataset" else tmp_path / "cases.json"
+    source.write_text(json.dumps([dict(_PRED_I1, model_name_or_path="org/model")]), encoding="utf-8")
+    dataset.write_bytes(b'[{"instance_id": "i1"}]')
+    try:
+        if kind == "hardlink":
+            report.hardlink_to(dataset)
+        elif kind == "symlink":
+            report.symlink_to(source)
+    except OSError as exc:
+        pytest.skip(f"Cannot create {kind} on this filesystem: {exc}")
+    before = source.read_bytes(), dataset.read_bytes()
+    backend = mocker.patch("swebench.run_evaluation")
+
+    args = ["evaluate", "-p", str(source), "-s", str(dataset), "-o", str(output.parent), "--run-id", "dev"]
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "report" in result.output and "--run-id" in result.output
+    backend.assert_not_called()
+    assert (source.read_bytes(), dataset.read_bytes()) == before
+    assert not (output / "prediction-inputs").exists()
+    assert not (output / "logs/run_evaluation/dev").exists()
+
+
+@pytest.mark.parametrize("run_id", ["normalized", "Normalized"])
+def test_summary_cannot_replace_the_latest_predictions(tmp_path: Path, mocker: MockerFixture, run_id: str) -> None:
+    source = tmp_path / "preds.json"
+    source.write_text(json.dumps([dict(_PRED_I1, model_name_or_path="predictions")]), encoding="utf-8")
+    backend = mocker.patch("swebench.run_evaluation")
+
+    with pytest.raises(PredictionInputError, match=r"predictions\.normalized\.json"):
+        run_evaluation(source, tmp_path, run_id=run_id)
+    backend.assert_not_called()
+    assert not (tmp_path / "predictions.normalized.json").exists()
+
+
+def test_can_refresh_a_distinct_report_with_the_same_basename(tmp_path: Path, mocker: MockerFixture) -> None:
+    output = tmp_path / "out"
+    output.mkdir()
+    source = tmp_path / "org__model.dev.json"
+    row = dict(_PRED_I1, model_name_or_path="org/model")
+    source.write_text(json.dumps([row]), encoding="utf-8")
+    report = output / source.name
+    report.write_bytes(b"{}")
+
+    def report_only(*, run_id: str, **_kwargs: object) -> None:
+        from swebench.harness.reporting import make_run_report
+
+        make_run_report({"i1": row}, [{"instance_id": "i1"}], run_id)
+
+    mocker.patch("swebench.run_evaluation", side_effect=report_only)
+    run_evaluation(source, output, run_id="dev")
+
+    assert json.loads(report.read_bytes())["submitted_instances"] == 1
+    assert json.loads(source.read_bytes()) == [row]

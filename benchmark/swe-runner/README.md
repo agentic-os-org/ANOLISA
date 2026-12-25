@@ -480,6 +480,12 @@ it, the runner rejects missing, blank, non-string or differing model names
 on submitted patches. Split mixed predictions by model and evaluate each
 file separately. Skipped empty patches do not affect this check.
 
+SWE-bench writes `<model>.<run-id>.json` in the evaluation directory, replacing
+`/` in the model name with `__`. Choose a different `--run-id` or `--output` if
+the report would overwrite the predictions or a local dataset. The runner
+reserves `predictions.normalized.json` regardless of case. You can refresh an
+existing report if it is a separate regular file. Report symlinks are refused.
+
 When `--subset` points to a local dataset, a relative or `~/` home-prefixed
 path is expanded and resolved from the directory where you invoke the command,
 including when `--output` is elsewhere.
