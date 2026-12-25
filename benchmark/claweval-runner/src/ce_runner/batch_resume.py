@@ -342,6 +342,15 @@ def load_resume_state(
         entries_raw = data.get("entries")
         if not isinstance(entries_raw, list):
             raise ValueError(f"{checkpoint_path}: expected 'entries' list")
+        # The writer counts raw entries before deduplication and retry filtering.
+        # A missing entry would otherwise schedule a completed trial again.
+        if "completed_runs" in data:
+            completed = data["completed_runs"]
+            if type(completed) is not int or completed != len(entries_raw):
+                raise ValueError(
+                    f"{checkpoint_path}: expected completed_runs to match the "
+                    f"number of entries ({len(entries_raw)}). Restore the original checkpoint."
+                )
         for item in entries_raw:
             if not isinstance(item, dict):
                 raise ValueError(f"{checkpoint_path}: expected entry mapping in 'entries'")
