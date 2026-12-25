@@ -14,16 +14,32 @@
 
 """Logging configuration for swe-runner."""
 
+from __future__ import annotations
+
 import contextlib
 import logging
+import os
 from pathlib import Path
+
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
 
 class _RunFileHandler(logging.FileHandler):
     """Identify logs owned by the runner when a host reconfigures logging."""
 
 
-def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = None) -> None:
+def _validate_log_suffix(suffix: str) -> str:
+    if not isinstance(suffix, str) or not suffix.strip():
+        raise ValueError("log suffix must be a non-empty string")
+    if has_control_chars(suffix):
+        raise ValueError(f"log suffix must not contain control characters: {suffix!r}")
+    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    if any(sep in suffix for sep in seps):
+        raise ValueError(f"log suffix must not contain path separators: {suffix!r}")
+    return suffix
+
+
+def setup_logging(output_dir: Path | str, verbose: bool = False, suffix: str | None = None) -> None:
     """Configure file-only logging for the application.
 
     Args:
@@ -31,11 +47,12 @@ def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = 
         verbose: If True, set log level to DEBUG; otherwise INFO.
         suffix: Optional command suffix for the log filename.
     """
-    output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dir = resolve_directory_path(output_dir, label="output_dir")
+    log_name = "swe-runner.log" if suffix is None else f"swe-runner.{_validate_log_suffix(suffix)}.log"
+    log_file = resolve_file_path(resolved_dir / log_name, label="log_file")
+    resolved_dir.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
-    log_name = "swe-runner.log" if not suffix else f"swe-runner.{suffix}.log"
-    log_file = output_dir / log_name
     file_handler = _RunFileHandler(str(log_file), mode="w", encoding="utf-8")
 
     formatter = logging.Formatter(

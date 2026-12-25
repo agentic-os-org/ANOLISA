@@ -23,6 +23,7 @@ from pathlib import Path
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
 from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEInstance
+from swe_runner.common.path_validation import resolve_directory_path
 from swe_runner.run.execution.complete import complete_instance_run
 from swe_runner.run.io.artifacts import RunArtifacts, merge_metadata
 from swe_runner.run.io.input_manifest import write_input_manifest
@@ -38,14 +39,15 @@ class InstanceRunLifecycle:
         self,
         agent: AgentAdapter,
         settings: Settings,
-        output_dir: Path,
+        output_dir: Path | str,
         *,
         output_store: RunOutputStore | None = None,
     ) -> None:
+        resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
         self._agent = agent
         self._settings = settings
-        self._output_dir = output_dir
-        self._output_store = output_store if output_store is not None else RunOutputStore(output_dir)
+        self._output_dir = resolved_output_dir
+        self._output_store = output_store if output_store is not None else RunOutputStore(resolved_output_dir)
 
     def run(self, instance: SWEInstance) -> InstanceResult:
         """Execute the full lifecycle for one instance."""

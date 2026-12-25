@@ -20,6 +20,7 @@ from pathlib import Path
 
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.common.models import AgentResult, InstanceResult
+from swe_runner.common.path_validation import resolve_directory_path
 from swe_runner.run.execution.finalization import finalize_instance_result
 from swe_runner.run.io.output_store import RunOutputStore
 
@@ -29,11 +30,12 @@ def complete_instance_run(
     agent_name: str,
     prepared: PreparedAgentRun,
     agent_result: AgentResult,
-    output_dir: Path,
+    output_dir: Path | str,
     output_store: RunOutputStore | None = None,
 ) -> InstanceResult:
     """Extract the final patch, save outputs, and clean up prepared resources."""
+    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
+    store = output_store if output_store is not None else RunOutputStore(resolved_output_dir)
     result = finalize_instance_result(agent_name=agent_name, prepared=prepared, agent_result=agent_result)
-    store = output_store if output_store is not None else RunOutputStore(output_dir)
     store.save_instance_result(result)
     return result
