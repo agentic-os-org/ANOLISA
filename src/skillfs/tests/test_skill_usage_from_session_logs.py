@@ -344,6 +344,78 @@ class TestSessionLogDiscovery(SessionLogsTestCase):
         self.assertIn("web: 1", proc.stdout)
         self.assertIn("Total skill calls: 1", proc.stdout)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO required")
+    def test_fifo_openclaw_config_is_ignored_without_blocking(self):
+        os.mkfifo(self.logs_dir / "openclaw.json")
+        self.write_log([tool_call("cat /skills/web/SKILL.md")])
+
+        proc = self.run_cli("--mode", "summary", timeout=5)
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Warning: Ignoring non-regular config", proc.stdout)
+        self.assertIn("web: 1", proc.stdout)
+        self.assertIn("Total skill calls: 1", proc.stdout)
+
+    def test_non_directory_agents_and_sessions_do_not_crash(self):
+        # Case 1: sessions is a regular file for one agent while another agent is valid.
+        broken_agent = self.logs_dir / "agents" / "agent-bad"
+        broken_agent.mkdir(parents=True)
+        (broken_agent / "sessions").write_text("not a dir", encoding="utf-8")
+        self.write_log([tool_call("cat /skills/web/SKILL.md")])
+
+        proc = self.run_cli("--mode", "summary", timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("web: 1", proc.stdout)
+        self.assertIn("Total skill calls: 1", proc.stdout)
+
+        # Case 2: agents itself is a regular file.
+        import shutil
+
+        agents_path = self.logs_dir / "agents"
+        shutil.rmtree(agents_path)
+        agents_path.write_text("not a dir", encoding="utf-8")
+
+        proc = self.run_cli("--mode", "summary", timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Agents directory not found:", proc.stdout)
+        self.assertIn("Total skill calls: 0", proc.stdout)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFO required")
+    def test_direct_fifo_session_calls_do_not_block(self):
+        fifo = self.logs_dir / "direct.jsonl"
+        os.mkfifo(fifo)
+        spec = importlib.util.spec_from_file_location("skill_usage_fifo", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertIsNone(mod.get_workspace_from_session(fifo))
+        self.assertEqual(mod.analyze_session_file(fifo), ("unknown", {}, {}))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks required")
+    def test_symlinks_to_regular_config_and_session_files_still_work(self):
+        workspace = self.logs_dir / "ws-real"
+        (workspace / "skills" / "web").mkdir(parents=True)
+        real_config = self.logs_dir / "real-openclaw.json"
+        real_config.write_text(
+            json.dumps({"agents": {"list": [{"id": "agent-1", "workspace": str(workspace)}]}}),
+            encoding="utf-8",
+        )
+        (self.logs_dir / "openclaw.json").symlink_to(real_config)
+
+        real_session = self.logs_dir / "real-session.jsonl"
+        real_session.write_text(
+            tool_call(f"python {workspace}/skills/web/run.py") + "\n",
+            encoding="utf-8",
+        )
+        self.log.symlink_to(real_session)
+
+        output = self.logs_dir / "report.json"
+        proc = self.run_cli("--mode", "summary", "--output", str(output), timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["workspaces"], {"agent-1": str(workspace)})
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 1}})
+
 
 class TestDateBuckets(SessionLogsTestCase):
     def test_report_dates_for_numeric_and_text_timestamps(self):

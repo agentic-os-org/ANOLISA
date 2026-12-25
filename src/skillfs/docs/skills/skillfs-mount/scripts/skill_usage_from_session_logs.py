@@ -52,39 +52,73 @@ class _ExportInputs:
         return None
 
 
+def _open_regular_file(path: Path, mode: str, *, encoding: str | None = None):
+    """Open *path* only when it resolves to a regular file, without blocking on FIFOs.
+
+    Returns ``None`` when *path* exists as a non-regular entry (such as a FIFO,
+    directory, or device node). Missing or inaccessible paths raise ``OSError``.
+    """
+    if not stat.S_ISREG(path.stat().st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if "b" in mode:
+        flags |= getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, mode, encoding=encoding)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def load_config_workspaces(
     config_file: Path, sources: _ExportInputs | None = None
 ) -> dict:
     """Read agent_id -> workspace mapping from openclaw.json."""
     workspaces = {}
-    if config_file.exists():
-        try:
-            with open(config_file, encoding="utf-8") as f:
-                if sources is not None:
-                    sources.remember(config_file, f.fileno())
-                config = json.load(f)
-            if not isinstance(config, dict):
-                print(f"Warning: Ignoring non-object config {config_file}")
-                return workspaces
-            agents = config.get("agents", {})
-            if not isinstance(agents, dict):
-                print(f"Warning: Ignoring invalid agents section in {config_file}")
-                return workspaces
-            agent_list = agents.get("list", [])
-            if not isinstance(agent_list, list):
-                print(f"Warning: Ignoring invalid agents.list in {config_file}")
-                return workspaces
-            for agent in agent_list:
-                if not isinstance(agent, dict):
-                    continue
-                agent_id = agent.get("id", "")
-                workspace = agent.get("workspace", "")
-                if not isinstance(agent_id, str) or not isinstance(workspace, str):
-                    continue
-                if agent_id and workspace:
-                    workspaces[agent_id] = workspace
-        except Exception as e:
-            print(f"Warning: Could not read config {config_file}: {e}")
+    try:
+        stream = _open_regular_file(config_file, "r", encoding="utf-8")
+    except FileNotFoundError:
+        return workspaces
+    except Exception as e:
+        print(f"Warning: Could not read config {config_file}: {e}")
+        return workspaces
+    if stream is None:
+        print(f"Warning: Ignoring non-regular config {config_file}")
+        return workspaces
+    try:
+        with stream as f:
+            if sources is not None:
+                sources.remember(config_file, f.fileno())
+            config = json.load(f)
+        if not isinstance(config, dict):
+            print(f"Warning: Ignoring non-object config {config_file}")
+            return workspaces
+        agents = config.get("agents", {})
+        if not isinstance(agents, dict):
+            print(f"Warning: Ignoring invalid agents section in {config_file}")
+            return workspaces
+        agent_list = agents.get("list", [])
+        if not isinstance(agent_list, list):
+            print(f"Warning: Ignoring invalid agents.list in {config_file}")
+            return workspaces
+        for agent in agent_list:
+            if not isinstance(agent, dict):
+                continue
+            agent_id = agent.get("id", "")
+            workspace = agent.get("workspace", "")
+            if not isinstance(agent_id, str) or not isinstance(workspace, str):
+                continue
+            if agent_id and workspace:
+                workspaces[agent_id] = workspace
+    except Exception as e:
+        print(f"Warning: Could not read config {config_file}: {e}")
     return workspaces
 
 
@@ -94,7 +128,10 @@ def get_workspace_from_session(
     """Read cwd from the first event of a session file."""
     try:
         # Binary line reading keeps decoding confined to the first non-empty header.
-        with open(session_file, "rb") as f:
+        stream = _open_regular_file(session_file, "rb")
+        if stream is None:
+            return None
+        with stream as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
             for first_line in f:
@@ -360,7 +397,10 @@ def analyze_session_file(
 
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
-        with open(session_file, "rb") as f:
+        stream = _open_regular_file(session_file, "rb")
+        if stream is None:
+            return workspace or "unknown", dict(by_skill), {k: dict(v) for k, v in by_date.items()}
+        with stream as f:
             if sources is not None:
                 sources.remember(session_file, f.fileno())
             for line in f:
@@ -425,7 +465,7 @@ def analyze_all_sessions(
         "workspaces": configured.copy(),
     }
 
-    if not agents_dir.exists():
+    if not agents_dir.is_dir():
         print(f"Agents directory not found: {agents_dir}")
         return results
 
@@ -436,7 +476,7 @@ def analyze_all_sessions(
         agent_id = agent_dir.name
         sessions_dir = agent_dir / "sessions"
 
-        if not sessions_dir.exists():
+        if not sessions_dir.is_dir():
             continue
 
         session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
