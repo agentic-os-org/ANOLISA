@@ -203,6 +203,20 @@ def _reject_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
+def _load_config(config_path: Path) -> object:
+    """Read openclaw.json, reporting nesting that cannot be rewritten."""
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            return json.load(
+                f,
+                object_pairs_hook=_reject_repeated_keys,
+                parse_float=_parse_exact_float,
+                parse_constant=_reject_constant,
+            )
+    except RecursionError as exc:
+        raise ValueError("it is nested too deeply to rewrite") from exc
+
+
 def write_config_atomically(config: dict, config_path: Path | str) -> None:
     """Publish a complete config without truncating the current file first."""
     expanded = _expand_path(config_path)
@@ -255,13 +269,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     try:
-        with open(config_path, encoding="utf-8") as f:
-            config = json.load(
-                f,
-                object_pairs_hook=_reject_repeated_keys,
-                parse_float=_parse_exact_float,
-                parse_constant=_reject_constant,
-            )
+        config = _load_config(config_path)
     except (OSError, ValueError) as exc:
         # ValueError also covers bad UTF-8, bad JSON and oversized integers.
         print(f"Error: failed to load {config_path}: {exc}", file=sys.stderr)
@@ -396,6 +404,13 @@ def main(argv: list[str] | None = None) -> None:
         print(
             f"Error: failed to write {config_path}: "
             "the config cannot be stored as valid UTF-8 JSON",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except RecursionError:
+        print(
+            f"Error: failed to write {config_path}: "
+            "the config is nested too deeply to serialize",
             file=sys.stderr,
         )
         sys.exit(1)
