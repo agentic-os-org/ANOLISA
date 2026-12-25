@@ -14,9 +14,12 @@ pub(super) fn has_write_capability(action: &Action) -> bool {
     let args = collect_args(action);
     match action.operation.as_str() {
         "date" => date_sets_clock(&args),
+        "file" => file_compiles_magic(&args),
+        "ifconfig" => !ifconfig_is_read_only(&args),
         "ip" => !ip_is_read_only(&args),
         "journalctl" => journalctl_has_side_effects(&args),
         "rg" => rg_runs_external_program(&args),
+        "sort" => sort_writes_or_runs_program(&args),
         "uniq" => !uniq_is_read_only(&args),
         _ => false,
     }
@@ -181,8 +184,68 @@ fn rg_runs_external_program(args: &[&str]) -> bool {
         .take_while(|token| **token != "--")
         .any(|token| {
             let option = token.split_once('=').map_or(*token, |(name, _)| name);
-            matches!(option, "--pre" | "--pre-glob" | "--hostname-bin")
+            // `-z`/`--search-zip` spawns gzip, xz, zstd and other decompressors.
+            matches!(
+                option,
+                "--pre" | "--pre-glob" | "--hostname-bin" | "--search-zip"
+            ) || short_cluster_has(token, 'z', "ABCdEefgjMmrTt")
         })
+}
+
+/// Whether a short-option cluster such as `-rz` holds `flag`. Letters in
+/// `takes_value` consume the rest of the cluster as their value.
+fn short_cluster_has(token: &str, flag: char, takes_value: &str) -> bool {
+    let Some(cluster) = token
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))
+    else {
+        return false;
+    };
+    for letter in cluster.chars() {
+        if letter == flag {
+            return true;
+        }
+        if takes_value.contains(letter) {
+            return false;
+        }
+    }
+    false
+}
+
+/// `sort -o FILE` writes FILE and `--compress-program=PROG` runs PROG.
+fn sort_writes_or_runs_program(args: &[&str]) -> bool {
+    args.iter()
+        .take_while(|token| **token != "--")
+        .any(|token| {
+            is_long_option_prefix(token, "--output", 3)
+                || is_long_option_prefix(token, "--compress-program", 4)
+                || short_cluster_has(token, 'o', "kStT")
+        })
+}
+
+/// `file -C` compiles the magic database into a `.mgc` file.
+fn file_compiles_magic(args: &[&str]) -> bool {
+    args.iter()
+        .take_while(|token| **token != "--")
+        .any(|token| {
+            is_long_option_prefix(token, "--compile", 4) || short_cluster_has(token, 'C', "eFfmP")
+        })
+}
+
+/// `ifconfig`, `ifconfig -a` and `ifconfig IFACE` only display; any further
+/// operand (`down`, an address, `mtu 1400`, ...) reconfigures the interface.
+fn ifconfig_is_read_only(args: &[&str]) -> bool {
+    let mut operands = 0;
+    for token in args {
+        if let Some(flags) = token.strip_prefix('-') {
+            if flags.is_empty() || !flags.chars().all(|flag| matches!(flag, 'a' | 's' | 'v')) {
+                return false;
+            }
+        } else {
+            operands += 1;
+        }
+    }
+    operands <= 1
 }
 
 fn uniq_is_read_only(args: &[&str]) -> bool {
