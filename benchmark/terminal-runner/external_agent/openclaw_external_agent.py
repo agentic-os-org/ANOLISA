@@ -152,6 +152,7 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
 
     segments: list[_MarkdownSegment] = []
     prose_lines: list[str] = []
+    in_comment = False
     in_fence = False
     fence_char = ""
     fence_len = 0
@@ -160,6 +161,13 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
 
     for line in re.split(r"\r?\n", text):
         if not in_fence:
+            # An HTML comment block can contain entire example fences.
+            # Recognize it only outside code so heredocs stay intact.
+            if in_comment or re.match(r" {0,3}<!--", line):
+                _, end, suffix = line.partition("-->")
+                in_comment = not end
+                prose_lines.append(suffix)
+                continue
             match = _FENCE_OPEN_RE.match(line)
             if match:
                 marker, raw_info = match.group(1), match.group(2)
@@ -370,6 +378,8 @@ def _has_affirmative_task_complete(text: str) -> bool:
         for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
+            # A comment can also follow visible prose on the same line.
+            prose = re.sub(r"<!--.*?-->", " ", prose, flags=re.DOTALL)
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
