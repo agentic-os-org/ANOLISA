@@ -1991,25 +1991,48 @@ fn is_shell_program(program: &str) -> bool {
     )
 }
 
-/// The script argument of an interpreter command line, when the first argument
-/// after the interpreter names a file rather than an option or an inline
-/// payload.
-///
-/// A shebang exec is rewritten by the kernel to
-/// `[interpreter, (optional arg), script, ...]` (`fs/binfmt_script.c`), for
-/// every interpreter, not only shells. The script is the program being run, so
-/// the collector/tool filters have to look at it: `python3
-/// /opt/kafka_exporter.py` is a collector even though argv[0] is the
-/// interpreter. `-c`/`-m`/`-e` payloads and option values are not script
-/// paths, so a leading `-` answers `None`; the common direct form is covered
-/// without guessing which options take a value.
+/// Only Python options before the script count. In a cluster such as
+/// `-uWignore`, the rest of the word is the argument to `-W`.
+fn python_script<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "--" => return words.next(),
+            "-" => return None,
+            "--check-hash-based-pycs" => {
+                words.next()?;
+                continue;
+            }
+            _ if !word.starts_with('-') => return Some(word),
+            _ => {}
+        }
+        let mut options = word[1..].chars();
+        while let Some(option) = options.next() {
+            match option {
+                'c' | 'm' => return None,
+                'W' | 'X' => {
+                    if options.as_str().is_empty() {
+                        words.next()?;
+                    }
+                    break;
+                }
+                _ if "bBdEiIOPqRsSuvx".contains(option) => {}
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+/// Find the interpreter's script without inspecting arguments passed to it.
+/// For non-Python interpreters only handle the direct script form.
 fn interpreter_script<'a>(program: &str, args: &[&'a str]) -> Option<&'a str> {
     let basename = program.rsplit('/').next().unwrap_or(program);
-    let interpreter = is_shell_program(program)
-        || matches!(
-            basename,
-            "python" | "python3" | "node" | "nodejs" | "ruby" | "perl"
-        );
+    if matches!(basename, "python" | "python3") {
+        return python_script(args.get(1..)?);
+    }
+    let interpreter =
+        is_shell_program(program) || matches!(basename, "node" | "nodejs" | "ruby" | "perl");
     if !interpreter {
         return None;
     }
@@ -2154,10 +2177,17 @@ fn is_service_tool(pid: &str) -> bool {
 /// Pure core of [`is_service_tool`], assertable against a synthetic command
 /// line the way [`runtime_service_from_cmdline`] is.
 fn cmdline_names_service_tool(cmdline: &str) -> bool {
-    let args: Vec<&str> = cmdline.split('\0').filter(|arg| !arg.is_empty()).collect();
+    let mut args: Vec<&str> = cmdline
+        .split('\0')
+        .skip_while(|arg| arg.is_empty())
+        .collect();
     let Some(&program) = args.first() else {
         return false;
     };
+    // An empty argument may be the operand of a Python option.
+    if !matches!(program.rsplit('/').next(), Some("python" | "python3")) {
+        args.retain(|arg| !arg.is_empty());
+    }
     let next = args.get(1).copied();
     if program_names_service_tool(program) {
         return true;
@@ -2170,8 +2200,6 @@ fn cmdline_names_service_tool(cmdline: &str) -> bool {
         // host.
         return next != Some("server");
     }
-    // A script is run by an interpreter, and the kernel puts its path in the
-    // first argument after the interpreter for every shebang, not only `sh`.
     interpreter_script(program, &args).is_some_and(program_names_service_tool)
 }
 
@@ -5770,6 +5798,50 @@ mod tests {
             "python3\0/opt/manage.py\0--config=/etc/exporter.conf".split('\0')
         ));
         assert!(!cmdline_names_helper("".split('\0')));
+    }
+
+    #[test]
+    fn python_options_leave_the_script_as_the_program() {
+        for options in [
+            "-u",
+            "-B",
+            "-IBu",
+            "-W\0ignore",
+            "-X\0dev",
+            "-B\0-Wignore\0-u",
+            "-uXdev",
+            "--",
+            "-W\0\0-u",
+            "--check-hash-based-pycs\0default",
+        ] {
+            let collector =
+                format!("/usr/bin/python3\0{options}\0/opt/flink_exporter.py\0--verbose");
+            let tool = format!("python\0{options}\0/opt/spark-submit.py\0app.py");
+            assert!(cmdline_names_helper(collector.split('\0')), "{collector:?}");
+            assert!(cmdline_names_service_tool(&tool), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn python_option_operands_and_script_arguments_are_not_scripts() {
+        for args in [
+            "-c\0flink_exporter.py",
+            "-um\0flink_exporter.py",
+            "-W\0flink_exporter.py\0main.py",
+            "-Xflink_exporter.py\0main.py",
+            "-u\0main.py\0flink_exporter.py",
+            "-\0flink_exporter.py",
+            "-unknown\0flink_exporter.py",
+            "-W",
+            "--",
+        ] {
+            let line = format!("python3\0{args}");
+            assert!(!cmdline_names_helper(line.split('\0')), "{line:?}");
+            assert!(
+                !cmdline_names_service_tool(&line.replace("flink_exporter", "spark-submit")),
+                "{line:?}"
+            );
+        }
     }
 
     /// The tool-side twin of the collector filter: the same kernel shape, and
