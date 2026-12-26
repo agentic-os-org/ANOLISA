@@ -115,6 +115,26 @@ SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
+validate_home_dir() {
+  if [ -z "${HOME:-}" ]; then
+    printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+  fi
+  case "$HOME" in
+    /*) ;;
+    *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+  esac
+  if [ ! -d "$HOME" ]; then
+    printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+  fi
+  local LC_ALL=C
+  if [[ "$HOME" == *[$'\x01'-$'\x1f'$'\x7f']* ]] \
+     || [[ "$HOME" == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+    printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
+  fi
+}
+
+validate_home_dir
+
 echo "=============================="
 echo " QwenPaw 安装部署"
 echo "=============================="

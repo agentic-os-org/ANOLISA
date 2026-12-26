@@ -1620,7 +1620,14 @@ def resolved_config_path(args):
     return expanded
 
 
+def _validate_home_control_chars():
+    home = os.environ.get("HOME", "")
+    if any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in home):
+        raise SystemExit("Error: HOME must not contain control characters.")
+
+
 def _expand_config_path_text(value) -> str:
+    _validate_home_control_chars()
     text = os.fspath(value)
     home = os.environ.get("HOME", "")
     home_path = Path(home)
