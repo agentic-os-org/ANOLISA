@@ -174,7 +174,7 @@ Python 与 Node.js 应用可在启动配置中选择内置 Profile，为现有 M
 
 | 入口 | 受管 MCP | 空闲策略更新 |
 | --- | --- | --- |
-| Qoder SDK | 进程内 handler，带 Query 身份 | 普通或已准备的原生工厂；全部 Query 关闭后更新 |
+| Qoder SDK | AW 将每次进程内或远端 MCP 调用绑定到单个 Query。[`createQoderRemoteMcpServer`](../../../developer-guide/zh/aw/agents/qoder-sdk.md#远端-mcp-客户端) 仅适用于普通或已准备的常驻 Query 工厂。`--reloadable`、公开 Hook 和最终结果 Profile 均不支持该接口。 | 普通或已准备的原生工厂；全部 Query 关闭后更新 |
 | QwenPaw App | 显式包装 MCP 客户端调用 | 普通或已准备的原生 App；全部 reply 与清理排空后更新 |
 | AgentScope SDK | 覆盖已暴露的原生工具回调 | 普通或已准备的原生工厂；reply、工具与 Scope 清理完成后更新 |
 | Claude SDK resident | 进程内 handler；单文本结果压缩（`report` 故障保留原文） | 已准备的原生工厂；全部客户端断开并完成清理后更新 |

@@ -290,6 +290,7 @@ impl StepDelivery<'_> {
         output: Value,
         diagnostics: &mut dyn std::io::Write,
     ) -> Result<HookOutput> {
+        let replaces = event == "tool.after" && self.replaces_result;
         if event == "tool.after" {
             if let Some(reason) = output["withheld"].as_str() {
                 if reason == "fault" {
@@ -297,6 +298,20 @@ impl StepDelivery<'_> {
                 }
                 return withheld_delivery(adapter_id, native);
             }
+        }
+        // The last writer can deliver an earlier check across a selector skip.
+        // Only the resident knows which of those MCP writers are mandatory.
+        if replaces
+            && !self.has_projection
+            && adapter_id == "qoder-sdk"
+            && native["aw_mcp_context"].is_object()
+            && (output["kind"] == "provider" || output["checked"] == true)
+        {
+            return Ok(HookOutput {
+                exit: Exit::Code(0),
+                stdout: br#"{"aw_unprojected":true}"#.to_vec(),
+                stderr: Vec::new(),
+            });
         }
         if output["assurance"] == "best_effort"
             && self.on_error == "report"
@@ -318,7 +333,6 @@ impl StepDelivery<'_> {
             )?;
             return Ok(adapter.reply(false));
         }
-        let replaces = event == "tool.after" && self.replaces_result;
         if let Some(reply) =
             replacement_failure(adapter_id, native, replaces, self.on_error, &output)
         {

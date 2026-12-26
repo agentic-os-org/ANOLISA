@@ -200,8 +200,9 @@ Worker 需要从 ESM 模块 `async_hooks` 导入 `AsyncLocalStorage`，并在每
   与 `headless-fast-hooks`。AW 检查 `PreToolUse` 可见输入；后续原生 Hook 或权限改写不再复检，原生拒绝保持优先级。
 - **一次性预热**：调用 `await bridge.startup({ options })`，`warm.query(prompt)` 再次校验 Scope；未使用或空闲更新前务必调用
   `await warm.close()`。详见 [接流前准备](../deployment/lifecycle.md#接流前准备)。
-- **进程内与外部 MCP**：原生进程内 SDK MCP 保留 schema 默认值／transform（AW 检查解析后 handler 输入与最终响应）；
-  外部 MCP 仅检查公开 Hook 参数。
+- **进程内与外部 MCP**：原生进程内 SDK MCP 保留 schema 默认值和转换。AW 检查解析后的输入和 SDK 最终响应。
+  若强制 `replace_input` 步骤选中此类工具，AW 在激活前拒绝该 Query。请通过受管工厂注册该服务器。
+  直接配置外部 MCP 时只能检查公开 Hook 参数。需要在派发时检查，请使用[远端 MCP 工厂](#远端-mcp-客户端)。
 - **Pilot 启动器**：通过 `qoder_sdk.runtime_launchers` 授权 runtime wrapper 并保留 preload 资产与环境。
   `declarative_plugins: true` 与 `awNativeExecutionFactory` 维持受限模式。
 
@@ -227,6 +228,49 @@ Worker 需要从 ESM 模块 `async_hooks` 导入 `AsyncLocalStorage`，并在每
 - 通过 `options.awExecutionFactory` 开启私有执行：handler 消费 `executionEnvironment()`，结果在 Post 与交付前脱敏
   （内建 Bash 无环境注入接点）。详见[私有执行](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)与
   [结构化 MCP](../../../../../src/aw/docs/design/zh/adapters/structured-mcp.md)。
+
+### 远端 MCP 客户端
+
+使用同一份源码构建的常驻 bridge 和 `@anolisa/aw-sdk-qoder`。
+通过 HTTP 或 SSE 将 MCP 客户端 `client` 连接到可信的 `catalog` 服务器。
+沿用启动示例中的受管 daemon、bridge 和 prompt。
+用 `consume` 处理消息。为每个 Query 新建一个 server。
+
+```javascript
+import { createQoderRemoteMcpServer } from "@anolisa/aw-sdk-qoder";
+import { z } from "zod";
+
+const catalog = await createQoderRemoteMcpServer(bridge, {
+  server: "catalog",
+  tools: [{ name: "read", description: "Read an item", inputSchema: { key: z.string() } }],
+  callTool: ({ tool, arguments: args }, { signal }) =>
+    client.callTool({ name: tool, arguments: args }, undefined, { signal }),
+});
+const current = await bridge.createQuery({
+  prompt, options: { daemon, cwd: process.cwd(), settingSources: [], mcpServers: { catalog } },
+});
+try {
+  for await (const message of current) consume(message);
+} finally {
+  await current.return();
+}
+```
+
+使用 `mcporter` 客户端时，实现相同的回调。将收到的 `{ server, tool, arguments }`
+转发一次，并将取消信号传给传输层。返回完整的 MCP 结果。应用负责建立和关闭连接。
+仅凭 Shell 命令无法确认内层 MCP 调用身份。
+
+事件中的工具名为 `tool_name: mcp__catalog__read`。要选中此工具，请在策略步骤中设置
+`match: { tools: ["native:qoder-sdk:mcp__catalog__read"] }`。
+策略拒绝或强制检查失败时，客户端调用次数应为零。
+最后一次 `tool.before` 回执确认改写后，客户端才会收到获批参数。Worker 只提供 Query 级身份。
+工厂拒绝 `parentIdentity: "required"` 和公开 Hook bridge。
+公开 Hook 的 `native_fallback` 入口无法保证 `withhold_result`。
+
+`replace_result` 只支持没有 `structuredContent` 的单个文本块。
+若强制改写缺少安全的文本槽位或归一化后的文本投影，AW 在交付前关闭相关 Query。
+若选中的改写步骤均为 `best_effort` 且配置了 `on_error: report`，AW 记录诊断并保留原始结果。
+结果被扣留后，禁止重放工具调用。
 
 ## 原生 Bash 命令消费者
 
