@@ -365,3 +365,111 @@ fn native_command_steps_reject_withhold_result() {
     step["effects"] = json!(["observe"]);
     parse(&document).unwrap();
 }
+
+#[test]
+fn exact_application_tools_have_one_dispatcher_and_must_cover_their_steps() {
+    let mut value = plan_document();
+    let mut owner = value["hooks"]["tool.before"]["control_owner"].clone();
+    owner["source_id"] = json!("custom.fs");
+    owner["kind"] = json!("js");
+    value["application_tools"] = json!({"tool.before":{"app.read":owner}});
+    let plan = parse(&value).unwrap();
+    let point = plan.hook_for_tool("tool.before", "app.read").unwrap();
+    assert_eq!(point.dispatch_owner().unwrap().source_id, "custom.fs");
+    assert!(point.steps.iter().all(|s| s.dispatch_owner == "custom.fs"));
+    let other = plan.hook_for_tool("tool.before", "app.read_more").unwrap();
+    assert_eq!(other.dispatch_owner().unwrap().source_id, "qwenpaw-native");
+    for (field, invalid) in [
+        ("source_id", json!("qwenpaw-native")),
+        ("source_id", json!("python-monitoring")),
+        ("kind", json!("native")),
+        ("dispatches_steps", json!(false)),
+        ("effects", json!(["observe", "block"])),
+    ] {
+        let mut bad = value.clone();
+        bad["application_tools"]["tool.before"]["app.read"][field] = invalid;
+        assert!(parse(&bad).is_err(), "{field}");
+    }
+    for name in ["bash", "native:qwenpaw:Read", "app.*", "app."] {
+        value["application_tools"] = json!({"tool.before":{name:owner}});
+        assert!(parse(&value).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn resolved_tool_exceptions_must_be_exact_and_cannot_mix_with_includes() {
+    let mut value = plan_document();
+    for invalid in [
+        json!(["!bash"]),
+        json!(["*", "!*"]),
+        json!(["file_write", "!bash"]),
+        json!(["*", "!native:qwenpaw:*"]),
+        json!(["*", "!file_read", "bash"]),
+    ] {
+        value["hooks"]["tool.before"]["steps"][0]["step_tools"] = invalid;
+        assert!(parse(&value).is_err());
+    }
+}
+
+#[test]
+fn resolved_exclusions_are_separate_from_positive_selectors() {
+    let mut value = plan_document();
+    let step = &mut value["hooks"]["tool.before"]["steps"][0];
+    step["exclude_tools"] = json!(["native:qwenpaw:app.read", "bash"]);
+    let plan = parse(&value).unwrap();
+    let step = &plan.hook("tool.before").unwrap().steps[0];
+    assert_eq!(step.step_tools, ["*"]);
+    assert_eq!(step.exclude_tools, ["native:qwenpaw:app.read", "bash"]);
+    assert_eq!(
+        ResolvedHookPlan::parse(&plan.to_canonical_bytes().unwrap()).unwrap(),
+        plan
+    );
+    for bad in [
+        json!([]),
+        json!(["*"]),
+        json!(["bash", "bash"]),
+        json!(["native:qwenpaw:*"]),
+        json!(["!bash"]),
+    ] {
+        value["hooks"]["tool.before"]["steps"][0]["exclude_tools"] = bad;
+        assert!(parse(&value).is_err());
+    }
+}
+
+#[test]
+fn missing_application_coverage_cannot_hide_blocking_steps_or_conflict_with_an_owner() {
+    let mut value = plan_document();
+    let index = value["coverage"]["satisfied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|hook| hook["event"] == "tool.before")
+        .unwrap();
+    value["coverage"]["satisfied"][index]["unavailable_application_tools"] = json!(["app.read"]);
+    assert!(matches!(
+        parse(&value),
+        Err(aw_contracts::Error::Invariant(
+            "unavailable application tool requires optional steps"
+        ))
+    ));
+
+    let point = &mut value["hooks"]["tool.before"];
+    point["steps"] = json!([]);
+    let mut owner = point["control_owner"].clone();
+    owner["kind"] = json!("js");
+    owner["source_id"] = json!("custom.fs");
+    let coverage = &mut value["coverage"]["satisfied"][index];
+    coverage["effects"] = json!(["observe"]);
+    coverage["failure_actions"] = json!([]);
+    coverage["unavailable_optional_steps"] = json!(["audit"]);
+    let plan = parse(&value).unwrap();
+    assert!(!plan.coverage().is_complete());
+    assert!(plan.hook_for_tool("tool.before", "app.read").is_none());
+    value["application_tools"] = json!({"tool.before":{"app.read":owner}});
+    assert!(matches!(
+        parse(&value),
+        Err(aw_contracts::Error::Invariant(
+            "invalid unavailable application tool"
+        ))
+    ));
+}

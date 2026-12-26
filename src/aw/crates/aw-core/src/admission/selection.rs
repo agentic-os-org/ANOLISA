@@ -2,7 +2,7 @@
 
 use super::rules::string;
 use super::AdmissionError;
-use aw_config::requirements::{matches_tool_selector, project, step_enabled};
+use aw_config::requirements::{project, step_enabled};
 use std::collections::HashSet;
 
 /// An enabled step excluded by target or tool selectors.
@@ -60,18 +60,4 @@ pub fn projected_out_steps(
     Ok(excluded)
 }
 
-/// Evaluates whether event-level and step-level selectors admit the given tool identity.
-pub fn matches_tool_selectors(
-    event_tools: &[String],
-    step_tools: &[String],
-    adapter: Option<&str>,
-    tool_name: Option<&str>,
-    native_name: Option<&str>,
-) -> bool {
-    let matches = |selectors: &[String]| {
-        selectors
-            .iter()
-            .any(|selector| matches_tool_selector(selector, adapter, tool_name, native_name))
-    };
-    matches(event_tools) && matches(step_tools)
-}
+pub use aw_contracts::hook_plan::matches_tool_selectors;

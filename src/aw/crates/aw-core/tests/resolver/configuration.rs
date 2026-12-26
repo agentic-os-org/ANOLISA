@@ -528,3 +528,31 @@ fn optional_replacement_does_not_displace_an_admitted_observer() {
     let (_, shadow) = resolve_shadow_preflight(&config, "qoder", &caps).unwrap();
     assert_eq!(actual, shadow);
 }
+
+#[test]
+fn ordinary_best_effort_steps_keep_the_original_plan_shape() {
+    let mut doc = base_document();
+    doc["spec"]["agents"]["sdk"]["sdk"] = json!({"profiles":["mcp.client.python"]});
+    doc["spec"]["events"] = json!({});
+    let mut optional = step("audit", "policy", &["observe"], "report");
+    optional["assurance"] = json!("best_effort");
+    enable_event(&mut doc, "tool.after", false, json!([optional]));
+    let config = parse_config(&doc);
+    let native = source_from_adapter(&catalog_capabilities("qoder")).unwrap();
+    for (target, sources) in [("qoder", std::slice::from_ref(&native)), ("sdk", &[][..])] {
+        let plan = resolve_configuration(&config, target, sources).unwrap();
+        let value = serde_json::to_value(&plan).unwrap();
+        assert!(value.get("application_tools").is_none());
+        assert!(value["coverage"]["satisfied"][0]
+            .get("unavailable_application_tools")
+            .is_none());
+        let steps = &value["hooks"]["tool.after"]["steps"];
+        assert_eq!(steps[0]["step_id"], "audit");
+        assert!(steps[0].get("best_effort").is_none());
+        assert!(steps[0].get("exclude_tools").is_none());
+        assert_eq!(
+            aw_contracts::hook_plan::ResolvedHookPlan::from_value(value).unwrap(),
+            plan
+        );
+    }
+}

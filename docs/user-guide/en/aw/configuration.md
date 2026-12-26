@@ -84,6 +84,38 @@ Additional short-policy capabilities:
 - **Qoder SDK `qoder-public-hooks` output masking**: Set `providers.sec-core.tool_output_mask: best_effort`. AW masks supported success output and [foreground Bash errors](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration) starting with `Exit code N`. If the Worker clips diagnostics or a check fails, `best_effort` can pass the original output. When masking is the only policy, the descriptor selects `native_fallback`; `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold failed results.
 - **Per-call shell approval with Ask**: After installing the [Ask Provider](../../../../providers/ask/README.md) and registering an approval callback, set `providers.ask.shell_approval: enforce`. Remove the `ask` entry to disable it and [apply the update between sessions](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
+### Exclude a tool from one capability
+
+Use this short policy to review a proposed exception for signed download URLs on Qoder.
+Replace `mcp_download` with the exact native tool name.
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    shell_scan: enforce
+    session_dir_isolation: enforce
+    tool_output_mask:
+      mode: enforce
+      exclude_tools: ["native:qoder:mcp_download"]
+```
+
+Run `aw config show` as in step 2. Check that only the masking step has
+`match.exclude_tools`. In the Rust Host matcher, this step skips the download tool.
+The exception would leave all secrets in its output visible. Other tools still match
+the masking step. Both pre-tool checks keep their original scope.
+
+Use this option for offline checks only. `aw config validate` checks the configuration.
+`aw plan` includes each applicable exception in the step plan. The current local
+guards and startup rules cannot apply these exceptions. AW rejects launch, process
+attachment and descriptor compilation for affected targets.
+
+Use a nonempty list of distinct, case-sensitive selectors. Specify `bash`, `file_read`,
+`file_write`, or `native:<adapter>:<name>` for a configured adapter. Wildcards are invalid.
+The capability must select all tools and bind only to `tool.before` or `tool.after`.
+In a full configuration, set `match.exclude_tools` on a structured step.
+Omit `match.tools` on that step and its event.
+
 ### Use explicit `aw/v1alpha1` templates
 
 If you need explicit `aw/v1alpha1` steps instead of `--short`, omit `--short` and select a template:
@@ -229,7 +261,19 @@ sdk:
 ```
 
 Inside the profile, set `origin: custom` and pin each function with `code_sha256`.
-One target accepts up to 16 builtin and custom profiles combined (all sharing one runtime, with unique IDs and functions). Native framework targets keep their own tool hooks. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#custom-function-fingerprints) for fingerprint commands and startup checks.
+One target accepts up to 16 builtin and custom profiles combined (all sharing one runtime, with unique IDs and functions). See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#custom-function-fingerprints) for fingerprint commands and startup checks.
+
+For built-in framework targets, the Rust resolver can also plan pinned application
+functions alongside native hooks. Use a constant such as `"tool_name": {"const": "app.read"}`
+on an application-owned function. Reserve the `app.` prefix for those functions.
+Use only `tool.before` and `tool.after` with control authority.
+Each event and tool pair must have one owner. Native client packages and functions
+are reserved. Declare each phase that a mandatory step selects for the function.
+
+Use this combination for offline checks only. `aw config validate` checks declarations.
+`aw plan` reads the pinned profiles and checks phase ownership against the supplied
+sources. The runtime cannot yet install and verify both sets of hooks. AW rejects
+launch, process attachment and descriptor compilation for these hybrid targets.
 
 ## Custom rules and service deployment
 

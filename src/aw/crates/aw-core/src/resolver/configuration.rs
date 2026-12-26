@@ -36,8 +36,7 @@ pub fn resolve_configuration(
     }
     let configured =
         crate::instrumentation::Profiles::load(config, target).map_err(ResolveError::Profile)?;
-    let configured = configured.source();
-    validate_candidates(adapter, sources, configured)?;
+    validate_candidates(adapter, sources, configured.source())?;
     let boundary = aw_config::instrumentation::ToolBoundary::for_adapter(adapter)?;
     let candidates: Vec<_> = sources
         .iter()
@@ -46,9 +45,29 @@ pub fn resolve_configuration(
                 || !boundary.owns_client(source.source_id())
         })
         .cloned()
-        .chain(configured.cloned())
+        .chain(
+            configured
+                .source()
+                .filter(|_| !configured.is_hybrid())
+                .cloned(),
+        )
         .collect();
-    resolve_candidates(target, adapter, &reqs, &candidates)
+    if configured.is_hybrid()
+        && candidates
+            .iter()
+            .any(|candidate| configured.documents().contains_key(candidate.source_id()))
+    {
+        return Err(BadSrc(
+            "application source conflicts with another candidate",
+        ));
+    }
+    resolve_candidates(
+        target,
+        adapter,
+        &reqs,
+        &candidates,
+        configured.application_tools(),
+    )
 }
 
 pub(super) fn validate_candidates(
@@ -170,7 +189,7 @@ pub(super) fn gap_reason_to_preflight(reason: CoverageGapReason) -> &'static str
     }
 }
 
-pub(super) fn to_selected(
+pub(crate) fn to_selected(
     src: &SourceCapability,
     cap: &HookPointCapability,
     dispatches_steps: bool,
@@ -186,4 +205,72 @@ pub(super) fn to_selected(
         failure_actions: cap.failure_actions.clone(),
         dispatches_steps,
     }
+}
+
+/// Check the complete profile set before dropping unrequested phases. Retain
+/// mixed optional steps for their other tools, but never route a missing phase
+/// to the native default.
+pub(super) fn select_application_phases(
+    adapter: &str,
+    req: &aw_config::requirements::HookRequirement<'_>,
+    steps: &mut Vec<super::ResolvedStepPlan>,
+    tools: &super::ApplicationTools,
+) -> Result<Vec<String>, ResolveError> {
+    use aw_contracts::hook_plan::native_selector;
+    let other = match req.event {
+        "tool.before" => "tool.after",
+        "tool.after" => "tool.before",
+        _ => return Ok(Vec::new()),
+    };
+    let Some(declared) = tools.get(other) else {
+        return Ok(Vec::new());
+    };
+    let mut missing = BTreeSet::new();
+    let mut affected = BTreeSet::new();
+    for name in declared.keys() {
+        if tools
+            .get(req.event)
+            .is_some_and(|owners| owners.contains_key(name))
+        {
+            continue;
+        }
+        for step in steps
+            .iter()
+            .filter(|step| step.matches_application_tool(&req.event_tools, adapter, name))
+        {
+            affected.insert(step.step_id.clone());
+            missing.insert(name.clone());
+        }
+    }
+    if req
+        .steps
+        .iter()
+        .any(|s| affected.contains(s.step_id) && s.configuration()["assurance"] != "best_effort")
+    {
+        return Err(ResolveError::Requirement(
+            "missing application tool phase for a mandatory step",
+        ));
+    }
+    if !missing.is_empty() {
+        let remaining = |selectors: &[String]| {
+            selectors
+                .iter()
+                .filter(|s| {
+                    !native_selector(s)
+                        .is_some_and(|(owner, name)| owner == adapter && missing.contains(name))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let outer = remaining(&req.event_tools);
+        steps.retain(|step| {
+            !affected.contains(&step.step_id)
+                || aw_config::requirements::selectors_overlap(
+                    &outer,
+                    &remaining(&step.step_tools),
+                    adapter,
+                )
+        });
+    }
+    Ok(missing.into_iter().collect())
 }

@@ -208,10 +208,19 @@ pub(super) fn preflight_profiles(
             )?;
         }
     }
+    require(
+        !profiles.is_hybrid(),
+        "hybrid instrumentation requires verified native and application hooks",
+    )?;
+    let requirements = aw_config::requirements::project(config, target)?;
+    require(
+        !aw_config::requirements::has_tool_exclusions(&requirements),
+        "exclude_tools requires runtime support for per-step tool exclusions",
+    )?;
     let source = crate::instrumentation::admitted_source(profiles, capabilities)?;
     // Match Shadow Plan error precedence across events before checking individual steps.
     let mut checked = Vec::new();
-    for requirement in aw_config::requirements::project(config, target)? {
+    for requirement in requirements {
         let (gate, handoff) = validate_requirement(spec, &requirement)?;
         let Some(effects) = capabilities.events.get(requirement.event) else {
             require(
@@ -360,7 +369,7 @@ fn preflight_step(
         execution,
         on_error: on_error.to_owned(),
         event_tools: tool_selectors(&spec["events"][event])?,
-        step_tools: tool_selectors(step)?,
+        step_tools: requirement.step_tools.clone(),
     })
 }
 
