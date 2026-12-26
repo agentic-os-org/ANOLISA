@@ -221,6 +221,25 @@ field existed, or a library import) is selected by no value at all and is echoed
 exit `0`), and leaves the ledger in place; `rollback <param>…` with `--category` is a usage error (`2`,
 stderr JSON), and an unknown category is refused with the message `check` and `tune` answer.
 
+## Network speeds in check reports
+
+A bond can add the fixed 10,000 Mbps rate of a veth to the speed of
+a physical port. For example, a 1 GbE port and a veth can appear to
+supply 11,000 Mbps. KTuner filters that inflated reading and follows
+it through VLANs and bridges. For a mixed bond the upper bound is the
+sum of the remaining port speeds, excluding down and backup members.
+For a bridge it is their maximum. An unknown speed on a port that
+might contribute prevents this comparison.
+
+If multiple active physical ports account for part of an inflated
+bond speed, `system.network` can retain their combined rate under
+the bond's name. KTuner checks the members' link states and verifies
+that their speeds, including the virtual members, reproduce the
+reported total. Two active 5 GbE ports and an active veth then count
+as 10,000 Mbps even if the kernel reports 20,000 Mbps. A down or
+standby veth also leaves the real 10,000 Mbps aggregate intact.
+These are link speeds. KTuner does not measure throughput.
+
 ## Permission Boundary
 
 | Command | Root | Effect |
