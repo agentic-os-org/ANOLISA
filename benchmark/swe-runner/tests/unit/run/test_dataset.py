@@ -29,7 +29,7 @@ from typer.testing import CliRunner
 from swe_runner.cli import app
 from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name, resolve_dataset_source
 from swe_runner.common.models import DatasetConfig, EvaluationConfig, SWEInstance
-from swe_runner.evaluation import run_evaluation
+from swe_runner.evaluation import PredictionInputError, run_evaluation
 from swe_runner.run.dataset import (
     filter_instances,
     load_dataset,
@@ -299,22 +299,50 @@ class TestDatasetSourceValidationAndExpansion:
         assert result.exit_code == 0, result.output
         assert execute.call_args.args[0]._settings.dataset.subset == str(isolated_home / "datasets" / "local_swe")
 
-    @pytest.mark.parametrize("rel_subset", ["~/datasets/tasks.json", "~/datasets/custom_dir"])
-    def test_evaluate_expands_and_anchors_home_prefixed_subset(
-        self, isolated_home: Path, tmp_path: Path, rel_subset: str
-    ) -> None:
-        target = isolated_home / rel_subset.removeprefix("~/")
-        if target.suffix == ".json":
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text('{"instance_id": "case-1"}\n', encoding="utf-8")
-        else:
-            target.mkdir(parents=True, exist_ok=True)
+    @pytest.fixture
+    def predictions(self, tmp_path: Path) -> Path:
         preds = tmp_path / "preds.json"
         preds.write_text(
             json.dumps([{"instance_id": "case-1", "model_name_or_path": "cosh", "model_patch": "diff\n"}]),
             encoding="utf-8",
         )
+        return preds
+
+    @pytest.mark.parametrize(
+        ("rel_subset", "contents"),
+        [
+            ("~/datasets/tasks.json", '[{"instance_id": "case-1"}]\n'),
+            ("~/datasets/tasks.jsonl", '{"instance_id": "case-1"}\n'),
+            ("~/datasets/custom_dir", None),
+        ],
+    )
+    def test_evaluate_expands_and_anchors_home_prefixed_subset(
+        self, isolated_home: Path, tmp_path: Path, predictions: Path, rel_subset: str, contents: str | None
+    ) -> None:
+        target = isolated_home / rel_subset.removeprefix("~/")
+        if contents is None:
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents, encoding="utf-8")
+
         with patch("swebench.run_evaluation") as backend:
-            run_evaluation(preds, tmp_path / "eval_out", subset=rel_subset, run_id="tilde-run")
+            run_evaluation(predictions, tmp_path / "eval_out", subset=rel_subset, run_id="tilde-run")
+        backend.assert_called_once()
         assert backend.call_args.kwargs["dataset_name"] == str(target.resolve())
+        assert not (tmp_path / "~").exists()
+
+    def test_evaluate_rejects_single_object_in_home_prefixed_json(
+        self, isolated_home: Path, tmp_path: Path, predictions: Path
+    ) -> None:
+        target = isolated_home / "datasets" / "tasks.json"
+        target.parent.mkdir()
+        target.write_text('{"instance_id": "case-1"}\n', encoding="utf-8")
+
+        with (
+            patch("swebench.run_evaluation") as backend,
+            pytest.raises(PredictionInputError, match="Cannot read instance IDs"),
+        ):
+            run_evaluation(predictions, tmp_path / "eval_out", subset="~/datasets/tasks.json", run_id="tilde-run")
+        backend.assert_not_called()
         assert not (tmp_path / "~").exists()
