@@ -306,7 +306,18 @@ def test_debug_task_rejects_blank_or_invalid_config(
     assert exc.value.code == 1
 
 
-@pytest.mark.parametrize("argv", [["debug_task.py", ""], ["debug_task.py", "T001", "--config", ""]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["debug_task.py", ""],
+        ["debug_task.py", "T001", "--config", ""],
+        ["debug_task.py", "T001", "--sandbox-image", ""],
+        ["debug_task.py", "T001", "--sandbox-image", "   "],
+        ["debug_task.py", "T001", "--sandbox-image=-bad"],
+        ["debug_task.py", "T001", "--sandbox-image", "img with space"],
+        ["debug_task.py", "T001", "--sandbox-image", "img\nbad"],
+    ],
+)
 def test_debug_task_cli_rejects_blank_args(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     mod = _load_debug_task()
     monkeypatch.setattr(sys, "argv", argv)
@@ -314,3 +325,42 @@ def test_debug_task_cli_rejects_blank_args(monkeypatch: pytest.MonkeyPatch, argv
     with pytest.raises(SystemExit) as exc:
         mod.main()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("bad_image", ["", "   ", "-flag", "img name", "img\x00bad", "img\nbad"])
+def test_debug_task_rejects_invalid_sandbox_image_before_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_image: str
+) -> None:
+    mod = _load_debug_task()
+    task_dir = tmp_path / "T001_ok"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: T001_ok\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "check_gateway", lambda _cp: pytest.fail("must not check gateway"))
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image=bad_image))
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    "prompt_yaml",
+    ["prompt: null\n", "prompt:\n  text: null\n", "prompt: 123\n", 'prompt:\n  text: "say \\"hi\\"\\nnext"\n'],
+)
+def test_debug_task_handles_null_nonstring_and_quoted_prompt_when_printing_ready_banner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], prompt_yaml: str
+) -> None:
+    mod, task_dir, task_yaml, iso_cfg, events = _wire_debug_lifecycle(
+        tmp_path, monkeypatch, "T003_prompt", "dbg-3"
+    )
+    task_yaml.write_text(f"task_id: T003_prompt\n{prompt_yaml}", encoding="utf-8")
+    monkeypatch.setattr(mod, "restart_gateway", lambda cp, _p: True)
+    monkeypatch.setattr(mod, "verify_mcp_tools", lambda _ty: [])
+    monkeypatch.setattr(mod, "get_model_config", lambda _cfg: {"model_id": "test-model"})
+    monkeypatch.setattr(mod.signal, "signal", lambda _sig, _h: None)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: (_ for _ in ()).throw(KeyboardInterrupt()))
+
+    mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image="custom:latest"))
+
+    out = capsys.readouterr().out
+    assert "Debug Session Ready" in out
+    assert '"model": "test-model"' in out
+    assert ("stop_container", "dbg-3") in events
