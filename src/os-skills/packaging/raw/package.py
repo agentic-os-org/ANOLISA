@@ -20,8 +20,64 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_catalog import check_payload, read_catalog, release_manifest
 
 
+_HAS_SAFE_PATH_OPEN = (
+    os.open in getattr(os, "supports_dir_fd", ())
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _read_payload_file(source_root: bytes, relative_path: bytes, display_path: str) -> bytes:
+    """Walk payload directories by dir_fd without following any symlink."""
+    from stat import S_ISREG
+
+    error_message = f"skill payload must be a regular file: {display_path}"
+    parts = relative_path.split(b"/")
+    if not parts or any(part in (b"", b".", b"..") for part in parts):
+        raise ValueError(error_message)
+    current = None
+    if _HAS_SAFE_PATH_OPEN:
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        file_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            current = os.open(source_root, directory_flags)
+            for part in parts[:-1]:
+                next_descriptor = os.open(part, directory_flags, dir_fd=current)
+                os.close(current)
+                current = next_descriptor
+            descriptor = os.open(parts[-1], file_flags, dir_fd=current)
+        except OSError as error:
+            raise ValueError(error_message) from error
+        finally:
+            if current is not None:
+                os.close(current)
+    else:
+        # Platforms without openat/O_NOFOLLOW retain the leaf-file checks.
+        fallback_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            descriptor = os.open(os.path.join(source_root, relative_path), fallback_flags)
+        except OSError as error:
+            raise ValueError(error_message) from error
+    try:
+        if not S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(error_message)
+    except OSError as error:
+        os.close(descriptor)
+        raise ValueError(error_message) from error
+    except ValueError:
+        os.close(descriptor)
+        raise
+    with os.fdopen(descriptor, "rb") as handle:
+        return handle.read()
 
 
 def decode_git_path(raw: bytes) -> str:
@@ -102,15 +158,11 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
             directory_prefix = os.fsencode(f"{directory.as_posix()}/")
             if not raw_name.startswith(directory_prefix):
                 continue
-            source_file = os.path.join(source_bytes, raw_name)
-            if not os.path.isfile(source_file) or os.path.islink(source_file):
-                raise ValueError(f"skill payload must be a regular file: {path}")
             relative = Path(raw_name[len(directory_prefix):].decode("utf-8"))
             destination = f"share/anolisa/skills/{directory.name}/{relative}"
             if destination in files:
                 raise ValueError(f"duplicate package path: {destination}")
-            with open(source_file, "rb") as handle:
-                files[destination] = handle.read()
+            files[destination] = _read_payload_file(source_bytes, raw_name, path)
     archive_name = f"os-skills-{version}-linux-{arch}.tar.gz"
     output.mkdir(parents=True, exist_ok=True)
     archive = output / archive_name
