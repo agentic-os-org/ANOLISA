@@ -107,6 +107,42 @@ class CheckerTests(unittest.TestCase):
             else:
                 self.assertIn(field, error or "", value)
 
+    def test_numeric_cron_steps_use_each_expression_span(self) -> None:
+        for spec, field in (
+            ("*/60 * * * *", "minute"),
+            ("0,5-9/5 * * * *", "minute"),
+            ("0 20/4 * * *", "hour"),
+            ("0 0 */31 * *", "day"),
+            ("0 0 * 1-12/12 *", "month"),
+            ("0 0 * * 2-5/4", "day-of-week"),
+            ("*/ * * * *", "minute"),
+            ("0 0 * * 1/", "day-of-week"),
+            ("0 0 * * mon/0", "day-of-week"),
+        ):
+            with self.subTest(spec=spec):
+                self.assertIn(field, self.mod._parse_every(spec)[1] or "")
+        for spec in (
+            "*/59 20/3 */30 1-12/11 2-5/3",
+            "0,5-9/4 * * * *",
+            "0 0 * * mon/2",
+            "0 0 * * mon-fri/6",
+        ):
+            self.assertEqual(self.mod._parse_every(spec), (None, None), spec)
+
+    def test_cli_reports_bad_cron_steps_without_tracebacks(self) -> None:
+        huge = "9" * 5000
+        for minute in ("*/60", huge, f"1-{huge}/2", f"*/{huge}"):
+            with self.subTest(minute=minute[:12]):
+                self.set_heartbeat({"enabled": True, "every": f"{minute} * * * *"})
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                    capture_output=True, text=True, encoding="utf-8",
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("heartbeat.every", proc.stdout)
+                self.assertIn("minute", proc.stdout)
+
     def test_out_of_range_cron_field_fails_the_check(self):
         for value, field in (("0 25 * * *", "hour"), ("60 9 * * *", "minute"),
                              ("0 0 0 * *", "day"), ("0 0 * 13 *", "month")):

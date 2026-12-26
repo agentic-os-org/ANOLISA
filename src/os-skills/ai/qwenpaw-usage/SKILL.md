@@ -92,6 +92,8 @@ qwenpaw daemon reload-config
 python3 scripts/check_heartbeat.py --working-dir ~/.qwenpaw --agent-id default
 ```
 
+五段 Cron 中，数字步长不能超过该段结束值与起始值之差。例如每小时整点运行应写 `0 * * * *`，分钟范围为 0–59，写成 `*/60 * * * *` 会被调度器拒绝。指定范围时，`5-9/4` 有效，`5-9/5` 超出范围。
+
 > 注意：频道和 MCP 配置的变更需要在对话中执行 `/daemon restart` 或重启进程后才能生效。
 
 ### 心跳 vs 定时任务
