@@ -29,7 +29,7 @@ FLAG_OPTIONS = set("-e -2 -3 -4 -6 --tls --insecure --no-verify-hostname --no-au
 
 def _is_local_host(host):
     host = host.strip().strip("[]").lower()
-    if not host or host in ("localhost", "0.0.0.0"):
+    if not host or host in ("localhost", "localhost."):
         return True
     try:
         address = ipaddress.ip_address(host)
@@ -37,7 +37,7 @@ def _is_local_host(host):
         return False
     if getattr(address, "ipv4_mapped", None) is not None:
         address = address.ipv4_mapped
-    return address.is_loopback
+    return address.is_loopback or address.is_unspecified
 
 
 def _validate_args(argv):
@@ -129,28 +129,36 @@ def _connection_target(args):
 
 
 def _classify_error(text):
-    stripped = text.strip()
-    upper = stripped.upper()
-    if (
-        upper.startswith("NOAUTH")
-        or upper.startswith("WRONGPASS")
-        or upper.startswith("ERR AUTH")
-        or "SENT AUTH" in upper
-    ):
-        return EXIT_AUTH, (
-            "authentication required or failed: %s; ask the user for "
-            "REDISCLI_AUTH (never pass -a on the command line)" % stripped
-        )
-    if upper.startswith("NOPERM"):
-        return EXIT_CONFIG, (
-            "CONFIG is denied by ACL: %s; read config_file from INFO server "
-            "and aof_enabled from INFO persistence instead" % stripped
-        )
-    if "UNKNOWN COMMAND" in upper or (upper.startswith("ERR") and "CONFIG" in upper):
-        return EXIT_CONFIG, (
-            "CONFIG is unavailable: %s; read config_file from INFO server "
-            "and aof_enabled from INFO persistence instead" % stripped
-        )
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if (
+            upper.startswith("NOAUTH")
+            or upper.startswith("WRONGPASS")
+            or upper.startswith("ERR AUTH")
+            or upper.startswith("ERR INVALID PASSWORD")
+            or upper.startswith("AUTH FAILED")
+            or upper.startswith("WARNING: AUTH FAILED")
+            or "SENT AUTH" in upper
+        ):
+            return EXIT_AUTH, (
+                "authentication required or failed: %s; ask the user for "
+                "REDISCLI_AUTH (never pass -a on the command line)" % line
+            )
+        if upper.startswith("NOPERM"):
+            return EXIT_CONFIG, (
+                "CONFIG is denied by ACL: %s; read config_file from INFO server "
+                "and aof_enabled from INFO persistence instead" % line
+            )
+        if "UNKNOWN COMMAND" in upper or (
+            upper.startswith("ERR") and "CONFIG" in upper
+        ):
+            return EXIT_CONFIG, (
+                "CONFIG is unavailable: %s; read config_file from INFO server "
+                "and aof_enabled from INFO persistence instead" % line
+            )
     return None
 
 
@@ -181,6 +189,10 @@ def _parse_reply(stdout, stderr, returncode):
         classified = _classify_error(text)
         if classified:
             return classified[0], "", classified[1]
+        if stderr.strip():
+            classified = _classify_error(stderr)
+            if classified:
+                return classified[0], "", classified[1]
         return EXIT_CLI, "", "unexpected reply from CONFIG GET dir: %s" % text
     if stderr.strip():
         classified = _classify_error(stderr)
