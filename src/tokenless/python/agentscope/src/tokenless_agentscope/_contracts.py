@@ -81,7 +81,15 @@ _COMMAND_TOOLS = frozenset(
         "run_in_terminal",
         "get_terminal_output",
         "execute_command",
+        "execute_shell_command",
         "process",
+    }
+)
+_CODE_EXECUTION_TOOLS = frozenset(
+    {
+        # AgentScope 1.x built-in Python execution takes `code`, not a POSIX
+        # shell command, so it routes as command_output without RTK rewriting.
+        "execute_python_code",
     }
 )
 _FILE_TOOLS = frozenset(
@@ -93,6 +101,11 @@ _FILE_TOOLS = frozenset(
         "NotebookRead",
         "notebook_read",
         "notebookread",
+        "Write",
+        "Edit",
+        "view_text_file",
+        "write_text_file",
+        "insert_text_file",
     }
 )
 _API_TOOLS = frozenset(
@@ -121,6 +134,7 @@ def build_tool_contracts(
     """Returns built-in contracts merged with explicit application contracts."""
     contracts = {
         **{name: ToolContract(ContentOrigin.COMMAND_OUTPUT, "command") for name in _COMMAND_TOOLS},
+        **{name: ToolContract(ContentOrigin.COMMAND_OUTPUT) for name in _CODE_EXECUTION_TOOLS},
         **{name: ToolContract(ContentOrigin.FILE_CONTENT) for name in _FILE_TOOLS},
         **{name: ToolContract(ContentOrigin.API_RESPONSE) for name in _API_TOOLS},
     }
