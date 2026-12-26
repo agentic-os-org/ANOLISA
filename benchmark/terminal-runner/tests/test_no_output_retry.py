@@ -280,8 +280,11 @@ def test_missing_cli_reply_stops_without_reprompt(
 
 
 @pytest.mark.parametrize("envelope", [{}, {"payloads": []}])
-def test_empty_payloads_preserve_explicit_failure(runner: Any, envelope: dict[str, Any]) -> None:
-    failure = {**envelope, "meta": {"stopReason": "error"}}
+@pytest.mark.parametrize("reason", ["error", "length"])
+def test_empty_payloads_preserve_explicit_failure(
+    runner: Any, envelope: dict[str, Any], reason: str
+) -> None:
+    failure = {**envelope, "meta": {"stopReason": reason}}
     _, stale, _ = _reply("```bash\nprintf stale\n```")
     result, calls = _run_loop(runner, [(0, json.dumps(failure), stale)])
     assert len(calls) == 1
@@ -507,6 +510,8 @@ def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
         ({"aborted": True, "livenessState": "blocked"}, "Request timed out"),
         ({"stopReason": "error"}, "TASK_COMPLETE"),
         ({"stopReason": "aborted"}, "```bash\nprintf stale\n```"),
+        ({"stopReason": "length"}, "TASK_COMPLETE:"),
+        ({"stopReason": "length"}, "```bash\nprintf partial\n```\nNext run"),
         ({"error": {"kind": "context_overflow"}}, "Context exceeded"),
     ],
 )
@@ -538,6 +543,7 @@ def test_failed_turn_stops_before_routing(
     assert context.metadata["stdout"] == reply
     assert context.metadata["stderr"] == "provider diagnostic"
     assert context.metadata["openclaw"]["session_id"] == "fixture-session"
+    assert context.metadata["openclaw"]["stop_reason"] == failure.get("stopReason")
     assert context.metadata["harbor_executions"][0]["command"] == "printf first"
 
 

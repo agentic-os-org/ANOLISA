@@ -193,7 +193,7 @@ harbor run \
 
 只有空白文本或空内容列表的消息不算有效回复。例如，标准输出中的空白文本不会掩盖标准错误中的中止信号。即使正文为空，只要消息、`meta.toolCalls` 或 `meta.tool_calls` 中的工具调用提供了非空白的 `name` 或 `function.name`，仍算有效回复。只有调用 ID 或参数的记录不算回复。
 
-即使 CLI 退出码为 0，当前轮次也可能失败。如果响应中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `error` 或 `aborted`，或 `meta.error.kind` 为非空字符串，外部 Agent 会将试验标为失败。试验元数据会保留该轮响应和此前的命令结果。Agent 不会执行该轮响应中的命令，也不会接受其中的 `TASK_COMPLETE`。
+即使 CLI 退出码为 0，当前轮次也可能失败。如果响应中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `error`、`aborted` 或 `length`，或 `meta.error.kind` 为非空字符串，外部 Agent 会将试验标为失败。`length` 表示模型已达到输出上限，即使 JSON 结构完整，回答也可能被截断。试验元数据会保留该轮响应和此前的命令结果。Agent 不会执行该轮响应中的命令，也不会接受其中的 `TASK_COMPLETE`。
 
 OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout 和 stderr 均到达 EOF，并始终检查原有超时和 stdout 大小守卫。因此，后代进程保持管道打开时，等待仍受限制；限制允许范围内的尾部输出会被保留。总超时守卫为 `max(OPENCLAW_TIMEOUT, 600)` 秒；无输出守卫仅在从未收到 stdout 时生效。
 

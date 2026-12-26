@@ -211,8 +211,10 @@ counts without text if it has a nonblank `name` or `function.name`.
 A call ID or arguments alone do not count as a reply.
 
 A zero CLI exit code does not guarantee a successful turn. The external agent
-fails the trial if the reply sets `meta.aborted` to `true`, reports `error` or
-`aborted` in `meta.stopReason`, or supplies a nonempty `meta.error.kind` string.
+fails the trial if the reply sets `meta.aborted` to `true`, reports `error`,
+`aborted` or `length` in `meta.stopReason`, or supplies a nonempty `meta.error.kind`
+string. A `length` stop means the model reached its output limit, so even a
+complete JSON envelope can contain an unfinished answer.
 It records the reply and earlier command results in the trial metadata without
 running commands from that turn or accepting `TASK_COMPLETE`.
 
