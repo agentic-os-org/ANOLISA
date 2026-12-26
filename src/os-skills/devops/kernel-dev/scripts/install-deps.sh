@@ -150,7 +150,7 @@ if [ "$build_dir_ready" -ne 1 ]; then
     echo "${build_dir_issue}:"
     echo "  $BUILD_DIR"
     echo ""
-    echo "Install the ${KERNEL_PACKAGES[0]} package that matches the running kernel,"
+    echo "Install the matching kernel packages (${KERNEL_PACKAGES[*]}),"
     echo "then run './check-env.sh' to verify the environment."
     exit 1
 fi

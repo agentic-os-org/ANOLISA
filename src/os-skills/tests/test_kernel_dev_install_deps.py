@@ -148,6 +148,8 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertNotIn("Kernel build directory verified", proc.stdout)
         self.assertIn("Kernel build directory not found", proc.stdout)
         self.assertIn("Installation Incomplete", proc.stdout)
+        self.assertIn(f"kernel-devel-{KERNEL_VER}", proc.stdout)
+        self.assertIn(f"kernel-headers-{KERNEL_VER}", proc.stdout)
 
 
 if __name__ == "__main__":
