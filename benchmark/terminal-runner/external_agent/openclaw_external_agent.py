@@ -108,6 +108,7 @@ __all__ = ["OpenClawExternalAgent"]
 _log = logging.getLogger(__name__)
 _LOG_PREFIX = "OpenClaw"
 _STDLIB_POPEN = subprocess.Popen
+_JSON_CONTAINER_RE = re.compile(r"[\[{]")
 
 _NEGATED_TASK_COMPLETE_RE = re.compile(
     r"\b(?:not|never|don't|do\s+not|cannot|can't|avoid|without|before|until|instead\s+of|no\s+longer)\b"
@@ -2242,26 +2243,27 @@ class OpenClawExternalAgent(BaseAgent):
         results: list[dict[str, Any]] = []
         decoder = json.JSONDecoder(strict=False)
         pos = 0
-        while True:
-            brace = cleaned.find("{", pos)
-            if brace == -1:
-                break
+        while match := _JSON_CONTAINER_RE.search(cleaned, pos):
+            start = match.start()
             try:
-                parsed, end = decoder.raw_decode(cleaned, brace)
+                # Consume a complete array as one log value. Its entries
+                # can contain previous turns that look like fresh replies.
+                parsed, end = decoder.raw_decode(cleaned, start)
             except json.JSONDecodeError:
-                pos = brace + 1
+                # A bracketed log prefix such as [info] is not JSON.
+                pos = start + 1
                 continue
             except (ValueError, RecursionError):
                 # Decoder limits (integer digits or nesting) can reject a
                 # whole log record. Do not promote its nested objects.
-                newline = cleaned.find("\n", brace)
+                newline = cleaned.find("\n", start)
                 if newline == -1:
                     break
                 pos = newline + 1
                 continue
             if isinstance(parsed, dict):
                 results.append(parsed)
-            pos = max(end, brace + 1)
+            pos = end
         return results
 
     @classmethod
