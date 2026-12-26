@@ -32,10 +32,10 @@ L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 
 def valid_end_time(value: object) -> bool:
-    # Keep in sync with reportgen/l4.py. Check offsets before
-    # fromisoformat can silently carry an invalid minute into the next hour.
+    # Keep in sync with reportgen/l4.py. Check the hour and offset
+    # before fromisoformat normalizes 24:00 (Python 3.14+) or offset minutes.
     if not isinstance(value, str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ](?:[01][0-9]|2[0-3]):[0-9]{2}:[0-9]{2}"
         r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?",
         value,
     ):
