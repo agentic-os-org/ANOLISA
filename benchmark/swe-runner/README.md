@@ -527,6 +527,11 @@ predictions or recording a dataset digest. Correct the inputs and retry
 with the same ID if this was a new run. Duplicates outside the selection
 do not block grading.
 
+Save local JSON arrays and JSONL datasets as UTF-8 without a byte order
+mark (BOM). SWE-bench reads each JSONL line as a record. Remove blank
+lines and escape line separators inside strings (for example, `\u2028`).
+A final newline is fine.
+
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
 Changing the file, even at the same path, requires a fresh `--run-id`.

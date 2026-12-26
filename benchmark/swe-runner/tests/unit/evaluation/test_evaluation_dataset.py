@@ -206,6 +206,43 @@ def test_duplicate_dataset_rows_cannot_share_a_verdict(tmp_path: Path, suffix: s
         assert backend.call_args.kwargs["instance_ids"] == ["case-1"]
 
 
+@pytest.mark.parametrize(
+    ("suffix", "data"),
+    [
+        (".json", '\ufeff[{"instance_id":"case-1"}]'),
+        (".jsonl", '\ufeff{"instance_id":"case-1"}\n'),
+        (".jsonl", '{"instance_id":"case-1"}\n\n'),
+        (".jsonl", ' \t\r\n{"instance_id":"case-1"}\r\n'),
+        (".jsonl", '{"instance_id":"case-1","problem_statement":"start\u2028end"}\n'),
+    ],
+)
+def test_unreadable_dataset_does_not_bind_run_id(tmp_path: Path, suffix: str, data: str) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / f"tasks{suffix}"
+    dataset.write_bytes(data.encode("utf-8"))
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"previous")
+    run = output / "logs/run_evaluation/manual"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+
+    with patch("swebench.run_evaluation") as backend:
+        rejected = CliRunner().invoke(app, args)
+        assert rejected.exit_code == 1, rejected.output
+        assert "dataset" in rejected.output and "BOM" in rejected.output
+        backend.assert_not_called()
+        assert latest.read_bytes() == b"previous"
+        assert not run.exists()
+        assert not (output / "prediction-inputs").exists()
+
+        _write_cases(dataset, [{"instance_id": "case-1", "problem_statement": "start\u2028end"}])
+        retry = CliRunner().invoke(app, args)
+        assert retry.exit_code == 0, retry.exception
+        backend.assert_called_once()
+        assert (run / "local-dataset.sha256").read_text() == hashlib.sha256(dataset.read_bytes()).hexdigest()
+
+
 @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
 def test_missing_selected_row_does_not_bind_run_id(tmp_path: Path, suffix: str) -> None:
     source = _predictions(tmp_path)
