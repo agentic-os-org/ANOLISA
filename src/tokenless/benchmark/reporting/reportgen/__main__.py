@@ -17,9 +17,23 @@ from .render import report
 from .semantic import attach
 
 
+def stdout_text(message: str, fallback: str) -> str:
+    """保留调用方选用的输出编码，避免报告写入成功后因打印提示而失败。"""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding:
+        try:
+            message.encode(encoding)
+        except UnicodeEncodeError:
+            return fallback
+    return message
+
+
 def parser():
     result = argparse.ArgumentParser(
-        description="从任意 L1–L4 子集生成两份独立结果报告，不调用模型"
+        description=stdout_text(
+            "从任意 L1–L4 子集生成两份独立结果报告，不调用模型",
+            "Generate two offline reports from any subset of L1-L4 measurements.",
+        )
     )
     for layer in ("l1", "l2", "l3", "l4"):
         result.add_argument(
@@ -27,24 +41,44 @@ def parser():
             type=Path,
             action="append",
             default=[],
-            help="测量JSON；L4为含out/与eval/的根目录，可重复指定",
+            help=stdout_text(
+                "测量JSON；L4为含out/与eval/的根目录，可重复指定",
+                "Measurement JSON or, for L4, a root with out/ and eval/. May be repeated.",
+            ),
         )
     result.add_argument(
         "--llm",
         action="append",
         default=[],
         metavar="LAYER=DIRECTORY",
-        help="可选 plan.json/stats.json 目录",
+        help=stdout_text(
+            "可选 plan.json/stats.json 目录", "Optional plan.json/stats.json directory"
+        ),
     )
-    result.add_argument("--out", type=Path, required=True, help="只生成报告的输出目录，不覆盖输入")
+    result.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help=stdout_text(
+            "只生成报告的输出目录，不覆盖输入", "Report directory separate from inputs"
+        ),
+    )
     result.add_argument(
         "--forbid",
         action="append",
         default=[],
-        help="禁止出现在报告中的额外个人/业务标识，不写入日志",
+        help=stdout_text(
+            "禁止出现在报告中的额外个人/业务标识，不写入日志",
+            "Extra identifier to exclude from reports. The identifier is never logged.",
+        ),
     )
     result.add_argument(
-        "--verbose", action="store_true", help="私有 stderr 显示详细异常；可能包含输入路径，勿公开"
+        "--verbose",
+        action="store_true",
+        help=stdout_text(
+            "私有 stderr 显示详细异常；可能包含输入路径，勿公开",
+            "Show error details on stderr. Keep them private as they may include input paths.",
+        ),
     )
     return result
 
@@ -132,7 +166,12 @@ def main(argv=None):
         if args.verbose:
             traceback.print_exc(file=sys.stderr)
         return 2
-    print("已生成独立结果报告；未知值和未运行层保留为未测。")
+    print(
+        stdout_text(
+            "已生成独立结果报告；未知值和未运行层保留为未测。",
+            "Reports generated. Unknown values and layers that did not run remain unmeasured.",
+        )
+    )
     return 0
 
 
