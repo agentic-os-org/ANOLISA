@@ -119,6 +119,42 @@ fn v2_security_divergence(
         expected["warnings"] = json!([message]);
         return Some(expected);
     }
+    if case_name == "always-allow-inherits" && step_index == 5 && op == "clear" {
+        // Confirm the frozen V1 oracle still records the legacy resurrection bug
+        // (falling back to v000001's always_allow after clearing v000002).
+        assert_eq!(v1_expected["activation"]["activeVersionId"], "v000001");
+        assert_eq!(v1_expected["activation"]["reasonCode"], "user_always_allow");
+        // V2 refuses to resurrect an older always_allow when a newer trusted
+        // version has no user decision (#14947) and exposes a pending stub.
+        let mut expected = v1_expected.clone();
+        expected["activation"]["activeVersionId"] = Value::Null;
+        expected["activation"]["target"] =
+            json!(".skill-meta/versions/__pending_decision__.snapshot");
+        expected["activation"]["userDecision"] = Value::Null;
+        expected["activation"]["reasonCode"] = json!("latest_risk_pending_decision");
+        expected["activation"]["message"] = json!(
+            "Latest skill status is deny for version v000002; active skill is a safe review stub pending user decision. Review with 'agent-sec-cli skill-ledger show' or 'agent-sec-cli skill-ledger export', then choose with 'agent-sec-cli skill-ledger decide'."
+        );
+        return Some(expected);
+    }
+    if case_name == "always-allow-inherits" && step_index == 6 && op == "show" {
+        assert_eq!(v1_expected["activeVersionId"], "v000001");
+        assert_eq!(v1_expected["reasonCode"], "user_always_allow");
+        let mut expected = v1_expected.clone();
+        let message = "Latest version v000002 is deny and is not exposed; no active safe version is exposed yet. Latest findings: [deny] review: review required. Review hidden latest with export --version latest, then decide: block or allow after review.";
+        expected["activeVersionId"] = Value::Null;
+        expected["target"] = json!(".skill-meta/versions/__pending_decision__.snapshot");
+        expected["userDecision"] = Value::Null;
+        expected["reasonCode"] = json!("latest_risk_pending_decision");
+        expected["message"] = json!(message);
+        expected["active"] = Value::Null;
+        expected["rootMatchesActive"] = Value::Null;
+        expected["consistencyReason"] = json!(
+            "Latest skill status is deny for version v000002; active skill is a safe review stub pending user decision. Review with 'agent-sec-cli skill-ledger show' or 'agent-sec-cli skill-ledger export', then choose with 'agent-sec-cli skill-ledger decide'."
+        );
+        expected["warnings"] = json!([message]);
+        return Some(expected);
+    }
     None
 }
 
