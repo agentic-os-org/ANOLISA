@@ -49,6 +49,8 @@ class LifecycleError(RuntimeError):
 
 
 def _absolute(value: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise LifecycleError(f"Expected a non-empty absolute path: {value!r}")
     path = Path(os.path.expanduser(value))
     if not path.is_absolute() or ".." in path.parts:
         raise LifecycleError(f"Expected an absolute path without '..': {value}")
@@ -65,12 +67,24 @@ def _check_directories(anchor: Path, destination: Path) -> None:
 
 
 def _paths() -> tuple[Path, Path, Path]:
-    raw_home = _absolute(os.environ.get("HOME", str(Path.home())))
+    raw_home_env = os.environ.get("HOME")
+    if raw_home_env is None or not raw_home_env.strip():
+        raw_home_env = str(Path.home())
+    raw_home = _absolute(raw_home_env)
     # HOME is the trusted anchor: /var -> /private/var on macOS is not an
     # unsafe link inside our managed boundary.
     home = raw_home.resolve()
     configured = os.environ.get("TOKENLESS_QWENWORK_HOME")
-    data = _absolute(configured) if configured is not None else raw_home / ".qwenworkcn"
+    if configured is not None:
+        if not configured.strip():
+            raise LifecycleError("TOKENLESS_QWENWORK_HOME must not be empty")
+        data = _absolute(configured)
+        if not data.name or data == data.parent:
+            raise LifecycleError(
+                f"Refusing filesystem root for TOKENLESS_QWENWORK_HOME: {data}"
+            )
+    else:
+        data = raw_home / ".qwenworkcn"
     for candidate in (raw_home, home):
         try:
             relative = data.relative_to(candidate)
@@ -89,29 +103,87 @@ def _paths() -> tuple[Path, Path, Path]:
     return home, data, target
 
 
+def _resolve_powershell() -> str:
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    system_root = (
+        os.environ.get("SystemRoot")
+        or os.environ.get("WINDIR")
+        or r"C:\Windows"
+    )
+    fallback = (
+        Path(system_root)
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    if fallback.is_file():
+        return str(fallback)
+    raise LifecycleError(
+        "powershell.exe not found on PATH or under SystemRoot; "
+        "cannot read QwenWorkCN.exe version"
+    )
+
+
 def _application(home: Path) -> tuple[Path, str]:
     override = os.environ.get("TOKENLESS_QWENWORK_APP")
     if platform.system() == "Windows":
         local_app_data = os.environ.get("LOCALAPPDATA")
-        if override is None and not local_app_data:
-            raise LifecycleError("LOCALAPPDATA is unavailable; set TOKENLESS_QWENWORK_APP")
-        base = (
-            _absolute(override) if override is not None
-            else Path(local_app_data) / "Programs/QwenWorkCN"
-        )
-        candidates = [base] if (base / "QwenWorkCN.exe").is_file() else list(base.glob("*"))
-        apps = [path for path in candidates if (path / "QwenWorkCN.exe").is_file()]
-        if not apps:
+        if override is None:
+            if not local_app_data or not local_app_data.strip():
+                raise LifecycleError("LOCALAPPDATA is unavailable; set TOKENLESS_QWENWORK_APP")
+            base = _absolute(local_app_data) / "Programs/QwenWorkCN"
+        else:
+            base = _absolute(override)
+        candidates: list[Path] = []
+        try:
+            if (base / "QwenWorkCN.exe").is_file():
+                candidates = [base]
+            elif base.is_dir():
+                # Use iterdir() rather than glob("*") so directory read errors raise
+                # OSError here (also including any dot-prefixed subdirectories).
+                candidates = list(base.iterdir())
+        except OSError as error:
+            raise LifecycleError(
+                f"Cannot inspect QwenWorkCN installation directory {base}: {error}"
+            ) from error
+        apps_with_mtime: list[tuple[int, Path]] = []
+        for path in candidates:
+            exe = path / "QwenWorkCN.exe"
+            try:
+                if exe.is_file():
+                    apps_with_mtime.append((exe.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+        if not apps_with_mtime:
             raise LifecycleError(f"QwenWorkCN.exe not found under {base}; set TOKENLESS_QWENWORK_APP")
-        app = max(apps, key=lambda path: (path / "QwenWorkCN.exe").stat().st_mtime_ns)
+        _, app = max(apps_with_mtime, key=lambda item: item[0])
+        powershell = _resolve_powershell()
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "$ErrorActionPreference='Stop'; "
-             "(Get-Item -LiteralPath $env:TOKENLESS_QWENWORK_EXE).VersionInfo.ProductVersion"],
+            [
+                powershell,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; "
+                "$vi=(Get-Item -LiteralPath $env:TOKENLESS_QWENWORK_EXE).VersionInfo; "
+                "if ($vi.ProductVersion -and $vi.ProductVersion.Trim()) { $vi.ProductVersion } "
+                "else { $vi.FileVersion }",
+            ],
             env={**os.environ, "TOKENLESS_QWENWORK_EXE": str(app / "QwenWorkCN.exe")},
-            check=True, capture_output=True, text=True, encoding="utf-8",
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
-        return app, result.stdout.strip()
+        version = result.stdout.strip()
+        if not version:
+            raise LifecycleError(
+                f"Missing ProductVersion and FileVersion in {app / 'QwenWorkCN.exe'}"
+            )
+        return app, version
     candidates = (
         [_absolute(override)]
         if override is not None
@@ -171,6 +243,42 @@ def _read_json(path: Path) -> dict:
     return value
 
 
+def _validate_hooks_manifest(hooks_path: Path) -> dict:
+    manifest = _read_json(hooks_path)
+    hooks_map = manifest.get("hooks")
+    if not isinstance(hooks_map, dict):
+        raise LifecycleError(
+            f"Invalid hooks manifest structure (missing 'hooks' object): {hooks_path}"
+        )
+    for event_name, groups in hooks_map.items():
+        if not isinstance(event_name, str) or not isinstance(groups, list):
+            raise LifecycleError(
+                f"Invalid hooks manifest structure for event {event_name!r}: {hooks_path}"
+            )
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise LifecycleError(
+                    f"Invalid hooks manifest group under {event_name!r}: {hooks_path}"
+                )
+            for hook in group["hooks"]:
+                if not isinstance(hook, dict):
+                    raise LifecycleError(
+                        f"Invalid hook entry under {event_name!r}: {hooks_path}"
+                    )
+                hook_type = hook.get("type")
+                if hook_type is not None and not isinstance(hook_type, str):
+                    raise LifecycleError(
+                        f"Invalid hook type under {event_name!r}: {hooks_path}"
+                    )
+                if hook_type in (None, "command"):
+                    command = hook.get("command")
+                    if not isinstance(command, str) or not command.strip():
+                        raise LifecycleError(
+                            f"Invalid command hook entry under {event_name!r}: {hooks_path}"
+                        )
+    return manifest
+
+
 def _validate_runtime(root: Path) -> None:
     for relative in RUNTIME_FILES:
         path = root / relative
@@ -188,8 +296,8 @@ def _validate_runtime(root: Path) -> None:
         or "@" in manifest["version"]
     ):
         raise LifecycleError(f"Invalid or unstamped plugin manifest: {manifest_path}")
-    for relative in ("hooks/hooks.json", "hooks/shared/tool_categories.json"):
-        _read_json(root / relative)
+    _validate_hooks_manifest(root / "hooks/hooks.json")
+    _read_json(root / "hooks/shared/tool_categories.json")
 
 
 def _dependencies(root: Path) -> None:
@@ -231,6 +339,69 @@ def _data_directory_notice(resolve_directory: Callable[[], str]) -> None:
     print("RTK's native database uses its own path configuration, independently of Tokenless.")
 
 
+def _make_owner_writable(root: Path) -> None:
+    """Ensure copied or owned entries allow owner write/traverse before edits or removal."""
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        metadata = current.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            raise LifecycleError(f"Refusing symlink in managed tree: {current}")
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISDIR(metadata.st_mode):
+            desired = mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+            if desired != mode:
+                current.chmod(desired)
+            stack.extend(sorted(current.iterdir()))
+        elif stat.S_ISREG(metadata.st_mode):
+            desired = mode | stat.S_IRUSR | stat.S_IWUSR
+            if desired != mode:
+                current.chmod(desired)
+
+
+def _rmtree_owned(root: Path) -> None:
+    """Remove an owned directory tree without leaving partial files behind on read-only modes."""
+    if root.is_symlink():
+        raise LifecycleError(f"Refusing symlink removal target: {root}")
+    _make_owner_writable(root)
+    shutil.rmtree(root)
+
+
+def _uninstall_owned(data: Path, target: Path) -> None:
+    """Move an owned plugin out of plugins-custom on a best-effort basis before removal."""
+    try:
+        trash_stage = Path(tempfile.mkdtemp(prefix=".tokenless-uninstall-", dir=str(data)))
+    except OSError:
+        _rmtree_owned(target)
+        return
+    staged_target = trash_stage / "plugin"
+    try:
+        if not target.is_symlink():
+            target_mode = stat.S_IMODE(target.lstat().st_mode)
+            required_root = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+            if (target_mode & required_root) != required_root:
+                target.chmod(target_mode | required_root)
+        os.replace(target, staged_target)
+    except OSError as move_error:
+        shutil.rmtree(trash_stage, ignore_errors=True)
+        print(
+            f"[tokenless] WARNING: could not move {target} aside before removal "
+            f"({move_error}); falling back to in-place deletion (if removal fails, "
+            "close QwenWorkCN and retry).",
+            file=sys.stderr,
+        )
+        _rmtree_owned(target)
+        return
+    try:
+        _rmtree_owned(trash_stage)
+    except (OSError, LifecycleError) as error:
+        print(
+            f"[tokenless] WARNING: removed {target}, but cleanup of {trash_stage} "
+            f"failed ({error}); delete that directory manually.",
+            file=sys.stderr,
+        )
+
+
 def _inventory(root: Path) -> dict:
     entries = {}
 
@@ -243,7 +414,12 @@ def _inventory(root: Path) -> dict:
             for child in sorted(path.iterdir()):
                 if child != root / MARKER:
                     visit(child)
-        elif stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+        elif stat.S_ISREG(metadata.st_mode) and (
+            metadata.st_nlink == 1
+            # Virtual/network mounts (e.g. FUSE/sshfs, virtiofs, or WinFsp/SMB)
+            # may leave st_nlink unpopulated as 0; hard links report st_nlink > 1.
+            or metadata.st_nlink == 0
+        ):
             entries[relative] = {
                 "kind": "file", "mode": mode,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -263,8 +439,10 @@ def _owned(root: Path) -> dict | None:
     marker = root / MARKER
     if not root.is_dir() or not marker.is_file() or marker.is_symlink():
         raise LifecycleError(f"Foreign plugin conflict (no owned marker): {root}")
-    metadata = marker.stat()
-    if metadata.st_nlink != 1:
+    metadata = marker.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise LifecycleError(f"Refusing non-regular owned marker: {marker}")
+    if metadata.st_nlink > 1:
         raise LifecycleError(f"Refusing hard-linked owned marker: {marker}")
     try:
         recorded = json.loads(marker.read_text(encoding="utf-8"))
@@ -276,6 +454,10 @@ def _owned(root: Path) -> dict | None:
         or recorded["owner"] != OWNER
         or recorded["schema"] != 1
         or not isinstance(recorded["entries"], dict)
+        or not all(
+            isinstance(key, str) and isinstance(val, dict)
+            for key, val in recorded["entries"].items()
+        )
     ):
         raise LifecycleError(f"Foreign or invalid owned marker: {marker}")
     actual = _inventory(root)
@@ -301,19 +483,28 @@ def _install(data: Path, target: Path, previous: dict | None) -> None:
     backup = stage / "previous"
     try:
         shutil.copytree(PLUGIN_ROOT, new, symlinks=False, ignore=_ignored)
+        # POSIX rename(2) across parent directories updates new/.. and requires
+        # owner write on the top-level directory itself; inner files and
+        # subdirectories retain their shipped modes.
+        new_mode = stat.S_IMODE(new.lstat().st_mode)
+        required_root = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+        if (new_mode & required_root) != required_root:
+            new.chmod(new_mode | required_root)
         if platform.system() == "Windows":
-            hooks = _read_json(new / "hooks/hooks.json")
+            hooks_file = new / "hooks/hooks.json"
+            hooks = _validate_hooks_manifest(hooks_file)
             hooks["hooks"].pop("PreToolUse", None)
-            for groups in hooks["hooks"].values():
-                for group in groups:
-                    python = sys.executable.replace("'", "''")
-                    for hook in group["hooks"]:
+            python = sys.executable.replace("'", "''")
+            for group in hooks["hooks"].get("PostToolUse", []):
+                for hook in group["hooks"]:
+                    if hook.get("type") in (None, "command"):
                         hook["shell"] = "powershell"
                         hook["command"] = (
                             f"& '{python}' -X utf8 -B "
                             f'"${{env:QODER_PLUGIN_ROOT}}/hooks/shared/compress_response_hook.py" --agent-id qwenwork'
                         )
-            (new / "hooks/hooks.json").write_text(json.dumps(hooks, indent=2) + "\n", encoding="utf-8")
+            _make_owner_writable(hooks_file)
+            hooks_file.write_text(json.dumps(hooks, indent=2) + "\n", encoding="utf-8")
         _validate_runtime(new)
         entries = _inventory(new)
         marker = new / MARKER
@@ -348,7 +539,7 @@ def _install(data: Path, target: Path, previous: dict | None) -> None:
         if backup.exists():
             if _owned(backup) != previous:
                 raise LifecycleError(f"Backup changed; retained at {backup}")
-        shutil.rmtree(stage)
+        _rmtree_owned(stage)
     except (OSError, ValueError, LifecycleError) as error:
         raise LifecycleError(
             f"Install incomplete: {error}; recovery files retained at {stage}; target: {target}"
@@ -374,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.dry_run:
                 print(f"DRY-RUN: would remove owned plugin {target}")
             else:
-                shutil.rmtree(target)
+                _uninstall_owned(data, target)
                 print(
                     f"Removed sideloaded plugin: {target}. "
                     "Restart QwenWorkCN and open a new session."

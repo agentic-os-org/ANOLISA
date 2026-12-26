@@ -1150,6 +1150,813 @@ runpy.run_path(str(Path(__file__).parent / "contract.py"), run_name="__main__")
             "missing local hooks must not fall back to FHS/source",
         )
 
+    def test_empty_and_whitespace_home_falls_back_to_path_home(self) -> None:
+        fallback_home = self.root / "fallback-user-home"
+        fallback_home.mkdir()
+        expected_target = fallback_home / ".qwenworkcn/plugins-custom/tokenless"
+        for home_value in (None, "", "   ", "\t\n"):
+            with self.subTest(home_value=home_value):
+                env_patch = dict(self.env)
+                env_patch.pop("TOKENLESS_QWENWORK_HOME", None)
+                if home_value is None:
+                    env_patch.pop("HOME", None)
+                else:
+                    env_patch["HOME"] = home_value
+                with (
+                    mock.patch.dict(os.environ, env_patch, clear=True),
+                    mock.patch.object(Path, "home", return_value=fallback_home),
+                ):
+                    out, _ = self.run_action("detect")
+                    self.assertIn(str(expected_target), out)
+                    self.run_action("install")
+                    self.assertTrue(expected_target.is_dir())
+                    self.assertIsNotNone(lifecycle._owned(expected_target))
+                    self.run_action("uninstall")
+                    self.assertFalse(expected_target.exists())
+
+    def test_empty_and_root_qwenwork_home_rejected_without_writes(self) -> None:
+        for invalid_home, expected_fragment in (
+            ("", "must not be empty"),
+            ("   ", "must not be empty"),
+            ("/", "Refusing filesystem root"),
+            ("relative/qwenwork", "Expected an absolute path"),
+            (str(self.home / "sub/../qwenwork"), "Expected an absolute path"),
+        ):
+            with self.subTest(invalid_home=invalid_home):
+                before = snapshot(self.root)
+                with mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_HOME": invalid_home}):
+                    for action in ("detect", "install", "uninstall"):
+                        _, error = self.run_action(action, success=False)
+                        self.assertIn(expected_fragment, error)
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_windows_localappdata_rejects_relative_whitespace_and_parent_traversal(self) -> None:
+        for local_app_data, expected_fragment in (
+            (None, "LOCALAPPDATA is unavailable"),
+            ("", "LOCALAPPDATA is unavailable"),
+            ("   ", "LOCALAPPDATA is unavailable"),
+            ("relative/localappdata", "Expected an absolute path"),
+            (str(self.root / "bad/../local"), "Expected an absolute path"),
+        ):
+            with self.subTest(local_app_data=local_app_data):
+                env_patch = dict(self.env)
+                env_patch.pop("TOKENLESS_QWENWORK_APP", None)
+                if local_app_data is None:
+                    env_patch.pop("LOCALAPPDATA", None)
+                else:
+                    env_patch["LOCALAPPDATA"] = local_app_data
+                before = snapshot(self.root)
+                with (
+                    mock.patch.dict(os.environ, env_patch, clear=True),
+                    mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+                ):
+                    _, error = self.run_action("detect", success=False)
+                    self.assertIn(expected_fragment, error)
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_windows_application_discovery_handles_file_base_and_unreadable_entries(self) -> None:
+        win_base = self.root / "win-localappdata" / "Programs" / "QwenWorkCN"
+        old_dir = win_base / "app-1.2.0"
+        new_dir = win_base / "app-1.3.2"
+        broken_dir = win_base / "app-broken"
+        for directory in (old_dir, new_dir, broken_dir):
+            directory.mkdir(parents=True)
+        old_exe = old_dir / "QwenWorkCN.exe"
+        new_exe = new_dir / "QwenWorkCN.exe"
+        broken_exe = broken_dir / "QwenWorkCN.exe"
+        old_exe.write_bytes(b"old")
+        new_exe.write_bytes(b"new")
+        broken_exe.write_bytes(b"broken")
+        os.utime(old_exe, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(new_exe, ns=(2_000_000_000, 2_000_000_000))
+
+        original_stat = Path.stat
+
+        def flaky_stat(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+            if path == broken_exe:
+                raise PermissionError("access denied on broken candidate")
+            return original_stat(path, *args, **kwargs)
+
+        env_patch = dict(self.env)
+        env_patch.pop("TOKENLESS_QWENWORK_APP", None)
+        env_patch["LOCALAPPDATA"] = str(self.root / "win-localappdata")
+        completed = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="1.3.2\n", stderr=""
+        )
+        with (
+            mock.patch.dict(os.environ, env_patch, clear=True),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(Path, "stat", autospec=True, side_effect=flaky_stat),
+            mock.patch.object(lifecycle.shutil, "which", return_value=str(self.bin / "powershell.exe")),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=completed),
+        ):
+            app_path, version = lifecycle._application(self.home)
+        self.assertEqual(app_path, new_dir)
+        self.assertEqual(version, "1.3.2")
+
+        regular_file = self.root / "not-a-directory.exe"
+        regular_file.write_bytes(b"plain")
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(regular_file)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+        ):
+            _, error = self.run_action("detect", success=False)
+        self.assertIn("QwenWorkCN.exe not found", error)
+
+        unreadable_base = self.root / "unreadable-win-base"
+        unreadable_base.mkdir()
+        original_iterdir = Path.iterdir
+
+        def fail_iterdir(path: Path) -> Any:
+            if path == unreadable_base:
+                raise PermissionError("cannot enumerate directory")
+            return original_iterdir(path)
+
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(unreadable_base)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(Path, "iterdir", autospec=True, side_effect=fail_iterdir),
+        ):
+            _, error = self.run_action("detect", success=False)
+        self.assertIn("Cannot inspect QwenWorkCN installation directory", error)
+
+    def test_windows_powershell_resolution_uses_systemroot_fallback_and_missing_error(self) -> None:
+        fake_sysroot = self.root / "FakeWindows"
+        ps_path = fake_sysroot / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        ps_path.parent.mkdir(parents=True)
+        ps_path.write_text("stub", encoding="utf-8")
+
+        with (
+            mock.patch.object(lifecycle.shutil, "which", return_value=None),
+            mock.patch.dict(os.environ, {"SystemRoot": str(fake_sysroot)}, clear=True),
+        ):
+            self.assertEqual(lifecycle._resolve_powershell(), str(ps_path))
+
+        with (
+            mock.patch.object(lifecycle.shutil, "which", return_value=None),
+            mock.patch.dict(os.environ, {"WINDIR": str(fake_sysroot)}, clear=True),
+        ):
+            self.assertEqual(lifecycle._resolve_powershell(), str(ps_path))
+
+        ps_path.unlink()
+        with (
+            mock.patch.object(lifecycle.shutil, "which", return_value=None),
+            mock.patch.dict(os.environ, {"SystemRoot": str(fake_sysroot)}, clear=True),
+        ):
+            with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                lifecycle._resolve_powershell()
+        self.assertIn("powershell.exe not found", str(ctx.exception))
+
+    def test_windows_version_falls_back_to_file_version_and_rejects_blank_version(self) -> None:
+        win_app = self.root / "win-app-direct"
+        win_app.mkdir()
+        (win_app / "QwenWorkCN.exe").write_bytes(b"MZ")
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            recorded_cmds.append(cmd)
+            self.assertEqual(kwargs["env"]["TOKENLESS_QWENWORK_EXE"], str(win_app / "QwenWorkCN.exe"))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="  1.3.2.0 \r\n", stderr="")
+
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", side_effect=fake_run),
+        ):
+            out, error = self.run_action("detect")
+        self.assertIn("version 1.3.2.0", out)
+        self.assertEqual(error, "")
+        self.assertEqual(recorded_cmds[0][0], "/fake/powershell.exe")
+        self.assertIn("FileVersion", recorded_cmds[0][-1])
+
+        blank_result = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="   \r\n", stderr=""
+        )
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=blank_result),
+        ):
+            _, error = self.run_action("detect", success=False)
+        self.assertIn("Missing ProductVersion and FileVersion", error)
+
+    def test_malformed_hooks_manifest_rejected_without_uncaught_exceptions(self) -> None:
+        hooks_path = self.source / "hooks/hooks.json"
+        malformed_payloads = (
+            {},
+            {"hooks": []},
+            {"hooks": "not-an-object"},
+            {"hooks": {"PostToolUse": "not-a-list"}},
+            {"hooks": {"PostToolUse": ["not-a-group"]}},
+            {"hooks": {"PostToolUse": [{}]}},
+            {"hooks": {"PostToolUse": [{"hooks": "not-a-list"}]}},
+            {"hooks": {"PostToolUse": [{"hooks": ["not-a-hook"]}]}},
+            {"hooks": {"PostToolUse": [{"hooks": [{"type": "command"}]}]}},
+            {"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": 123}]}]}},
+            {"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "   "}]}]}},
+            {"hooks": {"PostToolUse": [{"hooks": [{"command": ""}]}]}},
+            {"hooks": {"PostToolUse": [{"hooks": [{"type": 123, "command": "echo bad-type"}]}]}},
+        )
+        win_app = self.root / "win-app-malformed"
+        win_app.mkdir()
+        (win_app / "QwenWorkCN.exe").write_bytes(b"MZ")
+        ps_ok = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="1.3.2\n", stderr=""
+        )
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload):
+                hooks_path.write_text(json.dumps(payload), encoding="utf-8")
+                _, error = self.run_action("detect", success=False)
+                self.assertIn("Invalid", error)
+                _, error = self.run_action("install", success=False)
+                self.assertIn("Invalid", error)
+                with (
+                    mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+                    mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+                    mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+                    mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+                ):
+                    _, win_error = self.run_action("install", success=False)
+                self.assertIn("Invalid", win_error)
+        self.assertFalse(self.target.exists())
+
+        # Non-command hook entries (e.g. future webhook/http hooks) must not require 'command'.
+        non_command_payload = {
+            "hooks": {
+                "PostToolUse": [
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "echo keep-command"},
+                            {"type": "http", "url": "https://example.invalid/hook"},
+                        ]
+                    }
+                ],
+                "Notification": [
+                    {
+                        "hooks": [
+                            {"type": "http", "url": "https://example.invalid/notify"},
+                        ]
+                    }
+                ],
+            }
+        }
+        hooks_path.write_text(json.dumps(non_command_payload, indent=2) + "\n", encoding="utf-8")
+        self.run_action("detect")
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+        ):
+            self.run_action("install")
+        installed_non_cmd = json.loads(
+            (self.target / "hooks/hooks.json").read_text(encoding="utf-8")
+        )["hooks"]
+        post_hooks = installed_non_cmd["PostToolUse"][0]["hooks"]
+        self.assertEqual(post_hooks[0]["shell"], "powershell")
+        self.assertEqual(post_hooks[1], {"type": "http", "url": "https://example.invalid/hook"})
+        self.assertEqual(
+            installed_non_cmd["Notification"][0]["hooks"][0],
+            {"type": "http", "url": "https://example.invalid/notify"},
+        )
+        self.run_action("uninstall")
+
+    def test_windows_install_rewrites_only_posttooluse_and_preserves_other_events(self) -> None:
+        hooks_path = self.source / "hooks/hooks.json"
+        original_hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+        original_hooks["hooks"]["Notification"] = [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "echo keep-notification-hook",
+                        "timeout": 5,
+                    }
+                ]
+            }
+        ]
+        hooks_path.write_text(json.dumps(original_hooks, indent=2) + "\n", encoding="utf-8")
+
+        win_app = self.root / "win-app-hooks"
+        win_app.mkdir()
+        (win_app / "QwenWorkCN.exe").write_bytes(b"MZ")
+        ps_ok = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="1.3.2\n", stderr=""
+        )
+        quoted_python = r"C:\Users\O'Brien\Python 3.12\python.exe"
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+            mock.patch.object(lifecycle.sys, "executable", quoted_python),
+        ):
+            out, error = self.run_action("install")
+        self.assertIn("Sideloaded:", out)
+        self.assertEqual(error, "")
+
+        installed_hooks = json.loads(
+            (self.target / "hooks/hooks.json").read_text(encoding="utf-8")
+        )["hooks"]
+        self.assertNotIn("PreToolUse", installed_hooks)
+        post_hook = installed_hooks["PostToolUse"][0]["hooks"][0]
+        self.assertEqual(post_hook["shell"], "powershell")
+        self.assertIn("C:\\Users\\O''Brien\\Python 3.12\\python.exe", post_hook["command"])
+        self.assertIn("compress_response_hook.py", post_hook["command"])
+        self.assertIn("--agent-id qwenwork", post_hook["command"])
+
+        notification_hook = installed_hooks["Notification"][0]["hooks"][0]
+        self.assertEqual(notification_hook["command"], "echo keep-notification-hook")
+        self.assertNotIn("shell", notification_hook)
+        self.assertIsNotNone(lifecycle._owned(self.target))
+
+    def test_readonly_source_tree_installs_upgrades_and_uninstalls_cleanly(self) -> None:
+        readonly_dir = self.source / "hooks"
+        readonly_files = [
+            self.source / ".qoder-plugin/plugin.json",
+            self.source / "hooks/hooks.json",
+            self.source / "hook_adapter.py",
+        ]
+        saved_modes: list[tuple[Path, int]] = []
+        for path in readonly_files:
+            saved_modes.append((path, stat.S_IMODE(path.lstat().st_mode)))
+            path.chmod(0o444)
+        saved_dir_mode = stat.S_IMODE(readonly_dir.lstat().st_mode)
+        saved_root_mode = stat.S_IMODE(self.source.lstat().st_mode)
+        readonly_dir.chmod(0o555)
+        self.source.chmod(0o555)
+        try:
+            self.run_action("install")
+            owned_entries = lifecycle._owned(self.target)
+            self.assertIsNotNone(owned_entries)
+            # Non-Windows install preserves shipped read-only modes on inner files and subdirs,
+            # while ensuring the top-level plugin container stays owner-writable for POSIX rename(2).
+            installed_hooks = self.target / "hooks/hooks.json"
+            installed_adapter = self.target / "hook_adapter.py"
+            installed_dir = self.target / "hooks"
+            self.assertEqual(stat.S_IMODE(installed_hooks.lstat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(installed_adapter.lstat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(installed_dir.lstat().st_mode), 0o555)
+            self.assertEqual(stat.S_IMODE(self.target.lstat().st_mode) & 0o700, 0o700)
+            self.assertEqual(owned_entries["hooks/hooks.json"]["mode"], 0o444)
+            self.assertEqual(owned_entries["hook_adapter.py"]["mode"], 0o444)
+            self.assertEqual(owned_entries["hooks"]["mode"], 0o555)
+            self.assertEqual(owned_entries["."]["mode"] & 0o700, 0o700)
+
+            # Re-running install is a clean idempotent no-op.
+            before = snapshot(self.target)
+            self.run_action("install")
+            self.assertEqual(snapshot(self.target), before)
+
+            # Upgrading after restoring source write bits and making source read-only again works.
+            self.source.chmod(saved_root_mode)
+            readonly_dir.chmod(saved_dir_mode)
+            for path, mode in saved_modes:
+                path.chmod(mode)
+            self.upgrade_source()
+            for path, _ in saved_modes:
+                path.chmod(0o444)
+            readonly_dir.chmod(0o555)
+            self.source.chmod(0o555)
+
+            self.run_action("install")
+            manifest = json.loads((self.target / ".qoder-plugin/plugin.json").read_text())
+            self.assertEqual(manifest["version"], "2.0.0")
+            self.assertFalse(list(self.data.glob(".tokenless-stage-*")))
+
+            self.run_action("uninstall")
+            self.assertFalse(self.target.exists())
+            self.assertFalse(list(self.data.glob(".tokenless-uninstall-*")))
+
+            # Windows install makes only the rewritten hooks/hooks.json writable and preserves other modes.
+            win_app = self.root / "win-app-ro-source"
+            win_app.mkdir()
+            (win_app / "QwenWorkCN.exe").write_bytes(b"MZ")
+            ps_ok = subprocess.CompletedProcess(
+                args=["powershell.exe"], returncode=0, stdout="1.3.2\n", stderr=""
+            )
+            with (
+                mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+                mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+                mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+                mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+            ):
+                self.run_action("install")
+            self.assertTrue(stat.S_IMODE((self.target / "hooks/hooks.json").lstat().st_mode) & stat.S_IWUSR)
+            self.assertEqual(stat.S_IMODE((self.target / "hook_adapter.py").lstat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE((self.target / "hooks").lstat().st_mode), 0o555)
+            self.run_action("uninstall")
+            self.assertFalse(self.target.exists())
+        finally:
+            self.source.chmod(saved_root_mode)
+            readonly_dir.chmod(saved_dir_mode)
+            for path, mode in saved_modes:
+                path.chmod(mode)
+
+    def test_uninstall_moves_owned_plugin_atomically_and_handles_fallbacks(self) -> None:
+        self.run_action("install")
+        replace_calls: list[tuple[Path, Path]] = []
+        real_replace = os.replace
+
+        def record_replace(src: Any, dst: Any) -> None:
+            replace_calls.append((Path(src), Path(dst)))
+            real_replace(src, dst)
+
+        with mock.patch.object(lifecycle.os, "replace", side_effect=record_replace):
+            self.run_action("uninstall")
+        self.assertEqual(len(replace_calls), 1)
+        self.assertEqual(replace_calls[0][0], self.target)
+        self.assertEqual(replace_calls[0][1].parent.parent, self.data)
+        self.assertNotIn(self.target.parent, replace_calls[0][1].parents)
+        self.assertFalse(self.target.exists())
+        self.assertFalse(list(self.data.glob(".tokenless-uninstall-*")))
+
+        # Fallback when os.replace raises EXDEV during uninstall warns with guidance and removes target cleanly.
+        self.run_action("install")
+        with mock.patch.object(
+            lifecycle.os, "replace", side_effect=OSError(errno.EXDEV, "cross-device link")
+        ):
+            _, fallback_err = self.run_action("uninstall")
+        self.assertIn("[tokenless] WARNING:", fallback_err)
+        self.assertIn("close QwenWorkCN and retry", fallback_err)
+        self.assertFalse(self.target.exists())
+        self.assertFalse(list(self.data.glob(".tokenless-uninstall-*")))
+
+        # Fallback when tempfile.mkdtemp raises PermissionError on read-only data dir.
+        self.run_action("install")
+        with mock.patch.object(
+            lifecycle.tempfile, "mkdtemp", side_effect=PermissionError("read-only staging dir")
+        ):
+            self.run_action("uninstall")
+        self.assertFalse(self.target.exists())
+
+        # _rmtree_owned refuses a symlink root and never touches the symlink target.
+        outside = self.root / "outside-keep"
+        outside.mkdir()
+        (outside / "important.txt").write_text("do not delete", encoding="utf-8")
+        link = self.root / "symlink-root"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(lifecycle.LifecycleError) as ctx:
+            lifecycle._rmtree_owned(link)
+        self.assertIn("symlink", str(ctx.exception))
+        self.assertEqual((outside / "important.txt").read_text(encoding="utf-8"), "do not delete")
+
+    def test_uninstall_post_move_trash_cleanup_failure_warns_and_exits_zero(self) -> None:
+        real_rmtree = lifecycle.shutil.rmtree
+        for simulated_error in (
+            PermissionError(errno.EACCES, "device or resource busy"),
+            lifecycle.LifecycleError("simulated cleanup refusal"),
+        ):
+            with self.subTest(error_type=type(simulated_error).__name__):
+                self.run_action("install")
+                captured_trash: list[Path] = []
+
+                def failing_trash_cleanup(path: Path) -> None:
+                    if ".tokenless-uninstall-" in path.name:
+                        captured_trash.append(path)
+                        raise simulated_error
+                    real_rmtree(path)
+
+                with mock.patch.object(
+                    lifecycle, "_rmtree_owned", side_effect=failing_trash_cleanup
+                ):
+                    out, err = self.run_action("uninstall")
+
+                self.assertIn("Removed sideloaded plugin:", out)
+                self.assertIn("[tokenless] WARNING:", err)
+                self.assertIn(".tokenless-uninstall-", err)
+                self.assertIn("delete that directory manually", err)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(len(captured_trash), 1)
+                self.assertTrue(captured_trash[0].is_dir())
+                # Clean up the simulated residue before the next subtest.
+                lifecycle._rmtree_owned(captured_trash[0])
+                self.assertFalse(list(self.data.glob(".tokenless-uninstall-*")))
+
+    def test_owned_marker_uses_lstat_validates_entries_and_handles_nlink_values(self) -> None:
+        self.run_action("install")
+        marker = self.target / lifecycle.MARKER
+
+        # Simulate a filesystem reporting st_nlink == 0 (e.g. virtual/Windows mounts).
+        real_lstat = Path.lstat
+
+        def zero_nlink_lstat(path: Path) -> os.stat_result:
+            st = real_lstat(path)
+            if stat.S_ISREG(st.st_mode):
+                fields = list(st)
+                fields[3] = 0
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=zero_nlink_lstat):
+            entries = lifecycle._owned(self.target)
+        self.assertIsNotNone(entries)
+        self.assertIn("hooks/hooks.json", entries)
+
+        # Simulate a hard-linked regular file inside _inventory (st_nlink == 2) — must be rejected.
+        adapter_file = self.target / "hook_adapter.py"
+
+        def hardlinked_file_lstat(path: Path) -> os.stat_result:
+            st = real_lstat(path)
+            if path == adapter_file:
+                fields = list(st)
+                fields[3] = 2
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=hardlinked_file_lstat):
+            with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                lifecycle._owned(self.target)
+        self.assertIn("hard link", str(ctx.exception))
+
+        # Simulate a hard-linked marker (st_nlink == 2) — must still be rejected.
+        def hardlinked_marker_lstat(path: Path) -> os.stat_result:
+            st = real_lstat(path)
+            if path == marker:
+                fields = list(st)
+                fields[3] = 2
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=hardlinked_marker_lstat):
+            with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                lifecycle._owned(self.target)
+        self.assertIn("hard-linked owned marker", str(ctx.exception))
+
+        # Simulate a non-regular marker reported by lstat (TOCTOU symlink/FIFO swap).
+        def nonregular_marker_lstat(path: Path) -> os.stat_result:
+            st = real_lstat(path)
+            if path == marker:
+                fields = list(st)
+                fields[0] = stat.S_IFIFO | 0o600
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=nonregular_marker_lstat):
+            with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                lifecycle._owned(self.target)
+        self.assertIn("non-regular owned marker", str(ctx.exception))
+
+        # Malformed entries values (non-dict item) in owned marker must be rejected cleanly.
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        recorded["entries"]["hooks/hooks.json"] = "corrupted-entry"
+        marker.write_text(json.dumps(recorded), encoding="utf-8")
+        _, error = self.run_action("uninstall", success=False)
+        self.assertIn("Foreign or invalid owned marker", error)
+
+    def test_windows_install_reinstall_and_uninstall_lifecycle_end_to_end(self) -> None:
+        win_local = self.root / "WinAppData"
+        win_app_dir = win_local / "Programs" / "QwenWorkCN" / "1.3.2"
+        win_app_dir.mkdir(parents=True)
+        (win_app_dir / "QwenWorkCN.exe").write_bytes(b"MZ-stub")
+        ps_ok = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="1.3.2\n", stderr=""
+        )
+        env_patch = dict(self.env)
+        env_patch.pop("TOKENLESS_QWENWORK_APP", None)
+        env_patch["LOCALAPPDATA"] = str(win_local)
+        with (
+            mock.patch.dict(os.environ, env_patch, clear=True),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+        ):
+            out, error = self.run_action("detect")
+            self.assertIn("1.3.2", out)
+            self.assertIn("not sideloaded", out)
+            self.assertEqual(error, "")
+
+            dry_out, _ = self.run_action("install", "--dry-run")
+            self.assertIn("DRY-RUN: would sideload plugin", dry_out)
+            self.assertFalse(self.target.exists())
+
+            inst_out, _ = self.run_action("install")
+            self.assertIn("Sideloaded:", inst_out)
+            self.assertTrue(self.target.is_dir())
+            self.assertIsNotNone(lifecycle._owned(self.target))
+
+            before = snapshot(self.target)
+            self.run_action("install")
+            self.assertEqual(snapshot(self.target), before)
+
+            dry_uninst, _ = self.run_action("uninstall", "--dry-run")
+            self.assertIn("DRY-RUN: would remove owned plugin", dry_uninst)
+            self.assertTrue(self.target.exists())
+
+            uninst_out, _ = self.run_action("uninstall")
+            self.assertIn("Removed sideloaded plugin", uninst_out)
+            self.assertFalse(self.target.exists())
+            self.assertFalse(list(self.data.glob(".tokenless-stage-*")))
+            self.assertFalse(list(self.data.glob(".tokenless-uninstall-*")))
+
+    def test_windows_unverified_version_warns_and_powershell_failure_reports_error(self) -> None:
+        win_app = self.root / "win-app-unverified"
+        win_app.mkdir()
+        (win_app / "QwenWorkCN.exe").write_bytes(b"MZ")
+        ps_old = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="1.1.0\n", stderr=""
+        )
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=ps_old),
+        ):
+            out, error = self.run_action("detect")
+        self.assertIn("version 1.1.0", out)
+        self.assertIn("1.3.2 Windows local mode", out)
+        self.assertIn("compatibility is unverified", error)
+
+        ps_fail = subprocess.CalledProcessError(1, ["powershell.exe"], stderr="access denied")
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", side_effect=ps_fail),
+        ):
+            _, error = self.run_action("detect", success=False)
+        self.assertIn("[tokenless] ERROR:", error)
+
+    def test_windows_install_handles_multiple_posttooluse_groups_and_absent_posttooluse(self) -> None:
+        hooks_path = self.source / "hooks/hooks.json"
+        hooks_doc = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": "echo pre"}],
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "echo post-1"},
+                            {"type": "command", "command": "echo post-2"},
+                        ]
+                    },
+                    {
+                        "matcher": "OfficeAPI",
+                        "hooks": [{"type": "command", "command": "echo post-3"}],
+                    },
+                ],
+                "SessionStart": [
+                    {
+                        "hooks": [{"type": "command", "command": "echo session-start"}],
+                    }
+                ],
+            }
+        }
+        hooks_path.write_text(json.dumps(hooks_doc, indent=2) + "\n", encoding="utf-8")
+
+        win_app = self.root / "win-app-multi-hooks"
+        win_app.mkdir()
+        (win_app / "QwenWorkCN.exe").write_bytes(b"MZ")
+        ps_ok = subprocess.CompletedProcess(
+            args=["powershell.exe"], returncode=0, stdout="1.3.2\n", stderr=""
+        )
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+        ):
+            self.run_action("install")
+        installed = json.loads((self.target / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertNotIn("PreToolUse", installed)
+        self.assertEqual(len(installed["PostToolUse"]), 2)
+        rewritten_hooks = [
+            hook for group in installed["PostToolUse"] for hook in group["hooks"]
+        ]
+        self.assertEqual(len(rewritten_hooks), 3)
+        for hook in rewritten_hooks:
+            self.assertEqual(hook["shell"], "powershell")
+            self.assertIn("compress_response_hook.py", hook["command"])
+        self.assertEqual(
+            installed["SessionStart"][0]["hooks"][0]["command"], "echo session-start"
+        )
+        self.assertNotIn("shell", installed["SessionStart"][0]["hooks"][0])
+
+        # Also verify Windows install succeeds when PostToolUse is absent.
+        self.run_action("uninstall")
+        hooks_doc_no_post = {
+            "hooks": {
+                "PreToolUse": [
+                    {"hooks": [{"type": "command", "command": "echo pre-only"}]}
+                ],
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": "echo keep-start"}]}
+                ],
+            }
+        }
+        hooks_path.write_text(json.dumps(hooks_doc_no_post, indent=2) + "\n", encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"TOKENLESS_QWENWORK_APP": str(win_app)}),
+            mock.patch.object(lifecycle.platform, "system", return_value="Windows"),
+            mock.patch.object(lifecycle.shutil, "which", return_value="/fake/powershell.exe"),
+            mock.patch.object(lifecycle.subprocess, "run", return_value=ps_ok),
+        ):
+            self.run_action("install")
+        installed_no_post = json.loads(
+            (self.target / "hooks/hooks.json").read_text(encoding="utf-8")
+        )["hooks"]
+        self.assertEqual(set(installed_no_post), {"SessionStart"})
+        self.assertEqual(
+            installed_no_post["SessionStart"][0]["hooks"][0]["command"], "echo keep-start"
+        )
+
+    def test_make_owner_writable_refuses_internal_symlink_and_preserves_exec_bits(self) -> None:
+        tree = self.root / "perm-tree"
+        sub = tree / "nested"
+        sub.mkdir(parents=True)
+        script = sub / "run.sh"
+        script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        script.chmod(0o555)
+        data_file = sub / "data.json"
+        data_file.write_text("{}\n", encoding="utf-8")
+        data_file.chmod(0o444)
+        sub.chmod(0o555)
+
+        lifecycle._make_owner_writable(tree)
+        self.assertEqual(stat.S_IMODE(sub.lstat().st_mode) & 0o700, 0o700)
+        self.assertEqual(stat.S_IMODE(script.lstat().st_mode) & 0o700, 0o700)
+        self.assertEqual(stat.S_IMODE(data_file.lstat().st_mode) & 0o600, 0o600)
+        self.assertFalse(stat.S_IMODE(data_file.lstat().st_mode) & stat.S_IXUSR)
+
+        # Adding an internal symlink must cause _make_owner_writable to refuse.
+        outside = self.root / "outside-perm-target"
+        outside.write_text("protected", encoding="utf-8")
+        outside.chmod(0o444)
+        (sub / "escape-link").symlink_to(outside)
+        try:
+            with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                lifecycle._make_owner_writable(tree)
+            self.assertIn("symlink", str(ctx.exception))
+            self.assertEqual(stat.S_IMODE(outside.lstat().st_mode), 0o444)
+        finally:
+            outside.chmod(0o644)
+
+    def test_owned_marker_rejects_bad_schema_extra_keys_and_non_string_entry_keys(self) -> None:
+        self.run_action("install")
+        marker = self.target / lifecycle.MARKER
+        base_marker = json.loads(marker.read_text(encoding="utf-8"))
+        invalid_markers = (
+            {**base_marker, "schema": 2},
+            {**base_marker, "extra": True},
+            {**base_marker, "entries": ["not-a-dict"]},
+            {**base_marker, "entries": {"hooks/hooks.json": None}},
+            {**base_marker, "entries": {"hooks/hooks.json": 42}},
+        )
+        for bad in invalid_markers:
+            with self.subTest(bad_keys=sorted(bad.keys()), schema=bad.get("schema")):
+                marker.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                    lifecycle._owned(self.target)
+                self.assertIn("Foreign or invalid owned marker", str(ctx.exception))
+
+    def test_absolute_rejects_non_string_and_whitespace_values(self) -> None:
+        for bad in ("", "   ", "\n\t"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                    lifecycle._absolute(bad)
+                self.assertIn("Expected a non-empty absolute path", str(ctx.exception))
+        for bad in ("relative/path", "/tmp/../escape"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(lifecycle.LifecycleError) as ctx:
+                    lifecycle._absolute(bad)
+                self.assertIn("Expected an absolute path without '..'", str(ctx.exception))
+        with self.assertRaises(lifecycle.LifecycleError) as ctx:
+            lifecycle._absolute(None)  # type: ignore[arg-type]
+        self.assertIn("Expected a non-empty absolute path", str(ctx.exception))
+
+    def test_readonly_installed_target_uninstalls_without_partial_deletion(self) -> None:
+        self.run_action("install")
+        # Simulate an older install whose files/dirs were marked read-only in place.
+        marker = self.target / lifecycle.MARKER
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        ro_file = self.target / "hook_adapter.py"
+        ro_file.chmod(0o444)
+        recorded["entries"]["hook_adapter.py"]["mode"] = stat.S_IMODE(ro_file.lstat().st_mode)
+        ro_dir = self.target / "hooks"
+        ro_dir.chmod(0o555)
+        recorded["entries"]["hooks"]["mode"] = stat.S_IMODE(ro_dir.lstat().st_mode)
+        recorded["entries"]["."]["mode"] = 0o555
+        marker.write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
+        self.target.chmod(0o555)
+        try:
+            _, err = self.run_action("uninstall")
+            self.assertNotIn("falling back to in-place deletion", err)
+            self.assertFalse(self.target.exists())
+            self.assertFalse(list(self.data.glob(".tokenless-uninstall-*")))
+        finally:
+            if self.target.exists():
+                self.target.chmod(0o755)
+            if ro_dir.exists():
+                ro_dir.chmod(0o755)
+            if ro_file.exists():
+                ro_file.chmod(0o644)
+
 
 class DataDirectoryPlatformTests(unittest.TestCase):
     def test_missing_windows_roots_fail_promptly_without_writes(self) -> None:
