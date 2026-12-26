@@ -44,6 +44,8 @@ import time
 import unicodedata
 from pathlib import Path
 
+import yaml
+
 # Repo root
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
@@ -242,6 +244,20 @@ def _resolve_config(config: str | None) -> str | None:
     return str(default) if default.exists() else None
 
 
+def _declared_task_id(task_dir: Path) -> str:
+    """Return the task ID declared in task.yaml, falling back to the directory name."""
+    task_yaml = task_dir / "task.yaml"
+    try:
+        with task_yaml.open(encoding="utf-8") as stream:
+            task = yaml.safe_load(stream)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        return task_dir.name
+    task_id = task.get("task_id") if isinstance(task, dict) else None
+    if not isinstance(task_id, str) or not task_id.strip() or task_id != task_id.strip():
+        return task_dir.name
+    return task_id
+
+
 def run_native(task_dir: Path, config: str | None = None,
                sandbox: bool = False, sandbox_image: str | None = None) -> Path | None:
     """Run task using native claw-eval CLI.
@@ -267,14 +283,15 @@ def run_native(task_dir: Path, config: str | None = None,
     print(f"  [native] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
-    before = _trace_snapshot([task_dir.name])
+    task_id = _declared_task_id(task_dir)
+    before = _trace_snapshot([task_id])
     result = subprocess.run(cmd, cwd=str(CLAW_EVAL_DIR))
 
     if result.returncode != 0:
         print(f"\n[native] ❌ Failed with exit code {result.returncode}")
         return None
 
-    return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
+    return _find_latest_trace(task_id, dir_pattern=None, before=before)
 
 
 def run_ce_runner(task_dir: Path, config: str | None = None,
@@ -303,14 +320,15 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     print(f"  [ce-runner] Running: {' '.join(cmd)}")
     print(f"{'='*60}")
 
-    before = _trace_snapshot([task_dir.name])
+    task_id = _declared_task_id(task_dir)
+    before = _trace_snapshot([task_id])
     result = subprocess.run(cmd, cwd=str(REPO_ROOT))
 
     if result.returncode != 0:
         print(f"\n[ce-runner] ❌ Failed with exit code {result.returncode}")
         return None
 
-    return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
+    return _find_latest_trace(task_id, dir_pattern=None, before=before)
 
 
 _TraceSnapshot = dict[Path, tuple[int, int, int]]

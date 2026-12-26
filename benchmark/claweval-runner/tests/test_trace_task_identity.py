@@ -344,3 +344,67 @@ def test_explicit_batch_requires_all_requested_results(
     with pytest.raises(SystemExit) as error:
         run_task_compare.main()
     assert error.value.code == 1
+
+
+@pytest.mark.parametrize("mode", ["native", "ce-runner"])
+def test_compare_matches_declared_task_id_when_directory_is_renamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    task_dir = tmp_path / "tasks" / "T002_work"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text("task_id: T002_lookup\n", encoding="utf-8")
+    run_dir = tmp_path / "traces" / "run"
+    run_dir.mkdir(parents=True)
+    stale = run_dir / "T002_lookup_00000001.jsonl"
+    stale.write_text("{}\n", encoding="utf-8")
+    fresh = run_dir / "T002_lookup_00000002.jsonl"
+
+    def run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        assert str(task_dir) in cmd
+        (run_dir / "T002_work_00000002.jsonl").write_text("{}\n", encoding="utf-8")
+        fresh.write_text("{}\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    runner = run_task_compare.run_native if mode == "native" else run_task_compare.run_ce_runner
+    assert runner(task_dir) == fresh
+
+
+@pytest.mark.parametrize("mode", ["native", "ce-runner"])
+def test_compare_rejects_trace_named_after_renamed_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    task_dir = tmp_path / "tasks" / "T002_work"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text("task_id: T002_lookup\n", encoding="utf-8")
+    run_dir = tmp_path / "traces" / "run"
+    run_dir.mkdir(parents=True)
+
+    def run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        (run_dir / "T002_work_00000002.jsonl").write_text("{}\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    runner = run_task_compare.run_native if mode == "native" else run_task_compare.run_ce_runner
+    assert runner(task_dir) is None
+
+
+def test_compare_falls_back_to_directory_name_without_declared_task_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run_task_compare, "CLAW_EVAL_DIR", tmp_path)
+    task_dir = tmp_path / "tasks" / "T003_plain"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text("task_name: Plain\n", encoding="utf-8")
+    run_dir = tmp_path / "traces" / "run"
+    run_dir.mkdir(parents=True)
+    fresh = run_dir / "T003_plain_00000002.jsonl"
+
+    def run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
+        fresh.write_text("{}\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert run_task_compare.run_ce_runner(task_dir) == fresh
