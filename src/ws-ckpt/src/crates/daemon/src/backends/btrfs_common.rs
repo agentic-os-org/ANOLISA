@@ -345,8 +345,20 @@ impl PinnedParent {
     }
 
     pub(crate) fn remove_verified_backup_tree(&self, expected: &DirIdentity) -> Result<()> {
-        remove_verified_dir_all_at(self.fd.as_fd(), self.backup_name.as_os_str(), expected)
-            .with_context(|| format!("failed to remove backup {:?}", self.backup_display))
+        let (_fd, current) = self.open_backup_dir()?;
+        if !dir_identity_matches(&current, expected) {
+            bail!(
+                "refusing to remove replaced backup {:?}",
+                self.backup_display
+            );
+        }
+        // Retire the backup name before deleting anything: orphan recovery treats
+        // whatever carries it as a complete copy, so it must never be half deleted.
+        let discard = OsString::from(format!(".ws-ckpt-discard.{}", expected.ino));
+        rename_noreplace_at(self.fd.as_fd(), self.backup_name.as_os_str(), &discard)
+            .with_context(|| format!("failed to retire backup {:?}", self.backup_display))?;
+        remove_verified_dir_all_at(self.fd.as_fd(), &discard, expected)
+            .with_context(|| format!("failed to remove retired backup {discard:?}"))
     }
 }
 
@@ -6648,6 +6660,39 @@ rootfs / rootfs rw 0 0
             subvol
         );
         assert!(!moved_parent.join("myws.pre-init-bak").exists());
+    }
+
+    #[test]
+    fn failed_backup_removal_never_leaves_partial_tree_under_backup_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // root can open a mode-0 directory, so the removal would not fail.
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("locked")).unwrap();
+        std::fs::write(ws.join("file.txt"), "user data").unwrap();
+
+        let pinned = PinnedParent::open_for_workspace(ws.to_str().unwrap()).unwrap();
+        let (_, _, backup_id) = pinned.inspect_original_dir().unwrap();
+        pinned.rename_original_to_backup().unwrap();
+        let locked = tmp.path().join("ws.pre-init-bak/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = pinned.remove_verified_backup_tree(&backup_id);
+
+        let backup_left = tmp.path().join("ws.pre-init-bak").exists();
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let locked = entry.unwrap().path().join("locked");
+            let _ = std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o700));
+        }
+        assert!(
+            result.is_err(),
+            "the locked directory must stop the removal"
+        );
+        assert!(!backup_left, "a partial tree must not keep the backup name");
     }
 
     #[test]
