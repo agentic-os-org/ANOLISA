@@ -113,6 +113,9 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     r"\b(?:not|never|don't|do\s+not|cannot|can't|avoid|without|before|until|instead\s+of|no\s+longer)\b"
     r"[^.\n!?;]*\bTASK_COMPLETE\b",
     re.IGNORECASE,
+)_UNCHECKED_TASK_COMPLETE_RE = re.compile(
+    r"^[ \t]*(?:[-*+]\s+|\d+[.)]\s+)\[\s*\]\s*(?:[*_~`]*)TASK_COMPLETE\b",
+    re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _FALSE_TASK_COMPLETE_RE = re.compile(
@@ -372,6 +375,8 @@ def _has_affirmative_task_complete(text: str) -> bool:
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
+                    continue
+                if _UNCHECKED_TASK_COMPLETE_RE.search(line):
                     continue
                 if _NEGATED_TASK_COMPLETE_RE.search(line):
                     continue

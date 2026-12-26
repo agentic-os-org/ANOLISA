@@ -405,6 +405,9 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
     ("text", "expected"),
     [
         ("TASK_COMPLETE", True),
+        ("- [ ] TASK_COMPLETE", False),
+        ("1. [ ] **TASK_COMPLETE**", False),
+        ("- [x] TASK_COMPLETE", True),
         ("TASK_COMPLETE: false", False),
         ("Status: task_complete = FALSE", False),
         ('{"TASK_COMPLETE": false}', False),
