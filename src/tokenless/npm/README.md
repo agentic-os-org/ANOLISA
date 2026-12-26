@@ -36,9 +36,11 @@ via the `toon-format` library — see `tokenless compress-toon` /
 | Linux (glibc) | aarch64 | `@anolisa/tokenless-linux-arm64` |
 | macOS | x86_64 (Intel) | `@anolisa/tokenless-darwin-x64` |
 | macOS | aarch64 (Apple Silicon) | `@anolisa/tokenless-darwin-arm64` |
-| Windows | x86_64 (MSVC; not yet published) | `@anolisa/tokenless-win32-x64` |
+| Windows | x86_64 (MSVC) | `@anolisa/tokenless-win32-x64` |
 
 The correct platform-specific binaries are automatically installed via `optionalDependencies`.
+Windows x64 is included in the packaging and publishing matrix; check the release
+notes for its publication status in a particular release.
 
 > **glibc only:** the Linux binaries target `*-unknown-linux-gnu` with a
 > pinned minimum baseline of **GLIBC 2.17**, and the Linux platform packages
@@ -142,6 +144,7 @@ make install
 - **just** — build runner for RTK source setup
 - **Git** and **patch** — for the pinned RTK source download
 - **Node.js 22+ and npm** — for the framework plugin build and validation
+- **tar** — for inspecting the final npm tarballs
 
 ## Packaging for npm
 

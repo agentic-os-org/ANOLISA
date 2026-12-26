@@ -438,7 +438,7 @@ test-hook-parity:
 # It is deliberately not attached to `npm-package` instead: that target is the
 # real packaging entry point whose npm/dist output the job's smoke test
 # installs, and this suite fabricates its own prebuilt binaries and packs all
-# four platforms, so running it there would leave fabricated tarballs beside
+# five platforms, so running it there would leave fabricated tarballs beside
 # the real ones. The suite backs up and restores any existing
 # target/npm-prebuilt, needs no cargo build, and finishes in about 20 seconds.
 #

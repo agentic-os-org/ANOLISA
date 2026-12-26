@@ -1227,9 +1227,9 @@ support does not add Intel artifacts to previously published versions.
 Previews of historical source tags retain the target matrix from that source;
 tags predating the shared matrix keep the original three targets.
 
-npm packaging also accepts prebuilt `linux-x64`, `linux-arm64`, `darwin-x64`,
-and `darwin-arm64` binary directories under `target/npm-prebuilt`. The packer
-validates and assembles them:
+npm packaging also accepts prebuilt `win32-x64`, `linux-x64`, `linux-arm64`,
+`darwin-x64`, and `darwin-arm64` binary directories under `target/npm-prebuilt`.
+The packer validates and assembles them:
 
 ```bash
 node packaging/npm/package-npm.js --all

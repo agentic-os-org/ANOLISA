@@ -620,8 +620,9 @@ macOS 11.0。Intel Mac 使用已准备好的 `darwin11-x86_64` profile，同时�
 历史源码 tag 的 Preview 保留该源码的目标矩阵；共享矩阵引入前的 tag
 继续构建原有的三个目标。
 
-npm 打包同样从 `target/npm-prebuilt` 下读取预构建的 `linux-x64`、
-`linux-arm64`、`darwin-x64`、`darwin-arm64` 四个二进制目录，并负责校验和组装：
+npm 打包同样从 `target/npm-prebuilt` 下读取预构建的 `win32-x64`、
+`linux-x64`、`linux-arm64`、`darwin-x64`、`darwin-arm64` 五个二进制目录，
+并负责校验和组装：
 
 ```bash
 node packaging/npm/package-npm.js --all
