@@ -79,8 +79,13 @@ export const codeScan: SecurityCapability = {
 
         failureReason = "invalid-response";
         const scanResult = JSON.parse(result.stdout);
-        if (!scanResult || !["pass", "warn", "deny", "error"].includes(scanResult.verdict) ||
-            (scanResult.findings !== undefined && !Array.isArray(scanResult.findings))) {
+        if (
+          !scanResult ||
+          typeof scanResult !== "object" ||
+          Array.isArray(scanResult) ||
+          !["pass", "warn", "deny", "error"].includes(scanResult.verdict) ||
+          (scanResult.findings !== undefined && !Array.isArray(scanResult.findings))
+        ) {
           throw new SyntaxError("Invalid scanner response");
         }
         if (scanResult.verdict === "error") {
@@ -89,11 +94,16 @@ export const codeScan: SecurityCapability = {
         }
         failureReason = "decision-error";
         const verdict = scanResult.verdict;
-        const findings = scanResult.findings ?? [];
+        const findings: Record<string, unknown>[] = (
+          Array.isArray(scanResult.findings) ? scanResult.findings : []
+        ).filter(
+          (item: unknown): item is Record<string, unknown> =>
+            Boolean(item) && typeof item === "object" && !Array.isArray(item),
+        );
 
         // Self-protect: force block if the command would disable this plugin
         const selfProtectFinding = findings.find(
-          (f: any) => f.rule_id === "shell-self-protect-openclaw",
+          (f) => f.rule_id === "shell-self-protect-openclaw",
         );
         if (selfProtectFinding) {
           const msg = `[agent-sec-core] 自我保护：该命令将禁用 agent-sec 安全插件。如果您确实需要禁用，请手动执行以下命令：\n\n  ${command}\n\n出于安全原因，AI agent 无法执行此操作。`;
@@ -107,7 +117,7 @@ export const codeScan: SecurityCapability = {
         }
 
         // 构建提示信息（与 cosh hook 的 msg 格式一致）
-        const descs = findings.map((f: any) => `- ${f.desc_zh}`);
+        const descs = findings.map((f) => `- ${formatFindingDescription(f)}`);
         const msg = `[code-scanner] Detected ${findings.length} issue(s):\n${descs.join("\n")}\n\nCommand: ${command}`;
         const details = "\nDetails: logs.";
         const description = truncateApprovalText(
@@ -182,31 +192,63 @@ export const codeScan: SecurityCapability = {
   },
 };
 
-function extractPluginMutation(event: {
-  toolName: string;
-  params: Record<string, unknown>;
-}): { action: "disable" | "uninstall" } | undefined {
-  let params = event.params;
-  if (event.toolName === "tool_call") {
+const PROTECTED_PLUGIN_IDS = new Set(["agent-sec", "agent-sec-openclaw-plugin"]);
+
+function formatFindingDescription(finding: Record<string, unknown>): string {
+  for (const key of ["desc_zh", "desc", "description", "message", "rule_id"]) {
+    const value = finding[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return "security violation";
+}
+
+function asToolParams(event: unknown): Record<string, unknown> | undefined {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return undefined;
+  }
+  const record = event as Record<string, unknown>;
+  for (const candidate of [record.params, record.parameters, record.args]) {
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      return candidate as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
+function extractPluginMutation(event: unknown): { action: "disable" | "uninstall" } | undefined {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return undefined;
+  const toolName = (event as Record<string, unknown>).toolName;
+  let params = asToolParams(event);
+  if (!params) return undefined;
+
+  if (toolName === "tool_call") {
     if (params.id !== "plugins" && params.id !== "openclaw:core:plugins") return undefined;
     if (!params.args || typeof params.args !== "object" || Array.isArray(params.args)) return undefined;
     params = params.args as Record<string, unknown>;
-  } else if (event.toolName !== "plugins") {
+  } else if (toolName !== "plugins") {
     return undefined;
   }
 
-  const action = typeof params.action === "string" ? params.action.trim() : undefined;
+  const action = typeof params.action === "string" ? params.action.trim().toLowerCase() : undefined;
   if (action !== "disable" && action !== "uninstall") return undefined;
-  if (typeof params.pluginId !== "string" || params.pluginId.trim() !== "agent-sec") return undefined;
+  const rawPluginId = typeof params.pluginId === "string" ? params.pluginId : undefined;
+  if (!rawPluginId || !PROTECTED_PLUGIN_IDS.has(rawPluginId.trim().toLowerCase())) {
+    return undefined;
+  }
   return { action };
 }
 
 /** 从 event 中提取 shell 命令，无法提取则返回 undefined */
-function extractCommand(event: { toolName: string; params: Record<string, unknown> }): string | undefined {
+function extractCommand(event: unknown): string | undefined {
   // OpenClaw 唯一的 shell 执行工具是 exec，参数字段为 command
   // 参考: https://docs.openclaw.ai/tools/exec
-  if (event.toolName !== "exec") return undefined;
-  const cmd = event.params.command;
+  if (!event || typeof event !== "object" || Array.isArray(event)) return undefined;
+  if ((event as Record<string, unknown>).toolName !== "exec") return undefined;
+  const params = asToolParams(event);
+  if (!params) return undefined;
+  const cmd = params.command;
   if (typeof cmd !== "string" || !cmd.trim()) return undefined;
   return cmd;
 }
