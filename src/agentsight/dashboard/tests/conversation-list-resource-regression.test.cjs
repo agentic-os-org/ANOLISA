@@ -204,6 +204,39 @@ test('resource chart: averages same-PID samples per second while summing distinc
   ]);
 });
 
+test('resource chart: clip phase bands to the sampled domain without rescaling it', async () => {
+  const { driver, recharts, calls, SessionResourceChart } = createResourceChartHarness();
+  const props = { sessionId: 's1', startNs: 0, endNs: 8_000_000_000 };
+  const intervals = [
+    [0, 1], // entirely before the samples
+    [1, 3], // crosses the left edge
+    [3, 5], // inside
+    [5, 7], // crosses the right edge
+    [7, 8], // entirely after the samples
+    [1, 7], // spans the whole plot
+  ];
+  driver.render(SessionResourceChart, props).effects[0]();
+  calls.fetchSessionResources[0].resolve({
+    session_id: 's1',
+    samples: [2, 3, 4, 5, 6].map(second => ({
+      timestamp_ns: second * 1_000_000_000, pid: 1, agent_name: 'a', cpu_percent: 10, memory_bytes: 1024,
+    })),
+    phases: intervals.map(([start, end]) => ({
+      kind: 'llm', start_timestamp_ns: start * 1_000_000_000, end_timestamp_ns: end * 1_000_000_000,
+    })),
+  });
+  await settle();
+  const { element } = driver.render(SessionResourceChart, props);
+  const [axis] = collectElements(element, n => n.type === recharts.XAxis);
+  assert.deepEqual(axis.props.domain, ['dataMin', 'dataMax']);
+  const areas = collectElements(element, n => n.type === recharts.ReferenceArea);
+  // Recharts defaults to discarding a band if either endpoint is outside.
+  assert.deepEqual(
+    areas.map(({ props }) => [props.x1, props.x2, props.ifOverflow]),
+    intervals.map(([start, end]) => [start * 1000, end * 1000, 'hidden']),
+  );
+});
+
 test('resource chart: clears stale timeline on prop change and guards unknown phase kinds', async () => {
   const { driver, recharts, calls, SessionResourceChart } = createResourceChartHarness();
   let rendered = driver.render(SessionResourceChart, { sessionId: 's1', startNs: 1, endNs: 2 });
