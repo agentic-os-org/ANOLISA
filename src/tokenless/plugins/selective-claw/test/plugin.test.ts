@@ -9,6 +9,27 @@ type ToolFactory = (context: { sessionId?: string }) => {
   execute(id: string, params: { turn_ids: number[] }): Promise<{ details: RecallResult }>;
 };
 
+it("closes the database before propagating a migration failure", () => {
+  const db = connection.createConnection(":memory:");
+  const registerContextEngine = vi.fn();
+  const registerTool = vi.fn();
+  try {
+    db.exec("CREATE TABLE messages (x INTEGER)");
+    vi.spyOn(connection, "createConnection").mockReturnValue(db);
+    const close = vi.spyOn(db, "close");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(() => activate({ registerContextEngine, registerTool })).toThrow(/no such column: session_id/);
+    expect(registerContextEngine).not.toHaveBeenCalled();
+    expect(registerTool).not.toHaveBeenCalled();
+    expect(db.isOpen).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("[selective-claw] schema migration failed for "));
+  } finally {
+    vi.restoreAllMocks();
+    if (db.isOpen) db.close();
+  }
+});
+
 describe("registered expand_turn tool", () => {
   let db: DatabaseSync;
   let engine: SelectiveContextEngine;
