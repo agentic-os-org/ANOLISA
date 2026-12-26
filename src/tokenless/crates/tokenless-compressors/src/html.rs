@@ -53,7 +53,7 @@ const PARSE_PIECE_BYTES: usize = 4096;
 /// Elements whose content the tokenizer reads as raw text, so a tag inside
 /// them is not a tag. `noscript` is one because the parser runs with
 /// scripting enabled.
-const RAW_TEXT: [&str; 7] = [
+pub const RAW_TEXT: &[&str] = &[
     "script",
     "style",
     "textarea",
