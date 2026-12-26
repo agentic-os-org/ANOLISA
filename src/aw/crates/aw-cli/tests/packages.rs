@@ -8,6 +8,9 @@ mod management;
 mod metadata;
 #[path = "packages/output.rs"]
 mod output;
+#[cfg(target_os = "linux")]
+#[path = "packages/provider_capabilities.rs"]
+mod provider_capabilities;
 #[path = "packages/scope.rs"]
 mod scope;
 #[path = "packages/support.rs"]

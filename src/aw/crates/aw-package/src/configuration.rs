@@ -1,6 +1,7 @@
 //! Private configuration publication for selected Agents and explicit policy templates.
 
 use crate::{filesystem as paths, require, Result};
+pub mod capabilities;
 mod installed;
 mod template;
 mod templates;

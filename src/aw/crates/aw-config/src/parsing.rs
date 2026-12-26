@@ -216,3 +216,57 @@ pub(super) fn parse_ordered(
     }
     Ok(value)
 }
+
+// serde_json reports large integers as floats. Check their original spelling
+// in the validated JSON, keeping quoted text out of the numeric tokens.
+fn integers_in_range(input: &str) -> bool {
+    let (mut quoted, mut escaped) = (false, false);
+    let mut tokens = input.split(|c: char| {
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = c == '\\' && !escaped;
+        !quoted && (c.is_ascii_whitespace() || "{}[],:".contains(c))
+    });
+    tokens.all(scalar::integer_in_range)
+}
+
+pub(super) fn checked_json(bytes: &[u8]) -> Result<Value, Error> {
+    let invalid = || Error::Document {
+        reason: "invalid JSON document",
+        line: None,
+        column: None,
+    };
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(invalid());
+    }
+    let input = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut json = serde_json::Deserializer::from_str(input);
+    let mut budget = Budget::default();
+    let value = Checked {
+        order: None,
+        budget: &mut budget,
+        depth: 0,
+        key: false,
+    }
+    .deserialize(&mut json)
+    .map_err(|_| invalid())?;
+    json.end().map_err(|_| invalid())?;
+    if serde_json::to_vec(&value)?.len() > MAX_DOCUMENT_BYTES
+        || (budget.has_float && !integers_in_range(input))
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+#[test]
+fn equivalent_json_strings_decode_identically() {
+    for c in "\x7f\u{80}\u{85}\u{2028}\u{2029}\u{feff}".chars() {
+        let literal = format!(r#""{c}\ud83d\ude00""#);
+        let escaped = format!(r#""\u{:04x}😀""#, c as u32);
+        for input in [literal, escaped] {
+            assert_eq!(checked_json(input.as_bytes()).unwrap(), format!("{c}😀"));
+        }
+    }
+}

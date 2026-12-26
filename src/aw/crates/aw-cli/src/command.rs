@@ -55,7 +55,7 @@ enum Command {
     Install(Install),
     /// Remove selected packages or an entire installation, preserving unknown files
     Uninstall(package::Uninstall),
-    /// List recorded software installations without checking or changing their files
+    /// List recorded installations or read public Provider capability declarations
     List(inventory::List),
     /// Check installed software files without repairing or starting anything
     Doctor(inventory::Query),

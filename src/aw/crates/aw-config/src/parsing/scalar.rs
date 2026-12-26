@@ -65,17 +65,17 @@ impl Visitor<'_> for Integer {
     }
 
     fn visit_str<E: de::Error>(self, token: &str) -> Result<(), E> {
-        let digits = token
-            .strip_prefix('+')
-            .or_else(|| token.strip_prefix('-'))
-            .unwrap_or(token);
-        if !digits.is_empty()
-            && digits.bytes().all(|byte| byte.is_ascii_digit())
-            && token.parse::<i128>().is_err()
-            && token.parse::<u128>().is_err()
-        {
+        if !integer_in_range(token) {
             return Err(E::custom("integer is outside the supported range"));
         }
         Ok(())
     }
+}
+
+pub(super) fn integer_in_range(token: &str) -> bool {
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || token.parse::<i128>().is_ok()
+        || token.parse::<u128>().is_ok()
 }

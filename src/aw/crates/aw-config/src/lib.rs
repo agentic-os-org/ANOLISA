@@ -19,7 +19,10 @@ mod policy_update;
 mod short;
 mod validation;
 
-pub use expand::{AdapterPolicy, Deployment, ExpandedPolicy, ShellTool, DEPLOYMENT_SCHEMA};
+pub use expand::{
+    parse_capability_manifest, AdapterPolicy, Deployment, ExpandedPolicy, ShellTool,
+    DEPLOYMENT_SCHEMA,
+};
 pub use short::{ShortPolicy, SHORT_SCHEMA};
 
 use serde_json::Value;

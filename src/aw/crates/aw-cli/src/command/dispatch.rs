@@ -68,8 +68,8 @@ pub(super) fn run(command: Command) -> Result<Exit> {
             Some(reason) => crate::output::unconfirmed(value.prefix.output, reason),
             None => super::management::uninstall(value),
         },
-        Command::List(value) => super::inventory::run("list", value.query),
-        Command::Doctor(value) => super::inventory::run("doctor", value),
+        Command::List(value) => super::inventory::list(value),
+        Command::Doctor(value) => super::inventory::doctor(value),
         Command::Recover(value) => super::management::recover(value),
         Command::Connect(value) => {
             let (command, args) = super::connection::connect(value);

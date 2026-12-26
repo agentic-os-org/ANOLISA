@@ -156,6 +156,26 @@ aw run --config /absolute/path/to/aw.yaml --agent qoder
 
 通过自有渠道发布可执行文件并在 `transport.argv` 填写安装后的绝对路径（不要求 AW 包安装记录），或可选打包为本地 `aw install --bundle` 扩展（见[包管理参考](../reference/packages.md)）。随 Provider 说明后端凭据、socket 与数据目录。
 
+### 用同一份短策略验证仓外 Provider
+
+参考 [stdio 一致性测试](../../../../../src/aw/crates/aw-cli/tests/short_policy/provider_conformance.rs)。
+示例使用 Python SDK、接入模拟 Pi 宿主的 AW Pi Adapter 和本地工具，无需模型或一方 Provider 后端。
+在 Linux 上安装 Rust、Python 3.11+ 和 Node.js 22+。进入仓库根目录，运行以下命令。
+
+```bash
+cargo test --manifest-path src/aw/Cargo.toml -p aw-cli --locked --test short_policy provider_conformance::
+```
+
+1. 按[清单 Schema](../../../../../src/aw/crates/aw-config/schemas/provider-capabilities-v1alpha1.schema.json)
+   编写 `share/aw/providers/NAME/capabilities.json`，将其放入本地扩展包。
+   安装后运行 `aw list --installed --capabilities --provider NAME --json`。
+   核对公开绑定，确认输出省略 `config` 和 `mode_config`。
+2. 为两个目标绑定同一个已安装 Provider 及其清单。在一份 `aw/v1alpha2` 策略中，
+   用 `enforce` 启用 `tool.before` 检查和 `tool.after` 结果替换。切换目标时保持策略和 Provider 不变。
+3. 在工具内部为各目标统计执行次数。确认放行时执行一次并返回改写后的结果，拒绝时执行零次。
+4. 对缺少 `withhold_result` 的入口运行 `aw config descriptor`，检查同一份策略。
+   确认准入检查在工具执行前拒绝该失败处理动作。
+
 ### 常见 Provider 接入模式
 
 | 场景模式 | 常用事件与效果 | 参考 |

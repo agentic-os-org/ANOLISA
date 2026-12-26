@@ -69,6 +69,9 @@ pub(crate) enum Outcome {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         projected_out_steps: Vec<projection::ProjectedOutStep>,
     },
+    InstalledCapabilityDeclarations {
+        providers: Vec<aw_package::capabilities::Provider>,
+    },
     PackagesListed {
         inventory: aw_package::database::Inventory,
     },
@@ -219,6 +222,27 @@ impl From<aw_package::Error> for Failure {
     }
 }
 
+impl Failure {
+    fn fixed(code: ErrorCode, message: &'static str) -> Self {
+        Self {
+            human: message.into(),
+            diagnostic: Diagnostic {
+                code,
+                message,
+                recovery_path: None,
+            },
+        }
+    }
+}
+
+pub(crate) fn capability_recovery(options: Options) -> crate::cli::Result<crate::cli::Exit> {
+    let failure = Failure::fixed(
+        ErrorCode::NeedsRecovery,
+        "Pause package writes and run aw recover with the same scope",
+    );
+    complete_result("list", options, Err(failure), None)
+}
+
 pub(crate) enum NotConfirmed {
     Required,
     Declined,
@@ -250,14 +274,7 @@ pub(crate) fn unconfirmed(
     complete_result(
         "uninstall",
         options,
-        Err(Failure {
-            human: message.into(),
-            diagnostic: Diagnostic {
-                code,
-                message,
-                recovery_path: None,
-            },
-        }),
+        Err(Failure::fixed(code, message)),
         None,
     )?;
     Ok(crate::cli::Exit::Code(exit))
@@ -282,7 +299,9 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
         Outcome::PackagePlanned { .. } | Outcome::PackageRecovered { .. } => {
             return plans::human(outcome, options)
         }
-        Outcome::PackagesListed { .. } | Outcome::PackageFilesChecked { .. } => {
+        Outcome::InstalledCapabilityDeclarations { .. }
+        | Outcome::PackagesListed { .. }
+        | Outcome::PackageFilesChecked { .. } => {
             return queries::human(outcome, options)
         }
         _ if options.quiet => return kept_paths(outcome, &mut std::io::stdout().lock()),
