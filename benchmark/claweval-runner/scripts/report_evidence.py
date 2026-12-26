@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import stat
 from pathlib import Path
 from typing import Any
@@ -288,6 +289,40 @@ def load_grading_result(
     if uncovered is not None:
         raise InvalidTrialEvidence(uncovered)
     return grading, trace_end
+
+
+def normalize_trace_end(trace_end: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Keep usable trace-end timing values and replace malformed ones with null.
+
+    Archived traces are external evidence.  In particular, JSON booleans are
+    integers in Python, and non-finite numbers can otherwise leak into reports
+    as ``true`` or ``Infinity``.  Preserve the event and all unrelated fields,
+    while making the two fields consumed by the report writers safe for JSON
+    output and summary calculations.
+    """
+    if not isinstance(trace_end, dict):
+        return None
+
+    normalized = dict(trace_end)
+    total_turns = normalized.get("total_turns")
+    if (
+        type(total_turns) is not int
+        or total_turns < 0
+    ):
+        normalized["total_turns"] = None
+
+    wall_time_s = normalized.get("wall_time_s")
+    wall_time_is_finite = False
+    if type(wall_time_s) in (int, float):
+        try:
+            wall_time_is_finite = math.isfinite(wall_time_s)
+        except (OverflowError, ValueError):
+            # JSON integers can exceed the range that Python can coerce to float.
+            wall_time_is_finite = False
+    if not wall_time_is_finite or wall_time_s < 0:
+        normalized["wall_time_s"] = None
+
+    return normalized
 
 
 def grading_error(grading: dict | None, task_id: str) -> str | None:
