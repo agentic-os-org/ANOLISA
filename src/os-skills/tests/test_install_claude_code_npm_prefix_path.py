@@ -26,7 +26,7 @@ TOOLS = (
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "bash required")
 class NpmPrefixPathTests(unittest.TestCase):
     def run_install(self, prefix, *, npm_creates=True, existing_cli=False,
-                    fallback_cli=False):
+                    fallback_cli=False, failed_query=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -56,10 +56,14 @@ class NpmPrefixPathTests(unittest.TestCase):
                 'chmod +x "$PREFIX_DIR/bin/claude"\n'
                 "exit 0"
             )
+        query = 'printf "%s\\n" "$PREFIX_DIR"'
+        if failed_query:
+            stub(home / "old/bin/claude", 'echo "stale:$*" >> "$HOME/calls"')
+            query = 'printf "%s\\n" "$HOME/old"; exit 7'
         stub(
             tools / "npm",
             'case "$*" in\n'
-            '  "config get prefix") printf "%s\\n" "$PREFIX_DIR";;\n'
+            '  "config get prefix") ' + query + ";;\n"
             '  "install -g @anthropic-ai/claude-code") ' + install_body + ";;\n"
             "  *) exit 91;;\n"
             "esac",
@@ -103,6 +107,26 @@ class NpmPrefixPathTests(unittest.TestCase):
         self.assertIn("managed:--version", calls)
         shell = self.new_shell(home)
         self.assertEqual(shell.stdout.strip(), str(home / ".local/bin/claude"), shell.stderr)
+
+    def test_failed_query_cannot_select_a_stale_cli(self) -> None:
+        result, _, home, bashrc, calls = self.run_install(
+            "$HOME/.local", failed_query=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("npm config get prefix", result.stdout + result.stderr)
+        self.assertEqual(calls, ["managed:--version"])
+        self.assertEqual(bashrc, 'export PATH="%s/.local/bin:$PATH"\n' % home)
+        shell = self.new_shell(home)
+        self.assertEqual(shell.returncode, 0, shell.stderr)
+        self.assertEqual(shell.stdout.strip(), str(home / ".local/bin/claude"))
+
+    def test_failed_query_without_fallback_leaves_bashrc_alone(self) -> None:
+        result, _, _, bashrc, calls = self.run_install(
+            "$HOME/.local", npm_creates=False, failed_query=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIsNone(bashrc)
+        self.assertEqual(calls, [])
 
     def test_absolute_prefix_persists_path(self):
         result, root, home, bashrc, calls = self.run_install("$ROOT/opt-node")

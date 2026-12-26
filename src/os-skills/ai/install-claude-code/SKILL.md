@@ -114,6 +114,7 @@ npm install -g @anthropic-ai/claude-code
 ```
 
 如果 npm 的 `prefix` 已配置为其他用户可写目录（例如 `~/.local`），安装脚本在 `claude` 尚未出现在 PATH 中时会把该前缀的 `bin` 目录写入 `~/.bashrc`，新开的 shell 可直接运行 `claude`。
+如果 `npm config get prefix` 失败，脚本会提示警告并继续尝试安装。失败命令输出的路径不会用于选择 `claude` 或写入 `~/.bashrc`。
 
 **Method C: nvm + npm (When No Node.js 18+ Available)**
 
