@@ -902,7 +902,7 @@ Important files:
 |---|---|
 | `run/preds.json` | Predictions file consumable by SWE-bench evaluation |
 | `run/results/*.json` | Per-instance run summaries, written for successes and failures |
-| `run/run_metadata.json` | Run timing, agent, worker, instance, and metadata mapping information |
+| `run/run_metadata.json` | Run timing, agent, worker, instance, and collector metadata mappings (see below) |
 | `run/input-manifests/*/input_manifest.json` | Per-instance input snapshot with dataset row, settings, prompt hash, resource records, and runner info |
 
 Manifest directories include a bounded readable prefix and the full SHA-256 of
@@ -921,6 +921,16 @@ directories are removed automatically.
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
 | `analyze-traces/trace_model_summary.csv` | Token budgets and case coverage grouped by model |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |
+
+`run/run_metadata.json` keeps all 13 `RUN_METADATA_CORE_KEYS` (`started_at_ns`,
+`ended_at_ns`, `started_at`, `ended_at`, `agent_name`, `agent_names`,
+`workers`, `instance_ids`, `instance_count`, `attempt_count`, `succeeded`,
+`failed`, `run_count`) authoritative. If a metadata collector emits a colliding
+top-level key, `swe-runner` ignores that collector mapping and logs a
+`RUN_METADATA_RESERVED_KEY_IGNORED` warning in `run/swe-runner.run.log`
+(`RUN_METADATA_RESERVED_KEY_IGNORED key=<name>`). Blank or non-string metadata
+mapping entries, blank or non-string top-level mapping keys, and empty mappings
+are omitted on both first-run writes and merges.
 
 ## Project Structure
 

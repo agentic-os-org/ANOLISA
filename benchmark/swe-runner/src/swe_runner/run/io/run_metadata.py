@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 RUN_METADATA_CORE_KEYS: frozenset[str] = frozenset(
     {
@@ -55,6 +58,7 @@ class RunMetadataSnapshot:
         """Convert the snapshot into the persisted run metadata shape."""
         started_at_ns = _payload_timestamp_ns(self.started_at_ns)
         ended_at_ns = _payload_timestamp_ns(self.ended_at_ns)
+        instance_ids = list(self.instance_ids)
         payload: dict[str, Any] = {
             "started_at_ns": started_at_ns,
             "ended_at_ns": ended_at_ns,
@@ -62,16 +66,22 @@ class RunMetadataSnapshot:
             "ended_at": ns_to_iso(ended_at_ns),
             "agent_name": self.agent_name,
             "workers": self.workers,
-            "instance_ids": self.instance_ids,
-            "instance_count": len(self.instance_ids),
-            "attempt_count": len(self.instance_ids),
+            "instance_ids": instance_ids,
+            "instance_count": len(instance_ids),
+            "attempt_count": len(instance_ids),
             "succeeded": self.succeeded,
-            "failed": len(self.instance_ids) - self.succeeded,
+            "failed": len(instance_ids) - self.succeeded,
             "run_count": 1,
         }
         for key, values in self.metadata_mappings.items():
-            if values:
-                payload[key] = values
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if key in RUN_METADATA_CORE_KEYS:
+                logger.warning("RUN_METADATA_RESERVED_KEY_IGNORED key=%s", key)
+                continue
+            sanitized_mapping = _sanitize_metadata_mapping(values)
+            if sanitized_mapping:
+                payload[key] = sanitized_mapping
         return payload
 
 
@@ -167,8 +177,20 @@ def _payload_timestamp_ns(value: object) -> int:
 
 
 def _sanitize_run_metadata_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalize timestamp fields in a standalone run metadata payload."""
-    sanitized = dict(payload)
+    """Normalize timestamps and metadata mappings in a standalone run metadata payload."""
+    sanitized: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key in RUN_METADATA_CORE_KEYS:
+            if key in {"instance_ids", "agent_names"} and isinstance(value, list):
+                sanitized[key] = list(value)
+            else:
+                sanitized[key] = value
+            continue
+        if not isinstance(key, str) or not key.strip():
+            continue
+        sanitized_mapping = _sanitize_metadata_mapping(value)
+        if sanitized_mapping:
+            sanitized[key] = sanitized_mapping
     started_at_ns = _payload_timestamp_ns(payload.get("started_at_ns"))
     ended_at_ns = _payload_timestamp_ns(payload.get("ended_at_ns"))
     sanitized["started_at_ns"] = started_at_ns
@@ -209,6 +231,18 @@ def _metadata_string_values(value: Any) -> list[str]:
     return []
 
 
+def _sanitize_metadata_mapping(value: Any) -> dict[str, str] | None:
+    """Return a clean copy of a ``{instance_id: value}`` mapping, or ``None`` if empty."""
+    if not isinstance(value, dict):
+        return None
+    sanitized = {
+        raw_key: raw_item
+        for raw_key, raw_item in value.items()
+        if isinstance(raw_key, str) and raw_key.strip() and isinstance(raw_item, str) and raw_item.strip()
+    }
+    return sanitized or None
+
+
 def _merge_metadata_mapping(
     old_value: Any,
     new_value: Any,
@@ -217,30 +251,31 @@ def _merge_metadata_mapping(
     """Carry forward only unattempted cases, then install this attempt's evidence."""
     merged: dict[str, str] = {}
 
-    if isinstance(old_value, dict):
-        for raw_key, raw_item in old_value.items():
-            if isinstance(raw_key, str) and raw_key not in replaced and isinstance(raw_item, str) and raw_item:
+    if (old_mapping := _sanitize_metadata_mapping(old_value)) is not None:
+        for raw_key, raw_item in old_mapping.items():
+            if raw_key not in replaced:
                 merged[raw_key] = raw_item
 
-    if isinstance(new_value, dict):
-        for raw_key, raw_item in new_value.items():
-            if isinstance(raw_key, str) and isinstance(raw_item, str) and raw_item:
-                merged[raw_key] = raw_item
+    if (new_mapping := _sanitize_metadata_mapping(new_value)) is not None:
+        merged.update(new_mapping)
 
     return merged or None
 
 
 def _is_metadata_mapping(value: Any) -> bool:
-    return isinstance(value, dict) and any(
-        isinstance(raw_key, str) and isinstance(raw_item, str) and bool(raw_item) for raw_key, raw_item in value.items()
-    )
+    return _sanitize_metadata_mapping(value) is not None
 
 
 def _run_metadata_mapping_keys(*payloads: dict[str, Any]) -> set[str]:
     keys: set[str] = set()
     for payload in payloads:
         for key, value in payload.items():
-            if key not in RUN_METADATA_CORE_KEYS and _is_metadata_mapping(value):
+            if (
+                isinstance(key, str)
+                and key.strip()
+                and key not in RUN_METADATA_CORE_KEYS
+                and _is_metadata_mapping(value)
+            ):
                 keys.add(key)
     return keys
 
