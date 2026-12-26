@@ -7,7 +7,7 @@ use agentsight_sqlite_lifecycle::{
 };
 use anyhow::{Context, Result};
 use chrono::{Datelike, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, DatabaseName, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -273,9 +273,16 @@ const REQUIRED_TOKEN_COLUMNS: [&str; 13] = [
 /// A same-named table with different columns (another tool's database, or a
 /// partially created table) reports as unavailable so readers return empty
 /// results instead of failing to prepare their fixed column list.
+///
+/// SQLite resolves unquoted identifiers ignoring ASCII case, so the readers'
+/// queries work for `TOKEN_RECORDS` or `Input_Tokens`; the probe compares
+/// names the same way. Columns come from the `PRAGMA` statement rather than
+/// the `pragma_table_info` table-valued function, which a user table of that
+/// name would shadow.
 fn token_table_available(conn: &Connection, table_name: &str) -> Result<bool> {
     let exists = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
+         WHERE type = 'table' AND name = ?1 COLLATE NOCASE)",
         [table_name],
         |row| row.get::<_, bool>(0),
     )?;
@@ -283,10 +290,11 @@ fn token_table_available(conn: &Connection, table_name: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    let mut statement = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
-    let columns: std::collections::HashSet<String> = statement
-        .query_map([table_name], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    let mut columns = std::collections::HashSet::new();
+    conn.pragma(Some(DatabaseName::Main), "table_info", table_name, |row| {
+        columns.insert(row.get::<_, String>("name")?.to_ascii_lowercase());
+        Ok(())
+    })?;
     Ok(REQUIRED_TOKEN_COLUMNS
         .iter()
         .all(|column| columns.contains(*column)))
@@ -581,6 +589,9 @@ impl TokenStore {
 
     /// Get record count
     pub fn count(&self) -> u64 {
+        if !self.table_available {
+            return 0;
+        }
         self.conn
             .query_row(
                 &format!("SELECT COUNT(*) FROM {}", self.table_name),
@@ -897,6 +908,112 @@ mod tests {
         assert!(store.by_time_range(0, 1_000_000).is_empty());
         assert!(store.all().is_empty());
         cleanup_db(&path);
+    }
+
+    /// Creates the reader's table with the given identifier spelling, leaving
+    /// out `omitted` columns, and stores one request with 10 + 5 tokens.
+    fn create_foreign_token_table(
+        path: &std::path::Path,
+        table: &str,
+        input_column: &str,
+        omitted: &[&str],
+    ) {
+        let columns = [
+            ("id", "INTEGER PRIMARY KEY"),
+            ("timestamp_ns", "INTEGER NOT NULL"),
+            ("pid", "INTEGER NOT NULL"),
+            ("comm", "TEXT NOT NULL"),
+            ("agent", "TEXT"),
+            ("model", "TEXT"),
+            ("provider", "TEXT NOT NULL"),
+            (input_column, "INTEGER NOT NULL"),
+            ("output_tokens", "INTEGER NOT NULL"),
+            ("cache_creation_tokens", "INTEGER"),
+            ("cache_read_tokens", "INTEGER"),
+            ("request_id", "TEXT"),
+            ("endpoint", "TEXT"),
+        ];
+        let kept: Vec<_> = columns
+            .iter()
+            .filter(|(name, _)| !omitted.contains(name))
+            .collect();
+        let definitions: Vec<_> = kept.iter().map(|(n, t)| format!("{n} {t}")).collect();
+        let values: Vec<_> = kept
+            .iter()
+            .map(|(name, _)| match *name {
+                "id" | "pid" => "1",
+                "timestamp_ns" => "100",
+                "comm" => "'fixture'",
+                "provider" => "'openai'",
+                "output_tokens" => "5",
+                n if n.eq_ignore_ascii_case("input_tokens") => "10",
+                _ => "NULL",
+            })
+            .collect();
+        let conn = Connection::open(path).unwrap();
+        conn.execute(
+            &format!("CREATE TABLE {table} ({})", definitions.join(", ")),
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            &format!("INSERT INTO {table} VALUES ({})", values.join(", ")),
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn read_only_store_matches_identifiers_ignoring_ascii_case() {
+        for (label, table, input_column) in [
+            ("case_lower", "token_records", "input_tokens"),
+            ("case_table", "TOKEN_RECORDS", "input_tokens"),
+            ("case_column", "token_records", "Input_Tokens"),
+        ] {
+            let path = unique_db_path(label);
+            create_foreign_token_table(&path, table, input_column, &[]);
+
+            let store = TokenStore::open_read_only_existing(&path, "token_records").unwrap();
+            let records = store.by_time_range(0, 1_000);
+
+            assert_eq!(records.len(), 1, "{table}.{input_column}");
+            assert_eq!(records[0].input_tokens + records[0].output_tokens, 15);
+            assert_eq!(store.all().len(), 1);
+            assert_eq!(store.count(), 1);
+            cleanup_db(&path);
+        }
+    }
+
+    #[test]
+    fn read_only_store_ignores_a_table_named_pragma_table_info() {
+        let path = unique_db_path("pragma_shadow");
+        create_foreign_token_table(&path, "token_records", "input_tokens", &[]);
+        Connection::open(&path)
+            .unwrap()
+            .execute("CREATE TABLE pragma_table_info (name TEXT)", [])
+            .unwrap();
+
+        let store = TokenStore::open_read_only_existing(&path, "token_records").unwrap();
+
+        assert_eq!(store.by_time_range(0, 1_000).len(), 1);
+        assert_eq!(store.count(), 1);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn read_only_store_reports_no_rows_for_a_missing_or_partial_table() {
+        let partial = unique_db_path("partial_table");
+        create_foreign_token_table(&partial, "TOKEN_RECORDS", "input_tokens", &["endpoint"]);
+        let missing = unique_db_path("missing_table");
+        create_foreign_token_table(&missing, "other_records", "input_tokens", &[]);
+
+        for path in [&partial, &missing] {
+            let store = TokenStore::open_read_only_existing(path, "token_records").unwrap();
+            assert!(store.by_time_range(0, 1_000).is_empty());
+            assert!(store.all().is_empty());
+            assert_eq!(store.count(), 0);
+            cleanup_db(path);
+        }
     }
 
     #[test]

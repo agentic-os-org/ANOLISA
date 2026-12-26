@@ -365,6 +365,77 @@ fn token_text_on_empty_db_runs_cleanly() {
     );
 }
 
+#[test]
+fn token_db_reads_tables_regardless_of_identifier_case() {
+    // SQLite resolves `token_records` and `input_tokens` ignoring ASCII case,
+    // so a table written with other spelling holds the same usage data. The
+    // probe must not report zero for it, nor fail to open when a user table
+    // shadows the `pragma_table_info` function name.
+    for (tag, table, input_column, extra) in [
+        ("upper_table", "TOKEN_RECORDS", "input_tokens", ""),
+        ("mixed_column", "token_records", "Input_Tokens", ""),
+        (
+            "pragma_shadow",
+            "token_records",
+            "input_tokens",
+            "CREATE TABLE pragma_table_info (name TEXT);",
+        ),
+    ] {
+        let db = tmp(&format!("token_{tag}.db"));
+        let _ = std::fs::remove_file(&db);
+        {
+            let conn = rusqlite::Connection::open(&db).expect("create token fixture");
+            conn.execute_batch(&format!(
+                "CREATE TABLE {table} (
+                    id INTEGER PRIMARY KEY, timestamp_ns INTEGER NOT NULL,
+                    pid INTEGER NOT NULL, comm TEXT NOT NULL, agent TEXT,
+                    model TEXT, provider TEXT NOT NULL,
+                    {input_column} INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+                    cache_creation_tokens INTEGER, cache_read_tokens INTEGER,
+                    request_id TEXT, endpoint TEXT);
+                 {extra}"
+            ))
+            .expect("create token table");
+            conn.execute(
+                &format!(
+                    "INSERT INTO {table} VALUES
+                     (1, ?1, 1, 'fixture', 'demo', 'sample', 'openai', 10, 5, 0, 0, NULL, NULL)"
+                ),
+                [now_ns() - 5_000_000_000],
+            )
+            .expect("insert token row");
+        }
+        let before = std::fs::read(&db).expect("read fixture");
+
+        let out = agentsight()
+            .args([
+                "token",
+                "--db",
+                db.to_str().unwrap(),
+                "--hours",
+                "1",
+                "--json",
+            ])
+            .output()
+            .expect("run agentsight");
+        let after = std::fs::read(&db).expect("read fixture");
+        let _ = std::fs::remove_file(&db);
+
+        assert!(
+            out.status.success(),
+            "{tag} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(v["request_count"], 1, "{tag}: {v}");
+        assert_eq!(v["total_tokens"], 15, "{tag}: {v}");
+        assert_eq!(
+            before, after,
+            "{tag}: the read-only query changed the database"
+        );
+    }
+}
+
 // ── query subcommands: --db ─────────────────────────────────────────────────
 //
 // `audit`, `interruption`, `metrics`, and `summary` read fixed default
