@@ -561,11 +561,31 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
             "node /usr/lib/node_modules/@openclaw/gateway/dist/cli.js --port 18789",
             "/usr/bin/env NODE_ENV=production node /usr/local/bin/openclaw gateway",
             "/usr/bin/env -S 'node /usr/local/bin/openclaw gateway'",
+            "node --disable-warning DEP0005 /usr/local/bin/openclaw gateway",
+            "node --experimental-default-type module /usr/local/bin/openclaw gateway",
+            "node --inspect-port 9229 /usr/local/bin/openclaw gateway",
+            "node --watch-path /tmp /usr/local/bin/openclaw gateway",
+            "/usr/bin/env --split-string='node /usr/lib/node_modules/openclaw/dist/index.js gateway'",
+            "/usr/bin/env -Snode /usr/lib/node_modules/openclaw/dist/index.js gateway",
             "openclaw gateway --label it's",
         ]
         for command in openclaw_commands:
             with self.subTest(command=command):
                 self.assertTrue(self.module.is_openclaw_listener_command(command))
+
+    def test_node_modes_and_values_that_look_like_openclaw_are_not_listeners(self) -> None:
+        non_openclaw_commands = [
+            "node --run /usr/local/bin/openclaw",
+            "node --test /usr/local/bin/openclaw",
+            "node --build-snapshot /usr/local/bin/openclaw",
+            "node --build-snapshot-config /tmp/cfg /usr/local/bin/openclaw",
+            "node --experimental-sea-config /tmp/cfg /usr/local/bin/openclaw",
+            "node --watch-path /usr/local/bin/openclaw /tmp/server.js",
+            "node --allow-fs-read /usr/local/bin/openclaw /tmp/server.js",
+        ]
+        for command in non_openclaw_commands:
+            with self.subTest(command=command):
+                self.assertFalse(self.module.is_openclaw_listener_command(command))
 
 
 if __name__ == "__main__":
