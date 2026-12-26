@@ -70,6 +70,7 @@ pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) ->
         }
     }
 
+    let worktree = svc.git.as_ref().and_then(|git| git.lock_worktree());
     let result = if overwrite {
         // New files retain the destination parent's default ACL/group policy.
         // Only an existing file needs the staged replacement guarantee.
@@ -88,12 +89,13 @@ pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) ->
     let bytes = match result {
         Ok(n) => n,
         Err(e) => {
+            drop(worktree);
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
             return Err(e);
         }
     };
 
-    svc.audit_log(AuditEntry::new(TOOL).path(rel).bytes(bytes));
+    svc.audit_with_worktree(worktree, AuditEntry::new(TOOL).path(rel).bytes(bytes));
 
     Ok(bytes)
 }

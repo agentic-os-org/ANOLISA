@@ -284,6 +284,16 @@ impl MemoryService {
     /// This ensures session data is persisted even if the process is killed
     /// (SIGKILL) before the normal shutdown consolidation.
     pub(crate) fn audit_log(&self, entry: crate::audit::AuditEntry) {
+        self.audit_with_worktree(None, entry);
+    }
+
+    /// Release the worktree as soon as the Git hook finishes. Consolidation
+    /// may scan the entire session and does not need to block other writers.
+    pub(crate) fn audit_with_worktree(
+        &self,
+        worktree: Option<std::sync::MutexGuard<'_, ()>>,
+        entry: crate::audit::AuditEntry,
+    ) {
         let _ = self.audit.log(entry.clone());
         if let Some(s) = &self.session {
             let _ = s.append_log(entry.clone());
@@ -291,6 +301,7 @@ impl MemoryService {
         if let Some(g) = &self.git {
             g.auto_commit_for(&entry);
         }
+        drop(worktree);
 
         trigger_incremental_consolidation(
             &self.audit_counter,

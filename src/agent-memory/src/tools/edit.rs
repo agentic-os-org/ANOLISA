@@ -51,6 +51,7 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
         return Err(err);
     }
 
+    let worktree = svc.git.as_ref().and_then(|git| git.lock_worktree());
     // Size-check before slurping the file into RAM. mem_write/mem_append
     // are capped, but a file on disk can still exceed max_read_bytes if
     // populated by an external tool or by raising the write cap mid-flight.
@@ -65,6 +66,7 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
                 meta.len(),
                 cap
             ));
+            drop(worktree);
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
         }
@@ -73,12 +75,14 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     let body = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel_path) {
         Ok(b) => b,
         Err(e) => {
+            drop(worktree);
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
             return Err(e);
         }
     };
     let Some(first) = body.find(old_str) else {
         let err = MemoryError::InvalidArgument(format!("old_str not found in '{rel}'"));
+        drop(worktree);
         svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
         return Err(err);
     };
@@ -91,6 +95,7 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
         let err = MemoryError::InvalidArgument(format!(
             "old_str matches multiple occurrences in '{rel}' — provide more context to disambiguate"
         ));
+        drop(worktree);
         svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
         return Err(err);
     }
@@ -102,6 +107,7 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
             updated.len(),
             write_cap
         ));
+        drop(worktree);
         svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
         return Err(err);
     }
@@ -113,12 +119,13 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     ) {
         Ok(n) => n,
         Err(e) => {
+            drop(worktree);
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
             return Err(e);
         }
     };
 
-    svc.audit_log(AuditEntry::new(TOOL).path(rel).bytes(bytes));
+    svc.audit_with_worktree(worktree, AuditEntry::new(TOOL).path(rel).bytes(bytes));
 
     Ok(())
 }

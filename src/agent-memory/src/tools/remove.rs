@@ -37,9 +37,11 @@ pub fn remove(svc: &MemoryService, path: &str, recursive: bool) -> Result<()> {
         return Err(e);
     }
 
+    let worktree = svc.git.as_ref().and_then(|git| git.lock_worktree());
     let meta = match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
         Ok(m) => m,
         Err(e) => {
+            drop(worktree);
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
             return Err(e);
         }
@@ -50,6 +52,7 @@ pub fn remove(svc: &MemoryService, path: &str, recursive: bool) -> Result<()> {
             let err = MemoryError::InvalidArgument(format!(
                 "'{rel}' is a directory; pass recursive=true to remove"
             ));
+            drop(worktree);
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
         }
@@ -61,6 +64,6 @@ pub fn remove(svc: &MemoryService, path: &str, recursive: bool) -> Result<()> {
         safe_fs::remove_file_safe(svc.mount.root_fd.as_fd(), rel_path)?;
     }
 
-    svc.audit_log(AuditEntry::new(TOOL).path(rel));
+    svc.audit_with_worktree(worktree, AuditEntry::new(TOOL).path(rel));
     Ok(())
 }
