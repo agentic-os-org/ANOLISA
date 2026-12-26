@@ -251,6 +251,43 @@ class TestBuildKernelScript(unittest.TestCase):
             self.assertIn("srpm build complete", srpm_section)
             self.assertNotIn("SRPM build log not found", srpm_section)
 
+    def test_upstream_build_clears_caller_make_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            for manager in ("yum", "dnf", "apt-get"):
+                _write_exe(fake_bin / manager, "#!/bin/sh\nexit 0\n")
+            make_env_log = root / "make-env.log"
+            _write_exe(
+                fake_bin / "make",
+                "#!/bin/sh\n"
+                f'env | grep -E "^(MAKEFLAGS|GNUMAKEFLAGS|MFLAGS|MAKEFILES|MAKEOVERRIDES|MAKELEVEL|MAKE)=" >> "{make_env_log}" || true\n'
+                "exit 0\n",
+            )
+            work = root / "upstream-kernel"
+            source = work / "linux-6.12.9"
+            source.mkdir(parents=True)
+            (source / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+            (work / "linux-6.12.9.tar.xz").write_bytes(b"tarball")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env.update(
+                {
+                    "MAKEFLAGS": "-n", "GNUMAKEFLAGS": "-t", "MFLAGS": "-q",
+                    "MAKEFILES": "/nonexistent.mk", "MAKEOVERRIDES": "CC=false",
+                    "MAKELEVEL": "3", "MAKE": "/nonexistent/make",
+                }
+            )
+            proc = subprocess.run(
+                ["bash", str(patched), "upstream", "6.12.9", "4", "defconfig"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Upstream build completed", proc.stdout)
+            self.assertEqual(make_env_log.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
