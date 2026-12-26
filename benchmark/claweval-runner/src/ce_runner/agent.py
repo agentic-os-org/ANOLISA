@@ -476,7 +476,68 @@ def _read_err_tail(err_log: str, n: int = 200) -> str:
     return " ".join(text.split())[-n:]
 
 
-def _terminate_process_group(proc: subprocess.Popen) -> None:
+_SIGKILL: int | None = getattr(signal, "SIGKILL", None)
+
+
+def _capture_process_group(proc: subprocess.Popen) -> int | None:
+    """Capture *proc*'s process group ID while it is still unreaped."""
+    getpgid = getattr(os, "getpgid", None)
+    pid = getattr(proc, "pid", None)
+    if getpgid is None or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        pgid = getpgid(pid)
+    except (ProcessLookupError, OSError):
+        return None
+    return pgid if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0 else None
+
+
+def _is_proc_running(proc: subprocess.Popen) -> bool:
+    """Return True when *proc* exposes ``poll()`` and has not been reaped."""
+    poll = getattr(proc, "poll", None)
+    return callable(poll) and poll() is None
+
+
+def _signal_process_group(
+    proc: subprocess.Popen,
+    sig: int | None,
+    *,
+    pgid: int | None = None,
+) -> None:
+    """Best-effort signal of a CLI process group (or *proc* when non-POSIX).
+
+    Using a pre-captured *pgid* avoids calling ``os.getpgid(proc.pid)`` after
+    ``proc`` has been reaped, when ``proc.pid`` either no longer exists
+    (leaking grandchildren) or may have been recycled to an unrelated process.
+    """
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None and sig is not None:
+        target_pgid = pgid
+        if target_pgid is None and _is_proc_running(proc):
+            target_pgid = _capture_process_group(proc)
+        if target_pgid is not None and target_pgid > 0:
+            try:
+                killpg(target_pgid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except OSError:
+                pass
+    if _is_proc_running(proc):
+        action = getattr(
+            proc, "terminate" if sig == signal.SIGTERM else "kill", None
+        )
+        if callable(action):
+            try:
+                action()
+            except (ProcessLookupError, OSError):
+                pass
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen,
+    pgid: int | None = None,
+) -> None:
     """Best-effort SIGKILL of the CLI process group to reap orphan grandchildren.
 
     The CLI is launched with ``start_new_session=True`` so it becomes a process
@@ -484,10 +545,46 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
     spawned do not survive as orphans.  ProcessLookupError/OSError are ignored
     because the group may already be gone.
     """
+    _signal_process_group(proc, _SIGKILL, pgid=pgid)
+
+
+def _wait_agent_cli(
+    proc: subprocess.Popen,
+    proc_timeout: int,
+    timeout_label: str,
+) -> bool:
+    """Wait for a CLI subprocess and always reap its process group.
+
+    Captures the process group ID before ``communicate()`` reaps *proc* so
+    ``finally`` can still ``SIGKILL`` surviving background grandchildren without
+    querying ``os.getpgid()`` on a reaped (or recycled) PID, and reaps *proc*
+    on interruption (such as ``KeyboardInterrupt``) to avoid zombies.
+    """
+    pgid: int | None = None
+    timed_out = False
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (ProcessLookupError, OSError):
-        pass
+        pgid = _capture_process_group(proc)
+        proc.communicate(timeout=proc_timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        log(f"  [WARNING] {timeout_label} timed out after {proc_timeout}s")
+        _signal_process_group(proc, signal.SIGTERM, pgid=pgid)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _signal_process_group(proc, _SIGKILL, pgid=pgid)
+            proc.wait()
+    finally:
+        # Reap any background grandchildren the CLI may have left behind.
+        _signal_process_group(proc, _SIGKILL, pgid=pgid)
+        if _is_proc_running(proc):
+            wait = getattr(proc, "wait", None)
+            if callable(wait):
+                try:
+                    wait()
+                except OSError:
+                    pass
+    return timed_out
 
 
 # The tested npm release predates --message-file. Supply only a path to
@@ -631,29 +728,12 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
 
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
-    timed_out = False
     with _agent_cli(
         session_id, message, timeout, agent_id, result_path, err_log
     ) as proc:
         if proc is None:
             return ""
-        try:
-            proc.communicate(timeout=proc_timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            log(f"  [WARNING] Agent process timed out after {proc_timeout}s")
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                _terminate_process_group(proc)
-                proc.wait()
-        finally:
-            # Reap any background grandchildren the CLI may have left behind.
-            _terminate_process_group(proc)
+        timed_out = _wait_agent_cli(proc, proc_timeout, "Agent process")
 
     rc = proc.returncode
     if timed_out:
@@ -933,29 +1013,12 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     # return a different ID, so take the snapshot before each continuation.
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
-    timed_out = False
     with _agent_cli(
         target_id, message, timeout, agent_id, result_path, err_log
     ) as proc:
         if proc is None:
             return ""
-        try:
-            proc.communicate(timeout=proc_timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            log(f"  [WARNING] Agent continue process timed out after {proc_timeout}s")
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                _terminate_process_group(proc)
-                proc.wait()
-        finally:
-            # Reap any background grandchildren the CLI may have left behind.
-            _terminate_process_group(proc)
+        timed_out = _wait_agent_cli(proc, proc_timeout, "Agent continue process")
 
     rc = proc.returncode
     if timed_out:
