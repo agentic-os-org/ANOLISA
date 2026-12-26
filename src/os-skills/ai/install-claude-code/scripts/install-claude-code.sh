@@ -95,6 +95,9 @@ parse_args() {
 # --- Helpers ---
 command_exists() { command -v "$1" &>/dev/null; }
 
+# A searchable directory passes -x, but cannot launch the CLI.
+is_cli_file() { [[ -f "$1" && -x "$1" ]]; }
+
 validate_home_dir() {
   if [ -z "${HOME:-}" ]; then
     printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
@@ -349,13 +352,13 @@ try_native_install() {
   fi
 
   if curl -fsSL https://claude.ai/install.sh | bash; then
-    ensure_path "$HOME/.local/bin"
-    if command_exists claude; then
-      ok "Claude Code installed via native installer."
+    if is_cli_file "$HOME/.local/bin/claude"; then
+      ensure_path "$HOME/.local/bin"
+      ok "Claude Code installed via native installer (at ~/.local/bin/claude)."
       return 0
     fi
-    if [[ -x "$HOME/.local/bin/claude" ]]; then
-      ok "Claude Code installed via native installer (at ~/.local/bin/claude)."
+    if command_exists claude; then
+      ok "Claude Code installed via native installer."
       return 0
     fi
   fi
@@ -402,10 +405,10 @@ try_npm_install() {
     if [[ "$use_custom_prefix" == true ]]; then
       env -u npm_config_prefix -u NPM_CONFIG_PREFIX npm config set prefix "$custom_prefix" || warn "Failed to persist npm prefix $custom_prefix."
       ensure_path "$custom_prefix/bin"
-    elif [[ "$npm_prefix" == "$custom_prefix" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+    elif [[ "$npm_prefix" == "$custom_prefix" ]] && is_cli_file "$npm_prefix/bin/claude" && ! command_exists claude; then
       # A rerun in a non-interactive shell may not have sourced .bashrc.
       export PATH="$npm_prefix/bin:$PATH"
-    elif [[ -n "$npm_prefix" && "$npm_prefix" != "/" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+    elif [[ -n "$npm_prefix" && "$npm_prefix" != "/" ]] && is_cli_file "$npm_prefix/bin/claude" && ! command_exists claude; then
       # A user-configured prefix such as ~/.local is not on PATH yet: persist
       # it so new shells can run the claude binary just installed there.
       ensure_path "$npm_prefix/bin"
@@ -1190,7 +1193,7 @@ main() {
   info "Verifying installation..."
   local claude_path
   claude_path=$(command -v claude || true)
-  if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+  if [[ -z "$claude_path" ]] && is_cli_file "$HOME/.local/bin/claude"; then
     ensure_path "$HOME/.local/bin"
     claude_path="$HOME/.local/bin/claude"
   fi

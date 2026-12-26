@@ -15,7 +15,7 @@ INSTALLER = (
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "bash required")
 class ClaudeCodeVerificationTests(unittest.TestCase):
-    def install(self, name, status):
+    def install(self, name, status, *, native_ok=False):
         with tempfile.TemporaryDirectory(prefix="claude-verify-") as tmp:
             root = Path(tmp)
             home = root / "test home"
@@ -32,8 +32,8 @@ class ClaudeCodeVerificationTests(unittest.TestCase):
 
             for tool in ("git", "tar", "gzip", "rpm"):
                 stub(bindir / tool, "exit 0\n")
-            # Deliberately fail without fetching anything; npm is the next route.
-            stub(bindir / "curl", "exit 1\n")
+            # The download can succeed without leaving a usable launcher.
+            stub(bindir / "curl", "exit 0\n" if native_ok else "exit 1\n")
             stub(bindir / "node", '[[ "$*" == "--version" ]] || exit 91\necho v22.0.0\n')
             stub(
                 bindir / "npm",
@@ -44,12 +44,18 @@ class ClaudeCodeVerificationTests(unittest.TestCase):
             )
             marker = home / "version-called"
             executable = bindir / "claude" if name == "path" else home / ".local/bin/claude"
-            stub(
-                executable,
-                '[[ "$*" == "--version" ]] || exit 93\n'
-                ': > "$HOME/version-called"\n'
-                f'exit {status}\n',
-            )
+            if name == "directory":
+                executable.mkdir(parents=True)
+            else:
+                if name == "symlink":
+                    executable.parent.mkdir(parents=True)
+                    executable.symlink_to(home / "launcher")
+                stub(
+                    executable.resolve(),
+                    '[[ "$*" == "--version" ]] || exit 93\n'
+                    ': > "$HOME/version-called"\n'
+                    f'exit {status}\n',
+                )
             result = subprocess.run(
                 [str(bindir / "bash"), str(INSTALLER), "--skip-tokenless"],
                 env={"HOME": str(home), "PATH": str(bindir), "LC_ALL": "C"},
@@ -58,7 +64,26 @@ class ClaudeCodeVerificationTests(unittest.TestCase):
                 text=True,
                 timeout=10,
             )
+            if name == "directory":
+                self.assertFalse((home / ".bashrc").exists(), result.stdout)
             return result, marker.is_file()
+
+    def test_directory_does_not_claim_native_success_or_count_as_a_cli(self) -> None:
+        for native_ok in (True, False):
+            with self.subTest(native_ok=native_ok):
+                result, invoked = self.install("directory", 0, native_ok=native_ok)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(invoked)
+                self.assertIn("Attempting npm global install", result.stdout)
+                self.assertIn("claude binary not found", result.stdout)
+                self.assertNotIn("claude found at:", result.stdout)
+                self.assertNotIn("Version check failed", result.stdout)
+
+    def test_native_symlink_to_executable_still_works(self) -> None:
+        result, invoked = self.install("symlink", 0, native_ok=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(invoked, result.stdout)
+        self.assertNotIn("Attempting npm global install", result.stdout)
 
     def test_verification_uses_known_absolute_fallback(self):
         result, invoked = self.install("fallback", 0)
