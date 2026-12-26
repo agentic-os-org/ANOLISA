@@ -535,6 +535,22 @@ separated by `T`, `t` or a space. Fractional seconds and a zone (`Z`, `z`
 or `±HH:MM`) are optional. A missing timestamp, a compact date or an invalid
 offset such as `+00:60` leaves the shard pending.
 
+The solve-rate analyzer must be able to read each selected evaluation as a
+JSON object, including when using `--allow-legacy`. `resolved_ids` is required.
+An empty array means zero resolutions. Each verdict list must contain unique,
+nonempty task IDs from the selection when available. A resolved task cannot
+also appear in `unresolved_ids`, `empty_patch_ids` or `error_ids` in the same
+report. A report with any resolved tasks must include `submitted_instances`.
+A submission on another host or repeat cannot cover those tasks. Reports
+with no resolutions can omit this count. The completion count remains
+optional. Supplied counts must be nonnegative integers and cover the tasks
+explicitly listed in
+`resolved_ids` and `unresolved_ids`. Completions cannot exceed submissions
+in the same report. These checks run before pooling across hosts.
+If a report cannot be read or a verdict field is malformed, repeated or
+contradictory, the analyzer names the file and leaves the previous
+solve-rate report untouched.
+
 ## Inputs this repository does not contain
 
 The disclosure audit checks the selected instance list against both the prompt
