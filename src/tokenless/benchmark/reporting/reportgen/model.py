@@ -136,6 +136,12 @@ def combine(rows):
             grouped[key] = deepcopy(row)
         else:
             existing = grouped[key]
+            # A source summary is one observation. Mixing fields could invent a result.
+            if (
+                row.evidence_kind == "aggregate"
+                and existing.source_aggregate != row.source_aggregate
+            ):
+                raise ReportError(f"{row.layer.upper()} {row.side} 同一类别的源汇总数据不一致")
             if existing.facts is None:
                 existing.facts = row.facts
             elif row.facts is not None and existing.facts != row.facts:
