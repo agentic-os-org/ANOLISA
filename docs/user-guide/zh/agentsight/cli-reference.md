@@ -2,8 +2,8 @@
 
 [English](../../en/agentsight/cli-reference.md)
 
-本页所有参数均取自 Linux 上的 `agentsight 0.13.0 --help`。示例输出保留真实排版，但其中的 ID 全是占位
-值、数字全是整数，均非真实采集结果。
+除非另有说明，本页介绍 Linux 上的用法。帮助文本摘自 Linux 上的 `agentsight 0.13.0 --help`。
+示例输出保留真实排版，其中的 ID 均为占位值、数字均为整数，均非真实采集结果。
 
 ## 通用约定
 
@@ -14,7 +14,7 @@
 | 数据位置 | 固定为 `/var/log/sysak/.agentsight`。`serve`、`dashboard`、`skill-metrics`、`audit`、`metrics`、`summary`、`interruption`、`token`、`cache` 支持用 `--db` 指定其他数据库文件。 |
 | 机器可读输出 | `discover`、`token`、`cache`、`metrics`、`audit`、`summary`、`interruption *`、`skill-metrics *` 都支持 `--json`。 |
 | 输出语言 | `summary`、`metrics`、`cache`、`interruption` 输出英文；`discover`、`token` 无论 locale 都输出中文。需要稳定文本时请用 `--json`。 |
-| 平台 | macOS 上只有 `trace`（轨迹采集）和 `serve`。 |
+| 平台 | [macOS](deployment.md#macos) 上只有 `trace` 和 `serve`。两者都支持 `--config`，没有默认配置文件。`serve --db` 仅 Linux 可用。 |
 | 示例 ID | 示例里的会话、对话、调用、中断 ID 都是占位值，请替换成你自己输出里的实际 ID。 |
 
 ```

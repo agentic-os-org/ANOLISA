@@ -2,17 +2,21 @@
 
 [中文版](../../zh/agentsight/configuration.md)
 
-AgentSight reads one JSON file: `/etc/agentsight/config.json` (override with `--config`).
-It controls which processes are traced, which features run, and how much memory the pipeline may
-use. The reference copy shipped with the source is `src/agentsight/agentsight.json`.
+On Linux, AgentSight reads `/etc/agentsight/config.json` by default. Use `--config` to select
+another file. The file controls which processes are traced, which features run, and how much
+memory the pipeline may use.
+
+On [macOS](deployment.md#macos), `trace` and `serve` load a configuration file only when you
+pass `--config`. Both commands use `storage.base_path` to locate `trajectories.db`. The `trace`
+command also uses `storage.trajectories` to set the retention period and database size limit.
 
 ## Two rules to know before you edit
 
-1. **Your file replaces the built-in defaults; it does not extend them.** If your `cmdline.allow`
-   list omits a rule, that Agent is no longer discovered. Always start from the shipped file and
-   add to it.
-2. **Reload instead of restart.** After editing, run `sudo systemctl reload agentsight.service`.
-   The supervisor restarts both workers so they re-read the file; tracing resumes within seconds.
+1. **On both platforms, the rules in your file replace the built-in rules.** Start with a copy
+   of `src/agentsight/agentsight.json`. On Linux, omitting a rule from `cmdline.allow` stops
+   AgentSight from discovering the corresponding Agent.
+2. **Reload the Linux service after editing.** Run `sudo systemctl reload agentsight.service`.
+   The supervisor restarts both workers to read the file again. Tracing resumes within seconds.
 
 ## File layout
 
@@ -252,7 +256,7 @@ the shipped file if those sections are customized. Linux tracing requires root
 or the documented BPF capabilities. Protocol support covers the encoded HTTP/SSE
 chat endpoint; it does not imply support for every Qoder product or transport.
 
-To add your own Agent, append a rule and reload:
+On Linux, append a rule for your Agent and reload the service.
 
 ```json
 { "rule": ["*python*", "*my_agent*"], "agent_name": "MyAgent" }
@@ -373,6 +377,8 @@ An invalid interval, including `0`, causes startup to fail when metrics export
 is enabled.
 
 ## Verify a change
+
+The commands in this section check the Linux service.
 
 ```bash
 sudo systemctl reload agentsight.service
