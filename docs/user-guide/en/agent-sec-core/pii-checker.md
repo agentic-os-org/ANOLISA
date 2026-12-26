@@ -280,6 +280,12 @@ findings are preserved, while their overlapping spans are merged and replaced on
 spans overlap, the complete merged range is fully redacted so a shorter match cannot leave a
 sensitive suffix visible.
 
+For `api_key`, `bearer_token`, `jwt`, `aliyun_access_key_id`, `aliyun_access_key_secret`,
+and `generic_secret_field`, the default mask in `evidence_redacted` and `redacted_text`
+is `[REDACTED]` for values up to 16 Unicode characters. Longer values keep the first and
+last four characters separated by `...[REDACTED]...`. Rules that require full masking
+still replace the entire value, regardless of length.
+
 `--raw-evidence` is intended only for local troubleshooting. Raw evidence is never written to
 Security Events. Host integrations consume the same verdict and finding schema; whether a host
 only observes a finding or blocks an operation depends on that host's configured PII policy.

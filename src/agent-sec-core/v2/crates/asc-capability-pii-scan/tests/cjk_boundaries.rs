@@ -51,7 +51,7 @@ fn structured_tokens_keep_exact_spans_and_redaction_next_to_cjk_prose() {
                 "bearer_token",
                 "Bearer ",
                 "Abcdefghijklmnop",
-                "Abcd...[REDACTED]...mnop",
+                "[REDACTED]",
                 Verdict::Deny,
             ),
         ] {
