@@ -52,6 +52,9 @@ const RESERVED: &[&str] = &[
     "test",
 ];
 const EMAIL_SENTENCE_DELIMITERS: &str = "\"')]}>,;:!?，。；：！？、）］｝】〕》〉」』”’";
+const URL_AUTHORITY_TERMINATORS: &[char] = &[
+    '/', '?', '#', '"', '\'', '<', '>', '`', '\\', '{', '}', '|', '^', ',', ';', ')',
+];
 
 // Frozen WORD_RANGES intersected with Unicode 16 Han/Hiragana/Katakana/Hangul
 // Script_Extensions from the locked regex-syntax 0.8.11 tables. Keep other
@@ -280,6 +283,7 @@ impl BuiltinDetector {
                 "_BEARER_RE",
                 "_SECRET_FIELD_RE",
                 "_API_KEY_RE",
+                "_URL_SCHEME_RE",
                 "aliyun_assignment",
                 "_JWT_RE",
                 "_CREDIT_CARD_RE",
@@ -305,7 +309,7 @@ impl BuiltinDetector {
 pub(crate) struct Matches<'a> {
     detector: &'a BuiltinDetector,
     text: Text<'a>,
-    cursors: [Cursor<'a>; 10],
+    cursors: [Cursor<'a>; 11],
     deadline: Option<Instant>,
     failed: bool,
 }
@@ -398,6 +402,7 @@ impl<'a> Cursor<'a> {
             .ok_or(ScanError::InvalidBuiltin)?;
         let result = match self.id {
             "_API_KEY_RE" => api_key(text, pattern, &mut self.position, deadline),
+            "_URL_SCHEME_RE" => next_url_userinfo(text, pattern, &mut self.position, deadline),
             "_CREDIT_CARD_RE" => next_card(text, pattern, self, deadline),
             "_EMAIL_RE" => {
                 let remote = detector
@@ -795,6 +800,140 @@ fn jwt_boundaries(input: &str, matched: Match<'_>) -> bool {
         && !input.as_bytes().get(matched.end()).is_some_and(token_byte)
 }
 
+fn url_scheme_boundary(input: &str, start: usize) -> bool {
+    !start
+        .checked_sub(1)
+        .and_then(|index| input.as_bytes().get(index))
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn valid_url_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        return close >= 1
+            && rest[..close]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+    }
+    let trimmed = host.trim_end_matches(']');
+    !trimmed.is_empty() && !trimmed.starts_with(':')
+}
+
+fn parse_url_userinfo(
+    input: &str,
+    authority_start: usize,
+    deadline: Option<Instant>,
+) -> Result<(Option<Range<usize>>, usize), ScanError> {
+    let mut authority_end = authority_start;
+    for (offset, ch) in input[authority_start..].char_indices() {
+        if offset % 4096 == 0 {
+            check_deadline(deadline)?;
+        }
+        if space(ch) || URL_AUTHORITY_TERMINATORS.contains(&ch) {
+            break;
+        }
+        authority_end = authority_start + offset + ch.len_utf8();
+    }
+    let authority = &input[authority_start..authority_end];
+    let Some(at_rel) = authority.rfind('@') else {
+        return Ok((None, authority_end));
+    };
+    if at_rel == 0 {
+        return Ok((None, authority_end));
+    }
+    let userinfo = &authority[..at_rel];
+    let host = &authority[at_rel + 1..];
+    if userinfo.contains(['[', ']']) || !valid_url_host(host) {
+        return Ok((None, authority_end));
+    }
+    let Some(colon_rel) = userinfo.find(':') else {
+        return Ok((None, authority_end));
+    };
+    if colon_rel == 0 || colon_rel + 1 >= userinfo.len() {
+        return Ok((None, authority_end));
+    }
+    let password_start = authority_start + colon_rel + 1;
+    let password_end = authority_start + at_rel;
+    Ok((Some(password_start..password_end), authority_end))
+}
+
+fn next_url_userinfo<'a>(
+    text: &Text<'a>,
+    pattern: &Regex,
+    cursor: &mut usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Candidate<'a>>, ScanError> {
+    while let Some(scheme) = pattern
+        .find_from_pos(text.input, *cursor)
+        .map_err(|_| ScanError::Matching)?
+    {
+        check_deadline(deadline)?;
+        if !url_scheme_boundary(text.input, scheme.start()) {
+            *cursor = scheme.end();
+            continue;
+        }
+        let (password, authority_end) = parse_url_userinfo(text.input, scheme.end(), deadline)?;
+        if let Some(span) = password {
+            *cursor = authority_end;
+            return Ok(Some(candidate(
+                text,
+                span,
+                "api_key",
+                0.86,
+                BTreeMap::from([("pattern".into(), json!("url_userinfo"))]),
+            )));
+        }
+        *cursor = scheme.end().max(authority_end.saturating_sub(6));
+    }
+    Ok(None)
+}
+
+fn is_url_userinfo_email(
+    input: &str,
+    email_at_byte: usize,
+    deadline: Option<Instant>,
+) -> Result<bool, ScanError> {
+    let mut authority_start = email_at_byte;
+    let mut steps = 0_usize;
+    for (index, ch) in input[..email_at_byte].char_indices().rev() {
+        steps += 1;
+        if steps.is_multiple_of(4096) {
+            check_deadline(deadline)?;
+        }
+        if space(ch) || URL_AUTHORITY_TERMINATORS.contains(&ch) {
+            break;
+        }
+        authority_start = index;
+    }
+    let prefix_bytes = &input.as_bytes()[..authority_start];
+    let scheme_start = if prefix_bytes
+        .get(authority_start.saturating_sub(7)..)
+        .is_some_and(|tail| tail.len() == 7 && tail.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(authority_start - 7)
+    } else if prefix_bytes
+        .get(authority_start.saturating_sub(8)..)
+        .is_some_and(|tail| tail.len() == 8 && tail.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(authority_start - 8)
+    } else {
+        None
+    };
+    let Some(start) = scheme_start else {
+        return Ok(false);
+    };
+    if !url_scheme_boundary(input, start) {
+        return Ok(false);
+    }
+    let (password, _) = parse_url_userinfo(input, authority_start, deadline)?;
+    Ok(password.is_some_and(|span| span.end == email_at_byte))
+}
+
 fn secret<'a>(
     text: &Text<'a>,
     captures: &Captures<'_>,
@@ -926,6 +1065,11 @@ fn next_email<'a>(
             continue;
         }
         cursor.position = whole.end();
+        if let Some(at_rel) = whole.as_str().find('@')
+            && is_url_userinfo_email(text.input, whole.start() + at_rel, deadline)?
+        {
+            continue;
+        }
         let span = text.span(whole.start(), whole.end());
         for offset in cursor.command_scanned_to..span.start {
             if offset % 4096 == 0 {

@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.3`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.4`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -86,12 +86,14 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.3` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.4` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
 it is not the detector's semantics version. Scanner 2.2.3 treats
-`Cookie`, `Set-Cookie` and `set_cookie` fields as secret fields.
+`Cookie`, `Set-Cookie` and `set_cookie` fields as secret fields. Scanner 2.2.4 detects passwords
+in HTTP(S) URL `user:password@host` userinfo as `api_key` findings in both V1 and V2, preserving
+the surrounding scheme, username, host, port, and path during redaction.
 
 Version 2.0.0 retains the 11 supported types, confidence scoring, Unicode spans and redaction,
 with these intentional changes from V1:

@@ -690,3 +690,117 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+@pytest.mark.parametrize(
+    ("text", "password", "expected_redacted"),
+    [
+        (
+            "https://admin:s3cr3tpassw0rd@db.internal.example/prod",
+            "s3cr3tpassw0rd",
+            "https://admin:s3cr...[REDACTED]...w0rd@db.internal.example/prod",
+        ),
+        (
+            "https://admin:s3cr3tpassw0rd@db.company.cn:5432/prod?ssl=true",
+            "s3cr3tpassw0rd",
+            "https://admin:s3cr...[REDACTED]...w0rd@db.company.cn:5432/prod?ssl=true",
+        ),
+        (
+            "http://user:shortpw@10.0.0.1:8080/app",
+            "shortpw",
+            "http://user:[REDACTED]@10.0.0.1:8080/app",
+        ),
+        (
+            "HTTPS://deploy:SuperSecret99@registry.example.com/v2/",
+            "SuperSecret99",
+            "HTTPS://deploy:Supe...[REDACTED]...et99@registry.example.com/v2/",
+        ),
+        (
+            "https://svc:part1:part2:part3@api.internal:8443/v1",
+            "part1:part2:part3",
+            "https://svc:part...[REDACTED]...art3@api.internal:8443/v1",
+        ),
+        (
+            "https://admin:p%40ss%3Aw0rd123@db.example.org/status",
+            "p%40ss%3Aw0rd123",
+            "https://admin:p%40...[REDACTED]...d123@db.example.org/status",
+        ),
+        (
+            "https://admin:s3cr3tpassw0rd@[2001:db8::1]:8443/prod",
+            "s3cr3tpassw0rd",
+            "https://admin:s3cr...[REDACTED]...w0rd@[2001:db8::1]:8443/prod",
+        ),
+        (
+            '访问 "https://admin:s3cr3tpassw0rd@db.company.cn/prod" 失败',
+            "s3cr3tpassw0rd",
+            '访问 "https://admin:s3cr...[REDACTED]...w0rd@db.company.cn/prod" 失败',
+        ),
+    ],
+)
+def test_url_userinfo_credentials_are_detected_and_password_redacted(
+    text: str, password: str, expected_redacted: str
+) -> None:
+    result = _scan(text, source="tool_output", raw_evidence=True, redact_output=True)
+    assert result["verdict"] == "deny"
+    assert len(result["findings"]) == 1
+    finding = result["findings"][0]
+    assert finding["type"] == "api_key"
+    assert finding["category"] == "credential"
+    assert finding["severity"] == "deny"
+    assert finding["raw_evidence"] == password
+    start = text.index(password)
+    assert finding["span"] == {"start": start, "end": start + len(password)}
+    assert finding["metadata"]["pattern"] == "url_userinfo"
+    assert result["redacted_text"] == expected_redacted
+
+
+def test_url_userinfo_keeps_email_username_without_spurious_password_email() -> None:
+    text = "https://alice@company.cn:s3cr3tpassw0rd@db.company.cn/prod"
+    default_result = _scan(text, raw_evidence=True, redact_output=True)
+    assert default_result["verdict"] == "deny"
+    assert [(f["type"], f["raw_evidence"]) for f in default_result["findings"]] == [
+        ("api_key", "s3cr3tpassw0rd"),
+    ]
+    assert (
+        default_result["redacted_text"]
+        == "https://alice@company.cn:s3cr...[REDACTED]...w0rd@db.company.cn/prod"
+    )
+    low_conf = _scan(
+        text, include_low_confidence=True, raw_evidence=True, redact_output=True
+    )
+    assert [(f["type"], f["raw_evidence"]) for f in low_conf["findings"]] == [
+        ("email", "alice@company.cn"),
+        ("api_key", "s3cr3tpassw0rd"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://db.internal.example:8443/prod",
+        "https://admin@db.internal.example/prod",
+        "https://admin@db.internal.example:8443/prod",
+        "https://example.com:8080/packages/@scope/pkg",
+        "https://example.com:8080?reply=alice@company.cn",
+        "https://example.com:8080#user@section",
+        "https://example.com:8080,alice@company.cn",
+        "https://:password@example.com/prod",
+        "https://admin:@example.com/prod",
+        "https://admin:password@/prod",
+        "https://admin:password@",
+        "https://admin:password@:8080/prod",
+        "https://admin:password@[]:8080/prod",
+        "https://admin:password@[2001:db8::1/prod",
+        "https://admin[1]:password@example.com/prod",
+        "mailto:user:pass@company.cn",
+        "ssh://deploy@securecorp.cn/home/deploy",
+        "nothttps://admin:s3cr3tpassw0rd@db.internal.example/prod",
+        "my_http://admin:s3cr3tpassw0rd@db.internal.example/prod",
+        "foo-https://admin:s3cr3tpassw0rd@db.internal.example/prod",
+    ],
+)
+def test_urls_without_valid_http_userinfo_password_do_not_emit_api_key(
+    text: str,
+) -> None:
+    result = _scan(text, include_low_confidence=True)
+    assert "api_key" not in _types(result)
