@@ -603,7 +603,7 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
     assert not (output / "analyze-traces").exists()
 
 
-@pytest.mark.parametrize("name", ["run[small]", "case[/bold]", "run:rocket:1"])
+@pytest.mark.parametrize("name", ["run[small]", "case[/bold]", "run:rocket:1", "long path with spaces"])
 def test_analyze_traces_prints_literal_planned_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -620,11 +620,12 @@ def test_analyze_traces_prints_literal_planned_paths(
     assert not Path(name).exists()
     planned = json.loads(preview.output)["planned_report_paths"]
 
-    result = runner.invoke(app, args)
+    with patch("swe_runner.cli.console", Console(width=24)):
+        result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
     for path in planned.values():
         assert Path(path).exists()
-        assert path in result.output.replace("\n", "")
+        assert path in result.output
 
 
 def test_analyze_traces_dry_run_emits_plain_json_when_color_is_forced() -> None:
@@ -829,12 +830,12 @@ def test_analyze_traces_rejects_duplicate_metadata_before_collection(
     if dry_run:
         args.append("--dry-run")
 
-    result = runner.invoke(app, args)
+    with patch("swe_runner.cli.console", Console(width=24)):
+        result = runner.invoke(app, args)
 
     assert result.exit_code == 1
-    message = result.output.replace("\n", "")
-    assert str(metadata) in message
-    assert f"duplicate run metadata field {field!r}" in message
+    assert str(metadata) in result.output
+    assert f"duplicate run metadata field {field!r}" in result.output
     assert list(summary.parent.iterdir()) == [summary]
     assert summary.read_bytes() == b"previous report\n"
 

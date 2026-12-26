@@ -273,7 +273,7 @@ def analyze_traces(
             dry_run=dry_run,
         )
     except (CommandUsageError, ExtractionError, OSError) as e:
-        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
@@ -282,10 +282,10 @@ def analyze_traces(
 
     if result.recorded_trace_count is not None:
         console.print(f"[green]Recorded traces:[/green] {result.recorded_trace_count}")
-    console.print("[green]Per-trace CSV dir:[/green]", Text(str(result.detail_dir)))
-    console.print("[green]Per-case summary CSV:[/green]", Text(str(result.summary_csv)))
-    console.print("[green]Trace metrics CSV:[/green]", Text(str(result.trace_metrics_csv)))
-    console.print("[green]Per-model summary CSV:[/green]", Text(str(result.model_summary_csv)))
+    console.print("[green]Per-trace CSV dir:[/green]", Text(str(result.detail_dir)), soft_wrap=True)
+    console.print("[green]Per-case summary CSV:[/green]", Text(str(result.summary_csv)), soft_wrap=True)
+    console.print("[green]Trace metrics CSV:[/green]", Text(str(result.trace_metrics_csv)), soft_wrap=True)
+    console.print("[green]Per-model summary CSV:[/green]", Text(str(result.model_summary_csv)), soft_wrap=True)
 
 
 def _write_token_report(output: Path, report: dict[str, Any]) -> None:
