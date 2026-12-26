@@ -1,5 +1,8 @@
-// Copyright 2026 Alibaba Cloud
-// Licensed under the Apache License, Version 2.0.
+/**
+ * @license
+ * Copyright 2026 Alibaba Cloud
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /** Verify the final npm tarball, not only the staging directory. */
 
 import { execFileSync } from 'node:child_process';
@@ -22,7 +25,7 @@ export function verifyPackedFiles(tarball, requiredFiles, label = tarball, execu
     if (error.code === 'ENOENT') {
       throw new Error(`cannot inspect ${label}: tar is not installed`);
     }
-    throw error;
+    throw new Error(`cannot inspect ${label}: ${error.message}`);
   }
   const entries = new Map();
   for (const line of listing.split('\n')) {

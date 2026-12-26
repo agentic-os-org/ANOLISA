@@ -1,5 +1,8 @@
-// Copyright 2026 Alibaba Cloud
-// Licensed under the Apache License, Version 2.0.
+/**
+ * @license
+ * Copyright 2026 Alibaba Cloud
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -63,6 +66,21 @@ test('rejects a packed executable without its execute bit', (t) => {
 test('accepts a packed executable with its execute bit', (t) => {
   const tarball = pack(fixture(t), ['bin/tokenless'], ['bin/tokenless']);
   verifyPackedFiles(tarball, ['bin/tokenless'], 'platform package', ['bin/tokenless']);
+});
+
+test('accepts non-executable entries when the host cannot enforce POSIX modes', (t) => {
+  const tarball = pack(fixture(t), ['bin/tokenless']);
+  verifyPackedFiles(tarball, ['bin/tokenless'], 'Windows-host package', []);
+});
+
+test('includes the package label when tar cannot read the archive', (t) => {
+  const root = fixture(t);
+  const tarball = join(root, 'broken.tgz');
+  writeFileSync(tarball, 'not a gzip archive');
+  assert.throws(
+    () => verifyPackedFiles(tarball, ['bin/tokenless'], 'broken package'),
+    /cannot inspect broken package:/,
+  );
 });
 
 test('finds the only tarball and ignores other package files', (t) => {

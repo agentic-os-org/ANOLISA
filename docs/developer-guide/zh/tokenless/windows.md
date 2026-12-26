@@ -59,9 +59,9 @@ Windows ARM64。
 ## 在 Windows 上构建和测试
 
 在原生 PowerShell 中构建，需安装 Git、Rust 的 `x86_64-pc-windows-msvc` 工具链、
-Visual Studio C++ Build Tools（含 Windows SDK）。打包需要 Node.js/npm 和 Python 3.10+，
-千问办公 Adapter 同样使用 Python。不需要 Git Bash、WSL 或 `make`，不支持 Windows ARM64。
-Linux CI 构建入口见下文。
+Visual Studio C++ Build Tools（含 Windows SDK）。打包需要 Node.js/npm、Python 3.10+
+和用于检查最终归档的 `tar`；千问办公 Adapter 同样使用 Python。不需要 Git Bash、WSL
+或 `make`，不支持 Windows ARM64。Linux CI 构建入口见下文。
 
 ```powershell
 cd src/tokenless
@@ -73,7 +73,8 @@ npm install -g $packages.FullName
 
 构建脚本拉取并修补固定版本的 RTK，将其链接进 `tokenless.exe`，并把该可执行文件写入
 `target/npm-prebuilt/win32-x64`。添加 `-Debug` 可构建开发版本。生成的 npm 包为本地
-制品，此本地命令不会发布 Windows 软件包。
+制品，此本地命令不会发布 Windows 软件包。Windows 主机无法设置 POSIX 执行位，
+因此打包器会警告并跳过可执行位检查；应在 POSIX 主机上校验并发布这些归档。
 
 统一发布时，将 Windows 构建主机的完整 `target/npm-prebuilt/win32-x64` 目录复制到
 Linux 打包主机 `src/tokenless` 下的同一位置。两台主机使用相同源码版本，备齐另外

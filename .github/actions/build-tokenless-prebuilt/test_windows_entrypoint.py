@@ -56,9 +56,17 @@ class WindowsEntrypointTests(unittest.TestCase):
         npm = self.tools / "npm"
         npm.write_text(
             "#!/bin/bash\nset -eu\n"
+            'stage=$(mktemp -d)\n'
+            'trap \'rm -rf "$stage"\' EXIT\n'
+            'mkdir -p "$stage/package"\n'
+            'cp -a bin "$stage/package/"\n'
             'if [[ "$PWD" == */tokenless-win32-x64 ]]; then\n'
-            '  touch anolisa-tokenless-win32-x64-1.2.3.tgz\n'
-            'else touch anolisa-tokenless-1.2.3.tgz; fi\n'
+            '  archive=anolisa-tokenless-win32-x64-1.2.3.tgz\n'
+            'else\n'
+            '  cp -a scripts "$stage/package/"\n'
+            '  archive=anolisa-tokenless-1.2.3.tgz\n'
+            'fi\n'
+            'tar -czf "$archive" -C "$stage" package\n'
         )
         for path in (docker, python, make, npm):
             path.chmod(0o755)
@@ -102,8 +110,7 @@ class WindowsEntrypointTests(unittest.TestCase):
         current = self.source / "packaging/npm"
         current.mkdir(parents=True)
         production = REPOSITORY / "src/tokenless/packaging/npm"
-        for name in ("package-npm.js", "package.json"):
-            shutil.copyfile(production / name, current / name)
+        shutil.copytree(production, current, dirs_exist_ok=True)
         (self.source / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
         for relative in (
             "npm/scripts/postinstall.js",

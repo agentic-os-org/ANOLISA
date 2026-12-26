@@ -107,6 +107,15 @@ function packedBinaryName(bin, target) {
   return bin + (target.binary_os === 'windows' ? '.exe' : '');
 }
 
+function executableFilesForHost(files, label) {
+  if (process.platform !== 'win32') return files;
+  console.warn(
+    `  ⚠️ ${label}: Windows hosts cannot set POSIX execute bits; ` +
+      'verify the tarballs on a POSIX host before publishing.',
+  );
+  return [];
+}
+
 // npm registry every generated manifest and publish command is pinned to.
 // The nested dist/* package roots do NOT inherit npm/.npmrc, so without an
 // explicit publishConfig a maintainer's user-level registry would win.
@@ -415,7 +424,12 @@ function packagePlatform(target, binaryPaths) {
   // Create tarball
   execSync(`npm pack`, { stdio: 'pipe', cwd: pkgDir });
   const requiredBinaries = BINARIES.map((bin) => `bin/${packedBinaryName(bin, target)}`);
-  verifyPackedFiles(findTarball(pkgDir), requiredBinaries, pkgName, requiredBinaries);
+  verifyPackedFiles(
+    findTarball(pkgDir),
+    requiredBinaries,
+    pkgName,
+    executableFilesForHost(requiredBinaries, pkgName),
+  );
   console.log(`  ✅ ${pkgName}@${version} packaged`);
 
   return pkgDir;
@@ -655,7 +669,7 @@ process.exit(1);
     findTarball(rootPkgDir),
     [...requiredBinaries, 'scripts/postinstall.js'],
     'anolisa-tokenless',
-    requiredBinaries,
+    executableFilesForHost(requiredBinaries, 'anolisa-tokenless'),
   );
   console.log(`  ✅ anolisa-tokenless@${version} packaged`);
 
