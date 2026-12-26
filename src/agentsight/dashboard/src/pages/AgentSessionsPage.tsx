@@ -111,7 +111,11 @@ export const AgentSessionsPage: React.FC = () => {
         ebpf.status === 'fulfilled' ? ebpf.value : [],
         logs.status === 'fulfilled' ? logs.value : [],
       ));
-      setError(ebpf.status === 'rejected' ? ebpf.reason?.message || t('as.fetchError') : null);
+      const errors = [
+        ebpf.status === 'rejected' ? ebpf.reason?.message || t('as.fetchError') : null,
+        logs.status === 'rejected' ? t('as.fetchLogError') : null,
+      ];
+      setError(errors.filter(Boolean).join(' ') || null);
     } catch (e: any) {
       if (requestId === loadRequestIdRef.current) {
         setError(e.message || t('as.fetchError'));
