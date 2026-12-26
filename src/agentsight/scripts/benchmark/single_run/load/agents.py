@@ -274,7 +274,10 @@ def summarize(args: argparse.Namespace, window: dict[str, float]) -> dict[str, A
             try:
                 with path.open(encoding="utf-8", errors="replace") as log:
                     for line in log:
+                        # A worker can stop before its final line separator.
                         output.write(line)
+                        if not line.endswith("\n"):
+                            output.write("\n")
                         try:
                             item = json.loads(line)
                             if not isinstance(item, dict):
