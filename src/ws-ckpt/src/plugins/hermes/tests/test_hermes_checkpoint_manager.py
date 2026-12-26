@@ -223,6 +223,13 @@ class TestMapErrorToMessage:
         )
         assert msg == "Command timed out."
 
+    @pytest.mark.parametrize("stderr", ["", "   ", "\n\t"])
+    def test_blank_diagnostic_returns_non_empty_fallback(self, stderr: str):
+        assert map_error_to_message(stderr) == "ws-ckpt command failed."
+        assert map_error_to_message(stderr, {"id": "s1"}) == (
+            'ws-ckpt command failed. (context: {"id": "s1"})'
+        )
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -356,6 +363,16 @@ class TestCheckpointManager:
             assert not result.success and "0.8.0" in result.message
             run.assert_called_once_with(["--version"])
 
+    def test_version_probe_silent_failure_reports_exit_code(self) -> None:
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(
+            mgr, "_run", return_value=CommandOutput(2, "", "")
+        ) as run:
+            result = mgr.create_checkpoint("test")
+        assert not result.success
+        assert result.message == "ws-ckpt --version exited with code 2"
+        run.assert_called_once_with(["--version"])
+
     def test_checkpoint_json_outcomes(self) -> None:
         def response(exit_code: int, **fields: object) -> CommandOutput:
             payload = json.dumps({"schema": "ws-ckpt.checkpoint.v1", **fields})
@@ -485,3 +502,24 @@ class TestResolveWorkspacePathControlChars:
     def test_rejects_control_characters(self, bad_ws):
         with pytest.raises(ValueError, match="control"):
             resolve_workspace_path(bad_ws)
+
+
+class TestResolveWorkspacePathSilentFailure:
+    def test_status_failure_without_output_reports_exit_code(self):
+        mgr = MagicMock()
+        mgr._run.return_value = CommandOutput(1, "", "")
+        with patch("hermes.checkpoint_manager.get_manager", return_value=mgr):
+            with pytest.raises(ValueError, match="ws-ckpt status exited with code 1"):
+                resolve_workspace_path("ws-abc123")
+        mgr._run.assert_called_once_with(
+            ["status", "--workspace", "ws-abc123", "--format", "json"]
+        )
+
+    def test_status_failure_prefers_stderr_over_stdout(self):
+        mgr = MagicMock()
+        mgr._run.return_value = CommandOutput(
+            1, "partial stdout", "Error [WorkspaceNotFound]: gone"
+        )
+        with patch("hermes.checkpoint_manager.get_manager", return_value=mgr):
+            with pytest.raises(ValueError, match="Error \\[WorkspaceNotFound\\]: gone"):
+                resolve_workspace_path("ws-abc123")

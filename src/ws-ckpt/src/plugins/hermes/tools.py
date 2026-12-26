@@ -105,13 +105,23 @@ def _run_ws_ckpt_cmd(cmd: list) -> Tuple[bool, str]:
             timeout=DEFAULT_TIMEOUT_S,
             env={**os.environ, "WS_CKPT_AGENT_NAME": "hermes"},
         )
-        return result.returncode == 0, result.stdout.strip() or result.stderr.strip()
     except subprocess.TimeoutExpired:
         return False, f"Command timed out ({DEFAULT_TIMEOUT_S}s)"
     except FileNotFoundError:
         return False, "ws-ckpt not found. Is it installed and in PATH?"
     except Exception as e:
         return False, str(e)
+    stdout = result.stdout.strip()
+    stderr = result.stderr.strip()
+    if result.returncode == 0:
+        return True, stdout or stderr
+    if stderr:
+        return False, stderr
+    if stdout:
+        return False, stdout
+    if result.returncode < 0:
+        return False, f"ws-ckpt terminated by signal {-result.returncode}"
+    return False, f"ws-ckpt exited with code {result.returncode}"
 
 
 # Schema version the plugin understands. ws-ckpt --format json carries this
