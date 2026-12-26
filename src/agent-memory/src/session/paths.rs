@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use super::service::SessionLogService;
+use super::service::{SCRATCH_DIR, SessionLogService};
 use crate::error::{MemoryError, Result};
 
 /// Resolve a path inside `<session>/scratch/`. Same defense-in-depth rules as
@@ -39,17 +39,15 @@ pub fn resolve_in_scratch(session: &SessionLogService, raw: &str) -> Result<Path
         }
     }
 
-    let joined = session.scratch_root().join(p);
+    let rel_from_session = Path::new(SCRATCH_DIR).join(p);
+    crate::safe_fs::assert_no_symlink_traversal(session.root_fd(), &rel_from_session).map_err(
+        |e| match e {
+            MemoryError::PathOutsideMount(_) => MemoryError::PathOutsideMount(raw.into()),
+            other => other,
+        },
+    )?;
 
-    if joined.exists() {
-        let canon = joined.canonicalize()?;
-        let scratch_canon = session.scratch_root().canonicalize()?;
-        if !canon.starts_with(&scratch_canon) {
-            return Err(MemoryError::PathOutsideMount(raw.into()));
-        }
-    }
-
-    Ok(joined)
+    Ok(session.scratch_root().join(p))
 }
 
 #[cfg(test)]
@@ -95,5 +93,45 @@ mod tests {
         let (_t, s) = setup();
         let p = resolve_in_scratch(&s, "draft/note.md").unwrap();
         assert!(p.starts_with(s.scratch_root()));
+    }
+
+    #[test]
+    fn rejects_symlinked_scratch_to_outside() {
+        let (_t, s) = setup();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "OUTSIDE_TOKEN").unwrap();
+        std::fs::remove_dir(s.scratch_root()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.scratch_root()).unwrap();
+
+        assert!(matches!(
+            resolve_in_scratch(&s, "secret.txt"),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_symlinked_scratch_to_session_root() {
+        let (_t, s) = setup();
+        std::fs::remove_dir(s.scratch_root()).unwrap();
+        std::os::unix::fs::symlink(s.display_root(), s.scratch_root()).unwrap();
+
+        assert!(matches!(
+            resolve_in_scratch(&s, "meta.toml"),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_symlink_inside_scratch() {
+        let (_t, s) = setup();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "OUTSIDE_TOKEN").unwrap();
+        std::os::unix::fs::symlink(&secret, s.scratch_root().join("leak.txt")).unwrap();
+
+        assert!(matches!(
+            resolve_in_scratch(&s, "leak.txt"),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
     }
 }

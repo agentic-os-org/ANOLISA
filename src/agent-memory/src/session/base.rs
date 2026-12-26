@@ -19,7 +19,7 @@
 //! which is why `SessionBase` owns it and why `SessionLogService` keeps the
 //! `SessionBase` alive next to the paths derived from it.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
@@ -183,6 +183,12 @@ impl SessionBase {
             )));
         }
         Ok(())
+    }
+}
+
+impl AsFd for SessionBase {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
 
