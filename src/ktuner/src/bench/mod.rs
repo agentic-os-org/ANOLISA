@@ -279,6 +279,13 @@ fn bench_io_latency() -> Result<BenchResult> {
         .open(path)
         .with_context(|| format!("create benchmark scratch file {path}"))?;
 
+    // Unlink before the first write.  If RLIMIT_FSIZE raises SIGXFSZ while a
+    // write is in progress, the process may not unwind far enough to run the
+    // cleanup guard.  Keeping the descriptor open preserves the benchmark
+    // file, while removing its directory entry makes it impossible to leave a
+    // partial scratch file behind.
+    std::fs::remove_file(path).with_context(|| format!("unlink benchmark scratch file {path}"))?;
+
     let data = [0u8; 4096];
 
     let _cleanup = RemoveOnDrop(path);
@@ -320,6 +327,10 @@ fn bench_io_throughput() -> Result<BenchResult> {
         .create_new(true)
         .open(path)
         .with_context(|| format!("create benchmark scratch file {path}"))?;
+
+    // See `bench_io_latency`: unlink the directory entry before any
+    // potentially size-limited write, while retaining the open descriptor.
+    std::fs::remove_file(path).with_context(|| format!("unlink benchmark scratch file {path}"))?;
 
     let _cleanup = RemoveOnDrop(path);
 
@@ -513,5 +524,24 @@ mod tests {
         assert!(latency.contains(&std::process::id().to_string()));
         assert_eq!(latency, bench_io_path(&dir, "ktuner_io_bench"));
         assert!(std::path::Path::new(&latency).parent() == Some(std::path::Path::new(&dir)));
+    }
+
+    #[test]
+    fn scratch_file_can_be_unlinked_before_the_open_handle_is_dropped() {
+        let path =
+            std::env::temp_dir().join(format!("ktuner-bench-unlinked-{}.tmp", std::process::id()));
+        let path = path.to_str().expect("utf-8 temp path");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .expect("create scratch file");
+        std::fs::remove_file(path).expect("unlink scratch file");
+        assert!(!std::path::Path::new(path).exists());
+
+        use std::io::Write;
+        let mut file = file;
+        file.write_all(b"partial data")
+            .expect("write through handle");
     }
 }
