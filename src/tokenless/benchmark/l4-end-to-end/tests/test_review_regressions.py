@@ -2543,3 +2543,55 @@ def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
     assert doc["instances_failing_most_often"] == [
         {"instance_id": "timeout", "failed_cells": 1}
     ]
+
+
+@pytest.mark.parametrize("consumer", ["analysis", "reproducibility"])
+@pytest.mark.parametrize(
+    ("markers", "verdict", "error"),
+    [
+        pytest.param(
+            ("2", "1"), "all arms produced evidence-backed results", "does not match",
+            id="foreign-repeat",
+        ),
+        pytest.param((), "all arms produced evidence-backed results", "no verdict", id="no-marker"),
+        pytest.param((), "arms whose evidence did not hold: b", "no verdict", id="no-marker-partial"),
+        pytest.param(("2",), "all arms produced evidence-backed results", None, id="matching-repeat"),
+        pytest.param(("02",), "all arms produced evidence-backed results", None, id="zero-padded-repeat"),
+    ],
+)
+def test_sweep_verdict_requires_matching_repeat(
+    tmp_path: Path, consumer: str, markers: tuple[str, ...], verdict: str, error: str | None,
+):
+    repeat = tmp_path / "host1" / "out" / "repeat-2"
+    base = repeat / "arm-a"
+    (base / "run" / "results").mkdir(parents=True)
+    (repeat / "sweep-summary.txt").write_text(
+        "".join(f"[sweep] sweep repeat={marker} arms=a instances=1\n" for marker in markers)
+        + f"[sweep] {verdict}\n",
+        encoding="utf-8",
+    )
+    (base / "report.json").write_text(
+        json.dumps({"instances": {"case": {"prompt_tokens": 50}}}),
+        encoding="utf-8",
+    )
+    (base / "run" / "results" / "case.json").write_text(
+        json.dumps({"instance_id": "case", "success": True, "patch_produced": True}),
+        encoding="utf-8",
+    )
+    if consumer == "analysis":
+        analysis = load_analysis()
+        analysis.ARMS = ["a"]
+        if error:
+            with pytest.raises(SystemExit, match=error):
+                analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 2)
+        else:
+            assert analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 2) == {"host1": {"a": 1}}
+    else:
+        repro = load_analysis("analyze_reproducibility")
+        result = repro.read_cell(str(tmp_path), "host1", 2, "a")
+        if error:
+            assert result is None
+        else:
+            assert result is not None
+            assert result["case"]["prompt_tokens"] == 50
+            assert result["case"]["ok"] is True
