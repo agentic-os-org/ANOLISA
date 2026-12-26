@@ -501,6 +501,7 @@ test-raw-package:
 # also protects the `test` aggregate, where the suite and test-adapters share a
 # single deduplicated instance. Keep it if the suite is attached elsewhere.
 test-npm-package: build-openclaw-plugin build-dsh-plugin
+	@node --test packaging/npm/verify-packed-files.test.js
 	@TOKENLESS_SKIP_ADAPTER_BUILD=1 bash tests/test-package-npm-prebuilt.sh
 
 test-stale-helper-cleanup:

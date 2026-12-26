@@ -50,6 +50,7 @@ import {
 } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findTarball, verifyPackedFiles } from './verify-packed-files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -407,6 +408,11 @@ function packagePlatform(target, binaryPaths) {
 
   // Create tarball
   execSync(`npm pack`, { stdio: 'pipe', cwd: pkgDir });
+  verifyPackedFiles(
+    findTarball(pkgDir),
+    BINARIES.map((bin) => `bin/${bin}${target.binary_os === 'windows' ? '.exe' : ''}`),
+    pkgName,
+  );
   console.log(`  ✅ ${pkgName}@${version} packaged`);
 
   return pkgDir;
@@ -641,6 +647,11 @@ process.exit(1);
   writeFileSync(join(rootPkgDir, 'package.json'), JSON.stringify(rootPkgJson, null, 2) + '\n');
 
   execSync(`npm pack`, { stdio: 'pipe', cwd: rootPkgDir });
+  verifyPackedFiles(
+    findTarball(rootPkgDir),
+    [...BINARIES.map((bin) => `bin/${bin}`), 'scripts/postinstall.js'],
+    'anolisa-tokenless',
+  );
   console.log(`  ✅ anolisa-tokenless@${version} packaged`);
 
   return rootPkgDir;
