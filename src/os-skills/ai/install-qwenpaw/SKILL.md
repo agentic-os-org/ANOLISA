@@ -69,16 +69,21 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 ### 步骤 1: 检查并安装 uv
 
-QwenPaw 依赖 `uv` 作为 Python 包管理器。优先通过阿里云镜像安装，失败时用官方脚本兜底：
+QwenPaw 依赖 `uv` 作为 Python 包管理器。安装脚本先检查 `PATH` 中的 `uv`，再检查 `~/.local/bin/uv`，复用第一个能成功输出版本的程序。两处都不可用时才尝试安装。手动操作时可按以下步骤选择命令：
 
 ```bash
-if command -v uv &>/dev/null; then
-  echo "uv 已安装: $(uv --version)"
+uv_command=uv
+if version="$(uv --version 2>/dev/null)" && [ -n "$version" ]; then
+  echo "uv 已安装: $version"
+elif version="$("$HOME/.local/bin/uv" --version 2>/dev/null)" && [ -n "$version" ]; then
+  uv_command="$HOME/.local/bin/uv"
+  echo "uv 已安装: $version ($uv_command)"
 else
   # 方式 1: pip + 阿里云镜像（推荐）
   pip install uv -i https://mirrors.aliyun.com/pypi/simple/
   # 方式 2: 官方安装脚本（pip 不可用时）
   # curl -LsSf https://astral.sh/uv/install.sh | sh
+  # 安装后重新执行本步骤，确认版本再继续。
 fi
 ```
 
@@ -87,9 +92,9 @@ fi
 ```bash
 # 方式 1: 阿里云镜像（推荐）
 if [ -z "${VIRTUAL_ENV:-}" ]; then
-  uv pip install qwenpaw --system --index-url https://mirrors.aliyun.com/pypi/simple/
+  "$uv_command" pip install qwenpaw --system --index-url https://mirrors.aliyun.com/pypi/simple/
 else
-  uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/
+  "$uv_command" pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/
 fi
 
 # 方式 2: 官方安装脚本（镜像不可用时）

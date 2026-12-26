@@ -38,6 +38,7 @@ class QwenPawUvProbeTests(unittest.TestCase):
         existing_uv: str | None,
         pip_script: str,
         curl_script: str,
+        local_uv: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], str]:
         lines = INSTALLER.read_text(encoding="utf-8").splitlines()
         first = next(i for i, line in enumerate(lines) if line.startswith('echo "[1/6]'))
@@ -60,6 +61,12 @@ class QwenPawUvProbeTests(unittest.TestCase):
                 uv_bin.write_text(existing_uv, encoding="utf-8")
                 uv_bin.chmod(0o755)
 
+            if local_uv is not None:
+                local = home / ".local/bin/uv"
+                local.parent.mkdir(parents=True)
+                local.write_text(local_uv, encoding="utf-8")
+                local.chmod(0o755)
+
             for name, body in (("pip", pip_script), ("curl", curl_script)):
                 stub = bindir / name
                 stub.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
@@ -81,9 +88,27 @@ class QwenPawUvProbeTests(unittest.TestCase):
             )
             return result, trace.read_text(encoding="utf-8") if trace.exists() else ""
 
+    def test_existing_uv_is_used_before_downloads(self) -> None:
+        local = WORKING_UV.replace("uv installed", "local uv installed")
+        for path_uv, expected in (
+            (None, "local uv"),
+            (BROKEN_UV, "local uv"),
+            (WORKING_UV, "uv"),
+        ):
+            with self.subTest(expected=expected, path_present=path_uv is not None):
+                result, trace = self._run_dep_steps(
+                    existing_uv=path_uv,
+                    local_uv=local,
+                    pip_script='echo pip >> "$TRACE"; exit 1',
+                    curl_script='echo curl >> "$TRACE"; exit 1',
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
+                self.assertEqual(trace, f"{expected} installed qwenpaw\n")
+
     def test_broken_uv_on_path_falls_back_to_pip_install(self) -> None:
         result, trace = self._run_dep_steps(
             existing_uv=BROKEN_UV,
+            local_uv=BROKEN_UV,
             pip_script=r'''
                 echo "pip fallback invoked" >> "$TRACE"
                 mkdir -p "$HOME/.local/bin"

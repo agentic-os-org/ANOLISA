@@ -153,6 +153,10 @@ uv_version=""
 if command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
   uv_command="uv"
   echo "  uv 已安装: $uv_version"
+elif [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+  # Non-login shells may not include the user installation on PATH yet.
+  uv_command="$HOME/.local/bin/uv"
+  echo "  uv 已安装: $uv_version ($uv_command)"
 else
   if command -v uv &>/dev/null; then
     echo "  警告: 检测到 uv 但无法正常运行，尝试重新安装..." >&2
