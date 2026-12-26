@@ -49,6 +49,7 @@ run_setup_wizard
                 interpreter.write_text(
                     "#!/bin/sh\n"
                     'if [ "$1" = "--version" ]; then echo "Python 3.11"; exit 0; fi\n'
+                    'if [ "$1" = "-c" ]; then exit 0; fi\n'
                     '[ -t 0 ] || exit 11\n'
                     f'echo "{marker} $*"\n',
                     encoding="utf-8",
