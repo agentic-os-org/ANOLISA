@@ -1414,6 +1414,26 @@ fn toon_still_wins_for_numbers_it_retains_exactly() {
 }
 
 #[test]
+fn toon_row_member_order_uses_compact_json_fallback() {
+    let rows: Vec<_> = (0..40)
+        .map(|index| {
+            if index % 2 == 0 {
+                format!(r#"{{"item":"inventory-{index:03}","zone":"A","count":{index}}}"#)
+            } else {
+                format!(r#"{{"count":{index},"zone":"A","item":"inventory-{index:03}"}}"#)
+            }
+        })
+        .collect();
+    let input = format!("[\n    {}\n]", rows.join(",\n    "));
+    let outcome = JsonCompressor::default()
+        .compress(&input, &toon_context(None))
+        .unwrap();
+    assert!(!outcome.operations.contains(&JsonOperation::Toon));
+    assert_eq!(outcome.output, format!("[{}]", rows.join(",")));
+    assert!(outcome.stash_writes.is_empty());
+}
+
+#[test]
 fn toon_may_normalize_an_equivalent_spelling() {
     // Documented policy: TOON may shorten `1.2500` to `1.25` because the
     // decimal value and the float type are unchanged.
@@ -1518,6 +1538,28 @@ fn nested_records(count: usize) -> Vec<Value> {
         .collect()
 }
 
+#[test]
+fn toon_preserves_member_order_in_nested_and_keyed_rows() {
+    let mut records = nested_records(40);
+    records[1]["profile"] = serde_json::json!({"active": false, "name": "user-1"});
+    let keyed = records
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (format!("u{index}"), row["profile"].clone()))
+        .collect();
+    for value in [Value::Array(records), Value::Object(keyed)] {
+        let input = serde_json::to_string_pretty(&value).unwrap();
+        let outcome = JsonCompressor::default()
+            .compress(&input, &toon_context(None))
+            .unwrap();
+
+        // Value equality alone accepts the table's shared column order.
+        assert_eq!(outcome.output, serde_json::to_string(&value).unwrap());
+        assert_eq!(outcome.operations, [JsonOperation::Cleanup]);
+        assert!(outcome.stash_writes.is_empty());
+    }
+}
+
 // TOON spec v4.4 (toon-format 0.7) encodes a nested record group once in the
 // array header instead of expanding every record. Under 0.5.0 this shape
 // encoded *larger* than compact JSON, so the candidate lost the size gate and
@@ -1544,7 +1586,7 @@ fn toon_is_selected_for_nested_record_groups() {
     // The candidate only replaces the JSON tree after a full round-trip, so
     // the emitted text still decodes to exactly that tree.
     let decoded: Value = toon_format::decode_default(&outcome.output).unwrap();
-    assert_eq!(decoded, value);
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), input);
 }
 
 // Keyed resource maps take the other new v4.4 form: a tabular body whose rows
@@ -1570,7 +1612,7 @@ fn toon_is_selected_for_keyed_record_maps() {
         outcome.output
     );
     let decoded: Value = toon_format::decode_default(&outcome.output).unwrap();
-    assert_eq!(decoded, value);
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), input);
 }
 
 // TOON has no signed zero: `-0.0` encodes as `0` and decodes as the integer
