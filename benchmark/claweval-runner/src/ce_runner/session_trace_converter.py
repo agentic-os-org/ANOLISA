@@ -70,6 +70,7 @@ if __package__:
     from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
+    from .runtime_paths import validate_output_file_path, validate_runtime_file_path
     from .session_order import (
         FAILED_STOP_REASONS,
         INTERRUPTED_STOP_REASONS,
@@ -84,6 +85,10 @@ else:  # Also support running session_trace_converter.py directly.
     from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
+    from runtime_paths import (  # type: ignore[no-redef]
+        validate_output_file_path,
+        validate_runtime_file_path,
+    )
     from session_order import (
         FAILED_STOP_REASONS,
         INTERRUPTED_STOP_REASONS,
@@ -249,12 +254,28 @@ def strip_timestamp_prefix(text: str) -> str:
     return _TIMESTAMP_PREFIX_RE.sub("", text)
 
 
-def load_task_yaml(path: str) -> dict:
-    with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+def load_task_yaml(path: str | os.PathLike[str]) -> dict:
+    task_path = validate_runtime_file_path(path, label="--task-yaml", must_exist=True)
+    try:
+        with open(task_path, encoding="utf-8-sig") as f:
+            data = yaml.safe_load(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Failed to read --task-yaml {task_path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"Task YAML must be a mapping: {path}")
+        raise ValueError(f"Task YAML must be a mapping: {task_path}")
     return data
+
+
+def _load_audit_data(path: str | os.PathLike[str]) -> dict:
+    audit_path = validate_runtime_file_path(path, label="--audit-data", must_exist=True)
+    try:
+        with open(audit_path, encoding="utf-8-sig") as f:
+            preloaded = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to read --audit-data {audit_path}: {exc}") from exc
+    if not isinstance(preloaded, dict):
+        raise ValueError(f"Audit data JSON must be an object: {audit_path}")
+    return preloaded
 
 
 def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
@@ -870,16 +891,9 @@ def _usage_count(usage: dict, field: str) -> int:
     return value
 
 
-def _trace_destination(output: Path, *inputs: str) -> Path:
+def _trace_destination(output: Path | str, *inputs: str | os.PathLike[str]) -> Path:
     """Follow output symlinks, but never publish a trace over its own inputs."""
-    target = output.resolve()
-    if target.exists():
-        if not target.is_file():
-            raise ValueError(f"Expected a regular trace output file: {output}")
-        for source in inputs:
-            if target.samefile(source):
-                raise ValueError(f"Trace output would overwrite input: {source}")
-    return target
+    return validate_output_file_path(output, *inputs, label="--output")
 
 
 def convert_session_to_trace(
@@ -902,7 +916,10 @@ def convert_session_to_trace(
 
     Returns metadata about the conversion.
     """
-    out_path = _trace_destination(Path(output_path), session_path)
+    session_file = validate_runtime_file_path(
+        session_path, label="--session", must_exist=True
+    )
+    out_path = _trace_destination(output_path, session_file)
     trace_id = str(uuid.uuid4())
     task_id = task.get("task_id", "unknown")
     # ToolInjector strips the YAML ID before registering its servers.
@@ -913,7 +930,7 @@ def convert_session_to_trace(
     # Read session events
     session_events = []
     seen_header = False
-    with open(session_path, encoding="utf-8-sig") as f:
+    with open(session_file, encoding="utf-8-sig") as f:
         for line_number, line in enumerate(f, start=1):
             line = line.strip()
             if line:
@@ -1507,23 +1524,28 @@ def main():
     parser.add_argument("--user-agent-done", action="store_true", help="UserAgent explicitly returned [DONE]")
     args = parser.parse_args()
 
-    inputs = [args.task_yaml]
-    if args.audit_data:
-        inputs.append(args.audit_data)
     try:
-        destination = _trace_destination(Path(args.output), args.session, *inputs)
+        session_file = validate_runtime_file_path(
+            args.session, label="--session", must_exist=True
+        )
+        task_file = validate_runtime_file_path(
+            args.task_yaml, label="--task-yaml", must_exist=True
+        )
+        inputs: list[Path] = [session_file, task_file]
+        audit_file: Path | None = None
+        if args.audit_data is not None:
+            audit_file = validate_runtime_file_path(
+                args.audit_data, label="--audit-data", must_exist=True
+            )
+            inputs.append(audit_file)
+        destination = _trace_destination(args.output, *inputs)
+        task = load_task_yaml(task_file)
+        preloaded = _load_audit_data(audit_file) if audit_file is not None else None
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    task = load_task_yaml(args.task_yaml)
-    preloaded = None
-    if args.audit_data:
-        with open(args.audit_data, encoding="utf-8") as f:
-            preloaded = json.load(f)
-        if not isinstance(preloaded, dict):
-            raise ValueError(f"Audit data JSON must be an object: {args.audit_data}")
     meta = convert_session_to_trace(
-        args.session,
+        str(session_file),
         task,
         str(destination),
         mock_port_offset=args.mock_port_offset,
