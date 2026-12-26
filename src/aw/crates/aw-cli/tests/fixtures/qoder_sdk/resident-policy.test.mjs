@@ -139,6 +139,31 @@ test("route composition failure releases admitted state without native dispatch"
   assert.equal(calls.at(-1), "release");
 });
 
+test("native MCP rejects selected input rewrites before Scope acknowledgement", { timeout: 5000 }, async t => {
+  for (const [selector, rewrite, reject] of [
+    ["native:qoder-sdk:mcp__files__read", true, true],
+    ["native:qoder-sdk:*", true, true],
+    ["native:qoder-sdk:mcp__other__read", true, false],
+    ["bash", true, false],
+    ["*", false, false],
+  ]) {
+    const f = fixture(t);
+    const calls = reload(f, policy([{ ...route("check"), replace_input: rewrite, step_tools: [selector] }]));
+    f.state.importGate.resolve();
+    f.state.closeGate.resolve();
+    const files = { type: "sdk", instance: {
+      _registeredTools: { read: { handler: assert.fail } }, executeToolHandler: assert.fail,
+    } };
+    const result = await f.create({ mcpServers: { files } });
+    if (reject) assert.match(result.error.message, /managed server factory/);
+    else assert(result.value);
+    assert.equal(calls.includes("acknowledge"), !reject);
+    assert.equal(f.state.created, reject ? 0 : 1);
+    await f.resident.close();
+    assert.equal(calls.at(-1), "release");
+  }
+});
+
 test("managed MCP uses the task snapshot instead of launch routes", { timeout: 5000 }, async t => {
   const f = fixture(t);
   f.config.hooks = [route("obsolete")];

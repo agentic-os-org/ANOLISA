@@ -108,7 +108,54 @@ An installed `resident.executionOwner` wraps
 the original handler Promise with a private execution lease and redacts its
 complete result before Post; the Query owner supplies and closes that owner.
 
+### Remote clients and result delivery
+
+The [remote factory](../../../../../../docs/developer-guide/en/aw/agents/qoder-sdk.md#remote-mcp-clients)
+registers a fixed set of SDK tools on one resident Query. The server key must
+match the connected client. Use letters, digits, underscores or hyphens.
+Reserve `__` for the separator and do not end the server key with an underscore.
+Tool names can also contain periods. AW uses `mcp__<server>__<tool>` as the
+subject. The trusted control frame supplies both names separately.
+
+The resident requires a session from the Query's native messages. It records
+`session_id`, a fresh child `tool_use_id` and the Query-level `aw_mcp_context`
+on both phases. The application binds the HTTP, SSE or `mcporter` callback to
+that server and owns its connection and permissions. Register each tool once.
+Use separate selectors for any outer Bash policy. Direct Worker connections and
+shell commands have no verified inner dispatch. Public Hooks reject mandatory
+result withholding at admission.
+
+Factory-created tools report identity in `aw_mcp_context`. The native
+`mcp_context` marker remains on pre-parsed SDK callbacks. The managed factory
+sends the final checked `tool.before` input through SDK
+schema parsing. Only an exact match reaches the callback. A native server
+registered outside the factory has already parsed its input. AW rejects a
+mandatory rewrite for that server's tools before it acknowledges the Scope.
+The final Pre reply can carry a rewrite even if its own step skips the tool.
+Denial, loss of that reply, mandatory failure, cancellation or lost ownership before
+dispatch prevents the call. After dispatch the client receives cancellation
+through its signal. Server-side completion depends on the transport.
+
+For observation, `tool_response` retains the JSON-RPC response. When a selected
+writer has one text block and no `structuredContent`, AW exposes the complete
+`CallToolResult` to the existing `/content/0/text` projection. The adapter checks
+the serialized reply against the original and copies only the approved text.
+The RPC ID, `isError`, annotations and metadata stay intact. Multiple blocks,
+media, RPC errors and application-readable JSON have no admitted slot.
+If the normalized event exceeds 1 MiB with the projection, the adapter drops
+the projection and reports its absence to the resident. A mandatory writer
+without a projection stops delivery even if the final writer is optional.
+A failed `withhold_result` check also stops delivery on that Query.
+If all selected writers use `best_effort` with `report`, AW preserves the
+envelope and emits a diagnostic without result data.
+
 ## Acceptance
+
+`remote-mcp.test.mjs` checks concurrent Query attribution with a loopback HTTP
+client. The CLI test `remote_mcp_authorizes_once_and_adopts_checked_slots`
+uses the real AW Service with synthetic SDK, Provider and client implementations.
+The pinned SDK parser suite verifies rewritten arguments and text delivery.
+These tests use no hosted model or live `mcporter` service.
 
 `qwenpaw/native_mcp.py` exercises actual MCP protocol sessions, native Toolkit
 parsing and QwenPaw Coordinator behavior: denial with zero server calls, mutation,

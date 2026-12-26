@@ -66,11 +66,21 @@ export async function startDaemon(options) {
 
 /** Preserve SDK tool definitions while requiring one managed MCP server per Query. */
 export async function createSdkMcpServer(options) {
+  return createServer(options);
+}
+
+/** The optional Qoder adapter supplies a client bound to this server name. */
+export async function createRemoteMcpServer(options, callTool) {
+  if (typeof callTool !== "function") throw new Error("Remote MCP requires callTool");
+  return createServer(options, callTool);
+}
+
+async function createServer(options, callTool) {
   const config = configuration();
   if (!config.resident) throw new Error("Managed MCP requires an AW resident Query");
   const { awSite, ...nativeOptions } = options;
   const sdk = await import(pathToFileURL(sdkEntry(config, awSite)).href);
-  return managedMcpServer(sdk, nativeOptions);
+  return managedMcpServer(sdk, nativeOptions, callTool);
 }
 
 function compose(config, options) {

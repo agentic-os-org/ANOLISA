@@ -5,6 +5,7 @@ export async function startDaemon() {
 }
 let fixtureQuery;
 export async function runFixture() { return await fixtureQuery.fixture(); }
+export function createSdkMcpServer({ tools }) { return { type: "sdk", tools }; }
 export function query({ options }) {
   const signal = new AbortController().signal;
   const native = { session_id: "session-1", tool_use_id: "call-1", cwd: options.cwd,
@@ -26,6 +27,12 @@ export function query({ options }) {
       return this.processControlRequest(frame, signal);
     },
     async processControlRequest(frame, signal) {
+      if (frame.request.subtype === "mcp_message") {
+        const { server_name, message } = frame.request;
+        const tool = options.mcpServers[server_name].tools.find(item => item.name === message.params.name);
+        const result = await tool.handler(message.params.arguments, { signal });
+        return { mcp_response: { jsonrpc: "2.0", id: message.id, result } };
+      }
       const { input, callback_id } = frame.request;
       return await callbacks.get(callback_id)(input, input.tool_use_id, { signal });
     },
@@ -35,6 +42,21 @@ export function query({ options }) {
     async streamInput() {},
     async next() { return { done: true }; },
     async fixture() {
+      if (options.mcpServers?.catalog) {
+        const tool = options.fixtureTool ?? "read";
+        const name = `mcp__catalog__${tool}`;
+        const input = { tenant: options.fixtureSession, filter: { keys: ["a", "b"] } };
+        Object.assign(native, { session_id: options.fixtureSession, tool_name: name, tool_input: input,
+          mcp_context: { server_name: "catalog", tool_name: tool } });
+        this.recordInboundSessionMessage({ type: "assistant", session_id: native.session_id,
+          message: { content: [{ type: "tool_use", id: native.tool_use_id, name, input }] } });
+        if (await emit("PreToolUse")) throw new Error("unexpected outer denial");
+        const response = await this.handleControlRequest({ request_id: "dispatch-mcp", request: {
+          subtype: "mcp_message", server_name: "catalog", message: { jsonrpc: "2.0", id: 17,
+            method: "tools/call", params: { name: tool, arguments: input } } } });
+        await emit("PostToolUse", { tool_response: response.mcp_response.result });
+        return response.mcp_response;
+      }
       if (options.hooks.PreCompact) {
         for (const trigger of ["manual", "auto"])
           if (await emit("PreCompact", { trigger, custom_instructions: "private", transcript_path: "/private", tool_use_id: undefined }))
