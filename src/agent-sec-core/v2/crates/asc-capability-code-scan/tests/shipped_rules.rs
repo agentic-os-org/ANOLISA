@@ -1079,3 +1079,96 @@ fn ansi_c_quoted_escapes_decode_to_the_plain_spelling() {
         guarded.findings
     );
 }
+
+/// `yaml.load` with a Loader that constructs arbitrary Python objects is the
+/// same operation as `yaml.unsafe_load`; the `Loader=` keyword must not switch
+/// the rule off for those loaders.
+#[test]
+fn yaml_load_with_an_unsafe_loader_is_reported() {
+    for code in [
+        "yaml.unsafe_load(f)",
+        "yaml.load(f)",
+        "yaml.load(f, Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=yaml.Loader)",
+        "yaml.load(f, Loader=yaml.CLoader)",
+        "yaml.load(f, Loader=yaml.CUnsafeLoader)",
+        "yaml.load(f, Loader=yaml.FullLoader)",
+        "yaml.load(f, Loader=yaml.CFullLoader)",
+        "yaml.load(f, Loader=FullLoader)",
+        "yaml.load(open(path), Loader=yaml.UnsafeLoader)",
+        "yaml.load(open(os.path.join(a, b)), Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=UnsafeLoader)",
+        "yaml.load(Loader=yaml.UnsafeLoader, stream=f)",
+        "yaml.load(\"Loader=yaml.SafeLoader, )\", Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, # Loader=yaml.SafeLoader\n Loader=yaml.UnsafeLoader)",
+        "yaml.load(factory(Loader=yaml.SafeLoader), Loader=yaml.UnsafeLoader)",
+        "yaml.load({'Loader': 'SafeLoader'}, Loader=yaml.Loader)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "py-unsafe-deserialization"),
+            "{code:?} must be reported: {:?}",
+            result.findings
+        );
+    }
+
+    for code in [
+        "yaml.load(f, Loader=yaml.SafeLoader)",
+        "yaml.load(f, Loader=yaml.CSafeLoader)",
+        "yaml.load(f, Loader=yaml.BaseLoader)",
+        "yaml.safe_load(f)",
+        "yaml.load(\"Loader=yaml.Loader, x\", Loader=yaml.SafeLoader)",
+        "yaml.load('Loader=yaml.Loader, x', Loader=yaml.SafeLoader)",
+        "yaml.load(\"\"\"Loader=yaml.Loader\"\"\", Loader=yaml.SafeLoader)",
+        "yaml.load('''Loader=yaml.Loader''', Loader=yaml.SafeLoader)",
+        "yaml.load(f, # Loader=yaml.Loader\n Loader=yaml.SafeLoader)",
+        "yaml.load(factory(Loader=yaml.Loader), Loader=yaml.SafeLoader)",
+        "yaml.load(factory(inner(Loader=yaml.Loader)), Loader=yaml.SafeLoader)",
+        "yaml.load([dict(Loader=yaml.Loader)], Loader=yaml.SafeLoader)",
+        "yaml.load({'k': fn(Loader=yaml.Loader)}, Loader=yaml.SafeLoader)",
+        "yaml.load(f, my_Loader=yaml.Loader, Loader=yaml.SafeLoader)",
+        "yaml.load(f, Loader=yaml.SafeLoader)\nother(Loader=yaml.Loader)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .all(|f| f.rule_id != "py-unsafe-deserialization"),
+            "{code:?} uses a restricted loader and must stay quiet: {:?}",
+            result.findings
+        );
+    }
+}
+
+#[test]
+fn yaml_load_large_quoted_and_commented_args_do_not_exhaust_engine() {
+    let enabled = ["py-unsafe-deserialization".to_owned()];
+    let large_quoted = format!(
+        "yaml.load(\"{}\", Loader=yaml.SafeLoader)",
+        "a".repeat(300_000)
+    );
+    let repeated_comments = format!(
+        "yaml.load(f, {}Loader=yaml.SafeLoader)",
+        "# Loader=yaml.Loader\n".repeat(10_000)
+    );
+    let many_args = format!("yaml.load({}Loader=yaml.SafeLoader)", "x, ".repeat(10_000));
+    for (label, code) in [
+        ("300k quoted arg", large_quoted.as_str()),
+        ("10k repeated comments", repeated_comments.as_str()),
+        ("10k args", many_args.as_str()),
+    ] {
+        let result = scan(code, Language::Python, Some(&enabled), "regex");
+        assert!(result.ok, "{label}: {}", result.summary);
+        assert!(
+            result.findings.is_empty(),
+            "{label} must stay quiet: {:?}",
+            result.findings
+        );
+    }
+}
