@@ -51,6 +51,7 @@ SCHEMA_AGENTS = {
 # other agents exercises combinations no real host produces.
 FIXTURE_AGENTS = {
     ("post_tool", "cosh_wrapper"): ["cosh-ng"],
+    ("post_tool", "grep_context"): ["claude-code"],
 }
 
 def agents_for(kind: str, name: str, agents: dict) -> dict:
