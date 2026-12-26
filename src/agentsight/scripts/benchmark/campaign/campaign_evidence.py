@@ -199,7 +199,7 @@ def _resource_series(
         return samples
     opener = gzip.open if path.suffix == ".gz" else Path.open
     previous_time: float | None = None
-    with opener(path, mode="rt", encoding="utf-8", newline="") as handle:
+    with opener(path, mode="rt", encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle):
             sample_time = timestamp(row.get("timestamp"))
             if sample_time is None:
