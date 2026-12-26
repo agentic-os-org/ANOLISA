@@ -2736,7 +2736,24 @@ mod tests {
         );
         assert_eq!(backend.rollback_calls.load(Ordering::SeqCst), 0);
 
-        let idle = rollback(&state, ws_id, Some("snap-2"), None).await.unwrap();
+        // The watcher may still be processing the writer's last events, so allow a
+        // bounded number of further refusals before the workspace reads as quiet.
+        let mut attempts = 0;
+        let idle = loop {
+            let reply = rollback(&state, ws_id, Some("snap-2"), None).await.unwrap();
+            attempts += 1;
+            let still_busy = matches!(
+                reply,
+                Response::Error {
+                    code: ErrorCode::WriteLockConflict,
+                    ..
+                }
+            );
+            if !still_busy || attempts == 20 {
+                break reply;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         assert!(matches!(idle, Response::RollbackOk { .. }), "{idle:?}");
         assert_eq!(backend.rollback_calls.load(Ordering::SeqCst), 1);
     }
