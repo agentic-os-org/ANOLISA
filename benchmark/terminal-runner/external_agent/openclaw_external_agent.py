@@ -1074,15 +1074,16 @@ class OpenClawExternalAgent(BaseAgent):
                 returncode = 1
                 stderr_text += f"\n{_LOG_PREFIX}: missing OpenClaw JSON reply\n"
 
-            # Even an unsuccessful response can identify the trial transcript.
-            if not oc_session_id and isinstance(parsed, dict):
+            # The reply identifies the active transcript, even when it
+            # changed during continuation or the turn ended in failure.
+            if isinstance(parsed, dict):
                 meta = parsed.get("meta")
                 agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
                 session_id = _session_id(agent_meta)
-                if session_id:
+                if session_id and session_id != oc_session_id:
                     oc_session_id = session_id
                     self.logger.info(
-                        "%s: session established (%s...)",
+                        "%s: active session (%s...)",
                         _LOG_PREFIX,
                         oc_session_id[:12],
                     )
@@ -1209,7 +1210,8 @@ class OpenClawExternalAgent(BaseAgent):
                 parsed, container_id, iteration, all_executions,
             )
 
-        # Collect per-round token usage from OpenClaw session JSONL.
+        # Use the same transcript as the next continuation would use.
+        # A turn with no ID leaves that choice intact.
         session_token_report = self._collect_session_tokens(
             profile_config_dir, agent_id, oc_session_id
         )
