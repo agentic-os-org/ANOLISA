@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -69,6 +70,26 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
         assert "| 40.0% | 3 | 2/3 |" in document
         assert "| 60.0% | 未记录 | 没有检查分母 |" in document
     assert "| 10.0% | 2 | 0/7 |" in comparison
+
+
+@pytest.mark.parametrize(
+    ("loader", "document"),
+    [
+        (l1, {"canonical": {"response": {}, "schema": {}}}),
+        (l2, {"categories": [{"category": "json", "tokenless": {}, "headroom": {}}]}),
+    ],
+)
+def test_aggregate_fingerprint_is_computed_once_per_document(tmp_path, loader, document):
+    for run in ("第一轮", "第二轮"):
+        source = dict(document, run=run)
+        path = save(tmp_path / "report.json", source)
+        serialized = json.dumps(source, sort_keys=True)
+        with patch("reportgen.loaders.digest", wraps=digest) as fingerprint:
+            rows = loader(path)
+
+        fingerprint.assert_called_once_with(serialized)
+        assert len(rows) == 2
+        assert {row.dataset for row in rows} == {"source-document-" + digest(serialized)}
 
 
 @pytest.mark.parametrize("field", ["input", "output"])
