@@ -316,6 +316,11 @@ to exit `3` or `4`, and IPv6 unspecified or `localhost.` targets (`::`,
 `::ffff:0.0.0.0`, `localhost.`) are recognized as local rather than
 remote (`6`).
 
+The helper expects one directory value. Extra reply
+rows are ambiguous in raw mode, including paths with embedded line
+breaks, so it exits 5 without printing a path. Trailing blank rows
+are ignored.
+
 Reading it:
 
 - `rdb_last_bgsave_status: err` means the last `BGSAVE` failed - check the

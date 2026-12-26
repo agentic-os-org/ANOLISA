@@ -160,6 +160,22 @@ class ScriptTest(PersistenceDirTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "/var/lib/redis\n")
 
+    def test_unicode_separators_are_part_of_the_path(self) -> None:
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(separator=separator):
+                path = "/var/lib/redis" + separator + "archive"
+                result = self.run_script(stdout="dir\n" + path + "\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, path + "\n")
+
+    def test_remote_target_cannot_turn_extra_rows_into_a_path(self) -> None:
+        result = self.run_script(
+            "-h", "db.example", stdout="dir\n/data\ndbfilename\ndump.rdb\n"
+        )
+        self.assertEqual(result.returncode, 5)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("dump.rdb", result.stderr)
+
     def test_relative_dir_reports_server_working_directory(self):
         result = self.run_script(stdout="dir\n./\n")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -383,6 +399,17 @@ class ScriptTest(PersistenceDirTestBase):
 
 
 class DocumentedBlockTest(PersistenceDirTestBase):
+    def test_extra_reply_rows_skip_disk_check(self) -> None:
+        for reply in (
+            "dir\n/data\ndbfilename\ndump.rdb\n",
+            "dir\r\n/data\r\n\r\nextra\r\n",
+        ):
+            with self.subTest(reply=reply):
+                result = self.run_block(stdout=reply)
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertIn("single", result.stderr)
+                self.assertEqual(self.df_calls(), [])
+
     def test_failed_client_with_a_path_does_not_run_df(self) -> None:
         result = self.run_block(
             stdout="dir\n/var/lib/redis\n", stderr="connection lost\n", exit_code=1
