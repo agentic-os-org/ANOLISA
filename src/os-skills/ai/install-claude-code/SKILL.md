@@ -80,14 +80,21 @@ To install the stable channel:
 curl -fsSL https://claude.ai/install.sh | bash -s stable
 ```
 
-安装后确保 `~/.local/bin` 在 PATH 中：
+手动安装后，如果 PATH 中缺少 `~/.local/bin`，且 `~/.bashrc` 中还没有对应配置，可执行以下命令。
 
 ```bash
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释且精确包含该目录的 `PATH=` 赋值视为已存在（同时识别 `$HOME/...`、`${HOME}/...` 和未加引号的 `~/...` 写法；忽略同名后缀变量、近似路径、行尾注释、单引号内的字面量或同行其他命令），并在 `~/.bashrc` 不可写时给出警告而不中断安装。验证阶段回退到 `~/.local/bin/claude` 时也会确保 `~/.local/bin` 在 PATH 中。
+使用安装脚本时，如果当前 PATH 缺少安装目录，脚本会检查 `~/.bashrc` 中常见的 `PATH=` 和 `PATH+=` 赋值，按冒号分隔的完整目录判断是否需要追加。引号内的空格和制表符属于目录名。
+
+- `export PATH="$HOME/.local/bin tools:$PATH"` 只加入了 `bin tools`，脚本仍会追加 `~/.local/bin`。
+- `export PATH="$HOME/.local/bin:$PATH"` 已包含目标目录，末尾带斜杠的 `$HOME/.local/bin/` 也算匹配。重复运行不会再追加。
+
+脚本识别绝对路径、`$HOME/...`、`${HOME}/...` 和未加引号的 `~/...`，忽略注释、其他变量和单引号中不会展开的 `$HOME`。追加前会补齐文件末尾缺失的换行。若文件不可写，脚本会告警并继续安装。
+
+验证阶段回退到 `~/.local/bin/claude` 时也会检查 PATH。安装完成后，新开一个读取 `~/.bashrc` 的 Bash 终端，运行 `command -v claude` 确认命令指向安装目录。
 
 **Method B: npm Global Install (Fallback)**
 

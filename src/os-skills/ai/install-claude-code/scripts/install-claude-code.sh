@@ -134,48 +134,211 @@ ensure_path() {
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
     local line="export PATH=\"$dir:\$PATH\""
-    local match_dir="${dir%/}"
-    match_dir="${match_dir:-/}"
-    local escaped_dir path_re
-    escaped_dir="$(printf '%s' "$match_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
-    local path_head='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'
-    local path_tail='/?($|\\$|[:;"'\''[:space:]&|)$])'
-    path_re="${path_head}${escaped_dir}${path_tail}"
-    # A PATH entry written as $HOME/..., ${HOME}/..., or an unquoted ~/...
-    # expands to the same directory as the literal path, so recognize those
-    # spellings too. Quoted $HOME or ~ is literal and must not suppress the
-    # export.
-    local home_dir="${HOME%/}"
-    home_dir="${home_dir:-/}"
-    local home_re="" escaped_suffix="" suffix
-    if [[ "$match_dir" == "$home_dir" ]]; then
-      home_re='(\$HOME|\$\{HOME\})'
-    elif [[ "$match_dir" == "$home_dir"/* ]]; then
-      suffix="${match_dir#"$home_dir"}"
-      while [[ "$suffix" == /* ]]; do
-        suffix="${suffix#/}"
-      done
-      escaped_suffix="$(printf '%s' "/$suffix" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
-      home_re='(\$HOME|\$\{HOME\})'"${escaped_suffix}"
-    fi
-    local patterns=("$path_re")
-    if [[ -n "$home_re" ]]; then
-      local home_head="^([^#]*[[:space:];&|(])?PATH\\+?=([^#;&|=']*(\"|:))?"
-      local tilde_head="^([^#]*[[:space:];&|(])?PATH\\+?=([^#;&|=\"'=]*:)?"
-      patterns+=("${home_head}${home_re}${path_tail}")
-      patterns+=("${tilde_head}~${escaped_suffix}${path_tail}")
-    fi
-    # Only an uncommented PATH= assignment containing this exact directory
-    # counts as an existing entry: lookalike paths, unrelated *_PATH variables,
-    # inline comments, or separate commands on the same line must not suppress it.
-    local pattern matched=false
-    for pattern in "${patterns[@]}"; do
-      if grep -qE -- "$pattern" "$rc" 2>/dev/null; then
-        matched=true
-        break
-      fi
-    done
-    if [[ "$matched" == false ]]; then
+    # Keep the matcher private and treat startup commands strictly as text.
+    if ! (
+      _path_entry_matches() {
+        local entry="$1" quote="$2"
+        if [[ "$quote" != "'" ]]; then
+          case "$entry" in
+            '$HOME'|'$HOME/'*) entry="${HOME%/}${entry#'$HOME'}" ;;
+            '${HOME}'|'${HOME}/'*) entry="${HOME%/}${entry#'${HOME}'}" ;;
+            '~'|'~/'*) [[ -z "$quote" ]] && entry="${HOME%/}${entry#'~'}" ;;
+          esac
+        fi
+        [[ -n "$entry" && "${entry%/}" == "${dir%/}" ]]
+      }
+
+      _reset_command() {
+        _at_command_start=1
+        _declaration=0
+        _cmd_has_word=0
+        _pending_match=0
+      }
+
+      _end_command() {
+        [[ "$_pending_match" == 1 && "$_cmd_has_word" == 0 ]]
+      }
+
+      # Consume one PATH assignment word so quoted text cannot be mistaken
+      # for a second command or another variable's value.
+      _consume_path_assignment() {
+        local word="$1" value entry="" quote="" entry_quote="" ch suffix i
+        case "$word" in
+          PATH+=*) value="${word#PATH+=}"; entry='$PATH' ;;
+          PATH=*) value="${word#PATH=}" ;;
+          *) return 1 ;;
+        esac
+        for ((i = 0; i < ${#value}; i++)); do
+          ch="${value:i:1}"
+          # Quotes delimit shell text, but only a colon splits a quoted PATH.
+          if [[ -z "$quote" ]]; then
+            case "$ch" in
+              '"'|"'") quote="$ch"; continue ;;
+            esac
+          elif [[ "$ch" == "$quote" ]]; then
+            quote=""
+            continue
+          fi
+          if [[ "$ch" == : ]]; then
+            _path_entry_matches "$entry" "$entry_quote" && return 0
+            entry=""
+            entry_quote=""
+            continue
+          fi
+          if [[ "$quote" != "'" && "$ch" == '$' ]]; then
+            for suffix in '${PATH:+:$PATH}' '${PATH:+$PATH:}'; do
+              if [[ "${value:i}" == "$suffix"* ]]; then
+                if [[ "$suffix" == '${PATH:+:$PATH}' ]]; then
+                  # This expansion contributes a colon followed by the inherited PATH.
+                  _path_entry_matches "$entry" "$entry_quote" && return 0
+                  entry='$PATH'
+                else
+                  # This expansion appends the inherited PATH and a trailing colon.
+                  entry=""
+                fi
+                entry_quote=""
+                i=$((i + ${#suffix} - 1))
+                continue 2
+              fi
+            done
+          fi
+          [[ -n "$entry" ]] || entry_quote="$quote"
+          if [[ "$quote" != "'" && "$ch" == '\' ]]; then
+            # A leading escape makes $HOME and ~ literal, just like single quotes.
+            [[ -n "$entry" ]] || entry_quote="'"
+            i=$((i + 1))
+            ch="${value:i:1}"
+            [[ "$quote" != '"' ]] || entry+='\'
+          fi
+          entry+="$ch"
+        done
+        _path_entry_matches "$entry" "$entry_quote"
+      }
+
+      # The last PATH assignment in a command decides whether the entry
+      # survives; a later assignment to another directory overwrites it.
+      _record_path_word() {
+        if [[ "$1" == PATH=* || "$1" == PATH+=* ]]; then
+          if _consume_path_assignment "$1"; then
+            _pending_match=1
+          else
+            _pending_match=0
+          fi
+        fi
+      }
+
+      # A command starts at the beginning of a line, after a separator, or
+      # after a shell keyword such as then or do. A PATH assignment only
+      # persists when no command word follows it in the same simple command.
+      _handle_path_word() {
+        local word="$1"
+        [[ -n "$word" ]] || return 1
+        if [[ "$_at_command_start" == 1 ]]; then
+          if [[ "$_declaration" == 1 ]]; then
+            if [[ "$word" != -* ]]; then
+              _record_path_word "$word"
+            fi
+            return 1
+          fi
+          case "$word" in
+            then|do|else|elif|if|while|until|'!'|fi|done|esac)
+              _reset_command; return 1 ;;
+            export|declare|readonly)
+              _declaration=1; return 1 ;;
+          esac
+          if [[ "$word" == PATH=* || "$word" == PATH+=* ]]; then
+            _record_path_word "$word"
+            return 1
+          fi
+          if [[ "$word" =~ ^[A-Za-z_][A-Za-z0-9_]*[+]?= ]]; then
+            return 1
+          fi
+          _at_command_start=0
+          _declaration=0
+          _cmd_has_word=1
+          _pending_match=0
+          return 1
+        fi
+        if [[ "$_declaration" == 1 && "$word" != -* ]]; then
+          _record_path_word "$word"
+        fi
+        return 1
+      }
+
+      _has_path_entry() {
+        local row more ch i n
+        quote=""
+        word=""
+        _reset_command
+        while IFS= read -r row || [[ -n "$row" ]]; do
+          while [[ "$row" == *\\ ]] && IFS= read -r more; do
+            row="${row%\\}$more"
+          done
+          n=${#row}
+          for ((i = 0; i <= n; i++)); do
+            if (( i < n )); then ch="${row:i:1}"; else ch=""; fi
+            if [[ "$quote" == "'" ]]; then
+              word+="$ch"
+              [[ "$ch" == "'" ]] && quote=""
+              continue
+            fi
+            if [[ "$quote" == '"' ]]; then
+              word+="$ch"
+              if [[ "$ch" == '\' && i -lt n ]]; then
+                i=$((i + 1))
+                word+="${row:i:1}"
+              elif [[ "$ch" == '"' ]]; then
+                quote=""
+              fi
+              continue
+            fi
+            case "$ch" in
+              ""|';'|'&'|'|'|'(')
+                _handle_path_word "$word"
+                word=""
+                _end_command && return 0
+                _reset_command
+                ;;
+              '\')
+                word+="$ch"
+                if (( i < n )); then
+                  i=$((i + 1))
+                  word+="${row:i:1}"
+                fi
+                ;;
+              "'"|'"')
+                quote="$ch"
+                word+="$ch"
+                ;;
+              ' '|$'\t')
+                _handle_path_word "$word"
+                word=""
+                ;;
+              '#')
+                if [[ -z "$word" ]]; then
+                  break
+                fi
+                word+="$ch"
+                ;;
+              *)
+                word+="$ch"
+                ;;
+            esac
+          done
+          if [[ -n "$quote" ]]; then
+            word+=$'\n'
+            continue
+          fi
+          _handle_path_word "$word"
+          word=""
+          _end_command && return 0
+          _reset_command
+        done
+        _end_command
+      }
+
+      [[ -f "$rc" && -r "$rc" ]] && _has_path_entry < "$rc"
+    ); then
       # Appending with `echo >>` glues the export onto a last line that has no
       # trailing newline (for example an alias), breaking that command and the
       # PATH update. Read the file as-is to detect the missing newline.
