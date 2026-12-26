@@ -176,9 +176,30 @@ def _restore_backup_symlink(backup_path: str, link_target: str) -> None:
             return
     except OSError:
         pass
+    saved_backup = None
+    moved_backup = False
     try:
-        os.remove(backup_path)
+        fd, saved_backup = tempfile.mkstemp(
+            dir=dst_dir, prefix=f".{os.path.basename(backup_path)}.", suffix=".bak"
+        )
+        os.close(fd)
+        os.replace(backup_path, saved_backup)
+        moved_backup = True
         os.symlink(link_target, backup_path)
+    except OSError:
+        if moved_backup:
+            try:
+                os.replace(saved_backup, backup_path)
+            except OSError:
+                pass
+        elif saved_backup is not None:
+            try:
+                os.remove(saved_backup)
+            except OSError:
+                pass
+        return
+    try:
+        os.remove(saved_backup)
     except OSError:
         pass
 
