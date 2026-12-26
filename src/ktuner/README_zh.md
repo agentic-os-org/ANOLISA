@@ -17,6 +17,9 @@ ktuner check --conservative    # 仅高置信度
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
+# 离线比较已保存的报告，无需 root 权限
+ktuner diff before.json after.json
+
 # 应用建议（需要 root 权限）
 sudo ktuner tune --dry-run     # 预览，不做实际变更
 sudo ktuner tune               # 全部应用
@@ -62,6 +65,21 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 记录读取失败等命令错误返回 `2`。
 未完成的恢复仍在 stdout 输出 JSON 计数，并保留回滚记录以便重试；未能删除的持久化文件同样计入失败，
 因为它会在下次启动时重新写入调优值；回滚记录本身未能删除时，`rollback --list` 会继续列出这些已恢复的条目。
+
+### 比较两份已保存的检查报告
+
+维护前运行 `ktuner check > before.json`，维护后使用相同选项运行
+`ktuner check > after.json`。发现调优建议时 `check` 返回 1，这份报告也应保留。
+将两个文件复制到装有 ktuner 的机器，运行 `ktuner diff before.json after.json`。
+该命令仅读取这两份报告。
+
+输出的 JSON 数组 `added`、`removed` 和 `changed` 都按参数名 `param` 精确匹配和排序。
+新增和移除的记录包含 `param`、`current`、`recommended`、`writable` 和可选的
+`skip_reason`。变化的记录同时列出 `before` 和 `after`。行序、说明文字、主机信息和
+分数不影响比较。筛选条件或工作负载变化也可能导致某项建议消失，不能据此认定问题已修复。
+
+没有差异时 `diff` 返回 0，有差异时返回 1，输入或命令出错时返回 2。
+文件不可读、建议记录无效或参数名重复时，错误以 JSON 写入 stderr，不输出部分比较结果。
 
 ### check 输出
 
