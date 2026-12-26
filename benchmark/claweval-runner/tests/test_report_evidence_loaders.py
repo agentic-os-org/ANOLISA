@@ -517,7 +517,13 @@ def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
 @pytest.mark.parametrize("passed", [True, False])
 @pytest.mark.parametrize(
     ("field", "matching", "foreign"),
-    [("trace_id", "B", "A"), ("task_id", "calendar", "notes")],
+    [
+        ("trace_id", "B", "A"),
+        ("trace_id", 1, True),
+        ("trace_id", False, 0),
+        ("trace_id", 1, 1.0),
+        ("task_id", "calendar", "notes"),
+    ],
 )
 def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
     reporter: ModuleType,
@@ -525,19 +531,20 @@ def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
     monkeypatch: pytest.MonkeyPatch,
     passed: bool,
     field: str,
-    matching: str,
-    foreign: str,
+    matching: object,
+    foreign: object,
 ) -> None:
     traces = tmp_path / "traces"
     traces.mkdir()
     reports = tmp_path / "reports"
     trace = traces / "calendar_ab12.jsonl"
     grade = {
-        "type": "grading_result", "task_id": "calendar", "trace_id": "B",
+        "type": "grading_result", "task_id": "calendar",
+        "trace_id": matching if field == "trace_id" else "B",
         "passed": passed, "task_score": 0.75, "scores": {"accuracy": 1},
     }
 
-    def write_trial(header_id: str) -> None:
+    def write_trial(header_id: object) -> None:
         events = [
             {"type": "trace_start", field: header_id},
             {"type": "trace_end", "total_turns": 2},
