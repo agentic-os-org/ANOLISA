@@ -126,7 +126,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - Runs a model endpoint pre-flight check before writing config or starting Gateway. It uses the official Alibaba Cloud OpenClaw `anthropic-messages` shape and validates the resolved API key, Base URL, and model ID. Pass `--skip-preflight` only when the endpoint is temporarily unreachable and the user accepts deferring validation to Gateway startup.
 - With `--dry-run`, still resolves config and runs the model pre-flight check, but skips local install/config/gateway changes. Combine with `--skip-preflight` only for an offline local-flow preview.
 - With `--precheck-only`, checks only local dependencies and prints the API key source; it does not require or validate an API key.
-- Installs OpenClaw with npm unless `--skip-install-openclaw` is passed.
+- Reuses an existing OpenClaw CLI or installs it with npm. After Node setup or npm installation, `openclaw --version` must exit successfully and print nonblank stdout before plugin setup or configuration writes. Use `--force-install-openclaw` to replace a broken launcher. If verification still fails, check which executable PATH selects.
 - With `--skip-install-openclaw`, Gateway startup and `--install-dingtalk-plugin` require a working CLI. The installer stops before model pre-flight or configuration changes unless `openclaw --version` exits successfully and prints nonblank output to stdout. Configuration-only runs (`--skip-gateway` without `--install-dingtalk-plugin`) and `--dry-run` previews do not require the CLI.
 - Uses npm registry `https://registry.npmmirror.com` by default; override with `--npm-registry`.
 - Writes only OpenClaw schema-supported config fields.

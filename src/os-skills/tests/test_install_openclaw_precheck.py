@@ -207,6 +207,69 @@ class OpenClawPrecheckTests(unittest.TestCase):
                     self.assertIn("openclaw --version", output.getvalue())
                     self.assertEqual(self.snapshot(self.home), before)
 
+    def test_normal_setup_checks_the_launcher_used_after_installation(self) -> None:
+        config = self.home / "openclaw.json"
+        config.write_bytes(b'{"sentinel": true}\n')
+        config.with_name("openclaw.json.bak").write_bytes(b"keep this backup")
+        before = self.snapshot(self.home)
+        cmd = ["openclaw", "--version"]
+        failed = subprocess.CompletedProcess(cmd, 1, "2026.12", "failed")
+        empty = subprocess.CompletedProcess(cmd, 0, "", "warning")
+        working = subprocess.CompletedProcess(cmd, 0, "2026.12", "")
+        for force, probes, succeeds in (
+            (False, [failed], False),
+            (False, [working, failed], False),
+            (True, [failed, failed], False),
+            (True, [failed, empty], False),
+            (True, [failed, working], True),
+        ):
+            with self.subTest(force=force, probes=probes):
+                argv = [
+                    str(SCRIPT),
+                    "--config",
+                    str(config),
+                    "--skip-preflight",
+                    "--skip-gateway",
+                    "--api-key",
+                    "test-placeholder-key",
+                ]
+                if force:
+                    argv.append("--force-install-openclaw")
+                versions = iter(probes)
+
+                def probe(
+                    command: list[str], **kwargs: object
+                ) -> subprocess.CompletedProcess:
+                    if command == cmd:
+                        return next(versions, probes[-1])
+                    self.assertIn(command[0], {"node", "npm"})
+                    return subprocess.CompletedProcess(command, 0, "22", "")
+
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(
+                        self.installer, "find_command", side_effect=lambda n, **kw: n
+                    ),
+                    patch.object(subprocess, "run", side_effect=probe),
+                    patch.object(self.installer, "npm_install_openclaw") as install,
+                    patch.object(self.installer, "install_tokenless_plugin") as plugin,
+                    patch.object(self.installer, "apply_config") as write,
+                    redirect_stdout(io.StringIO()),
+                ):
+                    if succeeds:
+                        self.installer.main()
+                        plugin.assert_called_once()
+                        write.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(
+                            SystemExit, "Dependency precheck failed|openclaw --version"
+                        ):
+                            self.installer.main()
+                        plugin.assert_not_called()
+                        write.assert_not_called()
+                self.assertEqual(install.call_count, int(force))
+                self.assertEqual(self.snapshot(self.home), before)
+
     def test_available_cli_supports_skipped_install_actions(self) -> None:
         scenarios = (
             ("gateway", (), "start_gateway"),
