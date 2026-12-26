@@ -178,13 +178,7 @@ function renderViewerPage() {
     '../components/WorkspaceSnapshotDialog': componentStub('WorkspaceSnapshotDialog'),
     '../components/SubagentGraph': componentStub('SubagentGraph'),
     '../components/CausalAttributionPanel': componentStub('CausalAttributionPanel'),
-    '../utils/trajectoryTree': {
-      buildTrajectoryTree: () => null,
-      findNodeByPath: () => ({ doc: null }),
-      findNodeByRef: () => null,
-      encodeNodePath: (p) => p.join('/'),
-      decodeNodePath: (s) => (s ? s.split('/') : []),
-    },
+    '../utils/trajectoryTree': loadPageModule('src/utils/trajectoryTree.ts', {}, driver),
   };
   global.FileReader = FakeFileReader;
   const pageModule = loadPageModule('src/pages/AtifViewerPage.tsx', moduleStubs, driver);
@@ -222,6 +216,39 @@ test('mounted viewer follows URL target changes without reloading node navigatio
   viewer.urlParams.set('node', 'child');
   for (const effect of viewer.render().effects) effect();
   assert.equal(viewer.calls.fetchAtifByConversation.length, 2);
+});
+
+test('history navigation to an external node selects the root round and clears the child filter', async () => {
+  const viewer = renderViewerPage();
+  const flush = () => { for (const effect of viewer.render().effects) effect(); };
+  viewer.urlParams.set('type', 'conversation');
+  viewer.urlParams.set('id', 'root');
+  viewer.urlParams.set('node', 'child');
+  flush();
+  const childStep = { step_id: 1, source: 'user', message: 'child question' };
+  viewer.calls.fetchAtifByConversation[0].resolve({
+    ...atifDoc('root'),
+    steps: [{
+      step_id: 1, source: 'agent', message: 'root result',
+      observation: { results: [{ subagent_trajectory_ref: [{ session_id: 'remote' }] }] },
+    }],
+    subagent_trajectories: [{ ...atifDoc('child'), trajectory_id: 'child', steps: [childStep] }],
+  });
+  await settle();
+  flush();
+  const search = () => collectNodes(viewer.render().element, node => node.props?.type === 'search')[0].props;
+  search().onChange({ target: { value: 'child' } });
+  flush();
+  assert.equal(search().value, 'child');
+
+  viewer.urlParams.set('node', 'remote');
+  flush(); // Sync the URL path.
+  flush(); // Apply the filter reset after the active document changes.
+  assert.equal(search().value, '');
+  const details = collectNodes(viewer.render().element, node => node.props?.round && node.props.expandedSections);
+  assert.equal(details.length, 1);
+  assert.equal(details[0].props.round.steps[0].message, 'root result');
+  assert.equal(viewer.calls.fetchAtifByConversation.length, 1);
 });
 
 test('session URL loads a collected trajectory when the captured store returns 500', async () => {
