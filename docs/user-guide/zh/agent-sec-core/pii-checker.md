@@ -94,7 +94,7 @@ V2 的成功/失败扫描报告及审计结果均记录 `2.2.3`；内置 finding
 2.1.1 修正置信度评分中的测试标记词边界，详见[内置检测](#内置检测)。
 
 2.1.2 可识别紧邻汉字、假名或谚文的受支持 API key、邮箱、中国身份证号、阿里云 AccessKey ID
-及 `Bearer` 标签。例如 `中文sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ中文`
+及 `Bearer` 标签。例如 `中文sk-abcdefghijklmnop中文`
 会检出完整密钥，周围中文不计入该发现的 span。此类文字前的 `_`、`-`、`=` 仍属于 API key。
 其他 Unicode 字母保留既有的连续词检查，不会从 `élise@company.cn` 截取 `lise@company.cn`；
 ASCII 句点后仍可能延续域名，因此 `alice@company.cn.中国` 等形式继续拒绝局部匹配。
@@ -205,6 +205,10 @@ agent-sec-cli scan-pii --input ./agent-output.txt --format text
 | 阿里云 AccessKey ID | `aliyun_access_key_id` | `warn` |
 | 阿里云 AccessKey 密钥 | `aliyun_access_key_secret` | `deny` |
 | 敏感字段 | `generic_secret_field` | `deny` |
+
+Python V1 扫描器也会将 HTTP `Authorization` 和 `Proxy-Authorization` 请求头中的
+Basic、Digest 和 Negotiate 凭据标记为 `bearer_token`。使用 `--redact-output` 时，输出保留
+请求头名称和认证方案。Digest 参数列表整体计为一条命中。独立 Bearer 令牌仍需至少 16 个字符。
 
 信用卡号、中国身份证号和 JWT candidate 在生成 finding 前会经过格式校验。周边安全关键词可能提高
 置信度。`example`、`dummy`、`test`、`sample` 只有匹配完整词时才会降低置信度，不区分 ASCII
