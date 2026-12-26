@@ -129,6 +129,30 @@ class CheckerTests(unittest.TestCase):
         ):
             self.assertEqual(self.mod._parse_every(spec), (None, None), spec)
 
+    def test_every_needs_one_possible_calendar_date(self) -> None:
+        for fields in ("30 2", "30-31 2", "31 4,6,9,11", "31 4-6/2", "31 9/2"):
+            with self.subTest(fields=fields):
+                error = self.mod._parse_every(f"0 9 {fields} *")[1]
+                self.assertIn("day", error or "")
+                self.assertIn("month", error or "")
+        for fields in ("29 2", "28,31 2", "30 2,3", "31 4-6", "31 6/3", "31 */2", "* 2"):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.mod._parse_every(f"0 9 {fields} *"), (None, None))
+
+    def test_cli_rejects_an_impossible_date_without_changing_config(self) -> None:
+        self.set_heartbeat({"enabled": True, "every": "0 9 31 4 *"})
+        config = self.workspace / "agent.json"
+        original = config.read_bytes()
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            check=False, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("heartbeat.every", result.stdout)
+        self.assertIn("month", result.stdout)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(config.read_bytes(), original)
+
     def test_cli_reports_bad_cron_steps_without_tracebacks(self) -> None:
         huge = "9" * 5000
         for minute in ("*/60", huge, f"1-{huge}/2", f"*/{huge}"):

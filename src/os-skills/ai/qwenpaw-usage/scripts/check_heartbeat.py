@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from calendar import monthrange
 from datetime import datetime, time, timedelta, timezone
 
 MAX_TIMEOUT_SECONDS = 3600
@@ -22,8 +23,9 @@ _UNREADABLE = object()
 _OVERFLOW = object()
 
 
-def _cron_field_in_range(field: str, low: int, high: int) -> bool:
-    """Check each comma-separated expression against its own numeric span."""
+def _cron_field_values(field: str, low: int, high: int) -> set:
+    """Return the selected values, or an empty set for an invalid field."""
+    values = set()
     for part in field.split(","):
         base, slash, step = part.partition("/")
         start, end = low, high
@@ -31,20 +33,23 @@ def _cron_field_in_range(field: str, low: int, high: int) -> bool:
             if base != "*":
                 first, dash, last = base.partition("-")
                 if not first.isdecimal() or (dash and not last.isdecimal()):
-                    return False
+                    return set()
                 start = int(first)
                 if dash:
                     end = int(last)
+                elif not slash:
+                    end = start
                 if not low <= start <= end <= high:
-                    return False
-            # APScheduler measures a step from the first value to the last.
+                    return set()
             # A bare start with a step (20/3) runs through the field maximum.
-            if slash and (not step.isdecimal() or not 1 <= int(step) <= end - start):
-                return False
+            stride = int(step) if slash else 1
+            if slash and (not step.isdecimal() or not 1 <= stride <= end - start):
+                return set()
+            values.update(range(start, end + 1, stride))
         except ValueError:
             # Python can reject very long decimal strings during conversion.
-            return False
-    return True
+            return set()
+    return values
 
 
 def _cron_dow_in_range(field: str) -> bool:
@@ -61,7 +66,7 @@ def _cron_dow_in_range(field: str) -> bool:
                 return False
     for index, name in enumerate(CRON_DOW_NAMES):
         lowered = lowered.replace(name, str(index))
-    return _cron_field_in_range(lowered, 0, 6)
+    return bool(_cron_field_values(lowered, 0, 6))
 
 
 def _parse_every(value):
@@ -75,13 +80,18 @@ def _parse_every(value):
     if len(parts) == 5:
         if not all(CRON_FIELD_RE.match(p) for p in parts[:4]):
             return None, "every cron fields must use digits and * - , /"
+        fields = {}
         for field, (name, low, high) in zip(parts[:4], CRON_FIELD_RANGES):
-            if not _cron_field_in_range(field, low, high):
+            fields[name] = _cron_field_values(field, low, high)
+            if not fields[name]:
                 return None, "every cron %s field is out of range: %s" % (name, field)
         if not DOW_FIELD_RE.match(parts[4]):
             return None, "every cron day-of-week field is invalid"
         if not _cron_dow_in_range(parts[4]):
             return None, "every cron day-of-week field is out of range: %s" % parts[4]
+        # Cron has no year field. A leap year includes every possible date.
+        if min(fields["day"]) > max(monthrange(2000, month)[1] for month in fields["month"]):
+            return None, "every cron day does not occur in any selected month"
         return None, None
     match = EVERY_RE.match(text)
     if not match or not any(match.groupdict().values()):
