@@ -215,16 +215,23 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
                     yield from batch.column("instance_id").to_pylist()
             return
 
-        with source.open(encoding="utf-8-sig") as text:
+        with source.open(encoding="utf-8") as text:
             rows: Iterable[dict[str, Any]]
             if source.suffix == ".json":
                 rows = json.load(text)
                 if not isinstance(rows, list):
                     raise ValueError("Expected a JSON array of dataset rows")
             else:
-                rows = (json.loads(line) for line in text if line.strip())
+                # Match SWE-bench's read_text().splitlines() without holding the whole file.
+                # A blank record or a literal Unicode line separator can break its parser.
+                rows = (json.loads(line) for chunk in text for line in chunk.splitlines())
             for row in rows:
                 yield row["instance_id"]
+    except json.JSONDecodeError as exc:
+        raise PredictionInputError(
+            "Cannot parse the local dataset. Use UTF-8 without a BOM and one JSON object per JSONL line. "
+            "Remove blank lines and escape line separators inside strings."
+        ) from exc
     except (ValueError, KeyError, TypeError) as exc:
         raise PredictionInputError(
             "Cannot read instance IDs from the local dataset. Check the file and use a fresh --run-id if it changed."
