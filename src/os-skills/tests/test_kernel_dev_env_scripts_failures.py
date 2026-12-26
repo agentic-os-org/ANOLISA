@@ -360,7 +360,7 @@ class TestVerifyEnvFailures(unittest.TestCase):
                 stub_overrides={"make": f'#!/bin/sh\n[ "$1" = "--version" ] && {{ echo "GNU Make 4.3"; exit 0; }}\ncat Makefile > {shlex.quote(str(rec))}\necho module > test_module.ko\nexit 0\n'},
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn('$(MAKE) -C "$(KERNEL_DIR)" M="$(CURDIR)" modules', rec.read_text(encoding="utf-8"))
+            self.assertIn('$(MAKE) -C "$$KERNEL_DIR" M="$$MODULE_DIR" modules', rec.read_text(encoding="utf-8"))
             self.assertEqual(list(spaced.iterdir()), [])
 
         with tempfile.TemporaryDirectory() as tmp:
