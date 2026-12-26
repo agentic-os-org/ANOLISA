@@ -315,6 +315,14 @@ def test_trial_labels_preserve_scores_and_first_row_summary(
         ["T002", labels[0], "0.92", "0.60"],
         ["", labels[1], "0.28", ""],
     ]
+    if hasattr(entrypoint, "build_structured_data"):
+        result = entrypoint.build_structured_data([task], {}, "partial")
+        trials = result["tasks"][0]["trials"]
+        assert [(trial["trial"], trial["task_score"]) for trial in trials] == [
+            (int(labels[0][1:]), 0.92),
+            (int(labels[1][1:]), 0.28),
+        ]
+        assert [trial["trial_id"] for trial in trials] == ["", ""]
 
 
 def test_table_rendering_matches_existing_bytes(entrypoint: ModuleType) -> None:
