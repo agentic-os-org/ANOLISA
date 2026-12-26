@@ -160,8 +160,9 @@ export function extractKeywords(text: string): string {
  * space-separated query candidates.
  */
 export function extractCjkTrigrams(text: string): string[] {
-  // Match consecutive CJK code points without bridging punctuation or other scripts.
-  const runs = text.match(/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f\u30a0-\u30ff\uf900-\ufaff\u{20000}-\u{2ee5f}\u{2f800}-\u{2fa1f}\u{30000}-\u{323af}]+/gu) ?? [];
+  // Split at the Katakana double hyphen (U+30A0) and middle dot (U+30FB),
+  // but keep the prolonged sound mark (U+30FC) within words.
+  const runs = text.match(/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\uf900-\ufaff\u{20000}-\u{2ee5f}\u{2f800}-\u{2fa1f}\u{30000}-\u{323af}]+/gu) ?? [];
 
   const trigrams: string[] = [];
   const seen = new Set<string>();
