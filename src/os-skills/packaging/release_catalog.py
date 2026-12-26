@@ -18,6 +18,12 @@ NAME = re.compile(
 SOURCE = re.compile(
     r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#.*)?$"""
 )
+STRICT_NAME = re.compile(
+    r"""(?m)^[ \t]*name[ \t]*=[ \t]*(?P<quote>["'])(?P<value>[A-Za-z0-9][A-Za-z0-9_.-]*)(?P=quote)[ \t]*(?:#.*)?$"""
+)
+STRICT_SOURCE = re.compile(
+    r"""(?m)^[ \t]*source[ \t]*=[ \t]*(?P<quote>["'])\{datadir\}/skills/(?P<value>[A-Za-z0-9][A-Za-z0-9_.-]*)/(?P=quote)[ \t]*(?:#.*)?$"""
+)
 SKILLS_KEY = re.compile(
     r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
 )
@@ -96,8 +102,8 @@ def release_manifest(text: str, released: List[Path]) -> str:
                     f"unsupported OS Skills adapter framework: {framework}"
                 )
         elif skill_table:
-            entry_names = NAME.findall(contents)
-            sources = SOURCE.findall(contents)
+            entry_names = [match.group("value") for match in STRICT_NAME.finditer(contents)]
+            sources = [match.group("value") for match in STRICT_SOURCE.finditer(contents)]
             if (
                 skill_table[1] != framework
                 or len(lines) != 2
