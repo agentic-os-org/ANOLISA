@@ -881,7 +881,9 @@ fn conclusive_scheduler(
     let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
     let target_calls = Arc::new(Mutex::new(0));
     let resolve_calls = Arc::new(Mutex::new(0));
-    let started_at = now_ms().unwrap().saturating_add(1);
+    // The durable approval uses wall time, which can advance while the fixture
+    // opens the scheduler and creates the approval on a busy runner.
+    let started_at = now_ms().unwrap().saturating_add(LOGICAL_CLOCK_HEADROOM_MS);
     let mut scheduler = TaskScheduler::open(
         &database_path,
         Some(installation),
