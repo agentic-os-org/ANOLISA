@@ -100,6 +100,43 @@ class HermesLifecycleTest(unittest.TestCase):
                 ["on_session_start", "pre_tool_call", "transform_tool_result"],
             )
 
+    @unittest.skipIf(os.name == "nt", "Hermes executable lookup uses a POSIX fixture")
+    def test_cli_resolution_tracks_install_path_and_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            first = os.path.join(tmp, "first")
+            second = os.path.join(tmp, "second")
+            os.makedirs(first)
+            os.makedirs(second)
+            name = "tokenless-test-cli"
+            first_cli = os.path.join(first, name)
+            second_cli = os.path.join(second, name)
+            fallback_cli = os.path.join(home, ".local", "bin", name)
+
+            def write_cli(path: str) -> None:
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("#!/bin/sh\n")
+                os.chmod(path, 0o755)
+
+            with patch.dict(os.environ, {"HOME": home, "PATH": first}):
+                resolve = self.original_resolve
+                self.assertIsNone(resolve(name, ""))
+                os.makedirs(os.path.dirname(fallback_cli))
+                write_cli(fallback_cli)
+                self.assertEqual(resolve(name, ""), fallback_cli)
+                write_cli(first_cli)
+                self.assertEqual(resolve(name, ""), first_cli)
+                write_cli(second_cli)
+                os.environ["PATH"] = second
+                self.assertEqual(resolve(name, ""), second_cli)
+                os.unlink(second_cli)
+                self.assertEqual(resolve(name, ""), fallback_cli)
+                os.environ["PATH"] = first
+                os.unlink(first_cli)
+                self.assertEqual(resolve(name, ""), fallback_cli)
+                os.unlink(fallback_cli)
+                self.assertIsNone(resolve(name, ""))
+
     def test_pre_tool_blocks_with_core_rewrite(self):
         rewritten = (
             "env TOKENLESS_AGENT_ID=hermes-agent TOKENLESS_SESSION_ID=session-1 "
