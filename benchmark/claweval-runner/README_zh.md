@@ -872,6 +872,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
 
+`scripts/run_integration_test.py` 在第二阶段根据所选任务的试验结果核对
+`pass_hat_N`，若汇总中有 `pass_at_N`，也会一并核对。例如，某任务两次试验
+一次通过、一次失败，只计入 `pass_at_2`。若计数与试验结果矛盾，命令以
+状态码 1 退出。请检查两个批次文件是否来自同一次运行。
+
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
 不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空

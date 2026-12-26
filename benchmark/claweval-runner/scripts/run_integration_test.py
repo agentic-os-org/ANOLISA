@@ -287,7 +287,10 @@ def _check_batch_artifacts(
     ok = True
     results = run_dir / "batch_results.json"
     task_count = None
-    passed_bounds = None
+    all_key = f"pass_hat_{trials}"
+    any_key = f"pass_at_{trials}"
+    bounds: dict[str, tuple[int, int]] = {}
+    mixed = 0
     try:
         data = json.loads(results.read_text(encoding="utf-8"))
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
@@ -325,20 +328,24 @@ def _check_batch_artifacts(
                 numbers.add(number)
             if not native and numbers and len(numbers) != trials:
                 raise ValueError(f"{task_id}: incomplete trial numbering")
-        # Bound pass_hat_{trials} using requested trials; leave unrequested
-        # native tasks and unknown outcomes undecided.
-        min_all_pass = 0
-        max_all_pass = task_count - len(by_id)
+        # Extra native tasks and missing verdicts can still pass or fail.
+        min_any = min_all = 0
+        max_any = max_all = task_count - len(by_id)
         for row in by_id.values():
-            entries = row["trials"]
-            if row.get("error") or any(
-                entry.get("error") or entry.get("passed") is False for entry in entries
-            ):
+            if row.get("error"):
                 continue
-            if trials > 0 and all(entry.get("passed") is True for entry in entries):
-                min_all_pass += 1
-            max_all_pass += 1
-        passed_bounds = (min_all_pass, max_all_pass)
+            confirmed = possible = 0
+            for entry in row["trials"]:
+                if not entry.get("error"):
+                    confirmed += entry.get("passed") is True
+                    possible += entry.get("passed") is not False
+            min_any += confirmed > 0
+            max_any += possible > 0
+            min_all += confirmed == trials
+            max_all += possible == trials
+            mixed += confirmed > 0 and possible < trials
+        bounds[all_key] = (min_all, max_all)
+        bounds[any_key] = (min_any, max_any)
         print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"   ❌ {results}: {error}")
@@ -347,22 +354,31 @@ def _check_batch_artifacts(
     summary = run_dir / "batch_summary.json"
     try:
         data = json.loads(summary.read_text(encoding="utf-8"))
-        key = f"pass_hat_{trials}"
-        if not isinstance(data, dict) or key not in data:
-            raise ValueError(f"expected a summary object containing {key}")
-        passed = data[key]
-        if type(passed) is not int or passed < 0:
-            raise ValueError(f"{key} must be a nonnegative task count")
-        if task_count is not None and passed > task_count:
-            raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
-        if passed_bounds is not None:
-            min_all_pass, max_all_pass = passed_bounds
-            if not min_all_pass <= passed <= max_all_pass:
+        if not isinstance(data, dict) or all_key not in data:
+            raise ValueError(f"expected a summary object containing {all_key}")
+        keys = [all_key, any_key] if any_key in data else [all_key]
+        for key in keys:
+            passed = data[key]
+            if type(passed) is not int or passed < 0:
+                raise ValueError(f"{key} must be a nonnegative task count")
+            if task_count is not None and passed > task_count:
+                raise ValueError(f"{key} exceeds the {task_count} recorded tasks")
+            if key in bounds:
+                low, high = bounds[key]
+                if not low <= passed <= high:
+                    raise ValueError(
+                        f"{key}={passed} contradicts recorded trials (expected {low}..{high})"
+                    )
+        if any_key in data:
+            # A mixed task contributes to pass_at only, even when other
+            # tasks have unknown outcomes. A single attempt cannot be mixed.
+            difference = data[any_key] - data[all_key]
+            if difference < mixed or (trials == 1 and difference != 0):
                 raise ValueError(
-                    f"{key}={passed} contradicts recorded trials "
-                    f"(expected {min_all_pass}..{max_all_pass})"
+                    f"{any_key}={data[any_key]} and {all_key}={data[all_key]} "
+                    "cannot describe the same trials"
                 )
-        print(f"   ✅ {summary.name}: {key}")
+        print(f"   ✅ {summary.name}: {', '.join(keys)}")
     except (OSError, ValueError) as error:
         print(f"   ❌ {summary}: {error}")
         ok = False

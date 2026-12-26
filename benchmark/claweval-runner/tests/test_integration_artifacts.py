@@ -224,6 +224,57 @@ def test_summary_count_includes_extra_native_tasks(tmp_path, monkeypatch):
     assert _run_cli(tmp_path, monkeypatch, "native", produce) == 0
 
 
+@pytest.mark.parametrize(
+    ("entries", "pass_at", "pass_hat", "exit_code"),
+    [
+        ([{"passed": True}, {"passed": False}], 0, 0, 1),
+        ([{"passed": True}, {"passed": False}], 1, 0, 0),
+        ([{"passed": True, "error": "timeout"}, {"passed": False}], 1, 0, 1),
+        ([{"passed": False}, {}], 1, 0, 0),
+        ([{"passed": False}, {}], 0, 0, 0),
+        ([{}, {}], 0, 1, 1),
+        ([{}], 1, 0, 1),
+        ([{}], True, 1, 1),
+    ],
+)
+def test_integration_checks_any_pass_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entries: list[dict],
+    pass_at: int,
+    pass_hat: int,
+    exit_code: int,
+) -> None:
+    trials = len(entries)
+    key = f"pass_at_{trials}"
+
+    def produce(command: str) -> None:
+        rows = [{"task_id": "T001", "trials": entries}]
+        summary = {key: pass_at, f"pass_hat_{trials}": pass_hat}
+        _write_batch(tmp_path / "traces" / "run", rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=trials) == exit_code
+    if exit_code:
+        assert key in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("pass_at", "exit_code"), [(1, 1), (2, 0)])
+def test_native_extra_cannot_hide_mixed_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pass_at: int, exit_code: int
+) -> None:
+    def produce(command: str) -> None:
+        rows = [
+            {"task_id": "T001", "trials": [{"passed": True}, {"passed": False}]},
+            {"task_id": "T001_extra", "trials": [{}, {}]},
+        ]
+        # Only the extra task can have passed both trials.
+        summary = {"pass_at_2": pass_at, "pass_hat_2": 1}
+        _write_batch(tmp_path / "traces" / "native", rows, summary)
+
+    assert _run_cli(tmp_path, monkeypatch, "native", produce, trials=2) == exit_code
+
+
 def test_native_batch_accepts_unnumbered_success_and_zero_based_error(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": "T001", "trials": [{"trial": 0, "error": "timeout"}, {}]}]
