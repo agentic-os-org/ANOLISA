@@ -508,6 +508,10 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
+如果转换完成后评分器无法启动，仍可用 `--retry-failed` 重试该试次。只要能确认
+原 trace 的身份，运行器就会在 `session_map.json` 中保留 trace 路径，并在
+`batch_results.json` 中保留 token 数，不会将之前的评分计入本次结果。
+
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
 `--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...` 锚定到当前目录，保留字面空格和
