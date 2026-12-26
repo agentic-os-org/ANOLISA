@@ -290,7 +290,7 @@ sandbox 会话还有一层独立策略：默认 sandbox 不开放记忆工具，
 | `userId` | env `USER_ID` → OS `uid` → env `$USER` | 命名空间 `user_id`；校验规则与 Rust 侧一致 |
 | `profile` | `advanced` | profile 门控，以 `MEMORY_PROFILE` env 启动子进程；仅支持 `basic` 与 `advanced` —— 插件在加载阶段拒绝 `expert`（见下文 Profile 含义） |
 | `maxReadBytes` | `1048576`（1 MiB） | 单次 `mem_read` 上限，以 `MEMORY_MAX_READ_BYTES` env 传入 |
-| `maxWriteBytes` | `16777216`（16 MiB） | 单次 `mem_write` 上限，以 `MEMORY_MAX_WRITE_BYTES` env 传入 |
+| `maxWriteBytes` | `16777216`（16 MiB） | 单次写入上限（适用于 `mem_write` 及 `mem_import` 单条导入），以 `MEMORY_MAX_WRITE_BYTES` env 传入 |
 | `sessionId` | env `MEMORY_SESSION_ID` → 新生成 `ses_<random>` | 命名空间挂载会话，必须固定 |
 | `sessionDir` | env `MEMORY_SESSION_DIR` → `/run/anolisa/sessions` | session scratch + log 根目录 |
 
@@ -476,10 +476,12 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 
 Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历或读取前排除 `tasks/` 子树，因此不可读的任务目录或文件不会阻止所请求的导出。MCP `mem_export` 工具包含任务，并继续报告这些任务的读取或遍历错误。
 
-`mem_import` 会在 `overwrite` 清空已有 Markdown 文件之前检查记忆和任务路径。
-空路径、非 Markdown 路径、重复路径、绝对路径、遍历路径、保留路径及符号链接路径
-会使本次导入跳过整库清空。合法条目仍逐项导入，也会替换同路径文件；非法条目列入
-错误列表。`dry_run=true` 只执行校验，不写入，也不创建备份。
+`mem_import` 会在 `overwrite` 清空已有 Markdown 文件之前检查记忆和任务路径，以及
+重建后的 Markdown 大小是否超过 `memory.max_write_bytes`。空路径、非 Markdown 路径、
+重复路径、绝对路径、遍历路径、保留路径、符号链接路径及超限条目都会使本次导入跳过
+整库清空。合法条目仍逐项导入，也会替换同路径文件；非法或超限条目列入错误列表（在
+`strategy="skip-existing"` 下，已存在路径的超限条目同样记为错误而非跳过，原文件
+保持不变）。`dry_run=true` 只执行校验，不写入，也不创建备份。
 对于合法归档的覆盖导入，将被清空的普通 Markdown 文件可以转换为目录，例如将
 `notes/old.md` 转换为目录以导入 `notes/old.md/new.md`。预览也会考虑这类转换；
 符号链接祖先路径仍会被拒绝。
@@ -711,7 +713,7 @@ agent-memory 会去除首尾空白并忽略大小写。空值或纯空白值视�
 | `MEMORY_SESSION_END` | 会话结束动作（`discard` 或 `keep`） | discard |
 | `MEMORY_MOUNT_STRATEGY` | `auto`（别名 `default`）、`userland`（别名 `home`）或 `userns`（别名 `user-ns` 和 `namespace`） | auto |
 | `MEMORY_MAX_READ_BYTES` | 单次读取上限 | 1 MiB |
-| `MEMORY_MAX_WRITE_BYTES` | 单次写入上限 | 16 MiB |
+| `MEMORY_MAX_WRITE_BYTES` | 单次写入上限（适用于 `mem_write` 及 `mem_import` 单条导入） | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | 单次追加上限 | 4 MiB |
 | `MEMORY_INDEX_ENABLED` | 启用 FTS5 索引 | true |
 | `MEMORY_INDEX_TIME_DECAY_LAMBDA` | 时间衰减系数（有限值，≥0） | 0.01 |
