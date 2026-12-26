@@ -408,7 +408,21 @@ starting the batch. This also applies to `--redo` and `--retry-failed` because
 predictions outside the selected batch remain on disk. Older output without
 agent information still uses the instance IDs to resume.
 
-By default, resume skips every instance with a readable result file.
+By default, resume skips instances with readable results. Each new result
+stores the dataset row hash (`row_sha256`) alongside the outcome. An
+interrupted `--redo` can replace the input manifest while the previous
+result is still on disk. Before skipping a selected case, the runner checks
+the row hashes available in both the result and the current input manifest.
+If either differs, for example after a base commit change, the batch stops
+before agent preparation. Use a new `--output` directory to keep both
+versions or `--redo` to rerun the selected cases.
+
+New manifests require a row hash in the corresponding result. If a rerun
+after an upgrade stops after writing the manifest but before replacing
+the legacy result, resume refuses to reuse that result. Run `--redo` again
+to finish the update. For an untouched older run, resume checks the
+manifest hash when available and otherwise falls back to the instance ID.
+
 `--retry-failed` skips only results with `success: true`, so preparation failures,
 agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted
