@@ -18,6 +18,17 @@ const KIND_STYLE: Record<CacheFinding['kind'], string> = {
   expected: 'text-gray-500',
 };
 
+type LoadError = { message: string | null };
+
+function extractErrorMessage(error: unknown): string | null {
+  if (typeof error === 'string') return error.trim() ? error : null;
+  if (error !== null && typeof error === 'object' && 'message' in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) return message;
+  }
+  return null;
+}
+
 function percent(rate: number | null): string {
   return rate === null ? '—' : (rate * 100).toFixed(1) + '%';
 }
@@ -153,11 +164,13 @@ const GroupRow: React.FC<{ group: CacheGroupDiagnosis }> = ({ group }) => {
 export const CacheDiagnosisPanel: React.FC<{ rangeMs: number }> = ({ rangeMs }) => {
   const { t } = useI18n();
   const [diagnosis, setDiagnosis] = useState<CacheDiagnosis | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<LoadError | null>(null);
   const requestIdRef = useRef(0);
 
   const load = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    setDiagnosis(null);
+    setError(null);
     try {
       const endNs = Date.now() * 1_000_000;
       const data = await fetchCacheDiagnosis(endNs - rangeMs * 1_000_000, endNs);
@@ -165,13 +178,19 @@ export const CacheDiagnosisPanel: React.FC<{ rangeMs: number }> = ({ rangeMs }) 
         setDiagnosis(data);
         setError(null);
       }
-    } catch (e: any) {
-      if (requestId === requestIdRef.current) setError(e.message || t('cache.error'));
+    } catch (e: unknown) {
+      if (requestId === requestIdRef.current) {
+        setDiagnosis(null);
+        setError({ message: extractErrorMessage(e) });
+      }
     }
-  }, [rangeMs, t]);
+  }, [rangeMs]);
 
   useEffect(() => {
     void load();
+    return () => {
+      requestIdRef.current += 1;
+    };
   }, [load]);
 
   const groups = (diagnosis?.groups ?? []).filter(group => group.status !== 'no_usage');
@@ -184,7 +203,7 @@ export const CacheDiagnosisPanel: React.FC<{ rangeMs: number }> = ({ rangeMs }) 
         {diagnosis?.truncated && <span className="text-[11px] text-yellow-700">{t('cache.truncated')}</span>}
       </div>
       {error !== null ? (
-        <div className="py-3 text-[12px] text-red-400">{error}</div>
+        <div className="py-3 text-[12px] text-red-400">{error.message ?? t('cache.error')}</div>
       ) : diagnosis === null ? (
         <div className="py-3 text-[12px] text-gray-400">{t('common.loading')}</div>
       ) : groups.length === 0 ? (
