@@ -229,6 +229,32 @@ pub(crate) fn workspace_not_found(workspace: &str) -> Response {
     }
 }
 
+/// Returns the reply to send when a workspace cannot be shown to be free of
+/// active writes, or `None` when it is safe to go on.
+async fn quiescence_refusal(
+    state: &DaemonState,
+    ws_id: &str,
+    registration_path: &Path,
+) -> Option<Response> {
+    let message = match state
+        .check_workspace_quiescent(ws_id, Some(registration_path))
+        .await
+    {
+        crate::state::Quiescence::Safe => return None,
+        crate::state::Quiescence::Writing => {
+            "Workspace has active write operations. Please wait and retry."
+        }
+        crate::state::Quiescence::MonitoringUnavailable => {
+            "Write monitoring is unavailable (the write watcher is stale and re-arming \
+             failed). Please retry after the watcher recovers."
+        }
+    };
+    Some(Response::Error {
+        code: ErrorCode::WriteLockConflict,
+        message: message.to_string(),
+    })
+}
+
 pub async fn checkpoint(
     state: &Arc<DaemonState>,
     workspace: &str,
@@ -258,27 +284,8 @@ pub async fn checkpoint(
     // 2a. Check write-lock quiescence (inotify-based). The workspace write
     // lock is held here, so the registration path is handed to the check
     // directly instead of its opportunistic (never-runnable) heal path.
-    match state
-        .check_workspace_quiescent(&ws.ws_id, Some(&ws.path))
-        .await
-    {
-        crate::state::Quiescence::Safe => {}
-        crate::state::Quiescence::Writing => {
-            return Ok(Response::Error {
-                code: ErrorCode::WriteLockConflict,
-                message: "Workspace has active write operations. Please wait and retry."
-                    .to_string(),
-            })
-        }
-        crate::state::Quiescence::MonitoringUnavailable => {
-            return Ok(Response::Error {
-                code: ErrorCode::WriteLockConflict,
-                message:
-                    "Write monitoring is unavailable (the write watcher is stale and re-arming \
-                     failed). Please retry after the watcher recovers."
-                        .to_string(),
-            })
-        }
+    if let Some(refusal) = quiescence_refusal(state, &ws.ws_id, &ws.path).await {
+        return Ok(refusal);
     }
 
     // 3. Check snapshot ID uniqueness within this workspace
@@ -424,6 +431,13 @@ pub async fn rollback(
 
     if let Err(resp) = reject_missing_snapshot(&ws.index, &resolved_id) {
         return Ok(*resp);
+    }
+
+    // 4a. Swapping the live subvolume under an active writer strands its open
+    // files on the old subvolume and loses those writes, so refuse like
+    // checkpoint and guarded rollback do.
+    if let Some(refusal) = quiescence_refusal(state, &ws.ws_id, &ws.path).await {
+        return Ok(refusal);
     }
 
     // 5. Rollback via backend (includes warmup, snapshot, cleanup)
@@ -2658,6 +2672,73 @@ mod tests {
         async fn get_usage(&self) -> anyhow::Result<(u64, u64)> {
             unimplemented!()
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_waits_for_active_writes_to_stop() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("busy-data");
+        let backend = Arc::new(PartialFailBackend::new(
+            data_root.clone(),
+            std::iter::empty(),
+        ));
+        let state = Arc::new(crate::state::DaemonState::new(
+            test_config(),
+            backend.clone() as Arc<dyn StorageBackend>,
+            tmp.path().join("state"),
+        ));
+        let ws_id = "ws-busy";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        std::fs::write(subvol.join("content"), b"non-empty").unwrap();
+        let ws_path = tmp.path().join("ws-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+        state
+            .register_workspace(
+                ws_id.to_string(),
+                ws_path.clone(),
+                chain_index(&ws_path, ws_id, 2),
+            )
+            .unwrap();
+        state.register_watcher(
+            ws_id.to_string(),
+            crate::fs_watcher::WorkspaceWatcher::start(&ws_path).unwrap(),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = stop.clone();
+            let mut log = std::fs::File::create(ws_path.join("build.log")).unwrap();
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    log.write_all(b"line\n").unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+        let busy = rollback(&state, ws_id, Some("snap-2"), None).await;
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+
+        let busy = busy.unwrap();
+        assert!(
+            matches!(
+                busy,
+                Response::Error {
+                    code: ErrorCode::WriteLockConflict,
+                    ..
+                }
+            ),
+            "{busy:?}"
+        );
+        assert_eq!(backend.rollback_calls.load(Ordering::SeqCst), 0);
+
+        let idle = rollback(&state, ws_id, Some("snap-2"), None).await.unwrap();
+        assert!(matches!(idle, Response::RollbackOk { .. }), "{idle:?}");
+        assert_eq!(backend.rollback_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
