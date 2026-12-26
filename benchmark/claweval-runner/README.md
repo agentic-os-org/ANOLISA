@@ -214,6 +214,11 @@ file into the CLI's `--message` argument after process creation.
 The CLI and gateway still enforce their own input limits. Image
 prompts continue to use HTTP.
 
+Each CLI turn runs in its own process group. The runner captures that group ID
+before waiting so surviving background grandchildren are terminated with
+`SIGKILL` after normal exit, timeout, or interruption without querying a reaped
+or recycled PID, and reaps the CLI process on interruption.
+
 On the first turn, the runner looks for a transcript created or updated during
 the request. If neither the CLI nor the image gateway writes one, the trial
 reports `session_file_missing` and skips grading. An unchanged transcript from
