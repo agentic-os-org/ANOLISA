@@ -100,15 +100,54 @@ fn preparation_deduplicates_enabled_providers_and_skips_disabled_references() {
     fixture.assert_reaped();
 }
 
-#[test]
-fn failed_optional_discovery_keeps_the_mandatory_provider() {
-    let fixture = Fixture::new();
+fn mixed_providers(fixture: &Fixture) -> serde_json::Value {
     let mut document = fixture.document();
     document["spec"]["providers"]["optional"] = document["spec"]["providers"]["policy"].clone();
     let after = &mut document["spec"]["events"]["tool.after"]["steps"][0];
     after["provider"] = json!("optional");
     after["assurance"] = json!("best_effort");
     after["on_error"] = json!("report");
+    document
+}
+
+#[test]
+fn optional_observer_needs_no_release_generation_even_when_it_opts_in() {
+    let fixture = Fixture::new();
+    let mut document = mixed_providers(&fixture);
+    let argv = &mut document["spec"]["providers"]["optional"]["transport"]["argv"];
+    let observer = r#"
+import json, sys
+req = json.load(sys.stdin)
+reply = dict(api_version=req["api_version"], request_id=req["request_id"], status="ok")
+if req["method"] == "describe":
+    reply.update(approval_release=True, operations=[
+        dict(name="record", events=["tool.after"], effects=["observe"])])
+elif req["method"] == "invoke":
+    reply.update(input_digest=req["input_digest"], effects=[])
+json.dump(reply, sys.stdout)
+"#;
+    *argv = json!([argv[0], "-I", "-c", observer]);
+    let host = fixture.prepare(&document);
+    assert_eq!(host.steps().len(), 2);
+    assert!(host.steps().iter().any(|step| step.provider == "policy"));
+    assert!(host.policy().providers()["optional"]
+        .description
+        .approval_release());
+    assert!(!host.accepts_approval_release("optional"));
+    let cancelled = AtomicBool::new(false);
+    let value = event("tool.after", "observe");
+    let selected = host
+        .event(value, Instant::now() + TIMEOUT, &cancelled)
+        .unwrap();
+    let invocation = selected.invoke("record").unwrap();
+    assert!(invocation.result.is_ok());
+    assert!(invocation.record.request_id.starts_with("aw-"));
+}
+
+#[test]
+fn failed_optional_discovery_keeps_the_mandatory_provider() {
+    let fixture = Fixture::new();
+    let mut document = mixed_providers(&fixture);
     for command in [
         "/missing-compression-provider",
         "missing-compression-provider",

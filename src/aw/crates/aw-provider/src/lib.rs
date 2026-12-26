@@ -32,6 +32,18 @@ pub const REQUEST_SCHEMA: &str = include_str!("../schemas/request-v1alpha2.schem
 /// Bundled response schema; correlation and effect checks also require a request.
 pub const RESPONSE_SCHEMA: &str = include_str!("../schemas/response-v1alpha2.schema.json");
 
+/// Terminal states that release resources reserved by a tool approval.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseOutcome {
+    /// The presenter rejected the request.
+    Denied,
+    /// The caller, presenter or approval snapshot is no longer available.
+    Cancelled,
+    /// The approval deadline elapsed.
+    Expired,
+}
+
 /// Errors omit message bodies, configuration values and untrusted diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

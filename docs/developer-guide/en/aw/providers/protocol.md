@@ -19,15 +19,18 @@ The Host (`aw-host`) executes Providers via `aw-exec`, and `aw-adapter` adopts r
 
 In Rust, `Protocol::new` compiles both schemas offline, `Protocol::parse_request` validates requests, and `Protocol::check_response` returns `Reply::Description`, `Reply::Configuration`, or `Reply::Invocation`.
 
-## Three methods
+<a id="three-methods"></a>
+
+## Provider methods
 
 Every request includes `api_version`, `method`, and `request_id`; the Provider must echo `api_version` and `request_id`.
 
 | Method | Called when | Key request fields | Key success response fields |
 | --- | --- | --- | --- |
-| `describe` | Discovery / admission | `api_version`, `method`, `request_id` | `operations[]` (`name`, `events`, `effects`, optional `event_adapters`) |
+| `describe` | Discovery / admission | `api_version`, `method`, `request_id` | `operations[]` (`name`, `events`, `effects`, optional `event_adapters`), optional `approval_release` |
 | `validate_config` | Config admission | `config` (private JSON object) | `status: "ok"` (or `status: "error"`, `error_code`) |
 | `invoke` | Runtime Hook evaluation | `operation`, `config`, `config_revision`, `budget_ms`, `allowed_effects`, `input_digest`, `identity`, `event` | `input_digest` (echoed), `effects[]` |
+| [`approval_release`](#optional-approval-release) | An opted-in Provider's `tool.before` approval ends without permission | `invoke_request_id`, `approval_id`, `event_id`, `step_id`, `outcome`, `config` | `status: "ok"` |
 
 ### `describe`
 
@@ -132,6 +135,42 @@ Each event below requires a concrete instance and session (see [Model send check
 
 - **Compaction context opt-in**: By default, `compact.before` sends metadata only (`event.native: {}`). To share `event.compaction_context` (`{"scope":"selected"|"history","messages":[...]}`, 1–4096 objects, `<= 256 KiB`) with one structured Provider, the deployer must set `include_compaction_context: true` on that Provider's top-level definition (not inside private `config`). See [compress2file](../../../../../providers/compress2file/README.md).
 - **API family mapping**: `responses` (OpenAI Responses, Codex `wire_api="responses"`, Pi `openai-responses`), `chat-completions` (Pi `openai-completions`), `anthropic-messages` (Pi `anthropic-messages`).
+
+## Optional approval release
+
+If your Provider reserves resources for a `tool.before` request, add `"approval_release": true` to the top level of its `describe` response.
+Upgrade the Host first. Older Hosts reject unknown fields. Omit the field or set it to `false` to disable notifications.
+
+After a pending `ask` ends without approval, AW sends at most one `approval_release` request to the originating Provider.
+The outcome is `denied` for rejection, `expired` for approval timeout, or `cancelled` for cancellation, disconnection, closure or a changed snapshot.
+Successful approvals and native `permission.request` prompts do not send this notification.
+
+```json
+{"api_version":"aw-provider/v1alpha2","method":"approval_release","request_id":"release-1","invoke_request_id":"invoke-1","approval_id":"approval-1","event_id":"event-1","step_id":"confirm","outcome":"denied","config":{}}
+```
+
+```json
+{"api_version":"aw-provider/v1alpha2","request_id":"release-1","status":"ok"}
+```
+
+Match the full `invoke_request_id` to the original `invoke` request ID. Release only that reservation.
+If the target requires an opted-in Provider for a mandatory step or route, AW generates a random prefix at discovery.
+This prefix keeps invocation IDs distinct across restarts and PID namespaces.
+Providers that only perform `best_effort` observations on this target cannot request approval. Their invocation IDs keep the standard format.
+The message also identifies the approval, Service event and step. It carries the original Provider configuration and omits tool and session data.
+Echo the notification's own `request_id` and return only the acknowledgement above, or a standard error.
+AW rejects effects and decisions on this channel.
+
+AW returns the denial before cleanup. When you release an instance, AW waits for its cleanup to finish before it confirms the release.
+If the release times out, the instance stays in the `draining` state. Keep the instance files and retry the release.
+
+The exchange has an independent deadline of at most 250 ms, capped by the Provider timeout and the cleanup caller's deadline.
+On timeout, AW sends SIGTERM to the process group. The wrapper has up to 250 ms to stop nested commands before forced cleanup. Group verification has a separate one-second limit.
+AW reserves separate cleanup slots, up to the smaller of 8 and `spec.daemon.limits.calls`. AW skips delivery and records `release_limit` when all cleanup slots are busy. Make release idempotent and retain an expiry fallback for lost notifications.
+
+If notification fails, AW keeps the tool blocked and records the failure in the private approval audit.
+If AW cannot create or append to that audit, it increments `result.approval_release_audit_gaps` in `aw service status`.
+The primary audit health stays unchanged.
 
 ## Offline admission
 

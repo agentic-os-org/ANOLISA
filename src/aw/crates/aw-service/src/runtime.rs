@@ -54,6 +54,7 @@ struct Instance {
     reload: Option<policy::Reload>,
     policy_update: Arc<Mutex<()>>,
     release: Arc<Mutex<()>>,
+    approval_releases: Arc<()>,
     host: Arc<Host>,
     routes: Option<Arc<aw_core::routes::PreparedRoutes>>,
     closing: bool,

@@ -3,11 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+mod approval_release;
 mod decision;
 mod event;
 mod report;
 mod transport;
 
+pub use approval_release::{ApprovalRelease, RELEASE_TIMEOUT};
 pub use aw_core::admission::AdapterCapabilities;
 pub use decision::BindingContext;
 pub use event::{Event, ResultState};
@@ -119,6 +121,7 @@ enum ProviderKind {
 
 struct Provider {
     kind: ProviderKind,
+    release_generation: Option<approval_release::Generation>,
     include_process_identity: bool,
     command: CommandSpec,
     config: Value,
@@ -434,11 +437,15 @@ impl Host {
         event_id: Option<&str>,
         step_id: Option<&str>,
     ) -> Result<CallRecord, Error> {
-        Ok(CallRecord {
-            event_id: event_id.map(str::to_owned),
-            step_id: step_id.map(str::to_owned),
-            ..call_record(self.revision(), self.target(), provider, method)?
-        })
+        let mut record = call_record(self.revision(), self.target(), provider, method)?;
+        record.event_id = event_id.map(str::to_owned);
+        record.step_id = step_id.map(str::to_owned);
+        if method == Method::Invoke {
+            if let Some(generation) = self.release_generation(provider) {
+                record.request_id = generation.invoke_id(&record.request_id);
+            }
+        }
+        Ok(record)
     }
 
     fn transport<'a>(
@@ -463,7 +470,7 @@ impl PreparedProviders {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
-        'providers: for (name, provider) in &self.providers {
+        'providers: for (name, provider) in &mut self.providers {
             if provider.kind != ProviderKind::Structured {
                 continue;
             }
@@ -514,6 +521,10 @@ impl PreparedProviders {
             else {
                 return Err(Error::Invalid("unexpected preparation reply type"));
             };
+            // Optional-only observers cannot ask. Their discovery needs no entropy.
+            if mandatory.contains(name.as_str()) && description.approval_release() {
+                provider.release_generation = Some(approval_release::Generation::new()?);
+            }
             self.evidence.insert(
                 name.clone(),
                 ProviderEvidence {
@@ -598,6 +609,7 @@ fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> 
     let output_bytes = positive(&value["max_output_bytes"])?;
     Ok(Provider {
         kind,
+        release_generation: None,
         include_process_identity: value["include_process_identity"] == true,
         command: CommandSpec {
             program: PathBuf::from(program),
