@@ -492,7 +492,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         config_path = str(validate_file_path(config_path, label="config_path"))
     from .infra import (_resolve_config_path, cleanup_mock_services,
                         configure_tools, kill_mcp_bridges, reset_services,
-                        restart_gateway, start_mock_services)
+                        restart_gateway, start_mock_services, UserBusError)
     from claw_eval.config import SandboxConfig
     from claw_eval.models.task import TaskDefinition
     from claw_eval.runner.sandbox_runner import SandboxRunner
@@ -541,8 +541,10 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             try:
                 if not restart_gateway(active_config_path, gateway_port):
                     return {"task_id": task_id, "error": "Gateway restart timed out"}
-            except RuntimeError as e:
+            except UserBusError as e:
                 return {"task_id": task_id, "error": f"Gateway user-bus check failed: {e}"}
+            except RuntimeError as e:
+                return {"task_id": task_id, "error": f"Gateway restart failed: {e}"}
 
             # Reserve a common stem for snapshots and any pre-conversion archive.
             snapshot_stem = f"{task_id}_{os.urandom(4).hex()}"
