@@ -282,6 +282,22 @@ int main(void) {{
         CHECK(stub_copy_to_calls == 0, "negative offset must not call copy_to_user");
     }}
 
+    /* 2b. NULL and negative write offsets must return -EINVAL without copying */
+    reset_stub_counters();
+    rc = chardev_write(NULL, "x", 1, NULL);
+    CHECK(rc == -EINVAL, "NULL write offset must return -EINVAL");
+    CHECK(stub_copy_from_calls == 0, "NULL write offset must not call copy_from_user");
+    loff_t neg_write_offsets[] = {{ -1, -64, LLONG_MIN }};
+    for (size_t i = 0; i < sizeof(neg_write_offsets) / sizeof(neg_write_offsets[0]); i++) {{
+        reset_stub_counters();
+        off = neg_write_offsets[i];
+        rc = chardev_write(NULL, "x", 1, &off);
+        CHECK(rc == -EINVAL, "negative write offset must return -EINVAL");
+        CHECK(off == neg_write_offsets[i], "negative write offset must remain unchanged");
+        CHECK(stub_copy_from_calls == 0, "negative write offset must not call copy_from_user");
+        CHECK(message_size == 23, "rejected write must not change message_size");
+    }}
+
     /* 3. Large offsets (>= message_size, including > 32-bit) must return 0 */
     loff_t large_offsets[] = {{ 23, 1000, 0x100000000LL }};
     for (size_t i = 0; i < sizeof(large_offsets) / sizeof(large_offsets[0]); i++) {{

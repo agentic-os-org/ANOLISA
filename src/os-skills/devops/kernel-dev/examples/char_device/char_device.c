@@ -104,6 +104,10 @@ static ssize_t chardev_write(struct file *file, const char __user *buf, size_t c
     char tmp[BUFFER_SIZE];
     size_t bytes_to_write;
 
+    if (!offset || *offset < 0) {
+        return -EINVAL;
+    }
+
     bytes_to_write = count < (size_t)(BUFFER_SIZE - 1) ? count : (size_t)(BUFFER_SIZE - 1);
     if (bytes_to_write > 0) {
         if (copy_from_user(tmp, buf, bytes_to_write) != 0) {
