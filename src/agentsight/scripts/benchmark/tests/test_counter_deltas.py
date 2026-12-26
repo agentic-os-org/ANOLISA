@@ -97,3 +97,102 @@ def test_html_counter_delta_preserves_missing_and_single_sample_results() -> Non
     assert plot_metrics.counter_delta([None, None]) is None
     assert plot_metrics.counter_delta([None, 7, None]) == 0
     assert plot_metrics.counter_delta([3, None, 5]) == 2
+
+
+def _render_report(tmp_path: Path, metrics_text: str) -> str:
+    metrics = tmp_path / "metrics.csv"
+    metrics.write_text(metrics_text, encoding="utf-8")
+    output = tmp_path / "metrics-report.html"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SINGLE_RUN_DIR / "plot_metrics.py"),
+            str(metrics),
+            "--output",
+            str(output),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return output.read_text(encoding="utf-8")
+
+
+def test_html_report_marks_missing_eviction_and_drop_counters(tmp_path: Path) -> None:
+    report = _render_report(
+        tmp_path,
+        "monotonic_timestamp,process_alive,rss_mb\n0,1,20\n1,1,20\n",
+    )
+    assert (
+        '<div class="label">淘汰次数</div><div class="value">—</div>'
+        '<div class="sub"><span class="status status-warning">' in report
+    )
+    assert (
+        '<div class="label">丢弃次数</div><div class="value">—</div>'
+        '<div class="sub"><span class="status status-warning">' in report
+    )
+    assert "<span>未记录</span></span>运行期间累计" in report
+    assert "<span>未记录</span></span>Ring buffer + Channel + FFI" in report
+    assert '<div class="empty"><span class="status status-warning">' in report
+    assert "未记录连接淘汰、Ring buffer 丢弃、Channel 丢弃或 FFI 丢弃" in report
+    assert "<span>无丢失</span>" not in report
+
+
+def test_html_report_keeps_recorded_zero_counters_clean(tmp_path: Path) -> None:
+    report = _render_report(
+        tmp_path,
+        "monotonic_timestamp,process_alive,rss_mb,eviction_count,"
+        "ring_buffer_dropped,channel_dropped,ffi_dropped\n"
+        "0,1,20,0,0,0,0\n"
+        "1,1,20,0,0,0,0\n",
+    )
+    assert (
+        '<div class="label">淘汰次数</div><div class="value">0</div>'
+        '<div class="sub"><span class="status status-good">' in report
+    )
+    assert (
+        '<div class="label">丢弃次数</div><div class="value">0</div>'
+        '<div class="sub"><span class="status status-good">' in report
+    )
+    assert "<span>无</span></span>运行期间累计" in report
+    assert "<span>无</span></span>Ring buffer + Channel + FFI" in report
+    assert '<div class="empty"><span class="status status-good">' in report
+    assert "<span>无丢失</span>" in report
+    assert "未记录连接淘汰" not in report
+
+
+def test_html_report_marks_incomplete_loss_counters(tmp_path: Path) -> None:
+    report = _render_report(
+        tmp_path,
+        "monotonic_timestamp,process_alive,rss_mb,eviction_count\n"
+        "0,1,20,0\n"
+        "1,1,20,0\n",
+    )
+    assert (
+        '<div class="label">淘汰次数</div><div class="value">0</div>'
+        '<div class="sub"><span class="status status-good">' in report
+    )
+    assert (
+        '<div class="label">丢弃次数</div><div class="value">—</div>'
+        '<div class="sub"><span class="status status-warning">' in report
+    )
+    assert '<div class="empty"><span class="status status-warning">' in report
+    assert "未检测到丢失增量，无法确认无丢失" in report
+    assert "<span>无丢失</span>" not in report
+
+
+def test_html_report_requires_two_samples_for_counter_kpis(tmp_path: Path) -> None:
+    report = _render_report(
+        tmp_path,
+        "monotonic_timestamp,process_alive,rss_mb,eviction_count,"
+        "ring_buffer_dropped,channel_dropped\n"
+        "0,1,20,5,5,0\n",
+    )
+    assert (
+        '<div class="label">淘汰次数</div><div class="value">—</div>'
+        '<div class="sub"><span class="status status-warning">' in report
+    )
+    assert (
+        '<div class="label">丢弃次数</div><div class="value">—</div>'
+        '<div class="sub"><span class="status status-warning">' in report
+    )
+    assert 'data-chart="chart-loss"' in report

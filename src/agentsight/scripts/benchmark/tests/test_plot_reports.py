@@ -354,3 +354,108 @@ def test_duplicate_times_use_one_reading_for_both_adjacent_segments():
     assert grid == [0, 0.5, 1, 1.5, 2]
     assert base == [0, 10, 20, 30, 40]
     assert opt == [None, 10, 20, 30, None]
+
+
+def _render_metrics(tmp_path: Path, metrics_text: str, extra: dict[str, str] | None = None) -> str:
+    import plot_metrics
+
+    metrics = tmp_path / "metrics.csv"
+    metrics.write_text(metrics_text, encoding="utf-8")
+    for name, content in (extra or {}).items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    output = tmp_path / "metrics-report.html"
+    argv = ["plot_metrics.py", str(metrics), "--output", str(output)]
+    original = sys.argv
+    sys.argv = argv
+    try:
+        plot_metrics.render(plot_metrics.parse_args())
+    finally:
+        sys.argv = original
+    return output.read_text(encoding="utf-8")
+
+
+def _kpi_html(report: str, label: str) -> str:
+    start = report.index(f'<div class="label">{label}</div>')
+    end = report.index("</div></div>", start)
+    return report[start:end]
+
+
+@pytest.mark.parametrize(
+    ("samples", "value", "status", "status_label"),
+    [
+        ("1,1,1", "存活", "status-good", "正常"),
+        ("1,1,0", "未存活", "status-critical", "检查日志"),
+        ("1,0,1", "未存活", "status-critical", "检查日志"),
+    ],
+)
+def test_process_kpi_requires_every_alive_sample(
+    tmp_path: Path, samples: str, value: str, status: str, status_label: str
+) -> None:
+    rows = "".join(
+        f"{index},{alive},20\n" for index, alive in enumerate(samples.split(","))
+    )
+    report = _render_metrics(
+        tmp_path, "monotonic_timestamp,process_alive,rss_mb\n" + rows
+    )
+    block = _kpi_html(report, "进程状态")
+    assert f'<div class="value">{value}</div>' in block
+    assert f'<span class="status {status}">' in block
+    assert f"<span>{status_label}</span>" in block
+
+
+def test_process_kpi_without_liveness_evidence_is_unknown(tmp_path: Path) -> None:
+    report = _render_metrics(tmp_path, "monotonic_timestamp,rss_mb\n0,20\n1,20\n")
+    block = _kpi_html(report, "进程状态")
+    assert '<div class="value">—</div>' in block
+    assert '<span class="status status-warning">' in block
+    assert "<span>未记录</span>" in block
+
+
+def test_process_kpi_safety_stop_overrides_alive_samples(tmp_path: Path) -> None:
+    report = _render_metrics(
+        tmp_path,
+        "monotonic_timestamp,process_alive,rss_mb\n0,1,20\n1,1,20\n",
+        {"safety-stop.json": "{}"},
+    )
+    block = _kpi_html(report, "进程状态")
+    assert '<div class="value">未存活</div>' in block
+    assert '<span class="status status-critical">' in block
+    assert "触发了安全停止" in block
+
+
+def test_process_kpi_summary_takes_precedence_over_samples(tmp_path: Path) -> None:
+    report = _render_metrics(
+        tmp_path,
+        "monotonic_timestamp,process_alive,rss_mb\n0,1,20\n1,0,20\n",
+        {"run-summary.json": json.dumps({"process_survived": True})},
+    )
+    block = _kpi_html(report, "进程状态")
+    assert '<div class="value">存活</div>' in block
+    assert '<span class="status status-good">' in block
+
+
+def test_resource_leak_verdict_reports_insufficient_samples() -> None:
+    from plot_metrics import resource_leak_section
+
+    html = resource_leak_section(
+        {
+            "resources": {
+                "threads": {"first": 5, "last": 5, "max": 5, "slope_per_hour": None},
+                "file_descriptors": {
+                    "first": 3,
+                    "last": 4,
+                    "max": 4,
+                    "slope_per_hour": 2.5,
+                },
+                "active_connections": {
+                    "first": 4,
+                    "last": 2,
+                    "max": 4,
+                    "slope_per_hour": -1.0,
+                },
+            }
+        }
+    )
+    assert "<td>样本不足</td>" in html
+    assert "<td>需关注</td>" in html
+    assert "<td>未增长（窗口过短）</td>" in html

@@ -96,9 +96,9 @@ python3 scripts/benchmark/single_run/plot_metrics.py \
 | RSS slope | RSS 对时间的最小二乘斜率，单位 MiB/h；正值表示仍在增长 |
 | Peak CPU | CPU 峰值和平均值 |
 | Peak in-flight | `pending_connection_count` 峰值 |
-| Evictions | `eviction_count` 在窗口内的增量；大于 0 标为警告 |
-| Drops | `ring_buffer_dropped`、`channel_dropped`、`ffi_dropped` 的增量之和；大于 0 标为严重 |
-| Process | 进程是否存活。优先用 `run-summary.json` 的 `process_survived`，否则用 `process_alive` 列；存在 `safety-stop.json` 时判为未存活 |
+| Evictions | `eviction_count` 在窗口内的增量；大于 0 标为警告，缺少该列或有效样本不足两个时显示“未记录” |
+| Drops | `ring_buffer_dropped`、`channel_dropped`、`ffi_dropped` 的增量之和；大于 0 标为严重，缺少 Ring buffer/Channel 计数或有效样本不足两个时显示“未记录” |
+| Process | 进程是否存活。优先用 `run-summary.json` 的 `process_survived`，否则要求 `process_alive` 列的全部有效样本存活；缺少存活证据时显示“未记录”，存在 `safety-stop.json` 时判为未存活 |
 | Effective QPS / TPS | `run-summary.json` 的 `effective_qps` 和 `tokens_per_second` |
 | Latency P50/P95/P99 | `run-summary.json` 的 `latency_ms` |
 | RSS average / warmup slope | RSS 平均值，以及跳过 `--warmup-seconds` 后的线性斜率 |
@@ -127,8 +127,8 @@ python3 scripts/benchmark/single_run/plot_metrics.py \
 | Stability | 表格 | Panic、abort、OOM、重启、exit code、trace survived、安全停止、cgroup OOM |
 | Fault injection | 表格 | fault 类型、次数、期望分类、实际结果；缺少 `fault-results.json` 时显示未运行 |
 | CPU and resources | CPU / Threads / File descriptors | `cpu_pct`、`threads`、`file_descriptors` |
-| Resource leak | 表格 | 线程/FD/Socket 首末值、最大值和斜率 |
-| Loss | Cumulative loss counters | `eviction_count`、`ring_buffer_dropped`、`channel_dropped`、`ffi_dropped`；全部为 0 时显示绿色的“无丢失”空状态 |
+| Resource leak | 表格 | 线程/FD/Socket 首末值、最大值和斜率；斜率无法计算（样本不足或时间戳无变化）时结论为“样本不足” |
+| Loss | Cumulative loss counters | `eviction_count`、`ring_buffer_dropped`、`channel_dropped`、`ffi_dropped`；全部已记录计数为 0 且 Ring buffer/Channel 至少有两个样本时显示绿色的“无丢失”空状态，计数缺失或样本不足时显示黄色的“未记录/未检测到丢失增量”空状态 |
 | Progress | Completed events per second | 对累计 `completed` 计数器求导，再做 5 点滑动平均 |
 
 报告末尾的可折叠汇总表列出每个指标的 First、Last、Min、Max、Avg、P95 和每小时斜率；
