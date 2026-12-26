@@ -101,17 +101,105 @@ def get_page_content(url, final_urls=None):
         return None
 
 
+_TRANSPARENT_INLINE_TAGS = frozenset({
+    "abbr", "acronym", "bdi", "bdo", "big", "cite", "data", "dfn", "font",
+    "ins", "label", "mark", "small", "span", "time", "tt", "u", "var", "wbr",
+})
+_INVISIBLE_MARKUP_NODES = frozenset({"Comment", "Doctype"})
+_EMPHASIS_TAGS = frozenset({"b", "strong", "em", "i"})
+
+
+def _is_transparent_container(node: Any) -> bool:
+    """Return True when markdownify renders node as its children alone."""
+    name = getattr(node, "name", None)
+    if name in _TRANSPARENT_INLINE_TAGS:
+        return True
+    if name == "a":
+        href = node.get("href")
+        return not (isinstance(href, str) and href)
+    return False
+
+
+def _is_chomping_anchor(node: Any) -> bool:
+    """Return True for an anchor without an href, whose convert_a chomps text."""
+    return getattr(node, "name", None) == "a" and _is_transparent_container(node)
+
+
+def _leading_markdown_kind(node: Any, leading: bool = False) -> Optional[str]:
+    """Classify how a node's Markdown starts: word, emphasis, other, or None.
+
+    `leading` marks content at the start of an href-less anchor, whose
+    convert_a chomps leading whitespace before rendering.
+    """
+    if isinstance(node, str):
+        if type(node).__name__ in _INVISIBLE_MARKUP_NODES:
+            return None
+        text = node.lstrip() if leading else node
+        if not text:
+            return None
+        if text[0].isspace():
+            return "other"
+        return "word" if text[0].isalnum() else "other"
+    name = getattr(node, "name", None)
+    if name is None:
+        return None
+    if name in _EMPHASIS_TAGS:
+        if not node.get_text(strip=True) and node.find("img") is None:
+            return None
+        lead = re.match(r"[\t \r\n]+", node.get_text())
+        if not leading and lead and "\n" not in lead.group(0) and "\r" not in lead.group(0):
+            return "other"
+        return "emphasis"
+    if not _is_transparent_container(node):
+        return "other"
+    anchor = _is_chomping_anchor(node)
+    for child in node.children:
+        kind = _leading_markdown_kind(child, leading or anchor)
+        if kind is not None:
+            return kind
+    return None
+
+
+def _following_label_target(label: Any, body: Any) -> Tuple[Optional[str], Any]:
+    """Return the kind and insertion node for content after label."""
+    node = label
+    following = label.next_sibling
+    while True:
+        while following is not None:
+            if (
+                isinstance(following, str)
+                and not following.strip()
+                and following.next_sibling is None
+                and any(_is_chomping_anchor(parent) for parent in node.parents)
+            ):
+                following = None
+                continue
+            kind = _leading_markdown_kind(following)
+            if kind is not None:
+                return kind, node
+            following = following.next_sibling
+        parent = node.parent
+        if parent is None or parent is body or not _is_transparent_container(parent):
+            return None, node
+        node = parent
+        following = parent.next_sibling
+
+
 def _separate_bold_labels(body: Any) -> None:
-    """Let CommonMark close bold warning labels before the following word."""
+    """Let CommonMark close bold warning labels before the following word.
+
+    Out of scope: tags markdownify flattens or drops (unknown/ruby-like tags,
+    empty linked anchors, empty code) and symbol-leading text (emoji, ©).
+    """
     for label in body.find_all(["b", "strong"]):
         if not label.get_text().endswith((":", "：")):
             continue
-        following = label.next_sibling
-        if not isinstance(following, str) or not following[:1].isalnum():
-            continue
         if label.find_parent(["pre", "code", "kbd", "samp", re.compile(r"^h[1-6]$")]):
             continue
-        label.insert_after(" ")
+        kind, target = _following_label_target(label, body)
+        if kind not in ("word", "emphasis"):
+            continue
+        target.insert_after(" ")
 
 
 # Tags that markdownify renders as block-level elements.
