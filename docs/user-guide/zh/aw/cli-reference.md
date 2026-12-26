@@ -423,6 +423,9 @@ SDK 预加载模块直接连接服务。启动器不会驻留，也不会检查�
 AW 会拒绝直接子进程和间接后代进程。
 当 AW 无法使用服务时，强制策略（`required`）会在 `exec` 前终止启动。
 如果策略允许 `native_fallback`，应用会跳过 Profile 预加载，按原生方式启动。
+如果 AW 必须终止启动辅助进程且无法确认清理结果，AW 会尝试在私有启动目录中写入
+`service-cleanup-unconfirmed`。如果该文件存在，请在重试前执行
+`aw service status --config FILE` 检查服务状态。
 
 ## `aw instance setup`、`prepare` 与 `release`
 

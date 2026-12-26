@@ -12,6 +12,7 @@ from aw_sdk._source_helpers import tool_executed
 from aw_sdk.transport import AwError
 
 if TYPE_CHECKING:
+    from aw_sdk._profile_call import Invocation
     from aw_sdk._profile_stream import _Request
     from aw_sdk.client import Task
     from aw_sdk.profile_source import ProfileSource
@@ -122,6 +123,7 @@ def dispose_after_failure(
     source: ProfileSource,
     request: _Request,
     admission: ExitStack,
+    call: Invocation,
 ) -> None:
     """Keep the original restoration failure while the call still owns cleanup."""
     try:
@@ -129,7 +131,7 @@ def dispose_after_failure(
             value.close()
         elif is_deferred(value):
             _reject_foreign_future(value, source, request, admission)
-            source._sync(_reject_deferred(value))
+            source._sync(_reject_deferred(value), call, after=True)
     except BaseException as cleanup:  # noqa: BLE001 - The caller re-raises the carrier failure.
         if (
             isinstance(cleanup, AwError)

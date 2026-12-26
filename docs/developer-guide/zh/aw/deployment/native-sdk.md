@@ -254,7 +254,8 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    空闲时可用 `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` 断开。
    应用退出后删除 `setup` 列出的启动文件。
 
-   使用 Worker 的 Node.js Profile 可在异步调用返回后继续清理。预加载入口保留应用退出状态。
+   在 Node.js 中，自动释放 Scope 失败时，SDK 保留同步或异步调用的结果、异常或取消原因。
+   Worker 可在异步调用返回后继续清理。预加载入口保留应用退出状态。
    如需在退出前确认清理完成，从 `@anolisa/aw-sdk/profile-preload` 导入
    `preloadedProfileSource`，执行 `await preloadedProfileSource.teardown()`。
    单独处理 `source_cleanup_unconfirmed`，保留原调用结果。
@@ -328,6 +329,19 @@ Promise 或迭代器，SDK 会在工具执行后报错。若异常的 `tool_exec
 或 `toolExecuted`（TypeScript）为 true，请勿重试该工具。
 
 ### 验证顺序与边界事项
+
+Python 限制同步 Profile 调用等待事件循环的时间。Node.js 限制每次等待 Profile Worker 回复的时间。
+取消异步调用后，调用方结束等待。Worker 保留 Scope，直到已取消的 RPC 清理完成。
+未收到回复时，SDK 可能报告 `source_unavailable`。重试前请检查执行标记。
+
+使用 `native_fallback` 时，如果已准入的后置观察在本地等待超时，SDK 可为默认的
+`$aw.observe` 步骤和配置了 `best_effort` 的步骤保留当前可交付的结果。
+所有受影响步骤都必须使用 `on_error: report` 且没有控制效果。
+SDK 仍传递 Hook 明确返回的错误和取消原因。受保护的结果须通过强制检查后才能交付。
+
+在 Python 中检查 `ProfileSource.last_bridge_code`，在 Node.js 中检查 `ProfileSource.lastBridgeCode`。
+初始值分别为 `None` 和 `undefined`。SDK 在上述超时后交付结果时，将该值设为 `source_unavailable`。
+同一 Profile 的所有并发调用共享该值。后续调用成功时保留该值。
 
 - **固定阶段顺序**：双语言 SDK 均按 `probe()`（检查声明与已加载目标）-> `install()`（安装导入钩子）->
   `verify()`（加载自定义模块并核验指纹和包装；内置目标仍按需加载）-> `activate()`（注册前复查绑定）执行。
@@ -563,9 +577,14 @@ asyncio.run(main())
   再恢复插桩方法并释放 Task。Python 会取消阻塞中的原生读取；Node 请将 `session.signal` 传给阻塞读取
   （需合并调用方取消时用 `AbortSignal.any` 合并后同时传给读取与 `extractSignal`；直接作为参数传入的
   `AbortSignal` 按引用保留）。若超过关闭超时（默认取会话超时，可用 `{ timeoutMs }`／`timeout_ms` 覆盖），
-  关闭报 `source_close_pending` 并保持插桩与 Task；解除阻塞后可再次等待关闭（Source 持有 Instance 时重试
+  显式关闭报 `source_close_pending` 并保持插桩与 Task；解除阻塞后可再次等待关闭（Source 持有 Instance 时重试
   `source.close()`，期间发生的原生清理失败会在重试时抛出）。`source.close()` 开始后，现有会话并发关闭，
   新会话报 `source_closed`。
+- **自动关闭**。在 Python 中用 `async with` 管理 Source 或会话，在 TypeScript 中用
+  `source.withSession()` 管理会话。清理失败时，SDK 保留原返回值、异常或取消。
+  读取 `source.last_cleanup_code` 或 `source.lastCleanupCode` 查看最近一次自动关闭失败的
+  AW 错误码或 `source_cleanup_unconfirmed`。后续成功不会清除此记录。
+  保留会话对象，调用 `await session.close()` 核实该会话的清理结果。方法恢复失败时，停用受影响的对象。
 - **单会话插桩**：同一对象实例的同一方法同一时刻仅允许一个活动 `SourceSession` 插桩
   （重复报 `source_already_instrumented`）。并发会话请按请求创建对象实例或直接包装函数。
 
@@ -814,6 +833,9 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `await instance.stop()` | 停止重连，暂停后台重试，等待当前释放操作结束。其余待释放任务留在队列中。调用 `instance.start()` 或 `instance.listen()` 恢复后台重试。 |
 | `await instance.retryRelease()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
 | `await instance.close()` | 停止后台工作，尝试释放所有剩余 Scope 和实例登记。原生 daemon 和共享 Service 继续运行。 |
+
+Node.js SDK 尝试将诊断写到标准错误输出。管道已满或关闭、套接字处于阻塞模式、
+流归 Worker 所有时，SDK 可能丢弃这条诊断。请检查 SDK 状态和显式关闭结果，确认清理情况。
 
 ## 可用性与任务归属
 

@@ -134,6 +134,17 @@ Framework-specific native acceptance is tracked separately in [native-matrix.jso
 
 ## Cleanup and rollback
 
+For Hermes local chat and QwenPaw App installed with `aw instance setup`,
+the native entrypoint calls `aw instance release` once when dispatch unwinds.
+It waits up to 11 seconds for the helper, including the CLI's 10-second
+Service deadline. A release failure preserves the native return value,
+exception or exit status. QwenPaw respects custom and ignored SIGTERM
+handlers and restores default signal termination after cleanup.
+
+If release is unconfirmed, AW writes `AW: instance_release_unconfirmed` only
+when stderr is writable and the host ignores SIGPIPE. Check Service state
+before you remove any remaining files. Follow step 2 after the owner exits.
+
 1. Stop dispatch, close native factories/tasks, and call `aw instance release --binding FILE` directly while the owner process is still alive (removes only that registration's private `native-*` directory).
 2. After a crash, wait until the dead owner's resources drain in Service, then manually delete only that preparation's staged directory (a dead owner's binding cannot authenticate `release`).
 3. To remove persistent `setup` wiring: stop affected apps, delete only the files listed by `setup`, restore prior startup environment (preserving unrelated `NODE_OPTIONS`/Python/native settings), clean up any plugin per its Agent guide, and restart.

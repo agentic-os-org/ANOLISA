@@ -38,6 +38,29 @@ fn bytes(config: &Value) -> Vec<u8> {
 }
 
 #[test]
+fn unready_service_dies_with_its_launching_thread_even_after_exec() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Linux binds the death signal to the spawning thread. Its exit models
+    // a lost helper while the new image is still waiting to initialize.
+    let mut child = std::thread::spawn(|| {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("10");
+        process::guard_startup(&mut command);
+        command.spawn().unwrap()
+    })
+    .join()
+    .unwrap();
+    let result = process::wait(&mut child, Instant::now() + Duration::from_secs(2));
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    result.unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+}
+
+#[test]
 fn switching_endpoints_reserves_the_old_directory_and_rechecks_the_socket() {
     let fixture = Fixture::new();
     let socket = fixture.0.join("aw.sock");

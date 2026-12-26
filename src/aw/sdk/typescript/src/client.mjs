@@ -6,7 +6,7 @@ import { realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { confirmToolOwners, instanceCapabilities } from "./source-profile.mjs";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
-import { AwError, callbackResult, rpc, SDK, sameIdentity } from "./transport.mjs";
+import { AwError, diagnostics, callbackResult, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
 export { Admission, degradesAttachment } from "./admission.mjs";
 import {
@@ -326,7 +326,7 @@ export class Instance {
   /** Report attachment shutdown faults without replacing the native outcome. */
   async closeAttached() {
     try { await this.close(); }
-    catch { process.stderr.write("AW attached instance release failed\n"); }
+    catch { diagnostics.write("AW attached instance release failed\n"); }
   }
   close() {
     this.#keepAlive();

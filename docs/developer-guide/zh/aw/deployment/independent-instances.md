@@ -134,6 +134,14 @@ cargo test --locked -p aw-cli --test service registration::
 
 ## 清理与回退
 
+通过 `aw instance setup` 接入的 Hermes 本地聊天和 QwenPaw App 在原生入口返回或抛出异常时，
+自动调用一次 `aw instance release`。入口最多等待子进程 11 秒，其中包含 CLI 等待 Service 的 10 秒时限。
+释放失败时保留原生返回值、异常和退出状态。QwenPaw 保留原有的自定义或忽略 SIGTERM 的处理方式。
+使用默认处理方式时，清理后进程仍由 SIGTERM 终止。
+
+释放未确认时，仅当标准错误可写且宿主忽略 SIGPIPE 时，AW 才输出 `AW: instance_release_unconfirmed`。
+先检查 Service 状态。进程退出后，按第 2 步清理残留文件。
+
 1. 停止派发并关闭原生工厂/任务后，在 owner 进程仍存活时直接调用 `aw instance release --binding FILE`（仅删除本次准备的私有 `native-*` 目录）。
 2. 崩溃后，等待 Service 回收已退出 owner 的资源，再手动删除该次准备记录的暂存目录（已退出 owner 的 binding 不可用于认证 `release`）。
 3. 移除持久 `setup` 接线：停止受影响应用，仅删除 `setup` 返回的文件，恢复原启动环境（保留无关 `NODE_OPTIONS`/Python/原生设置），按框架指南清理插件后重启。

@@ -84,7 +84,7 @@ def check_submission(launch: dict[str, Any], session: str, text: Any) -> str | N
                 raise RuntimeError("AW input event cleanup failed")
     return None
 
-def main() -> None:
+def main() -> Any:
     launch_path = os.environ["AW_HERMES_LAUNCH"]
     # The private launch directory keeps imports off unverified profile caches.
     sys.pycache_prefix = str(Path(launch_path).parent / "pycache")
@@ -337,7 +337,7 @@ def main() -> None:
         middleware.run_tool_execution_middleware = execution
         manager.discover_and_load = discovery
     try:
-        native.main()
+        return native.main()
     finally:
         plugins._get_pre_tool_call_directive_details = original_directives
         middleware.run_tool_execution_middleware = original_execution

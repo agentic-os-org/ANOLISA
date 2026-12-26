@@ -31,6 +31,7 @@ enum Action {
         config: std::path::PathBuf,
         snapshot: std::path::PathBuf,
         revision: String,
+        deadline_ns: u64,
     },
     /// Prepare bridge assets for the calling application's native factory
     Prepare(PrepareCommand),
@@ -130,7 +131,14 @@ pub(super) fn run(value: Instance) -> Result<Exit> {
             config,
             snapshot,
             revision,
-        }) => crate::cli::profile_launch::ensure_service(&config, &snapshot, &revision),
+            deadline_ns,
+        }) => crate::cli::profile_launch::ensure_service(
+            &std::env::current_exe()?,
+            &config,
+            &snapshot,
+            &revision,
+            deadline_ns,
+        ),
         Some(Action::Exec(value)) => {
             let mut args = options([
                 ("config", Some(value.target.config)),

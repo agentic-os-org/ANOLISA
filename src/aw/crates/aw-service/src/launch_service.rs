@@ -15,8 +15,11 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Time allowed for an unready child to exit after SIGTERM.
+pub const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 
 /// Validated service locations and the exact configuration revision they select.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,7 +333,7 @@ fn absolute(path: &Path) -> Result<()> {
 }
 
 /// Literal `aw service serve` arguments; no shell expansion or original config path is used.
-fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 6] {
+fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 7] {
     [
         "service".into(),
         "serve".into(),
@@ -338,5 +341,6 @@ fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 6] {
         snapshot.into(),
         "--state-dir".into(),
         paths.state_dir.clone().into(),
+        "--detach-on-ready".into(),
     ]
 }

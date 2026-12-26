@@ -325,9 +325,10 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` to detach.
    After the application exits, delete the files listed by `setup`.
 
-   For Node.js profiles that use a Worker, background cleanup can finish
-   after an asynchronous call returns. The preload preserves the application
-   exit status. To confirm cleanup before exit, await
+   In Node.js, a failed automatic Scope release preserves the synchronous
+   or asynchronous call result, exception or cancellation. A Worker can
+   finish cleanup after an asynchronous call returns. The preload preserves
+   the application exit status. To confirm cleanup before exit, await
    `preloadedProfileSource.teardown()` from `@anolisa/aw-sdk/profile-preload`.
    Handle `source_cleanup_unconfirmed` separately from the call result.
 
@@ -424,6 +425,25 @@ or an iterator fails after execution. If an error has `tool_executed` (Python)
 or `toolExecuted` (TypeScript) set to true, do not retry the tool.
 
 ### Verification lifecycle and edge cases
+
+Python limits the time a synchronous Profile call waits for its event loop.
+Node.js limits the wait for each Profile Worker reply. Cancelling an
+asynchronous call ends the wait. The Worker keeps the Scope until the
+cancelled RPC drains. A missing reply can cause `source_unavailable`.
+Check the execution marker before you retry.
+
+With `native_fallback`, a local timeout for an admitted post-call
+observation preserves the available result for the default `$aw.observe`
+step and for configured `best_effort` steps. All affected steps must use
+`on_error: report` and have no control effects.
+The SDK still propagates explicit Hook errors and cancellation. It withholds
+a protected result until the required checks succeed.
+
+Check `ProfileSource.last_bridge_code` in Python or `ProfileSource.lastBridgeCode`
+in Node.js. The value starts as `None` or `undefined`. It becomes
+`source_unavailable` when the SDK returns a result after this timeout.
+The value covers all concurrent calls on the Profile. A later success
+leaves it unchanged.
 
 - **Fixed phase order**: Both SDKs run `probe()` (check declarations and loaded
   targets) -> `install()` (install import hooks) -> `verify()` (run custom
@@ -727,11 +747,18 @@ asyncio.run(main())
   a caller signal via `AbortSignal.any` and return it from `extractSignal`;
   direct `AbortSignal` arguments stay uncopied by reference). If drain exceeds
   the close timeout (default: session timeout; override with `{ timeoutMs }` /
-  `timeout_ms`), close raises `source_close_pending` while keeping patches and
+  `timeout_ms`), explicit close raises `source_close_pending` and keeps patches and
   the Task intact. Unblock the work and retry close (including `source.close()`
   if the source owns the Instance); retries also surface native cleanup failures
   that occurred between attempts. Once `source.close()` starts, existing
   sessions close concurrently and new sessions fail with `source_closed`.
+- **Automatic close**. Python `async with` on a source or session and TypeScript
+  `source.withSession()` preserve the return value, exception, or cancellation
+  if cleanup fails. Check `source.last_cleanup_code` or `source.lastCleanupCode`
+  for the latest automatic close failure. It holds the AW error code or
+  `source_cleanup_unconfirmed`. A later success leaves this history intact.
+  Keep the session and call `await session.close()` to check that session.
+  If restoring a method failed, retire the affected object.
 - **Single-session instrumentation**: Only one active `SourceSession` can
   instrument a given method on an object instance (`source_already_instrumented`).
   For concurrent sessions, use per-request objects or wrap functions directly.
@@ -1047,6 +1074,11 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `await instance.stop()` | Stops reconnection, pauses background retries and waits for the current release. Pending releases stay queued. Call `instance.start()` or `instance.listen()` to resume retries. |
 | `await instance.retryRelease()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
 | `await instance.close()` | Stops background work and attempts to release all remaining Scopes and the registration. The native daemon and shared Service keep running. |
+
+The Node.js SDK writes diagnostics to standard error on a best-effort basis.
+It can drop a message if a pipe is full or closed, a socket is blocking, or
+a Worker owns the stream. Check the SDK state and the result of explicit
+close to confirm cleanup.
 
 ## Availability and task ownership
 

@@ -17,17 +17,88 @@ from unittest.mock import patch
 
 from aw_sdk import AwError
 from aw_sdk._profile_bootstrap import bootstrap_profile
+from aw_sdk._profile_stream import _Request
 from aw_sdk.profile_source import ProfileSource
 from aw_sdk.sources import SourceDenied, SourceResultWithheld
 from aw_sdk.transport import rpc
 from profile_fixture import (
     MODULE, capability, document, field, load_module, submit_target, target, tool_target,
 )
-from service_fixture import start_aw_service, stop_service
+from service_fixture import (
+    PROVIDER_SCRIPT, configuration, start_aw_service, start_service, stdio_provider, stop_service,
+)
 
 
 @unittest.skipUnless("AW_TEST_BINARY" in os.environ, "requires AW_TEST_BINARY")
 class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_sync_call_allows_a_full_window_for_each_approval(self) -> None:
+        module = load_module()
+        self.addCleanup(sys.modules.pop, MODULE, None)
+        calls, approvals = [], []
+        module.run = lambda payload: calls.append(payload)
+
+        def present(request, cancel_event):
+            approvals.append(request["requestId"])
+            return "allow_once"
+
+        gate = capability("block", "ask", actions=("block",), mode="control")
+        spec = target(
+            MODULE, hooks={"tool.before": gate, "permission.request": gate},
+            fields={"tool_name": {"const": "Shell"}, "input": field("arg.0", "json")},
+        )
+        steps = [
+            {"id": name, "provider": "p", "operation": "approval",
+             "effects": ["ask"], "on_error": "block"}
+            for name in ("first", "second")
+        ]
+        commands = [
+            {"id": name, "provider": "cmd", "effects": ["ask"], "on_error": "block"}
+            for name in ("third", "fourth")
+        ]
+        with (
+            tempfile.TemporaryDirectory(dir="/tmp") as tmp,
+            patch("aw_sdk.profile_source.version", return_value="1.4"),
+        ):
+            root = Path(tmp)
+            script = root / "provider.py"
+            script.write_text(PROVIDER_SCRIPT)
+            command = root / "command.py"
+            command.write_text("import sys\nsys.stdin.read()\nprint('true')\n", encoding="utf-8")
+            config = configuration(
+                root / "s", "serial-approval",
+                {
+                    "p": stdio_provider(script, root / "log"),
+                    "cmd": stdio_provider(command, protocol="aw-hook/v1alpha1"),
+                },
+                {
+                    "tool.before": {
+                        "enabled": True, "steps": steps + commands, "approval_timeout_ms": 60000,
+                    },
+                    "permission.request": {
+                        "enabled": True, "steps": steps, "approval_timeout_ms": 5000,
+                    },
+                },
+                budget_ms=1000,
+            )
+            service, endpoint = await start_service(root / "aw.json", config)
+            try:
+                profile = ProfileSource.probe(document(spec), on_approval_requested=present)
+                profile.install()
+                try:
+                    profile.verify()
+                    await profile.activate(endpoint=str(endpoint), target="app", timeout_ms=1000)
+                    async with profile.request() as session:
+                        await asyncio.to_thread(module.run, {"command": "date"})
+                        # Seven RPCs, four tool approvals and one native permission prompt.
+                        budget = _Request(session).wait_budget(1000, spec["hooks"], False)
+                        self.assertEqual(budget, 3 + 7 * 2 + 4 * 60 + 5)
+                    self.assertEqual(len(set(approvals)), 5)
+                    self.assertEqual(calls, [{"command": "date"}])
+                finally:
+                    await profile.teardown()
+            finally:
+                stop_service(service)
 
     async def test_profile_presents_both_gates_and_adopts_the_approved_rewrite(
         self,
@@ -258,8 +329,9 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(entered.wait(), 3)
                         owner.cancel()
-                        with self.assertRaisesRegex(AwError, "source_close_pending"):
+                        with self.assertRaises(asyncio.CancelledError):
                             await asyncio.wait_for(owner, 3)
+                        self.assertEqual(source.last_cleanup_code, "source_close_pending")
                         status = await rpc(
                             str(endpoint), None, {"method": "status"}, 1000
                         )

@@ -107,6 +107,14 @@ impl Installation {
         Ok(self.path.join(name))
     }
 
+    fn record_fallback(&mut self, error: &(dyn std::error::Error + 'static)) {
+        // Keep the diagnostic with the startup files. A blocked application
+        // stderr or a failed diagnostic write must not prevent native exec.
+        if let Some(failure) = error.downcast_ref::<profile_launch::CleanupUnconfirmed>() {
+            let _ = self.write("service-cleanup-unconfirmed", failure.0.as_bytes());
+        }
+    }
+
     fn take_owned(&self, name: &str, file: &File) -> Result<tempfile::TempPath> {
         let owned = file.metadata()?;
         let path = self.pinned(name);
@@ -235,7 +243,10 @@ pub(super) fn exec(args: &Arguments) -> Result<Exit> {
     let snapshot = files.first().ok_or("missing profile configuration")?;
     let online = match deployment.direct_service(&executable, &configuration, &bytes, snapshot) {
         Ok(()) => true,
-        Err(_) if deployment.descriptor.availability() == Availability::NativeFallback => false,
+        Err(error) if deployment.descriptor.availability() == Availability::NativeFallback => {
+            installation.record_fallback(error.as_ref());
+            false
+        }
         Err(error) => return Err(format!("required AW service unavailable: {error}").into()),
     };
     let mut application = Command::new(command.program);
@@ -600,6 +611,17 @@ mod tests {
         assert!(Installation::open(&link, false).is_err());
         assert!(Installation::open(&root.path().join("site-packages"), true).is_err());
         assert!(!root.path().join("site-packages").exists());
+    }
+
+    #[test]
+    fn only_unconfirmed_cleanup_leaves_a_native_fallback_diagnostic() {
+        let root = tempfile::tempdir().unwrap();
+        let mut installation = Installation::open(&root.path().join("startup"), false).unwrap();
+        let diagnostic = installation.path.join("service-cleanup-unconfirmed");
+        installation.record_fallback(&std::io::Error::other("unavailable"));
+        assert!(!diagnostic.exists());
+        installation.record_fallback(&profile_launch::CleanupUnconfirmed("unconfirmed".into()));
+        assert_eq!(fs::read_to_string(diagnostic).unwrap(), "unconfirmed");
     }
 
     #[test]

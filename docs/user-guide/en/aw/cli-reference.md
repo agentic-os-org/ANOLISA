@@ -427,6 +427,10 @@ For this subreaper, start a matching service separately with `aw service serve` 
 AW rejects direct children and indirect descendants.
 If AW cannot use a service, a `required` policy stops the launch before `exec`.
 With `native_fallback`, the application starts without the profile preload.
+If AW must stop the startup helper and cannot confirm cleanup, it attempts
+to write `service-cleanup-unconfirmed` in the private startup directory.
+If this file exists, check the service with `aw service status --config FILE`
+before you retry.
 
 ## `aw instance setup`, `prepare`, and `release`
 
