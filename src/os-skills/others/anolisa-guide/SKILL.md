@@ -37,6 +37,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **Python 环境隔离**: `check_docs.py` 与 `setup_env.py` 在检查依赖、创建虚拟环境、安装依赖或爬取文档时，不向子进程传递 `PYTHONWARNINGS` 和 `PYTHONINSPECT`。即使调用方设置了 `PYTHONWARNINGS=error`，导入依赖时的普通告警也不会触发虚拟环境重建。
 - **并发更新串行化**: 多个进程同时初始化 `.venv` 或刷新同一缓存目录时会按目录锁串行执行并复用已完成的结果；等待超时时 `check_docs.py` 自动回退至静态文档，不破坏既有缓存
 - **锁描述符避让 stdio**: stdin/stdout/stderr 被关闭时 `os.open()` 可能把目录锁落在 fd 0/1/2；`check_docs.py` 在传给 `crawl_docs.py` 前用 `F_DUPFD` 把锁挪到 ≥3，避免子进程把目录当作 stdin 崩溃，或锁 fd 被 `capture_output` 管道覆盖后阻塞至超时
+- **目录检查失败**：缓存路径无法访问时，`check_docs.py` 会提示原因并尝试使用静态文档。`setup_env.py --force` 会在备份现有环境前停止。首次使用时仍可创建缺失的目录。
 - **路径锚定与锁辅助回退**: 调用 `setup_env.py` 或 `crawl_docs.py` 前会以不解析符号链接的绝对路径锚定相对 `HOME` 与输出目录，避免跨工作目录时目录锁继承失效或写入偏移；锁辅助模块缺失或不可读时自动回退至静态文档
 - **回滚与解锁容错**: `setup_env.py --force` 重建失败时，即使删除部分 `.venv` 目录报 `OSError`，也会继续尝试把 `..venv.backup.<pid>` 恢复为 `.venv`；`release_dir_lock()` 忽略解锁或关闭 fd 时的 `OSError`，不再掩盖主结果或中断静态文档回退
 - **符号链接与联接点拒绝**: `check_docs.py` 在检查静态文档、缓存目录、虚拟环境及脚本路径时同时拒绝符号链接与 Windows NTFS 目录联接点（junction），与 `setup_env.py` 保持一致；命中时按既有优先级回退到静态文档或报错退出，不读取或写入链接目标

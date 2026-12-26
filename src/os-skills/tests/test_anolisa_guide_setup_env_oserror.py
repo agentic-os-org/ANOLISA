@@ -86,12 +86,23 @@ class TestSetupEnvStatOSError(unittest.TestCase):
                 code, _, stderr_text = self._run_main(["--force"], [mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)), extra])
                 self.assertEqual((code, "[失败] 无法清理旧虚拟环境:" in stderr_text), (1, True), stderr_text)
 
+    def test_force_stops_before_staging_when_cache_lookup_fails(self) -> None:
+        self.cache_dir = self.user_cache_dir / "missing"
+        lookup = _raise_on_match(Path.lstat, lambda path: path == self.cache_dir, _EIO)
+        with (
+            mock.patch.object(Path, "lstat", lookup),
+            mock.patch.object(setup_env, "_stage_existing_venv_backup") as stage,
+            mock.patch.object(setup_env, "check_venv", return_value=True),
+        ):
+            code, _, error = self._run_main(["--force"])
+        stage.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertIn("缓存路径不安全", error)
+
     def test_real_kernel_enametoolong_and_posix_unsearchable_home_cache_dir(self) -> None:
         oversized = self.root / ("a" * 300)
         self.user_cache_dir, self.cache_dir, self.venv_dir = oversized, oversized / "skills" / "anolisa-guide" / "reference", oversized / ".venv"
-        if sys.version_info < (3, 15):
-            # Python 3.15+ delegates Path.is_symlink/exists/is_dir to os.path, returning False on ENAMETOOLONG.
-            self.assertTrue(setup_env._has_unsafe_cache_path(self.cache_dir, oversized))
+        self.assertTrue(setup_env._has_unsafe_cache_path(self.cache_dir, oversized))
         self.assertEqual(self._run_main(["--check"]), (1, "NOT_READY\n", ""))
         code, _, stderr_text = self._run_main([])
         self.assertEqual((code, "[失败]" in stderr_text, "Traceback" in stderr_text), (1, True, False), stderr_text)
