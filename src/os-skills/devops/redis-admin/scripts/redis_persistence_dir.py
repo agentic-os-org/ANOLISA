@@ -155,7 +155,7 @@ def _classify_error(text):
 
 
 def _parse_reply(stdout, stderr, returncode):
-    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    lines = [line.rstrip("\r") for line in stdout.split("\n")]
     while lines and not lines[-1]:
         lines.pop()
     if lines and lines[0].lower() == "dir":
@@ -167,9 +167,12 @@ def _parse_reply(stdout, stderr, returncode):
                 return classified[0], "", classified[1]
             reason = stderr.strip() or "exit status %d" % returncode
             return EXIT_CLI, "", "redis-cli failed: %s" % reason
-        value = "\n".join(lines[1:])
-        if not value:
+        if len(lines) == 1:
             return EXIT_CLI, "", "CONFIG GET dir returned an empty dir value"
+        if len(lines) != 2:
+            text = "\n".join(line for line in lines if line.strip())
+            return EXIT_CLI, "", "unexpected reply from CONFIG GET dir: %s" % text
+        value = lines[1]
         if not value.startswith("/"):
             return EXIT_RELATIVE, "", (
                 "persistence dir is relative to the server working directory: "

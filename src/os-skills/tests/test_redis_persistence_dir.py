@@ -160,6 +160,33 @@ class ScriptTest(PersistenceDirTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "/var/lib/redis\n")
 
+    def test_crlf_and_trailing_blank_rows_are_accepted(self):
+        result = self.run_script(stdout="dir\r\n/var/lib/redis\r\n\r\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "/var/lib/redis\n")
+        self.assertEqual(result.stderr, "")
+
+    def test_extra_reply_rows_are_rejected(self):
+        for stdout in (
+            "dir\n/data\ndbfilename\ndump.rdb\n",
+            "dir\r\n/data\r\nextra\r\n",
+            "dir\n/data\n\nmore\n",
+        ):
+            with self.subTest(stdout=stdout):
+                result = self.run_script(stdout=stdout)
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("unexpected reply", result.stderr)
+
+    def test_unicode_line_separators_in_dir_are_preserved(self):
+        for separator in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(separator=separator):
+                expected = "/data/" + separator + "archive"
+                result = self.run_script(stdout="dir\n" + expected + "\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected + "\n")
+                self.assertEqual(result.stderr, "")
+
     def test_relative_dir_reports_server_working_directory(self):
         result = self.run_script(stdout="dir\n./\n")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -396,6 +423,12 @@ class DocumentedBlockTest(PersistenceDirTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.df_calls(), ["-h /var/lib/redis"])
         self.assertNotIn("CONFIG unavailable", result.stdout + result.stderr)
+
+    def test_extra_reply_rows_do_not_run_df(self):
+        result = self.run_block(stdout="dir\n/data\ndbfilename\ndump.rdb\n")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("unexpected reply", result.stderr)
+        self.assertEqual(self.df_calls(), [])
 
     def test_noauth_is_reported_instead_of_config_unavailable(self):
         result = self.run_block(stdout="NOAUTH Authentication required.\n\n")
