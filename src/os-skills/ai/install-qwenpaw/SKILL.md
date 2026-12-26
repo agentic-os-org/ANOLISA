@@ -41,6 +41,8 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 参数与模板字符串在暂存前会校验是否为合法 UTF-8（包含非法字节或孤立 UTF-16 代理字符时会直接报错退出），读取模板或替换目标文件遇到 `OSError` 时同样输出简洁诊断并清理未发布的临时文件。
 
+脚本在安装 uv/QwenPaw 或写入任何配置前，会先检查 `~/.qwenpaw/qwenpaw.pid` 和 `~/.qwenpaw/qwenpaw.log`：两者都不能是符号链接或目录；如果日志文件已经存在，还必须是可写的普通文件（不能是 FIFO、socket 或只读文件）。校验失败会直接退出，不会改动已有配置、Markdown 文件或 `~/.bashrc`。
+
 模板里的数字必须是 JSON 能表示的有限数字。遇到 `NaN`、`Infinity` 或 `1e400` 这类超出范围的数字时，脚本报错 `<模板路径>: non-finite JSON number` 并退出，原有配置不变，服务也不会启动。把报错模板中的这个数字改成正常数值（`1.0`、`1e-3` 等写法都可以）后重跑脚本。
 
 自定义模板时还要注意以下两种情况。脚本会以同样方式退出，三份原有配置都不变：
