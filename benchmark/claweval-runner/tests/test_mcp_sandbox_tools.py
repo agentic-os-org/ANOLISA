@@ -923,6 +923,49 @@ class TestContainerCallTimeoutsAndMediaHardening:
         assert "502" in result["error"]
         assert "Bad Gateway" in result["error"]
 
+    @pytest.mark.parametrize("bad", [
+        {"image_b64": {"error": "unavailable"}},
+        {"image_b64": "Yw==", "mime_type": ["image/png"]},
+    ])
+    def test_screenshot_keeps_page_and_other_images(self, bad):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"title": "Demo", "frames": [
+            {"image_b64": "YQ==", "mime_type": "image/jpeg"},
+            bad,
+            {"image_b64": "Yg=="},
+        ]})
+        text, first, last = mst._format_browser_screenshot_result(raw)
+        assert text.text == "Title: Demo"
+        assert (first.data, first.mimeType) == ("YQ==", "image/jpeg")
+        assert (last.data, last.mimeType) == ("Yg==", "image/png")
+
+    @pytest.mark.parametrize("bad", [
+        {"image_b64": 42},
+        {"image_b64": "Yw==", "mime_type": True},
+    ])
+    def test_media_keeps_frame_metadata_when_an_image_is_invalid(self, bad):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"frames": [
+            {"timestamp_s": 1, **bad},
+            {"timestamp_s": 2, "image_b64": "Yg==", "mime_type": "image/webp"},
+        ]})
+        image, summary = mst._build_media_result(raw)
+        assert (image.data, image.mimeType) == ("Yg==", "image/webp")
+        data = json.loads(summary.text)
+        assert data["frame_count"] == 2
+        assert [frame["timestamp_s"] for frame in data["frames"]] == [1, 2]
+        assert "image_b64" not in summary.text
+
+    def test_unusable_images_preserve_plain_text_fallback(self):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"frames": [{"image_b64": ["invalid"]}]})
+        assert mst._build_media_result(raw) is None
+        (text,) = mst._format_browser_screenshot_result(raw)
+        assert text.text == raw
+
     def test_browser_screenshot_preserves_errors_and_handles_null_frames(self):
         """Error payloads with url are not swallowed, and frames: null does not crash."""
         import ce_runner.mcp_sandbox_tools as mst

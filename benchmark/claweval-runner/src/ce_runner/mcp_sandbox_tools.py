@@ -219,6 +219,19 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     return json.dumps({"error": f"Container call failed after retries: {last_error}"})
 
 
+def _frame_image(frame: dict) -> ImageContent | None:
+    """Keep a malformed frame from failing the entire MCP result."""
+    data = frame.get("image_b64")
+    if not isinstance(data, str) or not data:
+        return None
+    mime = frame.get("mime_type")
+    if mime is None or mime == "":
+        mime = "image/png"
+    if not isinstance(mime, str):
+        return None
+    return ImageContent(type="image", data=data, mimeType=mime)
+
+
 def _build_media_result(raw: str) -> list | None:
     """Parse a container JSON response and split it into ImageContent + TextContent.
 
@@ -251,10 +264,9 @@ def _build_media_result(raw: str) -> list | None:
     for frame in frames:
         if not isinstance(frame, dict):
             continue
-        b64 = frame.get("image_b64")
-        if b64:
-            mime = frame.get("mime_type") or "image/png"
-            image_blocks.append(ImageContent(type="image", data=b64, mimeType=mime))
+        image = _frame_image(frame)
+        if image is not None:
+            image_blocks.append(image)
         summary_frames.append({k: v for k, v in frame.items() if k != "image_b64"})
 
     if not image_blocks:
@@ -384,12 +396,9 @@ def _format_browser_screenshot_result(raw: str) -> list:
         for frame in frames:
             if not isinstance(frame, dict):
                 continue
-            b64 = frame.get("image_b64")
-            if b64:
-                mime = frame.get("mime_type") or "image/png"
-                result.append(ImageContent(
-                    type="image", data=b64, mimeType=mime,
-                ))
+            image = _frame_image(frame)
+            if image is not None:
+                result.append(image)
 
     return result if result else [TextContent(type="text", text=raw)]
 
