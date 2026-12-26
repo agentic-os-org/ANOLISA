@@ -465,6 +465,20 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].params["redactOutput"], false);
 
+    let url = "https://downloads.example.com/file?token=abc-123";
+    let mut download = mask_request(&format!("{url} SENSITIVE"));
+    download.as_object_mut().unwrap().remove("input_digest");
+    download["config"]["pii"]["output_exempt_url_hosts"] = json!(["downloads.example.com"]);
+    let reply = invoke_binary_daemon(&sock, &support::bind_req(download));
+    assert_eq!(reply["effects"][0]["text"], format!("{url} [MASKED]"));
+    let calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(calls.len(), 4);
+    for index in [0, 2, 3] {
+        let text = calls[index].params["text"].as_str().unwrap();
+        assert!(!text.contains("token="));
+        assert!(text.contains("abc-123"));
+    }
+
     let mask = mask_request("contact SENSITIVE for delivery");
     // Publish the same listener after a short outage. The normal masking
     // sequence below must still run exactly once without --wait-for-backend.

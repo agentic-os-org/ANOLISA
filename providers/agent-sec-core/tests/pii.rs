@@ -1,6 +1,8 @@
 //! PII content transport, fail-closed parsing and tool policy effects.
 #![cfg(target_os = "linux")]
 
+#[path = "pii/exemptions.rs"]
+mod exemptions;
 #[path = "pii/openclaw.rs"]
 mod openclaw;
 #[path = "support/protocol.rs"]

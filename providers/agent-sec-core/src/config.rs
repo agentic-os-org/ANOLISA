@@ -47,6 +47,10 @@ pub(super) struct Pii {
     pub(super) output_mode: OutputMode,
     #[serde(default)]
     pub(super) min_severity: Severity,
+    #[serde(default)]
+    pub(super) output_exempt_tools: Vec<String>,
+    #[serde(default)]
+    pub(super) output_exempt_url_hosts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -139,6 +143,18 @@ impl Config {
                     || s.registry_path.as_os_str().as_encoded_bytes().contains(&0)
             })
             || config.tools.len() > 128
+            || config.pii.as_ref().is_some_and(|pii| {
+                pii.output_exempt_tools.len() > 128
+                    || pii.output_exempt_url_hosts.len() > 128
+                    || pii
+                        .output_exempt_tools
+                        .iter()
+                        .any(|name| !valid_tool_name(name))
+                    || pii
+                        .output_exempt_url_hosts
+                        .iter()
+                        .any(|host| !valid_host(host))
+            })
         {
             return Err("invalid_config");
         }
@@ -182,4 +198,27 @@ fn valid_pointer(pointer: &str) -> bool {
         }
     }
     true
+}
+
+fn valid_tool_name(name: &str) -> bool {
+    (1..=256).contains(&name.len())
+        && name.bytes().any(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+fn valid_host(host: &str) -> bool {
+    host.len() <= 253
+        && host
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| suffix.starts_with(|c: char| c.is_ascii_lowercase()))
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
