@@ -1183,9 +1183,11 @@ marks that trial as an error before either script reuses a score or requests
 classification. Older traces may omit the header or its task ID.
 
 If events in one trace file contain different `trace_id` values, both scripts
-report an error for that trial even when the task IDs match. They skip cached
-scores and classification for the affected trial. Keep each trial in its own
-file and regenerate the reports. Older events may omit `trace_id`.
+report an error for that trial even when the task IDs match. The ID must
+match in both type and value, as in the token audit. For example, `true`
+and `1` conflict. Both scripts skip cached scores and classification for
+the affected trial. Keep each trial in its own file and regenerate the
+reports. Older events may omit `trace_id`.
 
 Duplicate fields within one trace JSON event, such as two different `passed`
 values, also produce a trial error instead of letting the last value win.
