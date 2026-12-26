@@ -15,6 +15,14 @@ stat = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()
 stdin = sys.stdin.buffer.read()
 (root / "stdin.bin").write_bytes(stdin)
 case = json.loads((root / "case.json").read_text())
+if "scan-code" in sys.argv and "scan_barrier" in case:
+    ready, peer = map(Path, case["scan_barrier"])
+    ready.touch()
+    deadline = time.monotonic() + 3
+    while not peer.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("peer scan did not arrive")
+        time.sleep(0.01)
 if case.get("record_health_environment"):
     (root / "environment.json").write_text(json.dumps({
         key: os.environ.get(key) for key in ["AGENT_SEC_DAEMON_SOCKET",

@@ -6,6 +6,12 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+#[path = "support/fixture.rs"]
+mod fixture;
+#[cfg(target_os = "linux")]
+#[path = "session/hybrid.rs"]
+mod hybrid;
 #[path = "session/isolation.rs"]
 mod isolation;
 #[path = "support/protocol.rs"]

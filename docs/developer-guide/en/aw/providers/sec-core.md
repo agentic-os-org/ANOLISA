@@ -285,6 +285,7 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
 | `pii.min_severity` | Optional. Use `warn` (default) for both `warn` and `deny` findings. Use `deny` for `deny` findings only. |
+| `pii.output_exempt_tools`, `pii.output_exempt_url_hosts` | Optional exact tool names and trusted hosts. See [Preserve signed download links](#preserve-signed-download-links). |
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
 | `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
 | `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
@@ -387,6 +388,35 @@ To mask output before compression on the same target, list `sec-core` before `to
 Set `sec-core.tool_output_mask` to `enforce` and `tokenless.tool_output_compression` to `best_effort`.
 Check that `aw config show` lists `scan_tool_output` before `post_tool` under `tool.after`.
 If masking fails, AW skips compression. If compression fails with a recoverable Provider error, AW keeps the masked result.
+
+### Preserve signed download links
+
+For `aw/v1alpha1`, edit `spec.providers.security.config` in [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml).
+Keep `on_error: withhold_result` on the output step. To preserve only download links, use `output_exempt_url_hosts` alone. List only hosts whose download service you trust.
+
+```yaml
+pii:
+  input_mode: block
+  output_mode: mask
+  output_exempt_url_hosts: [downloads.example.com]
+```
+
+For example, `scan_tool_output` can keep `https://downloads.example.com/file?token=Synthetic_1234567` intact while it masks a separate secret on the same line. If a rescan still detects a risk, the Provider withholds the entire text slot.
+The Provider substitutes only the query key during scanning. The scanner still checks the value, path and surrounding text.
+The host list applies to every tool in this step. The Provider does not verify the signature or the origin of the text.
+
+- Use an exact lowercase ASCII DNS name with at least two labels and up to 253 characters. Each label accepts 1–63 letters, digits or internal hyphens. Start the last label with a letter.
+- Use a standalone `https://host/path?key=value` delimited by ASCII whitespace, double quotes or text boundaries. With an ideographic space (U+3000) or a non-breaking space (U+00A0) as the delimiter, the Provider scans the link as usual.
+- Use one key from `token`, `access_token` or `sig`. The path and nonempty value accept ASCII letters, digits and `-._~`. The path also accepts `/`.
+- Other forms, including credentials in the authority, ports, fragments and additional parameters, receive the normal scan. An existing `?~` marker disables substitution for that scan. If masking changes a marked link or the marker sequence, the Provider returns `unsupported_pii_result`.
+
+Use `output_exempt_tools: [mcp__files__link]` under `pii` only if you trust **all** output from that tool.
+The Provider checks `event.tool.name` before it checks the host list. An exact, case-sensitive match skips the entire output scan and returns `observe` with `pii_tool_exempt`.
+Even if the host also matches, this step leaves the entire result unchanged, including any secrets next to the link.
+Use up to 256 ASCII characters per name, with at least one letter or digit. The other permitted characters are `_.:-`.
+
+Each list accepts up to 128 entries and defaults to empty. Remove both lists to restore normal output scanning.
+The lists affect only `scan_tool_output`. Input and final output checks still apply. In `replace_result` mode, a remaining finding at the configured threshold withholds the entire slot.
 
 ### Set the PII threshold
 
