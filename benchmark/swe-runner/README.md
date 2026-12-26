@@ -641,6 +641,11 @@ The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
 
+For OpenClaw `exec` and `process` results, a signal name or positive signal
+number in `details.exitSignal` counts as a failure even when the process
+returned no exit code. A result contributes at most one failure to the
+session and its step. Boolean values in `exitCode` are ignored.
+
 When reading OpenClaw JSONL, blank model labels do not override a later
 source. The reader checks `model`, `modelId`, `runtimeModel`, then the model
 on the message and the selected usage record.
