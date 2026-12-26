@@ -501,6 +501,8 @@ Extension 在启动时发现。启用后重启 Cosh-NG，并运行一个 Shell �
 
 ### OpenClaw
 
+检测时，`OPENCLAW_BIN` 可指定 `PATH` 中的可执行命令名或可执行文件路径。
+
 如果 OpenClaw CLI 不可用，Tokenless 会检查状态目录下的 `plugins/tokenless`、
 `extensions/tokenless` 以及 `openclaw.json`（可用 `OPENCLAW_CONFIG_PATH` 指定）。
 如果任一路径仍然存在、配置中仍提及该插件，或配置文件无法读取，独立卸载程序会以
@@ -635,6 +637,8 @@ Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全�
 对于懒加载 MCP 调用（`tool_name: "mcp_call"`），Qoder 适配器优先从 `mcp_context`（`server_name` 与 `tool_name`）解析真实工具名，缺失时回退到 `tool_input.toolName`（及可选 `serverName`/`server_name`），且对无 `server_name` 的裸工具名统一保留 `mcp__` 命名空间前缀以避免与内建文件/Shell 工具分类冲突、始终留在 `api_response` 路由；仅含遥测字段（`mcp_operation` 与 `mcp_invocation_path`）的 `mcp_list`、`mcp_get`、`mcp_call` 回调直接跳过。含多模态块的 MCP 结果原样透传；纯文本 MCP 内容块数组会将裸字符串省略提示包装为 `{"type": "text", "text": "..."}`（前一块末尾无换行时补一个前导换行），并在满足净收益时直接返回原始 JSON 数组而非转义字符串，其余通用结构化对象仍序列化为 JSON 字符串。
 
 ### Claude Code
+
+检测时，`CLAUDE_BIN` 可指定 `PATH` 中的可执行命令名或可执行文件路径。
 
 Marketplace Plugin 在 Claude Code 重启后生效，也可以按照安装脚本提示刷新 Plugin。
 

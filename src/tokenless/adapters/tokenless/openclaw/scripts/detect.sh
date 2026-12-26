@@ -62,6 +62,9 @@ note_install_missing() { INSTALL_MISSING+=("$1"); }
 
 if [ -z "$OPENCLAW_BIN" ]; then
     OPENCLAW_BIN="$(command -v openclaw 2>/dev/null || true)"
+elif [[ "$OPENCLAW_BIN" != */* && "$OPENCLAW_BIN" != *\\* ]]; then
+    # Resolve only external commands, excluding shell functions and builtins.
+    OPENCLAW_BIN="$(type -P -- "$OPENCLAW_BIN" 2>/dev/null || true)"
 fi
 
 line "${AGENT} detect"

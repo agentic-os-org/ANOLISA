@@ -587,6 +587,8 @@ Extensions are discovered at startup. Restart Cosh-NG, run a shell-tool task, an
 
 ### OpenClaw
 
+For detection, set `OPENCLAW_BIN` to an executable name on `PATH` or an executable file path.
+
 If the OpenClaw CLI is unavailable, Tokenless checks `plugins/tokenless` and
 `extensions/tokenless` under the state directory and looks for Tokenless in
 `openclaw.json` (or `OPENCLAW_CONFIG_PATH`). If either path exists, the config
@@ -752,6 +754,8 @@ Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE aft
 For lazy-loaded MCP calls (`tool_name: "mcp_call"`), the Qoder adapter resolves the target tool name from `mcp_context` (`server_name` and `tool_name`) and falls back to `tool_input.toolName` (plus optional `serverName`/`server_name`), keeping bare names under the `mcp__` namespace so they never collide with native file or shell tool categories and always stay on the `api_response` route, while skipping telemetry-only `mcp_list`, `mcp_get`, and `mcp_call` callbacks (`mcp_operation` + `mcp_invocation_path`). Multimodal MCP content-block results pass through unchanged. Text-only MCP content-block arrays wrap bare omission-notice strings as `{"type": "text", "text": "..."}` (with a leading newline when the preceding block lacks one) and return a raw JSON array when net savings hold, while generic structured objects remain serialized as JSON strings.
 
 ### Claude Code
+
+For detection, set `CLAUDE_BIN` to an executable name on `PATH` or an executable file path.
 
 The marketplace plugin takes effect after restarting Claude Code. The install script may also offer a plugin refresh command.
 
