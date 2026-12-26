@@ -116,6 +116,35 @@ class CrawlDocsSummaryOSErrorTests(unittest.TestCase):
             self._assert_main_summary_error(ref_dir, "Cannot save crawl_summary.json: OSError")
             self.assertEqual(list(ref_dir.glob("*.tmp")), [])
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+    def test_crawl_keeps_named_pipes_at_page_and_summary_paths(self) -> None:
+        for name in ("faq.md", "crawl_summary.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                occupied = root / name
+                os.mkfifo(occupied)
+                code, _, err = self._invoke(
+                    self.crawl_docs.main,
+                    ["--output-dir", tmp],
+                    doc_urls=[("faq", "/faq"), ("guide", "/guide")],
+                )
+                self.assertTrue(occupied.is_fifo())
+                self.assertEqual(code, 1)
+                self.assertIn(f"Cannot save {name}:", err)
+                self.assertTrue((root / "guide.md").is_file())
+                self.assertEqual(list(root.glob("*.tmp")), [])
+
+    def test_failed_output_lookup_does_not_replace_a_cached_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "faq.md"
+            page.write_bytes(b"original")
+            error = PermissionError(errno.EACCES, "Permission denied")
+            with mock.patch.object(Path, "lstat", side_effect=error):
+                with self.assertRaises(PermissionError):
+                    self.crawl_docs._write_text_atomic(page, "replacement")
+            self.assertEqual(page.read_bytes(), b"original")
+            self.assertEqual(list(page.parent.glob("*.tmp")), [])
+
     def test_directory_summary_collision_reports_error_and_exits_nonzero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ref_dir, summary_dir = Path(tmp), Path(tmp) / "crawl_summary.json"
