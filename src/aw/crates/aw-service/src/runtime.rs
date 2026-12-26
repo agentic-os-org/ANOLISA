@@ -15,7 +15,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -118,6 +118,12 @@ pub(crate) struct Runtime {
     owners: Mutex<BTreeMap<String, scopes::Owner>>,
     sdk_controls: sdk_control::Registry,
     registrations: Mutex<BTreeMap<String, Arc<registration::Record>>>,
+}
+
+// A separate call slowed policy revision lookups in AArch64 release builds.
+#[inline(always)]
+fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    state.lock().map_err(|_| rejected("state_poisoned"))
 }
 
 impl Runtime {
@@ -268,10 +274,7 @@ impl Runtime {
         deadline: Instant,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Value> {
-        let instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let instances = lock_state(&self.instances)?;
         let instance = instances
             .get(&instance_id)
             .and_then(Option::as_ref)
@@ -363,16 +366,13 @@ impl Runtime {
         let (sender, receiver) = mpsc::sync_channel(MAX_STEPS + 1);
         let (ready, result) = mpsc::sync_channel(1);
         {
-            let mut events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+            let mut events = lock_state(&self.events)?;
             // Close checks this registry after marking the shared correlation;
             // it must not acknowledge cleanup before a late registration.
             if cancelled.load(Ordering::Acquire) {
                 return Err(rejected("event_cancelled"));
             }
-            let expired = self
-                .expired
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let expired = lock_state(&self.expired)?;
             if lifecycle && (events.contains_key(&key) || expired.contains_key(&key)) {
                 return Err(rejected("native_event_closed"));
             }
@@ -498,10 +498,7 @@ impl Runtime {
                 .map_err(|_| rejected("state_poisoned"))?
                 .push(worker),
             Err(error) => {
-                self.events
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?
-                    .remove(&key);
+                lock_state(&self.events)?.remove(&key);
                 return Err(error.into());
             }
         }
@@ -516,17 +513,14 @@ impl Runtime {
         }
         if shutdown {
             self.stopped.store(true, Ordering::Release);
-            let mut events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+            let mut events = lock_state(&self.events)?;
             for entry in events.values() {
                 entry.cancelled.store(true, Ordering::Release);
             }
             self.cancel_shadow(|_| true)?;
             // Each worker keeps a sender and checks cancellation after at most 20 ms of idle wait.
             events.clear();
-            self.expired
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
-                .clear();
+            lock_state(&self.expired)?.clear();
         }
         if shutdown {
             self.stop_observations()?;

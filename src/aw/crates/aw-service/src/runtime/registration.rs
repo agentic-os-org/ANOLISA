@@ -1,6 +1,6 @@
 //! Recoverable independent preparation reuses the normal Host and scope lifetime.
 
-use super::{process::Process, scopes::Owner, Runtime};
+use super::{lock_state, process::Process, scopes::Owner, Runtime};
 use crate::{rejected, Error, RegistrationCommand, RegistrationHandle, RegistrationKey, Result};
 use aw_host::ProcessContext;
 use serde_json::{json, Value};
@@ -62,16 +62,13 @@ impl Runtime {
                 policy_revision,
             } => {
                 let record = self.registration_handle(&handle, peer)?;
-                let mut instances = self
-                    .instances
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?;
+                let mut instances = lock_state(&self.instances)?;
                 let instance = instances
                     .get_mut(&record.id)
                     .and_then(Option::as_mut)
                     .filter(|instance| !instance.closing)
                     .ok_or_else(|| rejected("registration_unavailable"))?;
-                let mut owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+                let mut owners = lock_state(&self.owners)?;
                 let owner = owners
                     .get_mut(&record.id)
                     .ok_or_else(|| rejected("registration_unavailable"))?;
@@ -150,10 +147,7 @@ impl Runtime {
         let process = Process::read(key.owner.pid)?;
         process.registration_owner(&key.owner)?;
         process.caller(peer)?;
-        let records = self
-            .registrations
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let records = lock_state(&self.registrations)?;
         let record = records
             .get(&Self::registration_key(key)?)
             .ok_or_else(|| rejected("registration_unknown"))?;
@@ -182,11 +176,8 @@ impl Runtime {
     }
 
     fn registration_snapshot(&self, record: &Record) -> Result<Value> {
-        let instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
-        let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+        let instances = lock_state(&self.instances)?;
+        let owners = lock_state(&self.owners)?;
         let mut snapshot = record
             .snapshot
             .lock()
@@ -320,10 +311,7 @@ impl Runtime {
         process.caller(peer)?;
         let map_key = Self::registration_key(&key)?;
         let record = {
-            let mut records = self
-                .registrations
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let mut records = lock_state(&self.registrations)?;
             if let Some(record) = records.get(&map_key) {
                 if record.fingerprint != fingerprint {
                     return Err(rejected("registration_request_conflict"));
@@ -416,20 +404,17 @@ impl Runtime {
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(rejected("registration_cwd"));
             }
-            self.owners
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
-                .insert(
-                    record.id.clone(),
-                    Owner::independent(
-                        process.clone(),
-                        native,
-                        sdk,
-                        callback_windows,
-                        Arc::clone(&record.cancellation),
-                        deadline,
-                    ),
-                );
+            lock_state(&self.owners)?.insert(
+                record.id.clone(),
+                Owner::independent(
+                    process.clone(),
+                    native,
+                    sdk,
+                    callback_windows,
+                    Arc::clone(&record.cancellation),
+                    deadline,
+                ),
+            );
             let finished = AtomicBool::new(false);
             let prepared = thread::scope(|scope| {
                 scope.spawn(|| {
@@ -464,15 +449,12 @@ impl Runtime {
             let binding =
                 serde_json::from_value(prepared).map_err(|_| rejected("registration_binding"))?;
             let handle = RegistrationHandle { key, binding };
-            let instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let instances = lock_state(&self.instances)?;
             let instance = instances
                 .get(&record.id)
                 .and_then(Option::as_ref)
                 .ok_or_else(|| rejected("registration_cancelled"))?;
-            let mut owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+            let mut owners = lock_state(&self.owners)?;
             let owner = owners
                 .get_mut(&record.id)
                 .ok_or_else(|| rejected("registration_cancelled"))?;
@@ -508,18 +490,11 @@ impl Runtime {
             record.cancellation.store(true, Ordering::Release);
             // Failed preparation has already dropped its Host. If completion raced
             // cancellation, retain cleanup ownership until release has drained it.
-            let exists = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
-                .contains_key(&record.id);
+            let exists = lock_state(&self.instances)?.contains_key(&record.id);
             if exists {
                 let _ = self.release_instance(&record.id, Instant::now() + Duration::from_secs(1));
             } else {
-                self.owners
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?
-                    .remove(&record.id);
+                lock_state(&self.owners)?.remove(&record.id);
             }
             let (code, audit_key) = match &error {
                 Error::Rejected(code) => (code.as_str(), None),

@@ -1,6 +1,6 @@
 //! Per-instance immutable policies; request admission and activation share one gate.
 
-use super::{Instance, Runtime};
+use super::{lock_state, Instance, Runtime};
 use crate::{rejected, Error, LifecyclePhase, Operation, Request, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -100,10 +100,7 @@ impl Reload {
 
 impl Runtime {
     pub(super) fn enable_reload(&self, id: &str) -> Result<Value> {
-        let mut instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let mut instances = lock_state(&self.instances)?;
         let instance = instance(&mut instances, id)?;
         let resident = self.resident_root(id)?;
         if instance.reload.is_some() {
@@ -126,10 +123,7 @@ impl Runtime {
 
     pub(super) fn associate_process(&self, id: &str, pid: u32) -> Result<Value> {
         let process = Process::read(pid)?.watch()?;
-        let mut instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let mut instances = lock_state(&self.instances)?;
         let state = instance(&mut instances, id)?
             .reload
             .as_mut()
@@ -166,10 +160,7 @@ impl Runtime {
         if key.len() > 512 || key.chars().any(char::is_control) {
             return Err(rejected("lifecycle_identity"));
         }
-        let mut instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let mut instances = lock_state(&self.instances)?;
         let instance = instance(&mut instances, id)?;
         let state = instance
             .reload
@@ -267,10 +258,7 @@ impl Runtime {
             return Err(rejected("lifecycle_identity"));
         }
         loop {
-            let mut instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let mut instances = lock_state(&self.instances)?;
             let instance = instance(&mut instances, id)?;
             if !self.native_root(id)? || instance.host.capabilities().adapter != "qoder" {
                 return Err(rejected("unsupported"));
@@ -339,10 +327,7 @@ impl Runtime {
     }
 
     pub(super) fn hook_plan(&self, id: &str, event: &str) -> Result<Value> {
-        let mut instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let mut instances = lock_state(&self.instances)?;
         let instance = instance(&mut instances, id)?;
         let session_hook = matches!(event, "session.start" | "session.end");
         self.execution_admission(instance, id, session_hook)?;
@@ -367,11 +352,8 @@ impl Runtime {
     }
 
     pub(super) fn policy_status(&self) -> Result<Value> {
-        let instances = self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
-        let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+        let instances = lock_state(&self.instances)?;
+        let owners = lock_state(&self.owners)?;
         Ok(Value::Array(instances.iter().filter_map(|(id, instance)| instance.as_ref().map(|instance| {
             let state = instance.reload.as_ref();
             let sdk = owners.get(id).filter(|owner| owner.sdk.is_some());
@@ -406,10 +388,7 @@ impl Runtime {
             || !state.session_hooks.is_empty()
             || !state.requests.is_empty()
             || !state.tools.is_empty()
-            || self
-                .events
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
+            || lock_state(&self.events)?
                 .values()
                 .any(|entry| entry.instance_id == id)
         {
@@ -496,10 +475,7 @@ impl Runtime {
     }
 
     fn policy_revision(&self, id: &str) -> Result<Option<String>> {
-        Ok(self
-            .instances
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?
+        Ok(lock_state(&self.instances)?
             .get(id)
             .and_then(Option::as_ref)
             .map(|instance| instance.host.revision().to_owned()))
@@ -516,10 +492,7 @@ impl Runtime {
     ) -> Result<Value> {
         let started = Instant::now();
         let (baseline, target, capabilities, context, update, resident) = {
-            let mut instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let mut instances = lock_state(&self.instances)?;
             let instance = instance(&mut instances, id)?;
             self.idle(instance, id)?;
             if instance.host.revision() != expected {
@@ -538,10 +511,7 @@ impl Runtime {
         // admission and causes the final activation check to return busy.
         let _preparing = update.try_lock().map_err(|_| rejected("busy"))?;
         {
-            let mut instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let mut instances = lock_state(&self.instances)?;
             // Release fences new preparation here, then cancels the admitted
             // update and drains its mutex before acknowledging instance cleanup.
             instance(&mut instances, id)?
@@ -555,10 +525,7 @@ impl Runtime {
         validator
             .parse(&baseline)?
             .validate_policy_update(&candidate)?;
-        let (sdk, fallback) = self
-            .owners
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?
+        let (sdk, fallback) = lock_state(&self.owners)?
             .get(id)
             .map_or((None, false), |owner| (owner.sdk, owner.native_fallback));
         super::sdk::validate_availability(&candidate, &target, sdk)?;
@@ -573,7 +540,7 @@ impl Runtime {
             let routes =
                 aw_adapter::reload::resident_candidate_routes(&candidate, &target, &capabilities)
                     .map_err(|_| rejected("native_policy_unsupported"))?;
-            let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+            let owners = lock_state(&self.owners)?;
             if let Some(owner) = owners.get(id) {
                 super::sdk::validate_callback_windows(&routes, &owner.callback_windows)?;
             }
@@ -599,10 +566,7 @@ impl Runtime {
         }
         let activated = (|| {
             let prepared = Instant::now();
-            let mut instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let mut instances = lock_state(&self.instances)?;
             let instance = instance(&mut instances, id)?;
             self.idle(instance, id)?;
             if instance.host.revision() != expected {
