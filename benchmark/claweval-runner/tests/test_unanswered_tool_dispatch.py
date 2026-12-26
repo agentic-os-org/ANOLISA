@@ -603,6 +603,59 @@ def test_background_output_cannot_clear_a_poll_error(tmp_path: Path) -> None:
     assert calls[1]["response_status"] == 500
 
 
+def test_reordered_launch_keeps_the_first_terminal_poll(tmp_path: Path) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one", done, text="found")
+    _background_call(rows, "one", done, text="later")
+    # Store the actual completion before its launch, without changing time.
+    events, _ = _convert(tmp_path, rows[2:4] + rows[:2] + rows[4:])
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert [e["response_body"] for e in calls] == [
+        "waiting",
+        "found",
+        "found",
+        "later",
+    ]
+    assert calls[1]["tool_name"] == "lookup"
+    assert calls[1]["response_status"] == 200
+
+
+def test_older_poll_cannot_complete_a_reused_session(tmp_path: Path) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one", done, text="first")
+    _background_call(rows, "one")
+    events, _ = _convert(tmp_path, rows[:2] + rows[4:] + rows[2:4])
+    assert [
+        (e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch" and e["tool_name"] == "lookup"
+    ] == [(200, "first"), (500, "waiting")]
+
+
+@pytest.mark.parametrize("gap", [True, False])
+def test_poll_order_follows_file_for_undated_or_tied_turns(
+    tmp_path: Path, gap: bool
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one", done, text="found")
+    rows = rows[2:] + rows[:2]
+    if gap:
+        prompt = _message("user", [{"type": "text", "text": "find it"}], 0)
+        prompt.pop("timestamp")
+        rows.insert(0, prompt)
+    else:
+        rows[0]["timestamp"] = rows[2]["timestamp"]
+    events, _ = _convert(tmp_path, rows)
+    lookup = next(e for e in events if e.get("tool_name") == "lookup")
+    assert lookup["response_status"] == 500
+
+
 def test_background_polls_resolve_only_their_own_lookup(tmp_path):
     rows = []
     done = {"status": "completed", "exitCode": 0}
