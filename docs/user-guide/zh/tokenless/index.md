@@ -572,6 +572,33 @@ URL 不在初版下载语法内，保持原样。已经压缩的结果不会再�
 本功能不新增命令改写豁免，也不从 PostTool 调用 RTK。本地语料与适配层回放结果不能证明
 真实 Agent、完整任务或账单收益。
 
+### Node.js TAP 测试输出
+
+Tokenless 通过 PostTool 的 `build_log_reduction` 操作压缩 Node.js TAP 日志中连续通过的测试。
+对于符合内置报告器格式的完整日志，压缩后的每条 JSON 记录保留测试编号、原始 `duration_ms`
+文本和名称。展开每条记录时，将保存的字段填入下方模板，并使用压缩块的换行符。
+块头末尾的 `{"rows":N}` 表示只需展开紧随其后的 N 行。压缩保留前置命令回显、TAP 摘要后的文本、
+以及原始输出是否以换行符结尾。
+
+```text
+# Subtest: NAME
+ok NUMBER - NAME
+  ---
+  duration_ms: DURATION
+  type: 'test'
+  ...
+```
+
+如果压缩块以 `Node TAP passing tests without type lines` 开头，耗时行后直接接 `...`。
+
+如果通过 `npm test` 运行，压缩器会保留两行命令回显。第一行须为 `> test`
+或 `> 名称@版本 test`，第二行须以 `> node --test` 开头，后面可用空格接其他参数。
+单独一行引用文本不会被当作命令回显。
+
+失败诊断、嵌套结果、跳过和 TODO 标记以及 TAP 汇总会原样保留，恢复等级为 `lossless`。
+
+如果宿主在 TAP 汇总后附上已有的压缩块或块头，Tokenless 会跳过 TAP 压缩，避免展开时改写这段附注。
+
 ### Gradle 构建输出
 
 已识别的成功原生 Gradle 输出会通过现有 PostTool 内容路由压紧重复任务头，沿用

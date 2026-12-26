@@ -1,0 +1,34 @@
+[
+  {
+    "file": "node20-passing.txt",
+    "sha256": "2de8751e75b659788633fd017a452a5f6ee5d9b9fc53ac56eee0e366e44d44f6",
+    "capture": {
+      "node": "20.20.2",
+      "platform": "Windows x64",
+      "command": [
+        "node",
+        "--test",
+        "--test-reporter=tap",
+        "passing.test.mjs"
+      ],
+      "exit_code": 0,
+      "normalization": "UTF-8, fixture path substituted, LF"
+    }
+  },
+  {
+    "file": "node24-mixed.txt",
+    "sha256": "0e3f8d5708d8c1665855416bb78cb45f4c948ac25e0e8329f0aab79fea32bf4f",
+    "capture": {
+      "node": "24.13.0",
+      "platform": "Windows x64",
+      "command": [
+        "node",
+        "--test",
+        "--test-reporter=tap",
+        "mixed.test.mjs"
+      ],
+      "exit_code": 1,
+      "normalization": "UTF-8, fixture path substituted, LF"
+    }
+  }
+]
