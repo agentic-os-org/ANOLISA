@@ -309,7 +309,7 @@ impl Runtime {
                 .release,
         );
         let _release = lock_until(&release, deadline, "instance_release_timeout")?;
-        let update = {
+        let (update, releases) = {
             let mut instances = lock_state(&self.instances)?;
             let Some(instance) = instances.get_mut(instance_id).and_then(Option::as_mut) else {
                 // A concurrent close acknowledged this same live binding first.
@@ -323,7 +323,12 @@ impl Runtime {
             {
                 cancelled.store(true, Ordering::Release);
             }
-            Arc::clone(&instance.policy_update)
+            // Closing prevents new approvals. Only this instance and its pending
+            // notifications hold strong references, even after an event retires.
+            (
+                Arc::clone(&instance.policy_update),
+                Arc::downgrade(&instance.approval_releases),
+            )
         };
         self.drain_scope_children(instance_id, deadline)?;
         loop {
@@ -344,7 +349,11 @@ impl Runtime {
                 Err(TryLockError::WouldBlock) => true,
                 Err(TryLockError::Poisoned(_)) => return Err(rejected("state_poisoned")),
             };
-            if !active && !preparing && self.finish_observation(instance_id)? {
+            if !active
+                && !preparing
+                && releases.strong_count() == 1
+                && self.finish_observation(instance_id)?
+            {
                 self.release_source_sessions(instance_id)?;
                 let observation = self.observation_metadata(instance_id)?;
                 lock_state(&self.expired)?.retain(|_, entry| entry.instance_id != instance_id);

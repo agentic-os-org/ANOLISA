@@ -28,6 +28,9 @@
         "status": {
           "const": "ok"
         },
+        "approval_release": {
+          "type": "boolean"
+        },
         "operations": {
           "type": "array",
           "items": {

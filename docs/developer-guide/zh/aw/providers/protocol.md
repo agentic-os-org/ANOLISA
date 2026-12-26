@@ -19,15 +19,18 @@ Host（`aw-host`）通过 `aw-exec` 执行 Provider，`aw-adapter` 负责在原�
 
 在 Rust 中，`Protocol::new` 离线编译两份 Schema，`Protocol::parse_request` 校验请求，`Protocol::check_response` 返回 `Reply::Description`、`Reply::Configuration` 或 `Reply::Invocation`。
 
-## 三个方法
+<a id="三个方法"></a>
+
+## Provider 方法
 
 每条请求均携带 `api_version`、`method` 与 `request_id`，Provider 必须原样回传 `api_version` 与 `request_id`。
 
 | 方法 | 调用时机 | 关键请求字段 | 关键成功响应字段 |
 | --- | --- | --- | --- |
-| `describe` | 发现 / 准入 | `api_version`、`method`、`request_id` | `operations[]`（`name`、`events`、`effects`、可选 `event_adapters`） |
+| `describe` | 发现 / 准入 | `api_version`、`method`、`request_id` | `operations[]`（`name`、`events`、`effects`、可选 `event_adapters`）、可选 `approval_release` |
 | `validate_config` | 配置准入 | `config`（私有 JSON 对象） | `status: "ok"`（或 `status: "error"`、`error_code`） |
 | `invoke` | 运行时 Hook 评估 | `operation`、`config`、`config_revision`、`budget_ms`、`allowed_effects`、`input_digest`、`identity`、`event` | `input_digest`（原样回传）、`effects[]` |
+| [`approval_release`](#可选的审批资源释放通知) | 已订阅的 Provider 发起的 `tool.before` 审批未获批准就结束 | `invoke_request_id`、`approval_id`、`event_id`、`step_id`、`outcome`、`config` | `status: "ok"` |
 
 ### `describe`
 
@@ -132,6 +135,41 @@ Service 在每次向已授权的接收方发出请求前检查根进程。子任
 
 - **上下文正文授权**：`compact.before` 默认仅传元数据（`event.native: {}`）。仅当部署者在单个结构化 Provider 顶层设置 `include_compaction_context: true`（私有 `config` 无权授权）时，Host 才透传 `event.compaction_context`（`{"scope":"selected"|"history","messages":[...]}`，1–4096 对象，`<= 256 KiB`）。示例见 [compress2file](../../../../../providers/compress2file/README_zh.md)。
 - **API 协议族映射**：`responses`（OpenAI Responses、Codex `wire_api="responses"`、Pi `openai-responses`）、`chat-completions`（Pi `openai-completions`）、`anthropic-messages`（Pi `anthropic-messages`）。
+
+## 可选的审批资源释放通知
+
+如果 Provider 为 `tool.before` 请求预留资源，请在 `describe` 响应的顶层添加 `"approval_release": true`。
+请先升级 Host。旧版 Host 会拒绝未知字段。省略该字段或设为 `false` 即可停用通知。
+
+待审批的 `ask` 未获批准就结束时，AW 向发起审批的 Provider 最多发送一次 `approval_release` 请求。
+用户拒绝时，`outcome` 为 `denied`。审批超时时，该值为 `expired`。取消、断连、关闭或快照变更时，该值为 `cancelled`。
+审批通过和原生 `permission.request` 提示均不触发通知。
+
+```json
+{"api_version":"aw-provider/v1alpha2","method":"approval_release","request_id":"release-1","invoke_request_id":"invoke-1","approval_id":"approval-1","event_id":"event-1","step_id":"confirm","outcome":"denied","config":{}}
+```
+
+```json
+{"api_version":"aw-provider/v1alpha2","request_id":"release-1","status":"ok"}
+```
+
+用完整的 `invoke_request_id` 匹配原 `invoke` 请求的 ID。仅释放该请求预留的资源。
+如果当前目标的强制步骤或路由需要已订阅的 Provider，AW 会在发现时生成随机前缀。
+此前缀可避免进程重启或不同 PID 命名空间中的调用 ID 重复。
+在当前目标上仅执行 `best_effort` 观察的 Provider 无法请求审批，其调用 ID 沿用标准格式。
+通知还标明审批、Service 事件和步骤的 ID，并携带原 Provider 配置。通知省略工具和会话数据。
+原样回传通知自身的 `request_id`。仅返回上例中的确认响应或标准错误。AW 拒绝该通道上的效果和决策。
+
+AW 先向调用方返回拒绝结果，再执行清理。释放实例时，AW 会等该实例的清理结束后再确认释放。
+如果释放超时，实例保持排空状态（`draining`）。请保留实例文件并重试释放。
+
+通知的独立时限最多为 250 毫秒，同时受 Provider 超时和清理调用方截止时间的限制。
+超时后，AW 向进程组发送 SIGTERM。包装进程最多有 250 毫秒来停止嵌套命令，随后 AW 强制清理进程组。进程组核验另有 1 秒时限。
+AW 单独限制清理并发数，上限取 8 和 `spec.daemon.limits.calls` 中的较小值。清理名额已满时，AW 跳过通知并记录 `release_limit`。请确保释放操作具有幂等性，并保留过期回收机制，以便在通知丢失时释放资源。
+
+通知失败时，AW 继续阻断工具调用，并将失败信息写入私有审批审计。
+如果创建或追加审计记录失败，AW 会增加 `aw service status` 中的 `result.approval_release_audit_gaps` 计数。
+主审计的健康状态保持不变。
 
 ## 离线准入
 

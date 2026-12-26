@@ -33,3 +33,22 @@ fn manifest_matches_advertised_operation() {
     assert_eq!(binding["effects"], operation["effects"]);
     assert_eq!(binding["event"], operation["events"][0]);
 }
+
+#[test]
+fn stateless_confirm_keeps_release_disabled() {
+    let protocol = Protocol::new().unwrap();
+    let request = json!({"api_version":VERSION,"method":"describe","request_id":"discovery"});
+    let checked = protocol
+        .parse_request(&serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    let description = respond(&request);
+    assert!(description.get("approval_release").is_none());
+    let reply = protocol
+        .check_response(&checked, &serde_json::to_vec(&description).unwrap())
+        .unwrap();
+    assert!(matches!(reply, aw_provider::Reply::Description(d) if !d.approval_release()));
+    assert_eq!(
+        respond(&json!({"method":"approval_release","config":{}}))["status"],
+        "error"
+    );
+}
