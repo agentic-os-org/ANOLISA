@@ -112,11 +112,16 @@ def test_resume_compares_the_dataset_passed_to_the_harness(
 
 
 @pytest.mark.parametrize(
-    ("selected", "other"),
-    [("cases[1].parquet", "cases1.parquet"), ("set[1]/tasks.parquet", "set1/tasks.parquet")],
+    ("selected", "other", "split"),
+    [
+        ("cases[1].parquet", "cases1.parquet", "test"),
+        ("set[1]/tasks.parquet", "set1/tasks.parquet", "test"),
+        ("cases[1]", "cases1/test.parquet", "test"),
+        ("tasks", "tasks/dev1.parquet", "dev[1]"),
+    ],
 )
 def test_evaluate_reads_the_parquet_file_it_fingerprints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, other: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str, other: str, split: str
 ) -> None:
     pytest.importorskip("swebench", minversion="5.0.0", reason="Single-file Parquet evaluation requires SWE-bench 5")
     from swebench.harness.utils import load_swebench_dataset
@@ -124,6 +129,8 @@ def test_evaluate_reads_the_parquet_file_it_fingerprints(
     monkeypatch.chdir(tmp_path)
     source = _predictions(tmp_path)
     dataset = tmp_path / selected
+    if dataset.suffix != ".parquet":
+        dataset /= f"{split}.parquet"
     for path, patch_text in [(dataset, "requested"), (tmp_path / other, "sibling")]:
         path.parent.mkdir(exist_ok=True)
         pq.write_table(pa.Table.from_pylist([{"instance_id": "case-1", "test_patch": patch_text}]), path)
@@ -133,10 +140,12 @@ def test_evaluate_reads_the_parquet_file_it_fingerprints(
 
     def read_dataset(*, dataset_name: str, split: str, instance_ids: list[str], **kwargs: object) -> None:
         loaded.extend(load_swebench_dataset(dataset_name, split, instance_ids))
+        run.mkdir(parents=True, exist_ok=True)
         (run / "run.json").write_text(json.dumps({"dataset": dataset_name, "split": split}), encoding="utf-8")
 
     monkeypatch.setattr("swebench.run_evaluation", read_dataset)
     args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", selected, "--run-id", "manual"]
+    args.extend(["--split", split])
     for _ in range(2):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 0, result.exception
@@ -149,10 +158,27 @@ def test_evaluate_reads_the_parquet_file_it_fingerprints(
     assert len(loaded) == 2
 
 
-def test_reject_ambiguous_prior_parquet_run(tmp_path: Path) -> None:
+def test_plain_split_keeps_directory_run_identity(tmp_path: Path) -> None:
     source = _predictions(tmp_path)
-    dataset = tmp_path / "cases[1].parquet"
-    dataset.touch()
+    dataset = tmp_path / "tasks"
+    dataset.mkdir()
+    _write_cases(dataset / "test.parquet", [{"instance_id": "case-1"}])
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.exception
+    assert backend.call_args.kwargs["dataset_name"] == str(dataset.resolve())
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_reject_ambiguous_prior_parquet_run(tmp_path: Path, directory: bool) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / ("cases[1]" if directory else "cases[1].parquet")
+    if directory:
+        dataset.mkdir()
+        (dataset / "test.parquet").touch()
+    else:
+        dataset.touch()
     run = tmp_path / "evaluate/logs/run_evaluation/manual"
     run.mkdir(parents=True)
     metadata = json.dumps({"dataset": str(dataset.resolve()), "split": "test"})
