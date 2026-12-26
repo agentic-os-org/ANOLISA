@@ -16,35 +16,39 @@
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 
 from swe_runner.common.artifact_metadata import ArtifactMetadata
 
 _MAX_SEGMENT_BYTES = 255
 _MAX_FILENAME_BYTES = 255
+_UNSAFE_CHARACTER_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
-def _has_control_char(value: str) -> bool:
-    """Return True when *value* contains an ASCII control character."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+def has_control_char(value: str) -> bool:
+    """Return True when *value* contains a control, format, or line-separator character."""
+    return any(unicodedata.category(ch) in _UNSAFE_CHARACTER_CATEGORIES for ch in value)
 
 
 def resolve_optional_path(raw_path: str | None) -> Path | None:
     """Resolve a non-blank metadata path string without mapping empty strings to CWD."""
-    normalized = raw_path.strip() if raw_path is not None else ""
-    if not normalized or _has_control_char(normalized):
+    if not isinstance(raw_path, str) or has_control_char(raw_path):
+        return None
+    normalized = raw_path.strip()
+    if not normalized:
         return None
     return Path(normalized)
 
 
 def _clean_segment(value: str | None) -> str | None:
     """Return a non-blank single path component free of separators or traversal."""
-    normalized = value.strip() if value is not None else ""
+    if not isinstance(value, str) or has_control_char(value):
+        return None
+    normalized = value.strip()
     if not normalized or normalized in {".", ".."}:
         return None
     if any(ch in normalized for ch in ("/", "\\", ":")):
-        return None
-    if _has_control_char(normalized):
         return None
     if len(normalized.encode("utf-8")) > _MAX_SEGMENT_BYTES:
         return None
