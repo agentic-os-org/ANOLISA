@@ -199,6 +199,15 @@ Stash 写入与可恢复性按各区域结果合并，取最弱可恢复性。
 `protect_search_output` 为真的请求（Grep 工具输出与已识别的 Shell `grep`/`rg` 命令输出）
 不进入该路由，关闭搜索路径共享也不例外；`replace_with_text` 为假的请求同样不进入。
 
+在 fence 与已识别的 JSON 文档之外，扫描器跳过 HTML 注释、CDATA 区段以及
+`script`、`style`、`textarea`、`title`、`xmp`、`noscript`、`iframe`、`noembed` 和 `noframes` 元素的内容。
+标签名不区分 ASCII 大小写。对普通起始标签，扫描器跳过带单引号或双引号的属性值，
+以保留跨行 JSON，并避免把属性里的 `<script>` 当作新元素。普通起始标签名以 ASCII 字母开头，后续可包含非 ASCII 字符。
+属性名按分隔符识别，允许模板绑定（如 `@click`、`[hidden]`）和非 ASCII 字符。
+扫描器会检查结束标记所在行是否还打开了其他元素，
+从下一行继续识别独立区域。遇到 `plaintext` 或窗口内找不到结束标记时，
+剩余内容保持原样。这项保护依赖片段中可见的起始标记。
+
 ## 四、集成路径
 
 ### 路径 1：OpenClaw 插件（实时工具结果 middleware）

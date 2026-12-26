@@ -392,7 +392,19 @@ Python `TokenlessConfig` 默认读取该环境变量，显式传入的 `mixed_co
 3 个空格，由同标记且长度不小于开 fence 的闭合 fence 终结），以及在首 3 列内以 `{` 或
 `[` 开始且括号平衡的裸 JSON 文档——并让每个区域走与独立路由完全相同的压缩器和策略。
 区域周围的散文、日志和分隔符逐字节保留；压缩器拒绝的区域保持原样；选择 TOON 的
-fenced JSON 区域其 fence label 改写为 `toon`（仅改写 info word，其余属性保留原文与顺序）；未闭合的 fence 或不平衡的文档保护其余输出。区域只在与其他领域相同的
+fenced JSON 区域其 fence label 改写为 `toon`（仅改写 info word，其余属性保留原文与顺序）；未闭合的 fence 或不平衡的文档保护其余输出。
+
+按行截取网页时，请包含起始标签。混合压缩会保留 `script`、`style`、`textarea`、
+`title`、`xmp`、`noscript`、`iframe`、`noembed` 和 `noframes` 内的原文，
+也会跳过 HTML 注释和 CDATA 区段。
+脚本和带引号的属性（如 `data-products`）里的 JSON 即使跨行也会逐字节保留。
+属性前有 `@click` 或 `[hidden]` 等模板绑定，或自定义元素名包含非 ASCII
+字符（如 `x-café`）时也适用。
+注释或带引号的属性中出现的 `<script>` 不会阻止后续行的独立数据压缩。
+扫描从结束标记的下一行继续。找不到结束标记或遇到 `<plaintext>`
+时，剩余内容保持原样。
+
+区域只在与其他领域相同的
 64 KiB / 200 行检测窗口内识别；开在窗口之外的区域逐字节保留。仅当输出既不来自 Grep
 工具、也不来自已识别的 Shell `grep`/`rg` 命令，且宿主可以用文本替换输出时，区域才会
 运行。关闭搜索路径共享也不会让搜索输出进入该路由。整个候选仍需通过 Pipeline 的字符与
