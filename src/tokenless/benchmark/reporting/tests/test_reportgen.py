@@ -114,11 +114,45 @@ def component_domain_document(algorithm="blake3", payload="cee587d5c2032247ab14a
     return document
 
 
-def test_l1_component_domain_blake3_rows_generate_reports(tmp_path):
-    path = save(tmp_path / "component-domains.json", component_domain_document())
-    row = l1(path)[0]
-    assert row.input_hash == "cee587d5c2032247ab14ac54"
-    assert row.output_hash == "24c0a21351befc65dad46526"
+def test_captured_component_domain_producer_output_generates_reports(tmp_path):
+    path = Path(__file__).parent / "fixtures" / "compression_rate_schema_v2.json"
+    document = json.loads(path.read_text())
+    source = document["component_domains"]
+    assert document["schema_version"] == 2
+    assert source["schema_version"] == 1
+    assert source["payload_hash_algorithm"] == "blake3"
+    assert len(source["rows"]) == 16
+    required_row_fields = {
+        "sample_id",
+        "domain",
+        "mode",
+        "payload_hash",
+        "output_hash",
+        "tokenizer",
+        "tokens_before",
+        "tokens_after",
+        "bytes_before",
+        "bytes_after",
+        "engine_estimate_before",
+        "engine_estimate_after",
+        "compression_rate",
+        "candidate_changed",
+        "expanded",
+        "latency_ms",
+        "latency_basis",
+        "checks",
+    }
+    assert all(required_row_fields <= row.keys() for row in source["rows"])
+    assert all(
+        len(row[field]) == 24 and all(char in "0123456789abcdef" for char in row[field])
+        for row in source["rows"]
+        for field in ("payload_hash", "output_hash")
+    )
+
+    rows = l1(path)
+    assert len(rows) == 16
+    assert [row.input_hash for row in rows] == [row["payload_hash"] for row in source["rows"]]
+    assert [row.output_hash for row in rows] == [row["output_hash"] for row in source["rows"]]
     output = tmp_path / "reports"
     assert main(["--l1", str(path), "--out", str(output)]) == 0
     assert (output / "tokenless-report_zh.md").is_file()
