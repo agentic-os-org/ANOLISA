@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from swe_runner.agents import AgentNotFoundError, AgentTimeoutError
 from swe_runner.common.commands import run_command
+from swe_runner.common.path_validation import has_control_chars, resolve_file_path
 
 # The OpenClaw CLI enforces its own ``--timeout`` budget and exits gracefully
 # when the budget is exhausted. The subprocess watchdog must be strictly
@@ -37,9 +40,27 @@ _MAX_PARTIAL_OUTPUT_CHARS = 4096
 
 
 def _require_non_blank(name: str, value: str) -> str:
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        raise ValueError(f"OpenClaw {name} must be a non-empty string without NUL bytes")
+    if not isinstance(value, str) or not value.strip() or has_control_chars(value):
+        raise ValueError(f"OpenClaw {name} must be a non-empty string without control characters")
     return value
+
+
+def _resolve_cli_executable(cli_path: str | Path) -> str:
+    if not isinstance(cli_path, (str, os.PathLike)):
+        raise ValueError("OpenClaw cli_path must be a non-empty string without control characters")
+    raw = os.fspath(cli_path)
+    if not isinstance(raw, str) or not raw.strip() or has_control_chars(raw):
+        raise ValueError("OpenClaw cli_path must be a non-empty string without control characters")
+    separators = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    if raw.endswith(separators):
+        raise ValueError(f"OpenClaw cli_path must be a file path, not a directory path: {raw!r}")
+    is_path_like = raw.startswith("~") or raw in {".", ".."} or any(sep in raw for sep in separators)
+    if not is_path_like:
+        return raw
+    resolved = resolve_file_path(raw, label="cli_path")
+    if raw.startswith("~") or str(Path(raw)).startswith("~"):
+        return str(resolved)
+    return raw
 
 
 def _validate_timeout(timeout: int | float) -> int | float:
@@ -64,11 +85,11 @@ class OpenClawClient:
         *,
         profile: str,
         agent_id: str,
-        cli_path: str = "openclaw",
+        cli_path: str | Path = "openclaw",
     ) -> None:
         self._profile = _require_non_blank("profile", profile)
         self._agent_id = _require_non_blank("agent_id", agent_id)
-        self._cli_path = _require_non_blank("cli_path", cli_path)
+        self._cli_path = _resolve_cli_executable(cli_path)
 
     def run_prompt(
         self,
