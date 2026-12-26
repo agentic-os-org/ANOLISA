@@ -45,6 +45,19 @@ class RunResumeError(ValueError):
     """Saved run artifacts cannot be safely reused for this batch."""
 
 
+class _DuplicateResultField(ValueError):
+    """A saved result repeats a field, so its meaning depends on key order."""
+
+
+def _unique_result_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise _DuplicateResultField(f"duplicate field {key!r} in saved result")
+        fields[key] = value
+    return fields
+
+
 def _check_agent(saved: object, requested: str, path: Path) -> None:
     if isinstance(saved, str) and saved.strip() and saved != requested:
         raise RunResumeError(
@@ -227,7 +240,10 @@ class RunOutputStore:
         ids: set[str] = set()
         for result_file in _result_files(self.results_dir):
             try:
-                data = json.loads(result_file.read_text(encoding="utf-8-sig"))
+                data = json.loads(
+                    result_file.read_text(encoding="utf-8-sig"),
+                    object_pairs_hook=_unique_result_fields,
+                )
                 if not isinstance(data, dict):
                     continue
                 instance_id = data.get("instance_id")
@@ -242,12 +258,14 @@ class RunOutputStore:
                 if successful_only and data.get("success") is not True:
                     continue
                 ids.add(instance_id)
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, _DuplicateResultField) as error:
                 # UnicodeDecodeError keeps the read strict: a results/*.json
                 # file that is not valid UTF-8 is skipped (and left byte-for-
                 # byte unchanged) like any other unreadable file, instead of
-                # aborting the whole batch resume.
-                logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s", result_file)
+                # aborting the whole batch resume. Duplicate fields are
+                # skipped too, so the retry decision cannot depend on which
+                # value happens to come last.
+                logger.warning("OUTPUT_LOAD_ATTEMPTED_IDS_SKIP file=%s error=%s", result_file, error)
 
         logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=%s results_dir=%s", len(ids), self.results_dir)
         return ids
