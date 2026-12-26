@@ -33,25 +33,28 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if command.contains(['\n', '\r']) {
         return false;
     }
-    let Some(words) = split_words(command) else {
+    let Some(groups) = split_commands(command) else {
         return false;
     };
-    let mut groups: Vec<Vec<&str>> = vec![Vec::new()];
-    for word in &words {
-        if word == "&&" {
-            groups.push(Vec::new());
-        } else if word.contains(['|', ';', '&', '<', '>', '`']) || word.contains("$(") {
-            return false;
-        } else if let Some(group) = groups.last_mut() {
-            group.push(word);
-        }
+    // The lexer consumes every unquoted, unescaped '&'. Other shell
+    // metacharacters still disqualify a read even when quoted.
+    if groups
+        .iter()
+        .flatten()
+        .any(|word| word.contains(['|', ';', '<', '>', '`']) || word.contains("$("))
+    {
+        return false;
     }
     let Some((last, prefixes)) = groups.split_last() else {
         return false;
     };
-    if prefixes.iter().any(|group| group.first() != Some(&"cd")) {
+    if prefixes
+        .iter()
+        .any(|group| group.first().map(String::as_str) != Some("cd"))
+    {
         return false;
     }
+    let last: Vec<_> = last.iter().map(String::as_str).collect();
     let Some((program, rest)) = last.split_first() else {
         return false;
     };
@@ -178,19 +181,29 @@ fn is_print_script(script: &str) -> bool {
     })
 }
 
-/// Splits `command` into words with POSIX shell quoting, like Python's
-/// `shlex.split`; `None` on an unterminated quote or trailing backslash.
-fn split_words(command: &str) -> Option<Vec<String>> {
+/// Split unquoted `&&` before removing quotes and escapes. The operator
+/// needs no surrounding whitespace, and a quoted `&&` is just an argument.
+/// Return `None` on a lone unquoted ampersand, unterminated quote or trailing escape.
+fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut groups = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
         match c {
-            ' ' | '\t' | '\r' | '\n' => {
+            // Only a new word can start a shell comment, even after an empty quote.
+            '#' if !in_word => break,
+            ' ' | '\t' | '\r' | '\n' | '&' => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
                     in_word = false;
+                }
+                if c == '&' {
+                    if chars.next()? != '&' {
+                        return None;
+                    }
+                    groups.push(std::mem::take(&mut words));
                 }
             }
             '\'' => {
@@ -233,7 +246,8 @@ fn split_words(command: &str) -> Option<Vec<String>> {
     if in_word {
         words.push(word);
     }
-    Some(words)
+    groups.push(words);
+    Some(groups)
 }
 
 #[cfg(test)]
@@ -251,12 +265,33 @@ mod tests {
             "bat --style=plain page.html",
             "cd src && cat page.html",
             "cd a && cd b && cat page.html",
+            "cd 'help site'&&head -n 80 index.html",
+            "cd docs &&cat page.html",
+            "cd docs&& sed -n '1,80p' page.html",
+            "cd a&&cd b&&cat page.html",
+            "cd 'a&&b'&&cat page.html",
+            "cat '&&'",
             "sed -n '1,80p' page.html",
             "sed -n -e 5p page.html",
             "cat 'my page.html'",
             "cat \"q\\\"x.html\"",
             "cat my\\ page.html",
             "\ncat page.html\n",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_word_initial_unquoted_hash_starts_a_comment() {
+        assert!(!prints_local_files("cd docs #&&cat page.html"));
+        assert!(!prints_local_files("cd docs&&cat # page.html"));
+        assert!(prints_local_files("cd docs&&cat page.html # && echo done"));
+        for command in [
+            "cd docs#1&&cat page.html",
+            "cat '#page.html'",
+            "cat \\#page.html",
+            "cat ''#page.html",
         ] {
             assert!(prints_local_files(command), "{command:?}");
         }
@@ -278,6 +313,16 @@ mod tests {
             "cat page.html\nls",
             "cat page.html && ls",
             "ls && cat page.html",
+            "ls&&cat page.html",
+            "cd docs '&&' cat page.html",
+            "cd docs \"&&\" cat page.html",
+            "cd docs \\&\\& cat page.html",
+            "cd docs&cat page.html",
+            "cat page.html &",
+            "cd docs&&&cat page.html",
+            "cd docs&&cat page.html|head",
+            "cd docs&&cat page.html>out",
+            "cd docs&&echo ok&&cat page.html",
             "cat $(ls *.html)",
             "cat `ls *.html`",
             "curl https://example.com/page.html",
@@ -346,14 +391,20 @@ mod tests {
     #[test]
     fn word_splitting_follows_posix_quoting() {
         assert_eq!(
-            split_words("a\"b\"c d"),
-            Some(vec!["abc".into(), "d".into()])
+            split_commands("a\"b\"c d"),
+            Some(vec![vec!["abc".into(), "d".into()]])
         );
-        assert_eq!(split_words("'' x"), Some(vec!["".into(), "x".into()]));
-        assert_eq!(split_words("\"a\\$b\""), Some(vec!["a\\$b".into()]));
-        assert_eq!(split_words("'a\\nb'"), Some(vec!["a\\nb".into()]));
-        assert_eq!(split_words("a\\ b"), Some(vec!["a b".into()]));
-        assert_eq!(split_words("a\\"), None);
-        assert_eq!(split_words("\"a\\"), None);
+        assert_eq!(
+            split_commands("'' x"),
+            Some(vec![vec!["".into(), "x".into()]])
+        );
+        assert_eq!(
+            split_commands("\"a\\$b\""),
+            Some(vec![vec!["a\\$b".into()]])
+        );
+        assert_eq!(split_commands("'a\\nb'"), Some(vec![vec!["a\\nb".into()]]));
+        assert_eq!(split_commands("a\\ b"), Some(vec![vec!["a b".into()]]));
+        assert_eq!(split_commands("a\\"), None);
+        assert_eq!(split_commands("\"a\\"), None);
     }
 }
