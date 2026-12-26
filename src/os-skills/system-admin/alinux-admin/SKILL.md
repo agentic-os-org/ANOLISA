@@ -448,6 +448,7 @@ mount -a                           # 重启前验证 fstab 是否有效
 - `references/shell-scripting.md` — bash 脚本模板、参数解析、错误处理、试运行模式
 - `references/systemd-units.md` — 服务单元模板、定时器配置、依赖指令、安全沙箱
 - `references/networking.md` — NetworkManager 配置、SSH 部署、网络调试工作流程
+- `references/network-gateway-check.md` — 默认网关检查脚本的用法、IPv4 校验与失败行为
 - `references/firewalld.md` — Zone 管理、富规则、端口转发、NAT 配置
 - `references/iptables-guide.md` — iptables 防火墙规则、NAT 配置、与 firewalld 的关系
 - `references/alinux-yum-repo.md` — ALinux 4 YUM 仓库体系、软件源配置规则

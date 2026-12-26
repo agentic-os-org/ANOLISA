@@ -1,0 +1,64 @@
+#!/bin/bash
+# network_gateway.sh - Probe the first IPv4 default gateway without multi-route expansion.
+set -euo pipefail
+
+PING_COUNT="${PING_COUNT:-4}"
+
+usage() {
+    printf '%s\n' \
+        'Usage: ./network_gateway.sh [-h|--help]' \
+        '' \
+        'Print the first IPv4 default gateway from `ip route show default` and ping it.' \
+        'Set PING_COUNT to change the ping count (default: 4).'
+}
+
+is_ipv4() {
+    local value="$1"
+    local octet
+    local -a octets
+    [[ "$value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r -a octets <<< "$value"
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+        ((octet <= 255)) || return 1
+    done
+    return 0
+}
+
+default_gateway() {
+    local gateway
+    gateway="$(ip route show default | awk '/^default via / {print $3; exit}')"
+    if [ -z "$gateway" ] || ! is_ipv4 "$gateway"; then
+        echo "Error: no IPv4 default gateway found" >&2
+        return 1
+    fi
+    printf '%s\n' "$gateway"
+}
+
+ping_gateway() {
+    local gateway
+    gateway="$(default_gateway)"
+    echo "Default gateway: $gateway"
+    ping -c "$PING_COUNT" "$gateway"
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help)
+            usage
+            return 0
+            ;;
+        "")
+            ;;
+        *)
+            echo "Error: unexpected argument: $1" >&2
+            usage >&2
+            return 2
+            ;;
+    esac
+    ping_gateway
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
