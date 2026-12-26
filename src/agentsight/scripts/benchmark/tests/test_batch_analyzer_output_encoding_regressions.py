@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fixture_launcher import PYTHON_LAUNCHER
 from subprocess_encoding_support import c_locale_env
 from test_batch_analyze import batch_analyze
 
@@ -22,7 +23,7 @@ from test_batch_analyze import batch_analyze
 # any of the script's own error handling sees them. Write raw UTF-8 bytes so
 # the fixture does not depend on its own console encoding either.
 ANALYZER = (
-    f"#!{sys.executable}\n"
+    f"{PYTHON_LAUNCHER}"
     "import json,sys\n"
     "from pathlib import Path\n"
     "doc=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"

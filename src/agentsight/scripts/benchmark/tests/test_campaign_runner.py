@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from fixture_launcher import PYTHON_LAUNCHER
+
 BENCHMARK_DIR = Path(__file__).parents[1]
 sys.path.insert(0, str(BENCHMARK_DIR / "campaign"))
 sys.path.insert(0, str(BENCHMARK_DIR / "single_run"))
@@ -332,7 +334,7 @@ def test_mounted_storage_binds_and_unmounts(
 
 
 def executable_script(path: Path, body: str) -> None:
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.write_text(f"{PYTHON_LAUNCHER}{body}", encoding="utf-8")
     path.chmod(0o755)
 
 

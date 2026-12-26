@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fixture_launcher import PYTHON_LAUNCHER
 from test_batch_analyze import batch_analyze
 
 
@@ -116,7 +117,7 @@ class BatchExecutionTests(unittest.TestCase):
     def test_real_cli_process_continues_after_non_object_output(self) -> None:
         analyzer = self.root / "analyzer.py"
         analyzer.write_text(
-            f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
+            f"{PYTHON_LAUNCHER}import json,sys\nfrom pathlib import Path\n"
             "doc=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
             "print('[]' if doc['session_id']=='first' else '{\"accepted\":true}')\n",
             encoding="utf-8",
@@ -228,7 +229,7 @@ class BatchDiscoveryTests(unittest.TestCase):
     def run_cli(self, selection: list[str], home: Path) -> dict:
         analyzer = self.root / "analyzer.py"
         analyzer.write_text(
-            f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
+            f"{PYTHON_LAUNCHER}import json,sys\nfrom pathlib import Path\n"
             "doc=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
             "print(json.dumps({'received_session':doc['session_id']}))\n",
             encoding="utf-8",
