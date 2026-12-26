@@ -49,6 +49,296 @@ fn segment_separator() -> &'static FancyRegex {
 /// like `open(\n '/etc/shadow'\n)` must read as one logical line for
 /// segment-level matching to see the call and its arguments together. Depth is
 /// updated before the newline test, exactly as V1 does.
+struct NormalizedPython {
+    text: String,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl NormalizedPython {
+    fn push_orig_slice(&mut self, code: &str, start: usize, end: usize) {
+        let mut idx = start;
+        for ch in code[start..end].chars() {
+            let len = ch.len_utf8();
+            self.text.push(ch);
+            for _ in 0..len {
+                self.starts.push(idx);
+                self.ends.push(idx + len);
+            }
+            idx += len;
+        }
+    }
+
+    fn push_mapped_str(&mut self, value: &str, orig_start: usize, orig_end: usize) {
+        self.text.push_str(value);
+        for _ in 0..value.len() {
+            self.starts.push(orig_start);
+            self.ends.push(orig_end);
+        }
+    }
+}
+
+fn is_py_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_py_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn is_py_dot_skip_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "from"
+            | "import"
+            | "return"
+            | "yield"
+            | "raise"
+            | "del"
+            | "assert"
+            | "in"
+            | "is"
+            | "and"
+            | "or"
+            | "not"
+            | "if"
+            | "elif"
+            | "else"
+            | "while"
+            | "for"
+            | "with"
+            | "as"
+            | "except"
+            | "pass"
+            | "break"
+            | "continue"
+            | "def"
+            | "class"
+            | "lambda"
+            | "await"
+            | "global"
+            | "nonlocal"
+            | "try"
+            | "finally"
+    )
+}
+
+fn scan_py_triple_string(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 3;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
+            return i + 3;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn scan_py_simple_string(bytes: &[u8], start: usize, quote: u8) -> Option<(usize, usize, usize)> {
+    if bytes.get(start..start + 3) == Some(&[quote, quote, quote]) {
+        return None;
+    }
+    let content_start = start + 1;
+    let mut i = content_start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == quote {
+            return Some((content_start, i, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_py_join_ws(bytes: &[u8], mut i: usize, paren_depth: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' => i += 1,
+            b'\n' | b'\r' if paren_depth > 0 => i += 1,
+            b'\\' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\\' if bytes.get(i + 1..i + 3) == Some(b"\r\n") => i += 3,
+            _ => break,
+        }
+    }
+    i
+}
+
+fn skip_py_horiz_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' => i += 1,
+            b'\\' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\\' if bytes.get(i + 1..i + 3) == Some(b"\r\n") => i += 3,
+            _ => break,
+        }
+    }
+    i
+}
+
+fn normalize_python_lexical(code: &str) -> NormalizedPython {
+    let bytes = code.as_bytes();
+    let mut norm = NormalizedPython {
+        text: String::with_capacity(code.len()),
+        starts: Vec::with_capacity(code.len()),
+        ends: Vec::with_capacity(code.len()),
+    };
+    let mut i = 0;
+    let mut paren_depth: usize = 0;
+    let mut prev_can_dot = false;
+    let mut prev_ident_end = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            norm.push_orig_slice(code, start, i);
+            prev_can_dot = false;
+            prev_ident_end = false;
+            continue;
+        }
+
+        if (b == b'\'' || b == b'"') && !prev_ident_end {
+            if bytes.get(i..i + 3) == Some(&[b, b, b]) {
+                let end = scan_py_triple_string(bytes, i, b);
+                norm.push_orig_slice(code, i, end);
+                i = end;
+                prev_can_dot = true;
+                prev_ident_end = false;
+                continue;
+            }
+            if let Some((c_start, c_end, mut chain_end)) = scan_py_simple_string(bytes, i, b) {
+                let chain_start = i;
+                let outer_quote = b as char;
+                let mut combined = String::from(&code[c_start..c_end]);
+                let mut joined = false;
+                loop {
+                    let after_ws = skip_py_join_ws(bytes, chain_end, paren_depth);
+                    let next_quote_pos = if bytes.get(after_ws) == Some(&b'+') {
+                        skip_py_join_ws(bytes, after_ws + 1, paren_depth)
+                    } else {
+                        after_ws
+                    };
+                    let Some(&nq) = bytes.get(next_quote_pos) else {
+                        break;
+                    };
+                    if nq != b'\'' && nq != b'"' {
+                        break;
+                    }
+                    let Some((nc_start, nc_end, n_end)) =
+                        scan_py_simple_string(bytes, next_quote_pos, nq)
+                    else {
+                        break;
+                    };
+                    let piece = &code[nc_start..nc_end];
+                    if nq == b {
+                        combined.push_str(piece);
+                    } else {
+                        for ch in piece.chars() {
+                            if ch == outer_quote {
+                                combined.push('\\');
+                            }
+                            combined.push(ch);
+                        }
+                    }
+                    chain_end = n_end;
+                    joined = true;
+                }
+                if joined {
+                    let mut literal = String::with_capacity(combined.len() + 2);
+                    literal.push(outer_quote);
+                    literal.push_str(&combined);
+                    literal.push(outer_quote);
+                    norm.push_mapped_str(&literal, chain_start, chain_end);
+                } else {
+                    norm.push_orig_slice(code, chain_start, chain_end);
+                }
+                i = chain_end;
+                prev_can_dot = true;
+                prev_ident_end = false;
+                continue;
+            }
+        }
+
+        if prev_can_dot && matches!(b, b' ' | b'\t' | b'.' | b'\\') {
+            let dot_pos = skip_py_horiz_ws(bytes, i);
+            if bytes.get(dot_pos) == Some(&b'.') && bytes.get(dot_pos..dot_pos + 3) != Some(b"...") {
+                let attr_pos = skip_py_horiz_ws(bytes, dot_pos + 1);
+                if let Some(ch) = code.get(attr_pos..).and_then(|s| s.chars().next())
+                    && is_py_ident_start(ch)
+                    && (dot_pos > i || attr_pos > dot_pos + 1)
+                {
+                    norm.push_orig_slice(code, dot_pos, dot_pos + 1);
+                    i = attr_pos;
+                    prev_can_dot = false;
+                    prev_ident_end = false;
+                    continue;
+                }
+            }
+        }
+
+        if b == b'(' || b == b'[' || b == b'{' {
+            paren_depth += 1;
+            norm.push_orig_slice(code, i, i + 1);
+            i += 1;
+            prev_can_dot = false;
+            prev_ident_end = false;
+            continue;
+        }
+        if b == b')' || b == b']' || b == b'}' {
+            paren_depth = paren_depth.saturating_sub(1);
+            norm.push_orig_slice(code, i, i + 1);
+            i += 1;
+            prev_can_dot = true;
+            prev_ident_end = false;
+            continue;
+        }
+
+        let ch = code[i..].chars().next().unwrap();
+        if is_py_ident_start(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next_ch = code[i..].chars().next().unwrap();
+                if is_py_ident_continue(next_ch) {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = &code[start..i];
+            norm.push_orig_slice(code, start, i);
+            prev_can_dot = !is_py_dot_skip_keyword(ident);
+            prev_ident_end = true;
+            continue;
+        }
+
+        let len = ch.len_utf8();
+        norm.push_orig_slice(code, i, i + len);
+        i += len;
+        prev_can_dot = false;
+        prev_ident_end = false;
+    }
+
+    norm
+}
+
 fn normalize_python_parens(code: &str) -> String {
     let mut result = String::with_capacity(code.len());
     let mut depth: usize = 0;
@@ -621,6 +911,23 @@ impl CompiledRegex {
         }
     }
 
+    fn find_iter_spans(&self, code: &str) -> Result<Vec<(usize, usize)>, CodeScanError> {
+        match self {
+            Self::Linear(pattern) => Ok(pattern
+                .find_iter(code)
+                .map(|found| (found.start(), found.end()))
+                .collect()),
+            Self::Fancy(pattern) => {
+                let mut out = Vec::new();
+                for found in pattern.find_iter(code) {
+                    let matched = found.map_err(|_| CodeScanError::EngineResource)?;
+                    out.push((matched.start(), matched.end()));
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn first_match_start(&self, code: &str) -> Result<Option<usize>, CodeScanError> {
         match self {
             Self::Linear(pattern) => Ok(pattern.find(code).map(|found| found.start())),
@@ -887,18 +1194,34 @@ fn match_with_targets(
 
     let mut evidence = Vec::new();
     for segment in &segments {
-        let Some(main_start) = main.first_match_start(segment)? else {
-            continue;
-        };
-        let Some(first_char) = segment[main_start..].chars().next() else {
-            continue;
-        };
-        let search_from = main_start + first_char.len_utf8();
         let mut satisfied = false;
-        for target in target_patterns {
-            if target.is_match_from(segment, search_from)? {
-                satisfied = true;
-                break;
+        if let Some(main_start) = main.first_match_start(segment)?
+            && let Some(first_char) = segment[main_start..].chars().next()
+        {
+            let search_from = main_start + first_char.len_utf8();
+            for target in target_patterns {
+                if target.is_match_from(segment, search_from)? {
+                    satisfied = true;
+                    break;
+                }
+            }
+        }
+        if !satisfied
+            && language == Language::Python
+            && (segment.contains('\'') || segment.contains('"') || segment.contains('.'))
+        {
+            let norm_seg = normalize_python_lexical(segment).text;
+            if norm_seg != *segment
+                && let Some(main_start) = main.first_match_start(&norm_seg)?
+                && let Some(first_char) = norm_seg[main_start..].chars().next()
+            {
+                let search_from = main_start + first_char.len_utf8();
+                for target in target_patterns {
+                    if target.is_match_from(&norm_seg, search_from)? {
+                        satisfied = true;
+                        break;
+                    }
+                }
             }
         }
         if !satisfied {
@@ -964,6 +1287,19 @@ pub(crate) fn run_regex_rules_for_inputs(
             }
         })
         .collect();
+    let normalized_python_inputs: Vec<Option<NormalizedPython>> = inputs
+        .iter()
+        .map(|code| {
+            if language == Language::Python
+                && (code.contains('\'') || code.contains('"') || code.contains('.'))
+            {
+                let norm = normalize_python_lexical(code);
+                (norm.text != *code).then_some(norm)
+            } else {
+                None
+            }
+        })
+        .collect();
     let input_len = inputs
         .iter()
         .map(|code| code.len())
@@ -971,6 +1307,11 @@ pub(crate) fn run_regex_rules_for_inputs(
             normalized_inputs
                 .iter()
                 .filter_map(|norm| norm.as_ref().map(String::len)),
+        )
+        .chain(
+            normalized_python_inputs
+                .iter()
+                .filter_map(|norm| norm.as_ref().map(|n| n.text.len())),
         )
         .max()
         .unwrap_or(0);
@@ -1012,6 +1353,33 @@ pub(crate) fn run_regex_rules_for_inputs(
                     .cloned()
                     .collect();
                 matched.extend(additions);
+            }
+            if targets.is_empty()
+                && let Some(py_norm) = normalized_python_inputs[idx].as_ref()
+            {
+                let run_plain = if let Some(pf) = prefilter.as_ref() {
+                    pf.find_all(&py_norm.text).is_none_or(|found| !found.is_empty())
+                } else {
+                    true
+                };
+                if run_plain {
+                    let spans = pattern.find_iter_spans(&py_norm.text)?;
+                    if !spans.is_empty() {
+                        let mut seen: HashSet<&str> = matched.iter().map(String::as_str).collect();
+                        let mut additions = Vec::new();
+                        for (s, e) in spans {
+                            let ev = if s < e && e <= py_norm.ends.len() {
+                                &code[py_norm.starts[s]..py_norm.ends[e - 1]]
+                            } else {
+                                &py_norm.text[s..e]
+                            };
+                            if seen.insert(ev) {
+                                additions.push(ev.to_owned());
+                            }
+                        }
+                        matched.extend(additions);
+                    }
+                }
             }
             evidence.extend(matched);
         }
