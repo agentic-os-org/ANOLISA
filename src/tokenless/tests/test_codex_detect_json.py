@@ -10,8 +10,8 @@ path: a binary under a directory named ``a\\tb`` was reported as ``a<TAB>b``.
 
 Every "fallback" case below runs the detector in a sandbox whose PATH holds
 only a stub `tokenless` and symlinks to the three external commands the script
-needs (grep, head, cat), so jq is unavailable and the fallback is what produces
-the bytes under test. The jq-backed controls add jq to that same PATH.
+needs (grep, head, dirname), so jq is unavailable and the fallback is what
+produces the bytes under test. The jq-backed controls add jq to that same PATH.
 """
 
 from __future__ import annotations
@@ -37,9 +37,11 @@ DETECT_SCRIPT = (
 BASH = shutil.which("bash")
 
 # The external commands detect.sh runs while detecting: the version pipeline
-# (grep, head) and the fallback's `cat <<EOF`. jq is deliberately absent --
-# that absence is what selects the branch under test.
-SANDBOX_TOOLS = ("grep", "head", "cat")
+# (grep, head) and the `dirname` that locates the sibling _common.sh holding the
+# codex resolution the published `status` is derived from. The status document
+# itself is emitted by the shell's own printf, so the fallback needs no cat. jq
+# is deliberately absent -- that absence is what selects the branch under test.
+SANDBOX_TOOLS = ("grep", "head", "dirname")
 
 # Hard-coded fallbacks detect.sh probes when PATH has no tokenless. A sandbox
 # cannot shadow these, so the "not installed" control skips on a machine that
@@ -164,7 +166,12 @@ class CodexDetectJsonTest(unittest.TestCase):
         # The whole point of the contract: the decoded path is byte-for-byte
         # the binary the detector selected.
         self.assertEqual(data["path"], str(stub))
-        self.assertEqual(set(data), {"installed", "version", "path"})
+        # "status" describes the codex adapter rather than the tokenless binary
+        # asserted above, and which of its two values appears depends on whether
+        # a codex CLI resolves in this sandbox or, for the unmodified script, on
+        # the host. The field set stays exact, so an unexpected key still fails.
+        self.assertIn(data["status"], ("installable", "missing_prereqs"))
+        self.assertEqual(set(data), {"installed", "status", "version", "path"})
         return data
 
     def test_sandbox_really_has_no_jq(self) -> None:
@@ -246,6 +253,8 @@ class CodexDetectJsonTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         data = self._decode(result.stdout)
         self.assertIs(data["installed"], False)
+        self.assertIn(data["status"], ("installable", "missing_prereqs"))
+        self.assertEqual(set(data), {"installed", "status"})
 
 
 if __name__ == "__main__":
