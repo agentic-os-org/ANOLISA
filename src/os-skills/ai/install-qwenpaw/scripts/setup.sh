@@ -222,12 +222,15 @@ REQUIRED_MD_FILES=(AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT
 for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
   dest="$QWENPAW_DIR/$md_file"
+  if [ ! -L "$dest" ] && [ -e "$dest" ]; then
+    if [ ! -f "$dest" ]; then
+      echo "  错误: 工作区路径不是普通文件: $dest" >&2
+      exit 1
+    fi
+    continue
+  fi
   if [ ! -f "$src" ]; then
     echo "  错误: 找不到参考文件 $src" >&2
-    exit 1
-  fi
-  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
-    echo "  错误: 参考文件目标路径是目录: $dest" >&2
     exit 1
   fi
 done
@@ -398,18 +401,22 @@ echo "  config.json 已写入"
 echo "  dashscope.json 已写入"
 echo "  active_model.json 已写入"
 
-# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）
+# 3d: Keep regular notes, including empty files. Replace links without following them.
 for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
   dest="$QWENPAW_DIR/$md_file"
-  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
-    echo "  错误: 参考文件目标路径是目录: $dest" >&2
-    exit 1
+  if [ ! -L "$dest" ] && [ -e "$dest" ]; then
+    if [ ! -f "$dest" ]; then
+      echo "  错误: 工作区路径不是普通文件: $dest" >&2
+      exit 1
+    fi
+    echo "  保留已有工作区文件: $md_file"
+    continue
   fi
   if [ -f "$src" ]; then
     tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
     if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
-      :
+      echo "  初始化工作区文件: $md_file"
     else
       rm -f "$tmp_md"
       exit 1
@@ -419,7 +426,7 @@ for md_file in "${REQUIRED_MD_FILES[@]}"; do
     exit 1
   fi
 done
-echo "  Markdown 文件已复制"
+echo "  Markdown 工作区文件已就绪"
 
 # ── 步骤 5: 验证文件完整性 ──────────────────────────────
 echo "[5/6] 验证文件完整性..."
