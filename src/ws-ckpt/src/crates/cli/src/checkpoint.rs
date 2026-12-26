@@ -92,6 +92,7 @@ pub(super) async fn ordinary_json(
                     | ErrorCode::InvalidPath
                     | ErrorCode::WriteLockConflict
                     | ErrorCode::DiskSpaceInsufficient
+                    | ErrorCode::PermissionDenied
             );
             failure(!rejected, &format!("{code:?}"), &message)
         }
