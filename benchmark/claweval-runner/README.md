@@ -220,6 +220,12 @@ file into the CLI's `--message` argument after process creation.
 The CLI and gateway still enforce their own input limits. Image
 prompts continue to use HTTP.
 
+Each CLI turn runs in its own process group. On POSIX systems with
+non-reaping `waitid(..., WNOWAIT)`, the runner retains child ownership until
+final process-group `SIGKILL` completes on normal exit, timeout, or
+interruption, then reaps the CLI process afterward so no signal is ever sent
+after ownership ends.
+
 On the first turn, the runner looks for a transcript created or updated during
 the request. If neither the CLI nor the image gateway writes one, the trial
 reports `session_file_missing` and skips grading. An unchanged transcript from
