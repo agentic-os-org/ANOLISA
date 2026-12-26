@@ -1,6 +1,6 @@
 //! Correlate per-step native callbacks without extending or replaying an event.
 
-use super::{facts::event_metadata, Job, Runtime};
+use super::{facts::event_metadata, lock_state, Job, Runtime};
 use crate::{rejected, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -126,7 +126,7 @@ impl Runtime {
         key: &str,
         instance: &str,
     ) -> Result<(mpsc::SyncSender<Job>, Arc<AtomicBool>)> {
-        let events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+        let events = lock_state(&self.events)?;
         let entry = events
             .get(key)
             .filter(|entry| entry.instance_id == instance)
@@ -148,11 +148,8 @@ impl Runtime {
     fn retire_lifecycle_leases(&self, leases: &mut BTreeMap<String, Lease>) -> Result<()> {
         // Only live workers and undelivered deadline replies need their in-memory
         // lease. The generation-scoped journal reservation fences terminal replay.
-        let events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
-        let expired = self
-            .expired
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?;
+        let events = lock_state(&self.events)?;
+        let expired = lock_state(&self.expired)?;
         leases.retain(|_, lease| {
             lease
                 .lifecycle_key
@@ -186,10 +183,7 @@ impl Runtime {
             return Err(rejected("native_correlation_missing"));
         }
         let (hooks, invocations) = {
-            let instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let instances = lock_state(&self.instances)?;
             let instance = instances
                 .get(instance_id)
                 .and_then(Option::as_ref)
@@ -252,8 +246,8 @@ impl Runtime {
             };
             let deferred_only = {
                 // A settled callback may have an independent shadow reservation.
-                let _events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
-                let shadow = self.shadow.lock().map_err(|_| rejected("state_poisoned"))?;
+                let _events = lock_state(&self.events)?;
+                let shadow = lock_state(&self.shadow)?;
                 let reserved = shadow.as_ref().is_some_and(|event| {
                     lease
                         .handle
@@ -276,7 +270,7 @@ impl Runtime {
         if lifecycle || !deferred_only {
             loop {
                 {
-                    let events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+                    let events = lock_state(&self.events)?;
                     if !events
                         .values()
                         .any(|entry| Arc::ptr_eq(&entry.cancelled, &cancelled))
@@ -294,10 +288,7 @@ impl Runtime {
                 );
             }
         }
-        self.expired
-            .lock()
-            .map_err(|_| rejected("state_poisoned"))?
-            .retain(|_, entry| !Arc::ptr_eq(&entry.cancelled, &cancelled));
+        lock_state(&self.expired)?.retain(|_, entry| !Arc::ptr_eq(&entry.cancelled, &cancelled));
         if event == "input.submit" && managed {
             let mut state = invocations.lock().map_err(|_| rejected("state_poisoned"))?;
             let mut hooks = hooks.lock().map_err(|_| rejected("state_poisoned"))?;
@@ -311,10 +302,7 @@ impl Runtime {
 
     pub(super) fn release_instance(&self, instance_id: &str, deadline: Instant) -> Result<Value> {
         let release = Arc::clone(
-            &self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?
+            &lock_state(&self.instances)?
                 .get(instance_id)
                 .and_then(Option::as_ref)
                 .ok_or_else(|| rejected("unknown_instance"))?
@@ -322,10 +310,7 @@ impl Runtime {
         );
         let _release = lock_until(&release, deadline, "instance_release_timeout")?;
         let update = {
-            let mut instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let mut instances = lock_state(&self.instances)?;
             let Some(instance) = instances.get_mut(instance_id).and_then(Option::as_mut) else {
                 // A concurrent close acknowledged this same live binding first.
                 return Ok(json!({"released": true}));
@@ -343,7 +328,7 @@ impl Runtime {
         self.drain_scope_children(instance_id, deadline)?;
         loop {
             let active = {
-                let events = self.events.lock().map_err(|_| rejected("state_poisoned"))?;
+                let events = lock_state(&self.events)?;
                 let mut active = false;
                 for entry in events
                     .values()
@@ -362,18 +347,9 @@ impl Runtime {
             if !active && !preparing && self.finish_observation(instance_id)? {
                 self.release_source_sessions(instance_id)?;
                 let observation = self.observation_metadata(instance_id)?;
-                self.expired
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?
-                    .retain(|_, entry| entry.instance_id != instance_id);
-                self.instances
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?
-                    .remove(instance_id);
-                self.owners
-                    .lock()
-                    .map_err(|_| rejected("state_poisoned"))?
-                    .remove(instance_id);
+                lock_state(&self.expired)?.retain(|_, entry| entry.instance_id != instance_id);
+                lock_state(&self.instances)?.remove(instance_id);
+                lock_state(&self.owners)?.remove(instance_id);
                 if !self.audit.healthy() {
                     return Err(rejected("audit_unavailable"));
                 }
@@ -416,10 +392,7 @@ impl Runtime {
         let submit = value["name"] == "input.submit";
         let call = callback_id(&value)?;
         let (hooks, hook_open, invocations, replacement_after) = {
-            let instances = self
-                .instances
-                .lock()
-                .map_err(|_| rejected("state_poisoned"))?;
+            let instances = lock_state(&self.instances)?;
             let instance = instances
                 .get(&instance_id)
                 .and_then(Option::as_ref)
