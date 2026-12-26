@@ -93,6 +93,12 @@ def test_missing_qoder_offers_install(
     runtime = load("runtime")
     binary = program(runtime.agents, paths["prefix"], monkeypatch)
     data = binary.read_bytes()
+    state = runtime.setup.read_state(paths["config"])
+    state["qoder"]["verification"] = {
+        "result": "passed",
+        "checked_at": "2026-11-01T12:00:00+00:00",
+    }
+    runtime.setup.save_state(paths["config"], state)
     binary.unlink()
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     installed = []
@@ -112,6 +118,9 @@ def test_missing_qoder_offers_install(
     assert "Settings → Set up Qoder" in output
     assert installed == ([binary] if answer else [])
     assert ("Next, configure your account" in output) == bool(answer)
+    # Skipping account setup after an install must not restore an old check.
+    saved = runtime.setup.read_state(paths["config"])["qoder"]
+    assert ("verification" in saved) == (not answer)
 
 
 def test_upgrade_replaces_old_program_record(
@@ -129,11 +138,42 @@ def test_upgrade_replaces_old_program_record(
     runtime.configure(paths)
     runtime.write_plan(runtime.configuration_plan(paths, paths["prefix"], old))
     runtime.setup.atomic_write(runtime.credential_path(paths), b'{"token":"fixture"}')
+    state = runtime.setup.read_state(paths["config"])
+    check = {"result": "passed", "checked_at": "2026-11-01T12:00:00+00:00"}
+    state["cosh"] = {"choice": "configure", "verification": check}
+    state["qoder"] = {"choice": "configure", "auth_mode": "pat", "verification": check}
+    runtime.setup.save_state(paths["config"], state)
+    runtime.write_plan(runtime.configuration_plan(paths, paths["prefix"], old))
+    assert runtime.setup.read_state(paths["config"]) == state
     plan = runtime.configuration_plan(paths, paths["prefix"])
     runtime.write_plan(plan)
     selected = runtime.agents.read_selection(paths["config"])
     assert selected["version"] == "1.1.84" and selected["source"] == "bundled"
     assert runtime.read_credential(paths) == "fixture"
+    updated = runtime.setup.read_state(paths["config"])
+    assert updated["qoder"] == {"choice": "configure", "auth_mode": "pat"}
+    assert updated["cosh"] == state["cosh"]
+
+
+def test_qoder_check_rejects_program_change(
+    paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = load("runtime")
+    program(runtime.agents, paths["prefix"], monkeypatch)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    runtime.configure(paths)
+
+    def replace_program(*args: object) -> int:
+        selected = runtime.agents.read_selection(paths["config"])
+        replacement = dict(selected, version="1.2.0", sha256="b" * 64)
+        runtime.write_plan(runtime.configuration_plan(paths, paths["prefix"], replacement))
+        return 0
+
+    monkeypatch.setattr(runtime, "run_agent", replace_program)
+    inputs(monkeypatch, ["1", "y"])
+    with pytest.raises(ValueError, match="Configuration changed"):
+        runtime.wizard(paths, "qoder")
+    assert "verification" not in runtime.setup.read_state(paths["config"])["qoder"]
 
 
 def test_human_report_preserves_json(

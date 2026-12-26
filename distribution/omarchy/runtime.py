@@ -313,7 +313,12 @@ def configuration_plan(
         )
         choice = agents.selection(candidate) if candidate else None
         # Missing optional Qoder must not prevent upgrading or using cosh.
-    selected = choice or selected
+    if choice is not None and choice != selected:
+        # A user-reported connection check belongs to the program they ran.
+        if "verification" in state["qoder"]:
+            del state["qoder"]["verification"]
+            plan[config / "setup.json"] = setup.json_bytes(state)
+        selected = choice
     if selected is not None:
         plan[config / "agent.json"] = setup.json_bytes(selected)
     if setup.private_read(config / "setup.json") is None:
@@ -866,6 +871,8 @@ def choose_qoder(paths: dict[str, Path], state: dict) -> bool:
         if not install_qoder(paths):
             skip_qoder(paths, state)
             return False
+        # Installing can invalidate a previous check. Keep that change on skip.
+        state = setup.read_state(paths["config"])
         usable = [
             item
             for item in agents.candidates(paths["prefix"])
@@ -1002,6 +1009,7 @@ Try again later from {2}.""",
                 tr("Optional check: 1 opens cosh, 2 opens Qoder; press Enter to finish: ")
             ).strip()
         )
+        checked_selection = agents.read_selection(paths["config"]) if check == "2" else None
     if check in ("1", "2"):
         name = "cosh" if check == "1" else "qoder"
         if open_qoder:
@@ -1023,7 +1031,9 @@ Try again later from {2}.""",
         if answer in ("y", "n"):
             with setup.lock(paths["run"]):
                 latest = setup.read_state(paths["config"])
-                if latest[name] != final[name]:
+                if latest[name] != final[name] or (
+                    name == "qoder" and agents.read_selection(paths["config"]) != checked_selection
+                ):
                     raise ValueError(
                         tr("Configuration changed during the check. Run the check again.")
                     )
