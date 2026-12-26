@@ -113,6 +113,8 @@ impl Instance {
             reload: None,
             policy_update: Arc::new(Mutex::new(())),
             release: Arc::new(Mutex::new(())),
+            approval_cleanup_unconfirmed: Arc::default(),
+            maintenance_blocked: false,
             host,
             routes,
             closing: false,

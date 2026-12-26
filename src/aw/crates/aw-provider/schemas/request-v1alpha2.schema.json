@@ -551,6 +551,25 @@
           "$ref": "#/$defs/obligation"
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "api_version", "method", "request_id", "invoke_request_id",
+        "approval_id", "event_id", "step_id", "outcome", "config"
+      ],
+      "properties": {
+        "api_version": {"const": "aw-provider/v1alpha2"},
+        "method": {"const": "approval_release"},
+        "request_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "invoke_request_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "approval_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "event_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "step_id": {"$ref": "#/$defs/bindingIdentifier"},
+        "outcome": {"enum": ["denied", "cancelled", "expired"]},
+        "config": {"type": "object"}
+      }
     }
   ],
   "$defs": {

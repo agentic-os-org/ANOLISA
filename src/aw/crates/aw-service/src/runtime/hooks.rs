@@ -300,6 +300,23 @@ impl Runtime {
         Ok(json!({"closed": true}))
     }
 
+    fn approvals_drained(&self, id: &str) -> Result<bool> {
+        let mut instances = lock_state(&self.instances)?;
+        let instance = instances
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| rejected("unknown_instance"))?;
+        // Closing prevents new approvals. Exclusive access also synchronizes with
+        // the last worker dropping its reference after notification and audit.
+        let Some(unconfirmed) = Arc::get_mut(&mut instance.approval_cleanup_unconfirmed) else {
+            return Ok(false);
+        };
+        if *unconfirmed.get_mut() {
+            return Err(rejected(super::CLEANUP_UNCONFIRMED));
+        }
+        Ok(true)
+    }
+
     pub(super) fn release_instance(&self, instance_id: &str, deadline: Instant) -> Result<Value> {
         let release = Arc::clone(
             &lock_state(&self.instances)?
@@ -344,7 +361,11 @@ impl Runtime {
                 Err(TryLockError::WouldBlock) => true,
                 Err(TryLockError::Poisoned(_)) => return Err(rejected("state_poisoned")),
             };
-            if !active && !preparing && self.finish_observation(instance_id)? {
+            if !active
+                && !preparing
+                && self.finish_observation(instance_id)?
+                && self.approvals_drained(instance_id)?
+            {
                 self.release_source_sessions(instance_id)?;
                 let observation = self.observation_metadata(instance_id)?;
                 lock_state(&self.expired)?.retain(|_, entry| entry.instance_id != instance_id);
