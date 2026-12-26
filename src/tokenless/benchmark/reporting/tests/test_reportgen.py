@@ -71,6 +71,34 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     assert "| 10.0% | 2 | 0/7 |" in comparison
 
 
+@pytest.mark.parametrize(
+    ("marker", "label"),
+    [
+        ("JsonCompressor [json-cleanup]", "结构化文本格式整理"),
+        ("JsonCompressor [json-cleanup+json-record-reduction]", "结构化文本格式整理；精简结构化记录"),
+        ("BuildLogCompressor [build-log-reduction]", "构建日志进度折叠"),
+        ("TabularCompressor [Compaction]", "表格格式精简"),
+        ("BuildLogCompressor []", "原测量未提供已知处理标记"),
+        ("JsonCompressor [json-cleanup-extra]", "原测量未提供已知处理标记"),
+        ("BuildLogCompressor [json-cleanup]", "原测量未提供已知处理标记"),
+    ],
+)
+def test_component_case_operation_labels(tmp_path, marker, label):
+    item = {
+        "case": {"id": "example", "input": "before"},
+        "output": "after",
+        "tokens_before": 5,
+        "tokens_after": 4,
+        "mechanism": f"{marker}: private measurement details",
+    }
+    source = save(tmp_path / "cases.json", {"rows": [item]})
+    args = parser().parse_args(["--l1", str(source), "--out", str(tmp_path / "out")])
+    for document in generate(args).values():
+        assert label in document
+        assert marker not in document
+        assert "private measurement details" not in document
+
+
 @pytest.mark.parametrize("field", ["input", "output"])
 def test_declared_hash_cannot_override_verified_text(tmp_path, field):
     path = data(tmp_path)["l2"]

@@ -69,6 +69,16 @@ RECOVERY = {
     "offloaded-with-marker": "原文放在存储，正文留恢复标记",
     "unrecoverable-deletion": "内容删除且不能找回",
 }
+# component_cases.rs emits compressor-specific IDs between brackets.
+# Map only explicit IDs to existing report labels, never the diagnostic text.
+COMPONENT_OPERATIONS = {
+    "JsonCompressor": {
+        "json-cleanup": "json_cleanup",
+        "json-record-reduction": "json_record_reduction",
+    },
+    "BuildLogCompressor": {"build-log-reduction": "build_log_reduction"},
+    "TabularCompressor": {"Compaction": "tabular_compaction"},
+}
 OPERATIONS = {
     "json_cleanup": "结构化文本格式整理",
     "json_record_reduction": "精简结构化记录",
