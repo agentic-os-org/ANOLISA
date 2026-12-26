@@ -2594,7 +2594,7 @@ impl SystemInfo {
     pub fn has_process(&self, pattern: &str) -> bool {
         self.processes
             .iter()
-            .any(|p| !is_monitoring_helper_name(&p.name) && process_name_matches(&p.name, pattern))
+            .any(|p| process_name_matches(&p.name, pattern) && !is_monitoring_helper_name(&p.name))
     }
 
     /// Exact process-name match. Use this for short names that are substrings of
@@ -4438,6 +4438,16 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn matching_collectors_do_not_mask_later_workers() {
+        let mut info = info_with_processes(&["unrelated", "postgres_Exporter"]);
+        assert!(!info.has_process("postgres"));
+        info.processes.push(ProcessInfo {
+            name: "postgres: writer".into(),
+        });
+        assert!(info.has_process("postgres"));
     }
 
     #[test]
