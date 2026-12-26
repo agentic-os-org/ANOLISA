@@ -149,6 +149,7 @@ const PROFILES: &[ProfileDefinition] = &[
             let mut capabilities =
                 catalog::QWENPAW.capabilities("installed-native-hooks/v1", "app");
             capabilities.events.remove("compact.before");
+            capabilities.events.remove("model.before_request");
             capabilities
                 .failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);

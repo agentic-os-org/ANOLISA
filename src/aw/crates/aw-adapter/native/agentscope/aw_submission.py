@@ -31,6 +31,10 @@ class SubmissionDenied(RuntimeError):
     """The submission did not enter native reasoning or memory."""
 
 
+class ModelRequestDenied(RuntimeError):
+    """AW stopped a model request before transport dispatch."""
+
+
 _turn: ContextVar[dict | None] = ContextVar("aw_agentscope_turn", default=None)
 
 
@@ -345,7 +349,12 @@ class AwSubmissionAgent(Agent):
             execution_token = current_execution.set(scope.execution.lease if scope.execution else None)
             scope_token = turn_scope.set(scope)
             token = _turn.set({"agent": self, "scope": scope, "session": session, "id": uuid4().hex})
-            yield
+            hooks = [h for h in scope.config["hooks"] if h["event"] == "model.before_request"]
+            if hooks:
+                with self._aw_model_boundary(scope, hooks, session):
+                    yield
+            else:
+                yield
         finally:
             try:
                 if scope is not None:
@@ -382,3 +391,46 @@ class AwSubmissionAgent(Agent):
             ), turn_scope.get())) as stream:
                 async for item in stream:
                     yield item
+
+    def _aw_validate_models(self) -> None:
+        from importlib.metadata import version
+        from agentscope.model import OpenAIChatModel
+
+        if (
+            version("agentscope") != "2.0.6"
+            or version("openai") != "3.46.0"
+            or version("httpx2") != "2.17.0"
+            or "_call_model" in vars(self) or type(self)._call_model is not Agent._call_model
+            or type(self.model) is not OpenAIChatModel
+            or (self.model_config.fallback_model is not None
+                and type(self.model_config.fallback_model) is not OpenAIChatModel)
+        ):
+            raise CallbackFailure("aw_unsupported_chat_model")
+
+    def _aw_model_boundary(self, scope: AwTaskScope, hooks: list, session: str) -> Any:
+        from agentscope.model import OpenAIChatModel
+        from aw_agentscope import AwToolMiddleware
+        from aw_model import bind_model, check_model_steps, checked_client
+
+        self._aw_validate_models()
+
+        def verify() -> None:
+            if (turn_scope.get() is not scope or self.state.session_id != session
+                    or scope.closed or scope.failed):
+                raise CallbackFailure("aw_model_scope_changed")
+
+        async def check(request: dict) -> None:
+            payload = {"event": "model.before_request", "session_id": session,
+                       "model_request": request}
+            if self.state.reply_id:
+                payload["turn_id"] = self.state.reply_id
+            await check_model_steps(
+                hooks, payload, verify, scope.invoke, AwToolMiddleware._diagnostic, ModelRequestDenied,
+            )
+
+        async def guarded(model: Any) -> Any:
+            if type(model) is not OpenAIChatModel:
+                raise CallbackFailure("aw_unsupported_chat_model")
+            return await checked_client(model, check)
+
+        return bind_model(self, guarded, verify)

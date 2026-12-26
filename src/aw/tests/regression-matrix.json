@@ -135,6 +135,14 @@
       "target": "aw-cli/test/launcher",
       "test": "hermes_trust::signals::hermes_probes_and_install_writers_cancel_and_reap_on_signals"
     },
+    "qwenpaw-model-stack": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::plugin_checks_model_dependencies_only_for_model_routes_before_ready"
+    },
+    "qwenpaw-model-attempts": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::model_requests_use_the_resident_decision_dialect"
+    },
     "qwenpaw-lifecycle": {
       "target": "aw-cli/test/qwenpaw",
       "test": "app_exit_before_readiness_releases_instance_and_owned_files"
@@ -146,6 +154,10 @@
     "claude-sdk-lifecycle": {
       "target": "aw-cli/test/claude_sdk",
       "test": "claude_hook_cli_preserves_deny_success_failure_identity_and_audit"
+    },
+    "agentscope-model": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::factory_checks_only_model_metadata_on_supported_versions"
     },
     "agentscope-lifecycle": {
       "target": "aw-cli/test/agentscope",
@@ -1467,6 +1479,10 @@
         }
       },
       "events": {
+        "model.before_request": {
+          "observe": ["agentscope-model", "submit-agentscope"],
+          "block": ["agentscope-model", "submit-agentscope"]
+        },
         "tool.before": {
           "observe": [
             "security-retry"
@@ -2115,6 +2131,10 @@
           "observe": [
             "qwenpaw-compact"
           ]
+        },
+        "model.before_request": {
+          "observe": ["qwenpaw-model-attempts", "qwenpaw-model-stack"],
+          "block": ["qwenpaw-model-attempts", "qwenpaw-model-stack"]
         },
         "turn.stop": {
           "observe": [
