@@ -333,6 +333,22 @@ class ScriptTest(PersistenceDirTestBase):
             "-u", "redis://localhost:6379/0", stdout="dir\n/var/lib/redis\n"
         )
         self.assertEqual(local.returncode, 0, local.stderr)
+        for uri in (
+            "redis://localhost?db=0",
+            "rediss://127.0.0.1#frag",
+            "redis://[::1]?db=0",
+        ):
+            with self.subTest(uri=uri):
+                res = self.run_script(
+                    "-u", uri, stdout="dir\n/var/lib/redis\n"
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stderr, "")
+        remote_q = self.run_script(
+            "-u", "redis://10.0.0.5?db=0", stdout="dir\n/var/lib/redis\n"
+        )
+        self.assertEqual(remote_q.returncode, 6, remote_q.stderr)
+        self.assertIn("remote host 10.0.0.5;", remote_q.stderr)
         for scheme in ("redis+unix:///run/redis.sock", "unix:///run/redis.sock"):
             with self.subTest(scheme=scheme):
                 rejected = self.run_script(
