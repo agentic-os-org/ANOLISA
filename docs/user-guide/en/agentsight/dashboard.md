@@ -122,6 +122,10 @@ visible on the other pages.
 The main analysis page: session count, input/output Tokens, interruption count by severity, Token
 time series (total and per model), and the session table.
 
+Both Token charts show seconds when the buckets are less than a minute apart
+and fractional seconds for subsecond buckets. For example, a one-minute query
+shows a bucket every two seconds.
+
 ![Agent Observability page](../../../images/agentsight/en/dashboard-observability.png)
 
 Click a session row to expand the conversations it contains. Each conversation row shows the user

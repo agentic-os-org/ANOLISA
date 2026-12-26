@@ -379,7 +379,7 @@ test('conversation-list: hiding a model series uses hide, not a transparent fill
   );
 });
 
-test('conversation-list: model names cannot overwrite the time-axis label', () => {
+function timeseriesFixture() {
   const driver = createHooksDriver();
   const recharts = Object.fromEntries([
     'LineChart', 'Line', 'BarChart', 'Bar', 'XAxis', 'YAxis', 'CartesianGrid',
@@ -400,7 +400,42 @@ test('conversation-list: model names cannot overwrite the time-axis label', () =
     '../components/DateTimePicker': {}, '../components/SessionIdHelp': {},
     '../components/SessionResourceChart': {},
     '../components/CopyButton': componentStub('CopyButton'),
-  }, driver, '\nexports.ModelTimeseriesChart = ModelTimeseriesChart;');
+  }, driver, '\nObject.assign(exports, { TokenTimeseriesChart, ModelTimeseriesChart });');
+  return { driver, page, recharts };
+}
+
+for (const [component, chartType] of [
+  ['TokenTimeseriesChart', 'LineChart'],
+  ['ModelTimeseriesChart', 'BarChart'],
+]) {
+  test('conversation-list: ' + component + ' keeps short windows distinguishable', () => {
+    const { driver, page, recharts } = timeseriesFixture();
+    const startNs = new Date(2026, 9, 1, 12).getTime() * 1_000_000;
+    const data = [{
+      bucket_start_ns: startNs, model: 'demo', input_tokens: 11, output_tokens: 1, total_tokens: 12,
+    }];
+    for (const [spanMs, secondLabel] of [
+      [60_000, '12:00:02'],
+      [15_000, '12:00:00.500'],
+      [3, '12:00:00.000100'],
+      [1_800_000, '12:01'],
+      [86_400_000, '10-01 12:48'],
+    ]) {
+      const { element } = driver.render(page[component], {
+        data, startNs, endNs: startNs + spanMs * 1_000_000,
+      });
+      const chart = collectElements(element, (node) => node.type === recharts[chartType])[0];
+      const axis = collectElements(element, (node) => node.type === recharts.XAxis)[0];
+      const labels = chart.props.data.map((row) => row[axis.props.dataKey]);
+      assert.equal(new Set(labels).size, 30, 'each bucket needs a distinct tooltip time');
+      assert.equal(labels[1], secondLabel);
+      assert.deepEqual(axis.props.ticks, labels.filter((_, index) => index % 5 === 0));
+    }
+  });
+}
+
+test('conversation-list: model names cannot overwrite the time-axis label', () => {
+  const { driver, page, recharts } = timeseriesFixture();
   const startNs = Date.UTC(2026, 9, 1) * 1_000_000;
   const sourceData = [
     { bucket_start_ns: startNs, model: '', total_tokens: 5 },
@@ -929,27 +964,7 @@ test('system-audit: the sessions card does not fall back to the loaded page leng
 });
 
 test('conversation-list: case variants across buckets form one model series', () => {
-  const driver = createHooksDriver();
-  const recharts = Object.fromEntries([
-    'LineChart', 'Line', 'BarChart', 'Bar', 'XAxis', 'YAxis', 'CartesianGrid',
-    'Tooltip', 'Legend', 'ResponsiveContainer',
-  ].map((name) => [name, Object.assign(() => null, { displayName: name })]));
-  const buckets = { exports: {} };
-  new Function('require', 'module', 'exports', transpile('src/utils/timeseriesBuckets.ts'))(
-    () => ({}), buckets, buckets.exports,
-  );
-  const page = loadPageModule('src/pages/ConversationList.tsx', {
-    recharts,
-    'react-router-dom': { useNavigate: () => () => {}, useSearchParams: () => [new URLSearchParams(), () => {}] },
-    '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US' },
-    '../utils/apiClient': {}, '../utils/datetime': {},
-    '../utils/timeseriesBuckets': buckets.exports,
-    '../components/InterruptionBadge': {}, '../components/InterruptionPanel': {},
-    '../components/EvaluationBadge': {}, '../components/EvaluationPanel': {},
-    '../components/DateTimePicker': {}, '../components/SessionIdHelp': {},
-    '../components/SessionResourceChart': {},
-    '../components/CopyButton': componentStub('CopyButton'),
-  }, driver, '\nexports.ModelTimeseriesChart = ModelTimeseriesChart;');
+  const { driver, page, recharts } = timeseriesFixture();
   const startNs = Date.UTC(2026, 9, 1) * 1_000_000;
   const sourceData = [
     { bucket_start_ns: startNs, model: 'gpt-4o', total_tokens: 37 },
