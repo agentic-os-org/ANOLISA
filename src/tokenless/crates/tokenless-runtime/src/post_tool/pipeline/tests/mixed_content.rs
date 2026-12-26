@@ -560,9 +560,16 @@ fn markdown_table_followed_by_fenced_json_keeps_mixed_compression() {
     assert_eq!(run.response.disposition, Disposition::Applied);
     assert_eq!(
         run.response.applied_operations,
-        [AppliedOperation::JsonCleanup]
+        [
+            AppliedOperation::TabularCompaction,
+            AppliedOperation::JsonCleanup
+        ]
     );
-    assert!(run.response.output.starts_with("| col | val |\n"));
+    assert!(
+        run.response
+            .output
+            .starts_with("|col|val|\n|---|---|\n|a|1|\n\n```json\n")
+    );
     assert!(run.response.after_tokens < run.response.before_tokens);
 }
 
@@ -838,4 +845,304 @@ fn standalone_gfm_table_shapes_stay_byte_identical() {
         );
         assert_eq!(run.response.output, kept);
     }
+}
+
+#[test]
+fn mixed_markdown_compacts_only_padding_and_preserves_json_boundaries() {
+    let json = mixed_json_region(10);
+    let compact_json =
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+    for eol in ["\n", "\r\n"] {
+        let before = format!(
+            "| id     |       label        | state     |{eol}\
+             | :------ | :---------: | -------: |{eol}\
+             | 001    | [东  京](url)   | *ready*  |{eol}\
+             | 001    | [东  京](url)   | *ready*  |{eol}\
+             |    | a \\| b | \u{a0}3.40e+12\u{a0} |{eol}"
+        );
+        let after = format!(
+            "|id|label|state|{eol}|:---|:---:|---:|{eol}\
+             |001|[东  京](url)|*ready*|{eol}|001|[东  京](url)|*ready*|{eol}\
+             ||a \\| b|\u{a0}3.40e+12\u{a0}|{eol}"
+        );
+        let wrap = |table: &str, data: &str| {
+            format!("Report  {eol}{eol}{table}{eol}```json{eol}{data}{eol}```{eol}  end  ")
+        };
+        let input = wrap(&before, &json);
+        let expected = wrap(&after, &compact_json);
+        let store = Arc::new(CountingStore::default());
+        let erased: Arc<dyn StashStore> = store.clone();
+        let mut cfg = mixed_config();
+        cfg.allow_toon = false;
+        let run = PostToolPipeline::run(&request(&input), &cfg, Some(&erased));
+        assert_eq!(
+            run.response.applied_operations,
+            [
+                AppliedOperation::TabularCompaction,
+                AppliedOperation::JsonCleanup
+            ]
+        );
+        assert_eq!(run.response.output, expected);
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(store.stash_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            PostToolPipeline::run(&request(&expected), &cfg, None)
+                .response
+                .output,
+            expected
+        );
+    }
+}
+
+#[test]
+fn rejected_markdown_does_not_block_an_independent_json_fence() {
+    let json = mixed_json_region(10);
+    let table = "|     id     |     desc      |\n|:------|------:|\n| 01 | a  b |\n";
+    for original in [
+        "|a|b|\n|---|---|\n|1|2|\n".to_owned(),
+        format!("{table}| ragged |"),
+        format!("{table}| another | row | extra |"),
+        format!("{table}continuation"),
+        format!("{table}| text\\   | 2 |"),
+        format!("{table}| text\\\\| 2 |"),
+        format!("{table}| text | 2 \\|"),
+        table.replace(":------", ":--"),
+        table.replace("01", "0\t1"),
+        format!("    {table}"),
+        format!("Quote\n{table}"),
+        format!("```text\n{table}\n```\n"),
+        format!("<!--\n\n{table}\n\n-->\n"),
+        format!("progress\r<!--\n\n{table}\n\n-->\n"),
+        format!("{table}```json\n[1]\n```"),
+    ] {
+        let prefix = format!("Report\n\n{original}\n\n```json\n");
+        let input = format!("{prefix}{json}\n```\n");
+        let mut cfg = mixed_config();
+        cfg.allow_toon = false;
+        let run = PostToolPipeline::run(&request(&input), &cfg, None);
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::JsonCleanup],
+            "{original:?}"
+        );
+        assert!(run.response.output.starts_with(&prefix), "{original:?}");
+    }
+}
+
+#[test]
+fn mixed_markdown_requires_complete_boundaries_and_respects_the_opt_in() {
+    let row = "|     00047     |     `x  y`    |\n";
+    let wide = format!(
+        "|     ID     |     name     |\n|----|----|\n{}",
+        row.repeat(220)
+    );
+    let text = format!("Start\n\n{wide}\nEnd");
+    let run = PostToolPipeline::run(&request(&text), &mixed_config(), None);
+    assert_eq!(
+        run.response.output,
+        format!(
+            "Start\n\n|ID|name|\n|---|---|\n{}\nEnd",
+            "|00047|`x  y`|\n".repeat(220)
+        )
+    );
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::TabularCompaction]
+    );
+    for unchanged in [
+        text.replace("\n\nEnd", "\n|ragged|\n\nEnd"),
+        // A bare CR opens a new Markdown line before this code fence.
+        format!("progress\r```text\n\n{wide}\n```\n"),
+        format!(
+            "Start\n\n{wide}{}\nEnd",
+            row.repeat(MAX_SCAN_BYTES / row.len())
+        ),
+        format!("{}{wide}\nEnd", "prose\n\n".repeat(MAX_SCAN_LINES / 2)),
+    ] {
+        let run = PostToolPipeline::run(&request(&unchanged), &mixed_config(), None);
+        assert_eq!(run.response.output, unchanged);
+    }
+    let mut disabled = mixed_config();
+    disabled.mixed_content_enabled = false;
+    assert_eq!(
+        PostToolPipeline::run(&request(&text), &disabled, None)
+            .response
+            .output,
+        text
+    );
+    let mut protected = request(&text);
+    protected.tool_name = "Grep".into();
+    assert_eq!(
+        PostToolPipeline::run(&protected, &mixed_config(), None)
+            .response
+            .output,
+        text
+    );
+}
+
+#[test]
+fn mixed_markdown_bounds_progress_and_html_guards() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    let compact = "|id|status|\n|:---|---:|\n|01|ok|\n";
+    for (before, after) in [
+        ("Report", "progress\rmore"),
+        ("Downloading\r 45%", "End"),
+        ("\x1b[2K\rInstalling... 45%\x1b[0m", "End"),
+        ("Report\n\n```text\nprogress\rmore\n```", "End"),
+        ("Report\n\n<6>systemd[1]: started", "End"),
+        ("Report\n\n<!-- done -->", "End"),
+        ("Report\n\n<div>done</div>", "End"),
+    ] {
+        let wrap = |body| format!("{before}\n\n{body}\n{after}");
+        let run = PostToolPipeline::run(&request(&wrap(table)), &mixed_config(), None);
+        assert_eq!(run.response.output, wrap(compact), "{before:?} {after:?}");
+    }
+    for before in [
+        "progress\r~~~text",
+        "progress\r<!--",
+        "Report\n\n<PrE>",
+        "Report\n\n<script>",
+        "Report\n\n<style>",
+        "Report\n\n<textarea>",
+        "Report\n\n<?xml",
+        "Report\n\n<![CDATA[",
+        "Report\n\n<!-- unfinished",
+        // A hidden close can turn the next visible fence into an opener.
+        "Report\n\n```text\nprogress\r```\n```",
+    ] {
+        let input = format!("{before}\n\n{table}\nEnd");
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(run.response.output, input, "{before:?}");
+    }
+    let redraws = "progress\r".repeat(MAX_SCAN_LINES);
+    let input = format!("{redraws}\n\n{table}\nEnd");
+    let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+    assert_eq!(run.response.output, input);
+}
+
+#[test]
+fn mixed_markdown_keeps_tables_hidden_by_a_bracketed_log() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    // A balanced span can be ordinary log text. Its closing bracket
+    // need not be outside the code or raw HTML it encloses.
+    for (before, after) in [
+        ("[worker\n```text\n]", "```"),
+        ("{\n   ~~~\n}", "~~~"),
+        ("[worker\n<pre>\n]", "</pre>"),
+        ("[worker\n<!--\n]", "-->"),
+    ] {
+        let input = format!("Report\n\n{before}\n\n{table}\n{after}\n");
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(run.response.output, input, "{before:?}");
+        assert!(run.response.applied_operations.is_empty());
+    }
+}
+
+#[test]
+fn mixed_markdown_requires_real_fence_and_paragraph_breaks() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    for input in [
+        format!("Report\n\n```text\n```\u{a0}\n\n{table}\n```\n"),
+        format!("Report\n\n~~~text\n~~~\u{3000}\n\n{table}\n~~~\n"),
+        format!("Report\n\x0c\n{table}\nEnd"),
+        format!("Report\n\n{table}\x0c\nEnd"),
+    ] {
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(run.response.output, input, "{input:?}");
+    }
+    let prefix = "Report\n\n[worker\n]\n```text\nsample\n``` \t\n\t\n";
+    let input = format!("{prefix}{table}\t\nEnd");
+    let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+    assert_eq!(
+        run.response.output,
+        format!("{prefix}|id|status|\n|:---|---:|\n|01|ok|\n\t\nEnd")
+    );
+}
+
+#[test]
+fn mixed_markdown_keeps_the_bom_outside_the_first_block() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    for (open, close) in [
+        ("~~~text", "~~~"),
+        ("   ```text", "```"),
+        ("<pre>", "</pre>"),
+        ("<!--", "-->"),
+    ] {
+        let input = format!("\u{feff}{open}\nexample\n\n{table}\n{close}\n");
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(run.response.output, input, "{open:?}");
+        assert!(run.response.applied_operations.is_empty());
+    }
+
+    // A real table after a closed block is still eligible. Preserve the
+    // leading mark and every byte of the block in the reconstructed result.
+    let before = "\u{feff}~~~text\nexample\n~~~\n\n";
+    let input = format!("{before}{table}\nEnd");
+    let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+    assert_eq!(
+        run.response.output,
+        format!("{before}|id|status|\n|:---|---:|\n|01|ok|\n\nEnd")
+    );
+}
+
+#[test]
+fn mixed_markdown_keeps_examples_after_list_fences() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    for list in [
+        "- ```text\n  log\n  ```",
+        "1. ```text\n   log\n   ```",
+        "- Example\n    ```text\n  log\n  ```",
+        "progress 100%\r- Example\n    ```text\n  log\n  ```",
+        "refresh\r\r1. Example\n   ~~~text\n   log\n\t~~~",
+        "1. Example\n   ```text\n   log\n\t```",
+    ] {
+        let suffix = format!("\n{list}\n\n```\n\n{table}\n```\n");
+        let input = format!("Report\n\n{table}{suffix}");
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(
+            run.response.output,
+            format!("Report\n\n|id|status|\n|:---|---:|\n|01|ok|\n{suffix}"),
+            "{list:?}"
+        );
+    }
+}
+
+#[test]
+fn mixed_markdown_keeps_real_tables_after_ordinary_lists() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    for prefix in [
+        "- one\n- two",
+        "progress 100%\r- one\n- two",
+        "1. one\n\n~~~text\nlog\n~~~",
+        "    ~~~text\n    ~~~",
+    ] {
+        let input = format!("{prefix}\n\n{table}\nEnd");
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(
+            run.response.output,
+            format!("{prefix}\n\n|id|status|\n|:---|---:|\n|01|ok|\n\nEnd")
+        );
+    }
+}
+
+#[test]
+fn mixed_markdown_preserves_table_literals_in_source() {
+    let table = "|        id      |    status      |\n|:------|-----:|\n|  01  |  ok  |\n";
+    let source = format!("#!/usr/bin/env python3\nDATA = \"\"\"\n\n{table}\n\"\"\"\n");
+    for input in [source.clone(), source.replace('\n', "\r\n")] {
+        assert_eq!(detect(&input), ContentType::SourceCode);
+        let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+        assert!(run.response.stash_keys.is_empty());
+    }
+
+    let report = format!("Report\n\n{table}\nEnd");
+    assert_eq!(detect(&report), ContentType::PlainText);
+    let run = PostToolPipeline::run(&request(&report), &mixed_config(), None);
+    assert_eq!(
+        run.response.output,
+        "Report\n\n|id|status|\n|:---|---:|\n|01|ok|\n\nEnd"
+    );
 }

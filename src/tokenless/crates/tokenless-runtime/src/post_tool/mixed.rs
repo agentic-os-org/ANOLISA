@@ -5,14 +5,16 @@
 //! in surrounding text. Recognition is conservative and structural only —
 //! a region exists when an explicit, verifiable boundary marks it, never
 //! because its shape merely looks like data. Full-input parsing stays inside
-//! the domain compressors, exactly as for standalone documents, and a region
-//! the compressor rejects is preserved verbatim.
+//! the domain compressors. Blank-delimited Markdown tables use a private
+//! mixed-region renderer. A rejected region is preserved verbatim.
+
+mod markdown;
 
 use tokenless_ccr::{RecoveryMethod, StashStore};
 use tokenless_compressors::{
     JsonCompressionContext, JsonCompressor, Recoverability, TabularCompressor, TabularOperation,
 };
-use tokenless_protocol::AppliedOperation;
+use tokenless_protocol::{AppliedOperation, ContentType};
 
 use super::content::{MAX_SCAN_LINES, scan_prefix};
 use super::pipeline::{PostToolPipelineConfig, json_operations};
@@ -20,6 +22,7 @@ use super::pipeline::{PostToolPipelineConfig, json_operations};
 /// The compression domain a region routes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionKind {
+    Markdown,
     Json,
     Tabular,
 }
@@ -59,6 +62,7 @@ pub(crate) struct MixedResult {
 /// ledger rolls back all tentative writes before reporting the failures.
 pub(crate) fn compress_regions(
     content: &str,
+    detected: ContentType,
     config: &PostToolPipelineConfig,
     stash: Option<&dyn StashStore>,
     recovery: &RecoveryMethod,
@@ -76,7 +80,7 @@ pub(crate) fn compress_regions(
     let mut changed = false;
     let mut cursor = 0usize;
 
-    for boundary in boundaries(content) {
+    for boundary in boundaries(content, detected) {
         // Compress first: whether the opening fence needs relabeling depends
         // on the body's outcome. The prose before the fence and the fence
         // line are separate slices — the label rewrite touches only the
@@ -86,10 +90,12 @@ pub(crate) fn compress_regions(
         cursor = boundary.open_end;
         let region = boundary.body;
         enum Applied {
+            Markdown(String),
             Json(tokenless_compressors::JsonOutcome),
             Tabular(tokenless_compressors::TabularOutcome),
         }
         let outcome = match boundary.kind {
+            RegionKind::Markdown => markdown::compact(region).map(Applied::Markdown),
             RegionKind::Json => {
                 let context = JsonCompressionContext {
                     recovery,
@@ -154,6 +160,11 @@ pub(crate) fn compress_regions(
             _ => output.push_str(fence_line),
         }
         match outcome {
+            Some(Applied::Markdown(view)) => {
+                changed = true;
+                output.push_str(&view);
+                operations.push(AppliedOperation::TabularCompaction);
+            }
             Some(Applied::Json(outcome)) => {
                 changed = true;
                 output.push_str(&outcome.output);
@@ -273,8 +284,8 @@ fn relabeled_fence_line(fence_line: &str, indent_len: usize, marker_run: usize) 
 /// Cheap precheck for the pipeline gate: does the content carry at least
 /// one region boundary a conservative recognizer would trust? A fenced
 /// block with a supported info word, or a line whose first non-tab
-/// character opens a bracket-balanced document. Bounded like the other
-/// detectors: only the first [`MAX_SCAN_BYTES`] / [`MAX_SCAN_LINES`] are
+/// character opens a bracket-balanced document, or an unindented pipe row.
+/// Bounded like the other detectors: only the first [`MAX_SCAN_BYTES`] / [`MAX_SCAN_LINES`] are
 /// inspected.
 pub(crate) fn has_recognizable_regions(content: &str) -> bool {
     for (indent, trimmed) in scan_lines_prefixed(content) {
@@ -282,12 +293,23 @@ pub(crate) fn has_recognizable_regions(content: &str) -> bool {
             && !trimmed.starts_with('\t')
             && (opening_fence(trimmed).is_some()
                 || trimmed.starts_with('{')
-                || trimmed.starts_with('['))
+                || trimmed.starts_with('[')
+                || (indent == 0 && trimmed.starts_with('|')))
         {
             return true;
         }
     }
     false
+}
+
+/// Match the content detector's single leading BOM without moving any
+/// byte offsets used for slicing or rewriting the original result.
+fn scan_start(prefix: &str) -> usize {
+    if prefix.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    }
 }
 
 /// Iterates the bounded scan window as `(indent, trimmed_line)` pairs,
@@ -301,7 +323,8 @@ pub(crate) fn has_recognizable_regions(content: &str) -> bool {
 ///
 /// [CommonMark tabs]: https://spec.commonmark.org/0.31.2/#tabs
 fn scan_lines_prefixed(content: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
-    scan_prefix(content)
+    let prefix = scan_prefix(content);
+    prefix[scan_start(prefix)..]
         .lines()
         .take(MAX_SCAN_LINES)
         .map(|line| {
@@ -352,7 +375,7 @@ struct Boundary<'a> {
 /// a persistent bracket state: a bare-JSON opener keeps its depth state across
 /// lines instead of rescanning from every candidate, so any input costs
 /// O(bytes + lines) — the same budget the other detectors observe.
-fn boundaries(content: &str) -> Vec<Boundary<'_>> {
+fn boundaries(content: &str, detected: ContentType) -> Vec<Boundary<'_>> {
     let prefix = scan_prefix(content);
     // Count physical lines, including those inside skipped fences and JSON.
     // A region opened in this window can still close within the byte window.
@@ -363,11 +386,34 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
         .sum();
     let bytes = prefix.as_bytes();
     let mut boundaries = Vec::new();
-    let mut cursor = 0;
+    let start = scan_start(prefix);
+    let mut cursor = start;
     // A bare document opened on a candidate line: its byte state lives until
     // the document balances or the walk ends. Each byte feeds it exactly once.
     let mut doc: Option<OpenDoc> = None;
+    // Only plain-text reports own Markdown tables. In a program, for
+    // example, every space in a table-shaped string can be significant.
+    let mut saw_list = false;
+    let mut table_limit = if detected == ContentType::PlainText {
+        markdown::opening_limit(&prefix[..opening_limit])
+    } else {
+        0
+    };
     while let Some(line_end) = next_line_end(bytes, cursor) {
+        let line = &prefix[cursor..line_end];
+        // Strip spaces only. Tabs indent at least four columns.
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        // A bare JSON candidate can be bracketed log text. Inspect its
+        // continuation lines too: a hidden opener may protect a later table
+        // even after the brackets balance.
+        if cursor < table_limit
+            && (markdown::may_span_html(trimmed, &prefix[line_end..])
+                || markdown::list_fence(line, &mut saw_list)
+                || (doc.is_some() && indent <= 3 && opening_fence(trimmed).is_some()))
+        {
+            table_limit = cursor;
+        }
         if let Some(mut state) = doc.take() {
             // The document spans this line: feed its bytes to the balance
             // state until it closes or the line ends.
@@ -391,12 +437,26 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
         if cursor >= opening_limit {
             break;
         }
-        let line = &prefix[cursor..line_end];
-        // Strip spaces only: a leading tab must survive the trim so the
-        // `starts_with('\t')` guards below reject the line. A tab expands
-        // to a four-column indent (CommonMark), past the three-space bound.
-        let trimmed = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed.len();
+        if cursor < table_limit
+            && line.starts_with('|')
+            && let Some(body) = markdown::block(
+                &prefix[start..],
+                cursor - start,
+                prefix.len() == content.len(),
+            )
+        {
+            boundaries.push(Boundary {
+                open_start: cursor,
+                open_end: cursor,
+                body,
+                kind: RegionKind::Markdown,
+                fence_label: None,
+                fence_indent: 0,
+                fence_marker_run: 0,
+            });
+            cursor += body.len();
+            continue;
+        }
         if indent <= 3
             && !trimmed.starts_with('\t')
             && let Some((marker, run, info)) = opening_fence(trimmed)
@@ -457,7 +517,7 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
 /// [`boundaries`]; the reconstruction path works from boundaries directly.
 #[cfg(test)]
 pub(crate) fn regions(content: &str) -> Vec<(&str, RegionKind)> {
-    boundaries(content)
+    boundaries(content, ContentType::PlainText)
         .into_iter()
         .map(|boundary| (boundary.body, boundary.kind))
         .collect()
@@ -517,13 +577,17 @@ fn close_any_fenced(content: &str, body_start: usize, marker: u8, length: usize)
     (&content[body_start..cursor], cursor)
 }
 
-/// A closing fence: at least `length` of the same marker, then only
-/// whitespace. Indented up to three spaces, matching the opening grammar.
+/// A closing fence allows only spaces and tabs after its marker run.
+/// Other whitespace, including a nonbreaking space, is literal code.
 fn is_closing_fence(line: &str, marker: u8, length: usize) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     let run = trimmed.bytes().take_while(|byte| *byte == marker).count();
-    indent <= 3 && run >= length && trimmed[run..].trim().is_empty()
+    indent <= 3
+        && run >= length
+        && trimmed[run..]
+            .trim_matches([' ', '\t', '\r', '\n'])
+            .is_empty()
 }
 
 /// The balance state of a bare JSON document that opened on a candidate
@@ -631,7 +695,7 @@ mod tests {
     use super::*;
 
     fn kinds(content: &str) -> Vec<(String, RegionKind)> {
-        boundaries(content)
+        boundaries(content, ContentType::PlainText)
             .into_iter()
             .map(|boundary| (boundary.body.to_owned(), boundary.kind))
             .collect()
