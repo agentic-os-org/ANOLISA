@@ -456,6 +456,67 @@ mod tests {
     }
 
     #[test]
+    fn balanced_requires_approval_for_rpm_ag_and_go_forms_that_write_or_run_programs() {
+        let write_or_run = [
+            "rpm -qa --pipe /tmp/prog",
+            "rpm -q --pipe=/tmp/prog bash",
+            "rpm -q bash --pipe=/tmp/prog",
+            "rpm -q --qf -- --pipe=/tmp/prog bash",
+            "rpm -q --define=x bash",
+            "rpm -q -D x bash",
+            "rpm -q -aDx",
+            "rpm -q --eval x bash",
+            "rpm -q -E x bash",
+            "rpm -qa --macros=/tmp/macros",
+            "rpm -qa --load /tmp/macros",
+            "rpm -q --setperms bash",
+            "rpm -qa --setugids",
+            "rpm -q --setcaps bash",
+            "rpm -q --restore bash",
+            "ag --pager /tmp/prog foo",
+            "ag --pager=/tmp/prog foo",
+            "ag foo --pag=/tmp/prog",
+            "ag -G -- --pager=/tmp/prog foo",
+            "go env -w GOFLAGS=-v",
+            "go env --w GOFLAGS=-v",
+            "go env -u GOFLAGS",
+            "go list -export -toolexec=/tmp/prog ./...",
+            "go list -export --toolexec /tmp/prog ./...",
+            "go list -mod=mod ./...",
+            "go list -mod mod ./...",
+        ];
+        let strict = builtin::strict();
+        for cmd in write_or_run {
+            assert_outcome(cmd, Outcome::RequireApproval);
+            let action = parse_action_string(cmd).unwrap();
+            assert_eq!(evaluate(&action, &strict).outcome, Outcome::Deny, "{cmd}");
+        }
+        for cmd in [
+            "rpm -qa",
+            "rpm -q bash",
+            "rpm -qi bash",
+            "rpm -ql --scripts bash",
+            "rpm -qa --last",
+            "rpm -qa --dupes",
+            "rpm -q --qf x bash",
+            "rpm -qf /usr/bin/bash",
+            "ag foo",
+            "ag --nopager foo",
+            "ag --passthrough foo",
+            "ag -p .ignore foo",
+            "go version",
+            "go env",
+            "go env GOPATH",
+            "go env -json",
+            "go list ./...",
+            "go list -m -u all",
+            "go list -mod=readonly ./...",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
     fn balanced_rejects_uniq_output_operand_across_option_spellings() {
         for cmd in [
             "uniq /etc/hosts /tmp/out",
