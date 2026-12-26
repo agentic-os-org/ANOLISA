@@ -4938,6 +4938,21 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
+    // A shell waiting for an external sleep can leave that child holding
+    // the test runner's stderr after the shell is killed. Block in the
+    // shell itself so comm stays the script name. Child::wait closes the
+    // input pipe, letting the shell exit on EOF.
+    fn waiting_script(script: &Path) -> std::process::Command {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        fs::write(script, b"#!/bin/sh\nread -r line || exit 0\n").expect("write tool script");
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+        let mut command = Command::new(script);
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        command
+    }
+
     /// The same for a script: the kernel keeps the script's name in
     /// /proc/<pid>/comm (`kafka-topics.sh`) while argv[0] is the interpreter
     /// that runs it, so a tool script satisfied `has_process("kafka")` — and a
@@ -4945,18 +4960,13 @@ mod tests {
     /// rules and classified as a broker.
     #[test]
     fn service_tool_script_is_not_the_service() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("ktuner_tool_script_{}", std::process::id()));
         fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("create temp dir");
         // A Kafka client tool: the daemon itself runs as a JVM, so an
         // executable named after the service is a tool of it.
         let script = root.join("kafka-topics.sh");
-        fs::write(&script, b"#!/bin/sh\nsleep 30\n").expect("write tool script");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("make it runnable");
-
-        let mut command = std::process::Command::new(&script);
-        command.stdout(std::process::Stdio::null());
+        let mut command = waiting_script(&script);
         let mut tool = spawn_fresh_executable(&mut command, "spawn a tool-named script");
         let pid = tool.id().to_string();
         wait_for_cmdline(&pid, b"kafka-topics.sh");
@@ -4968,8 +4978,7 @@ mod tests {
         let info = gather_system_info().expect("gather system info");
         let listed_as_kafka = info.has_process("kafka");
 
-        tool.kill().ok();
-        tool.wait().ok();
+        assert!(tool.wait().expect("reap tool script").success());
         fs::remove_dir_all(&root).ok();
 
         assert_eq!(comm, "kafka-topics.sh");
@@ -4985,16 +4994,11 @@ mod tests {
     /// past it and win once the holder drops the file.
     #[test]
     fn spawn_retries_while_the_script_is_text_busy() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("ktuner_txtbusy_{}", std::process::id()));
         fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("create temp dir");
         let script = root.join("busy-tool.sh");
-        fs::write(&script, b"#!/bin/sh\nsleep 30\n").expect("write tool script");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("make it runnable");
-
-        let mut command = std::process::Command::new(&script);
-        command.stdout(std::process::Stdio::null());
+        let mut command = waiting_script(&script);
 
         let (opened, busy) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
@@ -5012,8 +5016,7 @@ mod tests {
         let pid = tool.id().to_string();
         wait_for_cmdline(&pid, b"busy-tool.sh");
         holder.join().expect("holder thread");
-        tool.kill().ok();
-        tool.wait().ok();
+        assert!(tool.wait().expect("reap busy script").success());
         fs::remove_dir_all(&root).ok();
     }
 
