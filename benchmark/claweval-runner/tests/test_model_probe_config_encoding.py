@@ -9,6 +9,34 @@ import pytest
 @pytest.mark.parametrize(
     ("script", "code", "diagnostic"),
     [
+        ("check_judge_multimodal.py", 1, "[ERROR] Failed to load config"),
+        ("check_api_key.py", 2, "Error: invalid config"),
+    ],
+)
+@pytest.mark.parametrize(("opening", "closing"), [("[", "]"), ("{key: ", "}")])
+def test_nested_yaml_reports_config_path_without_traceback(
+    tmp_path, script, code, diagnostic, opening, closing
+):
+    config = tmp_path / "deep probe.yaml"
+    config.write_text("judge: " + opening * 2000 + "0" + closing * 2000, encoding="utf-8")
+    command = Path(__file__).resolve().parents[1] / "scripts" / script
+    result = subprocess.run(
+        [sys.executable, str(command), "--config", str(config)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == code
+    assert diagnostic in output
+    assert str(config) in output
+    assert "Traceback" not in output
+
+
+@pytest.mark.parametrize(
+    ("script", "code", "diagnostic"),
+    [
         ("check_api_key.py", 2, "no model/judge/user_agent_model entries"),
         ("check_judge_multimodal.py", 1, "API key not specified"),
     ],
