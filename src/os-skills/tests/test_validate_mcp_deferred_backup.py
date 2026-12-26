@@ -182,6 +182,67 @@ class TestDeferredMalformedBackup(unittest.TestCase):
             self.assertNotIn("Original kept at", stderr)
             self.assertEqual(config.read_bytes(), MALFORMED)
             self.assertEqual(victim.read_bytes(), b"victim-content")
+            self.assertTrue(backup.exists())
+            self.assertFalse(backup.is_symlink())
+            self.assertEqual(backup.read_bytes(), MALFORMED)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks are required")
+    def test_symlink_restore_fallback_restores_symlink_when_first_attempt_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, config, backup = self._make_config(tmp)
+            victim = root / "victim.txt"
+            victim.write_bytes(b"victim-content")
+            os.symlink(str(victim), backup)
+            real_symlink = os.symlink
+            calls = []
+
+            def fail_first_symlink(src: str, dst: str) -> None:
+                calls.append(dst)
+                if len(calls) == 1:
+                    raise OSError("temp symlink denied")
+                real_symlink(src, dst)
+
+            fail_replace = _fail_on_target(config, os.replace, "rename failed")
+            with mock.patch.object(MODULE.os, "replace", side_effect=fail_replace), \
+                    mock.patch.object(MODULE.os, "symlink", side_effect=fail_first_symlink):
+                stderr = self._merge_expect_exit(config)
+            self.assertIn("rename failed", stderr)
+            self.assertNotIn("Original kept at", stderr)
+            self.assertTrue(backup.is_symlink())
+            self.assertEqual(os.readlink(backup), str(victim))
+            self.assertEqual(victim.read_bytes(), b"victim-content")
+            self._assert_untouched(
+                root, config, ["settings.json", "settings.json.bak", "victim.txt"]
+            )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks are required")
+    def test_symlink_restore_move_failure_keeps_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, config, backup = self._make_config(tmp)
+            victim = root / "victim.txt"
+            victim.write_bytes(b"victim-content")
+            os.symlink(str(victim), backup)
+            real_replace = os.replace
+
+            def fail_replace(src: str, dst: str) -> None:
+                if Path(dst).resolve() == config.resolve():
+                    raise OSError("rename failed")
+                if Path(src).resolve() == backup.resolve():
+                    raise OSError("backup move denied")
+                real_replace(src, dst)
+
+            with mock.patch.object(MODULE.os, "replace", side_effect=fail_replace), \
+                    mock.patch.object(MODULE.os, "symlink", side_effect=OSError("symlink denied")):
+                stderr = self._merge_expect_exit(config)
+            self.assertIn("rename failed", stderr)
+            self.assertNotIn("Original kept at", stderr)
+            self.assertTrue(backup.exists())
+            self.assertFalse(backup.is_symlink())
+            self.assertEqual(backup.read_bytes(), MALFORMED)
+            self._assert_untouched(
+                root, config, ["settings.json", "settings.json.bak", "victim.txt"]
+            )
 
 
 if __name__ == "__main__":
