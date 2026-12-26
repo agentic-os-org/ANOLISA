@@ -24,9 +24,10 @@ before running native builds or Rust checks.
   via `make stamp-adapter-templates` and `make stamp-python-packages` ([Makefile](Makefile)).
 - **Standalone benchmark workspaces**: `benchmark/l1-compressor`,
   `benchmark/l2-module`, and `benchmark/l3-scenario` each declare `[workspace]`
-  and are skipped by root `--workspace` (CI checks `l1-compressor` and
-  `l2-module` separately; `l3-scenario` is currently ungated and out of CI due
-  to an existing build break).
+  and are skipped by root `--workspace`. CI tests `l1-compressor` and
+  `l2-module` separately. The `test-tokenless` target checks all `l3-scenario` targets.
+  Run `cargo test --locked --lib --tests` from `benchmark/l3-scenario` for its
+  offline scenario tests.
 
 ## Local validation gates
 
@@ -37,7 +38,7 @@ Avoid `just test` (covers only a subset of crates). Run matching gates from
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings       # 7 default crates; CI runs `cargo clippy --workspace -- -D warnings` (same as `make lint`, needs CPython dev env)
 cargo test --lib --bins -- --test-threads=1     # fast 7-crate check (--test-threads=1 avoids CLI env-var races)
-make test-tokenless                             # CI Rust gate: --workspace lib/bins (--test-threads=1), --test '*', --examples --no-run, --doc
+make test-tokenless                             # CI Rust gate: workspace tests and L3 compilation
 make test-hook-scripts                          # fast bash hook suites (rides on test-integration in CI)
 make test-integration                           # Python hook + parity + contract suites (CI gate)
 make test-rtk-integration                       # bundled RTK patch integration (CI gate)
