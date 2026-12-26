@@ -137,8 +137,26 @@ def _iter_selected_trace_files(trace_files: Sequence[str | Path]) -> Iterator[tu
     """Count a selected path once per instance, even across overlapping selections."""
     resolved_files = [resolve_trace_io_path(path, label="trace_files", expect_file=True) for path in trace_files]
     seen: set[tuple[str, tuple[int, int] | Path]] = set()
+    case_names: dict[tuple[int, int], str] = {}
     for trace_file in sorted(resolved_files):
-        instance_id = trace_file.absolute().parent.name
+        parent = trace_file.absolute().parent
+        try:
+            # A literal ".." is not a case ID. Follow the actual path since
+            # the preceding component may itself be a directory symlink.
+            if parent.name == "..":
+                parent = parent.resolve(strict=True)
+                trace_file = parent / trace_file.name
+            # Share one spelling on case-insensitive filesystems. lstat keeps
+            # separately named directory symlinks as distinct logical cases.
+            info = parent.lstat()
+        except FileNotFoundError:
+            # Preserve the trace reader's missing-file diagnostic.
+            info = None
+        except OSError as exc:
+            raise ExtractionError(f"Cannot identify case for trace file {trace_file}: {exc}") from exc
+        instance_id = parent.name
+        if info is not None and info.st_ino:
+            instance_id = case_names.setdefault((info.st_dev, info.st_ino), instance_id)
         key = (instance_id, _trace_identity(trace_file))
         if key in seen:
             continue

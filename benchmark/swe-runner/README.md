@@ -685,7 +685,9 @@ in each object.
 Within each case, analysis counts a trace file once even if several names
 point to it. This covers symbolic links and, on file systems that expose
 file IDs, hard links. Separate files with identical contents still count
-as separate executions.
+as separate executions. Explicit file selections resolve a trailing
+`..` in the case directory and reuse the first sorted spelling of the
+same directory on case-insensitive filesystems.
 
 Case and model summaries count every execution. When a trace JSON file
 contains a negative or unreadable count, the detail CSV keeps the value
