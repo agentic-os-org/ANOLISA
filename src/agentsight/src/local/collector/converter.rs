@@ -97,6 +97,19 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
         }
     }
 
+    if has_unicode_escape
+        || (content.contains("\"parentUuid\"")
+            && (content.contains("\"parts\"") || content.contains("\"usageMetadata\"")))
+    {
+        use agentsight_trajectory_collector::qwen;
+        let events = loaded_jsonl.get_or_insert_with(|| {
+            agentsight_trajectory_collector::qoder::load_jsonl_events(content)
+        });
+        if qwen::is_qwen_chat(events) {
+            return qwen::convert_qwen_events(events, "(default)");
+        }
+    }
+
     // Codex's shared loader already consumes its BOM; normalize only this path.
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
 

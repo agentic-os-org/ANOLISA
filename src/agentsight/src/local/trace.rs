@@ -294,6 +294,8 @@ mod tests {
                 ])
                 .env(CHILD_ENV, "1")
                 .env("HOME", home.path())
+                .env_remove("QWEN_RUNTIME_DIR")
+                .env_remove("QWEN_HOME")
                 .output()
                 .unwrap();
             assert!(
