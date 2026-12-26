@@ -81,6 +81,10 @@ class TestBuildKernelOsReleaseAndParallelJobs(unittest.TestCase):
             ("whitespace_only_id", "ID=   \nVERSION_ID=4\n", "unknown"),
             ("single_quoted_crlf_id", "ID='alinux'\r\nID_LIKE=\"rhel fedora\"\r\n", "alinux"),
             ("lowercase_key_id", 'id="ubuntu"\nVERSION_ID="24.04"\n', "ubuntu"),
+            ("last_id", "ID=debian\r\n  ID='ubuntu'  \r\n", "ubuntu"),
+            ("mixed_case_override", 'ID=old\nId="alinux"', "alinux"),
+            ("cleared_id", "ID=debian\nID=", "unknown"),
+            ("ignore_similar_keys", "ID=ubuntu\nID_LIKE=debian\n", "ubuntu"),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

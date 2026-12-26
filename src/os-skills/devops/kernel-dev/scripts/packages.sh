@@ -121,7 +121,8 @@ read_os_release_field() {
         case "$trimmed" in
             ""|\#*) continue ;;
             "${key}="*)
-                value="${trimmed#"${key}="}"
+                # Prefix removal is case-sensitive even with nocasematch.
+                value="${trimmed#*=}"
                 value="${value%"${value##*[![:space:]]}"}"
                 if [ "${#value}" -ge 2 ]; then
                     case "$value" in

@@ -68,19 +68,11 @@ check_root() {
 detect_system() {
     ARCH=$(uname -m)
     KERNEL_VER=$(require_kernel_release)
-    local os_release_file="${OS_RELEASE_FILE:-/etc/os-release}"
-    OS_ID=""
-    if [ -f "$os_release_file" ] && [ -r "$os_release_file" ]; then
-        OS_ID=$(
-            grep -im1 '^ID=' "$os_release_file" 2>/dev/null \
-                | cut -d'=' -f2- \
-                | tr -d "\"'\r" \
-                || true
-        )
-        OS_ID="${OS_ID#"${OS_ID%%[![:space:]]*}"}"
-        OS_ID="${OS_ID%"${OS_ID##*[![:space:]]}"}"
-    fi
-    OS_ID="${OS_ID:-unknown}"
+    # Keep the build script's case-insensitive ID lookup local to this read.
+    OS_ID=$(
+        shopt -s nocasematch
+        read_os_release_field "$OS_RELEASE_FILE" ID
+    ) || OS_ID=unknown
     
     info "Architecture: $ARCH"
     info "Current Kernel: $KERNEL_VER"
