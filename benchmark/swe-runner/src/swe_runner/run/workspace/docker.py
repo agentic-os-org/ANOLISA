@@ -27,7 +27,7 @@ from typing import Any
 
 from swe_runner.common.commands import run_command
 from swe_runner.common.models import validate_docker_pull_registry
-from swe_runner.common.path_validation import resolve_replaceable_directory_path
+from swe_runner.common.path_validation import has_control_chars, resolve_replaceable_directory_path
 from swe_runner.run.workspace.docker_refs import (
     build_pull_image_name,
     default_work_dir,
@@ -141,6 +141,15 @@ def _force_remove_container(
     return None
 
 
+def _validated_image_name(image_name: str) -> str:
+    canonical = image_name.strip()
+    if not canonical:
+        raise ValueError("Docker image name must not be empty")
+    if has_control_chars(image_name):
+        raise ValueError("Docker image name must not contain control characters")
+    return canonical
+
+
 def pull_docker_image(
     image_name: str,
     *,
@@ -148,9 +157,7 @@ def pull_docker_image(
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
 ) -> None:
     """Use the requested image, allowing an identified local cache when the pull fails."""
-    canonical_image = image_name.strip()
-    if not canonical_image:
-        raise ValueError("Docker image name must not be empty")
+    canonical_image = _validated_image_name(image_name)
     normalized_registry = validate_docker_pull_registry(pull_registry)
     pull_image_name = build_pull_image_name(canonical_image, normalized_registry)
     pull_error: str | None = None
@@ -214,7 +221,7 @@ def prepare_workspace_from_image(
     )
     container_name = f"swe-prep-{_safe_docker_name(instance_id)}"
 
-    canonical_image = image_name.strip()
+    canonical_image = _validated_image_name(image_name)
     pull_docker_image(
         canonical_image,
         pull_registry=pull_registry,
@@ -277,7 +284,7 @@ class DockerManager:
         pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
         pull_registry: str | None = None,
     ) -> None:
-        self.image_name = image_name
+        self.image_name = _validated_image_name(image_name)
         self.instance_id = instance_id
         self.work_dir = (
             resolve_replaceable_directory_path(work_dir, label="work_dir")
@@ -313,7 +320,7 @@ class DockerManager:
     def start(self) -> Path:
         """Pull image, start container, copy /testbed to work_dir, return work_dir."""
         self.work_dir = resolve_replaceable_directory_path(self.work_dir, label="work_dir")
-        canonical_image = self.image_name.strip()
+        canonical_image = _validated_image_name(self.image_name)
         logger.info(
             "DOCKER_START instance=%s image=%s pull_registry=%s container=%s work_dir=%s pull_timeout=%ss container_timeout=%s",
             self.instance_id,
