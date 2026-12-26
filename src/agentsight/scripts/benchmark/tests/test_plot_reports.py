@@ -216,12 +216,13 @@ def write_ab_run(root: Path, label: str, cpu: float) -> Path:
 
 
 def render_ab(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summary: dict | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summary: dict | None,
+    names: tuple[str, str] = ("before", "after"),
 ) -> str:
     import plot_ab_comparison
 
-    baseline = write_ab_run(tmp_path, "before", 0.666)
-    optimized = write_ab_run(tmp_path, "after", 0.333)
+    baseline = write_ab_run(tmp_path, names[0], 0.666)
+    optimized = write_ab_run(tmp_path, names[1], 0.333)
     output = tmp_path / "ab-comparison.html"
     argv = [
         "plot_ab_comparison.py",
@@ -288,6 +289,39 @@ def test_ab_uses_authoritative_resource_summary(
     assert 'data-validity="valid"' in html
     assert "-0.2%" in html
     assert "-50.0%" not in html
+
+
+@pytest.mark.parametrize(
+    "names,order,delta",
+    [
+        (("before", "after"), ["before", "after"], "-60.0%"),
+        (("after", "before"), ["before", "after"], "+150.0%"),
+        (("old", "new"), ["before", "after"], "-60.0%"),
+        (("before", "new"), ["before", "after"], "-60.0%"),
+        (("after", "new"), ["before", "after"], None),
+        (("old", "before"), ["before", "after"], None),
+        (("a/after", "b/after"), ["before", "after"], None),
+        (("old", "new"), ["after", "after"], None),
+        (("old", "new"), ["before", "missing"], None),
+    ],
+)
+def test_ab_assigns_each_run_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, str],
+    order: list[str], delta: str | None,
+) -> None:
+    summary = {
+        "valid": True,
+        "comparison_order": order,
+        "runs": {"before": {"rss_peak_mib": 100}, "after": {"rss_peak_mib": 40}},
+    }
+    html = render_ab(tmp_path, monkeypatch, summary, names)
+    if delta is None:
+        assert 'data-validity="unknown"' in html
+        assert 'class="delta-good"' not in html
+        assert "N/A (invalid)" in html
+    else:
+        assert 'data-validity="valid"' in html
+        assert delta in html
 
 
 def test_ab_invalid_summary_suppresses_improvement(
