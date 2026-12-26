@@ -107,10 +107,19 @@ export const AgentSessionsPage: React.FC = () => {
         fetchTrajectories(1000, startNs, endNs),
       ]);
       if (requestId !== loadRequestIdRef.current) return;
-      setMerged(mergeSessions(
+      const next = mergeSessions(
         ebpf.status === 'fulfilled' ? ebpf.value : [],
         logs.status === 'fulfilled' ? logs.value : [],
-      ));
+      );
+      setMerged(next);
+      setAgentFilter((selected) => {
+        if (selected === 'all') return selected;
+        const key = selected.toLowerCase();
+        const match = next.find((s) => s.agent_name?.toLowerCase() === key);
+        // A failed source may still contain the selected agent.
+        const complete = ebpf.status === 'fulfilled' && logs.status === 'fulfilled';
+        return match?.agent_name ?? (complete ? 'all' : selected);
+      });
       setError(ebpf.status === 'rejected' ? ebpf.reason?.message || t('as.fetchError') : null);
     } catch (e: any) {
       if (requestId === loadRequestIdRef.current) {
@@ -261,8 +270,10 @@ export const AgentSessionsPage: React.FC = () => {
       const key = s.agent_name.toLowerCase();
       if (!byLower.has(key)) byLower.set(key, s.agent_name);
     });
+    // Keep a retained filter visible even when its source is unavailable.
+    if (agentFilter !== 'all') byLower.set(agentFilter.toLowerCase(), agentFilter);
     return Array.from(byLower.values()).sort();
-  }, [merged]);
+  }, [merged, agentFilter]);
 
   const filtered = useMemo(() => {
     return applySemanticRanking(
