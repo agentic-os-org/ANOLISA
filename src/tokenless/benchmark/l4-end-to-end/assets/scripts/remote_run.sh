@@ -456,9 +456,9 @@ if len(files) < want:
 if weak:
     print(f"  GUARD FAILED: {kind} activation not strong for {len(weak)} instances")
 for name, count in why.most_common():
-    print(f"    weak because {name} is false: {count}")
+    print(f"  [evidence] weak because {name!r} is false: {count}")
 for iid in weak[:5]:
-    print(f"    not strong: {iid}")
+    print(f"  [evidence] not strong: {iid!r}")
 sys.exit(1 if weak or len(files) < want else 0)
 PY
     rc=${PIPESTATUS[0]}
@@ -602,12 +602,31 @@ PY
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 files = sorted(root.glob("*.json")) if root.is_dir() else []
-bad = [json.loads(p.read_text()) for p in files]
-failed = [d for d in bad if not d.get("success")]
-print(f"  instances_completed={len(files) - len(failed)} harness_failures={len(failed)}")
+failed = []
+unparseable = 0
+for path in files:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"  [result] ERROR {str(path)!r}: unparseable")
+        unparseable += 1
+        continue
+    if not isinstance(d, dict):
+        print(f"  [result] ERROR {str(path)!r}: expected a JSON object")
+        unparseable += 1
+        continue
+    for field in ("success", "patch_produced"):
+        if field in d and not isinstance(d[field], bool):
+            print(f"  [result] WARNING {str(path)!r}: {field} must be a JSON boolean, got {d[field]!r}")
+    if d.get("success") is not True:
+        failed.append(d)
+failures = len(failed) + unparseable
+print(f"  instances_completed={len(files) - failures} harness_failures={failures}")
 for d in failed[:5]:
-    print(f"    failed {d.get('instance_id')}: {d.get('error')}")
+    print(f"  [result] failed {d.get('instance_id')!r}: {d.get('error')!r}")
+sys.exit(1 if unparseable else 0)
 PY
+    [ "${PIPESTATUS[0]}" -eq 0 ] || ok=0
 
     if [ -n "$PORT" ]; then
         python3 - "$out/stats.before.json" "$out/stats.after.json" "$INSTANCE_COUNT" <<'PY' | tee -a "$SUMMARY"
