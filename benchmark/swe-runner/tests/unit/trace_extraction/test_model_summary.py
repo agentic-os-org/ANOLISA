@@ -62,6 +62,26 @@ def test_repeated_model_names_share_one_summary_with_step_metadata(tmp_path: Pat
     assert rows[0]["总Token数"] == "60"
 
 
+@pytest.mark.parametrize("metadata", [{"model": "A;B"}, {"models": ["A;B"]}, {"steps": [{"model": "A;B"}]}])
+def test_literal_model_delimiter_does_not_merge_budgets(tmp_path: Path, metadata: dict[str, Any]) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case-1", 1, **metadata, total_input_tokens=7)
+    _trace(root, "case-2", 1, models=["A", "B"], total_input_tokens=23)
+    rows = _model_rows(root, tmp_path / "report")
+    assert len(rows) == 2
+    assert {row["模型"]: row["总Token数"] for row in rows} == {r"A\;B": "7", "A;B": "23"}
+    assert all(row["执行次数"] == "1" for row in rows)
+
+
+def test_escaped_model_names_distinguish_backslashes_from_delimiters(tmp_path: Path) -> None:
+    root = tmp_path / "traces"
+    _trace(root, "case-1", 1, models=["A\\", "B"], total_input_tokens=9)
+    _trace(root, "case-2", 1, model=r"A\;B", total_input_tokens=14)
+    _trace(root, "case-3", 1, steps=[{"model": "A;B"}], total_input_tokens=6)
+    rows = _model_rows(root, tmp_path / "report")
+    assert {row["模型"]: row["总Token数"] for row in rows} == {r"A\\;B": "9", r"A\\\;B": "14", r"A\;B": "6"}
+
+
 def test_repeated_models_preserve_first_seen_order_and_distinct_case(tmp_path: Path) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, models=["b", "a", "b", "A"], model="unused")
