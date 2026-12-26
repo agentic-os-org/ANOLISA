@@ -892,6 +892,43 @@ class TestTraceAnalysis:
         assert per_trace_rows[0]["total_steps"] == 3
         assert "llm_turn_count" not in per_trace_rows[0]
 
+    def test_analyze_trace_files_resolves_selected_parent_aliases(self, tmp_path):
+        trace_root = tmp_path / "traces"
+        alpha = trace_root / "alpha"
+        beta = trace_root / "beta"
+        (alpha / "old").mkdir(parents=True)
+        beta.mkdir(parents=True)
+        for case_dir, session_id, input_tokens in (
+            (alpha, "alpha-session", 10),
+            (beta, "beta-session", 90),
+        ):
+            (case_dir / "trace.json").write_text(
+                json.dumps(
+                    {
+                        "session_id": session_id,
+                        "total_input_tokens": input_tokens,
+                        "total_output_tokens": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        selected = [
+            alpha / "old" / ".." / "trace.json",
+            alpha / "trace.json",
+            beta / "trace.json",
+        ]
+        per_trace_rows, per_instance_rows = analyze_trace_files(trace_root, trace_files=selected)
+
+        assert [(row["instance_id"], row["task_id"]) for row in per_trace_rows] == [
+            ("alpha", "alpha-session"),
+            ("beta", "beta-session"),
+        ]
+        assert [(row["instance_id"], row["execution_count"]) for row in per_instance_rows] == [
+            ("alpha", 1),
+            ("beta", 1),
+        ]
+
     def test_write_trace_analysis_csvs_writes_expected_files(self, tmp_path):
         trace_root = tmp_path / "traces"
         output_dir = tmp_path / "analysis"

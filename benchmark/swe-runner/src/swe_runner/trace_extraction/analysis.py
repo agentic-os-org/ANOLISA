@@ -138,12 +138,16 @@ def _iter_selected_trace_files(trace_files: Sequence[str | Path]) -> Iterator[tu
     resolved_files = [resolve_trace_io_path(path, label="trace_files", expect_file=True) for path in trace_files]
     seen: set[tuple[str, tuple[int, int] | Path]] = set()
     for trace_file in sorted(resolved_files):
-        instance_id = trace_file.absolute().parent.name
-        key = (instance_id, _trace_identity(trace_file))
+        try:
+            resolved_trace_file = trace_file.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ExtractionError(f"Cannot resolve trace file {trace_file}: {exc}") from exc
+        instance_id = resolved_trace_file.parent.name
+        key = (instance_id, _trace_identity(resolved_trace_file))
         if key in seen:
             continue
         seen.add(key)
-        yield instance_id, trace_file
+        yield instance_id, resolved_trace_file
 
 
 def _trace_instance_id(directory: str, trace: dict[str, Any], directory_path: Path | None = None) -> str:
