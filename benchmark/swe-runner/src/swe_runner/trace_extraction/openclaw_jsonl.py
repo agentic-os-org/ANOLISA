@@ -471,14 +471,8 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
 
 
 def _matches_command(command: str, pattern: str) -> bool:
-    # A process substitution can have no spaces around its command.
-    # In that case the original regex cannot see either word boundary.
-    if "<(" not in command and ">(" not in command:
-        if "echo" not in command and "printf" not in command:
-            return bool(re.search(pattern, command))
-        if not re.search(pattern, command):
-            return False
-    # Retain the previous heuristic for command substitutions.
+    # A raw search misses quoted shell scripts and counts examples in
+    # arguments. Only fall back to it for command substitutions.
     if "$(" in command or "`" in command:
         return bool(re.search(pattern, command))
     # Keep quoted arguments intact until we know whether one is a shell
