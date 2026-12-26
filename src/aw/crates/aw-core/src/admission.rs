@@ -86,7 +86,7 @@ impl AdapterCapabilities {
 /// of admission. This is not an executable Core plan or a Ready status. Runtime
 /// binding, budgets, process ownership and adoption remain Host concerns.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdmittedStep {
+pub struct AdmittedStep<T = Vec<String>> {
     /// Explicit lifecycle assurance, absent on legacy steps.
     pub assurance: Option<String>,
     /// Whether this step adopts execution arguments after native permission checks.
@@ -104,7 +104,44 @@ pub struct AdmittedStep {
     /// Event-level tool selectors; intersected with the step selectors.
     pub event_tools: Vec<String>,
     /// Step-level tool selectors; omitted configuration admits all tools.
-    pub step_tools: Vec<String>,
+    pub step_tools: T,
+}
+
+/// Offline predicates stay distinct from the positive lists accepted by live routes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedTools {
+    /// Positive alternatives.
+    pub include: Vec<String>,
+    /// Step-local exceptions.
+    pub exclude: Vec<String>,
+}
+
+impl PartialEq<AdmittedStep> for AdmittedStep<PlannedTools> {
+    fn eq(&self, other: &AdmittedStep) -> bool {
+        self.step_tools.exclude.is_empty()
+            && self.step_tools.include == other.step_tools
+            && self.assurance == other.assurance
+            && self.post_permission == other.post_permission
+            && self.event == other.event
+            && self.step_id == other.step_id
+            && self.provider == other.provider
+            && self.execution == other.execution
+            && self.on_error == other.on_error
+            && self.event_tools == other.event_tools
+    }
+}
+
+impl PartialEq<AdmittedStep<PlannedTools>> for AdmittedStep {
+    fn eq(&self, other: &AdmittedStep<PlannedTools>) -> bool {
+        other == self
+    }
+}
+
+impl AdmittedStep<PlannedTools> {
+    /// Apply the Host predicate to an offline step without creating an executable route.
+    pub fn matches_tool(&self, event: &Value) -> bool {
+        self.selected(event, &self.step_tools.include, &self.step_tools.exclude)
+    }
 }
 
 impl AdmittedStep {
@@ -114,9 +151,16 @@ impl AdmittedStep {
     /// Adapter ID and retained `tool.native_name`. No aliases or globs are inferred.
     /// A mismatch still consumes the step and participates in ordered completion.
     pub fn matches_tool(&self, event: &Value) -> bool {
-        selection::matches_tool_selectors(
+        self.selected(event, &self.step_tools, &[])
+    }
+}
+
+impl<T> AdmittedStep<T> {
+    fn selected(&self, event: &Value, include: &[String], exclude: &[String]) -> bool {
+        aw_contracts::hook_plan::matches_step_tools(
             &self.event_tools,
-            &self.step_tools,
+            include,
+            exclude,
             event["agent"]["adapter"].as_str(),
             event["tool"]["name"].as_str(),
             event["tool"]["native_name"].as_str(),

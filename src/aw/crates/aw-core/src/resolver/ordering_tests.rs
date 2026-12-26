@@ -39,6 +39,7 @@ fn replacement_order_only_counts_enforcing_steps() {
             effects: vec![effect],
             on_error: failure,
             step_tools: vec!["*".into()],
+            exclude_tools: Vec::new(),
             native: false,
             shadow: false,
             dispatch_owner: "native".into(),

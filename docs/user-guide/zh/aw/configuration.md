@@ -86,6 +86,36 @@
 - **Qoder SDK `qoder-public-hooks` 输出脱敏**：设置 `providers.sec-core.tool_output_mask: best_effort`。AW 可脱敏受支持的成功输出以及以 `Exit code N` 开头的[前台 Bash 失败结果](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。若 Worker 截断诊断或检查失败，`best_effort` 可能交付原文。仅启用脱敏时，Descriptor 选择 `native_fallback`；由于该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 - **使用 Ask 逐次审批 Shell 调用**：单独安装 [Ask Provider](../../../../providers/ask/README_zh.md) 并注册审批回调后，设置 `providers.ask.shell_approval: enforce`。删除 `ask` 条目即可关闭，变更需在[会话间隙应用](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
 
+### 从单项能力中排除工具
+
+使用以下短策略，检查拟为 Qoder 签名下载链接设置的例外。
+将 `mcp_download` 替换为实际的原生工具名。
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    shell_scan: enforce
+    session_dir_isolation: enforce
+    tool_output_mask:
+      mode: enforce
+      exclude_tools: ["native:qoder:mcp_download"]
+```
+
+按第 2 步运行 `aw config show`。确认只有脱敏步骤含有 `match.exclude_tools`。
+在 Rust Host 匹配器中，该步骤跳过下载工具。这项例外会使其输出中的所有敏感信息可见。
+其他工具仍匹配脱敏步骤。两项执行前检查的适用范围保持不变。
+
+此选项仅供离线检查。`aw config validate` 检查配置。
+`aw plan` 在步骤计划中列出适用的各项例外。当前本地检查和启动规则无法应用这些例外。
+AW 会拒绝受影响目标的启动、进程接入和描述符编译。
+
+选择器列表必须非空、无重复项，且区分大小写。可使用 `bash`、`file_read`、
+`file_write` 或已配置适配器的 `native:<adapter>:<name>`。禁止使用通配符。
+能力须覆盖全部工具，且只绑定 `tool.before` 或 `tool.after`。
+使用完整配置时，在结构化步骤上设置 `match.exclude_tools`。
+该步骤及其所属事件均须省略 `match.tools`。
+
 ### 使用完整 `aw/v1alpha1` 模板
 
 需要显式编排 `aw/v1alpha1` 步骤时，去掉 `--short` 并选择模板：
@@ -231,7 +261,17 @@ sdk:
 ```
 
 Profile 内设置 `origin: custom`，并用 `code_sha256` 固定每个目标函数。
-单个目标最多启用 16 个内置与自定义 Profile（须同属一个运行时，ID 和目标函数不可重复）。原生框架目标继续使用自身工具 Hook。指纹生成命令与启动检查见 [SDK 部署](../../../developer-guide/zh/aw/deployment/native-sdk.md#自定义函数指纹)。
+单个目标最多启用 16 个内置与自定义 Profile（须同属一个运行时，ID 和目标函数不可重复）。指纹生成命令与启动检查见 [SDK 部署](../../../developer-guide/zh/aw/deployment/native-sdk.md#自定义函数指纹)。
+
+对于内置框架目标，Rust 解析器还可在同一计划中安排原生 Hook 和已固定的应用函数。
+在应用独占的函数上使用固定工具名，例如 `"tool_name": {"const": "app.read"}`。
+请为这些函数保留 `app.` 前缀。只声明具有控制权的 `tool.before` 和 `tool.after`。
+每个事件与工具的组合只能有一个控制方。原生客户端的包和函数由框架保留。
+请为该函数声明每个强制步骤所匹配的阶段。
+
+此组合仅供离线检查。`aw config validate` 检查声明。
+`aw plan` 读取已固定的 Profile，并根据提供的来源检查各阶段的控制权。
+运行时尚无法同时安装并验证两组 Hook。AW 会拒绝此类混合目标的启动、进程接入和描述符编译。
 
 ## 自定义规则与服务部署
 

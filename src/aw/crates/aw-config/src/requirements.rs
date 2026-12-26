@@ -52,6 +52,8 @@ pub struct StepRequirement<'a> {
     pub on_error: &'a str,
     /// Step-level selectors; omitted selectors mean all tools.
     pub step_tools: Vec<String>,
+    /// Exact exceptions applicable to this target, kept separate from positive selectors.
+    pub exclude_tools: Vec<String>,
     configuration: &'a Value,
 }
 
@@ -143,6 +145,15 @@ pub fn project_document<'a>(
             } else {
                 effects
             };
+            let mut exclude_tools = Vec::new();
+            if let Some(exclusions) = step["match"]["exclude_tools"].as_array() {
+                for item in exclusions {
+                    let selector = string(item)?;
+                    if native(selector).is_none_or(|(owner, _)| owner == adapter) {
+                        exclude_tools.push(selector.to_owned());
+                    }
+                }
+            }
             steps.push(StepRequirement {
                 step_id: string(&step["id"])?,
                 provider: string(&step["provider"])?,
@@ -153,6 +164,7 @@ pub fn project_document<'a>(
                     string(&step["on_error"])?
                 },
                 step_tools,
+                exclude_tools,
                 configuration: step,
             });
         }
@@ -193,6 +205,14 @@ pub(crate) fn matching_step_tools(
     Ok(selectors_overlap(event_tools, &tools, adapter).then_some(tools))
 }
 
+/// Whether the target needs per-step exceptions that positive-only guards cannot express.
+pub fn has_tool_exclusions(requirements: &[HookRequirement<'_>]) -> bool {
+    requirements
+        .iter()
+        .flat_map(|req| &req.steps)
+        .any(|step| !step.exclude_tools.is_empty())
+}
+
 /// Tool selectors that independently govern startup before a live Task exists.
 /// Legacy policies retain their original unknown-policy handling. The short
 /// compiler writes step selectors and leaves the event selector unrestricted.
@@ -200,7 +220,7 @@ pub fn startup_tool_policy(
     document: &Value,
     requirements: &[HookRequirement<'_>],
 ) -> Option<Value> {
-    if !explicit_hooks(document) {
+    if !explicit_hooks(document) || has_tool_exclusions(requirements) {
         return None;
     }
     let mut policy = serde_json::Map::new();
@@ -284,28 +304,9 @@ pub fn selectors_overlap(outer: &[String], inner: &[String], adapter: &str) -> b
     })
 }
 
-/// Evaluates one configured selector against a normalized tool and its native identity.
-pub fn matches_tool_selector(
-    selector: &str,
-    adapter: Option<&str>,
-    tool_name: Option<&str>,
-    native_name: Option<&str>,
-) -> bool {
-    if selector == "*" {
-        return true;
-    }
-    if let Some((owner, name)) = native(selector) {
-        return adapter == Some(owner)
-            && native_name.is_some_and(|native| name == "*" || native == name);
-    }
-    tool_name == Some(selector)
-}
+pub use aw_contracts::hook_plan::matches_tool_selector;
 
-fn native(selector: &str) -> Option<(&str, &str)> {
-    selector
-        .strip_prefix("native:")
-        .and_then(|value| value.split_once(':'))
-}
+pub(crate) use aw_contracts::hook_plan::native_selector as native;
 
 pub(crate) fn positive(value: &Value) -> Result<u64, Error> {
     // JSON Schema integers include integral decimal and exponent forms. The
@@ -321,7 +322,7 @@ fn string(value: &Value) -> Result<&str, Error> {
     value.as_str().ok_or(Error::InvalidSchema)
 }
 
-fn matches_agent(value: &Value, target: &str) -> bool {
+pub(crate) fn matches_agent(value: &Value, target: &str) -> bool {
     value["match"].get("agents").is_none_or(|agents| {
         agents
             .as_array()

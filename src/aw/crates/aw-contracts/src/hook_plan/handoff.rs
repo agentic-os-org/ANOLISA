@@ -46,3 +46,20 @@ const INPUT_REPLACEMENT_ORDER: &str =
 
 /// Admission diagnostic when an entrypoint cannot adopt arguments after native checks.
 pub const HANDOFF_UNSUPPORTED: &str = "entrypoint lacks post-permission input handoff";
+
+/// Check whether the enforcing steps end with zero or more result writers.
+///
+/// # Errors
+/// Rejects writers outside the post-tool result slot or before a read-only step.
+pub fn result_order(
+    post_tool: bool,
+    writers: impl Iterator<Item = bool>,
+) -> Result<(), &'static str> {
+    if writers
+        .skip_while(|writer| !writer)
+        .any(|writer| !post_tool || !writer)
+    {
+        return Err("result replacement must be the last applicable enabled event step");
+    }
+    Ok(())
+}

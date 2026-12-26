@@ -187,6 +187,14 @@ pub(crate) fn admitted_source(
     let Some(source) = profiles.source() else {
         return Ok(None);
     };
+    if profiles.is_hybrid() {
+        if offered.version == SDK_PROTOCOL || offered.entrypoint == SDK_ENTRYPOINT {
+            return Err(AdmissionError::Rejected(
+                "application tools require native Adapter evidence",
+            ));
+        }
+        return Ok(None);
+    }
     let ceiling = capabilities(source);
     let subset = |values: &BTreeMap<String, Vec<String>>,
                   allowed: &BTreeMap<String, Vec<String>>| {

@@ -143,6 +143,30 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 &adapters,
                 name != "input.submit" && !(active && runtime_non_tool),
             )?;
+            if let Some(excluded) = step["match"]["exclude_tools"].as_array() {
+                require(
+                    matches!(name.as_str(), "tool.before" | "tool.after")
+                        && event["match"].get("tools").is_none()
+                        && step.get("native").is_none(),
+                    &format!("{path}/match/exclude_tools"),
+                    "exclusions require an unrestricted structured tool event",
+                )?;
+                for selector in excluded {
+                    if let Some((owner, _)) =
+                        selector.as_str().and_then(crate::requirements::native)
+                    {
+                        require(
+                            agents.iter().any(|(target, agent)| {
+                                agent["adapter"] == owner
+                                    && crate::requirements::matches_agent(event, target)
+                                    && crate::requirements::matches_agent(step, target)
+                            }),
+                            &format!("{path}/match/exclude_tools"),
+                            "excluded native tool requires a selected Adapter",
+                        )?;
+                    }
+                }
+            }
             let id = step["id"].as_str().ok_or(Error::InvalidSchema)?;
             require(ids.insert(id), &format!("{path}/id"), "duplicate step ID")?;
             let provider = step["provider"].as_str().ok_or(Error::InvalidSchema)?;
@@ -350,38 +374,21 @@ fn validate_match(
         for (index, tool) in tools.iter().enumerate() {
             let tool = tool.as_str().ok_or(Error::InvalidSchema)?;
             let standard = matches!(tool, "*" | "bash" | "file_read" | "file_write");
-            let mut parts = tool.splitn(3, ':');
-            let prefix = parts.next();
-            let adapter = parts.next();
-            let native = prefix == Some("native")
-                && matches!(
-                    adapter,
-                    Some(
-                        "pi" | "qwenpaw"
-                            | "qoder"
-                            | "openclaw"
-                            | "deepseek-harness"
-                            | "hermes"
-                            | "claude-sdk"
-                            | "qoder-sdk"
-                            | "agentscope"
-                            | "codex"
-                            | "sdk"
-                    )
-                )
-                && parts.next().is_some_and(|name| {
-                    name == "*"
+            let parsed = crate::requirements::native(tool);
+            let native = parsed.is_some_and(|(adapter, name)| {
+                crate::instrumentation::ToolBoundary::for_adapter(adapter).is_ok()
+                    && (name == "*"
                         || (!name.is_empty()
                             && !name.contains('*')
-                            && !name.chars().any(char::is_control))
-                });
+                            && !name.chars().any(char::is_control)))
+            });
             require(
                 standard || native,
                 &format!("{path}/match/tools/{index}"),
                 "expected all tools, a standard tool, native:<adapter>:<name> or native:<adapter>:*",
             )?;
             require(
-                !native || adapter.is_some_and(|adapter| adapters.contains(adapter)),
+                !native || parsed.is_some_and(|(adapter, _)| adapters.contains(adapter)),
                 &format!("{path}/match/tools/{index}"),
                 "native tool selector requires an Adapter declared in spec.agents",
             )?;

@@ -1,7 +1,8 @@
 //! Snapshot the exact profile documents used for offline and runtime admission.
 
 use crate::admission::AdmissionError;
-use aw_config::Configuration;
+use aw_config::{instrumentation::ToolBoundary, Configuration};
+use aw_contracts::hook_plan::{is_application_tool, ApplicationTools};
 use aw_contracts::instrumentation::{builtin, validate_set, InstrumentationProfile, Origin};
 use aw_contracts::{deployment::InstrumentationBinding, source::SourceCapability};
 use rustix::fs::{open, openat, Mode, OFlags};
@@ -20,6 +21,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 pub struct Profiles {
     documents: BTreeMap<String, String>,
     has_custom: bool,
+    application_tools: ApplicationTools,
     projection: Option<(SourceCapability, InstrumentationBinding)>,
 }
 
@@ -86,6 +88,16 @@ impl Profiles {
         let adapter = agent["adapter"]
             .as_str()
             .ok_or(AdmissionError::Rejected("missing adapter"))?;
+        let mut application_tools = ApplicationTools::new();
+        let boundary = ToolBoundary::for_adapter(adapter)?;
+        if boundary.is_native() {
+            for profile in &custom {
+                boundary
+                    .validate_custom(profile)
+                    .map_err(AdmissionError::Rejected)?;
+                bind_tools(&mut application_tools, profile, adapter)?;
+            }
+        }
         let source = super::source(&contracts, adapter)
             .map_err(|_| AdmissionError::Rejected("invalid instrumentation capability"))?;
         let projection = source.map(|source| {
@@ -94,9 +106,18 @@ impl Profiles {
         });
         Ok(Self {
             documents,
+            application_tools,
             has_custom: !custom.is_empty(),
             projection,
         })
+    }
+
+    pub(crate) fn is_hybrid(&self) -> bool {
+        !self.application_tools.is_empty()
+    }
+
+    pub(crate) fn application_tools(&self) -> &ApplicationTools {
+        &self.application_tools
     }
 
     /// The shared Hook ceiling for the configured Adapter.
@@ -124,6 +145,49 @@ impl Profiles {
     pub fn is_empty(&self) -> bool {
         self.documents.is_empty()
     }
+}
+
+// A dynamic tool name cannot prove disjoint ownership at admission time.
+fn bind_tools(
+    tools: &mut ApplicationTools,
+    profile: &InstrumentationProfile,
+    adapter: &str,
+) -> Result<(), AdmissionError> {
+    use AdmissionError::Rejected;
+    let source = super::source(&[profile], adapter)
+        .map_err(|_| Rejected("invalid application tool capability"))?
+        .ok_or(Rejected("invalid application tool profile"))?;
+    if source.source_id() == adapter {
+        return Err(Rejected("custom source conflicts with native adapter"));
+    }
+    for target in profile.targets() {
+        let name = target
+            .field("tool_name")
+            .and_then(|f| f.const_value())
+            .filter(|name| is_application_tool(name))
+            .ok_or(Rejected(
+                "native targets require a constant app.<name> tool",
+            ))?;
+        for event in target.hooks().keys() {
+            let hook = source
+                .hook(event)
+                .filter(|hook| {
+                    matches!(event.as_str(), "tool.before" | "tool.after")
+                        && hook.mode == aw_contracts::source::HookAuthority::Control
+                })
+                .ok_or(Rejected("application tools require explicit tool control"))?;
+            let owner = crate::resolver::to_selected(&source, hook, true);
+            if tools
+                .entry(event.clone())
+                .or_default()
+                .insert(name.into(), owner)
+                .is_some()
+            {
+                return Err(Rejected("duplicate application tool control owner"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_private(path: &Path) -> Result<Vec<u8>, AdmissionError> {

@@ -53,6 +53,38 @@ impl ToolBoundary {
         matches!(self.owner, Owner::Native) && self.clients.contains(id)
     }
 
+    /// Check pinned cutpoints against the clients reserved by the native adapter.
+    ///
+    /// # Errors
+    /// Rejects a renamed client seam or an invalid bundled catalogue.
+    pub fn validate_custom(&self, profile: &InstrumentationProfile) -> Result<(), &'static str> {
+        if self.is_native() {
+            for id in self.clients {
+                for client in builtin::select([id.as_str()])? {
+                    if client.runtime() == profile.runtime()
+                        && (client
+                            .package()
+                            .name()
+                            .eq_ignore_ascii_case(profile.package().name())
+                            || client.targets().iter().any(|owned| {
+                                profile.targets().iter().any(|t| {
+                                    t.module() == owned.module() && t.qualname() == owned.qualname()
+                                })
+                            }))
+                    {
+                        return Err("custom profile overlaps a native client");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A native adapter retains its framework and client tool boundaries.
+    pub fn is_native(&self) -> bool {
+        matches!(self.owner, Owner::Native)
+    }
+
     fn bind(&self, id: &str) -> Result<bool, &'static str> {
         if self.owns_client(id) {
             Ok(false)
@@ -73,14 +105,11 @@ pub fn profiles(
     agent: &Value,
 ) -> Result<Vec<&'static InstrumentationProfile>, Error> {
     if let Some(files) = agent["sdk"]["profile_files"].as_array() {
-        let boundary =
-            ToolBoundary::for_adapter(agent["adapter"].as_str().ok_or(Error::InvalidSchema)?)?;
+        ToolBoundary::for_adapter(agent["adapter"].as_str().ok_or(Error::InvalidSchema)?)?;
         let mut paths = BTreeSet::new();
         let mut digests = BTreeSet::new();
         let ids = agent["sdk"]["profiles"].as_array().map_or(0, Vec::len);
-        let reason = if !matches!(boundary.owner, Owner::Application) {
-            Some("custom profiles require an application-owned tool boundary")
-        } else if files.len() + ids > builtin::MAX_PROFILES {
+        let reason = if files.len() + ids > builtin::MAX_PROFILES {
             Some("too many instrumentation profiles")
         } else if !files.iter().all(|file| {
             paths.insert(file["path"].as_str()) && digests.insert(file["sha256"].as_str())

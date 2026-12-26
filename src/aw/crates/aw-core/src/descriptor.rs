@@ -124,6 +124,11 @@ pub fn from_candidate(
     let spec = &config.as_value()["spec"];
     let requirements =
         aw_config::requirements::project(config, target).map_err(AdmissionError::Configuration)?;
+    // Startup hints union positive selectors per mode. Reject lossy projections
+    // even if an entrypoint later gains support for live exclusions.
+    if aw_config::requirements::has_tool_exclusions(&requirements) {
+        return Err(AdmissionError::Rejected("startup hints cannot encode exclude_tools").into());
+    }
     if availability == Availability::NativeFallback
         && requirements.iter().any(|event| event.required)
     {

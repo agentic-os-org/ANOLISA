@@ -304,7 +304,8 @@ pub(super) fn compile(
         versions.insert(id.clone(), version.to_owned());
         let mut overrides = Map::new();
         for key in selections {
-            let mode = &selected[id][key];
+            let selection = &selected[id][key];
+            let mode = selection.get("mode").unwrap_or(selection);
             let path = format!("/providers/{id}/{key}");
             let cap = &manifest["capabilities"][key];
             if !cap["modes"].as_array().is_some_and(|a| a.contains(mode)) {
@@ -338,6 +339,20 @@ pub(super) fn compile(
                 });
                 if binding["optional_tool_input"] == true {
                     step["optional_tool_input"] = json!(true);
+                }
+                if let Some(excluded) = selection.get("exclude_tools") {
+                    if cap["tool_class"] != "all"
+                        || !matches!(
+                            binding["event"].as_str(),
+                            Some("tool.before" | "tool.after")
+                        )
+                    {
+                        return Err(deployment_error(
+                            &path,
+                            "exclude_tools requires all-tool bindings on tool.before or tool.after",
+                        ));
+                    }
+                    step["match"] = json!({"exclude_tools": excluded});
                 }
                 let tools = if cap["tool_class"] == "shell" {
                     vec![json!("shell")]

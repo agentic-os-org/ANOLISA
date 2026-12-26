@@ -21,7 +21,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod handoff;
-pub use handoff::{input_handoff, HANDOFF_UNSUPPORTED};
+mod tools;
+pub use handoff::{input_handoff, result_order, HANDOFF_UNSUPPORTED};
+pub use tools::{
+    is_application_tool, matches_step_tools, matches_tool_selector, matches_tool_selectors,
+    native_selector, ApplicationTools,
+};
 
 /// Version of the resolved Hook plan contract understood by this build.
 pub const VERSION: &str = "aw-resolved-hook-plan/v1alpha1";
@@ -83,6 +88,9 @@ pub struct ResolvedStepPlan {
     pub on_error: FailureAction,
     /// Step-level tool selectors.
     pub step_tools: Vec<String>,
+    /// Exact exceptions scoped to this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
     /// Whether this step uses `native-hook/v1alpha1`.
     pub native: bool,
     /// Whether the configured step only observes and reports its outcome.
@@ -134,7 +142,7 @@ impl ResolvedHookPoint {
             "resolved Hook budget is out of range",
         )?;
         require(
-            !self.event_tools.is_empty(),
+            !self.event_tools.is_empty() && !self.event_tools.iter().any(|s| s.starts_with('!')),
             "resolved Hook point requires event tool selectors",
         )?;
         let mut seen_sources = BTreeSet::new();
@@ -210,6 +218,7 @@ impl ResolvedHookPoint {
                 step.dispatch_owner == dispatch_owner.source_id,
                 "resolved step dispatch owner does not match the Hook point dispatch owner",
             )?;
+            tools::validate_exclusions(self, step)?;
             if step.shadow {
                 require(
                     !step.native
@@ -295,23 +304,6 @@ impl ResolvedHookPoint {
     }
 }
 
-/// Check whether the enforcing steps end with zero or more result writers.
-///
-/// # Errors
-/// Rejects writers outside the post-tool result slot or before a read-only step.
-pub fn result_order(
-    post_tool: bool,
-    writers: impl Iterator<Item = bool>,
-) -> Result<(), &'static str> {
-    if writers
-        .skip_while(|writer| !writer)
-        .any(|writer| !post_tool || !writer)
-    {
-        return Err("result replacement must be the last applicable enabled event step");
-    }
-    Ok(())
-}
-
 /// Coverage summary for one satisfied enabled semantic Hook point.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -319,6 +311,9 @@ pub struct SatisfiedHookCoverage {
     /// Optional steps omitted because the dispatch owner lacks their capabilities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_optional_steps: Vec<String>,
+    /// Application tools without this phase for an otherwise supported optional step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_application_tools: Vec<String>,
     /// Canonical semantic Hook event name.
     pub event: String,
     /// Whether this Hook point was marked `required: true`.
@@ -458,10 +453,10 @@ impl Coverage {
     /// Returns whether every applicable enabled Hook requirement was satisfied without gaps.
     pub fn is_complete(&self) -> bool {
         self.gaps.is_empty()
-            && self
-                .satisfied
-                .iter()
-                .all(|hook| hook.unavailable_optional_steps.is_empty())
+            && self.satisfied.iter().all(|hook| {
+                hook.unavailable_optional_steps.is_empty()
+                    && hook.unavailable_application_tools.is_empty()
+            })
     }
 }
 
@@ -478,6 +473,8 @@ struct Fields {
     adapter: String,
     hooks: BTreeMap<String, ResolvedHookPoint>,
     coverage: Coverage,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    application_tools: ApplicationTools,
 }
 
 impl ResolvedHookPlan {
@@ -498,6 +495,7 @@ impl ResolvedHookPlan {
             adapter: adapter.into(),
             hooks,
             coverage,
+            application_tools: BTreeMap::new(),
         });
         let value = serde_json::to_value(&candidate)
             .map_err(|_| Error::SchemaMismatch(SCHEMA_NAME.into()))?;
@@ -638,6 +636,7 @@ impl ResolvedHookPlan {
                 "coverage satisfied failure actions do not match resolved steps",
             )?;
         }
+        self.validate_application_tools()?;
         let mut seen_gaps = BTreeSet::new();
         for gap in &self.0.coverage.gaps {
             gap.validate()?;

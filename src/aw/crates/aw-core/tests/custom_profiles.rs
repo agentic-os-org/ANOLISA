@@ -129,3 +129,278 @@ fn one_admission_keeps_its_payload_but_the_next_reopens_the_file() {
     );
     assert!(engine.preflight(&bytes, "app", capabilities).is_err());
 }
+
+fn application_profile(id: &str, name: &str) -> Value {
+    let mut p = profile(id);
+    p["package"] = json!({"name":"my-tools", "versions":"==1.0.0"});
+    let t = &mut p["targets"][0];
+    t["module"] = json!("my_tools");
+    t["qualname"] = json!("read_file");
+    t["code_sha256"] = json!("b".repeat(64));
+    t["fields"]["tool_name"] = json!({"const":name});
+    p
+}
+
+#[test]
+fn hybrid_plan_routes_only_the_pinned_tool_and_checks_both_ceilings() {
+    use aw_core::{
+        admission::{preflight, AdapterCapabilities},
+        instrumentation,
+        resolver::{resolve_configuration, resolve_shadow_preflight, source_from_adapter},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tools.json");
+    let mut profile = application_profile("custom.fs", "app.read");
+    let mut doc =
+        aw_config::parse_value(include_bytes!("../../aw-config/examples/aw.minimal.yaml")).unwrap();
+    doc["spec"]["agents"]["qoder"]["sdk"] = json!({
+        "profiles":["mcp.client.python","mcp.client.ts"],
+        "profile_files":[pin(&file,&profile)]
+    });
+    doc["spec"]["providers"]["check"] = json!({
+        "transport":{"type":"stdio","location":"agent","argv":["/bin/true"]},
+        "timeout_ms":1000,"max_output_bytes":32
+    });
+    doc["spec"]["events"]["tool.before"]["steps"] = json!([
+        {"id":"check","provider":"check","effects":["block"],"on_error":"block"}
+    ]);
+    let parse = |doc: &Value| {
+        aw_config::Validator::new()
+            .unwrap()
+            .parse(&serde_json::to_vec(doc).unwrap())
+            .unwrap()
+    };
+    let config = parse(&doc);
+    let caps = AdapterCapabilities {
+        adapter: "qoder".into(),
+        version: "fixture".into(),
+        entrypoint: "native".into(),
+        post_permission: false,
+        failure_actions: Default::default(),
+        events: [
+            ("tool.before".into(), vec!["observe".into(), "block".into()]),
+            ("tool.after".into(), vec!["observe".into()]),
+        ]
+        .into(),
+    };
+    let native = source_from_adapter(&caps).unwrap();
+    let plan = resolve_configuration(&config, "qoder", std::slice::from_ref(&native)).unwrap();
+    let (shadow, steps) = resolve_shadow_preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(plan, shadow);
+    use aw_core::admission::{validate_target, AdmissionEngine, AdmissionError};
+    validate_target(&config, "qoder").unwrap();
+    // Bind uses this candidate preflight before Provider discovery.
+    let engine = AdmissionEngine::new().unwrap();
+    let input = engine
+        .load(&serde_json::to_vec(&doc).unwrap(), "qoder")
+        .unwrap();
+    assert!(matches!(input.preflight(caps.clone()),
+        Err(AdmissionError::Rejected(reason)) if reason.contains("hybrid instrumentation")));
+    assert!(preflight(&config, "qoder", &caps).is_err());
+    assert_eq!(steps.len(), 1);
+    for event in ["tool.before", "tool.after"] {
+        let custom = plan.hook_for_tool(event, "app.read").unwrap();
+        assert_eq!(custom.dispatch_owner().unwrap().source_id, "custom.fs");
+        assert!(custom.steps.iter().all(|s| s.dispatch_owner == "custom.fs"));
+        let default = plan.hook_for_tool(event, "Bash").unwrap();
+        assert_eq!(default.dispatch_owner().unwrap().source_id, "qoder");
+        assert!(default.observation_sources.is_empty());
+    }
+    let profiles = Profiles::load(&config, "qoder").unwrap();
+    assert_eq!(profiles.documents().len(), 1);
+    let sdk = instrumentation::capabilities(profiles.source().unwrap());
+    assert!(preflight(&config, "qoder", &sdk).is_err());
+    assert!(resolve_configuration(&config, "qoder", &[]).is_err());
+    let mut duplicate = serde_json::to_value(&native).unwrap();
+    duplicate["source_id"] = json!("another-native");
+    let other = aw_contracts::source::SourceCapability::from_value(duplicate).unwrap();
+    assert!(resolve_configuration(&config, "qoder", &[native.clone(), other]).is_err());
+    profile["targets"][0]["hooks"]["tool.before"]["effects"] = json!(["observe"]);
+    profile["targets"][0]["hooks"]["tool.before"]["failure_actions"] = json!(["report"]);
+    doc["spec"]["agents"]["qoder"]["sdk"]["profile_files"] = json!([pin(&file, &profile)]);
+    let limited = parse(&doc);
+    Profiles::load(&limited, "qoder").unwrap();
+    assert!(preflight(&limited, "qoder", &caps).is_err());
+    assert!(resolve_configuration(&limited, "qoder", std::slice::from_ref(&native)).is_err());
+    doc["spec"]["events"]["tool.before"]["steps"][0]["match"] =
+        json!({"exclude_tools":["native:qoder:app.read"]});
+    let scoped = parse(&doc);
+    let plan = resolve_configuration(&scoped, "qoder", &[native]).unwrap();
+    assert!(plan
+        .hook_for_tool("tool.before", "app.read")
+        .unwrap()
+        .steps
+        .is_empty());
+    assert_eq!(
+        plan.hook_for_tool("tool.before", "Bash")
+            .unwrap()
+            .steps
+            .len(),
+        1
+    );
+    assert!(preflight(&scoped, "qoder", &caps).is_err());
+}
+
+#[test]
+fn hybrid_profiles_reject_dynamic_names_renamed_clients_and_duplicate_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let other = dir.path().join("second");
+    let agent = |files: Value| json!({"adapter":"qoder","sdk":{"profile_files":files}});
+    let valid = application_profile("custom.fs", "app.read");
+    let mut dynamic = valid.clone();
+    dynamic["targets"][0]["fields"]["tool_name"] = json!({"from":"arg.0","codec":"text"});
+    let mut client = profile("renamed");
+    client["targets"][0]["fields"]["tool_name"] = json!({"const":"app.read"});
+    let mut renamed = client.clone();
+    renamed["package"]["name"] = json!("elsewhere");
+    for invalid in [
+        dynamic,
+        client,
+        renamed,
+        application_profile("custom.fs", "Bash"),
+        application_profile("qoder", "app.read"),
+    ] {
+        let file = pin(&path, &invalid);
+        assert!(load(&json!({"adapter":"sdk","sdk":{"profile_files":[file]}})).is_ok());
+        assert!(load(&agent(json!([file]))).is_err());
+    }
+    let file = pin(&path, &valid);
+    let mut second = application_profile("other.fs", "app.read");
+    second["targets"][0]["qualname"] = json!("another_function");
+    assert!(load(&agent(json!([file, pin(&other, &second)]))).is_err());
+    second["targets"][0]["fields"]["tool_name"] = json!({"const":"app.another"});
+    assert!(load(&agent(json!([file, pin(&other, &second)]))).is_ok());
+}
+
+#[test]
+fn native_boundaries_reserve_the_js_client_and_admit_a_pinned_async_wrapper() {
+    let mut js: Value = serde_json::from_slice(include_bytes!(
+        "../../aw-contracts/src/instrumentation/builtin/mcp.client.ts.json"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("js.json");
+    js["origin"] = json!("custom");
+    js["id"] = json!("files");
+    js["targets"][0]["fields"]["tool_name"] = json!({"const":"app.read"});
+    let agent =
+        |profile: &Value| json!({"adapter":"pi","sdk":{"profile_files":[pin(&path,profile)]}});
+    assert!(load(&agent(&js)).is_err());
+    js["package"]["name"] = json!("my-tools");
+    js["targets"][0]["module"] = json!("my-tools/index.js");
+    js["targets"][0]["qualname"] = json!("readFile");
+    let profiles = load(&agent(&js)).unwrap();
+    assert_eq!(
+        profiles.source().unwrap().kind(),
+        aw_contracts::source::SourceKind::Js
+    );
+}
+
+#[test]
+fn missing_application_phases_cannot_fall_back_to_the_native_owner() {
+    use aw_core::{
+        admission::AdapterCapabilities,
+        resolver::{resolve_configuration, source_from_adapter},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tools.json");
+    let validator = aw_config::Validator::new().unwrap();
+    for missing in ["tool.before", "tool.after"] {
+        let mut profile = application_profile("custom.fs", "app.read");
+        let target = &mut profile["targets"][0];
+        target["hooks"].as_object_mut().unwrap().remove(missing);
+        if missing == "tool.after" {
+            target["fields"].as_object_mut().unwrap().remove("result");
+        }
+        let mut doc =
+            aw_config::parse_value(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
+                .unwrap();
+        doc["spec"]["agents"]["qoder"]["sdk"] = json!({"profile_files":[pin(&file, &profile)]});
+        doc["spec"]["providers"]["check"] = json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/bin/true"]},
+            "timeout_ms":1000,"max_output_bytes":32
+        });
+        doc["spec"]["events"] = json!({missing:{"enabled":true,"required":true,"steps":[{
+            "id":"check","provider":"check","effects":["observe"],"on_error":"report",
+            "match":{"tools":["native:qoder:app.read"]}
+        }]}});
+        let caps = AdapterCapabilities {
+            adapter: "qoder".into(),
+            version: "fixture".into(),
+            entrypoint: "native".into(),
+            post_permission: false,
+            failure_actions: Default::default(),
+            events: [(missing.into(), vec!["observe".into()])].into(),
+        };
+        let native = source_from_adapter(&caps).unwrap();
+        let resolve = |doc: &Value| {
+            let config = validator.parse(&serde_json::to_vec(doc).unwrap()).unwrap();
+            Profiles::load(&config, "qoder").unwrap();
+            resolve_configuration(&config, "qoder", std::slice::from_ref(&native))
+        };
+        let err = resolve(&doc).unwrap_err();
+        assert!(
+            err.to_string().contains("missing application tool phase"),
+            "{err}"
+        );
+        let mut optional = doc.clone();
+        optional["spec"]["events"][missing]["required"] = json!(false);
+        optional["spec"]["events"][missing]["steps"][0]["assurance"] = json!("best_effort");
+        let plan = resolve(&optional).unwrap();
+        assert!(!plan.coverage().is_complete());
+        assert_eq!(
+            plan.coverage().satisfied[0].unavailable_optional_steps,
+            ["check"]
+        );
+        assert!(plan.hook(missing).unwrap().steps.is_empty());
+        assert!(plan.hook_for_tool(missing, "app.read").is_none());
+        let shadow = |doc: &Value| {
+            let config = validator.parse(&serde_json::to_vec(doc).unwrap()).unwrap();
+            aw_core::resolver::resolve_shadow_preflight(&config, "qoder", &caps).unwrap()
+        };
+        let (same, steps) = shadow(&optional);
+        assert_eq!(same, plan);
+        assert!(steps.is_empty());
+        for selectors in [
+            json!(["native:qoder:app.read", "native:qoder:Bash"]),
+            json!(["*"]),
+        ] {
+            optional["spec"]["events"][missing]["steps"][0]["match"]["tools"] = selectors;
+            let plan = resolve(&optional).unwrap();
+            assert!(!plan.coverage().is_complete());
+            assert!(plan.coverage().satisfied[0]
+                .unavailable_optional_steps
+                .is_empty());
+            assert_eq!(
+                plan.coverage().satisfied[0].unavailable_application_tools,
+                ["app.read"]
+            );
+            assert!(plan.hook_for_tool(missing, "app.read").is_none());
+            assert_eq!(
+                plan.hook_for_tool(missing, "Bash").unwrap().steps[0].step_id,
+                "check"
+            );
+            let (same, steps) = shadow(&optional);
+            assert_eq!(same, plan);
+            let event = |name: &str| json!({"agent":{"adapter":"qoder"},"tool":{"name":name,"native_name":name}});
+            assert!(!steps[0].matches_tool(&event("app.read")));
+            assert!(steps[0].matches_tool(&event("Bash")));
+        }
+        optional["spec"]["events"][missing]["match"] = json!({"tools":["native:qoder:app.read"]});
+        assert!(resolve(&optional)
+            .unwrap()
+            .hook(missing)
+            .unwrap()
+            .steps
+            .is_empty());
+        doc["spec"]["events"][missing]["steps"][0]["match"] =
+            json!({"exclude_tools":["native:qoder:app.read"]});
+        let plan = resolve(&doc).unwrap();
+        assert!(plan.coverage().is_complete());
+        assert_eq!(
+            plan.hook(missing).unwrap().steps[0].exclude_tools,
+            ["native:qoder:app.read"]
+        );
+    }
+}
