@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -39,6 +40,36 @@ def decode_git_path(raw: bytes) -> str:
         raise ValueError(f"git path is not valid UTF-8: {raw!r}") from error
 
 
+_TABLE_HEADER = re.compile(r"(?m)^[ \t]*\[")
+_ADAPTER_HEADER = re.compile(r"^\[\[adapters\]\][ \t]*(?:#.*)?$")
+_FRAMEWORK_FIELD = re.compile(
+    r"""(?m)^[ \t]*framework[ \t]*=[ \t]*["'](openclaw|hermes)["'][ \t]*(?:#.*)?$"""
+)
+
+
+def _rewrite_adapter_contracts(
+    source_contract: str, old_adapter: str, new_adapter: str
+) -> str:
+    starts = [match.start() for match in _TABLE_HEADER.finditer(source_contract)]
+    output = [source_contract[: starts[0]]] if starts else [source_contract]
+    updated = []
+    for start, end in zip(starts, starts[1:] + [len(source_contract)]):
+        section = source_contract[start:end]
+        header = section.lstrip().partition("\n")[0].rstrip("\r")
+        if _ADAPTER_HEADER.fullmatch(header):
+            fw_match = _FRAMEWORK_FIELD.search(section)
+            if fw_match and section.count(old_adapter) == 1:
+                framework = fw_match.group(1)
+                section = section.replace(
+                    old_adapter, new_adapter.replace("{framework}", framework), 1
+                )
+                updated.append(framework)
+        output.append(section)
+    if sorted(updated) != ["hermes", "openclaw"]:
+        raise ValueError("component.toml raw contract source has changed")
+    return "".join(output)
+
+
 def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> Path:
     released = read_catalog(source)
     check_payload(source, released)
@@ -63,8 +94,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         'anolisa_min_version = "0.1.15"', 'anolisa_min_version = "0.1.16"'
     )
     contract = contract.replace('modes = ["system"]', 'modes = ["user", "system"]')
-    for framework in ("openclaw", "hermes"):
-        contract = contract.replace(old_adapter, new_adapter.replace("{framework}", framework), 1)
+    contract = _rewrite_adapter_contracts(contract, old_adapter, new_adapter)
     contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8")
     raw_manifest = tomllib.loads(contract)
     platform = raw_manifest["component"]["platform"]
