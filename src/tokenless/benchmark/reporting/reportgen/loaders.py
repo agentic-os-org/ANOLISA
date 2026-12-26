@@ -156,6 +156,9 @@ def l1(path):
         mode = text_field(case.get("mode", raw.get("mode")), "l1", index, "mode", "unknown")
         sample = text_field(case.get("id", raw.get("sample_id")), "l1", index, "sample")
         dataset = text_field(doc.get("set", source.get("set")), "l1", index, "set", "component")
+        mechanism = raw.get("mechanism")
+        if mechanism is None:
+            mechanism = raw.get("entry")
         milliseconds = raw.get("latency_ms")
         if isinstance(milliseconds, dict):
             milliseconds = milliseconds.get("p50")
@@ -182,7 +185,7 @@ def l1(path):
             ),
             disposition=raw.get("disposition", "unknown"),
             recovery=raw.get("retention_form", "unknown"),
-            mechanism=raw.get("mechanism", raw.get("entry", "unknown")),
+            mechanism=text_field(mechanism, "l1", index, "mechanism", "unknown"),
             latency_ms=measured_latency,
             facts=facts(raw.get("facts")),
         )
