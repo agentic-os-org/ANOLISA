@@ -1021,6 +1021,7 @@ def convert_session_to_trace(
         status = tc_info["response_status"]
         if status == 200 and standalone:
             details = tc_info.get("process_details", {})
+            output = None
             if details.get("status") == "running":
                 # Only substitute poll evidence in the virtual dispatch.
                 poll = tc_info.get("terminal_poll", {})
@@ -1033,17 +1034,25 @@ def convert_session_to_trace(
                     or tc_info.get("poll_error")
                 ):
                     status = 500
-                # The poll displays only unread output plus an exit notice.
-                # The aggregate still has the tool's original JSON body.
                 output = details.get("aggregated")
-                if isinstance(output, str) and output.strip():
-                    if status == 200:
-                        status = (
-                            500
-                            if _mcporter_error(result_body)
-                            else derive_response_status(output, False)
-                        )
-                    result_body = output
+            elif (
+                details.get("status") == "completed"
+                and type(details.get("exitCode")) is int
+                and details["exitCode"] == 0
+            ):
+                output = details.get("aggregated")
+
+            # Foreground text can include OpenClaw warnings. Polls display
+            # only unread output and an exit notice. Keep diagnostics from
+            # either display while restoring the tool's own JSON body.
+            if isinstance(output, str) and output.strip():
+                if status == 200:
+                    status = (
+                        500
+                        if _mcporter_error(result_body)
+                        else derive_response_status(output, False)
+                    )
+                result_body = output
             code = details.get("exitCode")
             if details.get("status") == "failed" or (type(code) is int and code != 0):
                 status = 500
