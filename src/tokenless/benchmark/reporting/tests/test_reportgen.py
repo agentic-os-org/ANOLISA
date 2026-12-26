@@ -119,6 +119,71 @@ def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
     assert destination.read_bytes() == original and companion.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "companion_status", ["matched", "older", "unmarked", "null", "legacy", "missing"]
+)
+def test_l3_reports_bind_their_lifecycle_companion(tmp_path, companion_status):
+    report_path = data(tmp_path)["l3"]
+    companion_path = report_path.with_name("lifecycle.json")
+    original = {
+        "schema_version": 2,
+        "tokenless_mode": "no-recovery",
+        "rows": [
+            {
+                "suite": "scenario",
+                "scenario": "fixture",
+                "side": "tokenless",
+                "mode_id": "no-recovery",
+                "input": {"messages": [{"role": "user", "content": "original"}]},
+                "output": {"messages": [{"role": "user", "content": "short"}]},
+            },
+        ],
+    }
+    primary = json.loads(report_path.read_text(encoding="utf-8"))
+    primary["summary"] = {"tokenless_mode": "no-recovery"}
+    if companion_status != "legacy":
+        primary["lifecycle_binding"] = "report-sha256"
+    save(report_path, primary)
+    save(companion_path, original)
+    if companion_status == "missing":
+        companion_path.unlink()
+    elif companion_status == "older":
+        # Both runs reuse the scenario names and mode, but the primary JSON
+        # changed while the lifecycle evidence still describes the old input.
+        original["report_sha256"] = digest(report_path.read_bytes().decode("utf-8"))
+        primary = json.loads(report_path.read_text(encoding="utf-8"))
+        primary["scenarios"][0]["tokens_before"] += 50
+        save(report_path, primary)
+        save(companion_path, original)
+    elif companion_status == "matched":
+        original["report_sha256"] = digest(report_path.read_bytes().decode("utf-8"))
+        save(companion_path, original)
+    elif companion_status == "null":
+        original["report_sha256"] = None
+        save(companion_path, original)
+
+    output = tmp_path / "generated"
+    command = [sys.executable, "-m", "reportgen", "--l3", str(report_path), "--out", str(output)]
+    result = subprocess.run(
+        command,
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if companion_status in {"older", "unmarked", "null"}:
+        assert result.returncode == 2
+        assert "report_sha256" in result.stderr
+        assert str(tmp_path) not in result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (output / "tokenless-report_zh.md").is_file()
+        assert (output / "comparison-report_zh.md").is_file()
+        rows = [row for row in l3(report_path) if row.side == "tokenless"]
+        assert all((row.input_hash is None) == (companion_status == "missing") for row in rows)
+
+
 def test_l3_reports_keep_capability_overlays_out_of_native_savings(tmp_path):
     scenarios, lifecycle = [], []
     for name, overlay, rate in [

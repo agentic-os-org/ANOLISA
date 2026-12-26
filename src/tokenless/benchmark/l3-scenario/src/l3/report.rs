@@ -172,9 +172,14 @@ pub struct RunSummary {
     pub headroom_latency: Option<Latency>,
 }
 
+/// Lifecycle evidence is bound to these exact report JSON bytes.
+pub const LIFECYCLE_BINDING: &str = "report-sha256";
+
 /// A full L3 report.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// Companion identity scheme for this report.
+    pub lifecycle_binding: &'static str,
     /// Run metadata and provenance.
     pub summary: RunSummary,
     /// Per-content-type aggregates.
@@ -365,6 +370,7 @@ mod tests {
 
     fn report(scenarios: Vec<ScenarioRow>, groups: Vec<GroupRow>) -> Report {
         Report {
+            lifecycle_binding: LIFECYCLE_BINDING,
             summary: RunSummary {
                 date: "now".into(),
                 platform: "test".into(),
