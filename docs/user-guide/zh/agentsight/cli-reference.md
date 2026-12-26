@@ -757,6 +757,8 @@ python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --ex
 
 `--limit` 必须为非负整数：`0` 表示不处理文件，负数则在发现文件、分析或导出前
 以退出码 2 报错。
+`--min-steps` 同样必须为非负整数；负数会在发现文件、分析或导出前以退出码 2 报错，
+而 0 允许空轨迹。
 
 文件名为源文件规范化绝对路径的完整 SHA-256 加 `.atif.json`。不同目录中的同名源文件
 不会混淆；再次导出同一路径会原子替换其旧产物。移动源文件后产物名会变化。
