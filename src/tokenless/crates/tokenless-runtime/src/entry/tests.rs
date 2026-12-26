@@ -435,7 +435,7 @@ fn pre_tool_applies_rtk_rewrite_and_anchors_launcher() {
 
 #[test]
 fn search_modes_share_native_ownership_and_post_tool_recognition() {
-    for command in [
+    for (tool, command) in [
         "grep -n 'foo|bar;baz' 'source file.py'",
         "cd /testbed && grep -n '__array_function__\\|NotImplemented' quantity.py",
         "rg --files",
@@ -454,8 +454,49 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
         "time -f '' rg match src",
         "uv run rg match src",
         "gr\\\nep match source.py",
-    ] {
-        let request = bash_request(command);
+    ]
+    .into_iter()
+    .map(|command| ("Bash", command))
+    .chain([
+        ("Bash", "rg.exe match src"),
+        (
+            "PowerShell",
+            r#"& 'C:\Program Files\ripgrep\RG.EXE' match src"#,
+        ),
+        ("pwsh", r"C:\Tools\grep.exe match source.py"),
+        ("PowerShell", "if ($ok) { RG.EXE match src }"),
+        ("PowerShell", "try { rg.exe match src } finally {}"),
+        ("pwsh", "TrY{RG.EXE match src}finally{}"),
+        (
+            "PowerShell",
+            "try { Get-Item file } catch { grep.exe x src }",
+        ),
+        ("pwsh", "try {} finally { rg.exe match src }"),
+        (
+            "PowerShell",
+            "if ($ok) { echo x } else { rg.exe match src }",
+        ),
+        ("PowerShell", "if ($ok){echo x}ELSE{rg.exe match src}"),
+        ("PowerShell", "# user's query\nRG.EXE match src"),
+        ("pwsh", "echo 1 # don't stop here\r\nrg.exe match src"),
+        ("pwsh", "echo 1 # stop here\rrg.exe match src"),
+        ("PowerShell", "<# user's\nquery #> rg.exe match src"),
+        ("pwsh", "echo name#part; rg.exe match src"),
+        ("PowerShell", "echo '#'; rg.exe match src"),
+        ("pwsh", "echo `#; rg.exe match src"),
+    ]) {
+        let mut request = bash_request(command);
+        request.tool_name = tool.to_owned();
+        assert!(
+            keeps_command_native_for_tool(
+                command,
+                tool,
+                PostToolReplacementCapability::FullRetrievable,
+                &RtkRolloutConfig::default(),
+                &[],
+            ),
+            "{tool}: {command}"
+        );
         let response = pre_tool_with_rewriter(
             &request,
             &Attribution::new("test"),
@@ -467,7 +508,7 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
         assert_eq!(response.arguments, request.arguments, "{command}");
         assert_eq!(response.action, PreToolAction::Passthrough);
         assert_eq!(response.output_optimization, OutputOptimization::None);
-        assert!(is_search_command(command), "{command}");
+        assert!(is_search_command(command, tool), "{tool}: {command}");
     }
     for command in [
         "echo 'grep match src | rg x'",
@@ -477,8 +518,27 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
         "time -f rg echo match",
         "find . -type f",
         "head -40 source.py",
+        "try { rg.exe match src }",
     ] {
-        assert!(!is_search_command(command), "{command}");
+        assert!(!is_search_command(command, "Bash"), "{command}");
+    }
+    for command in [
+        "Write-Output 'rg.exe match src'",
+        "Write-Output '{ rg.exe match src }'",
+        "other-rg.exe match src",
+        "Write-Output prefix{rg.exe",
+        "Write-Output 'try { rg.exe match src }'",
+        "Write-Output try { rg.exe match src }",
+        "Write-Output '' { rg.exe match src }",
+        "Write-Output ${name}rg.exe",
+        "Write-Output { rg.exe match src }",
+        "try { Write-Output 'rg.exe match' } finally {}",
+        "& 'try' { rg.exe match src }",
+        "Get-Content file # ; rg.exe match src",
+        "# (rg.exe match src)\nGet-Content file",
+        "<# ignored\nrg.exe match src\n#> Get-Content file",
+    ] {
+        assert!(!is_search_command(command, "PowerShell"), "{command}");
     }
 }
 
