@@ -21,6 +21,9 @@ SOURCE = re.compile(
 SKILLS_KEY = re.compile(
     r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*["']?skills["']?[ \t]*="""
 )
+ADAPTERS_KEY = re.compile(
+    r"""(?m)^[ \t]*(?:(?:[\w-]+|["'][^"'\n]+["'])[ \t]*\.[ \t]*)*(?:["']adapters["']|adapters)[ \t]*(?:=|\.)"""
+)
 ADAPTER_TABLE = re.compile(r"\[\[adapters\]\][ \t]*(?:#.*)?")
 ADAPTER_VALUE = re.compile(
     r'(?P<key>framework|name|display_name|adapter_type|trust|dest)[ \t]*=[ \t]*"(?P<value>[^"\\\r\n]+)"'
@@ -65,7 +68,7 @@ def release_manifest(text: str, released: List[Path]) -> str:
     names = {path.name for path in released}
     starts = [match.start() for match in TABLE.finditer(text)]
     output = [text[: starts[0]]] if starts else [text]
-    if SKILLS_KEY.search(output[0]):
+    if SKILLS_KEY.search(output[0]) or ADAPTERS_KEY.search(output[0]):
         raise ValueError("unsupported top-level OS Skills adapter declaration")
     seen = set()
     framework = None
