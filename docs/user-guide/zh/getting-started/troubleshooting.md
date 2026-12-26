@@ -31,7 +31,12 @@ anolisa doctor
 anolisa bug
 ```
 
-将收集系统信息、组件版本、配置和近期日志，合并为一份报告文件。
+该命令将 Markdown 报告打印到终端，默认不会创建报告文件。若要保存纯
+Markdown 以便分享前检查，可运行：
+
+```bash
+anolisa --quiet bug > anolisa-bug-report.md
+```
 
 ### anolisa logs
 
