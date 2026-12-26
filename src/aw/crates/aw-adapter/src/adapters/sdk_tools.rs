@@ -105,6 +105,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         entrypoint: Some("sdk-worker"),
         options: Some(|source_id| RouteOptions {
             include_tool_selectors: true,
+            include_replace_input: true,
             ..sdk_worker_observed(source_id)
         }),
         project_after_validation: false,
@@ -541,8 +542,8 @@ mod tests {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|h| h["replace_input"] == true),
-                adapter == "pi",
+                    .any(|h| h["step"] == "rewrite" && h["replace_input"] == true),
+                matches!(adapter, "pi" | "qoder-sdk"),
                 "{adapter}"
             );
             assert_eq!(

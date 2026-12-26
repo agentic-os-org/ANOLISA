@@ -89,6 +89,8 @@ export async function invoke(config, hook, payload, signal) {
       output.updatedInput && typeof output.updatedInput === "object" && !Array.isArray(output.updatedInput))
     return value;
   if (hook.event === "tool.after" && hook.replace_result && value) {
+    if (payload.aw_mcp_context && value.aw_unprojected === true && Object.keys(value).length === 1)
+      return value;
     if (payload.hook_event_name === "PostToolUse" && matchesEvent &&
         typeof output.updatedToolOutput === "string") return value;
     if (payload.hook_event_name === "PostToolUseFailure" && payload.tool_name === "Bash" &&

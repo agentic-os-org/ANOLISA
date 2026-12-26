@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { Scope as SharedScope } from "./scope.mjs";
 import { Identities } from "./identity.mjs";
 import { daemonOwner, credentialOptions } from "./daemon.mjs";
-import { admitMcp, delegatesMcp, dispatchMcp } from "./mcp.mjs";
+import { admitMcp, delegatesMcp, dispatchMcp, validateMcpPolicy } from "./mcp.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { ExecutionOwner, checkExecutionCleanup } from "./private.mjs";
@@ -84,6 +84,7 @@ export class Resident {
   fail(error) {
     this.failure ??= error;
     this.scope.failed = true;
+    this.mcpAbort?.abort();
     this.identities.cancel(this.failure);
     // Interrupt uses the native control plane; do not await it from its own Hook.
     if (this.query && !this.closing && !this.interruption) {
@@ -409,7 +410,7 @@ export class Resident {
         return this.track(() => send(...args));
       };
     }
-    if (!this.identities.nativeConfiguration)
+    if (!this.identities.nativeConfiguration || [...(this.mcp?.values() ?? [])].some(server => server.remote))
       query.setMcpServers = () => { throw new Error("setMcpServers bypasses AW resident admission"); };
     const seams = ["recordInboundSessionMessage", "handleControlRequest", "processControlRequest", "next", "streamInput"];
     const installed = seams.map(name => [name, query[name]]);
@@ -513,6 +514,7 @@ export class Resident {
     this.ownerClose = () => this.close();
     try {
       await this.preparePolicy(cwd, environment);
+      validateMcpPolicy(this.mcp, this.config.hooks);
       this.config.skillState ??= {};
       const scoped = { ...this.config, cwd, scope: this.scope, skillEnvironment: environment };
       this.nativeAssets = await prepareNativeOptions(scoped, { ...options, cwd });
@@ -626,6 +628,7 @@ export class Resident {
       this.closing = true;
       this.releaseInput?.();
       this.scope.failed = true;
+      this.mcpAbort?.abort();
       this.identities.cancel(this.failure ?? new Error("AW native Query closed before child producer"));
       this.closed = this.finish(graceful);
       this.closed.catch(() => {});

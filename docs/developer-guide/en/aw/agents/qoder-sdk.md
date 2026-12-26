@@ -242,8 +242,11 @@ enforcement separately.
   unused or before an idle policy update. See
   [traffic readiness](../deployment/lifecycle.md#prepare-before-accepting-traffic).
 - **In-process and external MCP**: Native in-process SDK MCP servers keep schema
-  defaults/transforms (AW checks parsed handler input and final SDK response).
-  External MCP checks public Hook arguments only.
+  defaults and transforms. AW checks the parsed input and final SDK response.
+  If a mandatory `replace_input` step selects one of these tools, AW rejects
+  the Query before activation. Register that server with the managed factory.
+  Direct external MCP settings expose only public Hook arguments. Use the
+  [remote MCP factory](#remote-mcp-clients) for checks at dispatch.
 - **Pilot launchers**: Grant runtime wrappers via `qoder_sdk.runtime_launchers`
   and preserve preload assets and environment. Explicit `declarative_plugins: true`
   and `awNativeExecutionFactory` keep their restrictive profiles.
@@ -276,6 +279,52 @@ restart.
   (built-in Bash has no environment injection seam). See
   [private execution](../../../../../src/aw/docs/design/en/adapters/private-execution.md)
   and [structured MCP](../../../../../src/aw/docs/design/en/adapters/structured-mcp.md).
+
+### Remote MCP clients
+
+Use the resident bridge and `@anolisa/aw-sdk-qoder` from the same source build.
+Connect the MCP client to the trusted `catalog` server over HTTP or SSE.
+Use the managed daemon, bridge and prompt from the startup example.
+Supply your message consumer as `consume`. Create a fresh server for each Query.
+
+```javascript
+import { createQoderRemoteMcpServer } from "@anolisa/aw-sdk-qoder";
+import { z } from "zod";
+
+const catalog = await createQoderRemoteMcpServer(bridge, {
+  server: "catalog",
+  tools: [{ name: "read", description: "Read an item", inputSchema: { key: z.string() } }],
+  callTool: ({ tool, arguments: args }, { signal }) =>
+    client.callTool({ name: tool, arguments: args }, undefined, { signal }),
+});
+const current = await bridge.createQuery({
+  prompt, options: { daemon, cwd: process.cwd(), settingSources: [], mcpServers: { catalog } },
+});
+try {
+  for await (const message of current) consume(message);
+} finally {
+  await current.return();
+}
+```
+
+For a `mcporter` client, implement the same callback. Forward the supplied
+`{ server, tool, arguments }` once and pass the abort signal to the transport.
+Return the complete MCP result. The application owns connection setup and
+shutdown. A shell command alone provides no inner MCP identity.
+
+The event reports `tool_name: mcp__catalog__read`. To select this tool, set
+`match: { tools: ["native:qoder-sdk:mcp__catalog__read"] }` on the policy step.
+A denial or failed mandatory check must leave the client's call count at zero.
+The client receives the approved arguments only after the final `tool.before`
+reply confirms the rewrite. The Worker supplies Query identity only.
+The factory rejects `parentIdentity: "required"` and public-Hook bridges.
+The public `native_fallback` route cannot guarantee `withhold_result`.
+
+Only one text block without `structuredContent` supports `replace_result`.
+AW closes the affected Query before delivery if a mandatory writer lacks
+a safe text slot or the normalized event cannot retain the text projection.
+If only `best_effort` writers with `on_error: report` apply, AW logs a diagnostic
+and keeps the original result. Never retry a call to recover a withheld result.
 
 ## Native Bash command consumers
 
