@@ -1,0 +1,104 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.5, pytest-8.4.2, pluggy-1.7.0 -- <python>
+rootdir: <fixture>
+configfile: pytest.ini
+collecting ... collected 52 items
+
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 01 / ordering] PASSED [  1%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 02 / ordering] PASSED [  3%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 03 / ordering] PASSED [  5%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 04 / ordering] PASSED [  7%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 05 / ordering] PASSED [  9%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 06 / ordering] PASSED [ 11%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 07 / ordering] PASSED [ 13%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 08 / ordering] PASSED [ 15%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 09 / ordering] PASSED [ 17%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 10 / ordering] PASSED [ 19%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 11 / ordering] PASSED [ 21%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 12 / ordering] PASSED [ 23%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 13 / ordering] PASSED [ 25%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 14 / ordering] PASSED [ 26%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 15 / ordering] PASSED [ 28%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 16 / ordering] PASSED [ 30%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 17 / ordering] PASSED [ 32%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 18 / ordering] PASSED [ 34%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 19 / ordering] PASSED [ 36%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 20 / ordering] PASSED [ 38%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 21 / ordering] PASSED [ 40%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 22 / ordering] PASSED [ 42%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 23 / ordering] PASSED [ 44%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_a_keeps_package_order[sample 24 / ordering] PASSED [ 46%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 01 / metadata] PASSED [ 48%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 02 / metadata] PASSED [ 50%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 03 / metadata] PASSED [ 51%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 04 / metadata] PASSED [ 53%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 05 / metadata] PASSED [ 55%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 06 / metadata] PASSED [ 57%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 07 / metadata] PASSED [ 59%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 08 / metadata] PASSED [ 61%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 09 / metadata] PASSED [ 63%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 10 / metadata] PASSED [ 65%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 11 / metadata] PASSED [ 67%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 12 / metadata] PASSED [ 69%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 13 / metadata] PASSED [ 71%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 14 / metadata] PASSED [ 73%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 15 / metadata] PASSED [ 75%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 16 / metadata] PASSED [ 76%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 17 / metadata] PASSED [ 78%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 18 / metadata] PASSED [ 80%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 19 / metadata] PASSED [ 82%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 20 / metadata] PASSED [ 84%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 21 / metadata] PASSED [ 86%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 22 / metadata] PASSED [ 88%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 23 / metadata] PASSED [ 90%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_z_keeps_package_metadata[sample 24 / metadata] PASSED [ 92%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_package_lookup_diagnostic FAILED [ 94%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_optional_package_backend SKIPPED [ 96%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_known_package_failure XFAIL [ 98%]
+tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_unexpected_package_pass XPASS [100%]
+
+================================== FAILURES ===================================
+_______________________ test_package_lookup_diagnostic ________________________
+
+    def test_package_lookup_diagnostic():
+        actual = {"exit_code": 2, "detail": "fixture-package-not-present"}
+        expected = {"exit_code": 0, "detail": "fixture-package-found"}
+>       assert actual == expected
+E       AssertionError: assert {'exit_code': 2, 'detail': 'fixture-package-not-present'} == {'exit_code': 0, 'detail': 'fixture-package-found'}
+E         
+E         Differing items:
+E         {'detail': 'fixture-package-not-present'} != {'detail': 'fixture-package-found'}
+E         {'exit_code': 2} != {'exit_code': 0}
+E         
+E         Full diff:
+E           {
+E         -     'detail': 'fixture-package-found',
+E         ?                                ^ ^ ^
+E         +     'detail': 'fixture-package-not-present',
+E         ?                                ^ ^^^^^^^ ^
+E         -     'exit_code': 0,
+E         ?                  ^
+E         +     'exit_code': 2,
+E         ?                  ^
+E           }
+
+tests\integration adapters\distribution\package_inventory\test_package_inventory_preserves_metadata.py:20: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/integration adapters/distribution/package_inventory/test_package_inventory_preserves_metadata.py::test_package_lookup_diagnostic - AssertionError: assert {'exit_code': 2, 'detail': 'fixture-package-not-present'} == {'exit_code': 0, 'detail': 'fixture-package-found'}
+  
+  Differing items:
+  {'detail': 'fixture-package-not-present'} != {'detail': 'fixture-package-found'}
+  {'exit_code': 2} != {'exit_code': 0}
+  
+  Full diff:
+    {
+  -     'detail': 'fixture-package-found',
+  ?                                ^ ^ ^
+  +     'detail': 'fixture-package-not-present',
+  ?                                ^ ^^^^^^^ ^
+  -     'exit_code': 0,
+  ?                  ^
+  +     'exit_code': 2,
+  ?                  ^
+    }
+======== 1 failed, 48 passed, 1 skipped, 1 xfailed, 1 xpassed in 0.20s ========
