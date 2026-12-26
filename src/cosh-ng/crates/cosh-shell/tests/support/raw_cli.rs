@@ -151,6 +151,25 @@ pub(crate) fn run_raw_cli_serial_with_args_env_and_delayed_input_after_ready(
     )
 }
 
+pub(crate) fn run_raw_cli_serial_with_args_env_and_input_steps_after_ready(
+    adapter: &str,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+    steps: Vec<RawCliInputStep>,
+    session_ready: mpsc::Sender<()>,
+) -> String {
+    run_raw_cli_with_args_env_current_dir_and_delayed_input_inner(
+        adapter,
+        extra_args,
+        envs,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        steps,
+        RawCliRunMode::Exclusive,
+        Some(session_ready),
+        None,
+    )
+}
+
 pub(crate) fn run_raw_cli_with_args_env_and_input_steps(
     adapter: &str,
     extra_args: &[&str],
@@ -762,6 +781,9 @@ pub(crate) enum RawCliInputStep {
     Delay(Duration),
     Bytes(Vec<u8>),
     WaitForInputReady,
+    /// Blocks until the sender signals or is dropped, so the test thread can
+    /// release later input once it has observed the state it waits for.
+    WaitForRelease(mpsc::Receiver<()>),
 }
 
 fn delayed_chunks(chunks: Vec<(Vec<u8>, Duration)>) -> Vec<RawCliInputStep> {
@@ -842,6 +864,9 @@ fn run_raw_cli_with_args_env_current_dir_and_delayed_input_inner(
                 RawCliInputStep::Bytes(bytes) => {
                     stdin.write_all(&bytes).expect("write delayed input");
                     stdin.flush().expect("flush delayed input");
+                }
+                RawCliInputStep::WaitForRelease(release) => {
+                    let _ = release.recv();
                 }
                 RawCliInputStep::WaitForInputReady => {
                     let input_readiness = input_readiness

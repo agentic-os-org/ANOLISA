@@ -68,14 +68,16 @@ fn raw_cli_approved_bash_tool_prints_native_command_and_stdout() {
 
 #[test]
 fn raw_cli_approved_bash_tool_streams_delayed_output_before_analysis() {
-    let output = run_raw_cli_ask_with_delayed_input(vec![
-        (
-            b"?? stream delayed tool approval\n".to_vec(),
-            Duration::ZERO,
-        ),
-        (b"\n".to_vec(), Duration::from_millis(1_200)),
-        (b"exit\n".to_vec(), Duration::from_millis(2_600)),
-    ]);
+    // A fixed exit delay races the delayed command output plus the analysis
+    // card on a loaded runner; exit only once the analysis has rendered.
+    let output = run_raw_cli_ask_with_args_and_marker_input(
+        &[],
+        &[
+            ("cosh-osc$ ", b"?? stream delayed tool approval\n"),
+            ("Approval req-1", b"\n"),
+            ("Command result analysis for req-1", b"exit\n"),
+        ],
+    );
     let normalized = output.replace('\r', "");
 
     assert!(output.contains("Preparing a delayed streamed tool request before finishing."));
