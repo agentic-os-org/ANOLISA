@@ -112,6 +112,26 @@ def test_names_inventory_selects_exact_directory_names(
     assert capsys.readouterr().out.splitlines() == ["directory-alpha", "directory-beta"]
 
 
+@pytest.mark.parametrize("format_name", ["json", "names"])
+def test_machine_inventory_rejects_unrepresentable_directory_name_before_output(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    format_name: str,
+) -> None:
+    rows = [{"directory_name": "T001"}, {"directory_name": "T002_\udcd6\udcd0"}]
+    monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", format_name])
+
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot represent directory" in captured.err
+    assert "UTF-8" in captured.err
+
+
 @pytest.mark.parametrize(
     ("field", "scalar", "expected"),
     [
