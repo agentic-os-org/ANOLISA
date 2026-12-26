@@ -208,6 +208,8 @@ M/A/D/R 分别表示修改、新增、删除、重命名，回滚会反向还原
 基于 GenAI 事件按需计算 Skill 采纳情况：分析的调用数、发现的 Skill 数、加载次数、使用率、每次调用的
 Skill 数量分布，以及按周的热度排行。统计单位是一次 LLM 调用。
 
+更改时间范围、Agent 或热度排行粒度后，旧结果会隐藏，页面会等待新的报告。
+
 ![Skill 指标页面](../../../images/agentsight/zh/dashboard-skill-metrics.png)
 
 ## 安全可观测与系统审计

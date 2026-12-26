@@ -249,6 +249,8 @@ Skill adoption computed on demand from GenAI events: analyzed calls, discovered 
 usage ratio, per-call distribution, and a weekly hotness ranking. The unit of counting is one LLM
 call.
 
+Changing the time range, agent, or ranking granularity hides the previous results while the new report loads.
+
 ![Skill Metrics page](../../../images/agentsight/en/dashboard-skill-metrics.png)
 
 ## Security Observability and System Audit
