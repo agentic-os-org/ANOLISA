@@ -24,6 +24,8 @@ import re
 import statistics as st
 from datetime import datetime, timezone
 
+from l4_run_results import iter_instance_results, load_instance_results
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 ARMS = ["a", "b", "c", "d"]
@@ -102,11 +104,7 @@ def load_arm(runs, hosts_map, host, arm):
     """Return the arm's token report and its per-instance result documents."""
     d = arm_dir(runs, hosts_map, host, arm)
     rep = json.load(open(f"{d}/report.json"))
-    res = {}
-    for f in glob_under(d, "run/results/*.json"):
-        o = json.load(open(f))
-        res[o["instance_id"]] = o
-    return rep, res
+    return rep, load_instance_results(d)
 
 
 # Markers that mean an arm's *activation* evidence failed, i.e. the arm may not have
@@ -1053,14 +1051,14 @@ def report_date(runs, hosts_map):
 
 def instance_count(runs, hosts_map):
     """Distinct instance ids measured across all hosts, from the arm result docs."""
+    # This preflight count is best effort. Only cells read by the report
+    # go through load_instance_results for validation and conflict checks.
     ids = set()
     for host in hosts_map:
         for a in ARMS:
-            for f in glob_under(arm_dir(runs, hosts_map, host, a), "run/results/*.json"):
-                try:
-                    ids.add(json.load(open(f))["instance_id"])
-                except Exception:  # noqa: BLE001
-                    continue
+            directory = arm_dir(runs, hosts_map, host, a)
+            for _, iid, _ in iter_instance_results(directory, strict=False):
+                ids.add(iid)
     return len(ids)
 
 

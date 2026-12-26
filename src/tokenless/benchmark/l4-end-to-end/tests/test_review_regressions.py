@@ -36,7 +36,9 @@ def load_analysis(name: str = "analyze_runs") -> ModuleType:
         f"l4_{name}_review", SCRIPTS / f"{name}.py"
     )
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as paths:
+        paths.syspath_prepend(str(SCRIPTS))
+        spec.loader.exec_module(module)
     return module
 
 

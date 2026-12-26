@@ -27,6 +27,7 @@ import re
 import statistics as st
 
 from analyze_runs import ACTIVATION_FAILURE_MARKERS
+from l4_run_results import load_instance_results
 
 EXCLUSION_NOTICE = "token-report instance exclusions (per-turn vs aggregate mismatch):"
 
@@ -134,9 +135,7 @@ def read_cell(runs, hdir, repeat, arm):
         return None
     inst = json.load(open(rep_path)).get("instances", {})
     out = {}
-    for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
-        res = json.load(open(f))
-        iid = res["instance_id"]
+    for iid, res in load_instance_results(base).items():
         tok = inst.get(iid)
         if iid in excluded or not tok or tok.get("aggregate_agrees") is False:
             continue
