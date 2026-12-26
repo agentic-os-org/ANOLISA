@@ -534,6 +534,11 @@ def _extract_document_title(soup: Any) -> str:
     return "未知标题"
 
 
+def _escape_literal_references(text: str) -> str:
+    """Protect already decoded character references from Markdown's second pass."""
+    return re.sub(r"&(?=[A-Za-z0-9#]+;)", "&amp;", text)
+
+
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     _load_crawl_dependencies()
@@ -601,7 +606,7 @@ def extract_markdown(html, url, final_url=None):
                 continue
             # HTML parsing already decoded the attribute. A literal &copy;
             # in the URL must survive Markdown's own entity decoding.
-            resolved = re.sub(r"&(?=[A-Za-z0-9#]+;)", "&amp;", resolved)
+            resolved = _escape_literal_references(resolved)
             # In Markdown's <...> form, parentheses are literal even when unpaired.
             # Encode angle brackets so they cannot terminate the destination early.
             if "(" in resolved or ")" in resolved:
@@ -746,6 +751,7 @@ def _convert_guide(html: str) -> str:
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
         and not has_lists and not ordered_markup and not has_placeholders
+        and not re.search(r"&amp;[A-Za-z0-9#]+;", html)
         and "`" not in html and not has_emphasis_in_alt
     ):
         return markdownify.markdownify(html, **options)
@@ -791,6 +797,9 @@ def _convert_guide(html: str) -> str:
             return f"{text}\n"
 
         def escape(self, text: str, parent_tags: Any) -> str:
+            # markdownify skips escape() for code. Protect authored text
+            # before adding our own entities for literal placeholders.
+            text = _escape_literal_references(text)
             escape = super().escape
             if "a" in parent_tags:
                 # Link-like text here is part of the label. Only code is verbatim.
