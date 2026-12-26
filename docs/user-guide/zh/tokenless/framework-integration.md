@@ -636,6 +636,15 @@ Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全�
 
 ### Claude Code
 
+检查 `~/.claude/settings.json` 需要 `jq` 配合 `cmp`，或使用 Python 3。
+缺少 `jq` 或 `cmp` 时，Python 3 只读检查配置。如果也没有 Python 3，
+卸载程序会停止并提示需要安装的工具。如果文件为空或格式无效，请从备份恢复
+有效的 UTF-8 JSON 对象。请转义字符串中的控制字符，并修正未配对的高代理项。
+对于嵌套特别深的配置，请检查当前解析器的嵌套深度限制。
+请合并重复的注册键，并确认 `enabledPlugins` 和 `extraKnownMarketplaces` 在设置时为
+对象。无关的钩子字段重名不会阻止验证。如果 Claude CLI 已移除且注册项仍然存在，
+请安装 `jq` 后重试卸载。
+
 Marketplace Plugin 在 Claude Code 重启后生效，也可以按照安装脚本提示刷新 Plugin。
 
 ### Codex

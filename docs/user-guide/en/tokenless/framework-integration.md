@@ -753,6 +753,17 @@ For lazy-loaded MCP calls (`tool_name: "mcp_call"`), the Qoder adapter resolves 
 
 ### Claude Code
 
+To verify `~/.claude/settings.json`, use `jq` with `cmp` or Python 3.
+If `jq` or `cmp` is missing, Python 3 performs a read-only check. If Python 3
+is also missing, the uninstaller stops and lists the required tools.
+Restore a valid UTF-8 JSON object from backup if the file is empty or invalid.
+Escape control characters inside strings and correct unpaired high surrogates.
+For unusually deep settings, check the nesting limit of the installed reader.
+Resolve duplicate registration keys and check
+that `enabledPlugins` and `extraKnownMarketplaces` are objects when set.
+Unrelated duplicate hook keys do not block verification. To remove remaining
+registrations without the Claude CLI, install `jq` and retry uninstall.
+
 The marketplace plugin takes effect after restarting Claude Code. The install script may also offer a plugin refresh command.
 
 ### Codex
