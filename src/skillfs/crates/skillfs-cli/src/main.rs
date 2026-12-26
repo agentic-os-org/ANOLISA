@@ -742,55 +742,105 @@ fn finish_sls(guard: Option<SlsOpsGuard>, reason: Option<String>) {
 /// out-of-band change happened.
 const DRIFT_DEBOUNCE_MS: u64 = 200;
 
-/// Resolve the canonical path a daemon-facing path will occupy, resolving
-/// symlinks in **every** existing ancestor even when one or more trailing
-/// components do not exist yet.
-///
-/// A plain parent-only canonicalize (used previously) resolves only the
-/// direct parent, and falls back to the raw input when that parent does not
-/// exist. That misses `link-to-tmp/missing/leaf`, where `link-to-tmp` is a
-/// symlink into `/tmp` but `missing` does not exist yet: the raw lexical
-/// path shows no `/tmp` prefix, yet the object is created under `/tmp`. This
-/// walk climbs to the deepest existing ancestor, canonicalizes it (resolving
-/// the whole symlink chain), and re-appends the remaining components.
-///
-/// Returns `None` when the path cannot be reliably resolved (no existing
-/// ancestor, or an ancestor cannot be canonicalized) so the caller can fail
-/// closed instead of trusting an unverified lexical prefix.
-fn resolve_daemon_facing_path(p: &Path) -> Option<PathBuf> {
-    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = p;
-    loop {
-        // `exists()` follows symlinks, which is exactly what we want for
-        // ancestors: a symlinked ancestor pointing at an existing directory
-        // is the deepest resolvable point, and `canonicalize` resolves it.
-        if cursor.exists() {
-            let base = cursor.canonicalize().ok()?;
-            let mut result = base;
-            for name in trailing.iter().rev() {
-                result.push(name);
-            }
-            return Some(result);
+const MAX_DAEMON_PATH_SYMLINK_DEPTH: usize = 40;
+
+enum DaemonPathPart {
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_daemon_path_parts(stack: &mut Vec<DaemonPathPart>, path: &Path) {
+    let start = stack.len();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::CurDir => {}
+            Component::RootDir => stack.push(DaemonPathPart::RootDir),
+            Component::ParentDir => stack.push(DaemonPathPart::ParentDir),
+            Component::Normal(name) => stack.push(DaemonPathPart::Normal(name.to_os_string())),
         }
-        // No filename (e.g. a trailing `..`) means we cannot reason about
-        // the path safely — fail closed.
-        let name = cursor.file_name()?;
-        trailing.push(name.to_os_string());
-        match cursor.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
-            _ => {
-                // Reached the top with no existing ancestor. For an absolute
-                // path this only happens if `/` is missing; for a relative
-                // path, anchor at the current directory.
-                let base = Path::new(".").canonicalize().ok()?;
-                let mut result = base;
-                for name in trailing.iter().rev() {
-                    result.push(name);
+    }
+    stack[start..].reverse();
+}
+
+/// Resolve the canonical path a daemon-facing path will occupy, following
+/// symlinks component-by-component without `Path::exists()`.
+///
+/// Using `Path::exists()` skips dangling symlinks and symlink loops, so a
+/// path like `/run/link -> /tmp/missing` (or `/run/link/sub`) keeps its
+/// non-tmp lexical prefix and bypasses the `PrivateTmp=true` gate. Walking
+/// with `symlink_metadata` resolves every symlink hop (up to POSIX's 40-hop
+/// cap) even when the target does not exist yet, while still allowing
+/// regular-file and socket leaves.
+///
+/// Returns `None` when the path cannot be reliably resolved (empty input,
+/// symlink loop, `..` through a missing directory, non-directory parent, or
+/// metadata/readlink error) so callers fail closed.
+fn resolve_daemon_facing_path(p: &Path) -> Option<PathBuf> {
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    let abs = std::path::absolute(p).ok()?;
+    let mut resolved = PathBuf::new();
+    let mut pending = Vec::new();
+    push_daemon_path_parts(&mut pending, &abs);
+    let mut missing_depth = 0usize;
+    let mut symlink_hops = 0usize;
+
+    while let Some(part) = pending.pop() {
+        match part {
+            DaemonPathPart::RootDir => {
+                resolved.clear();
+                resolved.push(Path::new("/"));
+                missing_depth = 0;
+            }
+            DaemonPathPart::ParentDir => {
+                if missing_depth > 0 {
+                    return None;
                 }
-                return Some(result);
+                // Let the kernel enforce search permission before popping.
+                std::fs::metadata(resolved.join("..")).ok()?;
+                resolved.pop();
+            }
+            DaemonPathPart::Normal(name) => {
+                if missing_depth > 0 {
+                    resolved.push(name);
+                    missing_depth += 1;
+                    continue;
+                }
+                let candidate = resolved.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_DAEMON_PATH_SYMLINK_DEPTH {
+                            return None;
+                        }
+                        let target = std::fs::read_link(&candidate).ok()?;
+                        push_daemon_path_parts(&mut pending, &target);
+                    }
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        resolved = candidate;
+                    }
+                    Ok(_) => {
+                        if !pending.is_empty() {
+                            return None;
+                        }
+                        resolved = candidate;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        resolved = candidate;
+                        missing_depth = 1;
+                    }
+                    Err(_) => return None,
+                }
             }
         }
     }
+
+    if resolved.as_os_str().is_empty() {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// Return `true` when a daemon-facing path resolves under a private-tmp

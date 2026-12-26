@@ -2157,6 +2157,202 @@ fn control_socket_ancestor_symlink_missing_parent_to_tmp_fails() {
 }
 
 #[test]
+#[cfg(unix)]
+fn dangling_symlink_to_tmp_fails_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let missing_tmp = format!("/tmp/skillfs-dangling-privtmp-{}", std::process::id());
+    assert!(!Path::new(&missing_tmp).exists());
+
+    // Dangling leaf symlink on --ledger-backing-root.
+    let backing_link = parent.path().join("backing-dangling");
+    std::os::unix::fs::symlink(&missing_tmp, &backing_link).expect("create dangling backing link");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--notify-socket",
+            "/run/skillfs-privtmp-test.sock",
+            "--ledger-backing-root",
+            backing_link.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--ledger-backing-root")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for dangling backing root symlink, got: {combined}"
+    );
+
+    // Dangling ancestor symlink with missing trailing components on --control-socket.
+    let cp_link = parent.path().join("cp-dangling");
+    std::os::unix::fs::symlink(&missing_tmp, &cp_link).expect("create dangling control link");
+    let socket = cp_link.join("missing-parent").join("control.sock");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            socket.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--control-socket")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for dangling control socket symlink, got: {combined}"
+    );
+
+    // Relative dangling symlink into /tmp on --activation-events-log.
+    let depth = parent.path().components().count().saturating_sub(1);
+    let mut rel_target = std::path::PathBuf::new();
+    for _ in 0..depth {
+        rel_target.push("..");
+    }
+    rel_target.push(missing_tmp.trim_start_matches('/'));
+    let events_link = parent.path().join("events-dangling");
+    std::os::unix::fs::symlink(&rel_target, &events_link).expect("create relative dangling link");
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--activation-events-log",
+            events_link.to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--activation-events-log")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected PrivateTmp rejection for relative dangling events log symlink, got: {combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn daemon_facing_symlink_loop_fails_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let link_a = parent.path().join("loop-a");
+    let link_b = parent.path().join("loop-b");
+    std::os::unix::fs::symlink(&link_b, &link_a).expect("create loop-a");
+    std::os::unix::fs::symlink(&link_a, &link_b).expect("create loop-b");
+
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            link_a.join("control.sock").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("--control-socket")
+            && combined.contains("/tmp or /var/tmp")
+            && combined.contains("PrivateTmp=true"),
+        "expected fail-closed PrivateTmp rejection for symlink loop, got: {combined}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn dangling_symlink_to_non_tmp_passes_privtmp_gate() {
+    let source = non_tmp_dir();
+    let mount = tempfile::tempdir().expect("mount tempdir");
+    let parent = non_tmp_dir();
+    let missing_non_tmp = parent.path().join("non-tmp-missing-target");
+    assert!(!missing_non_tmp.exists());
+    let link = parent.path().join("non-tmp-dangling");
+    std::os::unix::fs::symlink(&missing_non_tmp, &link).expect("create non-tmp dangling symlink");
+
+    // Supply --trusted-peer-exe so startup actually evaluates the PrivateTmp
+    // gate and proceeds past it to control-socket enablement.
+    let out = Command::new(bin_path())
+        .args([
+            "mount",
+            source.path().to_str().unwrap(),
+            mount.path().to_str().unwrap(),
+            "--security",
+            "--activation-mode",
+            "file",
+            "--control-socket",
+            link.join("control.sock").to_str().unwrap(),
+            "--trusted-peer-exe",
+            &test_exe(),
+        ])
+        .output()
+        .expect("invoke skillfs");
+    assert!(!out.status.success(), "expected non-zero exit");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        !combined.contains("PrivateTmp=true") && !combined.contains("/tmp or /var/tmp"),
+        "non-tmp dangling symlink must pass PrivateTmp gate, got: {combined}"
+    );
+    assert!(
+        combined.contains("control socket enabled"),
+        "expected startup to pass PrivateTmp gate and enable control socket, got: {combined}"
+    );
+}
+
+#[test]
 fn control_plane_cli_socket_with_config_trusted_peer_passes_gate() {
     // Mixed configuration: --control-socket on the CLI, trusted peer from
     // the config file. Both are daemon-visible (non-tmp), so the control
