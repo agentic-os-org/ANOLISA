@@ -369,6 +369,39 @@ class InstallLayoutTests(unittest.TestCase):
         self.assertIn("nothing removed", result.stderr)
         self.assertEqual((foreign / "MY_OWN.md").read_text(), "user owned\n")
 
+    def test_install_preserves_other_collections_receipts(self) -> None:
+        for suffix in (".new", ".tmp"):
+            for refuse in (False, True):
+                with self.subTest(suffix=suffix, refuse=refuse):
+                    base = Path(f"/case{suffix}-{refuse}")
+                    receipt = base / "shared records" / "owner"
+                    other = receipt.with_suffix(suffix)
+                    first = self.assert_install(
+                        base / "first", SKILLS_DIR=base / "first", MANIFEST=other
+                    )
+                    recorded = self.installed(other).read_bytes()
+                    second = base / "second"
+                    if refuse:
+                        self.installed(second / "example").mkdir(parents=True)
+                    result = self.make(SKILLS_DIR=second, MANIFEST=receipt)
+                    if refuse:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("was not installed", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(self.installed(other).is_file())
+                    self.assertEqual(self.installed(other).read_bytes(), recorded)
+                    result = self.make(
+                        "uninstall", SKILLS_DIR=base / "first", MANIFEST=other
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(first.exists())
+                    self.assertTrue(self.installed(second / "example").is_dir())
+                    self.assertEqual(
+                        list(self.installed(receipt.parent).iterdir()),
+                        [] if refuse else [self.installed(receipt)],
+                    )
+
     def test_install_refuses_an_unowned_same_name_directory(self) -> None:
         directory = self.home / ".copilot-shell/skills"
         foreign = self.installed(directory) / "example"
