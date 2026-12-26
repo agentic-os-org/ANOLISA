@@ -474,6 +474,8 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 
 `category` 筛选条件匹配文件头中的 `category` 字段或 `facts/<category>/...` 下的类别目录。例如，存放在 `notes/lesson/` 下的笔记只有在文件头中标明 `category: lesson` 才会匹配 `lesson`。
 
+如果要导出的 Markdown 文件或其父目录的名称含有非 UTF-8 字节，AMA 无法保存原始路径。导出会报错，并在路径中转义这些字节。覆盖导入在创建备份时遇到这种路径，也会在清理记忆仓之前停止。将对应的文件或目录重命名为有效的 UTF-8 名称后重试。
+
 Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历或读取前排除 `tasks/` 子树，因此不可读的任务目录或文件不会阻止所请求的导出。MCP `mem_export` 工具包含任务，并继续报告这些任务的读取或遍历错误。
 
 `mem_import` 会在 `overwrite` 清空已有 Markdown 文件之前检查记忆和任务路径。

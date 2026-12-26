@@ -64,6 +64,87 @@ fn export_reports_invalid_utf8_instead_of_a_partial_archive() {
 }
 
 #[test]
+fn non_utf8_filename_blocks_export_and_overwrite_before_data_loss() {
+    use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_tmp, svc) = setup();
+    svc.write("new.md", "replacement", false).unwrap();
+    let replacement = memory_export(&svc, &ExportFilter::default()).unwrap();
+    svc.remove("new.md", false).unwrap();
+    let notes = svc.mount.root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let names = [b"quarter-\x80.md", b"quarter-\x81.md"];
+    for (index, name) in names.iter().enumerate() {
+        std::fs::write(
+            notes.join(OsStr::from_bytes(*name)),
+            format!("note {index}"),
+        )
+        .unwrap();
+    }
+
+    let error = memory_export(&svc, &ExportFilter::default()).unwrap_err();
+    assert!(matches!(&error, MemoryError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    assert!(error.to_string().contains("UTF-8"), "{error}");
+    let error = memory_import(&svc, &replacement, ImportStrategy::Overwrite, false).unwrap_err();
+    assert!(error.to_string().contains("UTF-8"), "{error}");
+    assert!(!svc.mount.root.join("new.md").exists());
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(
+            std::fs::read_to_string(notes.join(OsStr::from_bytes(*name))).unwrap(),
+            format!("note {index}")
+        );
+    }
+}
+
+#[test]
+fn category_filter_reports_a_selected_non_utf8_directory() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_tmp, svc) = setup();
+    let directory = svc.mount.root.join(OsStr::from_bytes(b"facts/les\x80son"));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("a.md"), "selected by directory name").unwrap();
+
+    let filter = ExportFilter {
+        category: Some("les\u{fffd}son".into()),
+        ..ExportFilter::default()
+    };
+    let error = memory_export(&svc, &filter)
+        .expect_err("a selected unrepresentable path must fail the export");
+    assert!(matches!(&error, MemoryError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    assert!(
+        error.to_string().contains(r"facts/les\x80son/a.md"),
+        "{error}"
+    );
+}
+
+#[test]
+fn filtered_export_only_requires_utf8_paths_for_included_entries() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_tmp, svc) = setup();
+    svc.write("notes/valid-�.md", "---\nsource: manual\n---\nkeep", false)
+        .unwrap();
+    let invalid = svc
+        .mount
+        .root
+        .join(OsStr::from_bytes(b"notes/other-\x80.md"));
+    std::fs::write(invalid, "---\nsource: journal\n---\nexclude").unwrap();
+    let filter = ExportFilter {
+        source: Some("manual".into()),
+        ..ExportFilter::default()
+    };
+    let archive = memory_export(&svc, &filter).unwrap();
+    let archive: serde_json::Value = serde_json::from_str(&archive).unwrap();
+    assert_eq!(archive["total_memories"], 1);
+    assert_eq!(archive["memories"][0]["path"], "notes/valid-�.md");
+}
+
+#[test]
 fn export_reports_unreadable_note_when_not_root() {
     if nix::unistd::geteuid().is_root() {
         eprintln!("SKIP: root bypasses file read permissions");
