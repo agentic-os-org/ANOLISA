@@ -449,6 +449,174 @@ fn compress_schema_stdout_is_byte_exact() {
     );
 }
 
+fn schema_with_numeric_constraint(number: &str) -> String {
+    let description =
+        serde_json::to_string(&"Numeric schema parameter contract details. ".repeat(40)).unwrap();
+    let numeric_text = serde_json::to_string(
+        r#"Literal "1e-400", 18446744073709551617 and 1.234567890123456789 after \\ escaped text"#,
+    )
+    .unwrap();
+    format!(
+        r#"{{"function":{{"name":"numeric_schema","description":{description},"parameters":{{"type":"object","properties":{{"amount":{{"type":"number","minimum":{number}}},"label":{{"type":"string","enum":[{numeric_text}]}}}}}}}}}}"#
+    )
+}
+
+#[test]
+fn compress_schema_inexact_numbers_pass_through_without_state_or_stats() {
+    for number in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
+        let input = schema_with_numeric_constraint(number);
+        for compression_enabled in ["1", "0"] {
+            for no_stash in [false, true] {
+                let fixture = TempDataDir::new().expect("create isolated data directory");
+                let mut command = fixture.command();
+                command
+                    .env("TOKENLESS_COMPRESSION_ENABLED", compression_enabled)
+                    .env("TOKENLESS_STATS_ENABLED", "1")
+                    .env("TOKENLESS_SLS_ENABLED", "0");
+                let args: &[&str] = if no_stash {
+                    &["compress-schema", "--no-stash"]
+                } else {
+                    &["compress-schema"]
+                };
+                let output = spawn_with_stdin(&mut command, args, &input);
+                assert!(
+                    output.status.success(),
+                    "number={number}, compression={compression_enabled}, no_stash={no_stash}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    output.stdout,
+                    input.as_bytes(),
+                    "number={number}, compression={compression_enabled}, no_stash={no_stash}"
+                );
+                assert!(
+                    !fixture.data_dir.join("stash.db").exists(),
+                    "an inexact schema must not open the stash"
+                );
+                assert!(
+                    !fixture.data_dir.join("stats.db").exists(),
+                    "an inexact schema must not record actual or predicted savings"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compress_schema_inexact_batch_only_compacts_formatting_without_stash() {
+    let first = schema_with_numeric_constraint("1.25");
+    let second = schema_with_numeric_constraint("1e-400");
+    let input = format!("[\n    {first},\n    {second}\n]\n");
+    let compact = format!("[{first},{second}]");
+    assert!(estimate_tokens(&compact) < estimate_tokens(&input));
+    for compression_enabled in ["1", "0"] {
+        for no_stash in [false, true] {
+            let fixture = TempDataDir::new().expect("create isolated data directory");
+            let mut command = fixture.command();
+            command
+                .env("TOKENLESS_COMPRESSION_ENABLED", compression_enabled)
+                .env("TOKENLESS_STATS_ENABLED", "1")
+                .env("TOKENLESS_SLS_ENABLED", "0")
+                .args([
+                    "compress-schema",
+                    "--batch",
+                    "--session-id",
+                    "schema-numeric-formatting",
+                ]);
+            if no_stash {
+                command.arg("--no-stash");
+            }
+            let output = spawn_with_stdin(&mut command, &[], &input);
+            assert!(
+                output.status.success(),
+                "compression={compression_enabled}, no_stash={no_stash}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected = if compression_enabled == "1" {
+                &compact
+            } else {
+                &input
+            };
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(!fixture.data_dir.join("stash.db").exists());
+            let stats = fixture.data_dir.join("stats.db");
+            assert!(stats.is_file());
+            let records = StatsRecorder::new(stats)
+                .unwrap()
+                .records_by_session("schema-numeric-formatting", None)
+                .unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].before_text.as_deref(), Some(input.as_str()));
+            assert_eq!(records[0].after_text.as_deref(), Some(compact.as_str()));
+            assert_eq!(records[0].after_tokens, estimate_tokens(&compact));
+            assert_eq!(
+                records[0].mode,
+                if compression_enabled == "1" {
+                    CompressionMode::Active
+                } else {
+                    CompressionMode::DryRun
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn compress_schema_validates_json_and_batch_shape_before_numeric_passthrough() {
+    let input = schema_with_numeric_constraint("1e-400");
+    for (payload, code, message) in [
+        (input.clone(), 1, "Expected a JSON array for --batch mode"),
+        (format!("{input} trailing"), 2, "JSON parse error"),
+    ] {
+        let fixture = TempDataDir::new().expect("create isolated data directory");
+        let output = run_stdin_command(&fixture, "1", &["compress-schema", "--batch"], &payload);
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.data_dir.join("stash.db").exists());
+    }
+}
+
+#[test]
+fn compress_schema_exact_numbers_and_quoted_numeric_text_still_compress() {
+    for number in [
+        "1.25",
+        "1.2500",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let fixture = TempDataDir::new().expect("create isolated data directory");
+        let input = schema_with_numeric_constraint(number);
+        let original: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let output = run_stdin_command(&fixture, "1", &["compress-schema"], &input);
+        assert!(
+            output.status.success(),
+            "number={number}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.len() < input.len(), "number={number}");
+        let compressed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            compressed["function"]["parameters"], original["function"]["parameters"],
+            "number={number}"
+        );
+        let description = compressed["function"]["description"].as_str().unwrap();
+        let hash = extract_hash(description).expect("compressed description has a recovery marker");
+        let stash = fixture.data_dir.join("stash.db");
+        assert!(stash.is_file());
+        let store = SqliteStore::new(stash).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().as_deref(),
+            original["function"]["description"].as_str(),
+            "number={number}"
+        );
+    }
+}
+
 #[test]
 fn compress_schema_batch_mode() {
     let schemas = r#"[{"function":{"name":"a","parameters":{"type":"object","properties":{}}}},{"function":{"name":"b","parameters":{"type":"object","properties":{}}}}]"#;
@@ -467,6 +635,65 @@ fn compress_schema_batch_mode() {
     assert!(output.status.success());
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result.is_array());
+}
+
+#[test]
+fn compress_schema_batch_respects_description_limits_with_and_without_stash() {
+    let fixture = TempDataDir::new().expect("create isolated data directory");
+    let schemas: Vec<_> = [(175, 79), (176, 80), (256, 160), (3000, 1000)]
+        .into_iter()
+        .map(|(func_len, param_len)| {
+            serde_json::json!({
+                "function": {
+                    "name": format!("lookup_{func_len}"),
+                    "description": "A".repeat(func_len),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string", "description": "B".repeat(param_len)}}
+                    }
+                }
+            })
+        })
+        .collect();
+    let input = serde_json::to_string(&schemas).unwrap();
+    let compress = |args: &[&str]| -> Vec<serde_json::Value> {
+        let output = run_stdin_command(&fixture, "1", args, &input);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let stash_db = fixture.data_dir.join("stash.db");
+    let without_stash = compress(&["compress-schema", "--batch", "--no-stash"]);
+    assert!(!stash_db.exists());
+    let with_stash = compress(&["compress-schema", "--batch"]);
+    for output in [&without_stash, &with_stash] {
+        assert_eq!(output.len(), schemas.len());
+        assert_eq!(output[..3], schemas[..3]);
+    }
+
+    let store = SqliteStore::new(stash_db).unwrap();
+    assert_eq!(store.len(), 2);
+    for (path, limit) in [
+        ("/function/description", 256),
+        ("/function/parameters/properties/query/description", 160),
+    ] {
+        let lossy = without_stash[3].pointer(path).unwrap().as_str().unwrap();
+        assert!(lossy.chars().count() <= limit, "{path}");
+        assert!(extract_hash(lossy).is_none(), "{path}");
+
+        let reversible = with_stash[3].pointer(path).unwrap().as_str().unwrap();
+        assert!(reversible.chars().count() <= limit, "{path}");
+        let hash = extract_hash(reversible).expect("expected shell recovery instruction");
+        assert_eq!(
+            store.retrieve(hash).unwrap().as_deref(),
+            schemas[3].pointer(path).and_then(serde_json::Value::as_str),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -3795,6 +4022,78 @@ fn compress_toon_keeps_original_json_when_numbers_would_not_survive() {
     }
 }
 
+/// Regression for GH-13451: `serde_json` can format an out-of-range integer's
+/// f64 approximation with the same decimal value (`10^39` becomes `1e39`).
+/// That spelling match must not allow the integer-to-float coercion through.
+#[test]
+fn compress_toon_rejects_out_of_range_integer_approximations() {
+    let fixture = match TempDataDir::new() {
+        Some(fixture) => fixture,
+        None => return,
+    };
+    for literal in [
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "18446744073709551616",
+        "-9223372036854775809",
+    ] {
+        let input = format!("{{\"n\":{literal},\"pad\":\"{}\"}}\n", "q".repeat(600));
+        let output = run_compress_toon(
+            &fixture,
+            &input,
+            "1",
+            "toon-large-integer-float-roundtrip",
+            &["--min-toon-chars", "0"],
+        );
+        assert!(
+            output.status.success(),
+            "compress-toon failed for {literal}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            input,
+            "out-of-range integer {literal} must pass through byte-for-byte"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("TOON cannot retain this JSON payload exactly")
+                && stderr.contains("skipping encoding"),
+            "expected the fidelity diagnostic for {literal}, got {stderr:?}"
+        );
+    }
+
+    // GH-13451 control: integers inside `u64` must still be encoded and decode
+    // exactly, including values that need more than f64's 53-bit precision.
+    let control_literal = "9007199254740993";
+    let control_input = format!(
+        "{{\"n\":{control_literal},\"pad\":\"{}\"}}\n",
+        "q".repeat(600)
+    );
+    let output = run_compress_toon(
+        &fixture,
+        &control_input,
+        "1",
+        "toon-large-integer-control",
+        &["--min-toon-chars", "0"],
+    );
+    assert!(
+        output.status.success(),
+        "compress-toon control failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let encoded = String::from_utf8(output.stdout).unwrap();
+    assert_ne!(encoded, control_input, "control must exercise TOON");
+    let output = spawn_with_stdin(&mut fixture.command(), &["decompress-toon"], &encoded);
+    assert!(
+        output.status.success(),
+        "decompress-toon control failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decoded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(decoded["n"].as_u64(), Some(9_007_199_254_740_993));
+}
+
 /// Every advisory note on the `compress-toon` path is emitted after the payload
 /// and through a write whose failure is discarded. `eprintln!` panics when the
 /// write fails, so stderr redirected to a full filesystem used to turn a
@@ -4385,6 +4684,56 @@ fn retrieve_from_nonwritable_directory_after_last_writer_closes() {
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(entries(), original_entries);
     assert_eq!(std::fs::read(&stash).unwrap(), original_stash);
+}
+
+#[cfg(unix)]
+#[test]
+fn protocol_retrieve_reads_only_visible_unexpired_entries_from_read_only_stash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = TempDataDir::new().expect("create isolated data directory");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let path = fixture.data_dir.join("stash.db");
+    let payload = "read-only protocol payload";
+    let store = SqliteStore::new(&path).unwrap();
+    let hash = store.stash(payload).unwrap().key;
+    let expired = "bbbbbbbbbbbbbbbbbbbbbbbb";
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO stash(hash, payload, expires_at) VALUES (?, 'expired', 0)",
+            [expired],
+        )
+        .unwrap();
+    drop(store);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let retrieve = |key: &str, visible: &[&str]| {
+        let request = serde_json::json!({
+            "protocol_version": 2,
+            "operation": "retrieve",
+            "attribution": {"agent_id": "integration-agent"},
+            "input": {"hash_or_marker": key, "visible_markers": visible}
+        });
+        spawn_with_stdin(
+            fixture.command().env("TOKENLESS_STATS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        )
+    };
+    let output = retrieve(&hash, &[&hash]);
+    assert!(output.status.success(), "{output:?}");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["result"]["payload"], payload);
+    for (output, message) in [
+        (retrieve(&hash, &[]), "not authorized by a visible marker"),
+        (retrieve(expired, &[expired]), "no stashed payload"),
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
 }
 
 #[test]
@@ -8525,6 +8874,48 @@ fn scope_record(mode: CompressionMode) -> StatsRecord {
 }
 
 #[test]
+fn stats_summary_compare_rejects_partial_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&path).unwrap();
+    let active = scope_record(CompressionMode::Active).with_session_id("active");
+    let older = recorder.record(&active).unwrap();
+    // Identical timestamps exercise the ID tie-breaker for --limit 1.
+    recorder.record(&active).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::DryRun).with_session_id("base"))
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE stats SET applied_operations = '[' WHERE id = ?",
+            [older],
+        )
+        .unwrap();
+
+    let compare = |args: &[&str]| {
+        tokenless_bin()
+            .env("TOKENLESS_DATA_DIR", temp.path())
+            .env_remove("TOKENLESS_STATS_DB")
+            .args(["stats", "summary", "--compare", "base", "active"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let limited = compare(&["--limit", "1", "--json"]);
+    assert!(limited.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(report["tokenless_tokens"], active.after_tokens);
+
+    for args in [&[][..], &["--json"][..]] {
+        let output = compare(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to query tokenless"));
+    }
+}
+
+#[test]
 fn summary_limited_window_does_not_mix_global_retrieval_costs() {
     let temp = tempfile::tempdir().unwrap();
     let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
@@ -8778,4 +9169,204 @@ fn html_code_edges_preserve_syntax_and_recover_the_page() {
         assert!(retrieved.status.success());
         assert_eq!(retrieved.stdout, html.as_bytes());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn rtk_stats_db_is_owner_only_under_permissive_umask_and_hardens_existing() {
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let rtk_dir = temp.path().join("tl-rtk");
+    let native_dir = temp.path().join("tl-native");
+    let preexisting_dir = temp.path().join("tl-preexisting");
+    let logs_dir = temp.path().join("logs");
+    for dir in [&rtk_dir, &native_dir, &preexisting_dir, &logs_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Generate enough matching lines with sensitive-looking tokens so `rtk grep`
+    // compresses the output and persists `before_text` into `stats.db`.
+    let big_log = logs_dir.join("big.txt");
+    let mut content = String::new();
+    for i in 0..800 {
+        content.push_str(&format!("line {i} secret-token-{}\n", i * 7));
+    }
+    std::fs::write(&big_log, content).unwrap();
+
+    let run_with_umask_022 =
+        |data_dir: &std::path::Path, args: &[&str], stdin_data: Option<&str>| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "umask 022 && bin=\"$1\" && shift && exec \"$bin\" \"$@\"",
+                "sh",
+                env!("CARGO_BIN_EXE_tokenless"),
+            ])
+            .args(args)
+            .env("TOKENLESS_DATA_DIR", data_dir)
+            .env("TOKENLESS_STATS_ENABLED", "1")
+            .env("RTK_DB_PATH", temp.path().join("rtk.db"))
+            .env_remove("TOKENLESS_STATS_DB")
+            .env_remove("TOKENLESS_STASH_DB")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+            if let Some(payload) = stdin_data {
+                cmd.stdin(Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(payload.as_bytes())
+                    .unwrap();
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.output().unwrap()
+            }
+        };
+
+    // 1. Fresh `tokenless rtk` run under umask 022 in a 0755 data directory.
+    let big_log_arg = big_log.to_str().unwrap();
+    let rtk_output = run_with_umask_022(&rtk_dir, &["rtk", "grep", "line 10", big_log_arg], None);
+    assert!(
+        rtk_output.status.success(),
+        "tokenless rtk grep failed: {}",
+        String::from_utf8_lossy(&rtk_output.stderr)
+    );
+    let rtk_db = rtk_dir.join("stats.db");
+    assert!(rtk_db.is_file(), "expected rtk path to create stats.db");
+    assert_eq!(
+        std::fs::metadata(&rtk_db).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "rtk stats.db must be owner-only (0600) under umask 022"
+    );
+    assert_eq!(
+        std::fs::metadata(&rtk_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing data directory permissions must be preserved"
+    );
+    let conn = rusqlite::Connection::open(&rtk_db).unwrap();
+    let secret_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM stats \
+             WHERE INSTR(CAST(before_text AS BLOB), CAST('secret-token' AS BLOB)) > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        secret_rows, 1,
+        "expected rtk stats row with raw grep output"
+    );
+    drop(conn);
+
+    // 2. Parity check: native `compress-response` under the same umask & 0755 dir.
+    let array_payload = serde_json::to_string(
+        &(0..40)
+            .map(|i| serde_json::json!({"id": i, "token": format!("secret-token-{i}")}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let native_output = run_with_umask_022(
+        &native_dir,
+        &["compress-response", "--truncate-arrays-at", "5"],
+        Some(&array_payload),
+    );
+    assert!(
+        native_output.status.success(),
+        "tokenless compress-response failed: {}",
+        String::from_utf8_lossy(&native_output.stderr)
+    );
+    let native_db = native_dir.join("stats.db");
+    assert!(native_db.is_file());
+    assert_eq!(
+        std::fs::metadata(&native_db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 3. Pre-existing world-readable (0644) stats.db + WAL/SHM sidecars are
+    //    tightened to 0600 on the next `tokenless rtk` stats write.
+    let pre_db = preexisting_dir.join("stats.db");
+    let seed = StatsRecorder::new(&pre_db).unwrap();
+    seed.record(&scope_record(CompressionMode::Active)).unwrap();
+    let sidecar = |suffix: &str| {
+        let mut os = OsString::from(pre_db.as_os_str());
+        os.push(suffix);
+        std::path::PathBuf::from(os)
+    };
+    let wal_path = sidecar("-wal");
+    let shm_path = sidecar("-shm");
+    for path in [&pre_db, &wal_path, &shm_path] {
+        assert!(path.is_file(), "expected {} to exist", path.display());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let harden_output = run_with_umask_022(
+        &preexisting_dir,
+        &["rtk", "grep", "line 10", big_log_arg],
+        None,
+    );
+    assert!(
+        harden_output.status.success(),
+        "tokenless rtk grep failed on preexisting db: {}",
+        String::from_utf8_lossy(&harden_output.stderr)
+    );
+    for path in [&pre_db, &wal_path, &shm_path] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "expected {} to be hardened to 0600 by rtk path",
+            path.display()
+        );
+    }
+    assert_eq!(
+        seed.count().unwrap(),
+        2,
+        "expected rtk stats write to append a second row to preexisting WAL db"
+    );
+    drop(seed);
+
+    // 4. When an existing sidecar cannot be secured (e.g. symlinked -wal),
+    //    `tokenless rtk` skips the stats write while preserving command output
+    //    and exit code 0, without altering the symlink target.
+    let blocked_dir = temp.path().join("tl-blocked-sidecar");
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target_wal = temp.path().join("external-wal-target");
+    std::fs::write(&target_wal, b"external").unwrap();
+    std::fs::set_permissions(&target_wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let blocked_db = blocked_dir.join("stats.db");
+    let blocked_wal = {
+        let mut os = OsString::from(blocked_db.as_os_str());
+        os.push("-wal");
+        std::path::PathBuf::from(os)
+    };
+    std::os::unix::fs::symlink(&target_wal, &blocked_wal).unwrap();
+
+    let blocked_output =
+        run_with_umask_022(&blocked_dir, &["rtk", "grep", "line 10", big_log_arg], None);
+    assert!(
+        blocked_output.status.success(),
+        "tokenless rtk grep must still succeed when stats sidecar cannot be secured: {}",
+        String::from_utf8_lossy(&blocked_output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&blocked_output.stdout).contains("line 10 secret-token-70"),
+        "expected wrapped rtk command output to remain intact"
+    );
+    assert!(
+        !blocked_db.exists(),
+        "stats write must be skipped when an existing sidecar cannot be secured"
+    );
+    assert_eq!(
+        std::fs::metadata(&target_wal).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "symlinked sidecar target must not be modified"
+    );
 }

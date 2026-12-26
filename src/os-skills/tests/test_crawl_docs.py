@@ -13,6 +13,7 @@ import html.parser
 import importlib.util
 import io
 import json
+import os
 import runpy
 import sys
 import tempfile
@@ -49,6 +50,7 @@ class _FakeResponse:
     ) -> None:
         self.status_code, self.text, self.reason, self.url = status_code, text, reason, url
         self.encoding = "utf-8"
+        self.content = text.encode(self.encoding)
         self._http_error_cls = http_error_cls
 
     def raise_for_status(self) -> None:
@@ -57,6 +59,20 @@ class _FakeResponse:
                 f"{self.status_code} Error: {self.reason} for url: {self.url}",
                 response=self,
             )
+
+
+class _SimpleText(str):
+    """NavigableString stand-in that can replace itself in the DOM."""
+
+    def __new__(cls, value: str, parent: _SimpleTag):
+        node = super().__new__(cls, value)
+        node.parent = parent
+        return node
+
+    def replace_with(self, value: str) -> None:
+        siblings = self.parent.children
+        index = next(i for i, sibling in enumerate(siblings) if sibling is self)
+        siblings[index] = _SimpleText(value, self.parent)
 
 
 class _SimpleTag:
@@ -71,6 +87,21 @@ class _SimpleTag:
 
     def __setitem__(self, key: str, value: str) -> None:
         self.attrs[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self.attrs[key]
+
+    def __copy__(self) -> _SimpleTag:
+        clone = _SimpleTag(self.name, dict(self.attrs), self.parent)
+        clone.children = list(self.children)
+        return clone
+
+    def append(self, child: _SimpleTag) -> None:
+        child.parent = self
+        self.children.append(child)
+
+    def new_tag(self, name: str) -> _SimpleTag:
+        return _SimpleTag(name, {})
 
     def _matches(self, name=None, attrs=None, class_=None) -> bool:
         if name is not None:
@@ -98,15 +129,39 @@ class _SimpleTag:
         text = "".join(c if isinstance(c, str) else c.get_text(False) for c in self.children)
         return text.strip() if strip else text
 
-    def insert_before(self, text: str) -> None:
+    def insert_before(self, node: _SimpleTag | str) -> None:
         assert self.parent is not None
         siblings = self.parent.children
-        siblings.insert(siblings.index(self), html.escape(text))
+        if isinstance(node, _SimpleTag):
+            node.parent = self.parent
+            siblings.insert(siblings.index(self), node)
+        else:
+            siblings.insert(siblings.index(self), html.escape(node))
+
+    def replace_with(self, text: str) -> None:
+        self.insert_before(text)
+        self.decompose()
+
+    def extend(self, children: list[_SimpleTag | str]) -> None:
+        for child in children:
+            if isinstance(child, _SimpleTag):
+                if child.parent is not None:
+                    child.parent.children.remove(child)
+                child.parent = self
+            self.children.append(child)
 
     def decompose(self) -> None:
         if self.parent is not None and self in self.parent.children:
             self.parent.children.remove(self)
         self.children.clear()
+
+    @property
+    def next_sibling(self) -> _SimpleTag | str | None:
+        if self.parent is None:
+            return None
+        siblings = self.parent.children
+        index = siblings.index(self) + 1
+        return siblings[index] if index < len(siblings) else None
 
     def __str__(self) -> str:
         inner = "".join(str(c) for c in self.children)
@@ -137,7 +192,8 @@ class _SimpleSoupParser(html.parser.HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
-        self._stack[-1].children.append(data)
+        parent = self._stack[-1]
+        parent.children.append(_SimpleText(data, parent))
 
 
 def _simple_soup(markup: str, _parser: str = "html.parser") -> _SimpleTag:
@@ -205,6 +261,356 @@ CACHED_VALID_MD = (
 
 
 class CrawlDocsDestinationTests(unittest.TestCase):
+
+    def test_backslashes_in_link_and_image_destinations(self):
+        crawler = _load_crawl_docs()
+        page = (
+            '<div class="markdown-body">'
+            '<a href="part\\">Read</a>'
+            '<img src="/map(1)\\).png?from=%5C" alt="Map"></div>'
+        )
+        with mock.patch.object(crawler, "_convert_guide", return_value="ok") as convert:
+            crawler.extract_markdown(page, "/docs/index.html")
+        body = _simple_soup(convert.call_args.args[0])
+        self.assertEqual(body.find("a").get("href"), crawler.BASE_URL + "/docs/part%5C")
+        self.assertEqual(
+            body.find("img").get("src"), f"<{crawler.BASE_URL}/map(1)%5C).png?from=%5C>"
+        )
+
+    def test_literal_prose_backticks_do_not_start_code_spans(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for fragment, expected, code in (
+            (
+                "<p>Press ` to quote, then run <code>ls</code>.</p>",
+                "Press ` to quote, then run ls.",
+                ["ls"],
+            ),
+            ("<p>Type `foo` literally.</p>", "Type `foo` literally.", []),
+            *(
+                (
+                    f"<p>Use {slashes}` and <code>ls</code>.</p>",
+                    f"Use {slashes}` and ls.",
+                    ["ls"],
+                )
+                for slashes in ("\\", "\\\\", "\\\\\\")
+            ),
+            (
+                "<p>Type `foo` with `&lt;ID&gt;` as &lt;instance-id&gt;.</p>",
+                "Type `foo` with <ID> as <instance-id>.",
+                ["<ID>"],
+            ),
+            ("<h2>Use ` and <code>ls</code></h2>", "Use ` and ls", ["ls"]),
+            (
+                "<p>Literal ``pair`` and <code>cmd</code>.</p>",
+                "Literal ``pair`` and cmd.",
+                ["cmd"],
+            ),
+            (
+                "<p>Use &#96; and <code>date</code>.</p>",
+                "Use ` and date.",
+                ["date"],
+            ),
+        ):
+            with self.subTest(fragment=fragment):
+                html = f'<div class="markdown-body">{fragment}</div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                rendered = _simple_soup(MarkdownIt().render(content))
+                self.assertEqual(rendered.get_text().strip(), expected)
+                self.assertEqual([tag.get_text() for tag in rendered.find_all("code")], code)
+
+        html = (
+            '<div class="markdown-body"><table><tr><th>Key</th></tr>'
+            '<tr><td>Press ` and run <code>ls</code></td></tr></table></div>'
+        )
+        content = crawler.extract_markdown(html, "/guide")["content"]
+        table = _simple_soup(MarkdownIt("commonmark").enable("table").render(content))
+        cell = table.find("td")
+        self.assertEqual(cell.get_text(), "Press ` and run ls")
+        self.assertEqual(cell.find("code").get_text(), "ls")
+
+    def test_inline_image_descriptions_remain_literal(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for label in ("a`b`c", "*note* and _x_", "Use ` then **bold**"):
+            image = f'<img src="/a.png" alt="{label}">'
+            for fragment, target in (
+                (f"<h2>{image}</h2>", "h2"),
+                (f"<table><tr><th>Icon</th></tr><tr><td>{image}</td></tr></table>", "td"),
+                (f'<h3><a href="/manual">{image}</a> <code>ls</code></h3>', "h3"),
+                (f"<p>See {image} <code>ls</code></p>", "p"),
+                (f"<figure>{image}</figure>", "p"),
+                (f"<div>{image}</div>", "p"),
+                (f"<blockquote>{image}</blockquote>", "blockquote"),
+            ):
+                with self.subTest(label=label, target=target):
+                    html = f'<div class="markdown-body">{fragment}</div>'
+                    content = crawler.extract_markdown(html, "/guide")["content"]
+                    rendered = _simple_soup(MarkdownIt("commonmark").enable("table").render(content))
+                    section = rendered.find(target)
+                    img = section.find("img")
+                    if img is None:
+                        self.assertEqual(section.get_text(), label)
+                    else:
+                        self.assertEqual(img.get("alt"), label)
+                        self.assertEqual(img.get("src"), crawler.BASE_URL + "/a.png")
+                    if target == "h3":
+                        self.assertEqual(section.find("a").get("href"), crawler.BASE_URL + "/manual")
+                    expected_code = ["ls"] if "<code>" in fragment else []
+                    self.assertEqual([node.get_text() for node in section.find_all("code")], expected_code)
+                    self.assertFalse(section.find_all(["em", "strong"]))
+
+    def test_link_keeps_literal_entity_in_query(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body">'
+            '<a href="/api?x=1&amp;copy;y=2&amp;v=3">doc</a></div>'
+        )
+        self.assertEqual(
+            crawler.extract_markdown(page, "/guide")["content"],
+            "[doc](https://help.aliyun.com/api?x=1&amp;copy;y=2&v=3)",
+        )
+
+    def test_image_keeps_literal_numeric_reference_in_path(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body">'
+            '<img alt="map" src="/v(2)/map&amp;#65;.svg"></div>'
+        )
+        self.assertEqual(
+            crawler.extract_markdown(page, "/guide")["content"],
+            "![map](<https://help.aliyun.com/v(2)/map&amp;#65;.svg>)",
+        )
+
+    def test_disclosure_labels_do_not_run_into_commands(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        page = (
+            '<div class="markdown-body">Choose a system'
+            '<details><summary>For Debian</summary>apt install foo</details>'
+            '<details open><summary>For <strong>Fedora</strong></summary>'
+            'dnf install foo</details>Done</div>'
+        )
+        content = crawler.extract_markdown(page, "/guide")["content"]
+        self.assertEqual(
+            content.split("\n\n"),
+            ["Choose a system", "For Debian", "apt install foo",
+             "For **Fedora**", "dnf install foo", "Done"],
+        )
+
+    def test_literal_brackets_in_link_text_and_image_alt(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for label in (
+            "Ctrl+]",
+            "Press [ to go back",
+            r"Literal \]",
+            "[[keys]]",
+            "see [foo ](/x/[a) docs",
+            "[foo ](/x/[a)",
+            r"show \`cmd\`",
+        ):
+            with self.subTest(label=label):
+                html = (
+                    '<div class="markdown-body">'
+                    f'<a href="/jump"><strong>{label}</strong> <code>]</code></a>'
+                    f'<a href="/manual"><img src="/keys.png" alt="{label}"></a>'
+                    "</div>"
+                )
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                body = _simple_soup(MarkdownIt().render(content))
+                links = body.find_all("a")
+                self.assertEqual(
+                    [a.get("href") for a in links],
+                    [crawler.BASE_URL + "/jump", crawler.BASE_URL + "/manual"],
+                )
+                self.assertEqual(links[0].find("strong").get_text(), label)
+                self.assertEqual(links[0].find("code").get_text(), "]")
+                image = links[1].find("img")
+                self.assertEqual(image.get("src"), crawler.BASE_URL + "/keys.png")
+                self.assertEqual(image.get("alt"), label)
+
+    def test_link_code_spans_and_literal_image_alt(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for ticks, code in (("`", r"log [1] cmd\path"), ("``", r"a_b ` Ctrl+] \x")):
+            with self.subTest(code=code):
+                label = f"key ] then {ticks}{code}{ticks}"
+                fragment = (
+                    f'<a href="/jump">{label}</a>'
+                    f'<img src="/keys.png" alt="{label}">'
+                )
+                body = _simple_soup(
+                    MarkdownIt().render(crawler._convert_guide(fragment))
+                )
+                link = body.find("a")
+                self.assertEqual(link.get("href"), "/jump")
+                self.assertEqual(link.find("code").get_text(), code)
+                self.assertEqual(body.find("img").get("alt"), label)
+
+    def test_heading_image_keeps_the_only_link_to_a_manual(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for heading, alt in (("h2", ""), ("h3", "Details")):
+            with self.subTest(heading=heading):
+                html = (
+                    f'<div class="markdown-body"><{heading}>Next '
+                    f'<a href="/manual"><img src="/guide.png" alt="{alt}"></a>'
+                    f'</{heading}></div>'
+                )
+                if alt:
+                    html = html.replace("</div>", "<pre>example</pre></div>")
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                section = _simple_soup(MarkdownIt().render(content)).find(heading)
+                link = section.find("a")
+                self.assertIsNotNone(link)
+                self.assertEqual(link.get("href"), crawler.BASE_URL + "/manual")
+                self.assertEqual(link.find("img").get("src"), crawler.BASE_URL + "/guide.png")
+                self.assertEqual(link.find("img").get("alt"), alt)
+
+    def test_checklist_dom_without_optional_packages(self) -> None:
+        crawler = _load_crawl_docs()
+        body = _simple_soup(
+            '<ul><li><p><input type="checkbox" checked>Install</p></li>'
+            '<li><label><input type="CHECKBOX">Restart</label></li>'
+            '<li>Extra <input type="checkbox"></li>'
+            '<li><input type="checkbox">A <input type="checkbox" checked>B</li></ul>'
+        )
+        crawler._mark_task_items(body)
+        items = body.find_all("li")
+        self.assertEqual(items[0].get_text(), "[x] Install")
+        self.assertEqual(items[1].get_text(), "[ ] Restart")
+        self.assertEqual(len(items[2].find_all("input")), 1)
+        self.assertEqual(len(items[3].find_all("input")), 2)
+
+    def test_nested_checklist_keeps_each_items_own_control(self) -> None:
+        crawler = _load_crawl_docs()
+        body = _simple_soup(
+            '<ul><li><input type="checkbox" checked> Parent'
+            '<ul><li><p><input type="checkbox"> Child</p></li></ul></li></ul>'
+        )
+        crawler._mark_task_items(body)
+        parent, child = body.find_all("li")
+        self.assertEqual(parent.children[0], "[x] ")
+        self.assertEqual(child.find("p").get_text(), "[ ] Child")
+        self.assertEqual(body.find_all("input"), [])
+
+    def test_checklist_only_joins_leading_breaks_in_the_label(self) -> None:
+        crawler = _load_crawl_docs()
+        body = _simple_soup(
+            '<ul><li><p><input type="checkbox" checked> <br>  Run<br>then wait</p></li>'
+            '<li><p><input type="checkbox"></p><p>Separate paragraph</p></li></ul>'
+        )
+        crawler._mark_task_items(body)
+        joined, separate = body.find_all("li")
+        self.assertEqual(joined.find("p").get_text(), "[x] Runthen wait")
+        self.assertEqual(len(joined.find_all("br")), 1)
+        self.assertIsNotNone(separate.find("input"))
+        self.assertEqual(separate.get_text(), "Separate paragraph")
+
+    def test_table_images_keep_their_sources_and_links(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+
+        table = (
+            '<table><tr><th><img src="status.png" alt="Status"></th></tr>'
+            '<tr><td><p><a href="manual"><span>'
+            '<img src="/fig 1.png" alt="" title="CLI | options">'
+            "</span></a></p></td></tr></table>"
+        )
+        for example in ("", "<pre>example</pre>"):
+            with self.subTest(example=example):
+                html = f'<div class="markdown-body">{table}{example}</div>'
+                content = crawler.extract_markdown(html, "/docs/index")["content"]
+                self.assertIn(
+                    "![Status](https://help.aliyun.com/docs/status.png)", content
+                )
+                self.assertIn(
+                    r'[![](https://help.aliyun.com/fig%201.png "CLI \| options")]'
+                    "(https://help.aliyun.com/docs/manual)",
+                    content,
+                )
+
+    def test_parentheses_in_link_and_image_targets(self) -> None:
+        crawler = _load_crawl_docs()
+        html = (
+            '<div class="markdown-body">'
+            '<a href="part).html?q=a%20b#notes">Read</a>'
+            '<img src="/fig( 1.png" alt="Figure"></div>'
+        )
+        with mock.patch.object(
+            crawler.markdownify, "markdownify", return_value="ok"
+        ) as md:
+            crawler.extract_markdown(html, "/docs/index.html")
+        body = _simple_soup(md.call_args.args[0])
+        self.assertEqual(
+            body.find("a").get("href"),
+            f"<{crawler.BASE_URL}/docs/part).html?q=a%20b#notes>",
+        )
+        self.assertEqual(
+            body.find("img").get("src"), f"<{crawler.BASE_URL}/fig(%201.png>"
+        )
+
+    def test_rendered_targets_keep_unpaired_parentheses(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        html = (
+            '<div class="markdown-body">'
+            '<a href="?q=)#notes" title="More">Read</a>'
+            '<img src="fig(1.png" alt="Figure"></div>'
+        )
+        content = crawler.extract_markdown(html, "/docs/index.html")["content"]
+        body = _simple_soup(MarkdownIt().render(content))
+        self.assertEqual(
+            body.find("a").get("href"), crawler.BASE_URL + "/docs/index.html?q=)#notes"
+        )
+        self.assertEqual(body.find("a").get("title"), "More")
+        self.assertEqual(
+            body.find("img").get("src"), crawler.BASE_URL + "/docs/fig(1.png"
+        )
+
     def test_spaces_in_link_and_image_targets(self) -> None:
         crawler = _load_crawl_docs()
         html = (
@@ -294,6 +700,48 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             with self.subTest(case=label), contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq"))
 
+    def test_guide_language_uses_the_first_valid_class_on_code_then_pre(self) -> None:
+        pre = mock.Mock()
+        pre.find_parent.return_value = None
+        pre.get.return_value = ["pre", "codeblock", "language-bash"]
+        code = pre.find.return_value
+        code.get.return_value = ["language-", "language-bad`", "language-c++"]
+        self.assertEqual(self.crawl_docs._fence_language(pre), "c++")
+        code.get.return_value = ["highlight"]
+        self.assertEqual(self.crawl_docs._fence_language(pre), "bash")
+        pre.find.return_value = None
+        self.assertEqual(self.crawl_docs._fence_language(pre), "bash")
+        pre.get.return_value = ["language-foo\nbar", "language-html>"]
+        self.assertEqual(self.crawl_docs._fence_language(pre), "")
+
+    def test_cached_examples_keep_their_own_fence_languages(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        html = (
+            '<div class="markdown-body">'
+            '<pre class="pre codeblock language-bash"><code>ws-ckpt --version</code></pre>'
+            '<pre class="language-text"><code class="language-json">{}</code></pre>'
+            '<pre class="language-md"><code>```\n  snippet\n```</code></pre>'
+            '<pre>plain</pre></div>'
+        )
+        content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+        self.assertEqual(
+            content.strip(),
+            "```bash\nws-ckpt --version\n```\n\n```json\n{}\n```\n\n"
+            "````md\n```\n  snippet\n```\n````\n\n```\nplain\n```",
+        )
+
+    def test_table_pre_language_is_not_part_of_the_inline_example(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        html = (
+            '<div class="markdown-body"><table><tr><td>'
+            '<pre class="language-bash"><code>pwd</code></pre>'
+            '</td></tr></table></div>'
+        )
+        content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+        self.assertIn("| ``` pwd ``` |", content)
+
     def test_embedded_fences_stay_inside_their_example(self) -> None:
         if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
             self.skipTest("requires markdownify")
@@ -309,6 +757,63 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
                 self.assertIn(f"{outer}md\n{body}\n{outer}\n", content)
                 self.assertTrue(content.rstrip().endswith("```\nplain\n```"))
+
+    def test_embedded_fence_preserves_blank_lines_at_code_boundaries(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        example = "before\n```\ninside\n```\nafter"
+        for prefix, suffix in (("\n", "\n"), ("", "\n\n"), ("\n\n", "\n\n\n"), ("", "")):
+            with self.subTest(prefix=prefix, suffix=suffix):
+                body = prefix + example + suffix
+                html = f'<div class="markdown-body"><pre><code class="language-md">{body}</code></pre></div>'
+                content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+                blocks = [token for token in MarkdownIt().parse(content) if token.type == "fence"]
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(blocks[0].info, "md")
+                self.assertEqual(blocks[0].content, body if suffix else body + "\n")
+
+    def test_extract_markdown_keeps_authored_h1_title(self) -> None:
+        for heading, expected in (
+            ("Release - Linux notes", "Release - Linux notes"),
+            ("Use <code>npm</code> now", "Use npm now"),
+            ("", "Guide"),
+        ):
+            h1 = f"<h1>{heading}</h1>" if heading else ""
+            html_doc = (
+                "<html><head><title>Guide - Alibaba Cloud Linux</title></head>"
+                f'<body>{h1}<div class="markdown-body"><p>Body</p></div></body></html>'
+            )
+            with self.subTest(heading=heading), contextlib.redirect_stdout(io.StringIO()):
+                data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+            self.assertEqual(data["title"], expected)
+
+    def test_warning_labels_before_letters_close_before_the_message(self) -> None:
+        crawler = self.crawl_docs
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        for markup, expected in (
+            (
+                "<blockquote><b>重要：</b>Gateway setup</blockquote>",
+                "> **重要：** Gateway setup",
+            ),
+            ("<p><strong>Note:</strong>Restart.</p>", "**Note:** Restart."),
+            (
+                "<p><b>重要：</b>云盘<b>只能扩容</b>。</p>",
+                "**重要：** 云盘**只能扩容**。",
+            ),
+            ("<p><b>Note:</b> Ready.</p>", "**Note:** Ready."),
+            ("<p><b>Note:</b>(optional)</p>", "**Note:**(optional)"),
+            ("<h2><b>步骤：</b>配置</h2>", "## 步骤：配置"),
+            ("<pre><b>Label:</b>value</pre>", "```\nLabel:value\n```"),
+        ):
+            with self.subTest(markup=markup):
+                html = f'<div class="markdown-body">{markup}</div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                self.assertEqual(content, expected)
 
     def test_extract_markdown_supports_fallback_container(self) -> None:
         html_doc = '<html><head><title>Guide</title></head><body><div class="doc-content"><p>Fallback body.</p></div></body></html>'
@@ -408,6 +913,32 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual((summary["success_count"], summary["failed_count"]), (0, 2))
             self.assertEqual([r["status"] for r in summary["results"]], ["failed", "failed"])
 
+    def test_separator_only_article_does_not_replace_cached_instructions(self) -> None:
+        html = '<h1>FAQ</h1><div class="markdown-body"><hr><br><p> </p></div>'
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp)
+            cached = ref_dir / "faq.md"
+            cached.write_bytes(CACHED_VALID_MD.encode("utf-8"))
+            # Real markdownify emits a thematic break for this empty wrapper.
+            with mock.patch.object(self.crawl_docs, "_convert_guide", return_value="\n---\n"):
+                summary = self._crawl(
+                    ref_dir,
+                    [("faq", "/zh/alinux/faq")],
+                    {"https://help.aliyun.com/zh/alinux/faq": self._response(200, html, "OK")},
+                )
+            self.assertEqual(cached.read_bytes(), CACHED_VALID_MD.encode("utf-8"))
+            self.assertEqual((summary["success_count"], summary["failed_count"]), (0, 1))
+            self.assertEqual(summary["results"][0]["status"], "failed")
+
+    def test_image_only_article_stays_eligible_for_conversion(self) -> None:
+        html = '<h1>Diagram</h1><div class="markdown-body"><img src="/guide.svg"></div>'
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", return_value="![](https://help.aliyun.com/guide.svg)"
+        ) as convert:
+            data = self.crawl_docs.extract_markdown(html, "/guide")
+        convert.assert_called_once()
+        self.assertEqual(data["content"], "![](https://help.aliyun.com/guide.svg)")
+
     def test_crawl_all_docs_partial_failure_saves_valid_and_preserves_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ref_dir = Path(tmp)
@@ -456,6 +987,71 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 self.assertEqual((report["failed_count"], report["success_count"]), (1, 1))
                 self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
                 self.assertIn(failure.__name__, report["results"][0]["error"])
+
+    def test_invalid_utf8_keeps_cached_page_and_continues(self) -> None:
+        # Requests' text property cannot distinguish these two response bodies.
+        html = VALID_DOC_HTML.replace("Agentic OS", "Agentic OS \ufffd")
+        bad = self._response(200, html, "OK")
+        bad.content = bad.content.replace(b"\xef\xbf\xbd", b"\xff")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cached = root / "faq.md"
+            cached.write_bytes(CACHED_VALID_MD.encode("utf-8"))
+            code, error = self._run_main(
+                root,
+                [("faq", "/faq"), ("next", "/next")],
+                {
+                    "https://help.aliyun.com/faq": bad,
+                    "https://help.aliyun.com/next": self._response(200, html, "OK"),
+                },
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("1/2", error)
+            self.assertEqual(cached.read_bytes(), CACHED_VALID_MD.encode("utf-8"))
+            self.assertIn(
+                "Agentic OS \ufffd", (root / "next.md").read_text(encoding="utf-8")
+            )
+            report = json.loads(
+                (root / "crawl_summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                [r["status"] for r in report["results"]], ["failed", "success"]
+            )
+
+    def test_partial_response_preserves_cache_and_continues(self) -> None:
+        # HTML parsers close the open tags, so a cut-off page still has content.
+        partial = VALID_DOC_HTML[:VALID_DOC_HTML.index("ANOLISA is an")]
+        for code, body, reason, saved in (
+            (200, VALID_DOC_HTML, "OK", True),
+            (206, partial, "Partial Content", False),
+            (404, ERROR_404_HTML, "Not Found", False),
+        ):
+            with self.subTest(status_code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cached = root / "faq.md"
+                cached.write_text(CACHED_VALID_MD, encoding="utf-8")
+                exit_code, error = self._run_main(
+                    root,
+                    [("faq", "/faq"), ("next", "/next")],
+                    {
+                        "https://help.aliyun.com/faq": self._response(code, body, reason),
+                        "https://help.aliyun.com/next": self._response(200, VALID_DOC_HTML, "OK"),
+                    },
+                )
+                page = cached.read_text(encoding="utf-8")
+                if saved:
+                    self.assertIn("ANOLISA is an Agentic OS.", page)
+                else:
+                    self.assertEqual(page, CACHED_VALID_MD)
+                    self.assertIn("1/2", error)
+                self.assertEqual(exit_code, 0 if saved else 1)
+                self.assertIn("Agentic OS", (root / "next.md").read_text(encoding="utf-8"))
+                report = json.loads((root / "crawl_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["failed_count"], 0 if saved else 1)
+                self.assertEqual(
+                    [r["status"] for r in report["results"]],
+                    ["success" if saved else "failed", "success"],
+                )
 
     def test_page_write_failure_preserves_target_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -514,6 +1110,27 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 last = Path(tmp) / f"{pages[-1][0]}.md"
                 self.assertIn("Agentic OS ✓", last.read_text(encoding="utf-8"))
 
+    def test_summary_write_failure_returns_nonzero_without_claiming_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crawl_summary.json").mkdir()
+            replies = {"https://help.aliyun.com/zh/alinux/faq": self._response(200, VALID_DOC_HTML, "OK")}
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(self.crawl_docs, "DOC_URLS", [("faq", "/zh/alinux/faq")]),
+                mock.patch.object(self.crawl_docs.requests, "get", side_effect=lambda url, **_kw: replies[url]),
+                mock.patch.object(self.crawl_docs.time, "sleep"),
+                mock.patch.object(sys, "argv", ["crawl_docs.py", "--output-dir", str(root)]),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = self.crawl_docs.main()
+            self.assertEqual(rc, 1, "main() must exit 1 when crawl_summary.json cannot be saved")
+            self.assertIn("Cannot save crawl_summary.json:", stderr.getvalue())
+            self.assertNotIn("摘要已保存", stdout.getvalue())
+            self.assertIn("Agentic OS", (root / "faq.md").read_text(encoding="utf-8"))
+            self.assertTrue((root / "crawl_summary.json").is_dir() and not list(root.glob("*.tmp")))
+
     def test_main_returns_nonzero_on_failure_and_zero_on_full_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ref_dir = Path(tmp)
@@ -524,6 +1141,7 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             )
             self.assertEqual(rc_fail, 1)
             self.assertTrue(err_fail.strip())
+            self.assertIn("  - faq: 获取页面失败", err_fail)
 
             rc_partial, err_partial = self._run_main(
                 ref_dir,
@@ -535,6 +1153,8 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             )
             self.assertEqual(rc_partial, 1)
             self.assertIn("1/2", err_partial)
+            self.assertIn("  - bad: 获取页面失败", err_partial)
+            self.assertNotIn("  - good:", err_partial)
 
             rc_ok, err_ok = self._run_main(
                 ref_dir,
@@ -543,6 +1163,25 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             )
             self.assertEqual(rc_ok, 0)
             self.assertEqual(err_ok, "")
+
+    def test_main_rejects_blank_whitespace_and_nul_output_dir_without_crawling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir, home = Path(td).resolve() / "cwd", Path(td).resolve() / "home"
+            workdir.mkdir(); home.mkdir()
+            for bad_value in ("", "   ", "\t\n", "bad\x00dir"):
+                stderr, old_cwd = io.StringIO(), os.getcwd()
+                with self.subTest(output_dir=repr(bad_value)):
+                    with mock.patch.object(Path, "home", return_value=home), mock.patch.object(self.crawl_docs.requests, "get") as get_mock, mock.patch.object(sys, "argv", ["crawl_docs.py", "--output-dir", bad_value]), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                        try:
+                            os.chdir(workdir)
+                            rc = self.crawl_docs.main()
+                        finally:
+                            os.chdir(old_cwd)
+                    self.assertEqual(rc, 1, f"expected exit code 1 for invalid --output-dir={bad_value!r}")
+                    self.assertIn("--output-dir", stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
+                    get_mock.assert_not_called()
+                    self.assertEqual(list(workdir.iterdir()), [], "invalid --output-dir must not create entries in cwd")
 
 
 if __name__ == "__main__":

@@ -18,8 +18,8 @@ pub enum OutcomeError {
     /// The state path violates the shared filesystem policy.
     #[error(transparent)]
     Path(#[from] path_policy::PathPolicyError),
-    /// The private state directory could not be created.
-    #[error("cannot create RTK outcome directory: {0}")]
+    /// The private state directory or its database files could not be prepared.
+    #[error("cannot prepare RTK outcome storage: {0}")]
     Directory(#[from] std::io::Error),
     /// The receipt database could not complete the operation.
     #[error("cannot access RTK outcomes: {0}")]
@@ -38,7 +38,7 @@ impl OutcomeStore {
     /// Opens the receipt store, optionally creating its private directory and schema.
     ///
     /// # Errors
-    /// Returns path-policy, directory-creation, or SQLite errors.
+    /// Returns path-policy, filesystem, or SQLite errors.
     pub fn open(data_dir: &Path, create: bool) -> Result<Self, OutcomeError> {
         let data_dir = path_policy::validate_data_dir(data_dir)?;
         let path =
@@ -46,8 +46,11 @@ impl OutcomeStore {
         if create {
             path_policy::ensure_state_dir(&data_dir)?;
         }
+        path_policy::prepare_private_database_file(&path, create)?;
+        // Unix pre-creates the file at 0600. Never let SQLite recreate it
+        // with the process umask if it disappears before the open.
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | if create {
+            | if create && !cfg!(unix) {
                 OpenFlags::SQLITE_OPEN_CREATE
             } else {
                 OpenFlags::empty()

@@ -1,3 +1,5 @@
+import { truncateText } from "./truncate-text.js";
+
 export type RuntimeLlmCompleteFn = (params: {
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   systemPrompt?: string;
@@ -82,6 +84,7 @@ function stripThinkingTags(text: string): string {
 export function fallbackSummary(text: string): string {
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? text;
   const clean = firstLine.replace(/^(user|assistant|tool):\s*/i, "").trim();
-  if (clean.length <= 80) return clean;
-  return clean.slice(0, 80) + "...";
+  // The fallback allows up to 80 code points and keeps graphemes whole.
+  const summary = truncateText(clean, 80);
+  return summary === clean ? summary : summary + "...";
 }

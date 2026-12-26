@@ -167,7 +167,7 @@ pub fn log(root: &Path, limit: usize, path: Option<&str>) -> Result<Vec<LogEntry
     walk.set_sorting(git2::Sort::TIME)
         .map_err(|e| MemoryError::Other(format!("git sort: {e}")))?;
 
-    let path_filter: Option<std::path::PathBuf> = path.map(std::path::PathBuf::from);
+    let path_filter = path.filter(|p| !p.is_empty()).map(Path::new);
     let mut out = Vec::new();
     for oid in walk.flatten() {
         let commit = match repo.find_commit(oid) {
@@ -175,7 +175,7 @@ pub fn log(root: &Path, limit: usize, path: Option<&str>) -> Result<Vec<LogEntry
             Err(_) => continue,
         };
 
-        if let Some(p) = &path_filter {
+        if let Some(p) = path_filter {
             // Skip commits that don't touch the path.
             let touched = commit_touches_path(&repo, &commit, p);
             if !touched {

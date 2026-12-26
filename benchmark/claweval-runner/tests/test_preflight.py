@@ -200,3 +200,36 @@ class TestFindMissingFixtures:
         (td / "task.yaml").write_text("{ not: valid: yaml: ]]]")
         # Should not raise; malformed task simply contributes nothing.
         assert preflight.find_missing_fixtures([str(td)]) == {}
+
+    def test_directory_fixture_is_reported_missing(self, tmp_path):
+        td = tmp_path / "tasks" / "M007"
+        tyaml = _write_task(td, {"task_id": "M007",
+                                 "sandbox_files": ["fixtures/not_a_file"]})
+        (td / "fixtures" / "not_a_file").mkdir(parents=True)
+        assert preflight.find_missing_fixtures([str(td)]) == {
+            tyaml: ["fixtures/not_a_file"]
+        }
+
+    def test_nul_byte_fixture_is_reported_missing_without_crashing(self, tmp_path):
+        td = tmp_path / "tasks" / "M008"
+        bad_path = "fixtures/bad\x00name.bin"
+        tyaml = _write_task(td, {"task_id": "M008", "sandbox_files": [bad_path]})
+        assert preflight.find_missing_fixtures([str(td)]) == {tyaml: [bad_path]}
+
+    def test_fixture_with_surrounding_spaces_resolves_exact_name(self, tmp_path):
+        td = tmp_path / "tasks" / "M009"
+        _write_task(td, {"task_id": "M009",
+                         "sandbox_files": [" fixtures/space.png "]})
+        (td / " fixtures").mkdir(parents=True)
+        (td / " fixtures" / "space.png ").write_bytes(b"x")
+        assert preflight.find_missing_fixtures([str(td)]) == {}
+
+    def test_whitespace_padded_entry_does_not_resolve_trimmed_neighbor(self, tmp_path):
+        td = tmp_path / "tasks" / "M010"
+        tyaml = _write_task(td, {"task_id": "M010",
+                                 "sandbox_files": ["  fixtures/space.png  "]})
+        (td / "fixtures").mkdir(parents=True)
+        (td / "fixtures" / "space.png").write_bytes(b"x")
+        assert preflight.find_missing_fixtures([str(td)]) == {
+            tyaml: ["  fixtures/space.png  "]
+        }

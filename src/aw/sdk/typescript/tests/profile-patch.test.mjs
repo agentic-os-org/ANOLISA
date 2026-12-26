@@ -24,6 +24,13 @@ import {
 
 const execute = promisify(execFile);
 
+async function recordCalls(t, root, entry, document) {
+  const service = await policyFixture(t, root);
+  const source = await installProfile(t, document, { resolveFrom: entry });
+  await source.activate({ endpoint: service.endpoint, target: "fixture" });
+  return { service, source };
+}
+
 test("binds the installed release to exactly one target digest", async (t) => {
   const functions = { "1.30.0": () => 1, "2.3.0": () => 2 };
   const pins = Object.fromEntries(Object.entries(functions).map(([version, fn]) =>
@@ -420,13 +427,7 @@ test("active and restored class exports keep native static fields and method rec
     },
     "./main.mjs",
   );
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
-  const source = await installProfile(t, profile([target("default")]), {
-    resolveFrom: entry,
-  });
-  await source.activate({ endpoint: service.endpoint, target: "fixture" });
+  const { service, source } = await recordCalls(t, root, entry, profile([target("default")]));
   const url = pathToFileURL(join(packageRoot, "main.mjs"));
   const facade = await import(url);
   assert.equal(facade.default.revision(), 2);
@@ -490,15 +491,8 @@ test("CJS assignments keep named, static and prototype methods guarded", async (
     "main.cjs": `exports.f = () => 1;
       exports.Agent = class { static f() { return 1; } f() { return 1; } };`,
   });
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
-  const source = await installProfile(
-    t,
-    profile(["f", "Agent.f", "Agent.prototype.f"].map((name) => target(name))),
-    { resolveFrom: entry },
-  );
-  await source.activate({ endpoint: service.endpoint, target: "fixture" });
+  const document = profile(["f", "Agent.f", "Agent.prototype.f"].map((name) => target(name)));
+  const { service, source } = await recordCalls(t, root, entry, document);
   const require = createRequire(entry);
   const sdk = require("profile-fixture");
   const replacement = () => 2;
@@ -549,11 +543,7 @@ test("assigning a bound prototype guard dispatches once and restores its bound n
   });
   const { Agent } = createRequire(entry)("profile-fixture");
   const document = profile([target("Agent.prototype.read")]);
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
-  const source = await installProfile(t, document, { resolveFrom: entry });
-  await source.activate({ endpoint: service.endpoint, target: "fixture" });
+  const { service, source } = await recordCalls(t, root, entry, document);
   const instance = new Agent();
   const first = instance.read;
   instance.read = first.bind({}, 42);
@@ -585,13 +575,7 @@ test("an active live class binding forwards the replacement prototype and new.ta
     },
     "./main.mjs",
   );
-  const service = await policyFixture(t, root, [
-    { event: "session.start", step: "record", budget_ms: 1000 },
-  ]);
-  const source = await installProfile(t, profile([target("Client")]), {
-    resolveFrom: entry,
-  });
-  await source.activate({ endpoint: service.endpoint, target: "fixture" });
+  const { service, source } = await recordCalls(t, root, entry, profile([target("Client")]));
   const ns = await import(pathToFileURL(join(packageRoot, "main.mjs")));
   const cached = ns.Client;
   function checkFields(Native) {

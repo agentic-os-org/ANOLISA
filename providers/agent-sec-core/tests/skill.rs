@@ -1,9 +1,9 @@
 #![cfg(target_os = "linux")]
 
-use aw_provider::{Protocol, VERSION};
+#[path = "support/protocol.rs"]
+mod protocol;
 use serde_json::{json, Value};
 use std::{
-    io::Cursor,
     path::Path,
     time::{Duration, Instant},
 };
@@ -12,32 +12,24 @@ use std::{
 mod support;
 
 fn invocation() -> Value {
-    json!({"api_version":VERSION,"method":"invoke","request_id":"skill-1",
-        "operation":"check_skill","config_revision":"b".repeat(64),"budget_ms":1000,
-        "allowed_effects":["observe","block"],"config":{"version":1,"mode":"block","skill":true},
-        "event":{"name":"tool.before","agent":{"adapter":"qwenpaw","binding_id":"target","instance_id":"instance"},
+    protocol::invocation(
+        "skill-1",
+        "check_skill",
+        json!({"version":1,"mode":"block","skill":true}),
+        json!({"name":"tool.before","agent":{"adapter":"qwenpaw","binding_id":"target","instance_id":"instance"},
             "session_id":"session","tool":{"name":"Skill","native_name":"Skill","call_id":"call",
                 "input":{"skill":"test-skill"},"result":null},
-            "native":{"tool_call":{"id":"native-call"},"aw_skill":{"name":"test-skill","directory":"/actual/skill path","source":"toolkit"}}}})
+            "native":{"tool_call":{"id":"native-call"},"aw_skill":{"name":"test-skill","directory":"/actual/skill path","source":"toolkit"}}}),
+    )
 }
 
 fn run(value: Value, cli: &Path) -> Value {
-    let protocol = Protocol::new().unwrap();
-    let request = protocol.bind_invocation(value).unwrap();
-    let mut output = Vec::new();
-    aw_provider_sec_core::run(
-        &mut Cursor::new(serde_json::to_vec(request.as_value()).unwrap()),
-        &mut output,
+    protocol::run(
+        value,
         cli,
         Path::new("/unused.sock"),
         Duration::from_secs(2),
     )
-    .unwrap();
-    match protocol.check_response(&request, &output) {
-        Ok(_) | Err(aw_provider::Error::ProviderFailure { .. }) => {}
-        Err(error) => panic!("{error}"),
-    }
-    serde_json::from_slice(&output).unwrap()
 }
 
 #[test]

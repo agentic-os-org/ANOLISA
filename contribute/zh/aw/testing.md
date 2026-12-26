@@ -25,7 +25,8 @@ Qoder SDK 托管 MCP 仍有手工容器证据要求。以清单记录的实际�
 测试使用本地 Python、Node 应用和模拟 Provider。
 
 ```bash
-cargo test -p aw-cli --test profile_launcher profile_launch_uses_explicit_short_policy_binding
+cargo test --locked -p aw-cli --test launch_service \
+  profile_launcher::profile_launch_uses_explicit_short_policy_binding -- --exact
 ```
 
 测试分别用两份显式绑定检查 `aw plan` 中 `tool.before` 的来源和效果，

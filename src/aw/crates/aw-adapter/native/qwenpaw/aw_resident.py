@@ -77,6 +77,18 @@ def fence_cleanup(stage: str, error_type: type[BaseException]):
     )
 
 
+async def _wait_until(task: asyncio.Future, deadline: float) -> bool:
+    """Remember waiter cancellation while the owned task drains."""
+    loop = asyncio.get_running_loop()
+    cancelled = False
+    while not task.done() and loop.time() < deadline:
+        try:
+            await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
 async def settle(
     operation: Any, timeout: float | None = None, *, stage: str = "settle", fence_on_failure: bool = False
 ) -> Any:
@@ -90,24 +102,15 @@ async def settle(
     token = cleanup_deadline.set(deadline)
     task = asyncio.ensure_future(operation)
     cleanup_deadline.reset(token)
-    cancelled = False
     cancel_budget = min(CANCEL_TIMEOUT, max(0, deadline - loop.time()) / 10)
-    while not task.done() and loop.time() < deadline - cancel_budget:
-        try:
-            await asyncio.wait({task}, timeout=max(0, deadline - cancel_budget - loop.time()))
-        except asyncio.CancelledError:
-            cancelled = True
+    cancelled = await _wait_until(task, deadline - cancel_budget)
     if not task.done():
         fence_cleanup(stage, TimeoutError)
         retain_cleanup(task)
         task.cancel()
         # Retain cancellation-resistant original work until its actual exit.
         # All nested cleanup and this join share the caller's absolute deadline.
-        while not task.done() and loop.time() < deadline:
-            try:
-                await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
-            except asyncio.CancelledError:
-                cancelled = True
+        await _wait_until(task, deadline)
         raise ResidentFailure("AW native cleanup deadline exceeded; worker restart required")
     # A cancelled child leaves cleanup unconfirmed. A cancelled waiter can
     # propagate cancellation once the child has confirmed successful cleanup.
@@ -202,8 +205,7 @@ class Invocation:
                 if effective is not None and self.owner.accepts_native_input(self):
                     return effective
                 self.reject_dispatch()
-        self.failure = True
-        self.owner.failed = True
+        self.failure = self.owner.failed = True
         raise ResidentFailure("AW native invocation identity or arguments changed")
 
     def payload(self, event: str, response: Any = None) -> dict[str, Any]:
@@ -390,8 +392,6 @@ class ResidentMiddleware(MiddlewareBase):
             self.lease = await self.lease_context.__aenter__()
             self.lease_entered = True
             validate_execution(self.lease)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             raise ResidentFailure("AW private execution acquisition failed") from None
         finally:
@@ -460,13 +460,11 @@ class ResidentMiddleware(MiddlewareBase):
                 try:
                     if self.lease is not None or self.lease_entered:
                         await self.lease_context.__aexit__(None, None, None)
-                except asyncio.CancelledError as error:
+                except (asyncio.CancelledError, Exception) as error:
                     self.failed = True
                     fence_cleanup("lease_release", type(error))
-                    raise
-                except Exception as error:
-                    self.failed = True
-                    fence_cleanup("lease_release", type(error))
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
                     raise ResidentFailure("AW private cleanup failed; worker restart required") from None
                 finally:
                     clear_execution(self.lease)
@@ -537,7 +535,7 @@ class ResidentMiddleware(MiddlewareBase):
     def withhold(self, call, *, streaming=False):
         return self.private or any(
             holds_output(hook, streaming=streaming) for hook in self.config["hooks"]
-            if hook["event"] == "tool.after" and enforces_tool(hook, call.name)
+            if hook["event"] == "tool.after" and enforces_tool(hook, call.name, streaming=streaming)
         )
 
     async def hooks(self, invocation, event, response=None):

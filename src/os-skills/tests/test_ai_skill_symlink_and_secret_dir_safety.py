@@ -466,6 +466,91 @@ class TestHermesConfigTemplatesSymlinkSafety(unittest.TestCase):
                 dotfiles_soul.read_text(encoding="utf-8"), "# User Custom Persona\n"
             )
 
+    def test_directory_symlinks_for_config_yaml_and_soul_md_are_replaced_atomically(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / "cli-config.yaml.example").write_text(
+                "model: replaced\n", encoding="utf-8"
+            )
+
+            config_target = root / "config-dir-target"
+            soul_target = root / "soul-dir-target"
+            config_target.mkdir()
+            soul_target.mkdir()
+            config_link = hermes_home / "config.yaml"
+            soul_link = hermes_home / "SOUL.md"
+            config_link.symlink_to(config_target, target_is_directory=True)
+            soul_link.symlink_to(soul_target, target_is_directory=True)
+
+            res = _run_hermes_copy_config_templates(root, hermes_home, install_dir)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            self.assertEqual(list(config_target.iterdir()), [])
+            self.assertEqual(list(soul_target.iterdir()), [])
+            self.assertTrue(config_link.is_file() and not config_link.is_symlink())
+            self.assertTrue(soul_link.is_file() and not soul_link.is_symlink())
+            self.assertEqual(config_link.read_text(encoding="utf-8"), "model: replaced\n")
+            self.assertIn("# Hermes Agent Persona", soul_link.read_text(encoding="utf-8"))
+            self.assertEqual(_mode_of(config_link), 0o600)
+            self.assertEqual(_mode_of(soul_link), 0o600)
+            self.assertEqual(list(hermes_home.glob(".config.yaml.*")), [])
+            self.assertEqual(list(hermes_home.glob(".SOUL.md.*")), [])
+
+    def test_non_regular_config_yaml_and_soul_md_targets_are_rejected(self) -> None:
+        for filename in ("config.yaml", "SOUL.md"):
+            for kind in ("dir", "fifo"):
+                with self.subTest(filename=filename, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    hermes_home = root / "hermes-home"
+                    hermes_home.mkdir()
+                    install_dir = root / "install-dir"
+                    install_dir.mkdir()
+                    (install_dir / "cli-config.yaml.example").write_text(
+                        "model: template\n", encoding="utf-8"
+                    )
+                    target = hermes_home / filename
+                    if kind == "dir":
+                        target.mkdir()
+                        sentinel = target / "keep.txt"
+                        sentinel.write_text("keep\n", encoding="utf-8")
+                    else:
+                        os.mkfifo(target)
+
+                    res = _run_hermes_copy_config_templates(root, hermes_home, install_dir)
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("expected a regular file", res.stdout + res.stderr)
+                    self.assertIn(filename, res.stdout + res.stderr)
+                    if kind == "dir":
+                        self.assertTrue(target.is_dir())
+                        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
+                    else:
+                        self.assertTrue(stat.S_ISFIFO(target.lstat().st_mode))
+                    self.assertEqual(list(hermes_home.glob(f".{filename}.*")), [])
+
+    def test_directory_symlink_config_yaml_without_template_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            target_dir = root / "dir-target"
+            target_dir.mkdir()
+            config_link = hermes_home / "config.yaml"
+            config_link.symlink_to(target_dir, target_is_directory=True)
+
+            res = _run_hermes_copy_config_templates(root, hermes_home, install_dir)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("expected a regular file", res.stdout + res.stderr)
+            self.assertTrue(config_link.is_symlink())
+            self.assertEqual(list(target_dir.iterdir()), [])
+
 
 @unittest.skipUnless(os.name == "posix", "POSIX bash and file modes are required")
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -521,6 +606,28 @@ class TestQwenPawSecretDirSymlinkSafety(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue(res.stderr.strip(), "expected error diagnostic on stderr")
             self.assertEqual(_mode_of(external), 0o755)
+            self.assertEqual(list(external.iterdir()), [])
+
+    def test_symlinked_config_dir_is_rejected_before_bashrc_or_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            stubs = root / "stubs"
+            _create_qwenpaw_stubs(stubs)
+            (stubs / "qwenpaw").unlink()
+            bashrc = home / ".bashrc"
+            bashrc.write_text("# user config\n", encoding="utf-8")
+
+            external = root / "external-qwenpaw"
+            external.mkdir()
+            (home / ".qwenpaw").symlink_to(external)
+
+            res = _run_qwenpaw_setup(home, stubs)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("配置目录不能是符号链接", res.stderr)
+            self.assertEqual(bashrc.read_text(encoding="utf-8"), "# user config\n")
+            self.assertNotIn("[1/6]", res.stdout)
             self.assertEqual(list(external.iterdir()), [])
 
     def test_symlinked_providers_builtin_is_rejected_and_target_stays_untouched(

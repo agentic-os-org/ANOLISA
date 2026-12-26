@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for docker-admin's prune planner and Docker filter rules.
+
+Docker CLI rejects `docker system prune --filter until=... --volumes` with
+`ERROR: The "until" filter is not supported with "--volumes"` before pruning
+anything. The planner must keep those two operations in separate steps and
+must never execute docker itself.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "devops"
+    / "docker-admin"
+    / "scripts"
+    / "docker_prune_plan.py"
+)
+
+
+def _load_planner():
+    spec = importlib.util.spec_from_file_location("docker_prune_plan", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PrunePlanUnitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.planner = _load_planner()
+
+    def test_until_and_volumes_are_split_into_two_steps(self) -> None:
+        plan = self.planner.build_plan(until="24h", volumes=True)
+        self.assertEqual(
+            plan["steps"],
+            ["docker system prune --filter until=24h", "docker volume prune"],
+        )
+        for step in plan["steps"]:
+            self.assertFalse("until=" in step and "--volumes" in step, step)
+
+    def test_until_only_keeps_single_time_bounded_step(self) -> None:
+        plan = self.planner.build_plan(until="24h")
+        self.assertEqual(plan["steps"], ["docker system prune --filter until=24h"])
+
+    def test_volumes_only_uses_system_prune_volumes(self) -> None:
+        plan = self.planner.build_plan(volumes=True)
+        self.assertEqual(plan["steps"], ["docker system prune --volumes"])
+
+    def test_all_images_combines_with_until_and_volumes(self) -> None:
+        plan = self.planner.build_plan(until="24h", all_images=True, volumes=True)
+        self.assertEqual(
+            plan["steps"],
+            ["docker system prune -a --filter until=24h", "docker volume prune"],
+        )
+
+    def test_build_cache_uses_until_filter(self) -> None:
+        plan = self.planner.build_plan(until="24h", build_cache=True)
+        self.assertEqual(
+            plan["steps"],
+            [
+                "docker system prune --filter until=24h",
+                "docker builder prune --filter until=24h",
+            ],
+        )
+
+    def test_build_cache_without_until(self) -> None:
+        plan = self.planner.build_plan(build_cache=True)
+        self.assertEqual(
+            plan["steps"], ["docker system prune", "docker builder prune"]
+        )
+
+    def test_inventory_lists_anonymous_volumes_only_when_requested(self) -> None:
+        without = self.planner.build_plan(until="24h")
+        with_volumes = self.planner.build_plan(until="24h", volumes=True)
+        self.assertNotIn(self.planner.VOLUME_INVENTORY, without["inventory"])
+        self.assertIn(self.planner.VOLUME_INVENTORY, with_volumes["inventory"])
+
+    def test_invalid_until_values_are_rejected(self) -> None:
+        for value in (
+            "",
+            " ",
+            "24",
+            "7d",
+            "2026-02-29",  # non-leap year
+            "1900-02-29",
+            "2026-00-12",
+            "2026-13-01",
+            "2026-01-00",
+            "2025-04-31T12:00Z",
+            "2026-12-24T25:00:00Z",
+            "2026-12-24T23:60",
+            "2026-12-24T23:59:60+08:00",
+            "2026-12-24T23:59:59+25:00",
+            "2026-12-24T23:59-08:64",
+            "2026-12-2\uff14",
+            "1700000000.",
+            "1700000000.1234567890",
+            "1700000000.\uff11",
+            "9" * 5000,
+            "24h; rm -rf /",
+            "24h\n",
+            "1h30m;id",
+            "--volumes",
+            "24 h",
+            "$(id)",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.planner.build_plan(until=value)
+
+    def test_valid_until_values_are_accepted(self) -> None:
+        for value in (
+            "24h",
+            "30m",
+            "1h30m",
+            "2026-12-24T00:00:00Z",
+            "2026-12-24",
+            "2000-02-29",
+            "2024-02-29T23:59",
+            "2024-02-29T23:59:59.123456789+08:00",
+            "2024-02-29T00:00-03:30",
+            "1700000000",
+            "9223372036854775807",
+            "1700000000.5",
+        ):
+            with self.subTest(value=value):
+                plan = self.planner.build_plan(until=value)
+                self.assertEqual(
+                    plan["steps"],
+                    ["docker system prune --filter until=" + value],
+                )
+
+    def test_render_plan_keeps_inventory_and_steps_ordered(self) -> None:
+        plan = self.planner.build_plan(until="24h", volumes=True)
+        rendered = self.planner.render_plan(plan)
+        self.assertIn("docker system df", rendered)
+        self.assertIn("docker volume ls --format '{{.Name}}'", rendered)
+        self.assertLess(
+            rendered.index("docker system prune --filter until=24h"),
+            rendered.index("docker volume prune"),
+        )
+        self.assertIn("has no time filter", rendered)
+
+
+class PrunePlanCliTests(unittest.TestCase):
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_cli_until_and_volumes_prints_two_steps(self) -> None:
+        result = self.run_cli("--until", "24h", "--volumes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("docker system prune --filter until=24h", result.stdout)
+        self.assertIn("docker volume prune", result.stdout)
+        for line in result.stdout.splitlines():
+            if line.startswith("docker "):
+                self.assertFalse("until=" in line and "--volumes" in line, line)
+
+    def test_cli_help_exits_zero(self) -> None:
+        result = self.run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--until", result.stdout)
+
+    def test_cli_rejects_invalid_until(self) -> None:
+        result = self.run_cli("--until", "24h;id")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--until", result.stderr)
+
+    def test_invalid_calendar_date_prints_no_volume_plan(self) -> None:
+        result = self.run_cli("--until", "2026-02-29", "--volumes")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--until", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_invalid_unix_cutoff_prints_no_prune_steps(self) -> None:
+        for cutoff in ("170000000\uff10", "9223372036854775808"):
+            with self.subTest(cutoff=cutoff):
+                result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--until", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_unix_nanoseconds_survive_both_filtered_steps(self) -> None:
+        cutoff = "1700000000.000000001"
+        result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [
+                line
+                for line in result.stdout.splitlines()
+                if " prune" in line and line.startswith("docker ")
+            ],
+            [
+                f"docker system prune --filter until={cutoff}",
+                "docker volume prune",
+                f"docker builder prune --filter until={cutoff}",
+            ],
+        )
+
+    def test_cli_rejects_unknown_option(self) -> None:
+        result = self.run_cli("--bogus")
+        self.assertEqual(result.returncode, 2)
+
+    def test_cli_never_executes_docker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "docker-called"
+            fake = Path(tmp) / "docker"
+            fake.write_text(
+                "#!/bin/sh\necho called >> " + shlex.quote(str(marker)) + "\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = tmp + os.pathsep + env.get("PATH", "")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--until",
+                    "24h",
+                    "--volumes",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(marker.exists(), "planner must not execute docker")
+
+
+class DockerCliFilterBehaviorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.docker = shutil.which("docker")
+        if not cls.docker:
+            raise unittest.SkipTest("docker CLI not installed")
+        version = subprocess.run(
+            [cls.docker, "--version"], capture_output=True, text=True, timeout=30
+        )
+        if "Docker version" not in (version.stdout + version.stderr):
+            raise unittest.SkipTest("docker CLI is not Docker")
+        info = subprocess.run(
+            [cls.docker, "info"], capture_output=True, text=True, timeout=30
+        )
+        if info.returncode == 0:
+            raise unittest.SkipTest("docker daemon reachable; skip host-state probe")
+
+    def test_system_prune_rejects_until_with_volumes(self) -> None:
+        result = subprocess.run(
+            [
+                self.docker,
+                "system",
+                "prune",
+                "--filter",
+                "until=24h",
+                "--volumes",
+                "--force",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        output = (result.stdout + result.stderr).lower()
+        self.assertIn('the "until" filter is not supported with "--volumes"', output)
+
+
+if __name__ == "__main__":
+    unittest.main()

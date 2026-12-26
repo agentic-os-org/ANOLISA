@@ -9,6 +9,8 @@ HERMES_BIN="${HERMES_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 export PATH="$HOME/.local/bin:${HERMES_HOME%/}/bin:/usr/local/bin:$PATH"
 
+ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+PLUGIN_SRC="$ADAPTER_DIR/hermes"
 PLUGIN_DST="${HERMES_HOME%/}/plugins/tokenless"
 HERMES_CONFIG="${HERMES_HOME%/}/config.yaml"
 
@@ -24,7 +26,7 @@ HERMES_CONFIG="${HERMES_HOME%/}/config.yaml"
 #            can answer, so nothing can be concluded in either direction.
 #
 # A coarse text test ("does the file mention tokenless?") made a *successful*
-# uninstall fail permanently: re-running the disable/remove that its own error
+# uninstall fail permanently: re-running the disable that its own error
 # message suggests cannot clear a normal plugins.disabled entry, so the caller kept
 # the adapter tree and the receipt forever. A shape-specific regex has the
 # mirror-image flaw — it misses a legal flow sequence (`enabled: [tokenless]`).
@@ -139,15 +141,43 @@ if [ -z "$HERMES_BIN" ]; then
     HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
 fi
 
+# A same-named plugin may be maintained locally. Check before disabling it
+# and again after the CLI returns, before unlinking anything.
+check_plugin_entries() {
+    local name entry expected
+    if [ -L "$PLUGIN_DST" ] || { [ -e "$PLUGIN_DST" ] && [ ! -d "$PLUGIN_DST" ]; }; then
+        echo "[${COMPONENT}] ERROR: expected a plugin directory at $PLUGIN_DST; inspect it before retrying." >&2
+        return 1
+    fi
+    for name in __init__.py plugin.yaml; do
+        entry="$PLUGIN_DST/$name"
+        expected="$PLUGIN_SRC/$name"
+        if [ -L "$entry" ]; then
+            # The absolute target written by the installer also identifies an
+            # owned link when the packaged source has already disappeared.
+            if [ "$entry" -ef "$expected" ] || { [[ "$expected" = /* ]] && [ "$(readlink "$entry")" = "$expected" ]; }; then
+                continue
+            fi
+            echo "[$COMPONENT] ERROR: $entry points to $(readlink "$entry"); expected $expected. Inspect it before retrying." >&2
+            return 1
+        elif [ ! -e "$entry" ]; then
+            continue
+        fi
+        echo "[${COMPONENT}] ERROR: $entry is not a Tokenless adapter link; inspect it before retrying." >&2
+        return 1
+    done
+}
+
+check_plugin_entries
+
 if [ "$DRY_RUN" = "1" ]; then
     if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
         echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} $HERMES_BIN plugins disable tokenless"
-        echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} $HERMES_BIN plugins remove tokenless"
     else
-        echo "DRY-RUN: hermes CLI not found; skip CLI disable/remove"
+        echo "DRY-RUN: hermes CLI not found; skip CLI disable"
     fi
-    echo "DRY-RUN: rm -f $PLUGIN_DST/__init__.py $PLUGIN_DST/plugin.yaml"
-    echo "DRY-RUN: rmdir $PLUGIN_DST || rm -rf $PLUGIN_DST"
+    echo "DRY-RUN: unlink installed Tokenless links in $PLUGIN_DST"
+    echo "DRY-RUN: remove $PLUGIN_DST if empty"
     exit 0
 fi
 
@@ -159,13 +189,11 @@ fi
 # "not enabled" may be reported as success.
 if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
     HERMES_HOME="${HERMES_HOME%/}" "$HERMES_BIN" plugins disable tokenless || true
-    HERMES_HOME="${HERMES_HOME%/}" "$HERMES_BIN" plugins remove tokenless || true
     STATE="$(hermes_registration_state cli)"
     if [ "$STATE" = "enabled" ]; then
         echo "[${COMPONENT}] ERROR: ${HERMES_CONFIG} still lists tokenless under plugins.enabled." >&2
         echo "[${COMPONENT}] Plugin files were left in place so this can be retried:" >&2
         echo "[${COMPONENT}]   HERMES_HOME=${HERMES_HOME%/} hermes plugins disable tokenless" >&2
-        echo "[${COMPONENT}]   HERMES_HOME=${HERMES_HOME%/} hermes plugins remove tokenless" >&2
         echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; re-run this script afterwards." >&2
         exit 1
     fi
@@ -194,7 +222,6 @@ else
         echo "[${COMPONENT}] ERROR: under plugins.enabled, so the registration cannot be confirmed removed." >&2
         echo "[${COMPONENT}] Plugin files were left in place so this can be retried once the CLI is back:" >&2
         echo "[${COMPONENT}]   HERMES_HOME=${HERMES_HOME%/} hermes plugins disable tokenless" >&2
-        echo "[${COMPONENT}]   HERMES_HOME=${HERMES_HOME%/} hermes plugins remove tokenless" >&2
         exit 1
     fi
     if [ "$STATE" = "unknown" ]; then
@@ -205,11 +232,20 @@ else
     fi
 fi
 
-# Always clean up filesystem artifacts (the CLI may leave the symlink behind
-# when the plugin wasn't fully registered, e.g. partial install).
-if [ -d "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then
-    rm -f "$PLUGIN_DST/__init__.py" "$PLUGIN_DST/plugin.yaml" 2>/dev/null || true
-    rmdir "$PLUGIN_DST" 2>/dev/null || rm -rf "$PLUGIN_DST" 2>/dev/null || true
+# Hermes' remove command owns the whole directory. The adapter installed
+# only these two links, so leave all other entries (including dotfiles) alone.
+check_plugin_entries
+if [ -d "$PLUGIN_DST" ]; then
+    for name in __init__.py plugin.yaml; do
+        if [ -L "$PLUGIN_DST/$name" ]; then
+            if ! rm "$PLUGIN_DST/$name"; then
+                echo "[$COMPONENT] ERROR: registration is disabled, but $PLUGIN_DST/$name could not be removed. Check permissions and retry." >&2
+                exit 1
+            fi
+        fi
+    done
+    # Once both links are gone, keeping the directory is a successful uninstall.
+    rmdir "$PLUGIN_DST" 2>/dev/null || echo "[$COMPONENT] Kept plugin directory: $PLUGIN_DST"
 fi
 
 echo "[${COMPONENT}] ${AGENT} plugin uninstalled."

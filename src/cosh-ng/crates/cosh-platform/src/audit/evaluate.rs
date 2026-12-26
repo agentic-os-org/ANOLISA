@@ -384,6 +384,78 @@ mod tests {
     }
 
     #[test]
+    fn balanced_rejects_readonly_singleton_forms_that_write_or_run_programs() {
+        for cmd in [
+            "sort -o out.txt in.txt",
+            "sort -oout.txt in.txt",
+            "sort -ro out.txt in.txt",
+            "sort --output=out.txt in.txt",
+            "sort --out=out.txt in.txt",
+            "sort --compress-program=gzip in.txt",
+            "sort --compress=gzip in.txt",
+            "file -C -m magic",
+            "file --compile -m magic",
+            "rg -z foo",
+            "rg -iz foo",
+            "rg --search-zip foo",
+            "ifconfig eth0 down",
+            "ifconfig eth0 mtu 1400",
+            "ifconfig eth0 10.0.0.2 netmask 255.255.255.0",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "sort in.txt",
+            "sort -r -n in.txt",
+            "sort -k 2 -t , in.txt",
+            "sort -- -o",
+            "file in.txt",
+            "file -b -m magic in.txt",
+            "rg foo",
+            "rg -e zebra foo",
+            "rg -- -z",
+            "ifconfig",
+            "ifconfig -a",
+            "ifconfig eth0",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
+    fn balanced_requires_approval_for_hostname_set_and_ss_kill_or_dump() {
+        for cmd in [
+            "hostname newname",
+            "hostname -F /tmp/name",
+            "hostname --file=/tmp/name",
+            "hostname -b newname",
+            "hostname -y nisdomain",
+            "ss -K dst 10.0.0.1",
+            "ss -tK",
+            "ss --kill",
+            "ss -D /tmp/dump",
+            "ss -tD/tmp/dump",
+            "ss --diag=/tmp/dump",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "hostname",
+            "hostname -f",
+            "hostname -I",
+            "hostname --fqdn",
+            "ss",
+            "ss -tlnp",
+            "ss -s",
+            "ss -f inet",
+            "ss -A tcp",
+            "ss -tn state established",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
     fn balanced_rejects_uniq_output_operand_across_option_spellings() {
         for cmd in [
             "uniq /etc/hosts /tmp/out",

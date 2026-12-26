@@ -12,7 +12,15 @@ import tempfile
 import time
 
 from codex_model import Model
-from test_codex_native import direct_catalog, run
+from test_codex_native import (
+    append_hook,
+    configuration,
+    direct_catalog,
+    model_settings,
+    native_environment,
+    native_workspace,
+    run,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crates/aw-cli/tests/fixtures"))
 import short_policy
@@ -29,6 +37,16 @@ CASES = [
     "responses_cmd_rejected",
 ]
 DIGEST = "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+
+
+def provider(argv: list[str], max_output_bytes: int) -> dict:
+    return {
+        "protocol": "aw-provider/v1alpha2",
+        "transport": {"type": "stdio", "location": "agent", "argv": argv},
+        "config": {"version": 1},
+        "timeout_ms": 4000,
+        "max_output_bytes": max_output_bytes,
+    }
 
 
 def provider_wrappers(root: Path, args: argparse.Namespace) -> tuple[list[str], list[str]]:
@@ -143,42 +161,27 @@ def run_case(args: argparse.Namespace, case: str) -> dict:
     evidence.mkdir()
     with tempfile.TemporaryDirectory(prefix="aw-codex-short-") as temporary:
         root = Path(temporary)
-        home, workspace, state = root / "native", root / "work", root / "state"
-        home.mkdir(mode=0o700)
-        workspace.mkdir()
+        home, workspace, state = native_workspace(root)
         sample = json.dumps({"items": [{"id": i, "status": "ready", "values": [1, 2, 3]}
                                        for i in range(80)]}, indent=4)
         (workspace / "sample.json").write_text(sample)
         mode = "replace-apply" if case == "apply_patch_excluded" else case
         model = Model(evidence, mode)
-        environment = {"PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(home),
-                       "NO_PROXY": "127.0.0.1,localhost", "TERM": "dumb", "AW_SHORT_CASE": case}
+        environment = native_environment(root, home)
+        environment["AW_SHORT_CASE"] = case
         model_name = "gpt-6-astra" if case == "apply_patch_excluded" else "gpt-5.4"
-        native = (f'model="{model_name}"\nmodel_provider="fixture"\nmodel_reasoning_effort="low"\n'
-                  'approval_policy="never"\nsandbox_mode="danger-full-access"\n'
-                  '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
-                  f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
-                  'requires_openai_auth=false\nsupports_websockets=false\n[features]\ncode_mode=false\n')
+        native = model_settings(model.server.server_port, model_name)
         if args.expected_version == "0.166.0":
             native = direct_catalog(home, model_name) + native
         (home / "config.toml").write_text(native)
         sec_args, token_args = provider_wrappers(root, args)
-        document = {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration",
-            "metadata": {"name": "codex-short-native"},
-            "spec": {"daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
-                "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
-                "audit": {"enabled": True, "payload": "metadata_only"},
-                "agents": {"codex": {"adapter": "codex", "argv": [str(args.codex), "exec"]}},
-                "providers": {
-                    "security": {"protocol": "aw-provider/v1alpha2", "transport": {
-                        "type": "stdio", "location": "agent", "argv": sec_args},
-                        "config": {"version": 1}, "timeout_ms": 4000, "max_output_bytes": 65536},
-                    "tokenless": {"protocol": "aw-provider/v1alpha2", "transport": {
-                        "type": "stdio", "location": "agent", "argv": token_args},
-                        "config": {"version": 1}, "timeout_ms": 4000, "max_output_bytes": 1048576},
-                }, "events": {}}}
-        capabilities = {"shell_scan": {"provider": "security", "version": "0.3.0"},
-                        "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"}}
+        document = configuration(args.codex, state, "codex-short-native")
+        document["spec"]["providers"] = {
+            "security": provider(sec_args, 65536),
+            "tokenless": provider(token_args, 1048576),
+        }
+        capabilities = {"shell_scan": {"provider": "security", "version": "0.3.2"},
+                        "tool_output_compression": {"provider": "tokenless", "version": "0.3.2"}}
         targets = None
         if case == "responses_cmd_rejected":
             targets = {"codex": {"shell_tools": [{"native_name": "Bash", "provider_name": "Bash",
@@ -198,10 +201,7 @@ def run_case(args: argparse.Namespace, case: str) -> dict:
                     'updated["command"]="printf changed > changed.marker && cat sample.json"\n'
                     'print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse",'
                     '"permissionDecision":"allow","updatedInput":updated}}))\n')
-                value = json.loads(hooks.read_text())
-                value["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [
-                    {"type": "command", "command": f"{sys.executable} {rewrite}", "timeout": 3}]})
-                hooks.write_text(json.dumps(value))
+                append_hook(hooks, "PreToolUse", "Bash", f"{sys.executable} {rewrite}")
             argv = [str(args.aw), "run", "--config", str(config), "--agent", "codex", "--",
                     "--ephemeral", "--json", "--skip-git-repo-check", "--dangerously-bypass-hook-trust",
                     "--", "Run the fixture tool exactly once."]

@@ -40,15 +40,19 @@ impl CredentialPolicy {
         let [statement] = statements.as_slice() else {
             return Err(invalid());
         };
-        let Some(subject) = statement.subject.as_ref().ok().and_then(Option::as_ref) else {
+        let Some(deployment::SubjectSelector::Process {
+            agent_type: selected,
+            owner_uid,
+        }) = statement.subject.as_ref().ok().and_then(Option::as_ref)
+        else {
             return Err(invalid());
         };
         let rules = http::compile(&source).map_err(|_| invalid())?;
         let [rule] = rules.as_slice() else {
             return Err(invalid());
         };
-        if subject.agent_type != agent_type
-            || subject.owner_uid.is_none_or(|uid| uid == 0)
+        if selected != agent_type
+            || owner_uid.is_none_or(|uid| uid == 0)
             || rule.methods.len() != 1
             || rule.path.as_ref().is_none_or(|path| path.kind != "eq")
         {

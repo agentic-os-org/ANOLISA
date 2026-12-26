@@ -67,12 +67,22 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let providers = spec["providers"].as_object().ok_or(Error::InvalidSchema)?;
     let events = spec["events"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, provider) in providers {
-        require(
-            provider.get("include_compaction_context").is_none()
-                || provider["protocol"] == crate::PROVIDER_PROTOCOL,
-            &format!("/spec/providers/{name}/include_compaction_context"),
-            "compaction context requires a structured Provider",
-        )?;
+        for (grant, reason) in [
+            (
+                "include_compaction_context",
+                "compaction context requires a structured Provider",
+            ),
+            (
+                "include_process_identity",
+                "process identity requires a structured Provider",
+            ),
+        ] {
+            require(
+                provider.get(grant).is_none() || provider["protocol"] == crate::PROVIDER_PROTOCOL,
+                &format!("/spec/providers/{name}/{grant}"),
+                reason,
+            )?;
+        }
         if let Some(view) = provider.get("view") {
             require(
                 view["transport"]["argv"][0]
@@ -160,12 +170,12 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     || step.get("operation").is_none()
                     || step["operation"] == "invoke",
                 &format!("{path}/operation"),
-                "boolean hooks support only the default invoke operation",
+                "command hooks support only the default invoke operation",
             )?;
             require(
                 step.get("reason_code").is_none() || protocol == crate::HOOK_PROTOCOL,
                 &format!("{path}/reason_code"),
-                "configured reason codes belong only to boolean hooks",
+                "configured reason codes belong only to command hooks",
             )?;
             validate_step_mode(name, step, protocol, providers, &path)?;
             if step["assurance"] == "best_effort" {

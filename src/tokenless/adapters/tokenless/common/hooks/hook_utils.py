@@ -92,6 +92,8 @@ _FALLBACK_SKIP_TOOLS = [
     "NotebookRead",
     "notebook_read",
     "notebookread",
+    "Write",
+    "Edit",
 ]
 _FALLBACK_SHELL_TOOLS = [
     "PowerShell",
@@ -107,6 +109,7 @@ _FALLBACK_SHELL_TOOLS = [
     "get_terminal_output",
     "execute_command",
     "process",
+    "run_command",
 ]
 
 

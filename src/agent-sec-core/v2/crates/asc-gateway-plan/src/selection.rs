@@ -37,7 +37,7 @@ fn place(rule: &StatementTarget) -> Placement<'_> {
         return Placement::Include(rule.subject.as_ref().ok().and_then(Option::as_ref));
     }
     match &rule.subject {
-        Ok(Some(subject)) if subject.owner_uid.is_some_and(|uid| uid != 0) => Placement::Bind(subject),
+        Ok(Some(subject @ asc_policy_cedar::deployment::SubjectSelector::Process { owner_uid: Some(uid), .. })) if *uid != 0 => Placement::Bind(subject),
         Ok(None) if rule.bare_principal() => Placement::Ignore,
         Ok(_) => Placement::Unassigned("automatic credential grants require an exact agentType and a non-root ownerUid on this statement".into()),
         Err(error) => Placement::Unassigned(error.to_string()),

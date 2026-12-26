@@ -17,12 +17,46 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+import re
+import shlex
+import unicodedata
+from pathlib import Path, PurePosixPath
 
 from swe_runner.common.models import SWEInstance
-from swe_runner.run.prompting.prompt_resources import builtin_skill_available, load_custom_prompt
+from swe_runner.run.prompting.prompt_resources import (
+    builtin_skill_available,
+    load_custom_prompt,
+    validate_prompt_resources,
+)
 
 logger = logging.getLogger(__name__)
+
+
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _validate_prompt_inputs(
+    work_dir: Path,
+    container_name: str,
+    *,
+    use_skill: bool,
+    use_per_case_prompt: bool,
+) -> None:
+    if use_skill and use_per_case_prompt:
+        raise ValueError("use_skill and use_per_case_prompt cannot both be enabled")
+    if not isinstance(container_name, str) or not _CONTAINER_NAME_RE.fullmatch(container_name):
+        raise ValueError(f"Invalid Docker container_name: {container_name!r}")
+    if not isinstance(work_dir, Path):
+        raise ValueError(f"work_dir must be a Path, got {type(work_dir).__name__}")
+    raw_work_dir = str(work_dir)
+    if (
+        not raw_work_dir
+        or not raw_work_dir.strip()
+        or raw_work_dir != raw_work_dir.strip()
+        or any(unicodedata.category(ch) == "Cc" or ch in ("`", "'", '"') for ch in raw_work_dir)
+        or not (work_dir.is_absolute() or PurePosixPath(work_dir.as_posix()).is_absolute())
+    ):
+        raise ValueError(f"work_dir must be a clean absolute path: {work_dir!r}")
 
 
 def build_prompt(
@@ -32,12 +66,25 @@ def build_prompt(
     *,
     agent_name: str = "cosh",
     use_skill: bool = False,
-    skills_dir: Path | None = None,
+    skills_dir: str | Path | None = None,
     use_per_case_prompt: bool = False,
-    prompts_dir: Path | None = None,
+    prompts_dir: str | Path | None = None,
 ) -> str:
     """Build a prompt for Docker-backed agents with problem context and instructions."""
     del agent_name
+    _validate_prompt_inputs(
+        work_dir,
+        container_name,
+        use_skill=use_skill,
+        use_per_case_prompt=use_per_case_prompt,
+    )
+    validate_prompt_resources(
+        instance.instance_id,
+        use_skill=use_skill,
+        skills_dir=skills_dir,
+        use_per_case_prompt=use_per_case_prompt,
+        prompts_dir=prompts_dir,
+    )
 
     custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir) if use_per_case_prompt else None
     skill_instruction = ""
@@ -47,6 +94,8 @@ def build_prompt(
         else:
             logger.warning("SKILL_GUIDANCE_SKIPPED reason=builtin_skill_missing")
     custom_section = f"<custom_instructions>\n\n{custom_prompt}\n\n</custom_instructions>\n\n" if custom_prompt else ""
+    docker_exec = f"docker exec -w {shlex.quote(str(work_dir))} {container_name} bash -c"
+    activate_testbed = "source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed"
     return f"""{custom_section}{skill_instruction}<pr_description>
 
 Repository: {instance.repo}
@@ -83,9 +132,9 @@ There are two different execution contexts:
 ## Hard rules
 - NEVER run shell commands on the host against `{work_dir}`.
 - ALWAYS run shell commands with:
-  `docker exec -w {work_dir} {container_name} bash -c '<command>'`
+  `{docker_exec} '<command>'`
 - For Python or pytest commands, prefer:
-  `docker exec -w {work_dir} {container_name} bash -c 'source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed && <command>'`
+  `{docker_exec} '{activate_testbed} && <command>'`
 - Paths are identical on host and in container.
 - If a command prints a path like `{work_dir}/foo/bar.py`, use that exact same path with host-side file tools.
 - Do NOT translate paths.
@@ -112,9 +161,9 @@ Before every action, apply this rule:
 
 Valid:
 - Read/edit `{work_dir}/pkg/module.py` with host-side file tools
-- `docker exec -w {work_dir} {container_name} bash -c 'source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed && python -m pytest path/to/test.py -x -v'`
-- `docker exec -w {work_dir} {container_name} bash -c 'pytest path/to/test.py -x -v'`
-- `docker exec -w {work_dir} {container_name} bash -c 'git diff'`
+- `{docker_exec} '{activate_testbed} && python -m pytest path/to/test.py -x -v'`
+- `{docker_exec} 'pytest path/to/test.py -x -v'`
+- `{docker_exec} 'git diff'`
 
 Invalid:
 - Running `pytest`, `python`, or `git` directly on the host

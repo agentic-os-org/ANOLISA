@@ -1,5 +1,7 @@
 //! Target-specific composition; queue and lifecycle remain in Policy Runtime.
-use asc_agentsight_client::AgentSightClientFactory;
+use asc_agentsight_client::{
+    AgentSightClientFactory, CGROUP_ROUTE, CgroupClient, DEFAULT_ENFORCER_SOCKET,
+};
 #[cfg(all(target_os = "linux", feature = "lua-lsm-testing"))]
 use asc_lua_lsm_client::LuaLsmClient;
 use asc_lua_lsm_protocol::LUA_LSM_ROUTE;
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 /// File-policy backend selected for new Bindings; saved deployments retain their route.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum FilePolicyBackend {
-    /// Existing `AgentSight` HTTP deployment.
+    /// `AgentSight` HTTP for processes and private enforcer UDS for containers.
     #[default]
     AgentSight,
     /// Direct Lua-LSM securityfs deployment.
@@ -216,6 +218,16 @@ fn build_reconciler<R: BindingStateRepository + BindingReconcileCatalog + 'stati
     backend.validate_selection()?;
     let routes = recover_file_bindings(repository.as_ref())?;
     let mut factories = BTreeMap::from([("agentsight".into(), file_factory)]);
+    // Opening a container client must not read HTTP credentials or require a running server.
+    factories.insert(
+        CGROUP_ROUTE.into(),
+        Arc::new(|| {
+            let socket = std::env::var_os("AGENTSIGHT_ENFORCER_SOCKET")
+                .unwrap_or_else(|| DEFAULT_ENFORCER_SOCKET.into());
+            let client = CgroupClient::new(socket, crate::scope_discovery::resolve_cgroup);
+            Ok(Arc::new(client) as Arc<dyn TargetDeploymentClient>)
+        }),
+    );
     #[cfg(all(target_os = "linux", feature = "lua-lsm-testing"))]
     {
         let lua: Arc<dyn TargetDeploymentClient> = Arc::new(LuaLsmClient::default());
@@ -293,9 +305,23 @@ fn route_plans(
     binding: &PreparedBinding,
     backend: FilePolicyBackend,
 ) -> Result<Vec<asc_pcp::RoutePlan>, Failure> {
+    let file_route = if matches!(
+        binding.scope.instance,
+        asc_policy_types::binding::BindingInstance::Cgroup(_)
+    ) {
+        if backend != FilePolicyBackend::AgentSight {
+            return Err(Failure::new(
+                FailureKind::Rejected,
+                "UNSUPPORTED_CONTAINER_BACKEND",
+            ));
+        }
+        CGROUP_ROUTE
+    } else {
+        backend.route()
+    };
     let asc_policy_types::authoring::PolicySource::Cedar(source) = &binding.policy.template else {
         return Ok(vec![(
-            backend.route().into(),
+            file_route.into(),
             asc_pcp::route_translation(match backend {
                 FilePolicyBackend::AgentSight => AgentSightTranslator.translate(binding),
                 FilePolicyBackend::LuaLsm => LuaLsmTranslator::default().translate(binding),
@@ -317,7 +343,7 @@ fn route_plans(
     let mut plans = Vec::new();
     if let Some(files) = files {
         plans.push((
-            backend.route().into(),
+            file_route.into(),
             asc_pcp::route_translation(match backend {
                 FilePolicyBackend::AgentSight => {
                     AgentSightTranslator.translate_cedar_pst(binding, &files)
@@ -372,7 +398,7 @@ fn recover_file_bindings<R: BindingStateRepository + BindingReconcileCatalog>(
             if let Some(route) = record.deployments.iter().find_map(|deployment| {
                 matches!(
                     deployment.target.route.as_str(),
-                    "agentsight" | LUA_LSM_ROUTE
+                    "agentsight" | CGROUP_ROUTE | LUA_LSM_ROUTE
                 )
                 .then(|| deployment.target.route.clone())
             }) {
@@ -601,7 +627,7 @@ when {
             .unwrap();
         let processes: Vec<_> = (0..count)
             .map(|index| {
-                let mut process = spec.scope.process.clone();
+                let mut process = spec.scope.instance.process().unwrap().clone();
                 process.pid += index;
                 process
             })

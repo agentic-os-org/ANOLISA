@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import inspect
 import json
@@ -24,16 +25,20 @@ import os
 import stat
 import tarfile
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from io import BytesIO, StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
-from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
+from swe_runner.common.dataset_registry import _has_available_home, resolve_dataset_source
+from swe_runner.common.models import EvaluationConfig
+from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 from swe_runner.evaluation.models import EvalReport
 
 logger = logging.getLogger(__name__)
@@ -59,7 +64,7 @@ class PredictionInputError(ValueError):
     """The predictions file is unreadable or cannot be evaluated."""
 
 
-def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
+def _load_normalized_predictions(preds_path: Path | str) -> dict[str, dict[str, Any]]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
     swebench's own parser accepts both an instance_id-keyed mapping and a
@@ -71,6 +76,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     skipped entry once, and evaluate the survivors; the caller writes the
     result out and keeps the user's file untouched.
     """
+    preds_path = resolve_file_path(preds_path, label="preds_path")
     if not preds_path.exists():
         raise FileNotFoundError(f"Predictions file not found: {preds_path}")
 
@@ -124,6 +130,227 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
             continue
         normalized[iid] = pred
     return normalized
+
+
+def _verify_report_model(predictions: dict[str, dict]) -> None:
+    """SWE-bench names the combined summary after the first submitted model."""
+    first_id = next(iter(predictions))
+    first_model = predictions[first_id].get("model_name_or_path")
+    for iid, prediction in predictions.items():
+        model = prediction.get("model_name_or_path")
+        if not isinstance(model, str) or not model.strip():
+            raise PredictionInputError(f"Expected a nonblank model_name_or_path for {iid!r}.")
+        if model != first_model:
+            raise PredictionInputError(
+                f"Predictions {first_id!r} and {iid!r} have different model_name_or_path values. "
+                "Evaluate each model separately."
+            )
+
+
+def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -> None:
+    """Check the summary SWE-bench opens for writing after grading."""
+    remedy = "Use a different --run-id or --output directory."
+    # The latest copy may not exist yet, even on a case-insensitive filesystem.
+    if report.name.casefold() == "predictions.normalized.json":
+        raise PredictionInputError(f"The report would replace predictions.normalized.json. {remedy}")
+    error = f"Cannot verify the report destination. {remedy}"
+    try:
+        info = report.lstat()
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        raise PredictionInputError(error) from exc
+    # Do not follow a symlink to a file that has yet to be published.
+    if not stat.S_ISREG(info.st_mode):
+        raise PredictionInputError(f"The report destination must be a regular file. {remedy}")
+    try:
+        if os.path.samestat(info, predictions.stat()) or (
+            dataset.is_absolute() and dataset.is_file() and os.path.samestat(info, dataset.stat())
+        ):
+            raise PredictionInputError(f"The report would overwrite an evaluation input. {remedy}")
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+
+
+def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str) -> None:
+    """Check the run-wide grading source before SWE-bench overwrites its metadata."""
+    from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
+
+    # SWE-bench 5 records this once per run, not per model or instance.
+    # Older harnesses may have reports but no run.json or LOG_RUN_METADATA.
+    path = output_dir / RUN_EVALUATION_LOG_DIR / run_id / "run.json"
+    error = f"Cannot verify run.json for run {run_id}. Use a fresh --run-id."
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise PredictionInputError(error)
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_evaluation_fields)
+    except (OSError, ValueError) as exc:
+        raise PredictionInputError(error) from exc
+    if not isinstance(saved, dict):
+        raise PredictionInputError(error)
+    # A task repository overrides the dataset in the harness. This wrapper
+    # only evaluates datasets, so it cannot resume a task-repository run.
+    if saved.get("dataset") != dataset_name or saved.get("split") != split or saved.get("task_repo") is not None:
+        raise PredictionInputError(
+            f"The grading source in run.json for run {run_id} does not match --subset and --split. "
+            "Use a fresh --run-id."
+        )
+
+
+def _local_instance_ids(source: Path) -> Iterator[str]:
+    """Stream JSONL rows and read only the ID column from Parquet."""
+    try:
+        if source.suffix == ".parquet":
+            from pyarrow.parquet import ParquetFile  # type: ignore[import-untyped]
+
+            with source.open("rb") as stream:
+                parquet = ParquetFile(stream)
+                for batch in parquet.iter_batches(columns=["instance_id"], use_threads=False):
+                    yield from batch.column("instance_id").to_pylist()
+            return
+
+        with source.open(encoding="utf-8-sig") as text:
+            rows: Iterable[dict[str, Any]]
+            if source.suffix == ".json":
+                rows = json.load(text)
+                if not isinstance(rows, list):
+                    raise ValueError("Expected a JSON array of dataset rows")
+            else:
+                rows = (json.loads(line) for line in text if line.strip())
+            for row in rows:
+                yield row["instance_id"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PredictionInputError(
+            "Cannot read instance IDs from the local dataset. Check the file and use a fresh --run-id if it changed."
+        ) from exc
+
+
+def _check_selected_ids(source: Path, selected: set[str]) -> None:
+    """SWE-bench keys each worker's output and resume check by instance ID."""
+    seen: set[str] = set()
+    for iid in _local_instance_ids(source):
+        if not isinstance(iid, str) or iid not in selected:
+            continue
+        if iid in seen:
+            raise PredictionInputError(
+                f"Duplicate instance_id {iid!r} in the local dataset. Keep one row per selected instance."
+            )
+        seen.add(iid)
+    # The harness checks coverage only after writing run metadata. Catch
+    # missing rows before binding a fresh run ID to an unusable dataset.
+    missing = selected - seen
+    if missing:
+        raise PredictionInputError(
+            f"Missing instance_id {min(missing)!r} in the local dataset. Check the predictions and --subset."
+        )
+
+
+def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, selected: set[str]) -> None:
+    """Bind new file-backed runs to the bytes used for grading, not just a filename."""
+    from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
+
+    logs = output_dir / RUN_EVALUATION_LOG_DIR
+    run = logs / run_id
+    record = run / "local-dataset.sha256"
+    source = Path(dataset_name)
+    local = source.is_absolute() and source.suffix in {".json", ".jsonl", ".parquet"}
+    error = f"Cannot verify the local dataset for run {run_id}. Use a fresh --run-id."
+    try:
+        # Never backfill an old run with today's data. Check for an empty run
+        # before looking for the record so a concurrent creator is not ignored.
+        file_backed = local and source.is_file()
+        if file_backed:
+            _check_selected_ids(source, selected)
+        initialize = file_backed and (not run.exists() or not any(run.iterdir()))
+        if not initialize:
+            try:
+                info = record.lstat()
+            except FileNotFoundError:
+                return  # Keep the existing checks for runs without a digest.
+            if not file_backed or not stat.S_ISREG(info.st_mode) or info.st_size != 64:
+                raise PredictionInputError(error)
+
+        if not run.resolve().is_relative_to(logs.resolve()):
+            raise PredictionInputError(error)
+        with source.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest().encode("ascii")
+        if initialize:
+            run.mkdir(parents=True, exist_ok=True)
+            try:
+                with record.open("xb") as saved:
+                    saved.write(digest)
+                return
+            except FileExistsError:
+                # A concurrent evaluator won the race. Never replace its record.
+                if not stat.S_ISREG(record.lstat().st_mode):
+                    raise PredictionInputError(error) from None
+        if record.read_bytes() != digest:
+            raise PredictionInputError(f"The local dataset has changed for run {run_id}. Use a fresh --run-id.")
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+
+
+def _unique_evaluation_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous grading sources and verdicts before JSON drops an earlier value."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in saved evaluation data")
+    return fields
+
+
+def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict]) -> None:
+    """Verify both the verdict and the patch before SWE-bench skips an instance."""
+    from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
+
+    logs = output_dir / RUN_EVALUATION_LOG_DIR
+    for prediction in predictions.values():
+        model = prediction.get("model_name_or_path")
+        instance = prediction.get("instance_id")
+        if not isinstance(model, str) or not isinstance(instance, str):
+            # Leave malformed harness metadata to the prediction loader.
+            continue
+        directory = logs / run_id / model.replace("/", "__") / instance
+        message = f"Cannot verify the completed patch for {instance} in run {run_id}. Use a fresh --run-id."
+        try:
+            report_path = directory / LOG_REPORT
+            report_info = report_path.lstat()
+        except FileNotFoundError:
+            continue  # An interrupted instance may have a patch but no result yet.
+        except OSError as exc:
+            raise PredictionInputError(message) from exc
+
+        # SWE-bench skips the instance based on the report's existence.
+        # Require the verdict the harness will later read from that file.
+        report_error = f"Cannot verify {LOG_REPORT} for {instance} in run {run_id}. Use a fresh --run-id."
+        try:
+            if not stat.S_ISREG(report_info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
+                raise PredictionInputError(report_error)
+            report = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_evaluation_fields)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise PredictionInputError(report_error) from exc
+        verdict = report.get(instance) if isinstance(report, dict) else None
+        if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
+            raise PredictionInputError(report_error)
+
+        patch = directory / "patch.diff"
+        try:
+            info = patch.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise PredictionInputError(message)
+            # Text mode would silently equate LF and CRLF patches.
+            expected = prediction["model_patch"].encode("utf-8")
+            if info.st_size != len(expected) or patch.read_bytes() != expected:
+                raise PredictionInputError(
+                    f"The patch for {instance} differs from the one graded in run {run_id}. Use a fresh --run-id."
+                )
+        except OSError as exc:
+            raise PredictionInputError(message) from exc
 
 
 def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
@@ -202,41 +429,56 @@ def _install_swebench_rootless_copy_patch() -> None:
 
 
 def _ensure_docker_host_for_rootless_context(
-    docker_config: Path | None = None,
-    rootless_socket: Path | None = None,
+    docker_config: Path | str | None = None,
+    rootless_socket: Path | str | None = None,
 ) -> None:
     if os.environ.get("DOCKER_HOST"):
         return
 
-    docker_config = docker_config or Path.home() / ".docker" / "config.json"
+    try:
+        if docker_config is None:
+            if not _has_available_home("~"):
+                return
+            home = Path.home()
+            if has_control_chars(str(home)):
+                return
+            resolved_config = home / ".docker" / "config.json"
+        else:
+            resolved_config = resolve_file_path(docker_config, label="docker_config")
+        if rootless_socket is not None:
+            resolved_socket: Path | None = resolve_file_path(rootless_socket, label="rootless_socket")
+        else:
+            resolved_socket = None
+    except (RuntimeError, ValueError):
+        return
     # os.getuid 在原生 Windows 等平台不存在：默认 socket 探测按平台跳过，
     # 而不是 AttributeError 打断每次 evaluate 调用
-    if rootless_socket is None:
+    if resolved_socket is None:
         if not hasattr(os, "getuid"):
             return
-        rootless_socket = Path(f"/run/user/{os.getuid()}/docker.sock")
+        resolved_socket = Path(f"/run/user/{os.getuid()}/docker.sock")
 
     try:
         # A docker config is optional and user-owned: it can be missing, be
         # written in the platform code page, or hold a bare ``null``. Probing it
         # must never raise out of evaluation setup, so every decode and shape
         # failure maps to "no rootless context to detect".
-        config = json.loads(docker_config.read_text(encoding="utf-8"))
+        config = json.loads(resolved_config.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
 
     if not isinstance(config, dict):
         return
-    if config.get("currentContext") != "rootless" or not rootless_socket.exists():
+    if config.get("currentContext") != "rootless" or not resolved_socket.exists():
         return
 
-    os.environ["DOCKER_HOST"] = f"unix://{rootless_socket}"
+    os.environ["DOCKER_HOST"] = f"unix://{resolved_socket}"
     logger.info("EVAL_DOCKER_HOST_ROOTLESS docker_host=%s", os.environ["DOCKER_HOST"])
 
 
 def run_evaluation(
-    preds_path: Path,
-    output_dir: Path,
+    preds_path: Path | str,
+    output_dir: Path | str,
     *,
     subset: str = "lite",
     split: str = "test",
@@ -246,8 +488,29 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
-    # Validate before importing the harness or probing Docker. The same
-    # normalized predictions must be passed to the harness after validation.
+    # Validate options and predictions before importing the harness or probing
+    # Docker. The same normalized predictions must be passed after validation.
+    try:
+        config = EvaluationConfig.model_validate(
+            {
+                "subset": subset,
+                "split": split,
+                "workers": workers,
+                "timeout": timeout,
+                "run_id": run_id,
+                "cache_level": cache_level,
+                "namespace": namespace,
+            }
+        )
+    except ValidationError as exc:
+        first = exc.errors(include_url=False)[0]
+        field = str(first["loc"][-1]) if first.get("loc") else ""
+        msg = str(first.get("msg", exc))
+        raise ValueError(f"Invalid evaluation {field}: {msg}" if field else msg) from exc
+
+    preds_path = resolve_file_path(preds_path, label="preds_path")
+    output_dir = resolve_directory_path(output_dir, label="output_dir").resolve()
+
     try:
         predictions = _load_normalized_predictions(preds_path)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -256,36 +519,33 @@ def run_evaluation(
         raise PredictionInputError(f"Invalid predictions in {preds_path}: {exc}") from exc
     if not predictions:
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
+    _verify_report_model(predictions)
     instance_ids = list(predictions)
+
+    # Share dataset resolution with run/dataset.py and anchor local paths
+    # before the harness switches into output_dir.
+    source = resolve_dataset_source(subset, anchor_local=True)
+    # SWE-bench 4 writes in the working directory, 5 in report_dir. Both use this name.
+    model = next(iter(predictions.values()))["model_name_or_path"]
+    report = output_dir / f"{model.replace('/', '__')}.{run_id}.json"
+    _verify_report_destination(report, preds_path, Path(source))
+    # SWE-bench passes Parquet paths to Datasets as glob patterns and records
+    # that argument in run.json. Hash the literal file, not the pattern.
+    dataset_name = glob.escape(source) if source.endswith(".parquet") else source
+
+    _verify_run_dataset(output_dir, run_id, dataset_name, split)
+    _verify_completed_patches(output_dir, run_id, predictions)
+    _check_local_dataset(output_dir, run_id, source, set(instance_ids))
 
     from swebench import run_evaluation as swebench_run_evaluation
 
     _install_swebench_rootless_copy_patch()
     _ensure_docker_host_for_rootless_context()
 
-    output_dir = output_dir.resolve()
     # Use the validated in-memory data once; the content-addressed snapshot
     # keeps concurrent evaluations from changing the harness input.
     normalized_path = _save_normalized_predictions(output_dir, predictions)
     logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
-
-    # run/dataset.py passes custom subset paths straight through; the
-    # evaluator must resolve the same way so a dataset the run command
-    # accepts can also be evaluated.
-    if subset in DATASET_MAPPING:
-        dataset_name = get_dataset_name(subset)
-    else:
-        # The harness runs inside output_dir. Anchor local inputs before that
-        # directory change while leaving Hugging Face repository IDs intact.
-        source = Path(subset)
-        # SWE-bench also treats these file suffixes as local when the file is
-        # missing. Do not let an unrelated file in output_dir fulfill the request.
-        is_local = (
-            source.exists()
-            or source.suffix in {".json", ".jsonl", ".parquet"}
-            or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
-        )
-        dataset_name = str(source.resolve()) if is_local else subset
 
     # swebench's entry point is not a stable API: 5.x dropped cache_level,
     # force_rebuild, clean and namespace, and passing any of them raises TypeError
@@ -304,7 +564,7 @@ def run_evaluation(
         "force_rebuild": False,
         "clean": False,
         "open_file_limit": 4096,
-        "namespace": namespace,
+        "namespace": config.namespace,
         "rewrite_reports": False,
         "modal": False,
         "report_dir": str(output_dir),
@@ -343,10 +603,11 @@ def generate_report_text(report: EvalReport) -> str:
     table.add_column("Patch Applied", justify="center")
     table.add_column("Resolution Status", justify="center")
 
+    status_styles = {"RESOLVED_FULL": "green", "RESOLVED_PARTIAL": "yellow", "RESOLVED_NO": "red"}
     for result in report.instance_results:
         patch_str = "Yes" if result.patch_applied else "No"
-        status_str = "[green]RESOLVED_FULL[/green]" if result.resolved else "[red]RESOLVED_NO[/red]"
-        table.add_row(result.instance_id, patch_str, status_str)
+        status = result.resolution_status
+        table.add_row(Text(result.instance_id), patch_str, Text(status, style=status_styles.get(status, "")))
 
     buf = StringIO()
     console = Console(file=buf, force_terminal=True)
@@ -360,8 +621,15 @@ def generate_report_text(report: EvalReport) -> str:
     return buf.getvalue()
 
 
-def save_report_json(report: EvalReport, output_dir: Path) -> Path:
+def save_report_json(report: EvalReport, output_dir: Path | str) -> Path:
+    output_dir = resolve_directory_path(output_dir, label="output_dir")
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "eval_report.json"
-    report_path.write_text(report.model_dump_json(indent=2))
+    # A short write must not destroy the previous evaluation.
+    with tempfile.TemporaryDirectory(dir=output_dir) as staging:
+        pending = Path(staging) / report_path.name
+        pending.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        if report_path.is_file():
+            pending.chmod(stat.S_IMODE(report_path.stat().st_mode))
+        pending.replace(report_path)
     return report_path

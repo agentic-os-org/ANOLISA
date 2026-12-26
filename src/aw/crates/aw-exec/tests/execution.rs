@@ -73,23 +73,27 @@ fn explicit_shell_is_supported() {
     assert_eq!(output.stdout, b"explicit shell");
 }
 
+fn run_binary(directory: &Directory, input: &[u8]) -> aw_exec::Output {
+    let output = execute(
+        &directory.command("binary"),
+        input,
+        limits(input.len(), input.len() + 6, input.len() + 1),
+    )
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.input_bytes_written, input.len());
+    output
+}
+
 #[test]
 fn binary_streams_and_stdin_eof_are_preserved() {
     for input in [vec![], vec![0, 0xff, b'\n', 0x80, b'A']] {
         let directory = Directory::new();
-        let command = directory.command("binary");
-        let output = execute(
-            &command,
-            &input,
-            limits(input.len(), input.len() + 6, input.len() + 1),
-        )
-        .unwrap();
-        assert!(output.status.success());
+        let output = run_binary(&directory, &input);
         assert_eq!(output.stdout, [input.as_slice(), b"\0\xfftail"].concat());
         let mut expected_stderr: Vec<_> = input.iter().rev().copied().collect();
         expected_stderr.push(0xfe);
         assert_eq!(output.stderr, expected_stderr);
-        assert_eq!(output.input_bytes_written, input.len());
         directory.assert_reaped();
     }
 }
@@ -117,14 +121,7 @@ fn bulk_streams_are_not_throttled_by_the_poll_interval() {
     // these 72 MiB of pipe traffic, far beyond the 5 s fixture deadline.
     let directory = Directory::new();
     let input: Vec<_> = (0..24 << 20).map(|index| (index % 251) as u8).collect();
-    let output = execute(
-        &directory.command("binary"),
-        &input,
-        limits(input.len(), input.len() + 6, input.len() + 1),
-    )
-    .unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.input_bytes_written, input.len());
+    let output = run_binary(&directory, &input);
     assert_eq!(output.stdout.len(), input.len() + 6);
     assert!(output.stdout.starts_with(&input));
     assert_eq!(output.stderr.len(), input.len() + 1);
@@ -150,29 +147,20 @@ fn exact_stream_limits_including_zero_are_allowed() {
 #[test]
 fn stream_limits_are_independent_and_one_excess_byte_fails() {
     for limit in [0, 65536] {
-        for stdout in [true, false] {
+        for (expected, counts) in [
+            (Stream::Stdout, [limit + 1, 0]),
+            (Stream::Stderr, [0, limit + 1]),
+        ] {
             let directory = Directory::new();
             let mut command = directory.command("emit");
-            let counts = if stdout {
-                [limit + 1, 0]
-            } else {
-                [0, limit + 1]
-            };
             command
                 .args
                 .extend(counts.map(|count| count.to_string().into()));
-            let result = execute(&command, b"", limits(0, limit, limit));
-            assert!(
-                matches!(
-                    result,
-                    Err(Error::OutputLimit { stream: Stream::Stdout, limit: actual })
-                        if stdout && actual == limit
-                ) || matches!(
-                    result,
-                    Err(Error::OutputLimit { stream: Stream::Stderr, limit: actual })
-                        if !stdout && actual == limit
-                )
-            );
+            assert!(matches!(
+                execute(&command, b"", limits(0, limit, limit)),
+                Err(Error::OutputLimit { stream, limit: actual })
+                    if stream == expected && actual == limit
+            ));
             directory.assert_reaped();
         }
     }
@@ -308,22 +296,29 @@ fn stdout_and_stderr_floods_observe_the_absolute_deadline() {
     }
 }
 
+fn descendant(directory: &Directory, pipes: &str, action: &str) -> CommandSpec {
+    let mut command = directory.command("descendant");
+    command.args.extend([pipes.into(), action.into()]);
+    command
+}
+
+fn run_until(command: &CommandSpec, deadline: Instant) -> Result<aw_exec::Output, Error> {
+    run(
+        command,
+        b"",
+        limits(0, 0, 0),
+        deadline,
+        &AtomicBool::new(false),
+    )
+}
+
 #[test]
 fn inherited_output_pipes_retain_the_leader_until_timeout_cleanup() {
     let directory = Directory::new();
-    let mut command = directory.command("descendant");
-    command.args.extend(["inherited".into(), "exit".into()]);
+    let command = descendant(&directory, "inherited", "exit");
     let deadline = Instant::now() + Duration::from_secs(1);
     let (result, retained) = thread::scope(|scope| {
-        let execution = scope.spawn(|| {
-            run(
-                &command,
-                b"",
-                limits(0, 0, 0),
-                deadline,
-                &AtomicBool::new(false),
-            )
-        });
+        let execution = scope.spawn(|| run_until(&command, deadline));
         let ready = wait_until_exists(&directory.0.join("descendant.pid"), deadline);
         let mut retained = false;
         if ready {
@@ -367,8 +362,7 @@ fn cleanup_tolerates_grandchildren_reaped_as_the_leader_exits() {
 #[test]
 fn success_still_kills_descendants_that_closed_their_pipes() {
     let directory = Directory::new();
-    let mut command = directory.command("descendant");
-    command.args.extend(["closed".into(), "exit".into()]);
+    let command = descendant(&directory, "closed", "exit");
     let output = execute(&command, b"", limits(0, 0, 0)).unwrap();
     assert!(output.status.success());
     directory.assert_descendant_stopped();
@@ -377,16 +371,9 @@ fn success_still_kills_descendants_that_closed_their_pipes() {
 #[test]
 fn timeout_kills_descendants_even_after_they_close_their_pipes() {
     let directory = Directory::new();
-    let mut command = directory.command("descendant");
-    command.args.extend(["closed".into(), "wait".into()]);
+    let command = descendant(&directory, "closed", "wait");
     let deadline = Instant::now() + Duration::from_secs(1);
-    let result = run(
-        &command,
-        b"",
-        limits(0, 0, 0),
-        deadline,
-        &AtomicBool::new(false),
-    );
+    let result = run_until(&command, deadline);
     assert!(matches!(result, Err(Error::DeadlineExceeded)));
     assert!(Instant::now() < deadline + CLEANUP_ALLOWANCE);
     directory.assert_descendant_stopped();
@@ -400,16 +387,9 @@ fn parallel_exchanges_keep_their_binary_streams_separate() {
                 scope.spawn(move || {
                     let directory = Directory::new();
                     let input = vec![index; 32768];
-                    let output = execute(
-                        &directory.command("binary"),
-                        &input,
-                        limits(input.len(), input.len() + 6, input.len() + 1),
-                    )
-                    .unwrap();
-                    assert!(output.status.success());
+                    let output = run_binary(&directory, &input);
                     assert_eq!(output.stdout, [input.as_slice(), b"\0\xfftail"].concat());
                     assert_eq!(output.stderr, [input.as_slice(), b"\xfe"].concat());
-                    assert_eq!(output.input_bytes_written, input.len());
                     directory.assert_reaped();
                 })
             })

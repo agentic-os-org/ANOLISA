@@ -29,6 +29,16 @@ on:
         required: false
         type: string
         default: ""
+      sec-core-spec:
+        description: "Exact sec-core template path relative to the source archive root"
+        required: false
+        type: string
+        default: ""
+      sec-core-release-suffix:
+        description: "Nightly identifier for the sec-core RPM Release field"
+        required: false
+        type: string
+        default: ""
       sec-core-nightly-online:
         description: "Build sec-core V2 nightly with locked dependencies fetched online"
         required: false
@@ -74,7 +84,7 @@ jobs:
               dnf_install glibc-static clang llvm openssl-devel libseccomp-devel bubblewrap python3-pip systemd-rpm-macros
               ;;
             agentsight)
-              dnf_install rust cargo make gcc nodejs npm perl perl-IPC-Cmd perl-core perl-FindBin \
+              dnf_install git rust cargo make gcc nodejs npm perl perl-IPC-Cmd perl-core perl-FindBin \
                 clang clang-devel llvm libbpf-devel elfutils-libelf-devel \
                 zlib-devel openssl-devel pkgconf-pkg-config systemd-rpm-macros
               ;;
@@ -160,6 +170,9 @@ jobs:
           path: /tmp/vendor/
 
       - name: Prepare source and spec
+        env:
+          SEC_CORE_SPEC: ${{ inputs.sec-core-spec }}
+          SEC_CORE_RELEASE_SUFFIX: ${{ inputs.sec-core-release-suffix }}
         run: |
           set -euo pipefail
 
@@ -241,28 +254,32 @@ jobs:
           # Find and process spec template
           SPEC_IN=""
           if [ "$COMPONENT" = "agent-sec-core" ]; then
-            SPEC_IN=$(find "$EXTRACT_DIR" -name "agent-sec-core.spec.v2.in" -print -quit)
-            if [ "${{ inputs.sec-core-nightly-online }}" = "true" ] && \
-               [ -n "$SPEC_IN" ] && \
-               ! grep -q '^%bcond_with nightly_online' "$SPEC_IN"; then
-              LEGACY_SPEC=$(find "$EXTRACT_DIR" -name "agent-sec-core.spec.in" -print -quit)
-              if [ -z "$LEGACY_SPEC" ]; then
-                echo "ERROR: sec-core release branch has neither a nightly-capable V2 spec nor a V1 spec" >&2
-                exit 1
-              fi
-              echo "WARNING: sec-core release branch does not support V2 nightly; using its V1 spec"
-              SPEC_IN="$LEGACY_SPEC"
+            case "$SEC_CORE_SPEC" in
+              agent-sec-core.spec.in|agent-sec-core.spec.v2.in|packaging/rpm/agent-sec-core.spec.v2.in) ;;
+              *) echo "ERROR: Invalid or missing sec-core spec: $SEC_CORE_SPEC" >&2; exit 1 ;;
+            esac
+            SPEC_IN="$EXTRACT_DIR/$COMPONENT-$VERSION/$SEC_CORE_SPEC"
+            if [[ ! -f "$SPEC_IN" ]]; then
+              echo "ERROR: Missing sec-core spec: $SPEC_IN" >&2
+              exit 1
             fi
-          fi
-          if [ -z "$SPEC_IN" ]; then
+          else
             SPEC_IN=$(find "$EXTRACT_DIR" -name "${COMPONENT}.spec.in" -print -quit)
-          fi
-          if [ -z "$SPEC_IN" ]; then
-            SPEC_IN=$(find "$EXTRACT_DIR" -name "*.spec.in" | head -1)
+            if [ -z "$SPEC_IN" ]; then
+              SPEC_IN=$(find "$EXTRACT_DIR" -name "*.spec.in" | head -1)
+            fi
           fi
           if [ -n "$SPEC_IN" ]; then
             SPEC_OUT="${SPEC_IN%.in}"
             sed "s/@VERSION@/${VERSION}/g" "$SPEC_IN" > "$SPEC_OUT"
+            if [[ "$COMPONENT" == agent-sec-core && -n "$SEC_CORE_RELEASE_SUFFIX" ]]; then
+              if [[ ! "$SEC_CORE_RELEASE_SUFFIX" =~ ^~nightly\.[0-9]+\.[0-9a-f]+$ ]]; then
+                echo "ERROR: Invalid sec-core nightly suffix: $SEC_CORE_RELEASE_SUFFIX" >&2
+                exit 1
+              fi
+              sed -i "/^Release:/s/%{anolis_release}/&${SEC_CORE_RELEASE_SUFFIX}/" "$SPEC_OUT"
+              grep '^Release:' "$SPEC_OUT" | grep -F "$SEC_CORE_RELEASE_SUFFIX"
+            fi
             SPEC_FILE="$SPEC_OUT"
           else
             # Fallback: look for plain .spec

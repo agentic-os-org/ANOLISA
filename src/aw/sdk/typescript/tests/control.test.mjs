@@ -1,15 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
-import { spawn, execFile } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { once } from "node:events";
-import { fileURLToPath } from "node:url";
+import { binary, configuration, serviceFixture } from "./service-fixture.mjs";
 import { AwError, Instance } from "../src/client.mjs";
 
-const binary =
-  process.env.AW_TEST_BINARY ??
-  fileURLToPath(new URL("../../../target/debug/aw", import.meta.url));
 const execute = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check) {
@@ -56,28 +52,13 @@ test(
   async () => {
     const root = await mkdtemp("/tmp/aw-sdk-control-");
     await mkdir(root + "/state", { mode: 0o700 });
-    const endpoint = root + "/state/aw.sock";
-    const config = {
-      apiVersion: "aw/v1alpha1",
-      kind: "AWConfiguration",
-      metadata: { name: "sdk-control" },
-      spec: {
-        daemon: {
-          startup: "external",
-          endpoint: "auto",
-          state_dir: root + "/state",
-        },
-        execution: { guarantee: "native_hook", default_event_budget_ms: 1000 },
-        audit: { enabled: true, payload: "metadata_only" },
-        agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
-        providers: {},
-        events: {
-          "tool.before": { enabled: true, required: false, steps: [] },
-        },
-      },
-    };
-    await writeFile(root + "/config.json", JSON.stringify(config));
-    let service;
+    const state = root + "/state";
+    const file = root + "/config.json";
+    const config = configuration("sdk-control", {
+      "tool.before": { enabled: true, required: false, steps: [] },
+    }, { state });
+    await writeFile(file, JSON.stringify(config));
+    const { endpoint, start, stop } = serviceFixture(file, state);
     const cli = async (action, ...args) =>
       JSON.parse(
         (
@@ -88,35 +69,6 @@ test(
           )
         ).stdout,
       );
-    const start = async () => {
-      service = spawn(
-        binary,
-        [
-          "service",
-          "serve",
-          "--config",
-          root + "/config.json",
-          "--state-dir",
-          root + "/state",
-        ],
-        { stdio: "ignore" },
-      );
-      await until(async () => {
-        try {
-          await cli("list");
-          return true;
-        } catch {
-          return false;
-        }
-      });
-    };
-    const stop = async () => {
-      if (service?.exitCode === null) {
-        const stopped = once(service, "exit");
-        service.kill("SIGTERM");
-        await stopped;
-      }
-    };
     const create = (extra = {}) =>
       new Instance({
         endpoint,

@@ -55,7 +55,9 @@ def test_run_selects_the_model_in_the_trial_profile(
     arguments: list[list[str]] = []
     replies = iter(["```bash\nprintf done\n```", "TASK_COMPLETE"])
 
-    def invoke(cmd: list[str], extra_env: dict[str, str]) -> tuple[int, str, str]:
+    def invoke(
+        cmd: list[str], extra_env: dict[str, str], cancelled: Any = None
+    ) -> tuple[int, str, str]:
         arguments.append(cmd)
         reply = {
             "meta": {"agentMeta": {"sessionId": "trial-session"}},
@@ -87,4 +89,64 @@ def test_run_selects_the_model_in_the_trial_profile(
     if requested:
         expected_models.setdefault(requested, {})
     assert actual["models"] == expected_models
+    assert host.read_text(encoding="utf-8") == original
+
+
+def test_trial_agent_selection_matches_cli_models_and_usage(
+    runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCLAW_THINKING", "off")
+    models = tmp_path / ".openclaw/agents/research/agent/models.json"
+    models.parent.mkdir(parents=True)
+    models.write_text('{"providers": {}}', encoding="utf-8")
+    agent = runner.OpenClawExternalAgent(
+        extra_env={"OPENCLAW_AGENT_ID": "Research", "OPENCLAW_THINKING": "high"}
+    )
+    agent._profile_name = "selection"
+    profile = tmp_path / ".openclaw-selection/agents/research"
+
+    def invoke(cmd: list[str], extra_env: dict[str, str], cancelled: Any) -> tuple[int, str, str]:
+        assert cmd[cmd.index("--agent") + 1] == "research"
+        assert cmd[cmd.index("--thinking") + 1] == "high"
+        assert (profile / "agent/models.json").is_file()
+        sessions = profile / "sessions"
+        sessions.mkdir()
+        usage = {"input": 4, "output": 3, "totalTokens": 7}
+        event = {"type": "message", "message": {"role": "assistant", "usage": usage}}
+        (sessions / "run.jsonl").write_text(json.dumps(event), encoding="utf-8")
+        return 1, '{"meta":{"agentMeta":{"sessionId":"run"}}}', "fixture end"
+
+    monkeypatch.setattr(agent, "_sync_run_openclaw", invoke)
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    assert result["session_tokens"]["total_tokens"] == 7
+
+
+def test_trial_agent_selection_rejects_invalid_id_before_setup(runner: Any, tmp_path: Path) -> None:
+    agent = runner.OpenClawExternalAgent(extra_env={"OPENCLAW_AGENT_ID": "two/parts"})
+    agent._profile_name = "invalid"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture end"))
+    with pytest.raises(ValueError, match="OPENCLAW_AGENT_ID"):
+        asyncio.run(agent._run_agent_loop("task", object()))
+    assert not (tmp_path / ".openclaw-invalid").exists()
+
+
+@pytest.mark.parametrize("bad_id", [[], {"value": "old"}, None, "  "])
+def test_trial_provider_skips_invalid_model_ids(runner: Any, tmp_path: Path, bad_id: Any) -> None:
+    host = tmp_path / ".openclaw" / "openclaw.json"
+    host.parent.mkdir()
+    keep = {"id": "working", "name": "Working"}
+    provider = {"apiKey": "fixture", "models": [keep, {"id": bad_id}, None]}
+    original = json.dumps({"models": {"providers": {"custom": provider}}})
+    host.write_text(original, encoding="utf-8")
+    agent = runner.OpenClawExternalAgent(
+        model_name="custom/trial", extra_env={"CUSTOM_BASE_URL": "https://example.invalid"}
+    )
+    agent._profile_name = "trial"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture stopped after setup"))
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    profile = Path(result["openclaw_profile_dir"]) / "openclaw.json"
+    providers = json.loads(profile.read_text(encoding="utf-8"))["models"]["providers"]
+    assert providers["custom"]["models"] == [
+        keep, {"id": "trial", "name": "trial", "api": "openai-completions"},
+    ]
     assert host.read_text(encoding="utf-8") == original

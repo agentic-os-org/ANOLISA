@@ -62,7 +62,7 @@ native factory readiness/release use the recorded process ancestry. SDK
 registration selects an admitted configuration snapshot. On `io.sock`, any
 supplied configuration bytes must match the daemon's startup snapshot.
 `aw-service/v1alpha7` framing and SDK operation shapes are preserved.
-After an unclean shutdown, restart in the same private state directory to retain the journal.
+After an unclean shutdown, restart in the same private state directory to reopen the journal.
 
 ## Local protocol
 
@@ -71,8 +71,16 @@ After an unclean shutdown, restart in the same private state directory to retain
 retirement, so discovery rejects them before binding. Version 5 task-scope daemons lack the native-request
 idle check for `unbind` and are rejected during discovery. It is separate from the Provider stdio protocol
 `aw-provider/v1alpha2`. Each connection carries one length-framed JSON request
-and one response; a frame is limited to 8 MiB. Native stdin and normalized event data each retain
-a separate 1 MiB limit; the frame accounts for JSON byte-array expansion.
+and one response. Each frame can contain up to 9 MiB. The decoder accepts up to
+40 levels of nesting and 1,638,402 JSON values per frame. Each scalar, array and
+object counts once, including the root. The frame budget covers three parts.
+
+- A 1 MiB native input uses 1,048,577 values, one per byte plus the array itself.
+- The normalized event has a separate 1 MiB limit. Each additional value needs
+  at least two bytes on average, including JSON syntax. The budget allows
+  1,048,576 / 2 + 1 = 524,289 values for the event.
+- The budget includes 65,536 more values for the RPC envelope, environment and
+  diagnostics.
 
 A request contains `api_version`, `identity`, `deadline_ns` and `operation`.
 `Client::connect_with_status` returns the authenticated discovery status with
@@ -245,8 +253,8 @@ Unknown/retired callbacks fail closed while the sequence high-water mark rejects
 old registrations. Slow active calls remain retained. These bindings have no
 cumulative correlation quota. Legacy bindings retain their 1,024-claim boundary.
 See [long sessions](../adapters/resident-sdk.md) for model identity and callback drain.
-Audit disk and SDK conversation history need separate retention; disk/audit failures
-stop admission. Service generation and owner checks remain mandatory.
+[Audit retention](#audit-retention) is independent of SDK conversation history.
+Disk or audit failures stop admission. Service generation and owner checks remain mandatory.
 
 Upgrade CLI and daemon together to `aw-service/v1alpha7` after draining old
 sessions and stopping the old daemon. The configuration and Provider protocols
@@ -396,7 +404,12 @@ Event is stored beside its owning Host in a self-referential registry.
 Concurrent limits are configurable through `spec.daemon.limits`; defaults and
 usage are documented above. Each binding permits at most 64 configured steps across its events.
 All live connections, including control RPCs, consume the shared connection limit.
-Sixteen additional connection workers admit only control/cleanup operations above that limit.
+The service allows 16 extra workers for control and cleanup. The `io.sock`
+listener can use up to 8 of them, including workers that are still reading the
+first frame. This lets semantic clients check status and close events when
+ordinary requests reach the limit. Even if slow semantic clients use all these
+slots, at least 8 workers remain exclusive to `aw.sock`. After decoding, the
+service admits only control and cleanup operations above the shared limit.
 Overload fails visibly without retries or new execution budgets.
 
 ## Audit and uncertain outcomes
@@ -425,6 +438,20 @@ Inspect its audit record. A newly started service can read old-generation
 records, but cannot resume their events, recover their handles or replay them.
 Journal digests detect corruption; they are not protection against the same
 user rewriting the storage.
+
+### Audit retention
+
+`aw-service` keeps one queue for the last 4,096 released ordinary and observation
+chains. Under the journal lock, each release adds an eligible chain to the queue.
+The service deletes the oldest excess chains and their shadow records.
+Active chains stay outside the queue. Lifecycle claims bypass the queue because
+their files serve as receipts for duplicate detection.
+
+Release times are not stored. On restart, the service rebuilds the queue from
+verified, closed ordinary and observation chains and applies the same limit.
+It sorts by file modification time and uses the chain key to break ties.
+Recovery skips lifecycle receipts, incomplete chains and records it cannot
+identify or verify. See [incremental audit reads](audit-export.md) for the effect on cursors.
 
 ## Endpoint, shutdown and restart
 
@@ -486,8 +513,8 @@ and `journal/`. After a forced exit, direct and on-demand starts can recover
 `aw.sock` and `io.sock` under an exclusive flock on the pre-existing, same-user,
 singly linked mode-0600 regular lock file. Each existing endpoint must be a
 same-user mode-0600 Unix socket that refuses a connection. The new service
-publishes private endpoints and uses a new generation. Audit history survives
-and interrupted events remain incomplete.
+publishes private endpoints and uses a new generation. It applies the
+[audit retention limit](#audit-retention) and leaves interrupted events incomplete.
 
 ## Source entry points
 
@@ -504,10 +531,11 @@ and interrupted events remain incomplete.
 Custom hooks default to `aw-hook/v1alpha1`, with `operation: invoke` omitted
 or explicit. The Host performs local admission and executes the configured
 command directly for an event, without discovery/private-validation processes.
-The command returns only a JSON boolean; the Host projects all step effects and
+The Host accepts [extended replies](../../../../../../docs/developer-guide/en/aw/configuration.md#command-hook-replies) only with an explicit `reply: decision`.
+By default, the command returns one JSON boolean. The Host projects all step effects and
 its optional reason code on true, and no effects on false. It retains correlation,
 shared budgets, once-only claims and ordinary immediate process-group cleanup.
-Boolean stdout is capped at 32 bytes. Nonzero exits, incomplete input, timeout,
+The default format caps stdout at 32 bytes. In this format, nonzero exits, incomplete input, timeout,
 oversized output and invalid booleans remain invocation failures. Package
 configuration generation now emits this form; explicitly versioned structured
 and native Providers retain their existing behavior.

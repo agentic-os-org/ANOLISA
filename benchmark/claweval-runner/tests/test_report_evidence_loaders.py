@@ -16,14 +16,20 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 import yaml
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import report_evidence
 
 
 @pytest.fixture(params=["analyze", "generate_trial_reports"])
@@ -334,3 +340,436 @@ def test_generated_report_uses_declared_task_rubric(
     assert report["task_name"] == "Check appointments"
     assert report["task_judge_rubric"] == "Check appointments"
     assert captured == ["Check appointments"]
+
+
+@pytest.mark.parametrize("reporter", ["generate_trial_reports"], indirect=True)
+def test_trial_report_directory_is_literal(
+    reporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traces = tmp_path / "trial[ab]"
+    reports = tmp_path / "reports"
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for directory, task in [(traces, "expected"), (tmp_path / "triala", "unrelated")]:
+        directory.mkdir()
+        grading = {"type": "grading_result", "task_id": task, "passed": False}
+        (directory / f"{task}_0000.jsonl").write_text(json.dumps(grading))
+
+    (traces / ".hidden_0000.jsonl").write_text("{}")
+    inputs = []
+    judged = []
+    load = reporter.load_grading_result
+
+    def record_input(path: str) -> tuple:
+        inputs.append(Path(path))
+        return load(path)
+
+    def classify(task_info: dict, *args: object) -> dict:
+        judged.append(task_info["task_id"])
+        return {"category": "tool_error"}
+
+    monkeypatch.setattr(reporter, "load_grading_result", record_input)
+    monkeypatch.setattr(reporter, "llm_classify_failure", classify)
+    monkeypatch.setattr(sys, "argv", [
+        "generate_trial_reports.py", "--trace-dir", str(traces),
+        "--tasks-dir", str(tasks), "--output-dir", str(reports),
+        "--judge-model", "fixture", "--judge-api-key", "unused",
+    ])
+    reporter.main()
+
+    assert inputs == [traces / "expected_0000.jsonl"]
+    assert judged == ["expected"]
+    assert list(reports.iterdir()) == [reports / "expected_0000.json"]
+    assert json.loads((reports / "expected_0000.json").read_text())["task_id"] == "expected"
+
+
+@pytest.mark.parametrize(
+    ("invalid_fields", "expected_field"),
+    [
+        ({"task_id": "notes", "passed": True}, "task_id"),
+        ({"task_id": "notes", "passed": False}, "task_id"),
+        ({"passed": "false"}, "passed"),
+        ({"passed": 1}, "passed"),
+        ({"passed": 0}, "passed"),
+        ({"passed": None}, "passed"),
+        ({}, "passed"),
+    ],
+)
+def test_invalid_grade_is_isolated(
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_fields: dict[str, object],
+    expected_field: str,
+) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    reports = tmp_path / "reports"
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    for name, fields in (
+        ("calendar", invalid_fields),
+        ("notes", {"task_id": "notes", "passed": True}),
+        ("legacy", {"passed": True}),
+    ):
+        grade = {
+            "type": "grading_result",
+            "task_score": 1,
+            "scores": {"accuracy": 1},
+            **fields,
+        }
+        (traces / f"{name}_ab12.jsonl").write_text(json.dumps(grade))
+
+    def unexpected_call(*args: object) -> None:
+        pytest.fail("An invalid grade must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if hasattr(reporter, "process_one_trace"):
+        settings = {
+            "tasks_dir": str(tasks),
+            "judge_api_key": "unused",
+            "judge_base_url": "",
+            "judge_model_id": "fixture",
+        }
+        results = {
+            path.stem: reporter.process_one_trace(str(path), settings)[1]
+            for path in traces.glob("*.jsonl")
+        }
+    else:
+        args = (str(traces), str(tasks), str(reports), "unused", "", "fixture")
+        reporter.generate_reports(*args)
+        # Simulate an older reader caching a success for the same evidence.
+        cached = reports / "calendar_ab12.json"
+        cached.write_text(
+            json.dumps({**json.loads(cached.read_text()), "status": "succ"})
+        )
+        reporter.generate_reports(*args)
+        results = {p.stem: json.loads(p.read_text()) for p in reports.glob("*.json")}
+
+    assert results["notes_ab12"]["status"] == results["legacy_ab12"]["status"] == "succ"
+    bad = results["calendar_ab12"]
+    assert bad["status"] == "error"
+    assert bad["scores"] == {} and bad["task_score"] == 0
+    assert expected_field in bad["failure_reason"][0]["message"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX C locale")
+@pytest.mark.parametrize("entry", ["analyze.py", "generate_trial_reports.py"])
+@pytest.mark.parametrize("conversation", ["hello", "你好 😀"], ids=["ascii", "utf8"])
+def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    output = tmp_path / "reports"
+    name = "T001_example_abc123"
+    events = [
+        {"type": "conversation", "messages": [{"role": "assistant", "content": conversation}]},
+        {
+            "type": "grading_result",
+            "task_id": "T001_example",
+            "passed": True,
+            "task_score": 1,
+        },
+        {"type": "trace_end", "total_turns": 1},
+    ]
+    (traces / f"{name}.jsonl").write_text(
+        "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+        encoding="utf-8",
+    )
+    (traces / "batch_results.json").write_text("[]", encoding="utf-8")
+    args = [
+        sys.executable,
+        str(SCRIPTS / entry),
+        "--trace-dir", str(traces),
+        "--tasks-dir", str(tmp_path / "tasks"),
+        "--output-dir", str(output),
+    ]
+    report_dir = output
+    if entry == "analyze.py":
+        # A passing trace does not classify failures or call a judge.
+        args.extend([
+            "--judge-api-key", "unused",
+            "--judge-model", "unused",
+            "--judge-base-url", "http://127.0.0.1:1",
+        ])
+        report_dir = output / traces.name / "reports"
+    else:
+        args.append("--no-llm")
+    result = subprocess.run(
+        args,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": "utf-8",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads((report_dir / f"{name}.json").read_text(encoding="utf-8"))
+    assert (report["status"], report["task_score"]) == ("succ", 1)
+
+
+@pytest.mark.parametrize("passed", [True, False])
+@pytest.mark.parametrize(
+    ("field", "matching", "foreign"),
+    [("trace_id", "B", "A"), ("task_id", "calendar", "notes")],
+)
+def test_conflicting_trial_ids_do_not_reuse_scores_or_call_judge(
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    passed: bool,
+    field: str,
+    matching: str,
+    foreign: str,
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+    grade = {
+        "type": "grading_result", "task_id": "calendar", "trace_id": "B",
+        "passed": passed, "task_score": 0.75, "scores": {"accuracy": 1},
+    }
+
+    def write_trial(header_id: str) -> None:
+        events = [
+            {"type": "trace_start", field: header_id},
+            {"type": "trace_end", "total_turns": 2},
+            grade,
+        ]
+        trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+    def report() -> dict:
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            return reporter.process_one_trace(str(trace), settings)[1]
+        reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+        return json.loads((reports / "calendar_ab12.json").read_text())
+
+    def unexpected_call(*args: object) -> None:
+        pytest.fail("Conflicting trial evidence must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if passed:
+        # Prime the analysis cache. Only the header changes, not the grade or end.
+        write_trial(matching)
+        assert report()["status"] == "succ"
+
+    write_trial(foreign)
+    original = trace.read_bytes()
+    result = report()
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert field in result["failure_reason"][0]["message"]
+    assert trace.read_bytes() == original
+
+    if passed:
+        write_trial(matching)
+        assert report()["task_score"] == 0.75
+
+
+def test_legacy_grade_cannot_pass_under_another_task_name(
+    reporter: ModuleType, tmp_path: Path
+) -> None:
+    trace = tmp_path / "calendar_week_ab12.jsonl"
+    trace.write_text(
+        '{"type":"trace_start","task_id":"calendar"}\n'
+        '{"type":"grading_result","passed":true}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="task_id at line 1"):
+        reporter.load_grading_result(str(trace))
+
+
+def test_matching_regrade_cannot_hide_a_foreign_trace_end(reporter, tmp_path):
+    trace = tmp_path / "trial.jsonl"
+    events = [
+        {"type": "message", "trace_id": "A"},
+        {"type": "trace_end", "trace_id": "B"},
+        {"type": "grading_result", "trace_id": "A", "passed": True},
+    ]
+    trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+    with pytest.raises(ValueError, match="trace_id at line 2"):
+        reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"type":"grading_result","passed":false,"passed":true,"task_score":0}',
+        '{"type":"grading_result","passed":true,"passed":false,"task_score":1}',
+    ],
+)
+def test_duplicate_fields_in_one_trace_event_are_rejected(reporter, tmp_path, raw):
+    trace = tmp_path / "trial.jsonl"
+    trace.write_text(raw + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"duplicate field 'passed'.*line 1"):
+        reporter.load_grading_result(str(trace))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"type":"grading_result","task_id":"calendar","passed":false,"passed":true,"task_score":0}',
+        '{"type":"grading_result","task_id":"calendar","passed":true,"passed":false,"task_score":1}',
+    ],
+)
+def test_contradictory_verdict_in_one_event_is_a_trial_error(
+    reporter, tmp_path, monkeypatch, raw
+):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+
+    def report():
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            return reporter.process_one_trace(str(trace), settings)[1]
+        reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+        return json.loads((reports / "calendar_ab12.json").read_text())
+
+    def unexpected_call(*args):
+        pytest.fail("An ambiguous grading event must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    valid = {"type": "grading_result", "task_id": "calendar",
+             "passed": True, "task_score": 0.75}
+    trace.write_text(json.dumps(valid) + "\n", encoding="utf-8")
+    assert report()["status"] == "succ"
+    trace.write_text(raw + "\n", encoding="utf-8")
+
+    result = report()
+
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert "duplicate field 'passed'" in result["failure_reason"][0]["message"]
+
+
+def test_separate_grading_events_still_use_the_last_verdict(reporter, tmp_path):
+    trace = tmp_path / "trial.jsonl"
+    trace.write_text(
+        "\n".join([
+            json.dumps({"type": "grading_result", "passed": False}),
+            json.dumps({"type": "grading_result", "passed": True}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    grading, _ = reporter.load_grading_result(str(trace))
+    assert grading["passed"] is True
+
+
+@pytest.mark.parametrize("bad", [None, "accuracy", {"accuracy": 1}, 42])
+def test_non_list_task_metadata_becomes_empty_lists_in_reports(
+    reporter, tmp_path, monkeypatch, bad
+):
+    tasks = tmp_path / "tasks"
+    traces = tmp_path / "traces"
+    reports = tmp_path / "reports"
+    traces.mkdir()
+    (tasks / "calendar").mkdir(parents=True)
+    (tasks / "calendar" / "task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "calendar",
+                "task_name": "Check appointments",
+                "scoring_components": bad,
+                "primary_dimensions": bad,
+                "judge_rubric": "check",
+            }
+        ),
+        encoding="utf-8",
+    )
+    trace = traces / "calendar_ab12.jsonl"
+    trace.write_text(
+        json.dumps(
+            {
+                "type": "grading_result",
+                "task_id": "calendar",
+                "task_score": 0.25,
+                "passed": False,
+                "scores": {"accuracy": 0.25},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        reporter,
+        "llm_classify_failure",
+        lambda *args: {"category": "incomplete_response", "key_reason_zh": "incomplete"},
+    )
+    if reporter.__name__.endswith("generate_trial_reports"):
+        _, report = reporter.process_one_trace(
+            str(trace),
+            {
+                "tasks_dir": str(tasks),
+                "judge_api_key": "unused",
+                "judge_base_url": "",
+                "judge_model_id": "fixture",
+            },
+        )
+    else:
+        reporter.generate_reports(str(traces), str(tasks), str(reports), "", "", "")
+        report = json.loads((reports / "calendar_ab12.json").read_text(encoding="utf-8"))
+    assert report["task_scoring_components"] == []
+    assert report["task_primary_dimensions"] == []
+
+
+def test_task_metadata_lists_drop_blank_and_non_string_dimensions(reporter, tmp_path):
+    task_dir = tmp_path / "tasks" / "calendar"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "calendar",
+                "scoring_components": [{"name": "accuracy", "weight": 1}],
+                "primary_dimensions": [
+                    "accuracy",
+                    "",
+                    "   ",
+                    None,
+                    7,
+                    {"name": "bad"},
+                    "communication",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = reporter.load_task_info("calendar", str(tmp_path / "tasks"))
+    assert info["scoring_components"] == [{"name": "accuracy", "weight": 1}]
+    assert info["primary_dimensions"] == ["accuracy", "communication"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, True, ["x"], {"name": "x"}])
+def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
+    task_dir = tmp_path / "calendar"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "task_id": "calendar",
+                "task_name": bad,
+                "category": bad,
+                "difficulty": bad,
+                "judge_rubric": bad,
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = report_evidence.load_task_info("calendar", str(tmp_path))
+    assert info["task_name"] == ""
+    assert info["category"] == ""
+    assert info["difficulty"] == ""
+    assert info["judge_rubric"] == ""

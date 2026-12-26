@@ -18,6 +18,15 @@ pub struct LinuxSandboxBackend {
     bridge_socket_stdio: bool,
 }
 
+fn landlock_preflight_error(mode: &str, reason: &str) -> PepError {
+    #[cfg(target_os = "linux")]
+    if linux_sandbox::error::is_startup_diagnostic(reason) {
+        return PepError::BackendStartup(reason.into());
+    }
+    // Older helpers and protocol failures still need the preflight context.
+    PepError::Unsupported(format!("Landlock {mode} preflight failed: {reason}"))
+}
+
 impl LinuxSandboxBackend {
     fn check_landlock(&self, mode: asc_sandbox_types::LandlockMode) -> Result<(), PepError> {
         use asc_sandbox_types::LandlockMode;
@@ -31,10 +40,8 @@ impl LinuxSandboxBackend {
             .env_clear()
             .output()?;
         if !reply.status.success() || reply.stdout != b"landlock-write-v1\n" {
-            return Err(PepError::Unsupported(format!(
-                "Landlock {mode} preflight failed: {}",
-                String::from_utf8_lossy(&reply.stderr).trim()
-            )));
+            let stderr = String::from_utf8_lossy(&reply.stderr);
+            return Err(landlock_preflight_error(mode, stderr.trim()));
         }
         Ok(())
     }
@@ -162,7 +169,11 @@ impl crate::SandboxBackend for LinuxSandboxBackend {
         self.check_landlock(self.options.landlock)?;
         #[cfg(target_os = "linux")]
         if self.options.landlock == asc_sandbox_types::LandlockMode::Required {
-            return crate::supervisor::preflight_landlock(&self.helper, spec, self.options);
+            let result = crate::supervisor::preflight_landlock(&self.helper, spec, self.options)?;
+            if let Some(error) = result.error {
+                return Err(landlock_preflight_error("required", &error));
+            }
+            return Ok(());
         }
         // The bwrap mount plan is backend-specific; other backends validate
         // their own placement inside execute_bound.

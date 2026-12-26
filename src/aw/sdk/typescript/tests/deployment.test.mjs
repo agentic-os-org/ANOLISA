@@ -19,6 +19,7 @@ import { loadDescriptor } from "../src/deployment.mjs";
 import { loadConfiguration } from "../src/configuration.mjs";
 import { createQoderBridge } from "../src/qoder.mjs";
 import { Instance } from "../src/client.mjs";
+import { binary, writeDescriptor } from "./service-fixture.mjs";
 
 const execute = promisify(execFile);
 const fixture = JSON.parse(
@@ -26,7 +27,6 @@ const fixture = JSON.parse(
     new URL("../../tests/fixtures/deployment.json", import.meta.url),
   ),
 );
-const binary = process.env.AW_TEST_BINARY;
 const multiAdapter = JSON.parse(
   await readFile(
     new URL("../../tests/fixtures/target-availability.json", import.meta.url),
@@ -332,21 +332,7 @@ test("CLI descriptors initialize the bridge with no parser executable or native 
     document.spec.events["input.submit"].required = enabled;
     document.spec.daemon.state_dir = f.root + "/state";
     await writeFile(f.options.configFile, JSON.stringify(document));
-    const { stdout } = await execute(
-      binary,
-      [
-        "config",
-        "descriptor",
-        "--config",
-        f.options.configFile,
-        "--agent",
-        "app",
-        "--profile",
-        "qoder-public-hooks",
-      ],
-      { timeout: 10000 },
-    );
-    await writeFile(f.options.descriptorFile, stdout);
+    await writeDescriptor(f.options, "qoder-public-hooks");
     const wiring = await loadConfiguration({
       ...f.options,
       executable: "/missing/aw",
@@ -394,21 +380,7 @@ test("descriptor and parser retain explicit runtime availability", async (t) => 
     document.spec.events["input.submit"].enabled = enabled;
     document.spec.events["input.submit"].required = required;
     await writeFile(f.options.configFile, JSON.stringify(document));
-    const { stdout } = await execute(
-      binary,
-      [
-        "config",
-        "descriptor",
-        "--config",
-        f.options.configFile,
-        "--agent",
-        "app",
-        "--profile",
-        "qoder-public-hooks",
-      ],
-      { timeout: 10000 },
-    );
-    await writeFile(f.options.descriptorFile, stdout);
+    await writeDescriptor(f.options, "qoder-public-hooks");
     for (const descriptorFile of [undefined, f.options.descriptorFile]) {
       for (const availability of [undefined, "native_fallback", "required"]) {
         const options = {
@@ -458,15 +430,7 @@ test("two adapters share target-scoped parser and descriptor availability", asyn
       applicable ? "native:qoder-sdk:Shell" : "native:qwenpaw:Shell",
     ];
     await writeFile(f.options.configFile, JSON.stringify(document));
-    const { stdout } = await execute(
-      binary,
-      [
-        "config", "descriptor", "--config", f.options.configFile,
-        "--agent", "qoder", "--profile", "qoder-public-hooks",
-      ],
-      { timeout: 10000 },
-    );
-    await writeFile(f.options.descriptorFile, stdout);
+    await writeDescriptor(f.options, "qoder-public-hooks", "qoder");
     for (const target of [undefined, "qoder"]) {
       const options = { ...f.options, target, executable: binary };
       const parsed = await loadConfiguration({ ...options, descriptorFile: undefined });

@@ -306,6 +306,16 @@ Function Calling entries may be OpenAI `{"function": {...}}` wrappers, Gemini
 `{name, description, parameters}` declarations. Do not pass `--batch` for this
 shape; non-function tools and fields outside `tools` are preserved.
 
+If any number cannot retain its exact value during schema parsing (for example,
+`18446744073709551617`, `1.234567890123456789`, or `1e-400`), the CLI only removes
+formatting whitespace when that saves tokens. Every number and string literal,
+description, and batch item is retained. This also applies with `--no-stash` and
+in dry-run mode: no descriptions are stashed, and actual or predicted savings
+reflect only lossless compaction. Numeric text inside strings does not trigger
+this check. The Rust/Python `compress_schema` raw-string API returns the complete
+original bytes as `passthrough` without predicting savings. Neither entry can
+recover precision already lost before the caller supplies JSON.
+
 ```bash
 tokenless compress-schema -f request.json
 ```
@@ -332,6 +342,10 @@ Default processing rules:
 | Drop `title` | yes |
 | Remove fenced and inline code, then collapse whitespace in descriptions | yes |
 | Maximum recursion depth | 32 |
+
+After normalization, descriptions at or below their character limit are kept
+without truncation or Stash writes. Longer descriptions are truncated so the
+emitted text, including any recovery instruction, fits within the limit.
 
 Example:
 
@@ -593,6 +607,8 @@ tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
 A missing session ID fails with a non-zero exit instead of a 0% comparison, matching `stats diff --session`. `stats summary --limit` must be a positive integer; `--limit 0` is rejected at parse time, matching `stats diff --limit`.
+
+If either session contains an unreadable record within the selected window, the command exits with a query error and prints no comparison. `--limit` selects the newest records in each session before decoding. Older records outside that window do not affect the comparison.
 
 The percentage fields in `stats summary --json` (`chars_saved_percent`, `tokens_saved_percent`) and in `--compare --json` (`saved_percent`) are all computed as a saved amount divided by the original, uncompressed amount; the summary and compare fields clamp the saved amount to zero while `stats diff --json` keeps negative values. See [Measuring savings → Saving-rate field definitions](measuring-savings.md#saving-rate-field-definitions).
 

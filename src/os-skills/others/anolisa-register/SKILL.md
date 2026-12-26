@@ -35,7 +35,7 @@ anolisa register status
 ```
 Product: ECS
 Consent State: REGISTERED
-Data Upload: active
+Data Reporting: active
 Registered: 2026-06-04 05:46 (via cli)
 Operator: root
 ```
@@ -67,16 +67,32 @@ sudo anolisa unregister
 
 ## 状态字段说明（JSON 格式）
 
+解析 `anolisa register status --json` 时，先确认 `ok` 为 `true`、`command` 为
+`register status`、`schema_version` 为 `1`，再读取 `data` 内的字段。
+如果命令失败或状态缺失，不要推断为未注册。
+
+已注册示例：
+
 ```json
 {
-  "consent_state": "registered",   // registered | unregistered
-  "operator": "root",              // 执行注册的用户
-  "product_type": "ECS",           // 产品类型
-  "registration_time": "2026-06-04T05:46:53Z",
-  "source": "cli",                 // 注册来源
-  "upload_active": true            // 数据上传是否活跃
+  "ok": true,
+  "schema_version": 1,
+  "command": "register status",
+  "data": {
+    "consent_state": "registered",
+    "operator": "root",
+    "product_type": "ECS",
+    "registration_time": "2026-06-04T05:46:53Z",
+    "source": "cli",
+    "upload_active": true
+  },
+  "warnings": []
 }
 ```
+
+`data.consent_state` 的值有 `init`（尚未决定）、`registered`、`unregistered`。
+`operator`、`registration_time`、`source` 可能缺失。实际遥测采集状态请使用
+`anolisa telemetry status` 查询。
 
 ## 共建计划说明
 

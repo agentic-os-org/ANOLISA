@@ -53,6 +53,7 @@ pub(crate) fn collect(config: &aw_config::Configuration) -> Result<Vec<Projected
         .count();
     let mut steps = Vec::new();
     for target in agents.keys() {
+        aw_core::admission::validate_target(config, target)?;
         let excluded = aw_core::admission::projected_out_steps(config, target)?;
         // Projection excludes only enabled steps from the same validated document.
         if enabled_count - excluded.len() > aw_service::MAX_STEPS_PER_BINDING {

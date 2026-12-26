@@ -53,6 +53,31 @@ fn a_skill_link_to_an_ancestor_cannot_claim_its_siblings() {
 }
 
 #[test]
+fn reports_recursive_links_and_empty_skill_directories_without_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_manifest(root);
+    write_skill(root, "other");
+    let skills = root.join("skills");
+    symlink("..", skills.join("ancestor")).unwrap();
+    symlink(".", skills.join("self")).unwrap();
+    fs::create_dir(skills.join("empty")).unwrap();
+    fs::create_dir(skills.join("shared")).unwrap();
+    fs::write(skills.join("shared/notes"), "notes").unwrap();
+
+    let result = load_package(root, None);
+    let package = result.package.unwrap();
+    assert_eq!(package.child_names(Path::new("skills")).unwrap(), ["other"]);
+    let paths = ["skills/ancestor", "skills/empty/SKILL.md", "skills/self"];
+    assert_eq!(result.diagnostics.len(), paths.len());
+    for (diagnostic, path) in result.diagnostics.iter().zip(paths) {
+        assert_eq!(diagnostic.severity, DiagnosticSeverity::SkipSkill);
+        assert_eq!(diagnostic.path, path);
+        assert_eq!(diagnostic.spec_ref, "§7.1");
+    }
+}
+
+#[test]
 fn traverses_search_only_roots_and_skill_directories_without_listing_them() {
     // SAFETY: geteuid has no preconditions and does not retain anything.
     if unsafe { libc::geteuid() } == 0 {

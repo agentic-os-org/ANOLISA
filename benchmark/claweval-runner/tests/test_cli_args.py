@@ -250,3 +250,66 @@ class TestTaskTypeFlags:
                 main()
                 args = mock_run.call_args[0][0]
                 assert args.task == 'C01zh_mortgage_prepay'
+
+
+class TestSingleTaskPathValidation:
+    """Test single-task path normalization and rejection in CLI and resolve_task."""
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["ce-runner", "run", ""],
+            ["ce-runner", "run", "   "],
+            ["ce-runner", ""],
+            ["ce-runner", "run", "bad\x00task"],
+        ],
+    )
+    def test_cli_rejects_blank_or_nul_task_path(self, argv):
+        from ce_runner.run_task import main
+
+        with patch.object(sys, "argv", argv), patch("ce_runner.run_task.run_single") as mock_run:
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 2
+            mock_run.assert_not_called()
+
+    def test_cli_trims_and_expands_tilde_task_path(self, tmp_path, monkeypatch):
+        from ce_runner.run_task import main
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        expected = tmp_path / "tasks" / "T001"
+        for argv in (["ce-runner", "run", "  ~/tasks/T001  "], ["ce-runner", "  ~/tasks/T001  "]):
+            with patch.object(sys, "argv", argv), patch("ce_runner.run_task.run_single") as mock_run:
+                main()
+                assert Path(mock_run.call_args[0][0].task) == expected
+
+    @pytest.mark.parametrize("bad_path", ["", "   ", "bad\x00task", None])
+    def test_resolve_task_rejects_invalid_even_with_cwd_manifest(self, tmp_path, monkeypatch, bad_path):
+        from ce_runner.run_task import resolve_task
+
+        (tmp_path / "task.yaml").write_text("task_id: T001_cwd\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit) as exc:
+            resolve_task(bad_path)
+        assert exc.value.code == 1
+
+    def test_resolve_task_expands_tilde_and_rejects_dir_manifest(self, tmp_path, monkeypatch):
+        from ce_runner.run_task import resolve_task
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        task_dir = tmp_path / "my_tasks" / "T001"
+        task_dir.mkdir(parents=True)
+        task_yaml = task_dir / "task.yaml"
+        task_yaml.write_text("task_id: T001\n", encoding="utf-8")
+        assert tuple(Path(p) for p in resolve_task("  ~/my_tasks/T001  ")) == (
+            task_yaml.resolve(),
+            task_dir.resolve(),
+        )
+
+        bad_dir = tmp_path / "dir_manifest"
+        (bad_dir / "task.yaml").mkdir(parents=True)
+        with pytest.raises(SystemExit) as exc:
+            resolve_task(str(bad_dir))
+        assert exc.value.code == 1

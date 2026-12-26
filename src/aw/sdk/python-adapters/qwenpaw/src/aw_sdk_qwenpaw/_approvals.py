@@ -6,7 +6,6 @@ from functools import wraps
 from importlib.metadata import version
 import json
 import logging
-from pathlib import Path
 
 from agentscope.agent import Agent
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
@@ -22,6 +21,7 @@ from aw_sdk._agentscope_reply import (
     require_open_reply,
     resume_calls,
     tool_arguments,
+    tool_directory,
 )
 from aw_sdk.configuration import load_configuration
 from qwenpaw.agents.react_agent import QwenPawAgent
@@ -98,12 +98,7 @@ class Call:
 
     def directory(self):
         value = self.middleware.tool_cwd(self.tool, json.loads(self.raw))
-        if value is None:
-            return None
-        path = Path(value)
-        if not path.is_absolute() or not path.is_dir():
-            raise AwError("qwenpaw_effective_cwd_required")
-        return str(path.resolve(strict=True))
+        return tool_directory(value, AwError("qwenpaw_effective_cwd_required"))
 
     def check_arguments(self, arguments):
         if encode(arguments) != encode(self.arguments):
@@ -168,26 +163,27 @@ class Middleware(MiddlewareBase):
             **fields,
         }
         for hook in self.task.routes["hooks"]:
-            if hook["event"] == event:
-                try:
-                    code, output, _ = await self.task.invoke_native(hook, payload)
-                except Exception as error:
-                    logging.getLogger(__name__).warning("AW approval unavailable error=%s", type(error).__name__)
-                    if event == "permission.request":
-                        return False
-                    return not any(
-                        h["event"] == event and enforces_tool(h, block.name)
-                        for h in self.task.routes["hooks"]
-                    )
-                if approval:
-                    approval.verify()
-                if event == "tool.before" and not enforces_tool(hook, block.name):
-                    continue
-                if code == 2:
+            if hook["event"] != event:
+                continue
+            try:
+                code, output, _ = await self.task.invoke_native(hook, payload)
+            except Exception as error:
+                logging.getLogger(__name__).warning("AW approval unavailable error=%s", type(error).__name__)
+                if event == "permission.request":
                     return False
-                if code or output:
-                    logging.getLogger(__name__).warning("AW approval response invalid")
-                    return False
+                return not any(
+                    h["event"] == event and enforces_tool(h, block.name)
+                    for h in self.task.routes["hooks"]
+                )
+            if approval:
+                approval.verify()
+            if event == "tool.before" and not enforces_tool(hook, block.name):
+                continue
+            if code == 2:
+                return False
+            if code or output:
+                logging.getLogger(__name__).warning("AW approval response invalid")
+                return False
         return True
 
     async def on_reply(self, agent, input_kwargs, next_handler):

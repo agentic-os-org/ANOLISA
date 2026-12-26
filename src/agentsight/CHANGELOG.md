@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.19.1
+
+### Fixes
+- Retain multiline SSE frames split across reads, report invalid stored token JSON, and honor collector stop signals before scanning and at zero interval.
+- Preserve request evidence in long causal steps. Recognize ChatML tool replies and role aliases, and count developer prompt tokens.
+- Keep embedded trajectory reference IDs distinct and use the latest Hermes activity timestamp.
+- Preserve cache-only usage in batch ATIF exports and group latency results case-insensitively, matching the database collation.
+- Resolve duplicate static SSL read candidates and reject non-decimal epoch values in Dashboard URL filters.
+- Validate capture and fault-report totals and h2load counts, count timestamped resource samples, and align repeated A/B sample times.
+- Skip the enforcer when the kernel release contains only whitespace, and fix make fragment resolution in checkout paths containing spaces.
+
+## 0.19.0
+
+### Deployment
+- On Linux 7.0, the packaged service launcher skips the optional enforcer because of an eBPF verifier incompatibility. The main service still starts trace and Dashboard. The enforcer binary remains packaged; invoking it directly does not apply the launcher's kernel check.
+
+### Fixes
+- Detect structured SSE errors with numeric codes or statuses, and read nested `response.error` when the top-level `error` is null or empty.
+- Preserve image-only user turns and `input_text` blocks in batch ATIF exports. Merge sparse Claude usage snapshots without dropping prior input and cache counters; Claude requests sharing a message ID are counted separately when their request IDs differ.
+- In Dashboard, deduplicate same-PID resource samples within each one-second bucket and clear stale chart or trace data when filters change. Validate restored time ranges and use the last successful query's filters for Token Savings links.
+- Cancel outstanding reuse-label and LLM-judging requests when leaving the page, prevent duplicate actions from rapid clicks, and preserve active filters when refreshing a rejudged row.
+
 ## 0.18.1
 
 ### Security

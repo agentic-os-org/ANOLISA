@@ -16,11 +16,18 @@
 
 import json
 import logging
+import os
 import re
+import stat
 import time
+import unicodedata
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from math import floor, isfinite
+from pathlib import Path
 from typing import Any
+
+from swe_runner.common.dataset_registry import expand_home_path
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +47,13 @@ class ExtractionError(Exception):
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# Anchor the fraction to the clock, before any offset. fromisoformat validates
+# both calendar and week dates, including their compact forms.
+_ISO_SUBMICROSECONDS = re.compile(
+    r"\d{4}(?:-?\d{2}-?\d{2}|-?W\d{2}(?:-?\d)?)"
+    r".\d{2}(?::?\d{2}){0,2}[.,]\d{6}(\d{1,3})",
+    re.ASCII | re.DOTALL,
+)
 
 
 def ns_to_iso(ns: int) -> str:
@@ -86,8 +100,24 @@ def parse_time_value(value: str) -> int:
     # (dt.timestamp() * 1e9) injects binary floating-point error into the
     # nanosecond result and rounds the maximum supported datetime into the
     # next year. timedelta components are exact for every supported date.
-    delta = dt - datetime(1970, 1, 1, tzinfo=UTC)
-    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+    delta = dt - _EPOCH
+    fraction = _ISO_SUBMICROSECONDS.match(normalized)
+    remainder_ns = int(fraction[1].ljust(3, "0")) if fraction else 0
+    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000 + remainder_ns
+
+
+def _read_unique_json(path: Path, *, kind: str, encoding: str = "utf-8") -> object:
+    """Detect repeated fields before the JSON decoder discards earlier values."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ExtractionError(f"{path}: duplicate {kind} field {key!r}")
+            fields[key] = value
+        return fields
+
+    return json.loads(path.read_text(encoding=encoding), object_pairs_hook=unique_fields)
 
 
 def parse_json_column(raw: str | None) -> list[Any]:
@@ -127,6 +157,81 @@ def extract_issue_id(text: str | None) -> str | None:
     return None
 
 
+def _probe_path_is_dir(
+    entry: Path,
+    *,
+    label: str,
+    target: Path,
+    allow_broken_symlink: bool = False,
+) -> bool | None:
+    """Return True for a dir/dir-symlink, False for non-dir, None if absent."""
+    try:
+        info = os.lstat(entry)
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as exc:
+        raise ExtractionError(f"Invalid {label}: ancestor of {target} is not a directory") from exc
+    except OSError as exc:
+        raise ExtractionError(f"Invalid {label}: cannot access {target}: {exc}") from exc
+
+    if not stat.S_ISLNK(info.st_mode):
+        return stat.S_ISDIR(info.st_mode)
+    try:
+        return stat.S_ISDIR(os.stat(entry).st_mode)
+    except FileNotFoundError:
+        return None if allow_broken_symlink else False
+    except NotADirectoryError as exc:
+        raise ExtractionError(f"Invalid {label}: ancestor of {target} is not a directory") from exc
+    except OSError as exc:
+        raise ExtractionError(f"Invalid {label}: cannot access {target}: {exc}") from exc
+
+
+def resolve_trace_io_path(
+    value: str | Path,
+    *,
+    label: str,
+    expect_dir: bool = False,
+    expect_file: bool = False,
+) -> Path:
+    """Validate and resolve a trace I/O path before disk scans or writes."""
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ExtractionError(f"Invalid {label}: path must be non-empty")
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ExtractionError(f"Invalid {label}: path must not contain control characters")
+    if not raw.startswith("~"):
+        path = Path(raw)
+        if str(path).startswith("~"):
+            path = Path.cwd() / path
+    else:
+        try:
+            path = expand_home_path(raw)
+        except (ValueError, RuntimeError) as exc:
+            raise ExtractionError(f"Invalid {label}: {exc}") from exc
+        if any(unicodedata.category(ch) == "Cc" for ch in str(path)):
+            raise ExtractionError(f"Invalid {label}: path must not contain control characters")
+
+    if not expect_dir and not expect_file:
+        return path
+
+    is_dir = _probe_path_is_dir(path, label=label, target=path, allow_broken_symlink=expect_file)
+    if is_dir is None:
+        for ancestor in path.parents:
+            anc_is_dir = _probe_path_is_dir(ancestor, label=label, target=path)
+            if anc_is_dir is None:
+                continue
+            if not anc_is_dir:
+                raise ExtractionError(f"Invalid {label}: ancestor {ancestor} is not a directory")
+            break
+        return path
+
+    if expect_dir and not is_dir:
+        raise ExtractionError(f"Invalid {label}: expected a directory, got {path}")
+    if expect_file and is_dir:
+        raise ExtractionError(f"Invalid {label}: expected a file, got directory {path}")
+    return path
+
+
 def sanitize_path_component(value: str | None) -> str:
     """Make a string safe for use as a directory name."""
     if not value:
@@ -142,49 +247,51 @@ def sanitize_path_component(value: str | None) -> str:
 
 
 def _safe_int(value: object) -> int | None:
-    """Convert a measurement to int; None when the value is unreadable."""
-    """
-    A missing key (None input) keeps the historical default of 0, but a
-    present, non-numeric string returns None so the analysis layer can
-    exclude it from statistics instead of conflating it with a measured
-    zero ({"n/a", "30"} must not average to 15) or crashing on int()."""
+    """Keep missing or blank counts at zero and exclude invalid counts from statistics."""
     if value is None:
         return 0
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if value >= 0 else None
     if isinstance(value, float):
-        return int(value) if isfinite(value) else None
-    if isinstance(value, str) and value.strip():
+        # Check the sign before truncation so a negative fraction cannot become a measured zero.
+        return int(value) if isfinite(value) and value >= 0 else None
+    if isinstance(value, str):
+        if not value.strip():
+            return 0
         # Trace JSON 来自手工编辑或第三方目录：非数字字符串是无效测量，
         # 不是测得的 0——返回 None 让调用方排除出统计并保留原始值诊断。
         try:
-            return int(value)
+            count = int(value)
         except ValueError:
             return None
-    return 0
+        return count if count >= 0 else None
+    # Lists, mappings, and other non-scalar JSON values are invalid
+    # measurements, not measured zeros.
+    return None
 
 
-def _mean(values: list[int]) -> float:
-    """Return the arithmetic mean for a non-empty list, else 0.0."""
-    if not values:
-        return 0.0
-    return sum(values) / len(values)
+def _mean(values: list[int]) -> Fraction:
+    """Keep integer counts exact until the CSV precision is known."""
+    return Fraction(sum(values), len(values)) if values else Fraction(0)
 
 
-def _trimmed_mean(values: list[int], trim_ratio: float) -> float:
+def _trimmed_mean(values: list[int], trim_ratio: float) -> Fraction:
     """Return the trimmed mean for a list, falling back to the mean when needed."""
     if not values:
-        return 0.0
+        return Fraction(0)
 
     ordered = sorted(values)
-    trim_count = floor(len(ordered) * trim_ratio)
+    trim_count = floor(len(ordered) * Fraction(str(trim_ratio)))
     if trim_count == 0 or (trim_count * 2) >= len(ordered):
         return _mean(ordered)
     return _mean(ordered[trim_count:-trim_count])
 
 
-def _format_metric(value: float) -> str:
-    """Format a metric value for CSV output."""
-    return f"{value:.2f}"
+def _format_metric(value: Fraction) -> str:
+    """Round once to hundredths, including exact ties to even."""
+    hundredths = round(value * 100)
+    whole, remainder = divmod(abs(hundredths), 100)
+    sign = "-" if hundredths < 0 else ""
+    return f"{sign}{whole}.{remainder:02d}"

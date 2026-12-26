@@ -15,7 +15,7 @@ RuntimeDirectoryMode=0755
 # Keep the lock inode across stop/restart. The daemon safely reclaims stale sockets.
 RuntimeDirectoryPreserve=yes
 UMask=0077
-StateDirectory=agent-sec/skillsec
+StateDirectory=agent-sec/skillsec agent-sec/policy
 StateDirectoryMode=0700
 LogsDirectory=agent-sec
 LogsDirectoryMode=0700

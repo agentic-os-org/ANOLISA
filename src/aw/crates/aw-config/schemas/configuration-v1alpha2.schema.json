@@ -73,6 +73,13 @@
               "minItems": 1,
               "maxItems": 128
             },
+            "reply": { "const": "decision" },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 55000,
+              "default": 1000
+            },
             "effect": {
               "enum": [
                 "observe",
@@ -166,6 +173,12 @@
                   {
                     "required": [
                       "command"
+                    ]
+                  },
+                  { "required": ["reply"] },
+                  {
+                    "required": [
+                      "timeout_ms"
                     ]
                   },
                   {

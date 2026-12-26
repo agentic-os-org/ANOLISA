@@ -35,6 +35,8 @@ struct FakeState {
     prompts: Vec<String>,
     answers: Vec<(AcpV1RequestId, AcpV1PermissionDecision)>,
     cancelled: bool,
+    cancel_fails: bool,
+    prompt_returns_after: Option<Instant>,
     shutdown: bool,
     disconnected: bool,
 }
@@ -49,6 +51,11 @@ impl AcpSessionBackend for FakeBackend {
         Ok(())
     }
     fn prompt(&self, text: String) -> Result<(), AcpSessionDriverError> {
+        if let Some(deadline) = self.0.lock().unwrap().prompt_returns_after {
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining);
+            }
+        }
         self.0.lock().unwrap().prompts.push(text);
         Ok(())
     }
@@ -73,6 +80,9 @@ impl AcpSessionBackend for FakeBackend {
     }
     fn cancel(&self) -> Result<(), AcpSessionDriverError> {
         let mut state = self.0.lock().unwrap();
+        if state.cancel_fails {
+            return Err(AcpSessionDriverError::CancellationPending);
+        }
         state.cancelled = true;
         state
             .events
@@ -2021,6 +2031,113 @@ fn cancellation_waits_for_terminal_before_public_completion() {
             turn_id: observed,
             outcome: TurnOutcome::Cancelled
         } if observed == turn_id
+    ));
+    assert_eq!(
+        port.next_event(Instant::now() + Duration::from_millis(1)),
+        Err(AgentRuntimePortError::Terminal)
+    );
+}
+
+#[test]
+fn expired_prompt_deadline_settles_the_port() {
+    let events = vec![
+        observed(AcpV1Observation::Initialized {
+            agent_info: None,
+            capabilities: Default::default(),
+        }),
+        observed(AcpV1Observation::SessionOpened {
+            session_id: "session".into(),
+        }),
+    ];
+    let (mut port, state, identity) = test_port(
+        events,
+        Normalizer {
+            request_id: RequestId::new(),
+            mismatch: false,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    state.lock().unwrap().prompt_returns_after = Some(deadline);
+    open(&mut port, &identity);
+    port.next_event(deadline + Duration::from_secs(1)).unwrap();
+
+    assert_eq!(
+        port.dispatch(
+            AgentRuntimeCommand::Prompt {
+                run_id: identity.run_id,
+                turn_id: TurnId::new(),
+                input: vec![ContentPart::Text {
+                    text: BoundedText::new("inspect").unwrap(),
+                }],
+            },
+            deadline,
+        ),
+        Err(AgentRuntimePortError::Deadline {
+            operation: "prompt"
+        })
+    );
+    assert!(state.lock().unwrap().cancelled);
+    let terminal = port
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        terminal.event,
+        AgentRuntimeEvent::TransportFailed { ref error }
+            if error.code.as_str() == "acp_prompt_deadline"
+    ));
+    assert_eq!(
+        port.next_event(Instant::now() + Duration::from_millis(1)),
+        Err(AgentRuntimePortError::Terminal)
+    );
+}
+
+#[test]
+fn prompt_deadline_settles_the_port_when_cancel_fails() {
+    let events = vec![
+        observed(AcpV1Observation::Initialized {
+            agent_info: None,
+            capabilities: Default::default(),
+        }),
+        observed(AcpV1Observation::SessionOpened {
+            session_id: "session".into(),
+        }),
+    ];
+    let (mut port, state, identity) = test_port(
+        events,
+        Normalizer {
+            request_id: RequestId::new(),
+            mismatch: false,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    {
+        let mut state = state.lock().unwrap();
+        state.prompt_returns_after = Some(deadline);
+        state.cancel_fails = true;
+    }
+    open(&mut port, &identity);
+    port.next_event(deadline + Duration::from_secs(1)).unwrap();
+
+    assert_eq!(
+        port.dispatch(
+            AgentRuntimeCommand::Prompt {
+                run_id: identity.run_id,
+                turn_id: TurnId::new(),
+                input: vec![ContentPart::Text {
+                    text: BoundedText::new("inspect").unwrap(),
+                }],
+            },
+            deadline,
+        ),
+        Err(AgentRuntimePortError::Transport)
+    );
+    let terminal = port
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        terminal.event,
+        AgentRuntimeEvent::TransportFailed { ref error }
+            if error.code.as_str() == "acp_prompt_deadline"
     ));
     assert_eq!(
         port.next_event(Instant::now() + Duration::from_millis(1)),

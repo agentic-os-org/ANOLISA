@@ -46,14 +46,14 @@ class ConcurrentConfigTests(unittest.TestCase):
         publish = self.apply.__globals__["write_private_json"]
         attempts = []
 
-        def overlap(path: Path, data: dict) -> None:
+        def overlap(path: Path, data: dict, **kwargs) -> None:
             # This writer already computed its merge. Any concurrent success
             # here would be silently lost at the pending replacement.
             files = (path, self.backup)
             before = {p: p.read_bytes() for p in files if p.exists()}
             attempts.append(self.other_writer())
             self.assertEqual({p: p.read_bytes() for p in files if p.exists()}, before)
-            publish(path, data)
+            publish(path, data, **kwargs)
 
         with (
             patch.dict(self.apply.__globals__, write_private_json=overlap),

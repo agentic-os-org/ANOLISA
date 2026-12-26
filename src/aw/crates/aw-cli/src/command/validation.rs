@@ -1,26 +1,39 @@
 //! Validate configuration and policy scope with the public human or JSON report.
 
+use crate::configuration::{self, Binding};
 use crate::output::{Outcome, ValidationError};
 use aw_service::launch_service::config_revision;
-use std::{fs::File, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
-fn read(path: &str, input: Option<&'static str>) -> Result<Vec<u8>, ValidationError> {
-    let io = |source| ValidationError::Io { source, input };
+// Read one extra byte so the caller can report an oversized document.
+fn read_document(path: &Path, kind: &str) -> io::Result<Vec<u8>> {
+    // A FIFO can block on open before we can check the file descriptor.
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(io)?;
-    if !file.metadata().map_err(io)?.is_file() {
-        return Err(io(std::io::Error::other(
-            "configuration must be a regular file",
-        )));
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(format!("{kind} must be a regular file")));
     }
     let mut bytes = Vec::new();
     file.take(aw_config::MAX_DOCUMENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn read_binding(path: &Path) -> crate::cli::Result<Vec<u8>> {
+    let bytes = read_document(path, "deployment binding")?;
+    if bytes.len() > aw_config::MAX_DOCUMENT_BYTES {
+        return Err("file exceeds byte limit".into());
+    }
+    Ok(bytes)
+}
+
+fn read(path: &Path, input: Option<&'static str>) -> Result<Vec<u8>, ValidationError> {
+    read_document(path, "configuration").map_err(|source| ValidationError::Io { source, input })
 }
 
 fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
@@ -30,11 +43,8 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
     };
     let validator = aw_config::Validator::new().map_err(configuration)?;
     let candidate_path = Path::new(&options.config);
-    let candidate_bytes = read(
-        &options.config,
-        options.against.as_ref().map(|_| "candidate"),
-    )?;
     let candidate_input = options.against.as_ref().map(|_| "candidate");
+    let candidate_bytes = read(candidate_path, candidate_input)?;
     let candidate_value = aw_config::parse_value(&candidate_bytes).map_err(|source| {
         ValidationError::Configuration {
             source,
@@ -44,7 +54,7 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
     if candidate_value["apiVersion"] == "aw/v1alpha2"
         && options.binding.is_none()
         && options.against.is_none()
-        && crate::configuration::default_binding(candidate_path)
+        && aw_config::default_binding(candidate_path)
             .symlink_metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
@@ -61,14 +71,9 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
             projected_out_steps: Vec::new(),
         });
     }
-    let load = |path: &str, input| -> Result<_, ValidationError> {
-        let bytes = read(path, input)?;
-        let loaded = crate::configuration::from_bytes(
-            Path::new(path),
-            bytes,
-            options.binding.as_deref().map(Path::new),
-        )
-        .map_err(|source| ValidationError::Deployment { source, input })?;
+    let load = |path, bytes, binding, input| -> Result<_, ValidationError> {
+        let loaded = configuration::expand(path, bytes, binding, read_binding)
+            .map_err(|source| ValidationError::Deployment { source, input })?;
         let revision = config_revision(&loaded.bytes);
         let parsed = validator
             .parse(&loaded.bytes)
@@ -76,11 +81,16 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
         Ok((parsed, revision, loaded))
     };
     let (candidate, revision, loaded) = load(
-        &options.config,
-        options.against.as_ref().map(|_| "candidate"),
+        candidate_path,
+        candidate_bytes,
+        Binding::Selectable(options.binding.as_deref().map(Path::new)),
+        candidate_input,
     )?;
     let baseline_config_revision = if let Some(path) = &options.against {
-        let (baseline, baseline_revision, _) = load(path, Some("baseline"))?;
+        let path = Path::new(path);
+        let input = Some("baseline");
+        let (baseline, baseline_revision, _) =
+            load(path, read(path, input)?, Binding::Baseline, input)?;
         baseline
             .validate_policy_update(&candidate)
             .map_err(configuration)?;

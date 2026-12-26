@@ -62,6 +62,22 @@ RPM 安装到系统级 FHS 路径：
 | OpenClaw 适配器 bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | 文档 | `/usr/share/doc/agent-memory/` |
 
+使用 stdio MCP 客户端时，请保持 `anolisa-memory@.service` 禁用，按下方的
+[集成配置](#集成配置)让客户端直接启动服务。单独通过 `systemctl --user`
+启动单元时，没有客户端发送 `initialize` 请求，服务会退出。只有客户端能建立新会话，
+因此模板使用 `Restart=no`。如果之前按旧提示单独启用了该实例，切换到客户端之前，
+先运行 `systemctl --user disable --now "anolisa-memory@$USER.service"` 停止并禁用它。
+
+仅在启动器能将客户端请求送到服务的标准输入，并在整个会话中把标准输出传回客户端时，
+才使用此模板。此时，首次启动前请以运行该单元的用户创建状态目录：
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+如果目录不存在，systemd 无法应用服务的可写路径，可能在启动 Agent Memory 之前报
+`status=226/NAMESPACE`。
+
 ### 源码构建（开发者）
 
 ```bash
@@ -73,6 +89,11 @@ make install       # install to ~/.local
 ```
 
 以普通用户运行上述命令，可执行文件安装到 `~/.local/bin/agent-memory`。
+
+仅 `INSTALL_PROFILE=system` 会安装 tmpfiles 规则，默认路径为
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`。如需更改目录，请在安装和卸载时将
+`TMPFILESDIR` 设为相同的绝对路径。用户服务将会话保存在
+`%t/anolisa/sessions/%i`，启动时允许旧目录 `/run/anolisa` 缺失。
 
 源码安装默认使用 `anolisa` 命名空间。旧源码安装的文件仍保留在原布局中；
 使用 `make install AWPRJ=` 继续管理原布局，或先带上原安装的路径覆盖参数运行
@@ -95,7 +116,9 @@ make remote-test    # 同上 + 跑测试 + clippy
 
 ### Claude Code / Cursor / Continue / 任意 stdio MCP 客户端
 
-在 MCP 配置中添加：
+在 MCP 客户端配置中添加以下内容。将 `alice` 替换为你的用户 ID，并将 `command`
+设为已安装程序的绝对路径。示例使用 RPM 路径，源码安装时请使用 `make install`
+输出的命令路径。不传参数时默认执行 `serve`。
 
 ```json
 {
@@ -111,6 +134,9 @@ make remote-test    # 同上 + 跑测试 + clippy
   }
 }
 ```
+
+在客户端发起连接，确认初始化后 `tools/list` 返回 Agent Memory 的工具列表。
+客户端断开连接时会关闭服务的标准输入，会话随之结束。
 
 描述符列出工具名，支持自动发现的客户端可直接识别。普通用户源码安装的路径为
 `${XDG_DATA_HOME:-$HOME/.local/share}/anolisa/agent-memory/mcp-servers/agent-memory.json`；
@@ -284,7 +310,7 @@ sandbox 会话还有一层独立策略：默认 sandbox 不开放记忆工具，
 | `mem_write` | `path`、`content` | `overwrite` | `wrote N bytes to <path>` |
 | `mem_append` | `path`、`content` | — | `appended N bytes to <path>` |
 | `mem_edit` | `path`、`old_str`、`new_str` | — | `edited <path>`（`old_str` 须唯一命中） |
-| `mem_list` | — | `dir`、`recursive`、`glob` | `{name, type, size, mtime}` 数组，上限 5000 条（仅在省略额外匹配条目时写入日志告警；恰好 5000 条不告警） |
+| `mem_list` | — | `dir`、`recursive`、`glob` | `{path, kind, size}` 数组，上限 5000 条（仅在省略额外匹配条目时写入日志告警；恰好 5000 条不告警） |
 | `mem_grep` | `pattern` | `dir`、`type`、`max`、`case_insensitive` | `{path, line, text}` 数组 |
 | `mem_diff` | `path1`、`path2` | — | unified diff |
 | `mem_mkdir` | `path` | — | `created <path>` |
@@ -532,9 +558,14 @@ context/project-overview.md
 
 | 策略 | 适用 | 行为 |
 |------|------|------|
-| `userland`（默认） | 任意环境 | mount 仅普通目录，沙箱由 `openat2` 强制 |
+| `userland` | 任意环境 | mount 仅普通目录，沙箱由 `openat2` 强制 |
 | `userns` | Linux ≥ 4.6 且允许 unprivileged user namespace | `unshare` 进入新 user+mount namespace，挂私有 tmpfs 再 bind-mount backing 目录；宿主侧进程看不到 `/mnt/memory/<ns>/` |
-| `auto` | 运行时探测 | 先尝试 `userns`，任何错误回退 `userland` |
+| `auto`（CLI 默认值） | 运行时探测 | 先尝试 `userns`，遇到可恢复的错误时回退到 `userland` |
+
+可选的用户单元 `anolisa-memory@.service` 设置了 `MEMORY_MOUNT_STRATEGY=userland`。
+该单元的系统调用过滤器可能在 `auto` 探测回退前用 `SIGSYS` 终止进程。
+单元直接使用存储目录。请确保该目录可写，并将客户端连接到标准输入和标准输出。
+使用 stdio MCP 客户端时，建议让客户端直接启动 `agent-memory serve`。
 
 ### 版本控制
 
@@ -665,17 +696,24 @@ min_artifact_age_secs = 86400
 
 ### 环境变量
 
-每个配置项都有对应 `MEMORY_*` 环境变量，优先级：**env > config.toml > default**。
+环境变量优先于 `config.toml`，配置文件优先于内置默认值。
+挂载配置合法时，`--mount-strategy` 优先于 `MEMORY_MOUNT_STRATEGY`。
+程序先加载配置，再应用命令行参数，因此该参数无法覆盖非法的环境变量值。
+
+对于 `MEMORY_PROFILE`、`MEMORY_SESSION_END` 和 `MEMORY_MOUNT_STRATEGY`，
+agent-memory 会去除首尾空白并忽略大小写。空值或纯空白值视为未设置，
+沿用配置文件中的值或默认值。其他无法识别的非空值或非 UTF-8 输入会使程序
+在创建挂载或打开会话前终止启动，退出码为 1。
 
 | 环境变量 | 说明 | 默认 |
 |----------|------|------|
 | `USER_ID` | 用户标识（校验；非法值 warn 后忽略） | — |
-| `MEMORY_PROFILE` | 配置档位（basic/advanced/expert） | advanced |
+| `MEMORY_PROFILE` | 工具档位（`basic`、`advanced` 或 `expert`） | advanced |
 | `MEMORY_BASE_DIR` | 记忆仓根目录 | `~/.anolisa/memory` |
 | `MEMORY_SESSION_DIR` | 会话根目录 | `/run/anolisa/sessions` |
 | `MEMORY_SESSION_ID` | 固定当前会话 id（`mem_promote` 必须设） | 新生成 `ses_<random>` |
-| `MEMORY_SESSION_END` | 会话结束动作（discard/keep） | discard |
-| `MEMORY_MOUNT_STRATEGY` | mount 策略（auto/userland/userns） | auto |
+| `MEMORY_SESSION_END` | 会话结束动作（`discard` 或 `keep`） | discard |
+| `MEMORY_MOUNT_STRATEGY` | `auto`（别名 `default`）、`userland`（别名 `home`）或 `userns`（别名 `user-ns` 和 `namespace`） | auto |
 | `MEMORY_MAX_READ_BYTES` | 单次读取上限 | 1 MiB |
 | `MEMORY_MAX_WRITE_BYTES` | 单次写入上限 | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | 单次追加上限 | 4 MiB |
@@ -853,8 +891,14 @@ CI 跑 `fmt --check` + `clippy -D warnings` + `cargo test`，Rust 锁定 1.89。
 
 ### 交互式 `mcp-harness`
 
+在 Linux 上先构建服务端，再让测试工具使用刚构建的二进制文件。如果不指定
+`--binary`，测试工具会从 `PATH` 查找 `agent-memory`，可能启动的是另一个版本。
+
 ```bash
-cargo run --example mcp-harness -- /tmp/mem-test
+cd src/agent-memory
+cargo build --locked --bin agent-memory --target-dir target
+data_dir=$(mktemp -d)
+cargo run --locked --example mcp-harness -- "$data_dir" --binary ./target/debug/agent-memory
 ```
 
 | 命令 | 说明 |
@@ -864,7 +908,9 @@ cargo run --example mcp-harness -- /tmp/mem-test
 | `help` | 帮助 |
 | `quit` | 退出 |
 
-预置场景：`--scenario full` / `git --git` / `promote` / `--verbose`（打印 JSON-RPC）。
+若要运行预置场景而不是进入交互模式，在最后一条命令后加上 `--scenario full`、
+`--scenario git` 或 `--scenario promote`。`git` 场景会自动启用 Git 版本管理。
+加上 `--verbose` 可打印原始 JSON-RPC 消息。
 
 ### 直发 JSON-RPC（协议级调试）
 
@@ -923,7 +969,9 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` 报 `libsystemd`/`nix` 错 | 宿主非 Linux | `make remote-build` / `remote-test` |
 | `tools/call memory_search` 返 `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` 隐藏 Tier B | 切回 `advanced`，或直接用 Tier A |
 | 配置项 typo 被悄悄忽略 | — | 现已硬失败，看启动 stderr 报错并修正 |
-| `mem_log` 返回 `[]` 即使有写入 | git 版本控制未启用 | `MEMORY_GIT_ENABLED=true MEMORY_GIT_AUTO_COMMIT=true` |
+| 启动时退出码为 1，或进程管理器反复重启服务 | `MEMORY_PROFILE`、`MEMORY_SESSION_END` 或 `MEMORY_MOUNT_STRATEGY` 值非法 | 查看 stderr 中的变量名、实际值和允许值。在启动配置中修正或取消设置该变量，再重启服务。 |
+| `mem_log` 报告 Git 版本控制已禁用 | Git 版本控制已禁用 | 设置 `MEMORY_GIT_ENABLED=true` |
+| 写入后 `mem_log` 返回 `[]` | 没有符合查询条件的提交 | 检查路径过滤条件，以及写入内容是否已提交 |
 | 索引检索对刚写入的内容查不到 | 还在 200 ms debounce 窗口内 | 重试，或用 `mem_grep`（直接走文件系统正则，不依赖索引） |
 | 启动警告 `index unavailable` 并包含 `duplicate column name`，之后检索一直不可用 | 旧版在多个客户端同时打开同一索引时可能重复执行数据库迁移 | 更新 agent-memory，等待其他客户端启动完成后重启受影响的 MCP 客户端，并保留记忆文件。若仍有同样警告，检查索引的 schema；旧竞态已经造成的不一致索引可能需要修复 |
 | `mem_promote` 报 `session not found` | `MEMORY_SESSION_ID`/`MEMORY_SESSION_DIR` 未设或 scratch 不存在 | 见 Promote 工作流 |

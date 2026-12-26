@@ -423,11 +423,11 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> TargetDeploymentClient
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn failure(error: &AgentSightClientError) -> Failure {
+pub(super) fn failure(error: &AgentSightClientError) -> Failure {
     Failure::new(
         match error.kind {
             AgentSightClientErrorKind::Retryable => FailureKind::Retryable,

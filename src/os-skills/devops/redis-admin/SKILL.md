@@ -187,11 +187,11 @@ redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len
 redis-cli --raw SLOWLOG GET 10
 ```
 
-If the slowlog is disabled (`slowlog-log-slower-than = 0` means off; a
-negative value logs everything - check before interpreting), do not flip it
-silently - enabling it is a server change (propose the `CONFIG SET` with
-its cost and let the user decide). Prefer read-only alternatives while it
-is off: `INFO commandstats` for aggregate command costs.
+A negative `slowlog-log-slower-than` stops new entries; `0` logs every
+eligible command. A positive value sets the threshold in microseconds.
+Do not enable slow logging silently: explain the cost of changing the
+setting and let the user decide. While it is off, use `INFO commandstats`
+for aggregate command costs.
 
 ```bash
 redis-cli --raw INFO commandstats | head -30
@@ -288,11 +288,29 @@ redis-cli --raw INFO stats | grep -E 'latest_fork_usec|total_forks'
 
 # Persistence location and disk space (from the server, not a guessed path)
 redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsync
-# Validate before shell substitution: an auth/permission error leaves
-# stdout empty or an error string, and a blind $(...) hides the real cause
-dir="$(redis-cli --raw CONFIG GET dir | tail -1)"
-case "$dir" in /*) df -h "$dir" ;; *) echo "could not resolve persistence dir (CONFIG unavailable?)" ;; esac
+# Resolve the dir with the helper: it separates a valid absolute path from
+# NOAUTH/WRONGPASS, NOPERM/renamed CONFIG, connection failures, and a remote
+# connection whose filesystem the client's df cannot check
+dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py)" && df -h "$dir"
 ```
+
+`redis_persistence_dir.py` accepts the same connection options as `redis-cli`
+(`-h`, `-p`, `-s`, `-u`) and exits non-zero with a specific diagnostic instead
+of collapsing every failure into "CONFIG unavailable": `2` means `dir` is
+relative to the server's working directory (resolve it on the server host),
+`3` means authentication is required or failed (ask the user for
+`REDISCLI_AUTH`), `4` means `CONFIG` is denied by ACL or renamed (read
+`config_file` from `INFO server` and `aof_enabled` from `INFO persistence`),
+`5` means `redis-cli` is missing, the connection failed, or the reply was
+unexpected, `6` means the connection targets a remote host - the dir is
+printed, but `df -h` must run on that host, not on the client, and `64`
+means the arguments were rejected before running `redis-cli` (password
+flags such as `-a`/`--pass`/`--askpass`, an unsupported URI scheme, or an
+unexpected argument).
+
+Use the directory only after a successful query. If `redis-cli` exits
+non-zero after printing a path, the helper discards it and the command
+above skips `df`.
 
 Reading it:
 

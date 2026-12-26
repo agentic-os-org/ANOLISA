@@ -28,9 +28,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import sys
+from urllib.parse import urlsplit
 
 from mcp.types import ImageContent, TextContent
 
@@ -109,23 +111,35 @@ def _request_timeout_seconds(tool_name: str, payload: dict) -> float:
     return _DEFAULT_HTTP_TIMEOUT_S
 
 
+_LOST_REPLY_ERRORS = (httpx.RemoteProtocolError, ConnectionResetError)
 _TRANSIENT_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
-    httpx.RemoteProtocolError,
     ConnectionRefusedError,
-    ConnectionResetError,
+    *_LOST_REPLY_ERRORS,
 )
+# Screenshot navigates a page and can execute its scripts. Download only reads
+# a file from the sandbox. New tools must opt in to replay after delivery.
+_REPLAYABLE_TOOLS = frozenset({"Read", "ReadMedia", "Glob", "Grep", "Download"})
 
 _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
 
 
+def _is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets a loopback host."""
+    try:
+        host = urlsplit(url).hostname or ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     """Call the container HTTP API and return JSON response.
 
-    Retries up to _MAX_RETRIES times on transient connection errors
-    (e.g. container being replaced on same port) with exponential backoff.
+    Retry connection setup with exponential backoff. After a lost reply
+    only repeat requests that cannot change the sandbox.
     """
     import time as _time
 
@@ -136,11 +150,12 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     endpoint = f"{sandbox_url.rstrip('/')}{path}"
     payload = _translate_payload(tool_name, params)
     http_timeout = _request_timeout_seconds(tool_name, payload)
+    trust_env = not _is_loopback_url(endpoint)
 
     last_error: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            with httpx.Client(timeout=http_timeout) as client:
+            with httpx.Client(timeout=http_timeout, trust_env=trust_env) as client:
                 resp = client.post(endpoint, json=payload)
                 try:
                     body = resp.json()
@@ -156,6 +171,15 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
                     )
                 return json.dumps(body, ensure_ascii=False, indent=2)
         except _TRANSIENT_ERRORS as e:
+            if isinstance(e, _LOST_REPLY_ERRORS) and tool_name not in _REPLAYABLE_TOOLS:
+                return json.dumps(
+                    {
+                        "error": (
+                            f"Lost the container response to {tool_name}. The operation "
+                            "may have completed. Check the result before retrying."
+                        )
+                    }
+                )
             last_error = e
             if attempt < _MAX_RETRIES:
                 wait = _BACKOFF_SECONDS[attempt]

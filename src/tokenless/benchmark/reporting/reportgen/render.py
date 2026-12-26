@@ -374,6 +374,11 @@ def comparisons(rows):
             pairs = [key for key in keys if tl[key].before == hr[key].before]
             if not pairs:
                 continue
+            # Independent pairs share positive input counts. Only the differences
+            # need a bootstrap interval, so compute both weighted totals directly.
+            before = sum(tl[key].before for key in pairs)
+            tl_after = sum(tl[key].after for key in pairs)
+            hr_after = sum(hr[key].after for key in pairs)
             differences = [tl[key].rate - hr[key].rate for key in pairs]
             desc = describe(differences) or {}
             interval = desc.get("ci95")
@@ -383,8 +388,8 @@ def comparisons(rows):
                     mode_name(groups[a][0]),
                     mode_name(groups[b][0]),
                     len(pairs),
-                    pct(summary([tl[key] for key in pairs])["weighted"]),
-                    pct(summary([hr[key] for key in pairs])["weighted"]),
+                    pct(1 - tl_after / before),
+                    pct(1 - hr_after / before),
                     fixed(desc.get("mean") * 100 if desc else None),
                     f"[{interval[0] * 100:.1f}, {interval[1] * 100:.1f}]"
                     if interval

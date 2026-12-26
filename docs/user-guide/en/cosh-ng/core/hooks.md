@@ -43,7 +43,7 @@ session-local; Agent Hook state is persisted by the registry.
 | Event | When it runs | Can block? |
 |---|---|---|
 | `PreToolUse` | Before a tool call | Yes |
-| `PostToolUse` | After a successful tool call | Yes |
+| `PostToolUse` | After a tool returns a result, including errors | Yes |
 | `PostToolUseFailure` | After a failed tool call | No |
 | `UserPromptSubmit` | When a prompt is submitted | Yes |
 | `SessionStart` | After session initialization | No |
@@ -57,6 +57,13 @@ Calls rejected before execution because their tool arguments are malformed
 still emit `PostToolUse` and `PostToolUseFailure` with the rejection error.
 `tool_input` carries the decoded JSON value when it parses, or the raw argument
 string when it does not.
+
+For `PostToolUse`, read the top-level `is_error` boolean to check whether the
+tool reported an error. For shell commands, `exit_code` contains the numeric
+process status when available, including zero. It is omitted for timeouts,
+signal exits and tools without a process status. A zero exit code can still
+accompany a tool error, for example when output capture is incomplete.
+The text remains in `tool_response.llmContent` and `tool_response.returnDisplay`.
 
 ## Return a decision
 
@@ -90,6 +97,13 @@ Return `{}` for an explicit passthrough from a config Hook.
 The default timeout is 60 seconds; set a
 shorter `timeout` when a check must be quick. Use `sequential = true` when
 multiple Hooks for an event must run in order.
+
+If a `PreToolUse` Hook changes the arguments through `hookSpecificOutput.tool_input`,
+`cosh-core` checks the merged input against policy again. A patch can require
+approval or block the call. It cannot lift an earlier denial or approval
+requirement, including a Hook's `ask`. Approval prompts and execution audit
+records reflect the final input. The `tool.requested` event retains the
+original input hash.
 
 When a Hook returns `ask`, it may include an optional `approvalReason`:
 

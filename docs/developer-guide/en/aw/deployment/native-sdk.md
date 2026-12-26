@@ -48,7 +48,7 @@ Choose your integration path from this table:
 | Scenario | Packages | Workflow |
 | --- | --- | --- |
 | Custom Python or Node.js Agent (no Rust Adapter) | Core package only | Instrument input and tool methods with `LanguageSource` ([Framework-free integration](#framework-free-integration)). |
-| Existing MCP client without editing call sites | Core package only | Enable a builtin profile and launch with `aw run` or `aw instance setup` ([Builtin instrumentation profiles](#builtin-instrumentation-profiles)). |
+| Existing MCP client without editing call sites | Core package only | Enable a builtin profile and launch with `aw run`, `aw instance exec`, or `aw instance setup` ([Builtin instrumentation profiles](#builtin-instrumentation-profiles)). |
 | Resident framework application | Core + matching adapter | Compile a Descriptor with `aw config descriptor`, start natively, and run `aw connect --sdk-pid` ([Deployment Descriptor](#deployment-descriptor)). |
 
 If your policy uses `aw/v1alpha2`, pass `--write-config /absolute/aw-effective.json`
@@ -75,10 +75,8 @@ Prerequisites before calling `createQoderBridge`:
   values are `auto`.
 - If `aw.yaml` defines more than one `qoder-sdk` target, pass `target`
   explicitly. A single target is selected automatically.
-- Choose `availability`. The bridge defaults to `native_fallback`, which
-  requires `required: false` on every enabled event for the target. If any
-  event is required, pass `availability: "required"` explicitly. Conflicting
-  settings fail initialization.
+- The bridge defaults to `native_fallback`. If any event is required for the
+  selected target, pass `availability: "required"`. A conflict prevents initialization.
 
 1. Import `createQoderBridge` (from `@anolisa/aw-sdk-qoder` or the compatibility
    forwarder `@anolisa/aw-sdk/qoder`) and wrap the native `query` function:
@@ -135,8 +133,9 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   and Descriptor, and recreate the bridge. AW never replays a tool.
 - **Effects and failure handling**: `qoder-public-hooks` supports configured
   input and tool-before `observe`/`block`, plus tool-after `observe` and
-  `replace_result`. Replacement runs last with `on_error: report`; each step
-  sees the original callback result. The adapter returns
+  `replace_result`. Replacement steps run last with `on_error: report`; observers
+  see the original callback result, and chained writers each receive the latest
+  checked output. The adapter returns
   `hookSpecificOutput.updatedToolOutput` on `PostToolUse` for supported text
   slots and preserves other result fields. On a protected success result, if the
   Service audits a recoverable Provider failure, AW replaces the entire result
@@ -153,11 +152,14 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 100
   exit code in text, and replaces structured exit metadata with
   `isHardFailure: true`. Unchanged failures keep their original metadata, and
   application callbacks still receive the original error. For longer diagnostics,
-  the Worker sends a truncated prefix; AW records `incomplete_input` and skips
-  the replacement Provider call. With `tool_output_mask: best_effort`, a failed
-  check can still deliver sensitive original text. A resident Query with
-  `on_error: withhold_result` closes before delivery; an unavailable protected
-  check on the public bridge returns `block`. Because the Worker rethrows direct
+  the Worker sends a truncated prefix. AW records `incomplete_input` and skips
+  the replacement Provider call. For protected results with `on_error: report`,
+  AW uses the exit header and a fixed notice as the block reason if the Service
+  records truncation or a recoverable Provider failure. The Query can continue
+  without setting `integration.failure`. With `tool_output_mask: best_effort`, a
+  failed check can still deliver sensitive original text. A resident Query with
+  `on_error: withhold_result` closes before delivery. The public bridge returns
+  `block` if the protected check is unavailable. Because the Worker rethrows direct
   tool exceptions after callbacks, sanitize them at source. Interrupts, PTYs,
   and background output (including timeout-backgrounded commands) are outside
   this boundary.
@@ -295,14 +297,18 @@ spec:
       sdk: {profiles: [mcp.client.ts]}
 ```
 
-2. Choose managed launch or application-owned startup:
+2. Set `config` to the absolute configuration path and `target` to the SDK target.
+   Choose a launch method.
 
-   - **Managed launch (`aw run`)**: Set `config` to the absolute configuration
-     path and `target` to the SDK target, then run
+   - **Managed launch**. Run
      `aw run --config "$config" --agent "$target"`. AW launches the application
      in `required` mode, owns the preload files and process group, and deletes
      preload files on exit. If the process exits without confirming SDK drain,
      `aw run` reports `source_cleanup_unconfirmed` and exits nonzero.
+   - **Direct launch**. Set `directory` to the absolute path of a new private directory.
+     Run [`aw instance exec --config "$config" --agent "$target" --directory "$directory"`](../../../../user-guide/en/aw/cli-reference.md#aw-instance-exec).
+     The application keeps the supervised PID. The SDK connects automatically.
+     AW does not check readiness or cleanup receipts. Remove the directory after the application exits.
    - **Application-owned startup (`aw instance setup`)**: Set `directory` to an
      absolute private directory and generate bootstrap entries:
 
@@ -318,6 +324,12 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    the returned `application_id`. When idle, run
    `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` to detach.
    After the application exits, delete the files listed by `setup`.
+
+   For Node.js profiles that use a Worker, background cleanup can finish
+   after an asynchronous call returns. The preload preserves the application
+   exit status. To confirm cleanup before exit, await
+   `preloadedProfileSource.teardown()` from `@anolisa/aw-sdk/profile-preload`.
+   Handle `source_cleanup_unconfirmed` separately from the call result.
 
 3. If you need to inspect or pass the Descriptor directly, run
    `aw config descriptor --config "$config" --agent "$target"` and install the
@@ -384,7 +396,7 @@ sha256sum /opt/app/profiles/tools.json
 
 3. Reference the file path and SHA-256 digest in
    [`sdk.profile_files`](../../../../user-guide/en/aw/configuration.md#pin-application-tool-functions),
-   then launch with `aw run` or `aw instance setup` as shown above.
+   then launch with `aw run`, `aw instance exec`, or `aw instance setup` as shown above.
 4. Trigger a denied call through the application entrypoint and verify that the
    wrapped tool produces no side effects.
 
@@ -394,6 +406,22 @@ into an application directory with the AW SDK installed, adjust the package,
 version, and argument mapping (the starter assumes `app-tools@1.0.0` exporting
 synchronous `run(input)`), and run `node custom-profile.mjs && sha256sum tools.json`
 in a directory without an existing `tools.json`.
+
+### Mark synchronous profile tools
+
+Thread marking is off by default. To enable it, pass both options to
+`ProfileSource.probe()`. Use `thread_carrier` and `session_epoch` in Python,
+or `threadCarrier` and `sessionEpoch` in TypeScript. The host owns the
+`SessionCarrier` or [`TidCarrier`](../providers/sec-core.md#attribute-custom-sdk-tools)
+and keeps it available until all calls finish. Supply the dispatch epoch as
+a nonblank string or a synchronous function that returns it for the admitted session ID.
+
+The SDK marks the calling thread only during an admitted `call: "sync"` tool
+and restores the previous marker when the tool returns or throws. Denied calls,
+`native_fallback`, `async`, `sync_iter`, and `async_iter` skip epoch lookup and publication.
+Return a completed result. A marked call that returns an awaitable, a Promise,
+or an iterator fails after execution. If an error has `tool_executed` (Python)
+or `toolExecuted` (TypeScript) set to true, do not retry the tool.
 
 ### Verification lifecycle and edge cases
 
@@ -853,18 +881,131 @@ and three nonempty fields. Use IDs in the writer's PID namespace. Check
 the identity and epoch against active policy before allowing access. A table
 entry reports execution identity only. The host supplies the policy and reader.
 
+### Publish an AgentSight v3 digest
+
+Use this optional writer from the source checkout to test the candidate ABI
+on Linux x86_64. The published 0.3.1 SDKs lack this writer. The host supplies
+one unique key per session lifetime to both policy submission and tool dispatch.
+Keep the original key on queued work. Use a new key when a session is recreated.
+
+#### Receive a map directly at worker startup
+
+Call the optional SDK client once in the worker that writes the table, before
+tool dispatch. For Node.js, rebuild the [native addon](../providers/sec-core.md).
+Get the listener UID (`peer_uid` or `peerUid`) from trusted deployment settings.
+Use the admitted AW instance ID (`aw_id` or `awId`) for local task checks.
+
+```python
+from aw_sdk.sight_session_writer import SightSessionWriter
+
+writer = SightSessionWriter.connect(peer_uid=peer_uid, aw_instance_id=aw_id)
+```
+
+```js
+import { connectSightSessionWriterSync } from "@anolisa/aw-sdk/tid-carrier";
+
+const writer = connectSightSessionWriterSync({ peerUid, awInstanceId: awId });
+```
+
+The client uses the first configured path in this order. Use a trusted
+environment and protect the endpoint and its parent directory against replacement.
+
+1. An explicit absolute path (the first Python argument or Node.js `socketPath`).
+2. The `AW_SIGHT_CARRIER_SOCKET` environment variable.
+3. `/run/agent-sec-core/carrier.sock`.
+
+The worker connects with `AF_UNIX/SOCK_SEQPACKET` and checks the listener UID.
+The sender must authenticate the connecting process, verify its assignment and
+check the map ID and array layout before transfer. Send one `SCM_RIGHTS` FD with
+`[3, 1024, 64, status]` in one packet of at most 4096 UTF-8 JSON bytes.
+The worker needs shared write access to the map. It can run without access to
+`/proc/self/fdinfo` or `bpf()`.
+
+The SDK requires `status.carrier_abi = 3` and nonzero UUIDs for
+`status.registration_id` and `status.instance_key`. The sender supplies both
+values from the runtime registration. If the host has an independent record,
+pass either or both expected values as `registration_id` and `instance_key`
+(Python) or `registrationId` and `instanceKey` (Node.js). A mismatch stops delivery.
+
+After a successful mapping, the SDK sends `{registration_id, carrier_abi: 3}`
+on the same connection. It closes the socket and received FD. The receive
+timeout defaults to 1000 ms and accepts 1–60000 ms.
+
+On failure, keep protected work paused. The sender must verify the receipt.
+Wait for policy and coverage confirmation before using the writer as in
+steps 3–4 below.
+
+#### Use a descriptor from a trusted launcher
+
+1. Have the trusted launcher verify the recipient, PID namespace, instance,
+   map ID and array shape. Require a writable `BPF_F_MMAPABLE` array with
+   a 32-bit key and 1,024 entries of 64 bytes. Transfer the close-on-exec FD
+   and `[3, 1024, 64, status]` through a private channel. Require
+   `status.carrier_abi = 3`. The worker only needs shared read/write mapping
+   access. A v2 handoff fails even when the array has the same size.
+2. Get the expected AgentSight registration UUID and AW instance ID from
+   trusted registration data. The writer checks `status.registration_id`
+   against the expected UUID. Keep it separate from `status.instance_key`
+   and the AW instance ID. In Python, import `SightSessionWriter` from
+   `aw_sdk.sight_session_writer`. In Node.js, rebuild the
+   [native addon](../providers/sec-core.md) and import
+   `createSightSessionWriter` from `@anolisa/aw-sdk/tid-carrier`.
+
+   ```python
+   writer = SightSessionWriter(
+       fd, handoff, registration_id=registration_id, aw_instance_id=aw_id
+   )
+   ```
+
+   ```js
+   const writer = createSightSessionWriter(fd, handoff, {
+     registrationId, awInstanceId: awId,
+   });
+   ```
+
+3. Close the borrowed FD after construction. Acknowledge delivery only after
+   successful mapping. Wait for the matching authorization to take effect.
+   Use the acknowledged SDK task and original key to run a synchronous tool
+   on its execution thread.
+
+   ```python
+   result = writer.run_tool_sync(task, session_key, operation)
+   ```
+
+   ```js
+   const result = writer.runToolSync(task, sessionKey, operation);
+   ```
+
+4. Check that the nested call restores its caller's marker and the outermost
+   call clears the row. Retire the worker on a failed restore. Drain calls
+   and close the writer with `writer.close()`.
+
+The writer accepts a nonblank UTF-8 key of up to 256 bytes without control
+characters. It hashes `agentsight/session-carrier/v3`, one NUL byte and the
+exact UTF-8 key with SHA-256. The digest for `a` is
+`5dacff4e83e89fd25a28950a1d0264079d74fb55b466e48631571c805a7e0525`.
+For layout tests only, `test_file=True` or `testFile: true` accepts a private
+0600 file of 65,536 bytes. This file provides no enforcement.
+
+Hosts that manage publication and restoration can call the writer directly
+with Python `SessionKeyIdentity(aw_id, session_key)` from the writer module
+or JavaScript `{ instanceId: awId, sessionKey }`. Clear with `None` or `null`.
+Require a successful write before each operation. The writer rejects a
+collision and any change of publication mode while the thread is marked.
+The host owns policy readiness and propagation to each execution thread.
+
 ## Install and connect
 
 1. Install the core candidate tarball and only the optional framework adapter
    tarball your application uses:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.2.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.2.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.2.tgz
 ```
 
 2. Configure an absolute private state directory and socket path owned by the
@@ -874,9 +1015,10 @@ npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
 aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 ```
 
-   The SDK never starts a Service or an Agent. For `native_fallback`, set
-   `required: false` on every enabled event for the target; explicit Provider
-   denials still apply.
+   The SDK never starts a Service or an Agent. Use `native_fallback` only
+   if the target has no required events. An enabled event that applies to the
+   target is required if it has `required: true` or any applicable step has
+   `assurance: enforce`. Explicit Provider denials still apply.
 
 3. For explicit Qoder lifecycle control (see `examples/qoder.mjs` inside
    `@anolisa/aw-sdk-qoder` for the bridge path):
@@ -901,9 +1043,10 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | Method | Effect |
 | --- | --- |
 | `await instance.connect()` | Runs one bounded connection attempt. Returns `false` only for `native_fallback` transport absence or unfinished registration. |
-| `instance.start()` | Starts one background reconnect loop. Inspect `state` and `lastError` for status. |
-| `await instance.stop()` | Stops background reconnection. Leaves shared Service and native daemon running. |
-| `await instance.close()` | Stops reconnection and releases this application's Scopes and registration. Leaves Service and daemon running. |
+| `instance.start()` | Starts one background reconnect loop. A background connection attempt lets Node.js exit when the application has no more work. Use `await instance.connect()` to wait for the result. Inspect `state` and `lastError` for status. |
+| `await instance.stop()` | Stops reconnection, pauses background retries and waits for the current release. Pending releases stay queued. Call `instance.start()` or `instance.listen()` to resume retries. |
+| `await instance.retryRelease()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
+| `await instance.close()` | Stops background work and attempts to release all remaining Scopes and the registration. The native daemon and shared Service keep running. |
 
 ## Availability and task ownership
 
@@ -912,9 +1055,12 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | `required` | Reject the operation | Preserve the failure or denial |
 | `native_fallback` | Return neutral AW callbacks after bounded detection | Preserve the failure or denial |
 
-- **Timeouts**: `timeoutMs` defaults to 1000 ms for lifecycle RPCs. Callback
-  RPCs allow at least the admitted event budget plus 1000 ms for transport; the
-  Service keeps the shared event deadline across ordered steps.
+- **Timeouts**. Lifecycle RPCs default to 1000 ms. `LanguageSource.create()`
+  allows 5000 ms each for registration (`register_sdk`) and opening a task
+  Scope (`open_scope`). The Service discovers Providers during both operations.
+  An explicit `timeoutMs` applies to all lifecycle RPCs.
+  Callback RPCs allow at least the admitted event budget plus 1000 ms for
+  transport. The Service shares the event deadline across ordered steps.
 - **Connection loss and recovery**: The first transport failure retires the
   connection. In `native_fallback`, active tasks stay in fallback and later
   callbacks return immediately. In `required`, active tasks stay failed and new
@@ -977,6 +1123,142 @@ iterable, the SDK raises `tid_carrier_unsupported_tool` without reading it.
 This path requires no slot registry or policy RPC. The application supplies the
 writer and verifies enforcement separately. For the existing Linux array ABI,
 use [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools).
+
+### Publish a Node.js identity across asynchronous callbacks
+
+Use one `AsyncSessionCarrier` per event loop with a synchronous, non-reentrant
+writer. Keep the acknowledged SDK Task open until the returned Promise settles.
+Use the original `sessionKey` from the trusted dispatch. Allocate a unique key
+for each session lifetime. Give a recreated session a new key. Queued work
+keeps its original key. Supply a nonblank string of at most 256 UTF-8 bytes
+without control characters. The carrier preserves the exact key.
+
+The writer receives a frozen `{ instanceId, sessionKey }` or `null` to clear
+the marker. Return `true` after each successful write. The tool must return a
+native Promise that covers all asynchronous work owned by the call.
+
+```js
+import { AsyncSessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+import { readFile } from "node:fs/promises";
+
+const carrier = new AsyncSessionCarrier(publish);
+const data = await carrier.runTool(task, sessionKey, () => readFile(path));
+```
+
+For repeated or concurrent calls, bind the trusted key once. Each
+`binding.run` uses the original Task and connection. If either changes,
+create a new binding after admission. This example reads the files in
+`paths` with the same `signal` that you passed to `instance.task({ signal })`.
+
+```js
+const binding = carrier.bindSession(task, sessionKey);
+try {
+  for (const path of paths) {
+    await binding.run(() => readFile(path, { signal }));
+  }
+} finally {
+  binding.close();
+}
+```
+
+`close()` permanently rejects new calls with `tid_carrier_closed`. Keep the
+Task open until all accepted calls finish. To cancel work in progress, pass
+the Task signal to each tool. Use `AbortSignal.any` to include a tool's own
+signal. Enforce access independently at the point of use.
+
+The carrier records the active dispatch when Node creates an asynchronous
+resource. It publishes that identity on callback entry and restores the
+previous marker at each return, including nested calls on the same resource.
+A resource created outside a dispatch runs without a marker. Work detached
+after settlement loses that identity. Give background operations their own
+admitted lifetime. Create a separate carrier in each Worker. Do not mix
+writers on the same thread.
+
+A shared EventEmitter calls listeners in the sender's context. For a listener
+owned by the registering dispatch, call `carrier.bindCallback(onMessage)`
+inside `runTool` or `binding.run`. Use the returned function for registration
+and removal.
+In this example, `emitter` is shared, `onMessage` handles the event, and
+`drain()` waits for all work that belongs to this dispatch.
+
+```js
+await carrier.runTool(task, sessionKey, async () => {
+  const listener = carrier.bindCallback(onMessage);
+  emitter.on("message", listener);
+  try {
+    await drain();
+  } finally {
+    emitter.off("message", listener);
+  }
+});
+```
+
+The bound function checks the original Task and publishes the captured key
+before entry. It restores the sender's marker on return or throw. An expired
+binding or a failed publication causes a synchronous exception before the
+listener runs. Handle this at the call site. A bound listener cannot extend
+the dispatch lifetime. After an `await`, call a bound function at each
+sensitive operation that needs this entry check.
+
+A failed entry prevents the operation. A later write failure retires the carrier
+and prevents successful completion. If the tool and marker restoration both
+fail, `runTool` reports `tid_carrier_publication_failed` and preserves the
+tool error in `cause`. A callback can still execute after a hook failure.
+Stop new dispatches and retire the affected worker. Never retry an
+operation whose effects are unknown. Require independent enforcement for
+mandatory isolation.
+
+#### Optional libuv file pool experiment
+
+The SDK package includes `examples/libuv`. JavaScript publication alone covers
+the calling thread. The optional launcher example transfers a v3 digest to the
+file worker on an unmodified Linux x86-64 Node 24.14.0 build with libuv 1.51.0.
+The smoke test passed on a 5.10.134 kernel with BPF atomic support and on
+a 6.6 kernel with libbpf 1.2.2. Check each target kernel and Node build.
+
+Use a trusted launcher in the initial PID namespace and libbpf 1.2 or later.
+The kernel must support PID namespace helpers and 64-bit BPF atomic
+compare-and-exchange. Supply a private, writable, mmapable BPF array of
+1024 rows of 64 bytes. Verify the AgentSight v3 handoff and use a
+matching writer with the same table. A layout check alone cannot verify the
+digest format. Confirm policy readiness for the dispatched key before the
+first protected operation. The default `createSessionWriter` uses a different
+layout.
+
+1. Verify the exact Node build and its private `uv__work_submit`,
+   `uv__fs_work` and `uv__fs_done` symbols. Check the argument layout and
+   file scheduling path on that build. Verify the program object and table owner.
+2. Hold the newly created child before exec. Zero-initialize an
+   `aw_uv_attachment` and call `aw_uv_attach` from `attach.h` with its host PID,
+   the verified Node FD, table FD and object path. On a load or attach error,
+   keep the barrier closed and stop the child. On success, execute that binary.
+   Keep the links until the child exits. Keep BPF privileges in the launcher.
+3. Read `aw_uv_read` after a controlled file operation. Require zero errors and
+   positive, matching enter and clear counts. At drain, submissions must equal
+   entries plus cancellations. Call `aw_uv_detach` after exit. Reject unsupported
+   builds, collisions or unverified coverage before admitting protected work.
+
+The probe follows file pool submissions and releases cancelled requests. It
+cannot block a syscall. It does not cover other pools, io_uring or subprocesses.
+For a privileged smoke test on an isolated host, review the source and run the
+following commands from a private copy of `examples/libuv`. Set `NODE_BIN` to
+the verified absolute Node path. Run `--check` on each target kernel.
+It loads the actual profile and reports
+`libuv session profile loaded without attaching probes`. This checks the
+kernel and launcher permissions. Use the subsequent Node test to verify
+attachment and file pool execution. Expect `libuv session smoke passed`.
+
+If the verifier reports `BPF_STX uses reserved fields` for `enter_file`,
+check whether the kernel supports `BPF_CMPXCHG`. The release number alone
+cannot confirm a backport. Keep this path disabled if the check fails.
+The SDK writer and the probe must claim rows atomically.
+
+```sh
+clang -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -c session.bpf.c -o session.bpf.o
+cc -Wall -Werror -O2 smoke.c -lbpf -o smoke
+timeout 15s sudo ./smoke --check
+timeout 15s sudo ./smoke "$NODE_BIN"
+```
 
 ## Cooperative attach and detach
 

@@ -20,12 +20,18 @@ import csv
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, TextIO
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from comparison_paths import resolve_file_path, validate_parent_ancestors  # noqa: E402
 
 COLUMNS = (
     "task_id",
@@ -57,21 +63,44 @@ class Outcome:
 def _score(value: Any) -> Decimal | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         raise ValueError("avg_score must be a number or null")
-    try:
-        number = float(value)
-    except OverflowError:
-        raise ValueError("avg_score must be finite and nonnegative") from None
-    if not math.isfinite(number) or number < 0:
-        raise ValueError("avg_score must be finite and nonnegative")
-    return Decimal(str(value))
+    score = Decimal(value)
+    # Use float only for the range check. Rounding before subtraction can
+    # erase a recorded difference or turn a negative score into signed zero.
+    number = float(score)
+    if not math.isfinite(number) or score < 0 or (number == 0 and score != 0):
+        raise ValueError("avg_score must be finite, nonnegative and in float range")
+    return score
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Once decoded into a dict, conflicting recorded outcomes are indistinguishable.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in JSON object")
+    return fields
+
+
+def _has_error(value: object, task_id: str, field: str = "error") -> bool:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field} must be a string or null: {task_id}")
+    return bool(value)
 
 
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        resolved = resolve_file_path(
+            path, label="batch input", reject_windows_trailing_dot_space=True
+        )
+        validate_parent_ancestors(resolved, label="batch input")
+        data = json.loads(
+            resolved.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_unique_fields,
+            parse_float=Decimal,
+            parse_constant=Decimal,
+        )
         if not isinstance(data, list):
             raise ValueError("batch root must be a JSON array")
         outcomes = {}
@@ -87,9 +116,7 @@ def load_batch(path: Path) -> dict[str, Outcome]:
             passed = item.get("avg_passed")
             if passed is not None and not isinstance(passed, bool):
                 raise ValueError(f"avg_passed must be a boolean or null: {task_id}")
-            error = item.get("error")
-            if error is not None and not isinstance(error, str):
-                raise ValueError(f"error must be a string or null: {task_id}")
+            error = _has_error(item.get("error"), task_id)
             status = (
                 "error"
                 if error
@@ -109,11 +136,18 @@ def load_batch(path: Path) -> dict[str, Outcome]:
                         f"trials must be an array of objects or null: {task_id}"
                     )
                 trials = len(trial_data)
-                error_trials = sum(bool(trial.get("error")) for trial in trial_data)
+                error_trials = sum(
+                    _has_error(trial.get("error"), task_id, f"trials[{index}].error")
+                    for index, trial in enumerate(trial_data)
+                )
             outcomes[task_id] = Outcome(
                 status, _score(item.get("avg_score")), trials, error_trials
             )
         return outcomes
+    except InvalidOperation as error:
+        raise BatchComparisonError(
+            f"Invalid batch input {path}: number outside decimal range"
+        ) from error
     except (OSError, ValueError) as error:
         raise BatchComparisonError(f"Invalid batch input {path}: {error}") from error
 
@@ -163,7 +197,7 @@ def comparison_rows(
             and before.score is not None
             and after.score is not None
         ):
-            # Float-range input exponents bound the exact difference precision.
+            # Keep bounded working precision across the full float range.
             with localcontext(Context(prec=700)):
                 delta = after.score - before.score
         rows.append(
@@ -194,22 +228,43 @@ def _write_rows(stream: TextIO, rows: list[dict[str, str]]) -> None:
     writer.writerows(rows)
 
 
-def write_comparison(
-    output: Path, sources: tuple[Path, Path], rows: list[dict[str, str]]
-) -> None:
-    """Publish a complete UTF-8 comparison through an owned temporary file."""
+def _preflight_output(output: Path, sources: tuple[Path, Path]) -> Path:
+    """Validate destination path, ancestors, aliasing, and type before I/O."""
     try:
+        resolved = resolve_file_path(
+            output, label="--output", reject_windows_trailing_dot_space=True
+        )
+        validate_parent_ancestors(resolved, label="--output")
+        resolved_target = resolved.resolve()
+        validate_parent_ancestors(resolved_target, label="--output")
         aliases_source = any(
-            output.resolve() == source.resolve()
-            or (output.exists() and output.samefile(source))
+            resolved_target == source.resolve()
+            or (resolved.exists() and source.exists() and resolved.samefile(source))
             for source in sources
         )
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise BatchComparisonError(
             f"Cannot resolve output path {output}: {error}"
         ) from error
     if aliases_source:
         raise BatchComparisonError(f"Output aliases a batch input: {output}")
+    # Replacing a FIFO would disconnect its reader and leave an ordinary
+    # CSV at the pipe path. File output requires a regular destination.
+    try:
+        mode = resolved.stat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            raise BatchComparisonError(f"Output is not a regular file: {output}")
+    return resolved
+
+
+def write_comparison(
+    output: Path, sources: tuple[Path, Path], rows: list[dict[str, str]]
+) -> None:
+    """Publish a complete UTF-8 comparison through an owned temporary file."""
+    output = _preflight_output(output, sources)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -236,22 +291,39 @@ def write_comparison(
                 )
 
 
+def _file_path(value: str) -> Path:
+    try:
+        return resolve_file_path(
+            value, label="path", reject_windows_trailing_dot_space=True
+        )
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--baseline", type=Path, required=True, help="Baseline batch_results.json"
+        "--baseline", type=_file_path, required=True, help="Baseline batch_results.json"
     )
     parser.add_argument(
-        "--candidate", type=Path, required=True, help="Candidate batch_results.json"
+        "--candidate",
+        type=_file_path,
+        required=True,
+        help="Candidate batch_results.json",
     )
     parser.add_argument(
-        "--output", "-o", type=Path, help="Optional CSV path; default: UTF-8 stdout"
+        "--output",
+        "-o",
+        type=_file_path,
+        help="Optional CSV path; default: UTF-8 stdout",
     )
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", newline="")
     try:
+        if args.output is not None:
+            _preflight_output(args.output, (args.baseline, args.candidate))
         rows = comparison_rows(load_batch(args.baseline), load_batch(args.candidate))
         if args.output is None:
             _write_rows(sys.stdout, rows)

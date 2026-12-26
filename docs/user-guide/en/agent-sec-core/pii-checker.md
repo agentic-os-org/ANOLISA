@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.2`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.3`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -86,11 +86,12 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.2` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.3` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
-it is not the detector's semantics version.
+it is not the detector's semantics version. Scanner 2.2.3 treats
+`Cookie`, `Set-Cookie` and `set_cookie` fields as secret fields.
 
 Version 2.0.0 retains the 11 supported types, confidence scoring, Unicode spans and redaction,
 with these intentional changes from V1:
@@ -296,7 +297,22 @@ an unsupported `ask` or `block` boundary may fall back
 to `warn`; post-execution hooks never claim to undo an external side effect. The environment
 policy overrides Hermes/OpenClaw capability configuration. `debug` maps to `observe`, and `deny`
 maps to `block`. Qwen Code additionally accepts the legacy `PII_CHECKER_ENABLED` switch when
-`PII_CHECKER_HOOK_ENABLED` is absent.
+`PII_CHECKER_HOOK_ENABLED` is absent. Qwen Code PII hooks apply two separate limits.
+The complete HookInput JSON envelope is read through a 4 MiB (4,194,304-byte) intake budget
+before JSON parsing or text extraction; input over that budget emits a content-free
+`[pii-checker]` stderr diagnostic and the hook fails open without calling the scanner.
+Input decoding and the scanner pipe use UTF-8 explicitly; encoding or decoding failures also
+fail open with a content-free diagnostic that does not log input or scanner output and does not
+claim any bytes were scanned. The
+extracted scan text is separately limited to the first 1 MiB through `scan-pii --max-bytes`; a
+successful partial scan reports truncation on stderr, in warning messages, and in block reasons.
+When the scanner returns a valid `summary.scanned_bytes`, those notices report that exact UTF-8
+prefix actually passed to the detector; otherwise they report truncation without a byte count.
+The legacy `bytes_scanned` counter and the configured limit are not used as scanned-byte claims.
+Truncation alone never blocks: only scanner findings and the hook policy do. If an oversized
+input scan does not produce a validated result, including scanner failure, timeout, invalid
+JSON, or an `error` verdict, the hook preserves fail-open behavior and emits a distinct
+content-free diagnostic that the scan was incomplete without claiming any bytes were scanned.
 
 `PII_CHECKER_HOOK_ENABLED` and `PII_CHECKER_MODE` are read by all six hosts. Two further
 variables are only read by some of them:

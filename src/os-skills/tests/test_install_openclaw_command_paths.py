@@ -156,7 +156,7 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         )
 
         with (
-            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}, clear=True),
             mock.patch.object(self.installer, "find_command", side_effect=fake_find),
             mock.patch.object(self.installer.os, "geteuid", return_value=1000),
             mock.patch.object(self.installer.subprocess, "run", side_effect=fake_run),
@@ -170,7 +170,7 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         self.assertEqual(len(recorded), 1)
         cmd = recorded[0]
         self.assertEqual(cmd[0], str(sudo_bin))
-        self.assertEqual(cmd[1], str(env_bin))
+        self.assertEqual(cmd[1:3], ["--preserve-env=NPM_CONFIG_REGISTRY", str(env_bin)])
         self.assertIn(str(npm_bin), cmd)
         self.assertNotIn("npm", cmd)
         path_args = [arg for arg in cmd if arg.startswith("PATH=")]
@@ -266,7 +266,9 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         sudo_bin = self._write_exe(
             self.fallback_bin,
             "sudo",
-            f"#!/bin/sh\nexport PATH=\"{self.empty_path}\"\nexec \"$@\"\n",
+            "#!/bin/sh\n"
+            '[ "$1" = --preserve-env=NPM_CONFIG_REGISTRY ] || exit 1\n'
+            f'shift\nexport PATH="{self.empty_path}"\nexec "$@"\n',
         )
         mapping = {
             "sudo": str(sudo_bin),
@@ -285,7 +287,7 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         )
 
         with (
-            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}, clear=True),
             mock.patch.object(self.installer, "find_command", side_effect=fake_find),
             mock.patch.object(self.installer.os, "geteuid", return_value=1000),
             redirect_stdout(io.StringIO()),
@@ -320,6 +322,69 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "from-custom-env")
         self.assertTrue(custom_tool.is_file())
+
+    def test_fallback_commands_replace_invalid_utf8_output(self) -> None:
+        """Fallback-resolved ps and openclaw binaries must survive non-UTF-8 stdout/stderr."""
+        ps_bin = self._write_exe(self.fallback_bin, "ps", "#!/bin/sh\nprintf 'openclaw-gateway --label \\377\\376\\n'\n")
+        openclaw_bin = self._write_exe(
+            self.fallback_bin,
+            "openclaw",
+            "#!/bin/sh\nprintf 'status-\\377\\376\\n'\nprintf 'warn-\\377\\376\\n' >&2\n",
+        )
+        mapping = {"ps": str(ps_bin), "openclaw": str(openclaw_bin)}
+        with (
+            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+            mock.patch.object(self.installer, "find_command", side_effect=lambda name, *a, **kw: mapping.get(name, "")),
+        ):
+            self.assertEqual(
+                self.installer.process_command(4242),
+                "openclaw-gateway --label \ufffd\ufffd",
+                "process_command() must decode non-UTF-8 ps command lines with U+FFFD",
+            )
+            with redirect_stdout(io.StringIO()):
+                proc = self.installer.run_command(["openclaw", "gateway", "status"], check=False, capture_output=True)
+            self.assertEqual(proc.returncode, 0, "captured run_command() must preserve exit status")
+            self.assertEqual(proc.stdout, "status-\ufffd\ufffd\n", "captured stdout must replace invalid UTF-8 bytes")
+            self.assertEqual(proc.stderr, "warn-\ufffd\ufffd\n", "captured stderr must replace invalid UTF-8 bytes")
+
+    def test_run_command_and_command_output_skip_unsearchable_and_invalid_path_entries(self) -> None:
+        """Command discovery must skip inaccessible, overlong, and NUL PATH entries before valid bins."""
+        blocked_bin, custom_bin = self.root / "blocked-custom-bin", self.root / "valid-custom-bin"
+        blocked_bin.mkdir()
+        custom_bin.mkdir()
+        custom_tool = self._write_exe(custom_bin, "openclaw-resilient-tool", "#!/bin/sh\nprintf resilient-ok\n")
+        blocked_candidate, real_is_file = str(blocked_bin / "openclaw-resilient-tool"), Path.is_file
+        def flaky_is_file(path_obj: Path) -> bool:
+            if str(path_obj) == blocked_candidate:
+                raise PermissionError(13, "Permission denied", blocked_candidate)
+            return real_is_file(path_obj)
+        os_path = os.pathsep.join(["/" + ("pathseg-" * 600), str(blocked_bin), str(custom_bin)])
+        nul_path = os.pathsep.join([f"{self.root}/bad\x00dir", str(blocked_bin), str(custom_bin)])
+        custom_env = {**os.environ, "PATH": os_path}
+        with mock.patch.object(Path, "is_file", autospec=True, side_effect=flaky_is_file), \
+                mock.patch.dict(os.environ, {"PATH": os_path}), redirect_stdout(io.StringIO()):
+            self.assertTrue(self.installer.command_exists("openclaw-resilient-tool"), "command_exists() must skip overlong and blocked PATH entries")
+            self.assertEqual(self.installer.resolve_command(["openclaw-resilient-tool", "--probe"], env={"PATH": nul_path}), [str(custom_tool), "--probe"])
+            self.assertEqual(self.installer.command_output(["openclaw-resilient-tool"]), "resilient-ok")
+            proc = self.installer.run_command(["openclaw-resilient-tool"], env=custom_env, capture_output=True)
+        self.assertEqual(proc.returncode, 0, "run_command() must execute the resolved binary after skipping blocked PATH entries")
+        self.assertEqual(proc.stdout, "resilient-ok", "run_command() must capture stdout from the later PATH binary")
+
+    def test_find_command_falls_back_to_system_bin_when_path_entries_raise_oserror(self) -> None:
+        """System fallback directories remain reachable even if every PATH entry fails probing."""
+        blocked_bin = self.root / "only-blocked-bin"
+        blocked_bin.mkdir()
+        blocked_candidate, real_is_file = str(blocked_bin / "sh"), Path.is_file
+        def flaky_is_file(path_obj: Path) -> bool:
+            if str(path_obj) == blocked_candidate:
+                raise PermissionError(13, "Permission denied", blocked_candidate)
+            return real_is_file(path_obj)
+        bad_os_path = os.pathsep.join(["/" + ("fallback-" * 600), str(blocked_bin)])
+        with mock.patch.object(Path, "is_file", autospec=True, side_effect=flaky_is_file), \
+                mock.patch.dict(os.environ, {"PATH": bad_os_path}):
+            resolved_sh = self.installer.find_command("sh")
+            self.assertTrue(resolved_sh.endswith("/sh"), f"expected fallback /bin/sh resolution, got {resolved_sh!r}")
+            self.assertEqual(self.installer.command_output(["sh", "-c", "printf fallback-ok"]), "fallback-ok")
 
 
 if __name__ == "__main__":

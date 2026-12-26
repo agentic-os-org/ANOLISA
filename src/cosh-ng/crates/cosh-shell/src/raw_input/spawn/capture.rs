@@ -235,6 +235,10 @@ pub(super) fn relay_input_chunk(
                 relay.line_buffer.clear();
                 send_raw_input_events(bytes, relay.input_events);
                 relay.native_line_state.observe_shell_bytes(bytes);
+                // RawPassthrough has never emitted MultilinePasteObserved.
+                // The flag survives submits, so drain it here to keep it from
+                // firing against a later Passthrough chunk's take.
+                let _ = relay.native_line_state.take_multiline_paste_observed();
                 relay.exit_tracker.observe_shell_bytes(bytes);
                 write_user_bytes_to_pty(
                     relay.master,

@@ -1,7 +1,7 @@
 //! Bounded non-blocking Unix domain socket request/response exchange.
 
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -60,7 +60,7 @@ fn remaining_timeout(deadline: Instant) -> Result<Duration, UdsError> {
     }
 }
 
-fn connect_bounded(socket: &Path, deadline: Instant) -> Result<UnixStream, UdsError> {
+fn socket_address(socket: &Path) -> Result<(libc::sockaddr_un, libc::socklen_t), UdsError> {
     let path_bytes = socket.as_os_str().as_bytes();
     if path_bytes.is_empty() || path_bytes.contains(&0) {
         return Err(UdsError::Unavailable);
@@ -71,16 +71,18 @@ fn connect_bounded(socket: &Path, deadline: Instant) -> Result<UnixStream, UdsEr
     if path_bytes.len() >= addr.sun_path.len() {
         return Err(UdsError::Unavailable);
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            path_bytes.as_ptr().cast::<libc::c_char>(),
-            addr.sun_path.as_mut_ptr(),
-            path_bytes.len(),
-        );
+    // Leave the final byte zero for the pathname terminator.
+    for (slot, &byte) in addr.sun_path.iter_mut().zip(path_bytes) {
+        *slot = byte as libc::c_char;
     }
     let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
         as libc::socklen_t;
 
+    Ok((addr, addr_len))
+}
+
+fn connect_bounded(socket: &Path, deadline: Instant) -> Result<UnixStream, UdsError> {
+    let (addr, addr_len) = socket_address(socket)?;
     loop {
         let _ = remaining_timeout(deadline)?;
         let fd = open_nonblocking_unix_socket()?;
@@ -92,7 +94,7 @@ fn connect_bounded(socket: &Path, deadline: Instant) -> Result<UnixStream, UdsEr
             )
         };
         if rc == 0 {
-            return Ok(unsafe { UnixStream::from_raw_fd(fd.into_raw_fd()) });
+            return Ok(UnixStream::from(fd));
         }
 
         let err = io::Error::last_os_error();
@@ -100,7 +102,7 @@ fn connect_bounded(socket: &Path, deadline: Instant) -> Result<UnixStream, UdsEr
             Some(libc::EINPROGRESS) => {
                 poll_fd(fd.as_raw_fd(), libc::POLLOUT, remaining_timeout(deadline)?)?;
                 check_connected(fd.as_raw_fd())?;
-                return Ok(unsafe { UnixStream::from_raw_fd(fd.into_raw_fd()) });
+                return Ok(UnixStream::from(fd));
             }
             // Linux AF_UNIX returns EAGAIN when the listening backlog is momentarily full.
             Some(libc::EAGAIN) | Some(libc::EINTR) => {
@@ -202,10 +204,7 @@ fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), UdsErro
             &mut len,
         )
     };
-    if rc != 0 || (len as usize) != std::mem::size_of::<libc::ucred>() {
-        return Err(UdsError::PeerRejected);
-    }
-    if cred.uid != expected_uid {
+    if rc != 0 || (len as usize) != std::mem::size_of::<libc::ucred>() || cred.uid != expected_uid {
         return Err(UdsError::PeerRejected);
     }
     Ok(())
@@ -309,11 +308,13 @@ fn read_line_bounded(
                 return Err(UdsError::InvalidFrame);
             }
             Ok(n) => {
-                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
-                    if buf.len() + pos > max_bytes {
-                        return Err(UdsError::ResponseTooLarge);
-                    }
-                    buf.extend_from_slice(&chunk[..pos]);
+                let newline = chunk[..n].iter().position(|&byte| byte == b'\n');
+                let end = newline.unwrap_or(n);
+                if buf.len() + end > max_bytes {
+                    return Err(UdsError::ResponseTooLarge);
+                }
+                buf.extend_from_slice(&chunk[..end]);
+                if newline.is_some() {
                     if buf.last() == Some(&b'\r') {
                         buf.pop();
                     }
@@ -322,10 +323,6 @@ fn read_line_bounded(
                     }
                     return Ok(buf);
                 }
-                if buf.len() + n > max_bytes {
-                    return Err(UdsError::ResponseTooLarge);
-                }
-                buf.extend_from_slice(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 poll_fd(stream.as_raw_fd(), libc::POLLIN, rem)?;
@@ -367,13 +364,19 @@ mod tests {
         unsafe { libc::geteuid() as u32 }
     }
 
+    fn serve_once(
+        socket: &Path,
+        serve: impl FnOnce(UnixStream) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).expect("bind");
+        thread::spawn(move || serve(listener.accept().expect("accept").0))
+    }
+
     #[test]
     fn exchange_round_trips_newline_frame_and_verifies_peer_uid() {
         let dir = TempDir::new("test");
         let sock = dir.path().join("daemon.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+        let handle = serve_once(&sock, |mut stream| {
             let mut line = String::new();
             BufReader::new(&mut stream)
                 .read_line(&mut line)
@@ -398,9 +401,7 @@ mod tests {
     fn exchange_rejects_mismatched_peer_uid_before_sending_payload() {
         let dir = TempDir::new("test");
         let sock = dir.path().join("daemon.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+        let handle = serve_once(&sock, |mut stream| {
             let mut buf = [0u8; 16];
             let n = stream.read(&mut buf).unwrap_or(0);
             assert_eq!(n, 0, "client must not write bytes when peer UID mismatches");
@@ -423,9 +424,7 @@ mod tests {
     fn exchange_enforces_deadline_and_rejects_unterminated_eof() {
         let dir = TempDir::new("test");
         let sock = dir.path().join("daemon.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+        let handle = serve_once(&sock, |mut stream| {
             let mut line = String::new();
             let _ = BufReader::new(&mut stream).read_line(&mut line);
             thread::sleep(Duration::from_millis(250));
@@ -443,9 +442,7 @@ mod tests {
         handle.join().expect("join");
 
         let sock_eof = dir.path().join("eof.sock");
-        let listener_eof = UnixListener::bind(&sock_eof).expect("bind eof");
-        let handle_eof = thread::spawn(move || {
-            let (mut stream, _) = listener_eof.accept().expect("accept");
+        let handle_eof = serve_once(&sock_eof, |mut stream| {
             let mut line = String::new();
             let _ = BufReader::new(&mut stream).read_line(&mut line);
             stream.write_all(b"{\"partial\":").expect("partial write");
@@ -466,20 +463,10 @@ mod tests {
     fn exchange_handles_saturated_backlog_under_concurrency() {
         let dir = TempDir::new("test");
         let sock = dir.path().join("backlog1.sock");
-        let path_bytes = sock.as_os_str().as_bytes();
+        let (addr, addr_len) = socket_address(&sock).unwrap();
         let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
         assert!(raw_fd >= 0);
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                path_bytes.as_ptr().cast::<libc::c_char>(),
-                addr.sun_path.as_mut_ptr(),
-                path_bytes.len(),
-            );
-            let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
-                + path_bytes.len()
-                + 1) as libc::socklen_t;
             assert_eq!(
                 libc::bind(
                     raw_fd,

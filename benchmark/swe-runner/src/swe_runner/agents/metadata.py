@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import cast
 
-from swe_runner.agents.registry import iter_metadata_collectors
+from swe_runner.agents.registry import _dedupe, iter_metadata_collectors
 
 
 @dataclass(frozen=True)
@@ -48,9 +50,22 @@ def register_metadata_collector(collector: MetadataCollector) -> None:
 
 def collect_result_metadata(metadata: Mapping[str, object]) -> CollectedMetadata:
     """Collect common and agent-specific metadata from a result metadata mapping."""
+    collectors = _dedupe(
+        (
+            *(cast(MetadataCollector, collector) for collector in iter_metadata_collectors()),
+            *_LEGACY_REGISTERED_COLLECTORS,
+        )
+    )
     collected_items = [_collect_common_metadata(metadata)]
-    collected_items.extend(cast(MetadataCollector, collector)(metadata) for collector in iter_metadata_collectors())
-    collected_items.extend(collector(metadata) for collector in _LEGACY_REGISTERED_COLLECTORS)
+    for collector in collectors:
+        readonly_metadata: Mapping[str, object] = MappingProxyType(copy.deepcopy(dict(metadata)))
+        result = collector(readonly_metadata)
+        if not isinstance(result, CollectedMetadata):
+            raise TypeError(
+                f"Metadata collector {collector!r} must return CollectedMetadata, "
+                f"got {type(result).__name__}"
+            )
+        collected_items.append(result)
     return _merge_collected_metadata(collected_items)
 
 
@@ -68,6 +83,8 @@ def _merge_collected_metadata(items: list[CollectedMetadata]) -> CollectedMetada
     instance_result_fields: dict[str, str] = {}
     run_metadata_mappings: dict[str, str] = {}
     for item in items:
+        if not isinstance(item, CollectedMetadata):
+            raise TypeError(f"Expected CollectedMetadata item, got {type(item).__name__}")
         instance_result_fields.update(item.instance_result_fields)
         run_metadata_mappings.update(item.run_metadata_mappings)
     return CollectedMetadata(

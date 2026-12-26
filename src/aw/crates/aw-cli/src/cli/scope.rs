@@ -109,6 +109,13 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
     } else if action == "invoke" {
         // Policy discovery shares the native call's transport allowance.
         started + hook::TRANSPORT_ALLOWANCE
+    } else if root.native_fallback()
+        && matches!(
+            action,
+            "register" | "finish" | "close" | "reserve" | "release"
+        )
+    {
+        started + hook::TRANSPORT_ALLOWANCE
     } else {
         Instant::now() + Duration::from_secs(if action == "open" { 30 } else { 5 })
     };

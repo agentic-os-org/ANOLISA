@@ -33,7 +33,7 @@ pub(crate) fn project_within_limit(event: &mut Value, projection: Value) -> Resu
 
 enum BashExit<'a> {
     Complete(&'a str),
-    Truncated,
+    Truncated(&'a str),
 }
 
 // Worker 1.1.78 accepts a block reason for returned failures but rethrows exceptions.
@@ -55,17 +55,35 @@ fn qoder_bash_exit(native: &Value) -> Option<BashExit<'_>> {
     }
     // The Worker appends a notice after slicing the first 10,000 UTF-16 units.
     Some(if error.encode_utf16().nth(10_000).is_some() {
-        BashExit::Truncated
+        BashExit::Truncated(header)
     } else {
         BashExit::Complete(header)
     })
+}
+
+/// Withhold the whole result. A clipped diagnostic still has a verified exit header.
+pub(crate) fn qoder_withheld(native: &Value) -> Option<HookOutput> {
+    const NOTICE: &str =
+        "AW could not check the tool output. The tool already ran. Its result was withheld.";
+    let reply = if native["hook_event_name"] == "PostToolUse" {
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "updatedToolOutput": NOTICE
+        }})
+    } else {
+        let (BashExit::Complete(header) | BashExit::Truncated(header)) = qoder_bash_exit(native)?;
+        json!({"decision":"block", "reason":format!("{header}\n{NOTICE}")})
+    };
+    encode(reply).ok()
 }
 
 /// A partial callback cannot establish that the original result passed a check.
 pub fn incomplete_result(event: &Value) -> bool {
     event["name"] == "tool.after"
         && event["agent"]["adapter"] == "qoder-sdk"
-        && matches!(qoder_bash_exit(&event["native"]), Some(BashExit::Truncated))
+        && matches!(
+            qoder_bash_exit(&event["native"]),
+            Some(BashExit::Truncated(_))
+        )
 }
 
 fn result<'a>(adapter: &str, native: &'a Value) -> &'a Value {
@@ -107,12 +125,25 @@ fn text_slot<'a>(
     adapter: &str,
     native: &Value,
     result: &'a Value,
-) -> Option<(&'static str, &'a str)> {
+) -> Option<(&'static [&'static str], &'a str)> {
     let (pointer, text) = candidate_text_slot(adapter, native, result)?;
-    super::adapter::catalog::policy(adapter)?
+    let path = super::adapter::catalog::policy(adapter)?
         .result_pointers
-        .contains(&pointer)
-        .then_some((pointer, text))
+        .iter()
+        .find(|path| **path == pointer)?;
+    let paths = paired_text_paths(adapter, native).unwrap_or(std::slice::from_ref(path));
+    Some((paths, text))
+}
+
+/// Select the slots that native adoption will update for subsequent Providers.
+pub fn replacement_paths(adapter: &str, event: &Value) -> &'static [&'static str] {
+    let native = &event["native"];
+    if adapter == "claude-sdk" && native["aw_source"] == crate::adapters::claude_mcp::SOURCE {
+        return &["/content/0/text"];
+    }
+    // Codex and failed Qoder SDK calls deliver a whole text result even when
+    // the normalized event retains the original structured response.
+    text_slot(adapter, native, &event["tool"]["result"]).map_or(&[""], |(paths, _)| paths)
 }
 
 // Only one text block is replaceable: media and multiple blocks retain their
@@ -292,7 +323,7 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
     if adapter == "codex" && !value.is_string() {
         return None;
     }
-    let (_, text) = text_slot(adapter, native, &value)?;
+    let (paths, text) = text_slot(adapter, native, &value)?;
     let (name, input) = tool(adapter, native);
     let qwen_input = if adapter == "qwenpaw" {
         serde_json::from_str::<Value>(native["tool_call"]["input"].as_str()?).ok()
@@ -342,7 +373,7 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
         return None;
     }
     let mut projection = json!({"text":text, "status":status, "content_origin":origin});
-    if let Some(paths) = paired_text_paths(adapter, native) {
+    if paths.len() > 1 {
         projection["text_paths"] = json!(paths);
     }
     if let Some(command) = command {
@@ -379,9 +410,9 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
     if adapter == "codex" && !value.is_string() {
         return Err("Codex result has no trusted whole-text projection".into());
     }
-    let (pointer, _) =
+    let (paths, _) =
         text_slot(adapter, native, &value).ok_or("native result has no replaceable text slot")?;
-    for path in paired_text_paths(adapter, native).unwrap_or(&[pointer]) {
+    for path in paths {
         *value
             .pointer_mut(path)
             .ok_or("native result slot disappeared")? = json!(text);

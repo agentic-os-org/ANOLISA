@@ -2453,6 +2453,32 @@ fn hermes_root_listing_preserves_reachable_entries() {
 }
 
 #[test]
+fn root_skill_meta_is_hidden_from_listing_and_lookup() {
+    skip_if_no_fuse!();
+
+    let seed = |dir: &Path| {
+        std::fs::create_dir(dir.join(".skill-meta")).unwrap();
+        create_skill_dir(dir, "alpha");
+    };
+    for fixture in [
+        MountFixture::normal(seed),
+        MountFixture::in_place(seed),
+        MountFixture::normal_hermes(seed),
+        MountFixture::in_place_hermes(seed),
+    ] {
+        let root = fixture.skills_root();
+        assert!(root.join("alpha/SKILL.md").is_file());
+        assert!(!list_dir_names(&root).iter().any(|n| n == ".skill-meta"));
+        assert_eq!(
+            std::fs::metadata(root.join(".skill-meta"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+}
+
+#[test]
 fn hermes_lists_the_default_view_and_serves_virtual_discovery() {
     skip_if_no_fuse!();
 

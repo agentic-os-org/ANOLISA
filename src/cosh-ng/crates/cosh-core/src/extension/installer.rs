@@ -1015,6 +1015,53 @@ mod tests {
     }
 
     #[test]
+    fn local_preflight_reports_persisted_disabled_intent_after_reinstall() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.ops");
+        let state_dir = temporary.path().join("states");
+        let installer =
+            ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
+        let first = installer.preflight_path_copy(&source).unwrap();
+        assert_eq!(first.expected_desired_state, "enabled");
+        installer
+            .commit(&first.operation_id, &first.capability_fingerprint)
+            .unwrap();
+        state::set_enabled(
+            "example.ops",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
+        installer.uninstall("example.ops").unwrap();
+
+        let system_dir = temporary.path().join("system");
+        fs::create_dir_all(&system_dir).unwrap();
+        for (label, reinstall) in [
+            ("install", installer.preflight_path_copy(&source).unwrap()),
+            ("link", installer.preflight_link(&source).unwrap()),
+        ] {
+            assert_eq!(reinstall.expected_desired_state, "disabled", "{label}");
+            installer
+                .commit(&reinstall.operation_id, &reinstall.capability_fingerprint)
+                .unwrap();
+            let mut manager = super::super::manager::ExtensionManager::new_isolated_with_state(
+                PathBuf::from("/workspace"),
+                Some(temporary.path().join("extensions")),
+                Some(system_dir.clone()),
+                state_dir.clone(),
+            );
+            manager.refresh();
+            assert_eq!(
+                manager.list()[0].desired_state,
+                super::super::DesiredState::Disabled,
+                "{label}"
+            );
+            installer.uninstall("example.ops").unwrap();
+        }
+    }
+
+    #[test]
     fn failed_commit_discards_journal_before_later_operations() {
         let temporary = tempfile::tempdir().unwrap();
         let source = source_package(temporary.path(), "example.failed");
@@ -1255,6 +1302,51 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".uninstall.json")
         }));
+        assert_eq!(installer.recover().unwrap().restored_uninstalls, 0);
+    }
+
+    #[test]
+    fn failed_uninstall_state_save_restores_installation_and_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.uninstall-state");
+        let state_dir = temporary.path().join("states");
+        let installer =
+            ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+        let before = state::load(Some(&state_dir)).unwrap().state;
+
+        // Deterministic state persistence failure: the atomic-save temporary
+        // path is occupied by a directory, so the state file stays untouched.
+        let state_temp = state_dir.join(format!(".{}.tmp", crate::state::EXTENSIONS_STATE));
+        fs::create_dir_all(&state_temp).unwrap();
+        let error = installer.uninstall("example.uninstall-state").unwrap_err();
+
+        assert_eq!(error.code(), "extension_uninstall_rolled_back");
+        assert!(installer
+            .store
+            .installation("example.uninstall-state")
+            .exists());
+        assert_eq!(state::load(Some(&state_dir)).unwrap().state, before);
+        assert!(fs::read_dir(installer.store.root.join(ROLLBACK_DIR))
+            .unwrap()
+            .all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".uninstall.json")
+            }));
+
+        // Once the failure is cleared the normal uninstall path still completes.
+        fs::remove_dir(&state_temp).unwrap();
+        installer.uninstall("example.uninstall-state").unwrap();
+        assert!(!installer
+            .store
+            .installation("example.uninstall-state")
+            .exists());
         assert_eq!(installer.recover().unwrap().restored_uninstalls, 0);
     }
 

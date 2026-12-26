@@ -1,4 +1,5 @@
-"""OpenClaw installer diagnostics tolerate a log disappearing during rotation."""
+"""OpenClaw gateway diagnostics prefer journal entries and fall back to a log."""
+
 import contextlib
 import importlib.util
 import io
@@ -24,14 +25,24 @@ class OpenClawGatewayLogRotationTests(unittest.TestCase):
         self.log = Path(temporary.name) / "synthetic.log"
         self.args = SimpleNamespace(gateway_log=str(self.log), gateway_status_timeout=8)
 
-    def diagnostics(self, *, journal=""):
+    def diagnostics(
+        self, *, journal: str = "", warning: str = "", status: int = 0
+    ) -> str:
         output = io.StringIO()
+
+        def run_journal(
+            cmd: list[str], **kwargs: object
+        ) -> subprocess.CompletedProcess:
+            # journalctl prints a banner for an empty journal unless asked to be quiet.
+            stdout = journal
+            if status == 0 and not stdout and "--quiet" not in cmd:
+                stdout = "-- No entries --\n"
+            return subprocess.CompletedProcess(cmd, status, stdout, warning)
+
         with (
             contextlib.redirect_stdout(output),
-            patch.object(
-                self.installer, "run_command",
-                return_value=subprocess.CompletedProcess([], 0, journal, ""),
-            ),
+            contextlib.redirect_stderr(output),
+            patch.object(self.installer, "run_command", run_journal),
         ):
             self.installer.print_gateway_logs(self.args)
         return output.getvalue()
@@ -60,7 +71,35 @@ class OpenClawGatewayLogRotationTests(unittest.TestCase):
 
     def test_journal_output_takes_precedence(self):
         self.log.write_text("file fixture", encoding="utf-8")
-        self.assertEqual(self.diagnostics(journal="journal fixture"), "journal fixture\n")
+        output = self.diagnostics(journal="journal fixture", warning="journal warning")
+        self.assertIn("journal fixture", output)
+        self.assertIn("journal warning", output)
+        self.assertNotIn("file fixture", output)
+
+    def test_journal_diagnostics_do_not_displace_the_log(self) -> None:
+        self.log.write_text("gateway failed", encoding="utf-8")
+        for status, journal in [(0, ""), (1, ""), (1, "partial output")]:
+            with self.subTest(status=status, journal=journal):
+                output = self.diagnostics(
+                    status=status, journal=journal, warning="journal warning"
+                )
+                self.assertIn("journal warning", output)
+                self.assertIn("gateway failed", output)
+
+    def test_unexecutable_journal_uses_the_log(self) -> None:
+        self.log.write_text("gateway failed", encoding="utf-8")
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+            patch.object(self.installer, "run_command", side_effect=PermissionError),
+        ):
+            self.installer.print_gateway_logs(self.args)
+        self.assertIn("gateway failed", output.getvalue())
+
+    def test_unreadable_fallback_is_diagnostic_only(self) -> None:
+        self.log.mkdir()
+        self.assertIn("gateway log", self.diagnostics(status=1))
 
 
 if __name__ == "__main__":

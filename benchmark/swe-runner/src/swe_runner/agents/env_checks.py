@@ -17,14 +17,43 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from swe_runner.agents import AgentEnvironmentError
 from swe_runner.agents.registry import iter_environment_checks, iter_required_binaries
 from swe_runner.common.commands import run_command
+from swe_runner.common.dataset_registry import expand_home_path
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_disk_usage_path(raw_path: str | Path) -> str:
+    """Resolve *raw_path* to the nearest existing ancestor for disk-space probing."""
+    path_text = os.fspath(raw_path)
+    if not isinstance(path_text, str) or not path_text.strip() or "\x00" in path_text:
+        raise AgentEnvironmentError("Failed to check disk space: path must be non-empty and free of NUL bytes")
+
+    try:
+        candidate = expand_home_path(path_text)
+        if candidate.exists():
+            return str(candidate)
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        cause = exc.__cause__ if isinstance(exc, ValueError) and isinstance(exc.__cause__, RuntimeError) else exc
+        raise AgentEnvironmentError(f"Failed to check disk space for {path_text!r}: {exc}") from cause
+
+    for parent in (resolved, *resolved.parents):
+        try:
+            if parent.exists():
+                return str(parent)
+        except (OSError, RuntimeError) as exc:
+            raise AgentEnvironmentError(f"Failed to check disk space for {path_text!r}: {exc}") from exc
+    return str(candidate)
+
 
 def check_docker_available() -> None:
     """Check if Docker daemon is accessible.
@@ -38,18 +67,19 @@ def check_docker_available() -> None:
             timeout=5,
         )
         if result.returncode != 0:
-            raise AgentEnvironmentError(
-                f"Docker daemon is not accessible. Error: {result.stderr.strip() or 'Docker may not be running'}"
-            )
+            detail = result.stderr.strip() or result.stdout.strip() or "Docker may not be running"
+            raise AgentEnvironmentError(f"Docker daemon is not accessible. Error: {detail}")
     except FileNotFoundError as err:
         raise AgentEnvironmentError(
             "Docker command not found. Please install Docker: https://docs.docker.com/get-docker/"
         ) from err
     except subprocess.TimeoutExpired as err:
         raise AgentEnvironmentError("Docker daemon check timed out. Docker may be unresponsive.") from err
+    except OSError as err:
+        raise AgentEnvironmentError(f"Failed to execute Docker command: {err}") from err
 
 
-def check_disk_space(min_gb: float = 10.0, path: str = "/") -> None:
+def check_disk_space(min_gb: float = 10.0, path: str | Path = "/") -> None:
     """Check if sufficient disk space is available.
 
     Args:
@@ -61,8 +91,12 @@ def check_disk_space(min_gb: float = 10.0, path: str = "/") -> None:
     """
     import shutil
 
+    if isinstance(min_gb, bool) or not isinstance(min_gb, (int, float)) or not math.isfinite(min_gb) or min_gb < 0:
+        raise AgentEnvironmentError(f"Invalid minimum disk space threshold: {min_gb!r}")
+
     try:
-        usage = shutil.disk_usage(path)
+        probe_path = _resolve_disk_usage_path(path)
+        usage = shutil.disk_usage(probe_path)
         free_gb = usage.free / (1024**3)
         if free_gb < min_gb:
             raise AgentEnvironmentError(
@@ -89,13 +123,25 @@ def check_agent_binary(agent_name: str) -> None:
     import shutil
 
     for binary in iter_required_binaries(agent_name):
-        if shutil.which(binary) is None:
+        if not isinstance(binary, str) or not binary.strip() or "\x00" in binary:
+            raise AgentEnvironmentError(f"Invalid required binary name {binary!r} for agent '{agent_name}'")
+        try:
+            resolved = shutil.which(binary)
+        except OSError as err:
+            raise AgentEnvironmentError(f"Failed to locate agent binary '{binary}': {err}") from err
+        if resolved is None:
             raise AgentEnvironmentError(
                 f"Agent binary '{binary}' not found in PATH. Please install {agent_name} agent or add it to your PATH."
             )
 
 
-def check_agent_environment(agent_name: str, *, include_agent_specific: bool = True, **kwargs: Any) -> None:
+def check_agent_environment(
+    agent_name: str,
+    *,
+    include_agent_specific: bool = True,
+    disk_path: str | Path | None = None,
+    **kwargs: Any,
+) -> None:
     """Run environment pre-flight checks for the specified agent.
 
     Performs the following checks in order:
@@ -106,6 +152,8 @@ def check_agent_environment(agent_name: str, *, include_agent_specific: bool = T
 
     Args:
         agent_name: Name of the agent to check
+        include_agent_specific: Whether to run registered agent-specific checks
+        disk_path: Optional path whose filesystem is checked for free disk space
         **kwargs: Additional arguments passed to agent-specific checks
 
     Raises:
@@ -118,8 +166,11 @@ def check_agent_environment(agent_name: str, *, include_agent_specific: bool = T
         logger.debug("Checking Docker availability")
         check_docker_available()
 
-        logger.debug("Checking disk space")
-        check_disk_space()
+        logger.debug("Checking disk space for %s", disk_path if disk_path is not None else "/")
+        if disk_path is None:
+            check_disk_space()
+        else:
+            check_disk_space(path=disk_path)
 
         # Agent binary check
         logger.debug("Checking agent binary for %s", agent_name)

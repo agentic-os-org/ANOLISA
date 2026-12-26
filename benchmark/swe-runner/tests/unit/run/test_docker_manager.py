@@ -415,3 +415,34 @@ class TestStaleContainerRemoval:
             manager.start()
 
         assert manager.container_id == "fake-container-id"
+
+
+@pytest.mark.parametrize(
+    "bad_registry",
+    [
+        "",
+        "   ",
+        "/",
+        "https://mirror.test",
+        "mirror.test/UpperCase",
+        "mirror.test:65536",
+        "swebench",
+        "mirror.test//sub",
+    ],
+)
+def test_pull_docker_image_rejects_invalid_registry_before_docker_or_cache_fallback(bad_registry: str) -> None:
+    with (
+        patch("swe_runner.run.workspace.docker.run_command") as mock_run,
+        pytest.raises(ValueError, match="Docker pull registry"),
+    ):
+        pull_docker_image("org/image:v1", pull_registry=bad_registry)
+
+    mock_run.assert_not_called()
+
+
+def test_pull_docker_image_normalizes_single_trailing_slash() -> None:
+    with patch("swe_runner.run.workspace.docker.run_command", return_value=_mock_run_success()) as mock_run:
+        pull_docker_image("org/image:v1", pull_registry="mirror.test/swebench/")
+
+    assert mock_run.call_args_list[0].args[0] == ["docker", "pull", "mirror.test/swebench/org/image:v1"]
+    assert mock_run.call_args_list[1].args[0] == ["docker", "tag", "mirror.test/swebench/org/image:v1", "org/image:v1"]

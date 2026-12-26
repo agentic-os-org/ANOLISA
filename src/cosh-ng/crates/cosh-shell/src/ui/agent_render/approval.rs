@@ -939,7 +939,7 @@ fn command_preview_rows(command: &str, width: usize, max_rows: usize) -> Vec<Str
 /// space instead of dropping out: TAB is a legal shell argument
 /// separator, and deleting it would render `rm<TAB>-rf<TAB>./data` as
 /// `rm-rf./data` — hiding the exact arguments the user is approving.
-fn sanitize_preview_text(text: &str) -> String {
+pub(super) fn sanitize_preview_text(text: &str) -> String {
     text.chars()
         .map(|ch| if ch == '\t' { ' ' } else { ch })
         .filter(|ch| *ch == '\n' || (!ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}')))

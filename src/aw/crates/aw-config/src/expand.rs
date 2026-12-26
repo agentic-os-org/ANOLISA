@@ -82,6 +82,11 @@ impl Deployment {
         Ok(deployment)
     }
 
+    /// Return the policy filename recorded for default binding lookup, if present.
+    pub fn policy_file(&self) -> Option<&str> {
+        self.document["policy_file"].as_str()
+    }
+
     /// Borrow the deployment document.
     pub fn as_value(&self) -> &Value {
         &self.document

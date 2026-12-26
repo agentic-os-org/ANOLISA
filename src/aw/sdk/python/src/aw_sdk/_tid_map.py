@@ -23,6 +23,9 @@ try:
     store = getattr(_atomic, "__atomic_store_8")
     store.argtypes = [C.c_void_p, C.c_uint64, C.c_int]
     store.restype = None
+    load = getattr(_atomic, "__atomic_load_8")
+    load.argtypes = [C.c_void_p, C.c_int]
+    load.restype = C.c_uint64
     advance = getattr(_atomic, "__atomic_fetch_add_8")
     advance.argtypes = store.argtypes
     advance.restype = C.c_uint64
@@ -113,7 +116,9 @@ def check_map(fd: int, stride: int = STRIDE) -> None:
         raise AwError("tid_carrier_invalid_map")
 
 
-def map_region(fd: int, stride: int = STRIDE) -> mmap.mmap:
+def map_region(
+    fd: int, stride: int = STRIDE, *, sender_verified: bool = False
+) -> mmap.mmap:
     """Validate and map the same open file, even if the caller reuses its FD."""
     if type(fd) is not int or not 0 <= fd < 2**31:
         raise AwError("tid_carrier_invalid_fd")
@@ -123,7 +128,12 @@ def map_region(fd: int, stride: int = STRIDE) -> mmap.mmap:
         if fcntl.fcntl(owned, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR:
             raise AwError("tid_carrier_invalid_map")
         info = os.fstat(owned)
-        if stat.S_ISREG(info.st_mode):
+        if sender_verified:
+            # A BPF array uses an anonymous inode. The sender must verify
+            # its ID and shape before delegation to a worker without fdinfo.
+            if stat.S_IFMT(info.st_mode):
+                raise AwError("tid_carrier_invalid_map")
+        elif stat.S_ISREG(info.st_mode):
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise AwError("tid_carrier_private_file_required")
             if info.st_size != size:

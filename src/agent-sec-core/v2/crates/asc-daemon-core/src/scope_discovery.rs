@@ -72,6 +72,7 @@ impl ScopeDiscoveryState {
     pub fn for_scope(scope: PreparedScope) -> Result<Self, &'static str> {
         Self::from_seed(asc_pap::ScopeDiscoverySeed {
             scope,
+            cgroup: None,
             pinned_process: None,
             instances: Vec::new(),
         })
@@ -85,9 +86,13 @@ impl ScopeDiscoveryState {
             scope,
             pinned_process,
             instances,
+            cgroup: _,
         } = seed;
         scope.validate().map_err(|_| "invalid scope assignment")?;
-        if matches!(scope.selector, ScopeSelector::CgroupId { .. }) {
+        if matches!(
+            scope.selector,
+            ScopeSelector::CgroupId { .. } | ScopeSelector::KubernetesContainerCgroup { .. }
+        ) {
             return Err("cgroup discovery is unsupported");
         }
         Ok(Self {
@@ -191,7 +196,8 @@ impl ScopeDiscoveryState {
                         }
                         selected
                     }
-                    ScopeSelector::CgroupId { .. } => false,
+                    ScopeSelector::CgroupId { .. }
+                    | ScopeSelector::KubernetesContainerCgroup { .. } => false,
                 };
 
                 self.checked.insert(
@@ -374,6 +380,7 @@ when { resource.host == "api.github.com" && context.input.scheme == "https" };"#
         let identity = process(10, 1, "/bin/agent").identity;
         let mut recovered = ScopeDiscoveryState::from_seed(asc_pap::ScopeDiscoverySeed {
             scope,
+            cgroup: None,
             pinned_process: Some(identity.clone()),
             instances: vec![identity],
         })

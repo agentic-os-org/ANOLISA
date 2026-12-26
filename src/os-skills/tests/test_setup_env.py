@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Regression tests for anolisa-guide/scripts/setup_env.py."""
 
+import contextlib
+import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -150,6 +153,35 @@ class TestSetupEnvSubprocessResilience(unittest.TestCase):
         for dep in setup_env.DEPENDENCIES:
             self.assertIn(dep, cmd)
 
+    def test_check_and_install_pass_isolated_cwd_and_sanitized_env(self):
+        (self.venv_dir / "bin").mkdir(parents=True)
+        (self.venv_dir / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        polluted_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HTTPS_PROXY": "http://proxy.example.internal:8080",
+            "PIP_INDEX_URL": "https://mirror.example.internal/simple", "PYTHONHOME": "/nonexistent/pythonhome",
+            "PYTHONPATH": str(self.root / "shadow_modules"), "PIP_USER": "1", "PIP_TARGET": str(self.root / "pip_target"),
+            "PIP_PREFIX": str(self.root / "pip_prefix"), "PIP_ROOT": str(self.root / "pip_root"), "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PYTHONWARNINGS": "error", "PYTHONINSPECT": "1",
+        }
+        with mock.patch.dict(os.environ, polluted_env, clear=True), mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env.subprocess, "run", return_value=ok) as run_mock:
+            self.assertTrue(setup_env.check_venv())
+            check_kwargs = run_mock.call_args.kwargs
+            self.assertEqual(check_kwargs["cwd"], str(self.venv_dir))
+            self.assertNotIn("PYTHONHOME", check_kwargs["env"])
+            self.assertNotIn("PYTHONPATH", check_kwargs["env"])
+            self.assertNotIn("PYTHONWARNINGS", check_kwargs["env"])
+            self.assertNotIn("PYTHONINSPECT", check_kwargs["env"])
+            self.assertEqual(check_kwargs["env"]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
+
+            self.assertTrue(setup_env.install_dependencies())
+            install_kwargs = run_mock.call_args.kwargs
+            self.assertEqual(install_kwargs["cwd"], str(self.venv_dir))
+            for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT", "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS"):
+                self.assertNotIn(key, install_kwargs["env"])
+            self.assertEqual(install_kwargs["env"]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
+            self.assertEqual(install_kwargs["env"]["PIP_INDEX_URL"], polluted_env["PIP_INDEX_URL"])
+
     def test_install_dependencies_returns_false_on_timeout_and_oserror(self):
         (self.venv_dir / "bin").mkdir(parents=True)
         (self.venv_dir / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -268,6 +300,84 @@ class TestSetupEnvSubprocessResilience(unittest.TestCase):
 
         run_mock.assert_not_called()
         self.assertEqual(list(external_skills.iterdir()), [])
+
+
+class TestSetupEnvFailureDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.venv_dir = self.root / "anolisa" / ".venv"
+
+    def _run_main_expect_exit(self, argv, patches):
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(stdout_buf))
+            stack.enter_context(contextlib.redirect_stderr(stderr_buf))
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            for cm in patches:
+                stack.enter_context(cm)
+            with self.assertRaises(SystemExit) as exit_ctx:
+                setup_env.main()
+        return exit_ctx.exception.code, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    def test_main_writes_parent_and_lock_failures_to_stderr(self):
+        blocker = self.root / "blocked_parent"
+        blocker.write_text("regular file", encoding="utf-8")
+        cases = (
+            ("unsafe_parent", blocker / ".venv", {}, "[失败] 虚拟环境父目录不安全"),
+            ("lock_oserror", self.venv_dir, {"side_effect": OSError("lock denied")}, "[失败] 无法锁定或创建虚拟环境父目录: lock denied"),
+            ("lock_timeout", self.venv_dir, {"return_value": (None, True)}, "[失败] 虚拟环境正被其他进程更新，等待超时"),
+        )
+        for label, target_venv, lock_kwargs, expected in cases:
+            with self.subTest(case=label):
+                patches = [mock.patch.object(setup_env, "VENV_DIR", target_venv), mock.patch.object(setup_env, "check_venv", return_value=False)]
+                if lock_kwargs:
+                    patches.append(mock.patch.object(setup_env, "acquire_dir_lock", **lock_kwargs))
+                code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py"], patches)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr_text)
+                self.assertNotIn("[失败]", stdout_text)
+
+    def test_locked_setup_writes_create_install_verify_and_cleanup_errors_to_stderr(self):
+        cases = (
+            ("create_fail", False, True, [False, False], "[失败] 创建虚拟环境失败"),
+            ("install_fail", True, False, [False, False], "[失败] 安装依赖失败"),
+            ("verify_fail", True, True, [False, False, False], "[失败] 安装后无法导入虚拟环境依赖"),
+        )
+        for label, create_ok, install_ok, check_seq, expected in cases:
+            with self.subTest(case=label):
+                patches = [
+                    mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)),
+                    mock.patch.object(setup_env, "check_venv", side_effect=check_seq), mock.patch.object(setup_env, "create_venv", return_value=create_ok),
+                    mock.patch.object(setup_env, "install_dependencies", return_value=install_ok),
+                ]
+                code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py"], patches)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, stderr_text)
+                self.assertNotIn("[失败]", stdout_text)
+
+        self.venv_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_patches = [
+            mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)),
+            mock.patch.object(setup_env.os, "replace", side_effect=OSError("resource busy")),
+        ]
+        code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py", "--force"], cleanup_patches)
+        self.assertEqual(code, 1)
+        self.assertIn("[失败] 无法清理旧虚拟环境: resource busy", stderr_text)
+        self.assertNotIn("[失败]", stdout_text)
+
+    def test_main_and_force_cleanup_report_stat_permission_errors_to_stderr(self):
+        real_symlink, real_exists = Path.is_symlink, Path.exists
+        deny_parent = lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied", str(p))) if p == self.venv_dir.parent else real_symlink(p)
+        deny_venv = lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied", str(p))) if p == self.venv_dir else real_exists(p)
+        code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py"], [mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(Path, "is_symlink", deny_parent)])
+        self.assertEqual((code, "[失败]" in stdout_text), (1, False))
+        self.assertIn(f"[失败] 无法访问虚拟环境父目录: {self.venv_dir.parent}", stderr_text)
+        self.venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        code, stdout_text, stderr_text = self._run_main_expect_exit(["setup_env.py", "--force"], [mock.patch.object(setup_env, "VENV_DIR", self.venv_dir), mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)), mock.patch.object(Path, "exists", deny_venv)])
+        self.assertEqual((code, "[失败]" in stdout_text), (1, False))
+        self.assertIn("[失败] 无法清理旧虚拟环境:", stderr_text)
 
 
 if __name__ == "__main__":

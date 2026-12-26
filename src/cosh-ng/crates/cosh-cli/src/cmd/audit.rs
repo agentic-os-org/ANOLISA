@@ -531,6 +531,9 @@ fn run_trace(args: TraceArgs, distro: &Distro, start: Instant) -> i32 {
         Ok(value) => value,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
     };
+    if let Err(error) = check_time_range(since.as_ref().map(|bound| bound.timestamp), until) {
+        return print_failure(error, build_meta("audit", distro, start, false));
+    }
     let root = match audit::config::resolve_audit_root() {
         Ok(root) => root,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
@@ -600,20 +603,24 @@ fn run_prune(args: PruneArgs, distro: &Distro, start: Instant) -> i32 {
     }
 }
 
-fn build_event_filter(args: &EventArgs) -> Result<audit::query::AuditEventFilter, CoshError> {
-    let since = args.since.as_deref().map(parse_since_bound).transpose()?;
-    let until = args.until.as_deref().map(parse_timestamp).transpose()?;
-    if since
-        .map(|bound| bound.timestamp)
-        .zip(until)
-        .is_some_and(|(start, end)| start > end)
-    {
+fn check_time_range(
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), CoshError> {
+    if since.zip(until).is_some_and(|(start, end)| start > end) {
         return Err(CoshError::new(
             ErrorCode::InvalidInput,
             "--since must not be later than --until",
             "audit",
         ));
     }
+    Ok(())
+}
+
+fn build_event_filter(args: &EventArgs) -> Result<audit::query::AuditEventFilter, CoshError> {
+    let since = args.since.as_deref().map(parse_since_bound).transpose()?;
+    let until = args.until.as_deref().map(parse_timestamp).transpose()?;
+    check_time_range(since.as_ref().map(|bound| bound.timestamp), until)?;
     let generation = match args.schema.as_deref() {
         None => None,
         Some("v1") => Some(audit::query::AuditSchemaGenerationFilter::V1),

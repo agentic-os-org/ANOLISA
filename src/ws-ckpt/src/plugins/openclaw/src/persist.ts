@@ -1,7 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { STALE_CRON_WARNING } from "./config.js";
+import { trimCronPadding } from "./cron.js";
 import type { PluginConfig } from "./types.js";
+import { resolveOpenClawStateDir } from "./state-dir.js";
 
 type PersistableKeys = Pick<PluginConfig, "autoCheckpoint" | "workspace" | "cronSchedules">;
 
@@ -10,10 +12,7 @@ function errorMessage(error: unknown): string {
 }
 
 function resolveConfigPath(): string {
-  const stateDir =
-    process.env.OPENCLAW_STATE_DIR?.trim() ||
-    path.join(os.homedir(), ".openclaw");
-  return path.join(stateDir, "ws-ckpt.json");
+  return path.join(resolveOpenClawStateDir(), "ws-ckpt.json");
 }
 
 export function loadPersistedConfig(): Partial<PluginConfig> {
@@ -27,7 +26,24 @@ export function loadPersistedConfig(): Partial<PluginConfig> {
     if (typeof parsed.autoCheckpoint === "boolean") result.autoCheckpoint = parsed.autoCheckpoint;
     if (typeof parsed.workspace === "string") result.workspace = parsed.workspace;
     if (Array.isArray(parsed.cronSchedules)) {
-      result.cronSchedules = parsed.cronSchedules.filter((e: unknown) => typeof e === "string");
+      const strings: string[] = [];
+      const skipped: unknown[] = [];
+      for (const entry of parsed.cronSchedules) {
+        if (typeof entry === "string") {
+          strings.push(entry);
+        } else if (entry !== null && entry !== undefined) {
+          skipped.push(entry);
+        }
+      }
+      if (skipped.length > 0) {
+        // The config manager handles any nonblank expressions that survive filtering.
+        const warning = strings.every((s) => !trimCronPadding(s)) ? ` ${STALE_CRON_WARNING}` : "";
+        console.warn(`[ws-ckpt] Ignoring invalid cron expression(s) in ${p}: ${JSON.stringify(skipped)}${warning}`);
+      }
+      result.cronSchedules = strings;
+    } else if (parsed.cronSchedules !== undefined) {
+      const actualType = parsed.cronSchedules === null ? "null" : typeof parsed.cronSchedules;
+      console.warn(`[ws-ckpt] Ignoring non-array cronSchedules in ${p} (got ${actualType}). ${STALE_CRON_WARNING}`);
     }
     return result;
   } catch {

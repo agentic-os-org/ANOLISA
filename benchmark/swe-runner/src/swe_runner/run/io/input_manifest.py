@@ -21,12 +21,12 @@ import json
 import logging
 import os
 import tempfile
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.agents.input_manifest import collect_input_manifest
+from swe_runner.common.path_validation import resolve_directory_path
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.io.manifest_records import (
     canonical_json_bytes,
@@ -67,16 +67,41 @@ def _safe_manifest_component(value: str) -> str:
     return safe or "instance"
 
 
-@lru_cache(maxsize=1)
+_RUNNER_GIT_INFO_CACHE: dict[str, Any] | None = None
+
+
+def _find_repo_root(start: Path | None = None) -> Path:
+    here = (start or Path(__file__)).resolve()
+    for candidate in (here, *here.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return here.parents[min(3, len(here.parents) - 1)]
+
+
 def _runner_git_info() -> dict[str, Any]:
-    repo_root = Path(__file__).resolve().parents[3]
+    global _RUNNER_GIT_INFO_CACHE
+    if _RUNNER_GIT_INFO_CACHE is not None:
+        return _RUNNER_GIT_INFO_CACHE
+    repo_root = _find_repo_root()
     status = get_git_status_porcelain(repo_root, timeout=5)
-    return {
+    commit = get_git_revision(repo_root, timeout=5)
+    info = {
         "repo_root": str(repo_root),
-        "commit": get_git_revision(repo_root, timeout=5),
+        "commit": commit,
         "dirty": bool(status),
         "status_porcelain_sha256": sha256_text(status or ""),
     }
+    if commit and status is not None:
+        _RUNNER_GIT_INFO_CACHE = info
+    return info
+
+
+def _clear_runner_git_info_cache() -> None:
+    global _RUNNER_GIT_INFO_CACHE
+    _RUNNER_GIT_INFO_CACHE = None
+
+
+_runner_git_info.cache_clear = _clear_runner_git_info_cache  # type: ignore[attr-defined]
 
 
 def _manifest_path(output_dir: Path, instance_id: str) -> Path:
@@ -152,11 +177,16 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
     return manifest
 
 
-def write_input_manifest(output_dir: Path, *, agent_name: str, prepared: PreparedAgentRun) -> Path:
+def write_input_manifest(output_dir: Path | str, *, agent_name: str, prepared: PreparedAgentRun) -> Path:
     """Write ``input-manifests/<instance_id>/input_manifest.json`` atomically and return its path."""
-    path = _manifest_path(output_dir, prepared.instance.instance_id)
+    resolved_output_dir = resolve_directory_path(output_dir, label="output_dir")
+    path = _manifest_path(resolved_output_dir, prepared.instance.instance_id)
+    manifests_root = resolved_output_dir / _INPUT_MANIFESTS_DIR
+    for target in (resolved_output_dir, manifests_root, path.parent, path):
+        if target.is_symlink():
+            raise ValueError(f"Refusing to write input manifest through symlink path: {target}")
     payload = build_input_manifest(agent_name=agent_name, prepared=prepared, manifest_path=path)
-    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_path = tempfile.mkstemp(

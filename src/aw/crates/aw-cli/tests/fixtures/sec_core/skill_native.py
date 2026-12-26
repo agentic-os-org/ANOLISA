@@ -163,7 +163,10 @@ def run(args):
                 argv = [shutil.which("node"), str(root / "work/app.mjs")]
                 ports = []
             else:
-                argv, ports = configure_qwenpaw(root, args.agent_bin, environment, processes)
+                # One model serves the baseline and every cold start in the suite.
+                argv, ports = configure_qwenpaw(
+                    root, args.agent_bin, environment, processes, deadline_seconds=900
+                )
                 baseline = processes.start("native-baseline", argv, ports[:1])
                 await_condition(lambda:ready(ports[0]), 45, "native QwenPaw initialization")
                 processes.stop(baseline)

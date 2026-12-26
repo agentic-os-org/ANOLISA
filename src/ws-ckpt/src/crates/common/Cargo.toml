@@ -22,3 +22,6 @@ tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true }

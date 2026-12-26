@@ -51,7 +51,10 @@ and return to read-only diagnostics.
       stall from the last observed fork
 - [ ] Disk space under `CONFIG GET dir` checked (`df -h`) against
       dataset size (RDB) or current AOF size (rewrite can transiently
-      need up to 2x: old + new file)
+      need up to 2x: old + new file); resolve the dir with
+      `scripts/redis_persistence_dir.py` - a non-zero exit names the
+      real cause (relative dir, NOAUTH, NOPERM/renamed CONFIG, CLI or
+      connection failure, or a remote host where `df -h` must run)
 - [ ] `rdb_last_bgsave_status` / `aof_last_bgrewrite_status` from the
       last run shown - a previous failure has a cause to fix first
       (disk full, permissions), or the new run fails the same way

@@ -56,7 +56,7 @@ these commands from the directory containing the archive and `SHA256SUMS`.
 Set `AW_VERSION` to the version on the archive you downloaded.
 
 ```bash
-AW_VERSION=0.3.0
+AW_VERSION=0.3.2
 AW_PROVIDER_BUNDLE="aw-provider-ws-ckpt-$AW_VERSION-linux-$(uname -m)"
 AW_PROVIDER_BUNDLE_DIR="$PWD/$AW_PROVIDER_BUNDLE"
 AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"

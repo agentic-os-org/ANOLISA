@@ -3,8 +3,10 @@
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -14,8 +16,11 @@ COMPONENT = Path(__file__).resolve().parents[1]
 
 class PackagingLayout(unittest.TestCase):
     def assert_installed_cron_uses_path_binary(self, cron: Path, binary: Path) -> None:
-        namespace = {"__name__": "installed_cron_fixture"}
-        exec(compile(cron.read_text(), str(cron), "exec"), namespace)
+        # Dataclasses resolve postponed annotations through the defining module.
+        module = types.ModuleType("installed_cron_fixture")
+        namespace = vars(module)
+        with patch.dict(sys.modules, {module.__name__: module}):
+            exec(compile(cron.read_text(), str(cron), "exec"), namespace)
         written = []
         namespace["_LOCK_PATH"] = str(self.work / "cron.lock")
         namespace["_read_crontab"] = lambda: ["# keep"]

@@ -43,9 +43,9 @@ impl PdpRuntime {
                     "The requested working directory does not match the final launch.".into(),
                 ));
             }
-            let outcome =
-                self.policy
-                    .evaluate(&request::file(input, &self.schema, path, false)?)?;
+            let outcome = self
+                .policy
+                .evaluate(&request::file(input, self.schema, path, false)?)?;
             if !outcome.allowed {
                 return Err(file_denial(outcome, "the working directory", false));
             }
@@ -62,7 +62,7 @@ impl PdpRuntime {
             }));
         }
         if requested.network.mode == NetworkMode::Full {
-            let query = request::network(input, &self.schema)?;
+            let query = request::network(input, self.schema)?;
             let outcome = self.policy.evaluate(&query)?;
             if !outcome.allowed {
                 return Err(if outcome.forbids.is_empty() {
@@ -217,7 +217,7 @@ impl PdpRuntime {
     // read to its concrete path, and never to a permission the caller excluded.
     fn launch_read_denial(&self, input: &OsAuthorizationRequest, path: &str) -> PdpError {
         if rules_allow(&input.context.requested_permissions, path, FileRight::Read) {
-            match request::file(input, &self.schema, path, false)
+            match request::file(input, self.schema, path, false)
                 .and_then(|query| self.policy.evaluate(&query))
             {
                 Ok(outcome) if !outcome.allowed => {
@@ -257,7 +257,7 @@ impl PdpRuntime {
             })
         {
             let write = removed.right == FileRight::Write;
-            match request::file(input, &self.schema, &removed.path, write)
+            match request::file(input, self.schema, &removed.path, write)
                 .and_then(|query| self.policy.evaluate(&query))
             {
                 Ok(outcome) if !outcome.allowed => {
@@ -300,7 +300,7 @@ impl PdpRuntime {
             if !*allowed {
                 continue;
             }
-            let query = request::file(input, &self.schema, path, right)?;
+            let query = request::file(input, self.schema, path, right)?;
             let outcome = self.policy.evaluate(&query)?;
             *allowed = outcome.allowed;
             if !outcome.allowed {

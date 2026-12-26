@@ -431,10 +431,19 @@ impl Opened {
     }
 
     pub(super) fn names(&self, root: &PackageRoot) -> io::Result<Vec<OsString>> {
-        self.check_path(root.path())?;
-        let mut names = directory_names(&self.file)?;
-        self.check_path(root.path())?;
+        let mut names = self.read_names(root, usize::MAX)?;
         names.sort_unstable();
+        Ok(names)
+    }
+
+    pub(super) fn is_empty(&self, root: &PackageRoot) -> io::Result<bool> {
+        Ok(self.read_names(root, 1)?.is_empty())
+    }
+
+    fn read_names(&self, root: &PackageRoot, limit: usize) -> io::Result<Vec<OsString>> {
+        self.check_path(root.path())?;
+        let names = directory_names(&self.file, limit)?;
+        self.check_path(root.path())?;
         Ok(names)
     }
 
@@ -652,7 +661,7 @@ fn fd_path(file: &File) -> io::Result<PathBuf> {
     Ok(OsString::from_vec(path.to_bytes().to_vec()).into())
 }
 
-fn directory_names(file: &File) -> io::Result<Vec<OsString>> {
+fn directory_names(file: &File, limit: usize) -> io::Result<Vec<OsString>> {
     use std::os::fd::IntoRawFd;
     use std::ptr::NonNull;
 
@@ -677,7 +686,7 @@ fn directory_names(file: &File) -> io::Result<Vec<OsString>> {
     let stream = DirStream(NonNull::new(raw).ok_or_else(io::Error::last_os_error)?);
     let _ = fd.into_raw_fd();
     let mut names = Vec::new();
-    loop {
+    while names.len() < limit {
         // SAFETY: errno is thread-local and stream remains valid. readdir's
         // name is NUL-terminated and is copied before another call.
         let entry = unsafe {
@@ -698,6 +707,7 @@ fn directory_names(file: &File) -> io::Result<Vec<OsString>> {
             names.push(OsString::from_vec(name.to_vec()));
         }
     }
+    Ok(names)
 }
 
 #[cfg(test)]

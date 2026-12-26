@@ -161,7 +161,10 @@ fn persisted_and_loaded_sessions_are_redacted() {
         ProviderSessionId::new(),
         store.workspace_scope().to_string(),
         "mock-model".to_string(),
-        vec![raw],
+        vec![
+            raw,
+            Message::assistant("done").with_reasoning(&format!("the key is api_key={secret}")),
+        ],
     );
 
     store.persist(&mut session).unwrap();
@@ -175,6 +178,16 @@ fn persisted_and_loaded_sessions_are_redacted() {
 
     let loaded = store.load(&session.session_id).unwrap();
     assert!(!loaded.messages[0].content.as_text().contains(secret));
+
+    let stored = envelope_json(&store, &session.session_id);
+    for reasoning in [
+        stored["messages"][1]["reasoning_content"].as_str(),
+        loaded.messages[1].reasoning_content.as_deref(),
+    ] {
+        let reasoning = reasoning.expect("reasoning is persisted");
+        assert!(reasoning.contains("<redacted>"), "{reasoning}");
+        assert!(!reasoning.contains(secret), "{reasoning}");
+    }
 }
 
 #[test]
@@ -253,6 +266,7 @@ fn loading_legacy_sessions_redacts_before_replay() {
         content: crate::provider::MessageContent::Text(format!("replay {secret}")),
         tool_call_id: None,
         name: None,
+        reasoning_content: None,
         tool_calls: None,
     };
     fs::write(
@@ -1849,6 +1863,74 @@ fn task_budget_counts_keep_session_temporary_bytes() {
     );
     assert_eq!(fs::read(store.session_file(&keep)).unwrap(), committed);
     assert_eq!(fs::read(path).unwrap(), vec![b'x'; 1024]);
+}
+
+#[test]
+fn replaced_budget_location_does_not_block_other_workspaces() {
+    // (persist dir, path moved away, whether a symlink or a file takes its place)
+    for (persist_dir, replaced, linked_back) in [
+        // A project with a `sessions/` folder was moved and linked back.
+        (DEFAULT_SESSION_PERSIST_DIR, "project", true),
+        // A file took the project's former path.
+        (DEFAULT_SESSION_PERSIST_DIR, "project", false),
+        // A file took the parent of a project-relative persist dir.
+        ("state/sessions", "project/state", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let other = temp.path().join("other");
+        fs::create_dir_all(project.join("sessions")).unwrap();
+        fs::create_dir_all(project.join("state/sessions")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let namespace = temp.path().join("budget");
+        let open = |persist_dir: &str, workspace: &Path| {
+            workspace_store(persist_dir, workspace)
+                .unwrap()
+                .with_budget_namespace(namespace.clone())
+        };
+        let first = open(persist_dir, &project);
+        first.persist(&mut new_session(&first, "first")).unwrap();
+        let second = open(DEFAULT_SESSION_PERSIST_DIR, &other);
+        second.persist(&mut new_session(&second, "before")).unwrap();
+
+        let replaced = temp.path().join(replaced);
+        let moved = temp.path().join("moved");
+        fs::rename(&replaced, &moved).unwrap();
+        if linked_back {
+            std::os::unix::fs::symlink(&moved, &replaced).unwrap();
+        } else {
+            fs::write(&replaced, b"").unwrap();
+        }
+
+        let result = second.persist(&mut new_session(&second, "after"));
+
+        assert!(result.is_ok(), "{persist_dir}, {linked_back}: {result:?}");
+    }
+}
+
+#[test]
+fn persist_dir_moved_and_linked_back_keeps_accepting_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let persist_dir = data.join("sessions");
+    let namespace = temp.path().join("budget");
+    let open = || {
+        workspace_store(persist_dir.to_str().unwrap(), temp.path())
+            .unwrap()
+            .with_budget_namespace(namespace.clone())
+    };
+    let store = open();
+    let mut before = new_session(&store, "before");
+    store.persist(&mut before).unwrap();
+    let disk = temp.path().join("disk");
+    fs::rename(&data, &disk).unwrap();
+    std::os::unix::fs::symlink(&disk, &data).unwrap();
+
+    let store = open();
+    let result = store.persist(&mut new_session(&store, "after"));
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(store.load(&before.session_id).is_ok());
 }
 
 #[test]

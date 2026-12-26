@@ -313,3 +313,42 @@ def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_a
         assert written.read_bytes() == original_bytes
         assert list(written.parent.glob(".input_manifest.json.*.tmp")) == []
         assert json.loads(written.read_text(encoding="utf-8"))["instance_id"] == "django__django-42"
+
+
+def test_collect_input_manifest_merges_readonly_metadata_views_as_plain_dicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_meta: dict[str, object] = {
+        "docker_image_name": "img:1",
+        "nested": {"value": 1},
+    }
+    observed: list[tuple[str, object]] = []
+
+    def collector_one(prepared: PreparedAgentRun, metadata: object) -> CollectedInputManifest:
+        with pytest.raises(TypeError):
+            metadata["mutated"] = "bad"  # type: ignore[index]
+        metadata["nested"]["value"] = 2  # type: ignore[index]
+        observed.append(("one", metadata["nested"]["value"]))  # type: ignore[index]
+        return CollectedInputManifest(sections={"meta": metadata})
+
+    def collector_two(prepared: PreparedAgentRun, metadata: object) -> CollectedInputManifest:
+        observed.append(("two", metadata["nested"]["value"]))  # type: ignore[index]
+        return CollectedInputManifest()
+
+    monkeypatch.setattr(
+        agents_input_manifest,
+        "iter_input_manifest_collectors",
+        lambda: (collector_one, collector_two),
+    )
+    monkeypatch.setattr(agents_input_manifest, "_LEGACY_REGISTERED_COLLECTORS", [])
+
+    merged = collect_input_manifest(_make_prepared(tmp_path), raw_meta)
+
+    assert observed == [("one", 2), ("two", 1)]
+    assert raw_meta == {"docker_image_name": "img:1", "nested": {"value": 1}}
+    assert merged.sections["meta"] == {
+        "docker_image_name": "img:1",
+        "nested": {"value": 2},
+    }
+    assert type(merged.sections["meta"]) is dict
+    assert type(merged.sections["meta"]["nested"]) is dict

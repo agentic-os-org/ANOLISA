@@ -15,12 +15,14 @@
 """Regression tests for updating model configuration without discarding settings."""
 
 import importlib.util
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 import yaml
-
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "configure_model.py"
 
@@ -31,6 +33,60 @@ def load_configure_model() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["0.1234567890123456789", "9007199254740993.0", "1.0e-400", "1.0e+400"],
+)
+def test_model_update_keeps_float_literals(tmp_path: Path, number: str) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"model: &role {{temperature: {number}, model_id: old}}\n"
+        "judge: {<<: *role, enabled: false}\n"
+        f"defaults: {{weights: [{number}, '{number}']}}\n",
+        encoding="utf-8",
+    )
+    command = [
+        sys.executable,
+        str(SCRIPT_PATH),
+        "--config-dir",
+        str(tmp_path),
+        "--api-key",
+        "fixture",
+        "--model-id",
+        "updated",
+    ]
+    subprocess.run(command, check=True, timeout=30)
+    saved = config.read_text(encoding="utf-8")
+    data = yaml.safe_load(saved)
+    assert data["model"]["model_id"] == "updated"
+    assert data["judge"]["enabled"] is False
+    value, label = data["defaults"]["weights"]
+    assert isinstance(value, float)
+    assert label == number
+    # Loading both versions as Python floats would hide precision loss.
+    literals = yaml.load(saved, Loader=yaml.BaseLoader)
+    assert literals["model"]["temperature"] == number
+    assert literals["judge"]["temperature"] == number
+    assert literals["defaults"]["weights"][0] == number
+    subprocess.run(command, check=True, timeout=30)
+    assert config.read_text(encoding="utf-8") == saved
+
+
+@pytest.mark.parametrize("keys", ["1.0: a, 1: b", ".nan: a, .NaN: b"])
+def test_float_keys_keep_numeric_identity_without_global_hooks(
+    tmp_path: Path, keys: str
+) -> None:
+    constructors = yaml.SafeLoader.yaml_constructors.copy()
+    representers = yaml.SafeDumper.yaml_representers.copy()
+    module = load_configure_model()
+    config = tmp_path / "config.yaml"
+    config.write_text(f"weights: {{{keys}}}\n", encoding="utf-8")
+    with pytest.raises(module.ConfigFileError, match="duplicate key"):
+        module.load_yaml(config)
+    assert yaml.SafeLoader.yaml_constructors == constructors
+    assert yaml.SafeDumper.yaml_representers == representers
 
 
 def test_update_preserves_unrelated_settings_in_each_role(tmp_path: Path) -> None:
@@ -171,3 +227,54 @@ def test_yaml_aliases_keep_role_updates_independent(
     assert saved["user_agent_model"] == (
         original | updates["user_agent_model"] if configure_user_agent else original
     )
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+def test_configure_model_rejects_unavailable_home_without_writing_cwd_or_root(
+    tmp_path: Path, blank_home: str
+) -> None:
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    env = os.environ.copy()
+    env.update({"HOME": blank_home, "USERPROFILE": blank_home, "HOMEPATH": blank_home, "HOMEDRIVE": ""})
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--config-dir", "~/claw-eval", "--api-key", "sk-test"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=workdir, timeout=30,
+    )
+    assert res.returncode == 1
+    assert "Cannot expand home directory" in res.stderr
+    assert "Traceback" not in res.stderr
+    assert list(workdir.iterdir()) == []
+
+
+def test_configure_model_rejects_nul_and_regular_file_config_dir_and_keeps_dot_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = load_configure_model()
+    for argv, expected in (
+        (["configure_model.py", "--config-dir", "bad\x00dir", "--api-key", "sk-test"], "NUL bytes"),
+        (["configure_model.py", "--config-dir", str(tmp_path / "not_a_dir.yaml")], "is not a directory"),
+    ):
+        (tmp_path / "not_a_dir.yaml").write_text("model: {}\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            module.main()
+        assert exc.value.code == 1
+        assert expected in capsys.readouterr().err
+
+    spaced = str(tmp_path / "dir ")
+    assert str(module._expand_path(spaced, label="--config-dir")) == spaced
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(
+        sys, "argv", ["configure_model.py", "--config-dir", "./~/claw-eval", "--api-key", "sk-local"]
+    )
+    module.main()
+    local_cfg = tmp_path / "~" / "claw-eval" / "config.yaml"
+    assert yaml.safe_load(local_cfg.read_text(encoding="utf-8"))["model"]["api_key"] == "sk-local"
+    assert not (fake_home / "claw-eval").exists()

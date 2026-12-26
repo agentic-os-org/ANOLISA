@@ -1,5 +1,6 @@
 //! Error-path invariant checks ensuring compression never drops diagnostic facts.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -9,6 +10,8 @@ use tokenless_compressors::clean_terminal;
 const MAX_ANCHORS_PER_KIND: usize = 256;
 /// Recursion guard for structured JSON/TOON string-leaf extraction.
 const MAX_JSON_WALK_DEPTH: usize = 64;
+/// Decode at most two JSON string envelopes at the root or at a string leaf.
+const MAX_JSON_ENVELOPES: usize = 2;
 
 /// Reason an error-path compression candidate was rolled back by [`verify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,14 +56,14 @@ struct FactAnchors {
 /// Verify that every extracted failure anchor in `original` still exists in `candidate`.
 ///
 /// SGR escape codes are stripped from both inputs first so ANSI cleanup never counts
-/// as dropping diagnostic text. When `original` parses as a JSON object or array,
-/// anchors are extracted from decoded string leaves in both `original` and `candidate`
-/// (parsing `candidate` as JSON or TOON), falling back to raw lines if unparsed.
+/// as dropping diagnostic text. When the original opens as a JSON object or array,
+/// directly or inside up to two JSON strings, anchors come from decoded string
+/// leaves in both inputs (parsing the candidate as JSON or TOON).
 pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolation> {
     let clean_orig = clean_terminal(original);
     let clean_cand = clean_terminal(candidate);
 
-    let orig_json = parse_json_container(&clean_orig);
+    let orig_json = parse_json_document(&clean_orig);
     let orig = if let Some(value) = orig_json.as_ref() {
         let mut anchors = FactAnchors::default();
         extract_json_strings(value, 0, &mut anchors);
@@ -70,7 +73,7 @@ pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolatio
     };
 
     let cand = if orig_json.is_some() {
-        let cand_value = parse_json_container(&clean_cand)
+        let cand_value = parse_json_document(&clean_cand)
             .or_else(|| toon_format::decode_default(&clean_cand).ok());
         if let Some(value) = cand_value {
             let mut anchors = FactAnchors::default();
@@ -106,6 +109,19 @@ pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolatio
     Ok(())
 }
 
+fn parse_json_document(text: &str) -> Option<Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut document = Cow::Borrowed(text);
+    for _ in 0..MAX_JSON_ENVELOPES {
+        if !document.trim_start().starts_with('"') {
+            break;
+        }
+        // A malformed quoted value cannot fall back to a JSON container.
+        document = Cow::Owned(serde_json::from_str::<String>(&document).ok()?);
+    }
+    parse_json_container(&document)
+}
+
 fn parse_json_container(text: &str) -> Option<Value> {
     let trimmed = text.trim_start();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
@@ -122,7 +138,7 @@ fn extract_json_strings(value: &Value, depth: usize, anchors: &mut FactAnchors) 
         Value::String(text) => {
             let cleaned = clean_terminal(text);
             if depth + 1 < MAX_JSON_WALK_DEPTH
-                && let Some(nested) = parse_json_container(&cleaned)
+                && let Some(nested) = parse_json_document(&cleaned)
             {
                 extract_json_strings(&nested, depth + 1, anchors);
             } else {
@@ -619,6 +635,35 @@ mod tests {
 
         let toon = toon_format::encode_default(&value).unwrap();
         assert_eq!(verify(&orig, &toon), Ok(()));
+    }
+
+    #[test]
+    fn json_envelopes_and_bom_preserve_diagnostic_anchors() {
+        let original = r#"{"log":"starting\nValueError: missing input"}"#;
+        let candidate = r#"{"log":"starting"}"#;
+        let wrap = |text: &str| serde_json::to_string(text).unwrap();
+        let nested = |text: &str| serde_json::json!({"payload": wrap(text)}).to_string();
+        for (case, original, candidate) in [
+            (
+                "marked object",
+                format!("\u{feff}{original}"),
+                candidate.to_owned(),
+            ),
+            ("single envelope", wrap(original), wrap(candidate)),
+            (
+                "double envelope",
+                wrap(&wrap(original)),
+                wrap(&wrap(candidate)),
+            ),
+            ("wrapped leaf", nested(original), nested(candidate)),
+        ] {
+            assert_eq!(
+                verify(&original, &candidate),
+                Err(FactViolation::DiagnosticSignal),
+                "{case}"
+            );
+            assert_eq!(verify(&original, &original), Ok(()), "{case}");
+        }
     }
 
     #[test]

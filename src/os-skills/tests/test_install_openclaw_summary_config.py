@@ -86,6 +86,78 @@ class OpenClawSummaryConfigTests(unittest.TestCase):
         self.assertEqual(command, "openclaw models list")
         self.assertEqual(actual, "DEFAULT")
 
+    def test_gateway_checks_pin_selected_port_and_drop_stale_url(self):
+        metadata = {
+            key: "synthetic" for key in (
+                "billing", "region", "provider_id", "api", "base_url",
+                "primary_model", "api_key_url", "model_catalog_url",
+            )
+        }
+        cases = (
+            ([], "19137", ""),
+            (["--skip-gateway"], "19138", "ws://127.0.0.1:19139"),
+        )
+        with tempfile.TemporaryDirectory(prefix="claw-summary-") as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            fake = root / "bin" / "openclaw"
+            fake.write_text(
+                '#!/bin/sh\nprintf "%s|%s\\n" "$OPENCLAW_GATEWAY_PORT" '
+                '"${OPENCLAW_GATEWAY_URL:-}"\n',
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            env = {
+                "HOME": str(root),
+                "PATH": f"{root / 'bin'}:/usr/bin:/bin",
+                "OPENCLAW_GATEWAY_PORT": "19138",
+                "OPENCLAW_GATEWAY_URL": "ws://127.0.0.1:19139",
+            }
+            for extra, port, url in cases:
+                with self.subTest(extra=extra):
+                    output = io.StringIO()
+                    argv = [
+                        str(INSTALLER), "--gateway-port", "19137",
+                        "--config", "test config.json",
+                        "--dingtalk-client-id", "synthetic",
+                        "--dingtalk-client-secret", "synthetic", *extra,
+                    ]
+                    with (
+                        patch.dict(os.environ, {}, clear=True),
+                        patch.object(sys, "argv", argv),
+                        contextlib.redirect_stdout(output),
+                    ):
+                        args = self.installer.parse_args()
+                        self.installer.print_summary(metadata, args)
+                    commands = [
+                        line.strip() for line in output.getvalue().splitlines()
+                        if "openclaw agent " in line
+                        or line.rstrip().endswith("openclaw gateway health")
+                        or line.rstrip().endswith("openclaw status")
+                        or line.rstrip().endswith("openclaw channels status --probe")
+                    ]
+                    self.assertEqual(len(commands), 4)
+                    for command in commands:
+                        result = subprocess.run(
+                            ["/bin/sh", "-c", command], cwd=root, env=env,
+                            capture_output=True, text=True, check=True, timeout=6,
+                        )
+                        self.assertEqual(result.stdout.strip(), f"{port}|{url}")
+
+    def test_summary_prints_trimmed_provider_and_primary_model(self):
+        output = io.StringIO()
+        argv = [str(INSTALLER), "--api-key", "sk-test-placeholder", "--skip-preflight",
+                "--provider-id", "  custom-provider  ", "--model-id", "  custom-provider/ qwen3.6-plus  ",
+                "--extra-model", "  bailian/ glm-5  "]
+        with patch.object(sys, "argv", argv):
+            args = self.installer.parse_args()
+            _, metadata = self.installer.build_config(args)
+            with contextlib.redirect_stdout(output):
+                self.installer.print_summary(metadata, args)
+        text = output.getvalue()
+        self.assertIn("  provider: custom-provider\n", text)
+        self.assertIn("  primary: custom-provider/qwen3.6-plus\n", text)
+
 
 if __name__ == "__main__":
     unittest.main()

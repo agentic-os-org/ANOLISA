@@ -29,6 +29,24 @@ impl RejectionEncoder for JsonRejectionEncoder {
     }
 }
 
+pub(crate) struct V1RejectionEncoder;
+
+impl RejectionEncoder for V1RejectionEncoder {
+    fn encode_rejection(
+        &self,
+        request: RejectedRequest,
+        response: &mut dyn Write,
+    ) -> Result<ResponseDisposition, DispatchError> {
+        let (code, message) = project_rejection(request.reason);
+        asc_observability::rejection_scope(code, || {
+            crate::v1_compat::write_response(
+                response,
+                DaemonResponse::error(new_request_id(), code, message),
+            )
+        })
+    }
+}
+
 fn project_rejection(reason: RejectionReason) -> (&'static str, &'static str) {
     match reason {
         RejectionReason::Busy => (

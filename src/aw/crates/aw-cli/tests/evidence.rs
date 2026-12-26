@@ -28,10 +28,7 @@ use support::{freeze, gap, hook, native_event, snapshot, trajectory, Source, HIS
 fn verified_native_identity_freezes_history_without_counting_model_echoes() {
     let fixture = Fixture::new();
     let source = Source::new(&fixture, trajectory(2));
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = source.start_bound(&fixture);
     let value = native_event(&binding, "tool.after");
     let handle = hook(&service.client, &binding, value.clone());
     let context = snapshot(&service.client, &handle);
@@ -161,10 +158,7 @@ fn source_scope_and_service_instances_cannot_be_substituted() {
 fn arbitrary_session_ids_and_pid_reuse_never_open_a_source_query() {
     let fixture = Fixture::new();
     let source = Source::new(&fixture, trajectory(1));
-    let mut document = fixture.document();
-    source.configure(&mut document);
-    let service = Running::start(&fixture, &document);
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = source.start_bound(&fixture);
     for started in [100, 200] {
         let mut value = event(&binding, "tool.after", "allow");
         value["session_id"] = Value::Null;
@@ -230,10 +224,7 @@ fn unavailable_or_mismatched_history_remains_distinct_from_an_empty_source() {
         if scenario == "missing" {
             *source.status.lock().unwrap() = 404;
         }
-        let mut document = fixture.document();
-        source.configure(&mut document);
-        let service = Running::start(&fixture, &document);
-        let binding = fixture.bind(&service.client);
+        let (service, binding) = source.start_bound(&fixture);
         let handle = hook(
             &service.client,
             &binding,

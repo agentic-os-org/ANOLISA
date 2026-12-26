@@ -114,12 +114,22 @@ host. Operators must keep the roots free of cross-root bind mount aliases
 and prevent host-side creation of cross-root inode aliases while mounted.
 Direct host writes remain outside the mount's read-only policy.
 
-Mutations of visible package paths and projected package Skills return
-`EROFS` after the existing path and access checks, including `Hidden`
-(`ENOENT`) and reserved `.skill-meta` (`EACCES` with audit). With the root
-and inode checks above, legacy passthrough, ancestor directory renames,
-and `/.skillfs-inbox/` operate on separate backing trees. The inbox serves
-only eligible non-package legacy sources and is absent on package-only mounts.
+Package-only mounts, mounts with multiple distinct legacy sources, and
+mounts with `--read-only` are read-only at the kernel level. Linux rejects
+`mkdir .skill-meta` with `EROFS` before the FUSE mutation callback. SkillFS
+receives no mutation request and emits no denial event for it.
+
+On a writable mount with one legacy source, package paths and projected
+Skills remain read-only. SkillFS applies path and access checks first.
+Hidden entries return `ENOENT`. An ordinary caller that tries to create
+`.skill-meta` gets `EACCES`. SkillFS sends a `PolicyDenied` event to the
+configured event sink. Other mutations of visible package paths return
+`EROFS`.
+
+With the root and inode checks above, legacy passthrough, ancestor
+directory renames, and `/.skillfs-inbox/` operate on separate backing
+trees. The inbox serves only eligible legacy sources. Package-only mounts
+have no inbox.
 
 The package view preserves relative depth. A link at
 `skills/summarize/server` with target `../../bin/server` reaches the
@@ -228,6 +238,11 @@ its open-time bytes through close, including after source replacement or
 activation change. With `Snapshot`, a new open reads the selected approved
 snapshot, and an unavailable snapshot fails the read. `Hidden` returns
 `ENOENT` before transformation.
+If the package path returns `ENOENT`, a reader can still call `fstat` on
+a captured document before it reads. When Linux supplies only the inode,
+SkillFS reports the largest captured length for that inode as an upper
+bound. Each handle keeps its own bytes and end of file. New path lookups
+and opens still return `ENOENT`.
 [Pinned open handles](read-time-transform-pipeline.md#pinned-open-handles)
 
 ## 2. Validation and discovery

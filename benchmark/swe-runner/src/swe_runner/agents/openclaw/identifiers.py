@@ -16,14 +16,37 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
+
+_MAX_SESSION_COMPONENT_BYTES = 200
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _bounded_session_component(safe: str, original: str) -> str:
+    """Bound a sanitized component while keeping long IDs distinguishable."""
+    if len(safe.encode("utf-8")) <= _MAX_SESSION_COMPONENT_BYTES:
+        return safe
+    digest = hashlib.sha256(original.encode("utf-8")).hexdigest()[:8]
+    prefix = _truncate_utf8(
+        safe, _MAX_SESSION_COMPONENT_BYTES - len(digest) - 1
+    ).rstrip("-._")
+    return f"{prefix}-{digest}" if prefix else digest
 
 
 def safe_session_component(value: str) -> str:
     """Return a filesystem-friendly session path component."""
     chars = [char if char.isalnum() or char in "._-" else "-" for char in value]
     safe = "".join(chars).strip("-._")
-    return safe or "instance"
+    if not safe:
+        return "instance"
+    return _bounded_session_component(safe, value)
 
 
 def _safe_agent_id_component(value: str) -> str:

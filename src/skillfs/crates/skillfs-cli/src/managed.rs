@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use skillfs_core::startup_io::write_pid;
 use tracing::{info, warn};
 
 mod backing;
@@ -622,11 +623,6 @@ fn read_pid(path: &Path) -> Option<i32> {
         .and_then(|s| s.trim().parse::<i32>().ok())
 }
 
-fn write_pid(path: &Path, pid: u32) -> Result<(), Box<dyn Error>> {
-    std::fs::write(path, format!("{pid}\n"))?;
-    Ok(())
-}
-
 /// Observed state of a managed mountpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountState {
@@ -810,7 +806,9 @@ pub fn run_client(
     // pid/state files it holds.
     secure_runtime_dir()?;
     let _claim = paths.claim()?;
-    let security = security_path.map(std::fs::read_to_string).transpose()?;
+    let security = security_path
+        .map(skillfs_core::startup_io::read_config)
+        .transpose()?;
     let worker_args = if mount_config.is_some() || security.is_some() {
         build_config_worker_args(raw_args, mount_config.as_ref(), &paths.mount_config)?
     } else {

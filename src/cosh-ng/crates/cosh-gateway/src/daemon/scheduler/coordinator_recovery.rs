@@ -313,7 +313,6 @@ impl TaskCoordinator {
                     claim.generation,
                     claim.revision,
                     expires_at_ms,
-                    now_ms,
                 ))?,
                 committed_at_ms: now_ms,
             },

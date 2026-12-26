@@ -47,7 +47,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 | 5 | 通过 `uv pip` 安装 ce-runner `[dev]` + claw-eval `[mock,sandbox]` + sandbox-server 依赖 |
 | 6 | 运行 `scripts/configure_openclaw.py` 设置 openclaw 配置(含前后 gateway 健康检查) |
 | 7 | 确保 openclaw gateway 服务:缺失/禁用则 `install`,停止则 `start` |
-| 8 | 运行 `scripts/configure_model.py --api-key $MODEL_API_KEY`(未设置环境变量则跳过) |
+| 8 | 运行 `scripts/configure_model.py --api-key $MODEL_API_KEY`(透传可选的 `MODEL_BASE_URL`、`MODEL_ID`、`JUDGE_MODEL_ID`;`MODEL_API_KEY` 未设置或为空白时跳过) |
 | 9 | 通过 npm 安装 `mcporter`(MCP 工具分发所需) |
 | 10 | 修补 `claw-eval/Dockerfile.agent` —— 备份为 `.bak` 并移除 TUNA 镜像行 |
 | 11 | `docker build -t claw-eval-agent:latest -f claw-eval/Dockerfile.agent claw-eval/` |
@@ -55,6 +55,37 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 | 13 | 校验:`ce-runner --help`、`claw-eval --help`、`openclaw gateway status`、Docker、环境清洁度 |
 
 搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
+
+如果 `openclaw.json` 含有 `NaN`、`Infinity`，或重写后数值会改变的数字（例如 `1e400`
+或位数过多的小数），`scripts/configure_openclaw.py` 会报错退出，并保持文件不变。
+请修正该数字后重新运行。同一个对象内出现重复键（例如两个顶层 `agents`）时也会这样
+处理，因为重写后只会留下最后一项。请合并这些内容，或删除不需要的一项。报错不会显示
+键名，许多编辑器会标出 JSON 中的重复键。解析 `--config`、`OPENCLAW_CONFIG` 或默认
+`~/.openclaw/openclaw.json` 时，脚本会拒绝空白显式路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径目标，以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格并将 `./~/...` 锚定在当前目录。
+
+`ce-runner` 注册或移除任务工具时遵循同样的规则：配置含有这类内容时不会启动任务；
+清理时会记录错误，并保持 `openclaw.json`、`openclaw.json.last-good` 和
+`openclaw.json.bak` 不变。清理配置时会保留用户原有的其他 `tools.*` 配置项（仅将
+`tools.profile` 恢复为 `"coding"`），在删除目录前校验 `claweval-*` 智能体目录 ID，
+批量清理时会保留已有的目录链接，并保留包含或用于访问未归档会话记录的智能体目录及其链接。`ce-runner` 在每个任务前也会针对当前生效的
+`openclaw.json` 路径运行此脚本；如果脚本因其他原因失败，日志会给出警告，任务会
+在未应用 ClawEval 默认设置的情况下继续。`ce_runner.infra` 与
+`ce_runner.skill_generator` 解析运行时 OpenClaw 配置及状态目录时，会在探测网关或写入前
+拒绝空白显式路径、Unicode 控制字符、目录或非目录父路径目标，以及主目录为空白/不可用时的
+`~` 或默认路径回退，同时保留字面空格并将 `./~/...` 锚定在当前目录。设置 `OPENCLAW_CONFIG`
+时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
+按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
+
+如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
+不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
+只读取配置，接受这样的文件。
+
+当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
+`--config` / `-c`、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径型
+`--config`，或在主目录为空白、含控制字符或不可用时解析 `~/...` 或默认配置路径，
+都会在执行搭建、探测或清理前以状态码 2 报错退出。
+省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
+解析；字面相对路径 `./~/...` 会锚定在当前目录，不会被展开到 `$HOME`。
 
 ### 不启动网关，单独运行单元测试
 
@@ -77,6 +108,20 @@ uv run python scripts/configure_model.py --api-key sk-xxx \
 export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=gpt-4o
 ```
 
+未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。
+`--config-dir` 会在交互输入或写入前拒绝空白值、Unicode `Cc` 控制字符、已存在的非目录路径、非目录父路径以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
+
+如果目录中有多个配置名通过符号链接指向同一个文件，例如
+`config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
+所需的全部角色，包括 `user_agent_model`。
+
+如果某个配置在同一映射中重复使用同一个键，脚本会报错退出并给出行号，所有配置文件
+保持不变。覆盖通过 `<<` 继承的键仍然允许。
+
+更新模型配置时，脚本会保留 YAML 中已有浮点数的原始精度。例如，替换密钥后，
+`temperature: 0.1234567890123456789` 的各位数字保持不变。运行时读取配置的
+数值精度不受影响。
+
 ## 用法
 
 以下所有命令均假设使用 `uv run`（项目 venv 自动解析）。
@@ -87,7 +132,7 @@ Runner 当前使用 MCP SDK 1.x 的 FastMCP 接口。迁移服务端接口前，
 任务定义及非空 config YAML 的根节点必须是映射。列表或标量会被拒绝，并
 报告对应文件名。空的可选配置仍可使用环境变量设置；空任务定义则无效。
 
-> **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。
+> **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。传入 `--config` 时会自动去除首尾空白并展开 `~`；空白值、目录路径以及无法读取或格式错误的 YAML 会在任务和网关初始化前明确报错退出。`model`、`judge`、`user_agent_model` 字段及其环境变量回退值也会自动去除首尾空白；纯空白值视为未设置，以便正常回退到有效默认值，并在必填凭据缺失时于任务启动前快速失败。
 
 ```bash
 # 单个任务
@@ -119,44 +164,182 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 | M | 多模态 | 首轮 HTTP API(图片/视频附件)+ sandbox 容器 |
 | C | 用户 Agent | 多轮 agent ↔ UserAgent 对话循环 |
 
+转换器会为首轮用户提示中每张带有非空 Base64 数据的图片记录一条
+`media_load` 事件，按会话中的图片字节计算大小和 SHA-256。只有附件路径或
+图片出现在后续轮次时不计入。原生轨迹中跳过或失败的加载记录会保留供排查，
+但不计图片得分。要恢复遗漏的图片得分，请先重新转换原始 OpenClaw 会话，
+再评分。仅对旧轨迹重新评分无法补回加载记录。
+
+图片任务首轮会先检查网关响应。即使 HTTP 状态为 200，顶层错误或在
+`[DONE]` 之前中断的流式响应也会使本次试验失败。若流式或 JSON 响应中的
+`finish_reason` 为 `length` 或 `content_filter`，即使随后收到 `[DONE]`，
+运行器也会报告 `http_stream_incomplete`。以上情况均会跳过评分。
+
+如果操作系统在进程启动前因参数过长拒绝执行（`E2BIG`），运行器会用私有临时文件
+传递完整文本。首轮与追问均保留原来的 Agent、会话、超时和 `--thinking high`。
+命令行结束后会删除临时文件，已启动的轮次不会重放。
+
+此方式需要支持 `openclaw agent --message-file` 的版本，或通过 npm 标准安装的
+OpenClaw 2026.4.22。对后者，Node 在进程启动后将文件内容读入命令行的
+`--message` 参数。命令行和网关自身的输入上限仍然有效。图片提示仍走 HTTP。
+
+首轮评测只使用本次请求期间新建或更新的会话记录。如果命令行或图片网关没有
+写入记录，运行器会报告 `session_file_missing` 并跳过评分，避免沿用上次的答案。
+
+命令行评测会排除记录头中会话 ID 不符的文件。如果文件名自定义，运行器会查找
+本次请求期间唯一一份会话 ID 匹配的记录。命令行未返回 ID 或记录缺少头信息时，
+首轮仍可使用唯一可选的新记录。遇到 `session_file_missing` 时请核对会话 ID 并重试。
+
 后续轮次沿用上一轮实际返回的 OpenClaw 会话。图片提示通过 HTTP 打开由网关分配
-ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，运行器会报告失败。
+ID 的会话时也遵循这一规则。每次追问都必须新建或更新返回 ID 对应的会话记录。
+若未返回 ID，则检查请求使用的 ID。记录缺失或未更新时，运行器会报告
+`session_file_missing`，停止对话并跳过评分。追问时不会改用其他刚写入的记录。
+
+命令行首轮或后续轮次的 JSON 结果报告回复达到长度上限、中止、出错或仍有工具调用
+待完成时，即使进程退出码为零，运行器也会跳过评分，并分别报告 `cli_turn_length`、
+`cli_turn_aborted`、`cli_turn_error` 或 `cli_turn_toolUse`。JSON 回复前后的独立日志行
+不影响结果和会话 ID 的识别。如果命令行没有输出可用的 JSON，
+运行器仍会检查会话文件是否有更新。
+
+若模拟用户的回复因 `length` 或 `content_filter` 中断，ClawEval 会报告
+`user_agent_llm_incomplete` 并跳过评分。残缺的回复不会发送给 Agent，
+其中的 `[DONE]` 也不会被当作对话完成信号。续跑时可用 `--retry-failed` 重试。
+
+OpenClaw 缩短工具结果时，可能把替换后的分支追加到会话文件末尾。
+ClawEval 从最后一条记录沿 `parentId` 回溯到根节点，再读取对话、评估工具调用和
+核对 Token 数量。复制的回复只计一次，有效分支上的真实重试仍单独计入。
+这里统计的是有效对话记录，不能用于核对服务商账单。
+没有父节点信息的旧会话沿用原有逻辑。若父节点链接断裂或记录 ID 重复，
+转换会在替换轨迹前停止。请使用完整的原始会话文件重试。
+
+处理 C 类任务或运行 `scripts/prompt_task.py` 时，ClawEval 根据用户和助手消息的时间戳
+选取回复、判断是否仍有工具调用，并构建模拟用户的对话历史。若记录本身没有时间戳，
+运行器也接受 `message.timestamp` 中的 Unix 毫秒值。记录本身的时间戳优先。
+时间戳相同的消息按文件顺序处理。只要有一条用户或助手消息缺少有效时间戳，
+整个对话就沿用文件顺序。
+用户提出新问题后，在助手回复之前，脚本不会返回上一个问题的答案。
+
+运行 C 类任务时，如果助手尚未回复最新的用户消息，运行器会报告
+`dialogue_reply_missing` 并跳过评分。空消息、只有空白字符或只含思考内容的助手
+消息均不算作答，也不会覆盖本轮已有的可见回复或待处理的工具调用。
+首轮和每次追问都要检查，
+包括达到轮次上限的最后一次追问。续跑时可用 `--retry-failed` 重试。
+如果可见对话没有变化，仅更新元数据或将原记录复制到新会话 ID 下，
+都不能算作完成追问。新问题已记录时，助手可以给出与上次相同的回复。
+
+如果会话中最新助手回复的 `stopReason` 为 `length`、`error`、`aborted` 或 `toolUse`，
+运行器会在模拟用户再次提问前停止对话。即使只保留了文字，没有工具调用块，
+`toolUse` 仍表示该轮尚未完成。遇到 `dialogue_turn_length`、`dialogue_turn_error`、
+`dialogue_turn_aborted` 或 `dialogue_turn_toolUse` 时可重试该轮试验。`scripts/prompt_task.py`
+会提示没有收到回复。如果会话中已有更新的成功回复，仍以成功回复为准。
+
+C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。
+`user_agent_max_rounds` 记录配置的轮次上限（默认 8 轮）。仅当模拟用户明确结束对话时，
+`user_agent_done` 才为真。达到轮次上限时该字段为假。离线转换会统计会话中带有
+`[user_agent]` 标记的回复。运行器在本地处理最终的 `[DONE]` 信号，仅凭会话记录无法确认对话已完成。
 
 ### 关键选项
 
 | 选项 | 默认值 | 描述 |
 |---|---|---|
-| `--config` | — | 配置 YAML 路径（如 `claw-eval/config.yaml`），含 `model`/`judge` 段。除非已 export model/judge 环境变量，否则必传。 |
+| `--config` | — | 配置 YAML 文件路径（如 `claw-eval/config.yaml`；自动去首尾空白并展开 `~`，禁止空白或目录），含 `model`/`judge` 段。除非已 export model/judge 环境变量，否则必传。 |
 | `--parallel N` | 4 | 并行 agent worker 数 |
 | `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
 | `--timeout N` | 600 | agent 超时(秒) |
-| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像 |
-| `--tasks-file` | — | 任务 ID 文件(每行一个) |
-| `--tasks-string` | — | 逗号分隔的精确任务名(与 --tasks-file 互斥) |
+| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像（指定时不可为空白，且禁止空白字符、控制字符或以 `-` 开头；会在 `--dry-run`、配置写入与容器启动前校验） |
+| `--tasks-file` | — | UTF-8 文本文件（兼容 BOM），每行一个精确任务目录名（路径自动去首尾空白并展开 `~`，禁止目录） |
+| `--tasks-string` | — | 逗号分隔的单段精确任务目录名（限定在 `--tasks-dir` 下，与 `--tasks-file` 互斥） |
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
 | `--grade-parallel` | min(parallel,2) | LLM 裁判打分的并行 worker 数 |
 | `--chunk-size` | 4 | 每 chunk 的任务数(控制峰值内存;会自动提升到 --parallel) |
-| `--trace-prefix` | `openclaw` | trace 目录名前缀 |
+| `--trace-prefix` | `openclaw` | `claw-eval/traces/` 下单段 trace 目录名前缀（自动去首尾空白；禁止空白、路径分隔符、盘符前缀、控制字符或以 `.` 开头） |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中所有已选任务，包括尚未执行的任务。可以调整顺序或增加任务。 |
-| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用且非空白），保留字面前导/尾随空格及 `./~/...`，并拒绝空白值、控制字符、不存在路径、文件及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
+| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用（会在任务发现及 `--dry-run` 之前校验）；保留无 `error` 的试验，重跑报错及未执行的试验 |
+
+省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
+`--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
+非空白字符。使用 `--dry-run` 预览时也会检查。
+使用 `--tasks-file` 或 `--tasks-string` 时，指定的每个任务目录都必须包含
+`task.yaml`。如果目录或文件缺失，命令会列出对应的任务名并在环境初始化前
+报错退出，不会只运行或预览剩余的任务。`--tasks-dir` 与 `--tasks-file`
+自动去首尾空白并展开 `~`；`--tasks-file` 按 UTF-8（兼容 BOM）读取且禁止目录，
+精确任务名须为 `--tasks-dir` 下的单段目录名（禁止路径分隔符、盘符及 `.`/`..`），
+且解析后的任务目录与 `task.yaml` 均须位于 `--tasks-dir` 之内（禁止符号链接越界）。
+
+使用 `ce-runner batch --range N-N` 前，可用相同的任务目录和前缀运行
+`python scripts/task_index_map.py` 查询序号。两个命令在编号前都会跳过
+任务目录或 `task.yaml` 指向任务目录树之外的条目。若还要按标签或名称
+筛选，可用 `--dry-run` 预览实际选择的任务。
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
 是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
-无效限制会在评测环境初始化前报错。
+`--trace-prefix` 必须是非空的单段目录名前缀，不能包含路径分隔符、盘符前缀、
+控制字符或以 `.` 开头，以确保轨迹目录始终位于 `claw-eval/traces/` 下。
+无效的限制参数或目录前缀会在评测环境初始化前报错。
 `ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
-`--timeout` 取值范围和默认值相同。
+`--timeout` 取值范围和默认值相同。任务路径参数会去除首尾空白、展开 `~`、拒绝空白或含
+NUL 字节的输入，并要求 `task.yaml` 为常规文件，避免空参数静默回退到当前目录。
+
+运行时环境变量 `CE_RUNNER_HTTP_INACTIVITY_S`（默认 `120`，有限正数秒，上限
+`1000000`）、`CE_RUNNER_HTTP_MAX_RETRIES`（默认 `5`，非负整数）和
+`CE_RUNNER_SWEEP_INTERVAL`（默认 `60`，有限正数秒，上限 `1000000`）在未设置或为空白时
+静默使用默认值；非数字、非正数、非有限值或超出范围的值会记录警告并回退到默认值。
 
 ## 输出
 
-批量输入只能选择同一任务 YAML 一次，各 YAML 必须声明唯一、非空的字符串 `task_id`。
-重复选择（包括目录别名）、冲突的 ID，以及不可读取或无效的任务 YAML，都会在
-gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials`。
+单任务执行完智能体后，如果评分文件上传失败、快照写入失败，或在准备评分、
+采集快照或关闭沙箱时被中断，运行器会将原始答卷保存到轨迹目录下的
+`sessions/`，并打印保存路径。如果归档失败，请在重跑任务前按日志中的
+路径从智能体目录复制原始 JSONL 文件。
+
+单任务 `ce-runner run` 执行完智能体后，如果轨迹转换失败或被中断，运行器会
+打印原始会话 JSONL 的路径。请在再次运行同一任务前复制该文件。可以用它
+查看原始回答或重新转换，无需重新执行智能体。转换失败的任务不会评分。
+
+单任务和批量输入都必须声明非空的单段字符串 `task_id`，不能包含前后空白、
+路径分隔符、盘符/冒号前缀、控制字符或以 `.` 开头；批量输入还要求每个任务 YAML
+和 `task_id` 唯一。重复选择（包括目录别名）、冲突或可能越界的 ID，以及不可读取或
+格式错误的任务 YAML，都会在创建轨迹目录、检查 gateway 或配置 worker 之前报错。
+重复执行同一任务请使用 `--trials`。
 
 批量评测每轮开始前，任务声明的所有 `reset_endpoint` 都须返回 HTTP 2xx。
 如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
 智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
+
+单任务和批量评测都会检查沙箱实际收到的文件数。如果 `sandbox_files`（为空时
+使用 `environment.fixtures`）未传齐，运行器会在调用智能体前停止该轮。若智能体
+执行后 `sandbox_grader_files` 未传齐，该轮会跳过评分。错误信息包含文件列表名称
+和上传数量。解决传输问题后，可用 `--resume-from DIR --retry-failed` 重试出错的批量试次。
+
+沙箱命令超时时，即使 HTTP 状态为 200，也会返回 `exit_code: -1`。
+如果 `env_snapshot_commands` 中的命令超时、被信号终止（返回码为负数）
+或响应丢失，评分器会保留原始 trace，并在评分日志中注明命令序号。
+可在 `env_snapshot.json` 中查看错误。
+沙箱恢复后，用 `--resume-from DIR --retry-failed` 重试受影响的批量试次。
+命令已执行并返回非零退出码时，仍由任务评分器判断结果。
+
+采集 `env_snapshot_files` 时，如果 `/glob` 或 `/read` 请求失败或响应无法解析，
+评分器会保留原 trace，跳过本次评分。可在 `env_snapshot.json` 中查看
+`capture_failed` 标记，用 `--resume-from DIR --retry-failed` 重试。
+匹配列表为空或沙箱正常返回文件不存在时，仍由任务评分器判断。
+
+M089、M092、M095 和 M098 还需要 `sandbox_grader_files` 中的 PNG 参考图。
+运行器在智能体结束后采集这些图片。缺少参考图时，评分会停止并保留原成绩。
+若旧快照未采集这些图片，请重试该轮任务。智能体未生成的输出仍由任务评分器判断。
+
+使用 `take_recording.py` 的网页任务只将本次录制报告对应的编号帧交给视觉裁判。
+预览图仍保留在快照中。录制失败时不提供画面。若录制成功但报告不可读或帧缺失，
+评分会停止并保留原成绩。请恢复完整快照或重试该轮任务。
+
+M084 至 M086 等视觉比对任务从宿主机的 `local_grader_files` 读取参考图。
+若比对时缺少参考图，评分器会在向裁判模型发送候选图前报错，保留已有分数。
+请恢复宿主机上的文件，重新采集快照后再试。无需参考图的任务仍可只用候选图评分。
+
+评分或重新评分时，每个 JSONL 文件只存放一轮试验。若有多个起始事件、
+trace ID 不一致，或试验起止范围外出现评测数据，评分器会在调用裁判模型前
+报错，并保留原文件及已有分数。
 
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
@@ -165,21 +348,261 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+评分命令和批处理工作进程使用独立的临时 Python 字节码缓存加载评分器。
+这样即使在同一秒内修改源码且文件大小不变，也不会沿用旧代码给出的通过结果。
+原缓存会保留。请使用目标版本的源码在新一轮运行中对受影响的轨迹重新评分。
+直接调用 Python 的 `grade_trace` 时仍沿用调用方的缓存设置。
+
+每组任务启动前，运行器会核对排队任务的定义是否与批次开始时一致。若任务 ID
+或提示词发生变化，请恢复原来的 `task.yaml`，再从检查点续跑以保留已完成的评分。
+仅修改注释或 YAML 排版不影响运行。
+
+评分线程从队列取出试验时会再次核对任务定义。如果排队期间 `task.yaml`
+的解析结果发生变化，运行器会保留已保存的会话，并将这次试验记为错误。
+请恢复原文件，使用 `--resume-from DIR --retry-failed` 重试受影响的试验。
+转换和评分会读取同一份已核实的任务定义临时副本。两步之间的修改不会
+改变本次评分依据。查找评分器和解析相对路径时仍使用原任务目录。
+
+复用试验前，运行器会将解析后的 `task.yaml` 和实际选用的 `grader.py`
+与 `batch_checkpoint.json` 中各自的 SHA-256 摘要比对。可以移动任务或
+修改 YAML 注释。若评分器文件的任一字节发生变化，请恢复原文件或新建批次。
+`--retry-failed` 保留的成功试验也要通过检查。没有保留试验的任务可以改用
+新评分器。
+
+运行器还会在选择任务和执行期间检查 `prompt.attachments` 中的文件内容。
+补回原本缺失的附件、编辑或删除附件都会改变提示输入。若要复用试验结果，
+请先恢复原文件，否则请新建批次。若 `--retry-failed` 丢弃了某个任务的
+全部试验，该任务可以使用新的附件。
+
+检查点记录 `sandbox_files` 的内容摘要，列表为空时使用
+`environment.fixtures`。运行器在上传前再次核对。要保留已有成绩（包括
+未通过的成绩），请恢复原输入或另开批次。旧结果缺少摘要且任务声明了
+沙箱输入时，请另开批次。重试不保留任何成绩时可以使用新下载的文件。
+
+新检查点也会记录 `local_grader_files` 和 `sandbox_grader_files` 声明的
+文件摘要。参考图或验证脚本有变动时，请恢复原文件或新建批次，避免复用旧分数。
+文件内容相同时可以随任务迁移。如果旧检查点或旧结果缺少这些摘要，而任务声明了
+评分文件且要保留已有成绩（包括未通过的成绩），请新建批次。没有声明评分文件的
+任务，以及丢弃所有执行错误后没有保留成绩的重试，仍可续跑。
+
+评分器代码检查以选择任务时的文件为准，不含其导入的模块和其他外部测试数据。
+首次续跑前请核对旧记录中其他缺少摘要的输入，
+下次写入检查点时会将当前版本记录为后续比对的基准。
+
+新检查点还会记录评分模型 ID。复用成绩时，包括用 `--retry-failed` 保留未通过的
+成绩时，请保持评分模型 ID 不变，或另开批次。可以更换密钥。若之前只有执行错误，
+也可更换模型。同一 ID 背后的部署变化无法识别。旧检查点没有 ID 时，请在首次
+续跑前自行核对评分模型。
+
+保留对话任务的成绩时，也需使用相同的模拟用户模型。检查点会按新试次记录
+实际采用的 `user_agent_model.model_id`，包括回退到评分模型的情况。
+可以更换凭据。若只保留普通任务或执行出错的试次，则可以切换模拟用户模型。
+旧检查点没有该记录时，请在续跑前核对原模拟用户模型。即使同一任务有新试次，
+旧成绩也会保留模型未知的状态。
+
+如果检查点含有 `completed_runs`，其值必须等于筛选重试项和去重前的记录数。
+两者不一致时，请先恢复原始检查点再续跑，以免重复执行已完成的试次。
+没有该字段的旧检查点仍可使用。
+
+同一 trace 目录一次只能由一个批量评测写入。如果首次运行或另一次续跑仍在
+使用该目录，`--resume-from DIR` 会在读取检查点或启动 worker 之前以状态码 1
+退出。请等待当前评测退出后再重试，并使用支持加锁的文件系统。
+
+批量评测在 Agent 完成后、准备评分器之前保存原始会话。若评分准备或
+轨迹转换失败，可从 `session_map.json` 的 `session_file` 找到副本，路径
+相对于批次目录。失败的试次仍可通过 `--retry-failed` 重试。
+
+移动或复制批量评测结果时，请保留整个目录。续跑时，已保留的试次会使用
+新目录中已有的 trace 文件和 `sessions/` 下的会话归档。外部文件引用和
+原始会话路径保持不变。旧版检查点和旧版结果需要通过 `session_map.json`
+识别原目录。
+
+如果在评分期间中断批量评测，运行器会等已提交的评分任务结束，再将结果
+写入应急检查点。续跑时会保留这些结果，包括有效的零分。加上
+`--retry-failed` 可在补跑未完成试次的同时重试评分出错的试次。
+这需要进程能正常执行退出清理并成功写入检查点。
+
 运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
 每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
 可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
+
+会话 JSONL 文件可以带有 UTF-8 字节顺序标记（BOM）。转换轨迹、读取对话历史和
+提取提示词回复时，只忽略文件开头的标记。如果旧轨迹缺少首条消息或该消息的
+token 计数，请用原始会话文件重新转换。
+
+单独转换会话时，`--output` 应与 `--session`、`--task-yaml` 和 `--audit-data` 指向不同文件。
+转换器会拒绝指向输入文件的别名，完整写入 JSONL 后才替换旧 trace。输出路径若是指向
+独立文件的符号链接，转换器会更新其目标文件并保留链接。
+
+请使用同一次运行的任务 YAML。若原生模拟服务或沙箱的调用和返回结果共同指向
+其他任务的 MCP 服务器，转换会停止并保留原轨迹。请核对会话与任务后重试。
+缺少对应 MCP 元数据的旧会话无法通过这种方式核对。
+
+每次只转换一个会话。遇到第二条 `"type": "session"` 头记录时，即使两个会话的
+ID 相同，转换器也会报告行号并保留原轨迹。请将合并的归档按会话拆分后重试。
+没有头记录的会话仍可转换。
+
+服务审计可能保留已舍弃会话分支中的调用。转换器会根据写入响应和请求参数，
+查找产生必需操作的调用。已舍弃分支上的查询不会影响当前分支的写入。
+如果已舍弃分支调用过该写入接口，审计请求须仅匹配当前分支。证据缺失或无法区分
+来源时，转换器会停止并保留原轨迹。请重置服务后重试。
+
+T041zh 和 T042 中，保存草稿可以获得通知任务的部分分数。T031zh 和 T032
+即使不要求发送邮件，裁判也会读取已发送邮件。转换器会在评分前检查这两份
+Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿仍按草稿计分。
+
+旧日志没有响应体时，转换器会使用已知的写入接口。对于未知操作格式，若审计中的
+接口仅由已舍弃分支调用，转换器仍会拒绝。缩短工具结果后保留原调用的会话仍可正常转换。
+
+如果会话中的某一行去掉前导空白后以 `{` 开头，但不是有效的 JSON，
+转换器会报告行号并保留原轨迹。请恢复完整会话后重试。空行和普通诊断文本
+仍会被忽略，完整的末条记录无需以换行符结尾。
+
+同一个 JSON 对象内的字段名必须唯一，嵌套对象也遵循这一规则。会话或轨迹中
+出现重复字段时，运行器会报告行号并保留原轨迹。请恢复原始记录后再转换或
+评分。不同事件可以使用相同的字段名。
+
+如果用户追问后没有助手回复，转换器会停止并保留原轨迹。请恢复缺失的回复，
+或用 `--retry-failed` 重跑。最终答案只取自用户最后一次提问之后的回复。
+工具结果不会开启新一轮对话。含助手回复的会话中，若对话时间戳缺失或无效，
+转换器按文件顺序向评分器输出消息，并按相同顺序确定最终答案和停止原因。
+
+末尾为空、仅含空白或仅含思考内容的助手消息不能清除失败状态，也不会在评分时
+取代可见答案。原轨迹保留这些消息、轮次和 token 计数。迟到的工具结果即使
+紧邻空消息，也会保留在评分历史中，不会遮住答案。评分器不会越过新的用户
+提问或工具调用去取更早的答案。
+
+按轨迹顺序，如果最后一条有效助手消息的 `stopReason` 为 `length`、`aborted`、`error`
+或 `toolUse`，转换器会停止并保留原轨迹。达到长度上限的回复即使包含部分文本也不评分。
+工具返回结果后仍需助手完成回复。
+请恢复完整会话，或用 `--retry-failed` 重跑试验。带时间戳的会话记录即使乱序写入，
+只要在时间上有更晚的完整回复，转换就能继续。
+
+重试成功后，轨迹会保留先前因 `aborted` 或 `error` 中止的助手消息，
+并用 `openclaw_stop_reason` 标明原因。评分器和模拟用户会跳过这些草稿，
+保留工具调用、用量和轮数。请先重新转换旧会话以恢复标记，再进行评分。
+
+按文件顺序输出时，若时间戳缺失、无效或倒退，轨迹沿用上一事件的时间，
+起点为会话中最早的有效时间。这样，即使在不同时间重放，轨迹时间也不会倒退。
+耗时仍按原始会话的时间戳计算。
+
+如果会话文件中的工具结果排在调用之前，只要调用 ID 唯一，且时间戳表明调用
+发生在结果之前，转换器仍会保留对应的响应内容和状态。不同工具共用 ID 时，
+提前写入的回复还须明确指定工具名，且该 ID 下这个工具只有一次请求和一条
+具名回复。该回复不会记到等待同一 ID 的其他工具上。若未注明工具名的回复
+时间晚于两次请求，即便第二次请求在文件中排在回复之后，转换器也不会将这条
+回复算作第一次请求的结果。没有匹配结果的调用仍按失败处理。
+
+时间戳相同的调用按请求顺序计分，包括没有收到回复的调用。如果工具结果乱序
+写入，请在重新评分前从原始会话重新转换轨迹，避免把先前成功的调用误判为
+后续失败后的重试成功。
+
+若多个尚未收到结果的调用共用同一个 ID，转换器会保留每次调用。只有在
+回复中的工具名能唯一匹配待处理调用时，才会将结果记入该次调用。无法区分的
+回复仍保留在对话中。该 ID 的调用全部结束后，可以再次复用 ID，回复中
+无需提供工具名。如果迟到的回复明确指向曾使用该 ID 的旧工具，转换器会
+在对话中保留这条回复，但不会把它算作当前另一工具的结果。复用已结束调用的 ID 时，
+即使工具名相同，时间戳早于新请求的回复也不能作为该请求的结果。
+时间戳相同或不可用时，仍按原有规则匹配。
 
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
+`--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...` 锚定到当前目录，保留字面空格和
+POSIX 尾随 `\`，并拒绝空白值、控制字符、目录、非目录父路径及非 JSON 对象的 `--env-snapshot`）。
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
 重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
 
-评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。序列化、写入或
-替换失败时保留原 trace 并返回错误，便于重试评分，同时保留既有权限和符号
-链接目标。这保证本地文件系统上读者看到完整的旧文件或新文件，不保证断电
-持久性，也不协调多个评分进程同时写入。
+若原成绩记录了裁判调用，重新评分时也需配置裁判。可设置 `JUDGE_MODEL_ID`、
+`JUDGE_BASE_URL` 和 `JUDGE_API_KEY`，或向 Python 接口传入 `judge_config`。
+缺少配置时，评分器会报错并保留原成绩和调用记录。首次评分和没有裁判调用记录的
+复评仍按原方式执行。
+
+命令行评分和批处理需要完整的结束记录。若缺少 `trace_end`，评分器会在调用裁判模型
+或替换文件前以状态码 75 退出，运行器报告 `grader_rc_75`。请等轨迹写完后再重试。
+对于已停止写入且原本就没有结束记录的旧归档，可在独立副本上使用
+`--allow-missing-trace-end`。不要对正在写入的文件使用此选项。Python 接口
+`grade_trace` 保留原有离线行为，若文件仍可能写入，请传入 `require_trace_end=True`。
+
+ClawEval 原生运行器在智能体执行异常时也会写入 `trace_end`。如果
+`trace_end.failure_modes` 非空，评分器会退出并保留原轨迹。请重新运行该轮试验，
+获取完整轨迹。仅上次评分未通过的轨迹仍可重新评分。
+
+若评分器检测到评分期间 trace 发生变化，会以状态码 75 退出。运行器将本次
+尝试记为 `grader_rc_75`，并保留并发写入方的结果。请等其他写入结束后，
+用当前 trace 和对应的评测数据重试。
+
+运行器为每次评分分配独立的 `grading_attempt_id`。评分器退出后，运行器核对
+`grading_result` 中的该编号，以及原始轨迹中已有的 `trace_id`。即使是同一份
+轨迹，如果其他评分进程替换了结果，运行器也会丢弃对方的分数和 token 用量。
+未找到匹配结果时，正常退出会报告 `grader_result_unavailable`，异常退出则保留
+退出码错误。等其他进程写入结束后，恢复批次时可用 `--retry-failed` 重试。
+旧轨迹和单独重评都无需提供评分编号。
+
+如果任务声明了 `env_snapshot_commands`，请追加 `--env-snapshot PATH`，
+指向该次试验保存的 `env_snapshot.json`。trace 本身不包含命令的执行结果。
+缺少快照或任一声明的命令记录时，评分会停止并保留原 trace。
+如果命令执行完毕并确认智能体没有产出，评分器仍会按该结果计分。
+
+沙箱保存快照后，运行器在转换轨迹时就把快照目录名写入
+`trace_start.env_snapshot_id`。即使首次评分失败，轨迹也保留本次快照的标识。
+重新评分时请使用对应的 `env_snapshot.json`。复制文件会保留标识。
+若快照缺少标识或标识不符，评分器会停止并保留原轨迹。
+
+单独转换会话时，只有确认了本次 `env_snapshot.json` 中的标识，才传入
+`--env-snapshot-id ID`。对于没有标识的旧轨迹，请在评分前手动核对快照来源。
+
+如果 `env_snapshot_files` 含有不带通配符的路径，即便没有命令，也要传入本次试验的快照。
+每个这样的路径都需要对应的 `file:` 记录。缺少记录时，评分器会在覆盖原轨迹前停止。
+已读取到的空文件和明确报告文件不存在的结果仍会参与评分。通配符可以没有匹配项。
+
+已配置的裁判模型无法初始化，或评分调用重试后仍未返回结果时，评分失败并
+保留原 trace。批量评测可用 `--retry-failed` 重跑受影响的试验。裁判实际返回
+的零分仍是有效结果。
+
+在邮件分类任务（T001zh 和 T002）中，裁判须在同一个顶层 JSON 对象中为每封
+待分类邮件返回且只返回一个标签。嵌套示例和元数据中的标签不参与评分。
+返回分类数组或在第二个对象中再次判定待分类邮件时，原成绩会保留。
+邮件 ID 重复、标签不在指定类别内、标签不全、裁判服务不可用或回复无法解析时，
+原成绩会保留。明确标为“未提及”或“unmentioned”的邮件仍参与评分。
+紧接着重试同一请求并得到完整回复后可以正常评分。其他问题的回复不能替代缺失的
+分类结果。裁判返回了完整标签但所有邮件都分错时，分类项仍记零分。
+
+邮件分类完成后，`grading_result.judge_calls` 会记录一次调用，仅包含方法名、
+模型 ID 和时间戳。此后复评若漏配裁判，会保留原成绩。失败的尝试和分类前
+就结束的试验不会新增记录。旧轨迹的调用记录若为空，无法据此判断是否用过裁判。
+
+对于文本、动作和视觉评估，运行器会在裁判将分数限制到 0–1 之前检查原始
+JSON 分数。`"NaN"`、`"Infinity"` 或 `1e400` 等非有限分数不能覆盖已保存的成绩。
+总分 `score` 须在 0 到 1 之间（含端点）。例如，满分 10 分得 2 分应返回
+0.2。直接返回 2 以前会被记为满分，现在会保留原成绩。
+裁判未附理由时仍按完整数值评分，例如 `{"score":1e-2}` 表示 0.01。
+布尔值或重复的 `score` 字段会使评分停止并保留原成绩。请检查裁判响应，
+并用 `--retry-failed` 重试受影响的试验。范围内的数值字符串和真实零分仍然有效。
+
+裁判回复以最外层的 `score` 为总分。总分缺失或无效时，不能用嵌套的评分项分数
+替代。评分理由中的 `{name}` 等含花括号的文本会原样保留在调用日志中，
+也不会再触发重试。
+
+每次回复只提供一个总分。若只返回分项数组，或在同一回复中给出两份裁判结果，
+交换顺序就可能改变分数。此时会停止评分并保留原成绩。如需提供分项，请将分项
+放在含有总分 `score` 的对象内。
+
+即使裁判正常结束回复，也须提供完整的 JSON 对象。`"score":1/10` 这样的片段
+或缺少最外层右花括号的回复可能让部分得分误判成满分。若最后一次尝试仍返回
+这样的内容，评分会失败并保留原轨迹。Markdown 代码块中的完整裁判结果仍然有效。
+
+如果裁判采用的回复标记为 `length` 或 `content_filter`，即使能从中解析出分数，
+本次评分也会失败并保留原轨迹。同一项评估在内部重试后获得完整回复时，仍可正常计分。
+独立调用裁判客户端得到的完整回复不能抵消前一次调用的截断。
+
+评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。若事件包含非有限数值
+（`NaN`、`Infinity` 或 `-Infinity`），评分会停止并报告该事件在待写入记录中的
+序号（从 1 开始）。序列化、写入或替换失败时保留原 trace 并返回错误，便于
+重试评分，同时保留既有权限和符号链接目标。这保证本地文件系统上读者看到
+完整的旧文件或新文件，不保证断电持久性，也不协调多个评分进程同时写入。
 
 ### 对比已记录的批量结果
 
@@ -193,17 +616,22 @@ python scripts/compare_batch_results.py \
 该命令不需要外部依赖，按完整 `task_id` 的并集排序对齐。CSV 列为 `task_id`、
 `outcome_change`、`baseline_status`、`candidate_status`、`baseline_score`、
 `candidate_score`、`score_delta`、`baseline_trials`、`candidate_trials`、
-`baseline_error_trials`、`candidate_error_trials`。评分按 12 位有效数字显示；
-整数差值保留其精度，缺失评分或试验数量时留空。
+`baseline_error_trials`、`candidate_error_trials`。命令先按十进制计算记录中
+的评分差值，再以最多 12 位有效数字显示评分和差值。缺失评分或试验数量时留空。
 
 记录中的 `avg_passed` 为判定依据，非空的任务 `error` 优先；不会用评分重新判断
 是否通过。状态为 `pass`、`fail`、`error`、`unknown`、`missing`。转入或转出 pass
 分别标记 `improved`、`regressed`；其他已知状态变化为 `changed`，此外还有
-`unchanged`、`unknown`、`added`、`removed`。试验错误数按记录中为真的 trial
-error 统计；单个试验错误不会覆盖已经完成的任务判定。
+`unchanged`、`unknown`、`added`、`removed`。任务和试验的 `error` 字段可以省略，
+提供时必须是字符串或 `null`。只统计错误信息为非空字符串的试验；单个试验错误
+不会覆盖已经完成的任务判定。
 
 两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
-或超范围评分会明确报错。不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
+或超范围评分会明确报错。非零评分必须在 Python 浮点数范围内，且转换后仍然非零。
+三个路径参数都必须指向文件，仅在主目录可用时展开开头的 `~`（保留字面空格与 `./~/...`），并在读写任何文件前拒绝空白、控制字符、目录形式或非目录父路径。
+在 Windows 上，普通路径的文件名若以空格或点结尾，命令也会拒绝该路径，
+以免系统去掉末尾字符后读写另一个文件。显式使用 `\\?\` 前缀的路径保留原文件名。
+不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
 通过独占临时文件原子发布，发布失败保留旧输出，且不能通过路径或文件链接与任一
 输入指向同一文件；输入证据保持不变。空批次输出表头，Unicode/多行 ID 保留 CSV
 转义。不执行 agent、数据集下载或 judge 调用；对比不保证任务定义相同，也不重新
@@ -251,6 +679,9 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 
 在 POSIX 系统上，服务的 `command` 字符串支持引号和转义空格。两个启动器都将命令直接拆分为参数，不执行 shell 展开或管道。引号未闭合时，启动器会在创建进程前报错。若需逐字保留参数，也可以使用 YAML 列表。
 
+在 Windows 上，运行器直接启动模拟服务，以便等待服务就绪，并在启动失败时
+停止已启动的服务。在 POSIX 系统上，启动器仍会在执行服务前设置地址空间限制。
+
 ### 每个任务两个 MCP 服务器
 
 | 服务器 | 用途 | 工具示例 |
@@ -258,16 +689,119 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
 
+沙箱桥接程序会重试连接建立失败的请求。请求发出后若连接重置或 HTTP 响应中断，
+仅自动重试 `Read`、`ReadMedia`、`Glob`、`Grep` 和 `Download`。
+对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，
+请先检查结果再决定是否重试。
+
+如果任务 ID 含有 `__` 或以 `_` 结尾，请先用原始会话重新转换轨迹再评分。
+转换器现在会去掉完整的任务服务器名，正确统计成功调用，并根据审计记录
+检查已舍弃分支的写入。
+
+使用原生模拟工具时，如果 OpenClaw 保留了 MCP 错误详情，转换器会把
+HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
+500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
+就被判定为调用失败。
+对于 `gmail_get_message`、`notes_get` 等查询，如果固定版本的模拟服务
+只返回与请求 ID 完全匹配的记录不存在错误，首次评分和重新评分都会把
+这次查询计为失败。后续查询成功仍可获得恢复分。轨迹保留原始 HTTP 响应。
+对 `web_fetch`，首次评分和重新评分都会读取 JSON 结果文本中的页面
+`status_code`，找不到的页面不会再获得成功读取的分数。轨迹保留原始文本
+和 HTTP 状态码。
+
 任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
 时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
 的服务仍按健康状态复用。
 
+两个启动器对本地 `/calendar/events` 发送不带请求体的 POST 请求，对
+`/contacts/search` 和 `/kb/search` 发送带查询词的 POST 请求。健康检查
+遵循固定版本的服务接口约定，仍须收到 HTTP 200 才会判定服务就绪。
+服务会记录成功的健康检查，因此 `ce-runner run`、`scripts/debug_task.py` 与
+`scripts/prompt_task.py` 均在启动服务后（`after_start=True`）、调用 Agent 前重置服务。
+如果已通过健康检查的服务未响应其声明的重置请求，或返回非 2xx 状态码，任务会在评分前
+（或辅助脚本重启网关前）中止并清理已分配资源。
+
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
+
+原生沙箱调用即使返回 HTTP 200，操作也可能失败。如果 JSON 响应中
+顶层的 `error` 是非空白字符串，轨迹会保留原始响应，并将工具结果和
+调用记录标为失败（状态码 500）。重试成功会单独记录为成功。
+`Read` 读出的文件正文不影响操作状态。
+沙箱 `Bash` 返回负数 `exit_code` 表示超时或进程被信号终止。请重新转换
+受影响的会话，使这些尝试计为失败。正数退出码仍表示命令已执行完毕。
+
+网关健康检查（包括重启后的轮询）和本地模拟服务的重置请求均绕过环境变量配置的
+HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 的整数。
+读取不到有效端口时，运行器跳过健康探测。重启前如发现端口无效，运行器会拒绝重启。
+
+图片提示的首轮 API 请求也直连 `127.0.0.1`，绕过环境代理。运行器按 UTF-8 读取
+`openclaw.json`，发送前检查端口和 `gateway.auth.token`（不含空格的可见 ASCII 字符）。
+运行器按 UTF-8 读取 `sessions.json` 并跳过无效时间戳。索引不可读时，
+运行器查找本次请求期间新建或更新的会话记录。
 
 并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
 工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
-远程主机、路径、查询参数和片段保持不变。即使转换器直接使用已保存的数据、
-不再发起请求，`audit_snapshot` 也会记录该 worker 的审计 URL。
+远程主机、路径、查询参数和片段保持不变。例如，偏移为 50 时，配置在
+`localhost:9100` 的工具在原生 MCP 调用和 mcporter 虚拟调用的
+`tool_dispatch.endpoint_url` 中都会显示为 `localhost:9150`。使用已保存的审计数据时，
+`audit_snapshot.audit_url` 采用相同的偏移，转换器不会再次发起审计请求。
+
+转换已记录的 `mcporter call` 命令时，ClawEval 会在虚拟工具请求中保留
+`key=value`、`key: value` 和通过 `--args` 或 `--params` 提供的内联 JSON
+对象。单独指定的键值对覆盖 JSON 中的同名字段。若旧轨迹缺少 `job_id` 等
+请求字段，请先重新转换原始会话，再评分。转换过程不会执行命令或读取参数文件。
+
+`--config` 等全局选项可放在 `call` 前后。例如，
+`mcporter --config run.json call lookup` 和
+`mcporter call --config run.json lookup` 现在生成相同的工具记录，
+并执行相同的分支检查。请在评分前重新转换受影响的会话。
+
+对于任务已声明的工具，省略 `call` 的 `mcporter claw-eval-demo.lookup query:test`
+也会计入调用。独立的帮助参数（`--help`、`-h` 或 `help`）只显示用法，
+不计入工具调用，轨迹仍保留原始 exec 记录。`query:help` 和 `--query help`
+都会把字符串 `help` 传给工具。遇到 `--` 后不再识别帮助参数。
+
+单独执行 `mcporter call` 时，如果 OpenClaw 报告执行失败或返回非零整数退出码，
+转换器会将原本判为成功的虚拟工具调用记为 500，保留原始 exec 记录。
+复合命令的退出码可能来自其他进程，因此仍沿用已有的诊断信息判断。
+
+单独在后台执行的命令若返回 `running`，转换器会检查同一会话的 `process` 轮询结果。
+只有轮询确认命令已完成且退出码为零，才会按实际返回内容判定成功。
+未确认完成的虚拟调用按未应答处理。请在重新评分前重新转换原始会话。
+原始工具记录保持不变。
+
+后台命令成功完成后，虚拟工具记录会优先使用最后一次轮询中非空的
+`details.aggregated`。即使之前的轮询已读完输出，评分时仍能识别网页的
+实际状态码。缺少该字段的旧会话仍使用轮询文本。
+
+独立运行转换器时，会直接从上述回环地址读取审计数据，这些请求会忽略
+HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使代理能返回成功响应，
+转换器也会停止转换。远程审计地址仍使用 HTTPX 的默认行为。
+
+当任务在 `expected_actions` 中指定必需操作（`required` 默认为 `true`）时，
+评分需要对应服务的审计响应。若请求返回 HTTP 错误、超时或响应无法解析为 JSON 对象，
+本次试验会停止评分。`ce-runner run` 会报错退出，`ce-runner batch` 会在
+`batch_results.json` 中记录试验错误。服务恢复后，可用
+`--resume-from DIR --retry-failed` 续跑。若审计成功且操作列表为空，仍会正常评分，
+此时可能得到零分。
+
+运行器在重置或停止服务前将审计数据保存到 `audit_snapshots/`。
+没有必需操作的服务仍允许审计请求失败。空快照保存为 `{}`。
+转换器只读取已保存的数据，避免混入后续试验的操作。
+如果无法保存快照，本次试验会停止评分。
+
+使用 `--audit-data` 转换会话或对已有轨迹重新评分时，每个含必需操作的服务都要有对应的审计对象。
+如果对象缺失或格式错误，运行器会在覆盖输出前停止。已采集的空操作列表仍是有效证据。
+
+当任务声明 `gmail.sent` 而审计中缺少 `sent` 时，评分器会读取 Gmail 模拟服务返回的
+`sent_messages` 列表。转换器也会用该列表检查必需的发信操作是否来自已舍弃的分支。
+若审计中已有 `sent` 列表，即使为空也以它为准。两个步骤都保留原始审计数据。
+对已有轨迹重新评分即可计入先前遗漏的发信记录。
+
+若任务声明了 `todo.created_tasks`，但审计中缺少该列表，评分器和转换器会从
+`todo.calls` 中读取 `/todo/tasks/create` 的成功回执。审计中已有的列表优先，
+即使该列表为空。对保存的轨迹重新评分即可计入这些回执。若转换时发现必需的
+写入来自已舍弃的分支，请用新的模拟服务重试该轮。
 
 ### 批量模式的跨任务隔离
 
@@ -323,18 +857,29 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
-| `scripts/run_integration_test.py` | 端到端集成测试,含时间戳与分数校验 |
-| `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
+| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
+| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
-| `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
-| `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
-| `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
-| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
-| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
-| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
-| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
+| `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
+| `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
+| `scripts/analyze.py` | 分析批量 trace 产物。在读取配置或扫描目录前先校验 `--config`、`--output-dir` 及非空目录参数（含 `~` 主目录检查、Unicode `Cc` 控制字符、`./~/...` 锚定与目标/父路径类型）。归档目录没有原始 JSONL trace 时，无需评判模型凭据即可重建汇总。 |
+| `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI I/O 错误不输出原始回溯。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
+| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
+| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
+| `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
+| `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
+
+在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
+`--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
+不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空
+时展开开头 `~`（保留字面空格与 `./~/...`），并在探测前拒绝空白、控制字符、
+目录、尾随路径分隔符或非目录父路径（状态码 2）。在 `scripts/check_judge_multimodal.py`
+中，显式传入的 `--config`、`--model`、`--base-url` 和 `--api-key` 拒绝空白值并
+以状态码 1 退出，不再静默回退到配置文件、`JUDGE_*` 环境变量或默认 Base URL，
+且 `--config` 会在读取配置或探测前执行相同的主目录可用性、控制字符和文件目标校验。
 
 例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
 请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
@@ -344,8 +889,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
 ```
 
-`prompt_task.py` 在提示请求成功后，只返回新增或变化的常规会话 JSONL 文件，
-依据选中 agent 目录内请求前后的文件标识、大小和时间戳快照判断。未变化的历史
+`prompt_task.py` 向本地回环网关发送提示请求时绕过环境变量 HTTP 代理
+（`trust_env=False`），并在提示请求成功后只返回新增或变化的常规会话 JSONL 文件，
+依据选中 agent 目录内请求前后的文件标识、大小和时间戳快照判断。退出或启动失败时，
+脚本会先终止任务 MCP 桥接进程再清理 OpenClaw 配置，且仅在进入 mock 服务启动阶段后
+才清理 mock 服务。未变化的历史
 文件及 trajectory 文件不会被当作响应；没有可读的新证据时会明确输出诊断。
 无法观察文件时仍会执行 HTTP 请求。这只验证文件新鲜度；共享同一 agent 目录的
 并发写入无法仅通过这些快照与某个请求唯一关联。
@@ -360,9 +908,19 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
+如果会话或轨迹中的 JSON 对象超出 Python 的嵌套深度或整数位数限制，
+脚本会报告文件名和行号，并将该 trial 标为 `insufficient_evidence`。
+CSV 仍保留可读记录的计数。
+如果轨迹中有多条 `trace_end` 记录，脚本会检查每条记录提供的计数。
+重复记录正确的计数不影响结果。后续记录无法掩盖无效计数或与消息合计值不符的计数。
 
-使用 `scripts/compare_session_trace_tokens.py --csv` 时，请指定单独的输出文件。
-如果目标是选中的会话或轨迹文件，即使通过硬链接或符号链接指向该文件，
+如果批次在第二次归档失败后保留了工作进程的首份副本，请将 `session_map.json`
+与批次目录一起保存。`scripts/compare_session_trace_tokens.py` 优先匹配同名文件，
+再根据映射中的相对路径配对同一任务、同一次试验剩余的会话和轨迹。映射有歧义时
+仍会分别报告缺失。
+
+使用 `--csv` 时，请指定单独的输出文件。
+如果目标是选中的会话、轨迹或会话映射文件，即使通过硬链接或符号链接指向该文件，
 命令也会报错退出并保留原始内容。
 
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
@@ -391,12 +949,45 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
+向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用时展开开头的
+`~` 并保留原始路径（不裁剪首尾空格）；若主目录不可用或为空白则直接拒绝，空白值、目录或包含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
+`defaults.trace_dir`、`defaults.tasks_dir` 以及显式 `--trace-dir`/`--tasks-dir`/`--output-dir`
+中以 `~` 开头的路径同样在主目录可用时正确展开（不可用或空白时拒绝），而不是拼接在配置文件目录之下。`generate_trial_reports.py`
+会在扫描轨迹和校验 `--task-id` 之前检查 `--trace-dir`，拒绝指向已有非目录文件的 `--output-dir`，
+并在配置或文件系统 I/O 出错时直接输出清晰错误而非抛出未捕获异常。
+
+两条报告命令都根据任务的 `primary_dimensions` 解释失败原因。例如，M016 的沟通得分
+为零时，报告会把它记在 `ignored_dimensions` 中，向分类器列举可能的低分原因时会排除它。
+未指定主维度时，两条命令都考虑所有非效率维度。重新分析指定了主维度的失败轨迹时，
+旧版缓存的解释会刷新一次，原始得分和判定保持不变。
+
+读取 trace 时，`generate_trial_reports.py` 和 `analyze.py` 要求 `grading_result.passed`
+为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
+`status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
+
+若存在 `trace_start.task_id`，它必须与文件名中的任务 ID 一致。例如，
+`calendar_week_ab12.jsonl` 对应的任务 ID 是 `calendar_week`。两者不一致时，
+两个脚本都会把该试验标记为错误，跳过成绩复用和模型分类。旧版 trace 可以
+省略文件头或其中的任务 ID。
+
+同一个 trace 文件中的事件若带有不同的 `trace_id`，即使任务 ID 相同，两个脚本也会
+将该试验标记为错误，跳过缓存成绩和模型分类。请将不同试验的记录分开保存后重新
+生成报告。旧版事件可以省略 `trace_id`。
+
+同一个 trace JSON 事件内重复出现的字段（例如两个不同的 `passed` 值）也会被标记为
+试验错误，而不会让后出现的值覆盖前一个值。同一文件中若有多条 `trace_id` 一致的
+独立 `grading_result` 事件，仍采用最后一条判定。
+
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
 JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
 目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。空筛选结果输出 `[]` JSON
 或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
+`scripts/list_tasks.py` 与 `scripts/task_index_map.py` 的 `--tasks-dir` 均支持展开 `~`
+（保留非空路径中的字面空格），遇到空白或含 NUL 字节的路径时以状态码 2 退出，不再
+静默扫描当前工作目录；`scripts/task_index_map.py` 同时以状态码 2 拒绝空白 `--prefix`，
+避免静默输出未过滤的全局索引。
 
 ```bash
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
@@ -404,13 +995,94 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --form
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
 
-`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择最新的含有 `batch_results.json`
-的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
+指定父目录时，`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择
+`batch_results.json` 修改时间最新的子目录。时间相同时，优先选择目录修改时间较新的子目录，
+若仍相同则选择目录名字典序最大的子目录。缺少该文件的单任务运行或未完成批次不会遮蔽已完成的批量结果。
 配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
 为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
 
+`scripts/analyze.py` 将报告保存到 `<output-dir>/<trace-name>/`。
+例如，在名为 `run-01` 的批次目录中使用 `--trace-dir . --output-dir results`，
+报告会写入 `results/run-01/`。使用 `--trace-dir ..` 时，批次名取自父目录。
+文件系统根目录没有批次名，无法用作批次目录。
+
+恢复批次或重试后，`scripts/analyze.py` 会在生成报告前核对 `batch_summary.json`
+和 `batch_results.json`。如果任务总数、出现错误的任务数、至少一次通过或所有试次均通过的
+任务数不一致，命令会指出冲突字段并以状态码 1 退出。请等批次完成，或恢复同一次运行中
+相互匹配的文件后重试。历史批次仍可缺少汇总文件或部分计数。
+
+如果归档中没有 `batch_summary.json`，而目标目录中已有该文件，请改用新的
+`--output-dir`。分析命令会在写入任何报告前停止，避免把其他批次的统计数据
+和本次结果放在一起。
+
+仍可将报告导出到原批次目录。已有的 `summary.txt`、`summary.csv` 和
+`report.json` 必须是没有其他硬链接的普通文件。如果其中任何一个路径是
+符号链接或目录，分析命令也会在写入报告前停止。请改用新的
+`--output-dir`，以保留原有链接和文件内容。
+
+分析脚本会先写完这三份汇总报告和需要复制的 `batch_summary.json`，
+再逐个替换原文件。请为新文件和可能需要恢复的旧报告备份预留空间。
+写入或备份失败时，原汇总文件保持不变。替换失败时，脚本会恢复先前
+替换的文件，并删除本次新建的汇总文件。如果恢复失败，请在重试前检查
+报错中列出的文件和备份目录。清理警告会指出需要检查的临时目录，
+导出状态保持不变。每个文件单独进行原子替换。如果进程意外退出，
+请重新导出整组报告。
+
+当汇总中的 `trials_per_task` 为 N 时，脚本会根据已有试验结果，核对 `pass_at_N`、
+`pass_hat_N` 和 `mean_pass_at_1` 是否在可能的范围内。通过标记缺失或为 `null`
+时，该次试验的结果仍未知。例如，两次试验中一次通过、一次未知，该任务就计入
+`pass_at_2`。一次失败、一次未知则不能计入 `pass_hat_2`。出错的试验即使保留了
+通过标记，也只计入尝试总数，不计入通过次数。
+
+如果汇总含有 `mean_pass_at_1`，且通过次数已知、试验分数齐全，脚本还会先计算
+各任务的有效试验均分，再对这些均分求平均，核对 `avg_score`。
+即使重试前后各项计数不变，脚本也能发现这两个指标与结果不一致。
+新汇总会记录 `"trial_score_sum": "fsum"`。运行器和分析脚本在每个任务内
+使用 `math.fsum` 累加有效试验的分数，避免试验顺序改变均分保留四位小数后
+的通过判定。对于没有该字段的旧汇总，分析脚本沿用内置的 `sum`。
+
+如果有任务缺少试验明细，分析脚本仍会核对通过指标，但会跳过 `avg_score` 的重算。
+任务均分经过舍入，无法还原计算整批分数时用的精确均值。
+
+新汇总还会记录 `"task_mean_sum": "fsum"`。运行器和分析脚本使用 `math.fsum`
+累加未经舍入的任务均分，避免评分完成顺序影响整批分数。两者都跳过没有有效试验的任务，
+最后将总平均分保留四位小数。对于缺少该字段的旧汇总，请保留 `batch_results.json`
+中的原始任务顺序。即使有 `trial_score_sum`，旧版仍按文件顺序逐项累加任务均分。
+
+当运行器的汇总含有 `trials_per_task`、`mean_pass_at_1` 和 `total_wall_time_s`，
+且每次试验都记录了 `wall_time_s` 时，分析工具还会核对总耗时。
+脚本按文件顺序累加所有试验的耗时，包括出错的试验，最后将总和保留两位小数。
+如果总耗时不一致，脚本会在写入任何文件前退出。核对通过后，脚本会将这个总耗时
+写入 `report.json` 的 `summary.total_time_s`。
+
+在 `batch_results.json` 中，任务的 `avg_passed` 和试次的 `passed` 应使用 JSON 布尔值。
+字段缺失或为 `null` 时，结果仍为未知。遇到 `"false"`、`1` 等其他值时，两个汇总工具
+都会在写入报告前退出。请修正报错指出的字段，再重新运行命令。
+
+两个汇总工具在写入输出前都会拒绝批次结果中重复的 JSON 字段。分析工具也会
+检查批次摘要。每个字段只保留一个值，避免后一个通过标记覆盖失败记录。
+
+两个工具生成表格和 CSV 时，如果四舍五入会把其他数值显示为 `0`、`0.75` 或 `1`，
+Task Score、Avg Score、Pass@1 和 PassHatK 列会保留更多有效数字。例如，未达标的
+均分 `0.7499` 仍显示为 `0.7499`。耗时列沿用原有格式。
+
+如果任务出错，即使保留了成功的试次，`scripts/summarize_results.py` 和
+`scripts/analyze.py` 也会在 Overall 列显示 `ERROR`，该任务不计入通过数。
+在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
+分数和各次试验结果保持不变。
+
+重新评分后，请使用与 `batch_results.json` 同一次运行生成的报告。即使两次评分都未通过，
+只要任务总分或双方都有记录的任一维度分数不同，两个汇总工具都会略去旧报告的失败原因，
+并保留当前的分数和判定结果。旧报告缺少的分数不参与比较。
+
+在表格和 CSV 汇总中，如果同一任务的每次试验都有唯一的正整数编号，Trial 列会沿用这些编号。
+例如，使用 `--retry-failed` 时，如果第 1 次试验仍在等待重试，首行可能显示为 #2。
+如果编号不满足上述条件，两个脚本都会按文件中的行序从 #1 开始为该任务编号。
+
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
+在 Python 使用 ASCII 文件系统编码的 POSIX 系统上，脚本按 UTF-8 编码查找配置中
+`trace_dir` 指定的目录，并在写入成功后正确显示 UTF-8 输出文件名。
 
 | 问题 | 修复 |
 |---|---|

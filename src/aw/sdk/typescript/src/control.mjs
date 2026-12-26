@@ -5,6 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 import { AwError, rpc, sameIdentity } from "./transport.mjs";
 
 const VERSION = "aw-sdk-control/v1";
+export async function processOwner() {
+  const stat = await readFile("/proc/self/stat", "utf8");
+  const ticks = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+  return { pid: process.pid, start_ticks: ticks };
+}
+
 export class Controller {
   constructor(instance, automatic) {
     this.instance = instance;
@@ -89,17 +95,8 @@ export class Controller {
       this.identity = discovery.identity;
     }
     if (!instance.controlKey) {
-      const stat = await readFile("/proc/self/stat", "utf8");
-      instance.controlKey = {
-        request_id: randomUUID(),
-        owner: {
-          pid: process.pid,
-          start_ticks: stat
-            .slice(stat.lastIndexOf(")") + 1)
-            .trim()
-            .split(/\s+/)[19],
-        },
-      };
+      const owner = await processOwner();
+      instance.controlKey = { request_id: randomUUID(), owner };
     }
     const connection = instance.connection;
     const poll = {
@@ -239,16 +236,18 @@ export function scheduleReleaseRetry(
     return;
   instance.releaseTimer = setTimeout(() => {
     instance.releaseTimer = undefined;
-    if (!instance.closed && !instance.releasePaused) void instance.retryRelease();
+    if (!instance.closed && !instance.releasePaused)
+      void retryPendingReleases(instance);
   }, delayMs);
   instance.releaseTimer.unref();
 }
 
-export function retryPendingReleases(instance) {
+export function retryPendingReleases(instance, { allowPaused = false } = {}) {
   if (instance.closed || !instance.releases.size) return Promise.resolve();
   instance.reconciling ??= (async () => {
     const limit = Math.min(instance.releases.size, 4);
     for (let i = 0; i < limit && !instance.closed; i++) {
+      if (instance.releasePaused && !allowPaused) break;
       const [task] = instance.releases;
       if (!task) break;
       try {
@@ -335,10 +334,8 @@ export async function releaseTask(task) {
       }
     }
   }
-  const firstFailure = !task.instance.releases.has(task);
   task.instance.tasks.delete(task);
   if (!confirmedGone && !connection.released && !task.closed) {
-    if (firstFailure) task.instance.releasePaused = false;
     task.environment = {};
     task.pendingReleaseError = failure;
     task.instance.releases.delete(task);
@@ -415,7 +412,7 @@ export async function shutdownInstance(instance) {
   throwCleanup([stopped, ...children, released]);
 }
 
-export async function releaseRegistration(instance, connection) {
+export async function releaseRegistration(instance, connection, attempt) {
   const { result } = await rpc(
     instance.options.endpoint,
     connection.identity,
@@ -424,6 +421,8 @@ export async function releaseRegistration(instance, connection) {
       command: { action: "release", handle: connection.handle },
     },
     instance.options.timeoutMs,
+    undefined,
+    attempt,
   );
   if (result?.state !== "released" || !isDeepStrictEqual(result.handle, connection.handle))
     throw new AwError("release_not_confirmed");

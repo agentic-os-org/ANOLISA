@@ -2,12 +2,12 @@
 
 [English](../../../en/aw/providers/sec-core.md)
 
-本页说明如何构建、配置、调优和诊断 `aw-provider-sec-core`（支持 `--transport cli` 与 `--transport daemon`），覆盖代码扫描、用户提交检查、工具 PII 脱敏、Skill 校验与 Linux 会话线程归属。
+本页说明如何构建、配置、调优和诊断 `aw-provider-sec-core`（支持 `--transport cli` 与 `--transport daemon`），覆盖代码扫描、用户提交检查、工具 PII 脱敏、Skill 校验、会话目录检查与 Linux 会话线程归属。
 快速安装与日常使用请先看[使用 sec-core](../../../../user-guide/zh/aw/security.md)。
 
 ## 前置条件与构建
 
-前提条件：
+使用后端的操作需要以下组件。
 - 已按 [sec-core 指南](../../../../user-guide/zh/agent-sec-core/index.md)启动可访问的 Rust V2 `agent-sec-core` 守护进程（`--socket`）。
 - 使用 `--transport cli`（默认）、`check_skill` 或 `sandbox_bash` 时，需具备支持 `--socket`、`--timeout-ms` 和 `scan-code --code --language --mode` 的 Rust V2 `agent-sec-cli`（不支持旧 Python CLI）。
 
@@ -22,15 +22,54 @@ cargo build --locked -p aw-host --example host
 2. 生成的二进制位于 `../../providers/agent-sec-core/target/debug/aw-provider-sec-core`，命令格式：
 
 ```text
+aw-provider-sec-core [--transport cli|daemon]
 aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABSOLUTE_PATH [--wait-for-backend]
 ```
 
 | 参数 | 要求 | 说明 |
 | --- | --- | --- |
 | `--transport cli\|daemon` | 可选（默认 `cli`） | `daemon` 直连 `--socket`（校验 `SO_PEERCRED` UID 0、`DaemonRequest` 与 `TraceCarrierV1`），不拉起 `agent-sec-cli`；切回 `cli` 即可回退。 |
-| `--socket ABSOLUTE_PATH` | 必填 | 已有 V2 daemon Unix socket 绝对路径。 |
-| `--cli ABSOLUTE_PATH` | `cli`、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
+| `--socket ABSOLUTE_PATH` | 后端操作必填 | V2 daemon Unix socket 的绝对路径。 |
+| `--cli ABSOLUTE_PATH` | `cli` 模式的后端调用、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
 | `--wait-for-backend` | 可选 | 并行启动阶段在调用预算内等待缺失的 socket 就绪。 |
+
+## 在工具调用前检查会话目录
+
+用 `session_dir_isolation` 检查所有 `tool.before` 事件中的显式路径。
+为每个会话分配独立目录。将 Host 工作目录设为该目录。
+如果只用这项检查，在 `transport.argv` 中只填 `aw-provider-sec-core` 的绝对路径。
+这项检查无需 CLI 或守护进程。更新部署清单后，应用以下[短策略](../configuration.md)。
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    session_dir_isolation: enforce
+```
+
+| 策略模式 | 私有配置 `session_dir.mode` | 路径越界 | Provider 出错 |
+| --- | --- | --- | --- |
+| `enforce` | `block` | 阻断调用 | `on_error: block` |
+| `best_effort` | `observe` | 报告越界 | `on_error: report` |
+
+该策略仅绑定 `check_session_dir`，无需会话生命周期 Hook。
+配置 `session.registry_path` 后，Provider 以根实例和会话对应的活跃绑定目录为边界。
+Host 工作目录超出该边界时，Provider 判定越界。
+没有活跃绑定时，Provider 使用 Host 提供的 `event.cwd`。
+根目录必须是可解析且已存在的绝对目录。根目录无效或注册表无法读取时，Provider 返回错误。
+
+检查范围包括嵌套路径字段、本地 `file:` URI 和 Shell 显式路径，包括可执行文件路径和重定向目标。
+Provider 以工作目录为基准解析相对路径，也接受根目录内的 `workdir`、`cwd` 或 `working_directory`。
+即使目标文件尚未创建，Provider 也会解析已有的符号链接。悬空链接和 `~/file` 等主目录简写按越界处理。
+Shell 设备例外包括 `/dev/null`、`/dev/stdout`、`/dev/stderr`、`/dev/zero` 和 `/dev/fd/` 下的数字描述符。
+
+在根目录分别检查 `cat ./notes` 和 `cat ../other/notes`。
+预期依次返回 `session_directory_pass` 和 `session_directory_escape`。
+检查仅覆盖执行前可见的参数。Shell 展开、程序动态计算的路径和后续文件系统变化超出检查范围。
+如需运行时限制，请使用 [Bash 沙箱](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
+
+可同时启用 `shell_scan` 和输出脱敏。保留这些操作所需的后端参数。
+要停用目录检查，从策略中删除 `session_dir_isolation`。
 
 ## 绑定 Linux 工具会话
 
@@ -68,6 +107,11 @@ session.start:
 使用受信任的 Linux 应用和已确认的 `availability: required` SDK Task。
 为 `session_id` 生成新的 `session_epoch`，随 `session.start` 发送并保留至 `session.end`。
 在工具体采纳 `tool.before` 后调用载体。保持 Task、会话和映射可用，直至所有归属子进程退出。
+
+若 [`ProfileSource`](../deployment/native-sdk.md#标记同步工具的执行线程) 已包装获准执行的 `call: "sync"` 工具，
+请将宿主持有的 `TidCarrier` 和派发时的会话代次传给 `probe()`。Python 使用 `thread_carrier` 和
+`session_epoch`，TypeScript 使用 `threadCarrier` 和 `sessionEpoch`。该工具可省略下例中手动调用载体的步骤。
+请让工具返回已完成的结果。原生回退、异步目标和迭代器目标均跳过标记发布。
 
 SDK 写入工作进程可见的进程 ID 和线程 ID。如果消费者比对宿主机 ID，请在宿主机 PID 命名空间中运行应用。
 如需在其他 PID 命名空间中运行，启动器必须为每个进程实例提供独立的全零映射。
@@ -141,6 +185,11 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 ## 重叠后端与 Agent 启动
 
+使用 `--transport daemon` 时，`scan_tool_output` 在每次扫描首次发送请求前等待缺失的 socket。
+默认情况下，同一次调用中对工具结果的所有扫描共用最多 200 毫秒的等待时间，且受原截止时间限制。
+如果路径无法表示为 Unix socket 地址，Provider 立即返回 `daemon_transport_error`。
+指定 `--wait-for-backend` 后，等待可使用全部剩余预算。
+
 在 `transport.argv` 末尾追加 `--wait-for-backend`，允许 `agent-sec-core` 与 Agent 并行启动，同时保持受保护任务开始前的 AW 就绪要求：
 
 ```text
@@ -148,7 +197,10 @@ aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backe
 ```
 
 - 仅在 `--socket` 尚未出现时等待（共享调用预算；`describe`、`validate_config`、`observe_tool`、配置为 `observe` 的未映射工具、普通 Pi 文本和空 Prompt 均不等待）。
-- `--transport daemon` 下，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）仅在准入前返回 `scan_busy` 时在原预算内重试；`--transport cli` 不重试。
+- 使用 `--transport daemon` 时，只有守护进程返回 `scan_busy`，明确在扫描准入前拒绝请求，四项 PII 操作（`scan_user_input`、`scan_tool_input`、`scan_tool_output`、`check_final_tool_output`）才会重试。
+  重试沿用原截止时间，跳过 socket 等待。
+  连接失败、响应丢失或执行状态未知时，Provider 不会重发请求。
+  使用 `--transport cli` 时，Provider 不会重试。
 
 ## 外部后台与显式健康诊断
 
@@ -200,13 +252,15 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | --- | --- |
 | `version` | 必填：`1` |
 | `mode` | 必填：`observe` 或 `block`（控制 `scan_code` 与 `check_skill`） |
+| `session_dir.mode` | 可选。用 `observe` 或 `block` 单独控制 `check_session_dir`，与 `mode` 和 `pii` 相互独立。 |
 | `unmapped_tool` | 可选：`error`（默认 -> `tool_unmapped`）或 `observe`（-> `observe/tool_unmapped`） |
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
+| `pii.min_severity` | 可选。默认值 `warn` 处理 `warn` 和 `deny` 两档风险。设为 `deny` 时仅由 `deny` 触发处置。 |
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
 | `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
 | `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
-| `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`bash_sandbox` 时可省略） |
+| `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`session_dir`/`bash_sandbox` 时可省略） |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 中字符串的 JSON Pointer（`""` 表示根、`/command`、`/items/0`） |
 
@@ -216,6 +270,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | --- | --- | --- |
 | `sandbox_bash_approval` | `tool.before` | 须配置 `bash_sandbox_approval: true`；PDP 要求审批时返回 `ask`（命令、目录与权限摘要；超出范围且准入 `block` 时返回 `block`），否则返回空效果以继续链 |
 | `sandbox_bash` | `tool.before` | 默认单步模式：只求值一次并固定一个决定，`allow`/`modify` 返回 `replace_input`，`step_up` 安全失败。配置 `bash_sandbox_approval: true` 时消费 confirm 步骤的一次性批准并返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
+| `check_session_dir` | `tool.before` | 通过时观察并返回 `session_directory_pass`。越界时返回 `session_directory_escape`，按 `session_dir.mode` 观察或阻断。 |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`；`warn`/`deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk`（使用 `--mode regex`，不执行代码） |
 | `check_skill` | `tool.before`、`input.submit` | `pass` -> `observe/skill_pass`；不可信状态按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`（不访问后端） |
@@ -275,6 +330,45 @@ input.submit:
 - 仅限普通 resident 模式（`--reloadable` 拒绝 `input.submit`）；每项检查只保留 AW 或原生其一，避免重复扫描。
 
 ## 工具 PII 策略
+
+### 选择输出能力
+
+使用 [`aw/v1alpha2` 短策略](../configuration.md) 时，在 `providers.sec-core` 下选择输出能力。
+例如，设置 `shell_output_mask: enforce` 可对已映射的 Shell 工具结果脱敏。
+其余工具（包括映射范围外的 MCP 工具）跳过此项检查。
+如需对所有工具的结果脱敏，请使用 `tool_output_mask`。若同时启用这两项能力，AW 会检查 Shell 工具的结果两次。
+如果部署绑定中的清单缺少所选能力，请更新部署绑定。
+
+| 仅 Shell 工具 | 全部工具 | 处置方式 | 最低严重度 |
+| --- | --- | --- | --- |
+| `shell_output_observe` | `tool_output_observe` | 报告风险，保留原始结果 | `warn` |
+| `shell_output_mask` | `tool_output_mask` | 遮盖命中片段 | `warn` |
+| `shell_output_withhold` | `tool_output_withhold` | 用提示语替换整个文本槽 | `warn` |
+| `shell_secret_mask` | `tool_secret_mask` | 遮盖命中片段 | `deny` |
+
+仅观察时使用 `best_effort`。若脱敏或扣留检查失败时必须扣留结果，请使用 `enforce`。
+使用 `best_effort` 时，若发生可恢复的故障，AW 会保留该步骤收到的结果，其中可能包含未脱敏的文本。
+如需在执行前检查命令，还可启用 `shell_scan`。
+
+要在同一目标上先脱敏再压缩，请在 `providers` 下将 `sec-core` 写在 `tokenless` 前面。
+将 `sec-core.tool_output_mask` 设为 `enforce`，将 `tokenless.tool_output_compression` 设为 `best_effort`。
+检查 `aw config show` 的输出，确认 `tool.after` 中的 `scan_tool_output` 位于 `post_tool` 之前。
+若脱敏失败，AW 会跳过压缩。若压缩 Provider 发生可恢复的故障，AW 会保留脱敏结果。
+
+### 设置 PII 阈值
+
+在 `aw/v1alpha1` 中，`config.pii.min_severity` 适用于用户输入、工具输入、工具输出和最终输出检查。
+例如，设置 `pii: {input_mode: block, output_mode: mask, min_severity: deny}` 后，仅命中 `warn` 时返回 `pii_pass` 并放行。
+严重度由后端规则决定。省略 `min_severity` 可恢复默认阈值。
+
+在 `mask` 模式下，命中 `deny` 时，V2 后端会遮盖全部命中片段，包括仅触发 `warn` 的片段。
+如果获准文本槽包含整个 JSON 结果，其他字段中的邮箱地址也会一并遮盖。
+如果脱敏改写了 `stderr` 等保留字段，即使该字段仅触发 `warn`，Provider 也会返回 `unsupported_pii_result`，不提供替换文本。
+即使只有解码后的文本触发 `deny`，单路径和双路径也都遵循这一规则。
+
+使用 `shell_secret_mask` 或 `tool_secret_mask` 时，`best_effort` 会报告此错误，保留含凭据的原始结果。
+如需阻止原文交付，请在支持扣留结果的入口使用 `enforce`。
+在 `aw/v1alpha1` 中，请为输出步骤设置 `on_error: withhold_result`，以获得相同的保护。
 
 参考 [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml)（输入用 `scan_tool_input` + `on_error: block`，输出用 `scan_tool_output` + `on_error: withhold_result`）。
 

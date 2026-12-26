@@ -158,6 +158,82 @@ pub fn micro_rank(micros: u32) -> i64 {
     i64::from(micros)
 }
 
+/// Maps a within-second nanosecond value to a query bound's rank.
+///
+/// Stored records keep microseconds, so a sub-microsecond remainder has no
+/// slot in the stored rank. A query bound rounds the rank up instead of
+/// truncating: with an inclusive lower and exclusive upper bound, a bound
+/// `...123456900` must exclude stored `.123456` at the start and keep it at the
+/// end. The epoch stays on the floored microsecond, so only the rank moves.
+fn rounded_rank(nanos_in_second: u32) -> i64 {
+    let micros = nanos_in_second / 1_000;
+    i64::from(micros) + i64::from(!nanos_in_second.is_multiple_of(1_000))
+}
+
+fn index_of_utc_parts(seconds: i64, nanos_in_second: u32) -> (f64, i64) {
+    if nanos_in_second >= 1_000_000_000 {
+        return (
+            leap_index_epoch(seconds),
+            LEAP_RANK_BASE + rounded_rank(nanos_in_second - 1_000_000_000),
+        );
+    }
+    let micros = nanos_in_second / 1_000;
+    #[allow(clippy::cast_precision_loss)] // Epoch seconds fit f64 exactly well past year 3000.
+    let epoch = seconds as f64 + f64::from(micros) / 1_000_000.0;
+    (epoch, rounded_rank(nanos_in_second))
+}
+
+/// Parses a timezone-aware observation, preserving the supplied UTC offset.
+///
+/// Unlike [`parse_iso`], this accepts the observation wire spellings (including
+/// an underscore separator) and never infers a timezone or a Unix epoch unit.
+///
+/// # Errors
+///
+/// Returns [`TimestampError::MissingTimezone`] for a naive datetime and
+/// [`TimestampError::InvalidFormat`] for an invalid date or unpublished leap second.
+pub fn parse_iso_with_offset(
+    value: &str,
+    field_name: &str,
+) -> Result<DateTime<FixedOffset>, TimestampError> {
+    let invalid = || TimestampError::InvalidFormat {
+        field: field_name.to_owned(),
+        value: value.to_owned(),
+    };
+    let parsed = if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
+        parsed
+    } else {
+        // Preserve the existing offset-bearing variants without accepting epoch strings.
+        let normalized = value.replace('_', "T").replace(',', ".");
+        let parsed = [
+            "%Y-%m-%dT%H:%M:%S%.f%#z",
+            "%Y-%m-%d %H:%M:%S%.f%#z",
+            "%Y-%m-%dT%H:%M%#z",
+            "%Y-%m-%d %H:%M%#z",
+        ]
+        .into_iter()
+        .find_map(|pattern| DateTime::parse_from_str(&normalized, pattern).ok());
+        match parsed {
+            Some(parsed) => parsed,
+            None if ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+                .into_iter()
+                .any(|pattern| NaiveDateTime::parse_from_str(value, pattern).is_ok()) =>
+            {
+                return Err(TimestampError::MissingTimezone {
+                    field: field_name.to_owned(),
+                });
+            }
+            None => return Err(invalid()),
+        }
+    };
+    if parsed.timestamp_subsec_nanos() >= 1_000_000_000
+        && !DateTime::<Utc>::from_timestamp(parsed.timestamp(), 0).is_some_and(is_leap_second_base)
+    {
+        return Err(invalid());
+    }
+    Ok(parsed)
+}
+
 /// Parses the Issue #7902 compatibility subset of v1's
 /// `datetime.fromisoformat` (Python 3.11) spellings.
 ///
@@ -268,10 +344,13 @@ pub fn normalize_iso_to_utc_iso(
 /// the valid offset-bearing spellings `fromisoformat` accepts (compact, hours
 /// only, space separated) parse here before the UTC check rejects them. A real
 /// leap second (`:60` on a published leap day, at `23:59:59` UTC) converts to
-/// the shared [`leap_index_epoch`] bucket plus a [`leap_rank`]; every other
-/// value converts to its microsecond epoch plus its microsecond rank. Equality
-/// of the returned epochs therefore ties inside one stored precision bucket,
-/// and the ranks break the tie the way stored records do.
+/// the shared [`leap_index_epoch`] bucket plus its leap rank; every other
+/// value converts to its microsecond epoch plus its microsecond rank. A
+/// sub-microsecond nanosecond remainder rounds the rank up while the epoch
+/// keeps the floored microsecond, matching the membership rule for query
+/// bounds described in the observability query contract. Equality of the
+/// returned epochs therefore ties inside one stored precision bucket, and the
+/// ranks break the tie the way stored records do.
 ///
 /// # Errors
 ///
@@ -310,13 +389,39 @@ pub fn utc_iso_to_epoch_and_rank(
                 value: value.to_owned(),
             });
         }
-        return Ok((leap_index_epoch(utc.timestamp()), leap_rank(leap_nanos)));
+        return Ok(index_of_utc_parts(
+            utc.timestamp(),
+            1_000_000_000 + leap_nanos,
+        ));
     }
-    let micros = utc.timestamp_subsec_micros();
-    let subsec = f64::from(micros) / 1_000_000.0;
-    #[allow(clippy::cast_precision_loss)] // Epoch seconds fit f64 exactly well past year 3000.
-    let seconds = utc.timestamp() as f64;
-    Ok((seconds + subsec, micro_rank(micros)))
+    Ok(index_of_utc_parts(
+        utc.timestamp(),
+        utc.timestamp_subsec_nanos(),
+    ))
+}
+
+/// Converts a user-facing ISO timestamp to its query index without losing
+/// sub-microsecond precision.
+///
+/// User-facing query bounds accept the full [`parse_iso`] grammar (offsets,
+/// naive local time, leap seconds), and their nanosecond remainder must reach
+/// the rank rounding described in [`utc_iso_to_epoch_and_rank`]. Normalizing
+/// to a formatted UTC string first would truncate that remainder, so parsing
+/// and indexing happen directly from the typed instant.
+///
+/// # Errors
+///
+/// Propagates [`parse_iso`] failures.
+pub fn iso_to_epoch_and_rank(
+    value: &str,
+    field_name: &str,
+    naive: NaivePolicy,
+) -> Result<(f64, i64), TimestampError> {
+    let utc = parse_iso(value, field_name, naive)?;
+    Ok(index_of_utc_parts(
+        utc.timestamp(),
+        utc.timestamp_subsec_nanos(),
+    ))
 }
 
 /// Converts a UTC-normalized ISO timestamp to its query index epoch.
@@ -639,9 +744,9 @@ fn parse_time_part(value: &str) -> Option<(NaiveTime, Option<u32>)> {
 /// Parses an optional fractional second.
 ///
 /// The typed result keeps nanosecond precision, as the previous chrono path
-/// did; `format_utc_iso` and `utc_iso_to_epoch` still truncate to the
-/// microsecond Python stores. Digits beyond nine are ignored, and a bare dot
-/// with no digits is rejected.
+/// did; `format_utc_iso` and the stored writer still truncate to the
+/// microsecond Python stores, while query bounds round the rank up instead.
+/// Digits beyond nine are ignored, and a bare dot with no digits is rejected.
 fn parse_nanoseconds(fraction: Option<&str>) -> Option<u32> {
     let Some(fraction) = fraction else {
         return Some(0);
@@ -1311,5 +1416,135 @@ mod tests {
         assert_eq!(format_utc_iso(parsed), "2026-01-02T03:04:05.123456+00:00");
         let epoch = utc_iso_to_epoch(value, "ts").unwrap();
         assert!((epoch - 1_767_323_045.123_456).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sub_microsecond_iso_bounds_round_rank_up_and_keep_the_floored_epoch() {
+        let stored =
+            iso_to_epoch_and_rank("2030-01-01T00:00:00.123456Z", "since", NaivePolicy::Local)
+                .unwrap();
+        let one_ns = iso_to_epoch_and_rank(
+            "2030-01-01T00:00:00.123456001Z",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        let last_ns = iso_to_epoch_and_rank(
+            "2030-01-01T00:00:00.123456900Z",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        let next_micro =
+            iso_to_epoch_and_rank("2030-01-01T00:00:00.123457Z", "since", NaivePolicy::Local)
+                .unwrap();
+
+        assert_eq!(stored.1, 123_456);
+        assert_eq!(one_ns.0.to_bits(), stored.0.to_bits());
+        assert_eq!(last_ns.0.to_bits(), stored.0.to_bits());
+        assert_eq!(one_ns.1, 123_457);
+        assert_eq!(last_ns.1, 123_457);
+        assert!(
+            stored < one_ns,
+            "the inclusive bound excludes the exact micros"
+        );
+        assert_eq!(next_micro.1, 123_457);
+        assert!(last_ns < next_micro, "the next exact micros stays later");
+
+        // The repository entry point and the ISO entry point agree, including
+        // when the remainder arrives in seconds in another offset.
+        let offset = iso_to_epoch_and_rank(
+            "2030-01-01T08:00:00.123456900+08:00",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        assert_eq!(offset, last_ns);
+        assert_eq!(offset.1, 123_457);
+        let utc = utc_iso_to_epoch_and_rank("2030-01-01T00:00:00.123456+00:00", "since").unwrap();
+        assert_eq!(utc, stored);
+        let epoch = utc_iso_to_epoch("2030-01-01T00:00:00.123456900Z", "since").unwrap();
+        assert_eq!(epoch.to_bits(), stored.0.to_bits());
+
+        // A one-nanosecond inverted pair maps to distinct ranks, so the
+        // existing range check rejects it.
+        let until_exact =
+            iso_to_epoch_and_rank("2030-01-01T00:00:00.123456Z", "until", NaivePolicy::Local)
+                .unwrap();
+        assert!(one_ns > until_exact);
+        assert_eq!(one_ns.0.to_bits(), until_exact.0.to_bits());
+
+        // The last microsecond's remainder rounds to the next rank without
+        // crossing into the next epoch, and an exact value stays unchanged.
+        let boundary =
+            iso_to_epoch_and_rank("2030-01-01T00:00:00.999999Z", "since", NaivePolicy::Local)
+                .unwrap();
+        let boundary_ns = iso_to_epoch_and_rank(
+            "2030-01-01T00:00:00.999999001Z",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        assert_eq!(boundary.1, 999_999);
+        assert_eq!(boundary_ns.1, 1_000_000);
+        assert_eq!(boundary_ns.0.to_bits(), boundary.0.to_bits());
+        assert!(boundary < boundary_ns);
+    }
+
+    #[test]
+    fn sub_microsecond_leap_bounds_round_rank_up_inside_the_shared_bucket() {
+        let stored =
+            iso_to_epoch_and_rank("2016-12-31T23:59:60.500000Z", "since", NaivePolicy::Local)
+                .unwrap();
+        let remainder = iso_to_epoch_and_rank(
+            "2016-12-31T23:59:60.500000900Z",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        let offset = iso_to_epoch_and_rank(
+            "2017-01-01T07:59:60.500000900+08:00",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        let last = iso_to_epoch_and_rank(
+            "2016-12-31T23:59:60.999999900Z",
+            "since",
+            NaivePolicy::Local,
+        )
+        .unwrap();
+        let midnight =
+            iso_to_epoch_and_rank("2017-01-01T00:00:00Z", "since", NaivePolicy::Local).unwrap();
+
+        assert_eq!(stored.0.to_bits(), leap_index_epoch(LEAP_BASE).to_bits());
+        assert_eq!(remainder.0.to_bits(), stored.0.to_bits());
+        assert_eq!(stored.1, LEAP_RANK_BASE + 500_000);
+        assert_eq!(remainder.1, LEAP_RANK_BASE + 500_001);
+        assert_eq!(offset, remainder);
+        assert_eq!(last.1, LEAP_RANK_BASE + 1_000_000);
+        assert!(stored < remainder);
+        assert!(
+            last < midnight,
+            "the rounded leap rank stays below midnight"
+        );
+        assert!(
+            iso_to_epoch_and_rank(
+                "2016-12-31T23:59:60.500000900Z",
+                "since",
+                NaivePolicy::Local
+            )
+            .unwrap()
+                > iso_to_epoch_and_rank("2016-12-31T23:59:60.500000Z", "until", NaivePolicy::Local)
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn stored_order_keys_keep_microsecond_ranks() {
+        let stored = stored_order_key("2030-01-01T00:00:00.123456Z", "timestamp").unwrap();
+        let exact = utc_iso_to_epoch_and_rank("2030-01-01T00:00:00.123456+00:00", "t").unwrap();
+        assert_eq!(stored, exact);
+        assert_eq!(stored.1, 123_456);
     }
 }

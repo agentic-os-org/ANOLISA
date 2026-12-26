@@ -44,3 +44,56 @@ resolve_codex() {
     done
     echo ""
 }
+
+# Use the same bytes for creation and integrity checks. Even a locally edited
+# manifest with our marketplace name can contain unrelated plugins.
+# Before changing the template (including whitespace), teach the compatibility
+# check to recognize previously shipped bytes so upgrades remain possible.
+codex_marketplace_manifest() {
+    cat <<JSON
+{
+    "name": "${MARKETPLACE_NAME}",
+    "interface": {
+        "displayName": "ANOLISA Tokenless"
+    },
+    "plugins": [
+        {
+            "name": "tokenless",
+            "source": {
+                "source": "local",
+                "path": "./tokenless"
+            },
+            "policy": {
+                "installation": "AVAILABLE"
+            },
+            "category": "developer-tools"
+        }
+    ]
+}
+JSON
+}
+
+# Allow a fresh or partially created layout, but never adopt a different
+# source tree or follow a redirected marketplace or manifest.
+codex_marketplace_compatible() {
+    local root="$1" source="$2" dir
+    local link="$root/tokenless" manifest="$root/.agents/plugins/marketplace.json"
+    for dir in "$root" "$root/.agents" "$root/.agents/plugins"; do
+        [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || return 1
+    done
+    if [[ -L "$link" || -e "$link" ]]; then
+        # Compare the directories themselves. This also resolves relative
+        # symlink targets against the link parent, not the caller's cwd.
+        [[ -L "$link" && "$link" -ef "$source" ]] || return 1
+    fi
+    if [[ -L "$manifest" || -e "$manifest" ]]; then
+        [[ ! -L "$manifest" && -f "$manifest" ]] || return 1
+        codex_marketplace_manifest | cmp -s - "$manifest" || return 1
+    fi
+    # A stale marker must never authorize removing a replacement file.
+    local owner="$root/.agents/plugins/.tokenless-manifest"
+    if [[ -L "$owner" || -e "$owner" ]]; then
+        [[ ! -L "$owner" && -f "$owner" && "$owner" -ef "$manifest" ]] || return 1
+    fi
+    return 0
+}

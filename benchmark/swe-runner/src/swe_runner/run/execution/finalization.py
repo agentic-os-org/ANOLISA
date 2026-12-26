@@ -33,14 +33,24 @@ def finalize_instance_result(
     agent_result: AgentResult,
 ) -> InstanceResult:
     """Extract the final patch, build the prediction/result, and clean up prepared resources."""
+    completed = False
     try:
         patch = patches.extract_patch(
             prepared.work_dir,
             instance_id=prepared.instance.instance_id,
             base_revision=prepared.base_revision,
         )
-        agent_result = agent_result.model_copy(update={"patch": patch})
         success = agent_result.success and bool(patch)
+        if agent_result.success and not patch:
+            agent_result = agent_result.model_copy(
+                update={
+                    "patch": patch,
+                    "success": False,
+                    "error": agent_result.error or "No patch produced",
+                }
+            )
+        else:
+            agent_result = agent_result.model_copy(update={"patch": patch})
         prediction = (
             Prediction(
                 instance_id=prepared.instance.instance_id,
@@ -50,14 +60,21 @@ def finalize_instance_result(
             if success
             else None
         )
-        return InstanceResult(
+        result = InstanceResult(
             instance=prepared.instance,
             prediction=prediction,
             agent_result=agent_result,
             success=success,
         )
+        completed = True
+        return result
     except Exception as exc:
         logger.exception("INSTANCE_POST_FAILED instance=%s agent=%s", prepared.instance.instance_id, agent_name)
+        error_msg = (
+            f"{agent_result.error}; Post-processing error: {exc}"
+            if agent_result.error
+            else f"Post-processing error: {exc}"
+        )
         return InstanceResult(
             instance=prepared.instance,
             prediction=None,
@@ -66,13 +83,21 @@ def finalize_instance_result(
                 patch=None,
                 success=False,
                 duration_seconds=agent_result.duration_seconds,
-                error=f"Post-processing error: {exc}",
+                error=error_msg,
                 metadata=agent_result.metadata,
             ),
             success=False,
         )
     finally:
-        if sys.exception() is None:
-            prepared.cleanup()
+        if completed and sys.exception() is None:
+            _cleanup_after_result(prepared)
         else:
             prepared.cleanup_after_abort()
+
+
+def _cleanup_after_result(prepared: PreparedAgentRun) -> None:
+    """Run normal cleanup without letting a cleanup error replace the result."""
+    try:
+        prepared.cleanup()
+    except Exception:
+        logger.exception("INSTANCE_CLEANUP_FAILED instance=%s", prepared.instance.instance_id)

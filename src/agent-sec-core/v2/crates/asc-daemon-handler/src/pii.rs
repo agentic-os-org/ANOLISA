@@ -28,10 +28,8 @@ impl PiiScanHandler {
         let Ok(params) = serde_json::from_value::<PiiScanParams>(params) else {
             return self.reject(request_id, peer, error_code::INVALID_REQUEST);
         };
-        let Ok(source) = serde_json::from_value::<Source>(Value::String(params.source.clone()))
-        else {
-            return self.reject(request_id, peer, error_code::INVALID_ARGUMENT);
-        };
+        let source = serde_json::from_value::<Source>(Value::String(params.source.clone()))
+            .unwrap_or_default();
         if !valid_limits(&params) {
             return self.reject(request_id, peer, error_code::INVALID_ARGUMENT);
         }
@@ -92,7 +90,7 @@ mod tests {
     };
     use asc_action_types::{ActionId, ActionOutcome};
     use asc_capability_code_scan::{CodeScanAuditProjector, CodeScanExecutor};
-    use asc_capability_pii_scan::PiiAuditProjector;
+    use asc_capability_pii_scan::{PiiAuditProjector, PiiRuleSet, PiiScanExecutor};
     use asc_capability_prompt_scan::{
         CachingScannerProvider, PromptScanAuditProjector, PromptScanExecutor, PromptScanWarmup,
     };
@@ -113,6 +111,96 @@ mod tests {
         fn execute(&self, _: &ExecutionControl, _: &PiiScanRequest) -> ActionOutcome {
             panic!("PRIVATE_EXECUTOR_PAYLOAD")
         }
+    }
+
+    #[test]
+    fn null_text_and_unknown_source_normalize_to_documented_defaults() {
+        let handler = builtin_pii_handler();
+        let normalized = scan(
+            &handler,
+            serde_json::json!({"text": null, "source": "PRIVATE_SOURCE"}),
+        );
+        assert_eq!(normalized["result"]["ok"], true, "{normalized}");
+        assert_eq!(normalized["result"]["verdict"], "pass", "{normalized}");
+        assert_eq!(normalized["result"]["summary"]["source"], "unknown");
+        assert_eq!(normalized["result"]["summary"]["bytes_scanned"], 0);
+        assert_eq!(normalized["result"]["findings"], serde_json::json!([]));
+        assert!(!normalized.to_string().contains("PRIVATE"));
+
+        let unknown = scan(
+            &handler,
+            serde_json::json!({"text": "hello", "source": "USER_INPUT"}),
+        );
+        assert_eq!(unknown["result"]["verdict"], "pass", "{unknown}");
+        assert_eq!(unknown["result"]["summary"]["source"], "unknown");
+        assert!(!unknown.to_string().contains("USER_INPUT"));
+
+        let known = scan(
+            &handler,
+            serde_json::json!({"text": "hello", "source": "manual"}),
+        );
+        assert_eq!(known["result"]["verdict"], "pass", "{known}");
+        assert_eq!(known["result"]["summary"]["source"], "manual");
+    }
+
+    #[test]
+    fn protocol_type_errors_and_invalid_limits_still_reject() {
+        let handler = builtin_pii_handler();
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"text": 3}),
+            serde_json::json!({"text": "hello", "source": 7}),
+        ] {
+            let response = scan(&handler, params);
+            assert_eq!(
+                response["error"]["code"],
+                error_code::INVALID_REQUEST,
+                "{response}"
+            );
+        }
+        let response = scan(
+            &handler,
+            serde_json::json!({"text": "hello", "maxBytes": 0}),
+        );
+        assert_eq!(
+            response["error"]["code"],
+            error_code::INVALID_ARGUMENT,
+            "{response}"
+        );
+    }
+
+    fn builtin_pii_handler() -> PiiScanHandler {
+        PiiScanHandler::new(Arc::new(ActionService::new(
+            ActionRuntime::new(
+                ActionId::CodeScan,
+                CodeScanExecutor::default(),
+                CodeScanAuditProjector,
+                discarding_finalizer(),
+            ),
+            ActionRuntime::new(
+                ActionId::PiiScan,
+                PiiScanExecutor::new(Arc::new(PiiRuleSet::builtin().unwrap())),
+                PiiAuditProjector,
+                discarding_finalizer(),
+            ),
+            ActionRuntime::new(
+                ActionId::PromptScan,
+                PromptScanExecutor::default(),
+                PromptScanAuditProjector,
+                discarding_finalizer(),
+            ),
+            PromptScanWarmup::new(Arc::new(CachingScannerProvider::default())),
+        )))
+    }
+
+    fn scan(handler: &PiiScanHandler, params: serde_json::Value) -> serde_json::Value {
+        let response = handler.handle(
+            RequestId::new("test").unwrap(),
+            PeerCredentials::new(1001, 1002, 1003),
+            &DispatchControl::new(Instant::now() + Duration::from_secs(5)),
+            params,
+        );
+        serde_json::to_value(response).unwrap()
     }
 
     #[test]

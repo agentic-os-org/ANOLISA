@@ -16,11 +16,145 @@
 
 from __future__ import annotations
 
+import ipaddress
+import os
+import re
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from swe_runner.common.dataset_registry import expand_dataset_subset_home, expand_home_path
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _path_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _validate_nonblank_text(value: str) -> str:
+    if not value.strip() or "\x00" in value:
+        raise ValueError("must be a non-empty string without NUL bytes")
+    if _has_control_chars(value):
+        raise ValueError("must not contain control characters")
+    return value
+
+
+def _validate_path_field(value: Any, *, allow_none: bool, reject_trailing_sep: bool = False) -> Any:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        raw = os.fspath(value)
+        if isinstance(raw, str):
+            expanded = expand_home_path(raw)
+            if reject_trailing_sep and raw.endswith(_path_separators()):
+                raise ValueError(f"must be a file path, not a directory path: {raw!r}")
+            return expanded
+    return value
+
+
+_REGISTRY_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_REPOSITORY_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$")
+
+
+def _is_valid_ascii_port(port: str) -> bool:
+    if not port or not (port.isascii() and port.isdigit()):
+        return False
+    stripped = port.lstrip("0")
+    return 1 <= len(stripped) <= 5 and 1 <= int(stripped) <= 65535
+
+
+def _is_valid_registry_host(host: str) -> bool:
+    if not host:
+        return False
+    labels = host.split(".")
+    if not all(_REGISTRY_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if len(labels) > 1 and all(label.isdigit() for label in labels):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    return True
+
+
+def _is_valid_registry(segment: str) -> bool:
+    if not segment:
+        return False
+    if segment.startswith("["):
+        host, sep, rest = segment[1:].partition("]")
+        if not sep or not host or "%" in host:
+            return False
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        if not rest:
+            return True
+        return rest.startswith(":") and _is_valid_ascii_port(rest[1:])
+    if "[" in segment or "]" in segment:
+        return False
+    if ":" in segment:
+        if segment.count(":") != 1:
+            return False
+        host, port = segment.split(":", 1)
+        return _is_valid_registry_host(host) and _is_valid_ascii_port(port)
+    return _is_valid_registry_host(segment)
+
+
+def _is_valid_repository_segment(segment: str) -> bool:
+    return bool(_REPOSITORY_SEGMENT_RE.fullmatch(segment))
+
+
+_DOCKER_PULL_REGISTRY_ERROR = (
+    "must be a valid Docker pull registry "
+    "(explicit registry host[:port] with optional lowercase repository path segments)"
+)
+
+
+def _is_explicit_registry_host(segment: str) -> bool:
+    return (segment.lower() == "localhost" or any(ch in segment for ch in ".:[]")) and _is_valid_registry(segment)
+
+
+def validate_docker_pull_registry(value: str | None) -> str | None:
+    """Validate and normalize an optional Docker pull registry override."""
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in value)
+        or "\\" in value
+        or "://" in value
+        or any(ch in "?#@" for ch in value)
+    ):
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    candidate = value[:-1] if value.endswith("/") else value
+    if not candidate:
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    registry, *repository_segments = candidate.split("/")
+    if not _is_explicit_registry_host(registry):
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    if not all(_is_valid_repository_segment(segment) for segment in repository_segments):
+        raise ValueError(_DOCKER_PULL_REGISTRY_ERROR)
+    return candidate
+
+
+def _split_namespace_parts(value: str) -> tuple[str | None, list[str]]:
+    segments = value.split("/")
+    first = segments[0]
+    if (
+        first.lower() == "localhost"
+        or any(ch in first for ch in ".:[]")
+        or any(ch.isupper() for ch in first)
+    ):
+        return first, segments[1:]
+    return None, segments
 
 
 class SWEInstance(BaseModel):
@@ -123,6 +257,7 @@ class AgentConfig(BaseModel):
         default=None,
         ge=0.0,
         le=2.0,
+        allow_inf_nan=False,
         description="Sampling temperature override; None keeps the agent harness default",
     )
     seed: int | None = Field(
@@ -140,10 +275,20 @@ class AgentConfig(BaseModel):
             raise ValueError("tokenless and headroom are mutually exclusive")
         return self
 
-    @field_validator("skills_dir", "prompts_dir")
+    @field_validator("docker_pull_registry")
     @classmethod
-    def expand_guidance_home(cls, value: Path | None) -> Path | None:
-        return value.expanduser() if value is not None else None
+    def validate_pull_registry(cls, value: str | None) -> str | None:
+        return validate_docker_pull_registry(value)
+
+    @field_validator("skills_dir", "prompts_dir", mode="before")
+    @classmethod
+    def expand_guidance_home(cls, value: Any) -> Any:
+        return _validate_path_field(value, allow_none=True)
+
+    @field_validator("base_config", mode="before")
+    @classmethod
+    def expand_base_config_home(cls, value: Any) -> Any:
+        return _validate_path_field(value, allow_none=True, reject_trailing_sep=True)
 
 
 class DatasetConfig(BaseModel):
@@ -157,6 +302,16 @@ class DatasetConfig(BaseModel):
     filter_regex: str | None = Field(default=None, description="Regex filter for instance IDs")
     slice_range: str | None = Field(default=None, description="Slice string (e.g., '0:5')")
     instance_ids: list[str] | None = Field(default=None, description="Specific instance IDs to run")
+
+    @field_validator("subset", "split")
+    @classmethod
+    def validate_nonblank_text(cls, value: str) -> str:
+        return _validate_nonblank_text(value)
+
+    @field_validator("subset")
+    @classmethod
+    def expand_subset_home(cls, value: str) -> str:
+        return expand_dataset_subset_home(value)
 
     def get_slice(self) -> tuple[int, int] | None:
         """Parse slice_range string to (start, end) tuple.
@@ -189,10 +344,77 @@ class OutputConfig(BaseModel):
 
     output_dir: Path = Field(default=Path("./output"), description="Output directory")
 
-    @field_validator("output_dir")
+    @field_validator("output_dir", mode="before")
     @classmethod
-    def expand_output_home(cls, value: Path) -> Path:
-        return value.expanduser()
+    def expand_output_home(cls, value: Any) -> Any:
+        return _validate_path_field(value, allow_none=False)
+
+
+class EvaluationConfig(BaseModel):
+    """Evaluation command and harness option configuration."""
+
+    subset: str = Field(default="lite", description="Dataset alias, custom dataset ID, or dataset path")
+    split: str = Field(default="test", description="Dataset split")
+    workers: int = Field(default=4, ge=1, description="Number of parallel evaluation workers")
+    timeout: int = Field(default=1800, gt=0, description="Evaluation timeout in seconds per instance")
+    run_id: str = Field(default="eval", description="Single-component evaluation run identifier")
+    cache_level: Literal["none", "base", "env", "instance"] = Field(default="env", description="Docker image cache level")
+    namespace: str | None = Field(
+        default="swebench",
+        description="Docker image namespace for evaluation instances; 'none' or None builds locally",
+    )
+
+    @field_validator("subset", "split")
+    @classmethod
+    def validate_nonblank_text(cls, value: str) -> str:
+        return _validate_nonblank_text(value)
+
+    @field_validator("subset")
+    @classmethod
+    def expand_subset_home(cls, value: str) -> str:
+        return expand_dataset_subset_home(value)
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, value: str) -> str:
+        invalid = (
+            not value
+            or value != value.strip()
+            or _has_control_chars(value)
+            or value in (".", "..")
+            or "/" in value
+            or "\\" in value
+        )
+        candidate = Path(value) if not invalid else None
+        if invalid or candidate is None or candidate.is_absolute() or candidate.name != value or len(candidate.parts) != 1:
+            raise ValueError("must be a single path component without separators or surrounding whitespace")
+        return value
+
+    @field_validator("namespace")
+    @classmethod
+    def validate_namespace(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        error_msg = (
+            "must be 'none' or a valid Docker image namespace "
+            "(optional registry host[:port] and lowercase repository path segments)"
+        )
+        if (
+            not value
+            or any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in value)
+            or "\\" in value
+            or "://" in value
+            or any(ch in "?#@" for ch in value)
+        ):
+            raise ValueError(error_msg)
+        if value.lower() == "none":
+            return None
+        registry, repository_segments = _split_namespace_parts(value)
+        if registry is not None and not _is_valid_registry(registry):
+            raise ValueError(error_msg)
+        if not all(_is_valid_repository_segment(segment) for segment in repository_segments):
+            raise ValueError(error_msg)
+        return value
 
 
 class Settings(BaseModel):

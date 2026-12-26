@@ -25,6 +25,9 @@ ifeq ($(DELIVERY_INSTALL_PROFILE),user)
 DELIVERY_UNITDIR := $(call delivery-input,UNITDIR,$(DELIVERY_DATA_ROOT)/systemd/user)
 else
 DELIVERY_UNITDIR := $(call delivery-input,UNITDIR,$(DELIVERY_LIBDIR)/systemd/user)
+DELIVERY_TMPFILESDIR := $(call delivery-input,TMPFILESDIR,$(DELIVERY_PREFIX)/lib/tmpfiles.d)
+DELIVERY_TMPFILES_ARG = $(call delivery-quote,TMPFILESDIR=$(DELIVERY_TMPFILESDIR))
+DELIVERY_TMPFILES_INPUT = $(call delivery-quote,$(DELIVERY_ROOT)/packaging/systemd/anolisa-memory-tmpfiles.conf)
 endif
 DELIVERY_DOCDIR := $(call delivery-input,DOCDIR,$(DELIVERY_DATA_ROOT)/doc/agent-memory)
 DELIVERY_BINARY := $(call delivery-input,BINARY,$(DELIVERY_ROOT)/target/release/agent-memory)
@@ -52,6 +55,7 @@ endif
 DELIVERY_INSTALL_ARGS = $(call delivery-quote,INSTALL_PROFILE=$(DELIVERY_INSTALL_PROFILE)) $(call delivery-quote,PROFILE=$(DELIVERY_PROFILE)) \
 	$(call delivery-quote,PREFIX=$(DELIVERY_PREFIX)) $(call delivery-quote,AWPRJ=$(DELIVERY_AWPRJ)) \
 	$(call delivery-quote,DESTDIR=$(DESTDIR)) $(call delivery-quote,BINARY=$(DELIVERY_BINARY)) \
+	$(DELIVERY_TMPFILES_ARG) \
 	$(call delivery-quote,LIBDIR=$(DELIVERY_LIBDIR)) $(call delivery-quote,LIBEXECDIR=$(DELIVERY_LIBEXECDIR)) $(call delivery-quote,ADAPTERDIR=$(DELIVERY_ADAPTERDIR)) \
 	$(call delivery-quote,BINDIR=$(DELIVERY_BINDIR)) $(call delivery-quote,DATADIR=$(DELIVERY_DATADIR)) $(call delivery-quote,SHARE_DIR=$(DELIVERY_ADAPTERDIR)) \
 	$(call delivery-quote,CONFIGDIR=$(DELIVERY_CONFIGDIR)) $(call delivery-quote,MCPDIR=$(DELIVERY_MCPDIR)) $(call delivery-quote,UNITDIR=$(DELIVERY_UNITDIR)) $(call delivery-quote,DOCDIR=$(DELIVERY_DOCDIR))
@@ -73,7 +77,8 @@ delivery-check-layout:
 	@case $(call delivery-quote,$(DELIVERY_PROFILE)) in standalone|legacy-anolisa) ;; *) echo 'Unsupported PROFILE' >&2; exit 1;; esac
 	@case $(call delivery-quote,$(DELIVERY_AWPRJ)) in *[!A-Za-z0-9_.-]*|.|..) echo 'AWPRJ must be empty or one namespace segment' >&2; exit 1;; esac
 	@if [ $(call delivery-quote,$(DELIVERY_PROFILE)) = legacy-anolisa ] && [ $(call delivery-quote,$(DELIVERY_AWPRJ)) != anolisa ]; then echo 'legacy-anolisa requires AWPRJ=anolisa' >&2; exit 1; fi
-	@for path in $(call delivery-quote,$(DELIVERY_PREFIX)) $(call delivery-quote,$(DELIVERY_BINDIR)) $(call delivery-quote,$(DELIVERY_LIBDIR)) $(call delivery-quote,$(DELIVERY_LIBEXECDIR)) $(call delivery-quote,$(DELIVERY_DATADIR)) $(call delivery-quote,$(DELIVERY_ADAPTERDIR)) $(call delivery-quote,$(DELIVERY_UNITDIR)) $(call delivery-quote,$(DELIVERY_DOCDIR)) $(call delivery-quote,$(DELIVERY_CONFIGDIR)) $(call delivery-quote,$(DELIVERY_MCPDIR)); do \
+	@for path in $(call delivery-quote,$(DELIVERY_PREFIX)) $(call delivery-quote,$(DELIVERY_BINDIR)) $(call delivery-quote,$(DELIVERY_LIBDIR)) $(call delivery-quote,$(DELIVERY_LIBEXECDIR)) $(call delivery-quote,$(DELIVERY_DATADIR)) $(call delivery-quote,$(DELIVERY_ADAPTERDIR)) $(call delivery-quote,$(DELIVERY_UNITDIR)) $(call delivery-quote,$(DELIVERY_DOCDIR)) $(call delivery-quote,$(DELIVERY_CONFIGDIR)) $(call delivery-quote,$(DELIVERY_MCPDIR)) \
+		$(if $(filter system,$(DELIVERY_INSTALL_PROFILE)),$(call delivery-quote,$(DELIVERY_TMPFILESDIR))); do \
 		case "$$path" in /*) ;; *) echo "Layout path must be absolute: $$path" >&2; exit 1;; esac; \
 		case "$$path" in *[!A-Za-z0-9_./-]*) echo "Unsupported characters in system layout path: $$path" >&2; exit 1;; esac; \
 		case "/$$path/" in */../*|*/./*) echo "Layout path contains traversal: $$path" >&2; exit 1;; esac; \
@@ -83,6 +88,7 @@ layout: delivery-check-layout ## Print file installation layout
 	@printf '%s\n' $(call delivery-quote,PROFILE=$(DELIVERY_PROFILE)) $(call delivery-quote,INSTALL_PROFILE=$(DELIVERY_INSTALL_PROFILE)) $(call delivery-quote,AWPRJ=$(DELIVERY_AWPRJ)) $(call delivery-quote,PREFIX=$(DELIVERY_PREFIX)) $(call delivery-quote,BINDIR=$(DELIVERY_BINDIR)) \
 		$(call delivery-quote,LIBDIR=$(DELIVERY_LIBDIR)) $(call delivery-quote,LIBEXECDIR=$(DELIVERY_LIBEXECDIR)) $(call delivery-quote,DATADIR=$(DELIVERY_DATADIR)) \
 		$(call delivery-quote,ADAPTERDIR=$(DELIVERY_ADAPTERDIR)) $(call delivery-quote,UNITDIR=$(DELIVERY_UNITDIR)) $(call delivery-quote,CONFIGDIR=$(DELIVERY_CONFIGDIR)) $(call delivery-quote,MCPDIR=$(DELIVERY_MCPDIR)) \
+		$(DELIVERY_TMPFILES_ARG) \
 		'PRODUCTS=core plugins; no bundled skills product' \
 		'ACTIVATION=not-performed; existing config/data/unit naming policy retained'
 
@@ -91,6 +97,9 @@ DELIVERY_CORE_WRITE_TARGETS = $(call delivery-quote,file:$(DELIVERY_BINDIR)/agen
 	$(call delivery-quote,file:$(DELIVERY_CONFIGDIR)/default.toml) \
 	$(call delivery-quote,file:$(DELIVERY_MCPDIR)/agent-memory.json) \
 	$(call delivery-quote,file:$(DELIVERY_DOCDIR)/LICENSE)
+ifeq ($(DELIVERY_INSTALL_PROFILE),system)
+DELIVERY_CORE_WRITE_TARGETS += $(call delivery-quote,file:$(DELIVERY_TMPFILESDIR)/anolisa-memory.conf)
+endif
 DELIVERY_PLUGINS_WRITE_TARGETS = $(call delivery-quote,tree:$(DELIVERY_ADAPTERDIR))
 DELIVERY_PLUGINS_FILES := manifest.json openclaw/package.json openclaw/openclaw.plugin.json \
 	openclaw/dist/index.js openclaw/scripts/detect.sh openclaw/scripts/install.sh \
@@ -113,7 +122,8 @@ delivery-check-plugins-install: delivery-check-layout
 delivery-check-inputs: delivery-check-core-inputs delivery-check-plugins-inputs
 
 delivery-check-core-inputs:
-	@for input in $(call delivery-quote,$(DELIVERY_BINARY)) $(call delivery-quote,$(DELIVERY_ROOT)/LICENSE) $(call delivery-quote,$(DELIVERY_ROOT)/config/default.toml) $(call delivery-quote,$(DELIVERY_ROOT)/config/mcp-server.json) $(call delivery-quote,$(DELIVERY_ROOT)/packaging/render-install.py) $(call delivery-quote,$(DELIVERY_ROOT)/packaging/systemd/anolisa-memory@.service.in); do \
+	@for input in $(call delivery-quote,$(DELIVERY_BINARY)) $(call delivery-quote,$(DELIVERY_ROOT)/LICENSE) $(call delivery-quote,$(DELIVERY_ROOT)/config/default.toml) $(call delivery-quote,$(DELIVERY_ROOT)/config/mcp-server.json) $(call delivery-quote,$(DELIVERY_ROOT)/packaging/render-install.py) $(call delivery-quote,$(DELIVERY_ROOT)/packaging/systemd/anolisa-memory@.service.in) \
+		$(DELIVERY_TMPFILES_INPUT); do \
 		test -f "$$input" || { \
 			hint=; [ "$$input" != $(call delivery-quote,$(DELIVERY_BINARY)) ] || hint='; run make build first'; \
 			echo "Missing installation input: $$input$$hint" >&2; exit 1; \
@@ -138,4 +148,5 @@ install: delivery-check-install delivery-check-inputs ## Install all prebuilt gr
 
 test-packaging: ## Check file installation and RPM/raw packaging with fixtures
 	python3 "$(DELIVERY_ROOT)/tests/test_packaging_layout.py"
+	python3 "$(DELIVERY_ROOT)/tests/test_check_install.py"
 	python3 -m unittest discover -s "$(DELIVERY_ROOT)/tests" -p test_raw_packaging.py

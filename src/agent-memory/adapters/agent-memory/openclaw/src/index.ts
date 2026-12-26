@@ -383,6 +383,7 @@ export default definePluginEntry({
             return {
               content: [{ type: "text", text: `Search error: ${msg}` }],
               details: {
+                status: "error",
                 error: msg,
                 debug: {
                   backend: "agent-memory",
@@ -418,7 +419,7 @@ export default definePluginEntry({
             const msg = err instanceof Error ? err.message : String(err);
             return {
               content: [{ type: "text", text: `Read error: ${msg}` }],
-              details: { error: msg },
+              details: { status: "error", error: msg },
             };
           }
         },
@@ -453,7 +454,7 @@ export default definePluginEntry({
             const msg = err instanceof Error ? err.message : String(err);
             return {
               content: [{ type: "text", text: `Observe error: ${msg}` }],
-              details: { error: msg },
+              details: { status: "error", error: msg },
             };
           }
         },
@@ -484,7 +485,7 @@ export default definePluginEntry({
             const msg = err instanceof Error ? err.message : String(err);
             return {
               content: [{ type: "text", text: `Context error: ${msg}` }],
-              details: { error: msg },
+              details: { status: "error", error: msg },
             };
           }
         },

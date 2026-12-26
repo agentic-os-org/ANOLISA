@@ -33,7 +33,7 @@ run `MONITOR`.
 
 | Command | Purpose |
 |---------|---------|
-| `redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len` | Whether the slowlog is on and its capacity (0 = off) |
+| `redis-cli --raw CONFIG GET slowlog-log-slower-than slowlog-max-len` | Threshold in microseconds (negative = off, 0 = log every eligible command) and capacity in entries |
 | `redis-cli --raw SLOWLOG GET 10` | Last 10 slow commands with full argument vectors |
 | `redis-cli --raw SLOWLOG LEN` | Entry count (`SLOWLOG RESET` clears evidence - it is a write, confirm first, see checklist) |
 | `CONFIG RESETSTAT` (not runnable as listed - write, see checklist) | Zeroes the `INFO stats`/`commandstats` counters - gated the same way as `SLOWLOG RESET`: capture current values first, then only on explicit confirmation |
@@ -65,7 +65,7 @@ run `MONITOR`.
 | `redis-cli --raw INFO persistence \| grep -E 'aof_current_size\|aof_base_size\|aof_delayed_fsync'` | AOF growth vs last-rewrite baseline, and fsync stalls |
 | `redis-cli --raw INFO stats \| grep -E 'latest_fork_usec\|total_forks'` | Fork cost and frequency |
 | `redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsync` | Persistence file locations from the server, not a guessed path |
-| `dir="$(redis-cli --raw CONFIG GET dir \| tail -1)"; case "$dir" in /*) df -h "$dir" ;; *) echo "CONFIG unavailable" ;; esac` | Free space on the persistence filesystem - validate before shell substitution (auth/permission errors leave stdout empty or an error string) |
+| `dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py)" && df -h "$dir"` | Free space on the persistence filesystem; the helper prints an absolute dir for a local connection and exits non-zero with a specific diagnostic for a relative dir (2), auth failure (3), CONFIG denied/unknown (4), CLI/connection failure (5), or a remote host (6 - run `df -h` there) |
 | `redis-cli --raw CONFIG GET logfile` | Server log location for error follow-up |
 | `redis-cli --raw LASTSAVE` | Epoch of the last successful RDB save |
 

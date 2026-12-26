@@ -2,6 +2,7 @@
 """Exercise editable updates against a local Git remote without installing packages."""
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +41,9 @@ class HermesDependencyRefreshTest(unittest.TestCase):
         # Both the shallow import and pip check still pass against old metadata.
         bin_dir = self.checkout / "venv/bin"
         bin_dir.mkdir(parents=True)
+        (self.checkout / "venv/pyvenv.cfg").write_text(
+            "home = /usr/bin\n", encoding="utf-8"
+        )
         (bin_dir / "hermes").touch(mode=0o755)
         python = bin_dir / "python"
         python.write_text(
@@ -47,7 +51,9 @@ class HermesDependencyRefreshTest(unittest.TestCase):
             'case "$*" in\n'
             '  "-c import hermes_cli"|"-m pip check") exit 0 ;;\n'
             '  "-m pip install -e "*) echo "$4 $5 $6 $7" >> "$CALLS" ;;\n'
-            '  "-m pip install --upgrade "*) exit 0 ;;\n'
+            '  "-m pip install --upgrade "*)\n'
+            '    [ -n "${UPGRADE_CALLS:-}" ] && echo "$*" >> "$UPGRADE_CALLS"\n'
+            '    exit "${UPGRADE_FAIL:-0}" ;;\n'
             "  *) exit 10 ;;\n"
             "esac\n"
             'exit "$FAIL"\n'
@@ -100,7 +106,28 @@ install_deps
         else:
             self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
         self.assertTrue((self.checkout / "venv/bin/hermes").exists())
+        self.last_result = result
         return self.calls.read_text().splitlines()
+
+    def fail_marker_mkdir(self) -> None:
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        mkdir = shutil.which("mkdir")
+        self.assertIsNotNone(mkdir)
+        stub = fake_bin / "mkdir"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            '  case "$arg" in\n'
+            "    venv/.hermes-deps-pending|*/venv/.hermes-deps-pending)\n"
+            "      echo 'simulated marker mkdir failure' >&2; exit 1 ;;\n"
+            "  esac\n"
+            "done\n"
+            f'exec {shlex.quote(mkdir)} "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        self.env["PATH"] = str(fake_bin) + os.pathsep + self.env["PATH"]
 
     def test_refresh_only_after_package_metadata_changes(self) -> None:
         self.publish("README.md", "docs\n")
@@ -108,6 +135,18 @@ install_deps
         self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
         self.assertEqual(self.rerun(), ["."])
         self.assertEqual(self.rerun(), [])
+
+    def test_manifest_change_leaves_unrecognized_venv_untouched(self) -> None:
+        occupied = self.checkout / "venv"
+        (occupied / "bin/python").unlink()
+        (occupied / "pyvenv.cfg").unlink()
+        notes = occupied / "notes"
+        notes.write_text("keep me")
+        self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
+
+        self.assertEqual(self.rerun(interrupted=True), [])
+        self.assertEqual(notes.read_text(), "keep me")
+        self.assertFalse((occupied / ".hermes-deps-pending").exists())
 
     def test_retry_failed_refresh_after_the_pull_already_succeeded(self) -> None:
         local = self.checkout / "local.txt"
@@ -146,7 +185,103 @@ install_deps
         self.assertEqual(self.rerun(branch="trial"), ["."])
         self.assertEqual(self.rerun(branch="trial"), [])
 
+    def test_update_rejects_symlinked_venv_without_executing_python(self) -> None:
+        for kind in ("venv", "pyvenv.cfg"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                executed = self.root / "untrusted-python-executed"
+                target = self.checkout / "venv"
+                external = self.root / "external-venv"
+                bin_dir = external / "bin"
+                bin_dir.mkdir(parents=True)
+                (external / "pyvenv.cfg").write_text(
+                    "home = /usr/bin\n", encoding="utf-8"
+                )
+                python = bin_dir / "python"
+                python.write_text(
+                    f"#!/bin/sh\necho called >> '{executed}'\nexit 0\n",
+                    encoding="utf-8",
+                )
+                python.chmod(0o755)
+                (bin_dir / "hermes").touch(mode=0o755)
+                if kind == "venv":
+                    shutil.rmtree(target)
+                    target.symlink_to(external, target_is_directory=True)
+                else:
+                    (target / "pyvenv.cfg").unlink()
+                    (target / "pyvenv.cfg").symlink_to(external / "pyvenv.cfg")
+                    (target / "bin/python").unlink()
+                    (target / "bin/python").symlink_to(python)
+                self.publish(
+                    "pyproject.toml", '[project]\ndependencies = ["example"]\n'
+                )
+
+                self.rerun(interrupted=True)
+
+                self.assertFalse(executed.exists(), "untrusted interpreter was executed")
+                self.assertFalse((target / ".hermes-deps-pending").exists())
+
+    def test_marker_mkdir_failure_still_restores_autostash(self) -> None:
+        self.fail_marker_mkdir()
+        local = self.checkout / "local.txt"
+        local.write_text("user changes\n", encoding="utf-8")
+        self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
+
+        self.assertEqual(self.rerun(), ["."])
+
+        self.assertEqual(local.read_text(encoding="utf-8"), "user changes\n")
+        self.assertFalse((self.checkout / "venv/.hermes-deps-pending").exists())
+        output = self.last_result.stdout + self.last_result.stderr
+        self.assertIn("Could not create dependency refresh marker", output)
+        self.assertIn("simulated marker mkdir failure", output)
+
+    def test_marker_mkdir_failure_keeps_failed_update_stash_hint(self) -> None:
+        self.fail_marker_mkdir()
+        self.publish("pyproject.toml", '[project]\ndependencies = ["incoming"]\n')
+        self.git("-C", str(self.checkout), "fetch", "-q", "origin")
+        self.git("-C", str(self.checkout), "branch", "trial", "origin/main")
+        local = self.checkout / "local.txt"
+        local.write_text("user changes\n", encoding="utf-8")
+
+        self.rerun(branch="trial", interrupted=True)
+
+        output = self.last_result.stdout + self.last_result.stderr
+        self.assertIn("Could not create dependency refresh marker", output)
+        self.assertIn("Update failed; your local changes are preserved in git stash.", output)
+        self.assertIn("Restore manually with git stash apply --index ", output)
+        self.assertFalse(local.exists())
+        self.assertFalse((self.checkout / "venv/.hermes-deps-pending").exists())
+
     def test_termux_uses_its_constraints(self) -> None:
         self.publish("constraints-termux.txt", "example==1\n")
         self.assertEqual(self.rerun(distro="termux"), ["-e .[termux] -c constraints-termux.txt"])
         self.assertEqual(self.rerun(distro="termux"), [])
+
+    def test_pip_upgrade_failure_keeps_mirror_fallback_and_pending_marker(self) -> None:
+        upgrade_log = self.root / "upgrade-calls"
+        self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
+        self.env.update(UPGRADE_CALLS=str(upgrade_log), UPGRADE_FAIL="1")
+        script = SCRIPT.read_text(encoding="utf-8").rstrip().removesuffix("main")
+        harness = script + "uv() { return 1; }\nUV_CMD=uv\nclone_repo\nsetup_venv\ninstall_deps\n"
+        mirror, pending = "https://mirrors.aliyun.com/pypi/simple/", self.checkout / "venv/.hermes-deps-pending"
+        for pip_fail in ("1", "0"):
+            self.calls.write_text("")
+            upgrade_log.write_text("")
+            result = subprocess.run(
+                ["bash", "-s", "--", "--dir", str(self.checkout), "--branch", "main"],
+                input=harness, env=dict(self.env, FAIL=pip_fail, DISTRO="test"),
+                cwd=self.root, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, int(pip_fail), result.stdout + result.stderr)
+            self.assertIn(f"-i {mirror}", upgrade_log.read_text())
+            self.assertIn("Could not upgrade pip/setuptools/wheel", result.stdout + result.stderr)
+            self.assertEqual(pending.exists(), pip_fail == "1")
+            expected = [f"-e . -i {mirror}"] * (2 if pip_fail == "1" else 1)
+            self.assertEqual(self.calls.read_text().splitlines(), expected)
+
+    def test_termux_pip_upgrade_failure_still_installs_with_constraints(self) -> None:
+        upgrade_log = self.root / "upgrade-termux-calls"
+        self.publish("constraints-termux.txt", "example==1\n")
+        self.env.update(UPGRADE_CALLS=str(upgrade_log), UPGRADE_FAIL="1")
+        self.assertEqual(self.rerun(distro="termux"), ["-e .[termux] -c constraints-termux.txt"])
+        self.assertNotIn("mirrors.aliyun.com", upgrade_log.read_text())

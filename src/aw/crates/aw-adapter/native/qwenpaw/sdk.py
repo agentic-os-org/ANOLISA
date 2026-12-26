@@ -10,7 +10,7 @@ from agentscope.tool import ToolResponse
 from aw_sdk import AwError, Instance, Task
 from aw_sdk.admission import report_attachment_fault
 from .plugin import (
-    active_step, adopt_reply, enforces_tool, observe_session_start, tool_event,
+    active_step, adopt_reply, enforces_tool, holds_output, observe_session_start, tool_event,
     unavailable_tool, validate_hooks,
 )
 from .aw_skill import skill_context, metadata as skill_metadata, verify as verify_skill
@@ -124,7 +124,7 @@ class QwenPawMiddleware(MiddlewareBase):
             return
         # This middleware runs inside native publication. Only the resident
         # plugin can protect streams, stored snapshots and background delivery.
-        if any(h.get("assurance") != "best_effort" and (h.get("replace_result") or h.get("on_error") == "withhold_result")
+        if any(holds_output(h, streaming=False)
                for h in task.routes["hooks"] if enforces_tool(h, call.name)):
             yield unavailable_tool(call.id)
             return
@@ -236,7 +236,7 @@ class QwenPawPlugin:
 
     def ready(self, routes: dict) -> bool:
         validate_hooks(routes)
-        if any(h.get("assurance") != "best_effort" and (h.get("replace_result") or h.get("on_error") == "withhold_result")
+        if any(holds_output(h, streaming=False)
                for h in routes["hooks"] if active_step(h)):
             raise AwError("qwenpaw_result_protection_requires_resident")
         return self.registered

@@ -1,0 +1,209 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Input file failures use the trace analyzer's actionable error contract."""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from swe_runner.trace_extraction.analysis import analyze_trace_files
+from swe_runner.trace_extraction.helpers import ExtractionError
+
+
+@pytest.mark.parametrize("content", ["[]", "null", "42", '"text"', "false"])
+def test_nonobject_trace_reports_filename(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "trace.json"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ExtractionError, match="object") as error:
+        analyze_trace_files(tmp_path, trace_files=[path])
+
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize("content", [b"\xff", b"{not json"])
+def test_decoding_and_syntax_errors_report_filename(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / "trace.json"
+    path.write_bytes(content)
+
+    with pytest.raises(ExtractionError) as error:
+        analyze_trace_files(tmp_path, trace_files=[path])
+
+    assert str(path) in str(error.value)
+    assert error.value.__cause__ is not None
+
+
+@pytest.mark.parametrize(
+    ("content", "key"),
+    [
+        (
+            '{"session_id":"fixture","total_input_tokens":14,"total_input_tokens":140,"total_output_tokens":2}',
+            "total_input_tokens",
+        ),
+        (r'{"tool_calls":{"read":1,"r\u0065ad":2}}', "read"),
+    ],
+)
+@pytest.mark.parametrize("selected", [False, True])
+def test_duplicate_trace_field_reports_path_and_key(tmp_path: Path, content: str, key: str, selected: bool) -> None:
+    path = tmp_path / "case" / "trace-original.json"
+    path.parent.mkdir()
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ExtractionError, match="duplicate") as error:
+        analyze_trace_files(tmp_path, trace_files=[path] if selected else None)
+
+    assert str(path) in str(error.value)
+    assert repr(key) in str(error.value)
+
+
+def test_same_field_in_distinct_objects_is_valid(tmp_path: Path) -> None:
+    path = tmp_path / "trace.json"
+    path.write_text('{"steps":[{"tokens":1},{"tokens":2}],"total_input_tokens":14}', encoding="utf-8")
+
+    details, _ = analyze_trace_files(tmp_path, trace_files=[path])
+
+    assert details[0]["total_input_tokens"] == 14
+
+
+def test_missing_selected_trace_reports_filename(tmp_path: Path) -> None:
+    path = tmp_path / "missing.json"
+    with pytest.raises(ExtractionError) as error:
+        analyze_trace_files(tmp_path, trace_files=[path])
+    assert str(path) in str(error.value)
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+
+
+def test_unreadable_trace_preserves_cause(tmp_path: Path) -> None:
+    path = tmp_path / "trace.json"
+    with patch.object(Path, "read_text", side_effect=PermissionError("read denied")):
+        with pytest.raises(ExtractionError) as error:
+            analyze_trace_files(tmp_path, trace_files=[path])
+    assert str(path) in str(error.value)
+    assert isinstance(error.value.__cause__, PermissionError)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_resolve_failure_reports_trace_filename(tmp_path: Path, selected: bool) -> None:
+    path = tmp_path / "case" / "trace.json"
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+    kwargs = {"trace_files": [path]} if selected else {}
+
+    with patch.object(Path, "resolve", side_effect=PermissionError("resolve denied")):
+        with pytest.raises(ExtractionError) as error:
+            analyze_trace_files(tmp_path, **kwargs)
+
+    assert str(path) in str(error.value)
+    assert isinstance(error.value.__cause__, PermissionError)
+
+
+def test_trace_root_must_be_a_directory(tmp_path: Path) -> None:
+    path = tmp_path / "root.json"
+    path.write_text("{}", encoding="utf-8")
+    with pytest.raises(ExtractionError, match="directory") as error:
+        analyze_trace_files(path)
+    assert str(path) in str(error.value)
+
+
+def test_valid_trace_results_are_preserved(tmp_path: Path) -> None:
+    path = tmp_path / "case" / "trace.json"
+    path.parent.mkdir()
+    path.write_text(
+        json.dumps({"session_id": "session", "models": ["model"], "total_input_tokens": 10, "total_output_tokens": 2, "total_steps": 1}),
+        encoding="utf-8",
+    )
+
+    details, summaries = analyze_trace_files(tmp_path)
+
+    assert details == [{"instance_id": "case", "task_id": "session", "model": "model", "total_input_tokens": 10, "total_output_tokens": 2, "total_steps": 1}]
+    assert summaries[0]["execution_count"] == 1
+    assert summaries[0]["avg_total_tokens"] == "12.00"
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_hardlinked_trace_counts_once_per_case(tmp_path: Path, selected: bool) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    first = case / "trace-1.json"
+    first.write_text('{"total_input_tokens":100,"total_output_tokens":0}', encoding="utf-8")
+    second = case / "trace-2.json"
+    second.write_text('{"total_input_tokens":300,"total_output_tokens":0}', encoding="utf-8")
+    alias = case / "trace-latest.json"
+    other = tmp_path / "other" / first.name
+    other.parent.mkdir()
+    try:
+        alias.hardlink_to(first)
+        other.hardlink_to(first)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+    copy = other.with_name(second.name)
+    copy.write_bytes(first.read_bytes())
+
+    files = [other, copy, alias, second, first] if selected else None
+    details, summaries = analyze_trace_files(tmp_path, trace_files=files)
+
+    assert [row["total_input_tokens"] for row in details] == [100, 300, 100, 100]
+    assert [row["execution_count"] for row in summaries] == [2, 2]
+    assert [row["avg_input_tokens"] for row in summaries] == ["200.00", "100.00"]
+
+
+def test_directory_scan_deduplicates_symlink_aliases_per_case(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    first = case / "trace-1.json"
+    second = case / "trace-2.json"
+    first.write_text(
+        json.dumps({"session_id": "s1", "total_input_tokens": 100, "total_output_tokens": 0}),
+        encoding="utf-8",
+    )
+    second.write_text(
+        json.dumps({"session_id": "s2", "total_input_tokens": 300, "total_output_tokens": 0}),
+        encoding="utf-8",
+    )
+    alias = case / "trace-recent.json"
+    try:
+        alias.symlink_to(first)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
+
+    details, summaries = analyze_trace_files(tmp_path)
+
+    assert [row["total_input_tokens"] for row in details] == [100, 300]
+    assert summaries[0]["execution_count"] == 2
+    assert summaries[0]["avg_input_tokens"] == "200.00"
+
+    selected, selected_summaries = analyze_trace_files(tmp_path, trace_files=[first, second, alias])
+    assert [row["total_input_tokens"] for row in selected] == [100, 300]
+    assert selected_summaries[0]["execution_count"] == 2
+
+
+def test_cli_reports_nonobject_trace_as_normal_error(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from swe_runner.cli import app
+
+    trace_root = tmp_path / "traces"
+    path = trace_root / "case" / "trace.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("[]", encoding="utf-8")
+
+    result = CliRunner().invoke(app, ["analyze-traces", "--trace-root", str(trace_root), "--output", str(tmp_path / "output")])
+
+    assert result.exit_code == 1
+    assert str(path) in result.output.replace("\n", "")
+    assert "JSON object" in result.output
+    assert "AttributeError" not in result.output

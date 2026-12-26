@@ -6,11 +6,26 @@ mod dotenv;
 use super::super::support::{Fixture, Process, Service};
 use super::{app_command, install_entrypoint, success, wait, QWENPAW_PROCESSES};
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-fn check_profile(profile_name: &str, peer_profile: Option<&str>, shared: bool) {
-    let _apps = QWENPAW_PROCESSES.lock().unwrap();
-    let fixture = Fixture::new();
+fn app_source() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/attach_app.py")
+}
+
+fn port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn start_app(fixture: &Fixture, profile_name: &str) -> (Service, Process, u32, PathBuf) {
     let home = fixture.root.join("home");
     let profile = home.join(profile_name);
     fs::create_dir(&profile).unwrap();
@@ -20,21 +35,12 @@ fn check_profile(profile_name: &str, peer_profile: Option<&str>, shared: bool) {
     if profile_name == ".copaw" {
         fs::create_dir(home.join(".qwenpaw")).unwrap();
     }
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/attach_app.py");
-    fs::copy(&source, fixture.root.join("fake qwenpaw")).unwrap();
+    fs::copy(app_source(), fixture.root.join("fake qwenpaw")).unwrap();
     fs::set_permissions(
         fixture.root.join("fake qwenpaw"),
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let port = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
     let selected_port = port();
     let mut document = fixture.document();
     document["spec"]["agents"]["qoder"] = json!({
@@ -42,8 +48,8 @@ fn check_profile(profile_name: &str, peer_profile: Option<&str>, shared: bool) {
         "argv": [fixture.root.join("fake qwenpaw"), "app", "--host", "127.0.0.1",
                  "--port", selected_port.to_string()]
     });
-    let service = Service::start(&fixture, &document);
-    let mut command = app_command(&fixture);
+    let service = Service::start(fixture, &document);
+    let mut command = app_command(fixture);
     command
         .args(["app", "--host", "127.0.0.1", "--port"])
         .arg(selected_port.to_string())
@@ -52,21 +58,14 @@ fn check_profile(profile_name: &str, peer_profile: Option<&str>, shared: bool) {
         .env("QWENPAW_WORKING_DIR", &profile)
         .env("FAKE_ROOT", &fixture.root)
         .env_remove("AW_NATIVE_CONFIG");
-    let _native = Process::spawn(&fixture, command);
+    let native = Process::spawn(fixture, command);
     let pid = wait(&fixture.root.join("native-pid.json"))
         .as_u64()
         .unwrap() as u32;
-    let identity = aw_service::ProcessIdentity::read(pid).unwrap();
+    (service, native, pid, profile)
+}
 
-    let peer_root = fixture.root.join("peer");
-    fs::create_dir(&peer_root).unwrap();
-    fs::copy(source, peer_root.join("qwenpaw.py")).unwrap();
-    let peer_home = if shared {
-        home.clone()
-    } else {
-        peer_root.join("home")
-    };
-    fs::create_dir_all(&peer_home).unwrap();
+fn peer_command(fixture: &Fixture, peer_root: &Path, peer_home: &Path) -> Command {
     let mut command = std::process::Command::new(&fixture.python);
     command
         .args([
@@ -79,11 +78,31 @@ fn check_profile(profile_name: &str, peer_profile: Option<&str>, shared: bool) {
             "--port",
         ])
         .arg(port().to_string())
-        .current_dir(&peer_root)
-        .env("HOME", &peer_home)
-        .env("FAKE_ROOT", &peer_root)
+        .current_dir(peer_root)
+        .env("HOME", peer_home)
+        .env("FAKE_ROOT", peer_root)
+        .env_remove("AW_NATIVE_CONFIG");
+    command
+}
+
+fn check_profile(profile_name: &str, peer_profile: Option<&str>, shared: bool) {
+    let _apps = QWENPAW_PROCESSES.lock().unwrap();
+    let fixture = Fixture::new();
+    let (service, _native, pid, profile) = start_app(&fixture, profile_name);
+    let identity = aw_service::ProcessIdentity::read(pid).unwrap();
+    let home = fixture.root.join("home");
+    let peer_root = fixture.root.join("peer");
+    fs::create_dir(&peer_root).unwrap();
+    fs::copy(app_source(), peer_root.join("qwenpaw.py")).unwrap();
+    let peer_home = if shared {
+        home.clone()
+    } else {
+        peer_root.join("home")
+    };
+    fs::create_dir_all(&peer_home).unwrap();
+    let mut command = peer_command(&fixture, &peer_root, &peer_home);
+    command
         .env("QWENPAW_RUNTIME_ID", "aw-profile-regression")
-        .env_remove("AW_NATIVE_CONFIG")
         .env_remove("QWENPAW_WORKING_DIR");
     if let Some(value) = peer_profile {
         command.env("QWENPAW_WORKING_DIR", value);

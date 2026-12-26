@@ -19,7 +19,14 @@ pub(crate) fn dispatch(
     if value.get("caller")?.as_str()? != "agentsight" {
         return None;
     }
-    let legacy = match handle(dispatcher, request) {
+    Some(write_response(response, handle(dispatcher, request)))
+}
+
+pub(crate) fn write_response(
+    response: &mut dyn Write,
+    result: DaemonResponse,
+) -> Result<ResponseDisposition, DispatchError> {
+    let legacy = match result {
         DaemonResponse::Success(result) => json!({
             "request_id":result.request_id, "ok":true, "data":result.result,
             "stdout":"", "stderr":"", "exit_code":0
@@ -37,11 +44,9 @@ pub(crate) fn dispatch(
                 "error":{"code":code,"message":result.error.message()}})
         }
     };
-    Some(
-        serde_json::to_writer(response, &legacy)
-            .map(|()| ResponseDisposition::Send)
-            .map_err(|_| DispatchError),
-    )
+    serde_json::to_writer(response, &legacy)
+        .map(|()| ResponseDisposition::Send)
+        .map_err(|_| DispatchError)
 }
 
 fn handle(dispatcher: &DaemonDispatcher, request: &DispatchRequest) -> DaemonResponse {
@@ -68,6 +73,20 @@ fn handle(dispatcher: &DaemonDispatcher, request: &DispatchRequest) -> DaemonRes
     }
     if request.control.is_cancelled() || Instant::now() >= request.control.deadline() {
         return DaemonResponse::error(id, error_code::DEADLINE_EXCEEDED, "query deadline expired");
+    }
+    // V1 requires nonempty query IDs even though V2 can look up empty ingestion keys.
+    if method::OBS_QUERY_METHODS.contains(&decoded.method.as_str())
+        && ["session_id", "run_id"].iter().any(|key| {
+            decoded.params[*key]
+                .as_str()
+                .is_some_and(|id| id.trim().is_empty())
+        })
+    {
+        return DaemonResponse::error(
+            id,
+            error_code::INVALID_ARGUMENT,
+            &asc_daemon_core::query::QueryError::InvalidArgument.to_string(),
+        );
     }
     let method = decoded.method.clone();
     let result = dispatcher.handle_with_control_and_peer_pidfd(

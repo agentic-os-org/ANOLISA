@@ -100,3 +100,21 @@ def test_merge_keeps_cross_model_data_and_existing_last_value_precedence() -> No
         "openclaw_profile": "profile",
         "custom": "after",
     }
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_extra_updates_survive_round_trip_without_mutating_source(model: ArtifactType, known: str) -> None:
+    original = model.from_metadata({known: "before", "plugin": "old", "preserved": "yes"})
+    updated = original.with_updates(**{known: "after", "plugin": "new", "added": "", "preserved": None})
+    expected = {known: "after", "plugin": "new", "added": "", "preserved": "yes"}
+    assert updated.to_metadata() == expected
+    assert model.from_metadata(updated.to_metadata()).to_metadata() == expected
+    assert original.to_metadata() == {known: "before", "plugin": "old", "preserved": "yes"}
+
+
+@pytest.mark.parametrize(("model", "known"), MODEL_CASES)
+def test_literal_extra_metadata_update_keeps_the_mapping(model: ArtifactType, known: str) -> None:
+    original = model.from_metadata({known: "value"})
+    updated = original.with_updates(extra_metadata="literal")
+    assert updated.to_metadata() == {known: "value", "extra_metadata": "literal"}
+    assert original.extra_metadata == {}

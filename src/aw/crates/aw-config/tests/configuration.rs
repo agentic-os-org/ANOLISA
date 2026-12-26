@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 static VALIDATOR: LazyLock<Validator> = LazyLock::new(|| Validator::new().unwrap());
+const MINIMAL: &[u8] = include_bytes!("../examples/aw.minimal.yaml");
 const EXAMPLE: &str = include_str!("../examples/aw.yaml");
 
 fn example() -> Value {
@@ -12,6 +13,20 @@ fn example() -> Value {
 
 fn parse(value: &Value) -> Result<aw_config::Configuration, Error> {
     VALIDATOR.parse(&serde_json::to_vec(value).unwrap())
+}
+
+fn assert_round_trip(value: &Value) {
+    assert_eq!(parse(value).unwrap().as_value(), value);
+    let yaml = serde_yaml_ng::to_string(value).unwrap();
+    assert_eq!(VALIDATOR.parse(yaml.as_bytes()).unwrap().as_value(), value);
+}
+
+fn reject_changes(value: &Value, base: &str, changes: &[(&str, Value)]) {
+    for (pointer, replacement) in changes {
+        let mut invalid = value.clone();
+        *invalid.pointer_mut(&format!("{base}{pointer}")).unwrap() = replacement.clone();
+        assert!(parse(&invalid).is_err(), "{pointer}");
+    }
 }
 
 #[test]
@@ -29,18 +44,10 @@ fn agent_shutdown_grace_accepts_bounded_integer_values_without_inserting_default
 
 #[test]
 fn agent_shutdown_grace_rejects_invalid_bounds_and_types() {
-    for grace in [
-        json!(0),
-        json!(-1),
-        json!(0.5),
-        json!(2000.5),
-        json!(120001),
-        json!("2000"),
-        json!(true),
-        json!(null),
-    ] {
+    let invalid = json!([0, -1, 0.5, 2000.5, 120001, "2000", true, null]);
+    for grace in invalid.as_array().unwrap() {
         let mut value = example();
-        value["spec"]["agents"]["qoder"]["shutdown_grace_ms"] = grace;
+        value["spec"]["agents"]["qoder"]["shutdown_grace_ms"] = grace.clone();
         assert!(matches!(
             parse(&value),
             Err(Error::Shape { path, .. })
@@ -51,9 +58,7 @@ fn agent_shutdown_grace_rejects_invalid_bounds_and_types() {
 
 #[test]
 fn starter_example_needs_no_policy_program_and_requests_only_tool_events() {
-    let configuration = VALIDATOR
-        .parse(include_bytes!("../examples/aw.minimal.yaml"))
-        .unwrap();
+    let configuration = VALIDATOR.parse(MINIMAL).unwrap();
     let spec = &configuration.as_value()["spec"];
     assert_eq!(spec["providers"], json!({}));
     let events = spec["events"].as_object().unwrap();
@@ -107,18 +112,16 @@ fn optional_view_registration_is_separate_from_event_configuration_and_effects()
         "protocol":"aw-provider-view/v1alpha1","implementation":"security",
         "transport":{"type":"stdio","location":"agent","argv":["/view-only", "--literal"]}});
     assert_eq!(parse(&value).unwrap().as_value()["spec"]["events"], before);
-    for (pointer, replacement) in [
-        ("/protocol", json!("aw-provider/v1alpha2")),
-        ("/transport/argv/0", json!("relative-view")),
-        ("/transport/location", json!("daemon")),
-        ("/implementation", json!("not/a/name")),
-    ] {
-        let mut bad = value.clone();
-        *bad["spec"]["providers"]["security"]["view"]
-            .pointer_mut(pointer)
-            .unwrap() = replacement;
-        assert!(parse(&bad).is_err(), "{pointer}");
-    }
+    reject_changes(
+        &value,
+        "/spec/providers/security/view",
+        &[
+            ("/protocol", json!("aw-provider/v1alpha2")),
+            ("/transport/argv/0", json!("relative-view")),
+            ("/transport/location", json!("daemon")),
+            ("/implementation", json!("not/a/name")),
+        ],
+    );
     value["spec"]["providers"]["security"]["view"]["command"] = json!("not allowed");
     assert!(parse(&value).is_err());
 }
@@ -129,9 +132,7 @@ fn opaque_provider_config_preserves_json_values_without_wire_canonical_restricti
     value["spec"]["providers"]["business"]["config"] = json!({
         "threshold": 0.75, "标签": "平台", "options": [true, null, {"unicode": "🦀"}]
     });
-    assert_eq!(parse(&value).unwrap().as_value(), &value);
-    let yaml = serde_yaml_ng::to_string(&value).unwrap();
-    assert_eq!(VALIDATOR.parse(yaml.as_bytes()).unwrap().as_value(), &value);
+    assert_round_trip(&value);
 }
 
 #[test]
@@ -419,25 +420,22 @@ fn native_hook_steps_are_explicit_and_cannot_claim_provider_effects() {
         {"id": "raw", "provider": "raw", "native": {}, "on_error": "block"}
     ]);
     parse(&value).unwrap();
-    for (pointer, replacement) in [
-        ("/spec/providers/raw/config", json!({"ignored": true})),
-        (
-            "/spec/providers/raw/protocol",
-            json!("aw-provider/v1alpha2"),
-        ),
-        (
-            "/spec/events/tool.before/steps/0/native",
-            json!({"ignored": true}),
-        ),
-        (
-            "/spec/events/tool.before/steps/0/on_error",
-            json!("withhold_result"),
-        ),
-    ] {
-        let mut invalid = value.clone();
-        *invalid.pointer_mut(pointer).unwrap() = replacement;
-        assert!(parse(&invalid).is_err(), "{pointer}");
-    }
+    reject_changes(
+        &value,
+        "/spec/providers/raw",
+        &[
+            ("/config", json!({"ignored": true})),
+            ("/protocol", json!("aw-provider/v1alpha2")),
+        ],
+    );
+    reject_changes(
+        &value,
+        "/spec/events/tool.before/steps/0",
+        &[
+            ("/native", json!({"ignored": true})),
+            ("/on_error", json!("withhold_result")),
+        ],
+    );
     for (field, replacement) in [("operation", json!("fake")), ("effects", json!(["block"]))] {
         let mut invalid = value.clone();
         invalid["spec"]["events"]["tool.before"]["steps"][0][field] = replacement;
@@ -460,34 +458,29 @@ fn boolean_hooks_default_to_invoke_without_inserting_defaults() {
     value["spec"]["events"]["tool.before"]["steps"] = json!([
         {"id":"match","provider":"boolean","effects":["block"],"on_error":"block"}
     ]);
-    assert_eq!(parse(&value).unwrap().as_value(), &value);
-    let yaml = serde_yaml_ng::to_string(&value).unwrap();
-    assert_eq!(VALIDATOR.parse(yaml.as_bytes()).unwrap().as_value(), &value);
+    assert_round_trip(&value);
     value["spec"]["providers"]["boolean"]["protocol"] = json!(aw_config::HOOK_PROTOCOL);
     value["spec"]["providers"]["boolean"]["config"] = json!({});
     value["spec"]["events"]["tool.before"]["steps"][0]["operation"] = json!("invoke");
     value["spec"]["events"]["tool.before"]["steps"][0]["reason_code"] =
         json!("parameter_contains_12345");
     parse(&value).unwrap();
-    for (pointer, replacement) in [
-        (
-            "/spec/providers/boolean/protocol",
-            json!("aw-provider/v1alpha2"),
-        ),
-        ("/spec/providers/boolean/config", json!({"unused":true})),
-        (
-            "/spec/events/tool.before/steps/0/operation",
-            json!("check_12345"),
-        ),
-        (
-            "/spec/events/tool.before/steps/0/reason_code",
-            json!("invalid reason"),
-        ),
-    ] {
-        let mut invalid = value.clone();
-        *invalid.pointer_mut(pointer).unwrap() = replacement;
-        assert!(parse(&invalid).is_err(), "{pointer}");
-    }
+    reject_changes(
+        &value,
+        "/spec/providers/boolean",
+        &[
+            ("/protocol", json!("aw-provider/v1alpha2")),
+            ("/config", json!({"unused": true})),
+        ],
+    );
+    reject_changes(
+        &value,
+        "/spec/events/tool.before/steps/0",
+        &[
+            ("/operation", json!("check_12345")),
+            ("/reason_code", json!("invalid reason")),
+        ],
+    );
     let provider = value["spec"]["providers"]["boolean"]
         .as_object_mut()
         .unwrap();
@@ -519,9 +512,7 @@ fn native_qoder_scheduling_is_an_explicit_adapter_setting() {
 
 #[test]
 fn json_documents_parse_equivalently_across_layouts_and_number_spellings() {
-    let yaml = VALIDATOR
-        .parse(include_bytes!("../examples/aw.minimal.yaml"))
-        .unwrap();
+    let yaml = VALIDATOR.parse(MINIMAL).unwrap();
     let fixture = include_str!("../examples/aw.minimal.json");
     assert_eq!(
         VALIDATOR.parse(fixture.as_bytes()).unwrap().as_value(),

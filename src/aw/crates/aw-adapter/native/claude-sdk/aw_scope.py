@@ -151,13 +151,17 @@ class Scope:
                 self.invalidate(error)
                 raise
 
+    async def _checked_command(self, action: str, value: Any, failure: str) -> bytes:
+        code, stdout = await command(self.config, action, value, 6)
+        if code:
+            raise RuntimeError(failure)
+        return stdout
+
     async def ready(self) -> None:
         """Confirm managed startup without admitting an application task."""
         if self.reservation is not None or self.handle is not None or self.closed or self.pid != os.getpid():
             raise RuntimeError("AW worker readiness requires an unused scope")
-        code, _ = await command(self.config, "ready", {"pid": self.pid}, 6)
-        if code:
-            raise RuntimeError("AW worker readiness failed")
+        await self._checked_command("ready", {"pid": self.pid}, "AW worker readiness failed")
 
     async def reserve(self) -> None:
         """Retain root occupancy before application-owned task preparation starts."""
@@ -166,11 +170,10 @@ class Scope:
         # Keep the key even when the response is lost: only explicit confirmed
         # cleanup may release a reservation whose commit outcome is unknown.
         self.reservation = str(uuid4())
-        code, _ = await command(
-            self.config, "reserve", {"pid": self.pid, "key": self.reservation}, 6,
+        await self._checked_command(
+            "reserve", {"pid": self.pid, "key": self.reservation},
+            "AW task reservation failed",
         )
-        if code:
-            raise RuntimeError("AW task reservation failed")
 
     async def release(self) -> None:
         """Release occupancy only after child and application cleanup succeeds."""
@@ -178,19 +181,16 @@ class Scope:
             return
         if self.pid != os.getpid() or not self.closed or self.release_error is not None:
             raise RuntimeError("AW task reservation still owns unconfirmed cleanup")
-        code, _ = await command(
-            self.config, "release", {"pid": self.pid, "key": self.reservation}, 6,
+        await self._checked_command(
+            "release", {"pid": self.pid, "key": self.reservation},
+            "AW task reservation release failed; worker restart required",
         )
-        if code:
-            raise RuntimeError("AW task reservation release failed; worker restart required")
         self.reservation = None
 
     async def policy(self) -> dict[str, Any]:
         """Fetch this task's immutable routes before acknowledging native setup."""
         self.check()
-        code, output = await command(self.config, "policy", self.handle, 6)
-        if code:
-            raise RuntimeError("AW task policy handoff failed")
+        output = await self._checked_command("policy", self.handle, "AW task policy handoff failed")
         return json.loads(output)
 
     async def open(
@@ -220,9 +220,7 @@ class Scope:
         """Enable callbacks only after the native owner has installed its routes."""
         self.check()
         try:
-            code, output = await command(self.config, "activate", self.handle, 6)
-            if code:
-                raise RuntimeError("AW task handoff acknowledgement failed")
+            output = await self._checked_command("activate", self.handle, "AW task handoff acknowledgement failed")
             self.check()
             activation = json.loads(output)
             self.invocation_limit = activation["invocations"]["invocations_per_binding"]
@@ -273,12 +271,10 @@ class Scope:
         except Exception as error:
             failure = error
         try:
-            code, _ = await command(self.config, "check", {
+            await self._checked_command("check", {
                 "scope": self.handle, "policy_revision": self.policy_revision,
                 "valid": failure is None,
-            }, 6)
-            if code:
-                raise RuntimeError("AW scope bridge validity failed")
+            }, "AW scope bridge validity failed")
             if failure is not None:
                 raise failure
             self.check()
@@ -291,9 +287,7 @@ class Scope:
         """Opt in once, then issue a turn immediately before its checked dispatch."""
         self.check()
         if self.submission_sequence is None:
-            code, _ = await command(self.config, "enable-input", self.handle, 6)
-            if code:
-                raise RuntimeError("AW submission protocol admission failed")
+            await self._checked_command("enable-input", self.handle, "AW submission protocol admission failed")
             self.submission_sequence = 0
         if self.submission_sequence >= (1 << 64) - 1:
             raise RuntimeError("AW submission sequence exhausted")
@@ -350,9 +344,7 @@ class Scope:
             await asyncio.gather(self.opening, return_exceptions=True)
         if self.handle is not None:
             try:
-                code, _ = await command(self.config, "close", self.handle, 6)
-                if code:
-                    raise RuntimeError("AW task release failed; worker restart required")
+                await self._checked_command("close", self.handle, "AW task release failed; worker restart required")
             except BaseException as error:
                 self.release_error = error
                 raise
@@ -361,32 +353,13 @@ class Scope:
 
     async def register(self, sequence: int, call_id: str, name: str, arguments: Any) -> None:
         await self.validate()
-        code, _ = await command(
-            self.config,
-            "register",
-            {
-                "scope": self.handle,
-                "sequence": sequence,
-                "call_id": call_id,
-                "tool_name": name,
-                "input": arguments,
-            },
-            6,
-        )
-        if code:
-            raise RuntimeError("AW invocation registration rejected")
+        await self._checked_command("register", {
+            "scope": self.handle, "sequence": sequence, "call_id": call_id,
+            "tool_name": name, "input": arguments,
+        }, "AW invocation registration rejected")
 
     async def finish(self, sequence: int, call_id: str) -> None:
         self.check(cleanup=True)
-        code, _ = await command(
-            self.config,
-            "finish",
-            {
-                "scope": self.handle,
-                "sequence": sequence,
-                "call_id": call_id,
-            },
-            6,
-        )
-        if code:
-            raise RuntimeError("AW invocation drain failed")
+        await self._checked_command("finish", {
+            "scope": self.handle, "sequence": sequence, "call_id": call_id,
+        }, "AW invocation drain failed")

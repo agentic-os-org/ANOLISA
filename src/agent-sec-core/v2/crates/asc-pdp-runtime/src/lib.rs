@@ -24,7 +24,7 @@ pub const DECISION_TTL_SECONDS: u64 = 60;
 /// A version-pinned PDP.
 pub struct PdpRuntime {
     version: String,
-    schema: Schema,
+    schema: &'static Schema,
     policy: CompiledPolicySet,
 }
 
@@ -61,8 +61,9 @@ impl PdpRuntime {
                 "policy set version is required".into(),
             ));
         }
-        let schema =
-            asc_policy_cedar::schema::load_schema(&asc_policy_cedar::schema::embedded_reference())?;
+        let schema = asc_policy_cedar::schema::shared_schema(
+            &asc_policy_cedar::schema::embedded_reference(),
+        )?;
         Ok(Self {
             version,
             schema,
@@ -95,6 +96,12 @@ impl PdpRuntime {
     ) -> Result<(Decision, Option<Denial>), PdpError> {
         request.validate()?;
         self.evaluate_request(request, now)
+    }
+
+    /// Selected launch statements for offline comparison, including namespaced rule IDs.
+    /// These do not represent the deployment backend or supersede request evaluation.
+    pub fn selected_policies(&self) -> &cedar_policy::PolicySet {
+        self.policy.selected_policies()
     }
 
     /// Immutable publication identity used by this runtime.

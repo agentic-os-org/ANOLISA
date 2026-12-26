@@ -469,6 +469,9 @@ fn prepare(
             Ok(spec) => spec,
             Err(error) => {
                 PepRuntime::report_failure(&decision, client, error.to_string())?;
+                if let PepError::BackendStartup(message) = error {
+                    return write_block(&message);
+                }
                 return Err(error.into());
             }
         };
@@ -504,13 +507,7 @@ fn prepare(
                         None,
                         None,
                     )?;
-                    serde_json::to_writer(
-                        std::io::stdout().lock(),
-                        &serde_json::json!({
-                            "decision":"block","reason":notice,"systemMessage":notice
-                        }),
-                    )?;
-                    return Ok(0);
+                    return write_block(notice);
                 }
             }
             message.push_str(notice);
@@ -523,6 +520,14 @@ fn prepare(
     };
     serde_json::to_writer(std::io::stdout().lock(), &output)?;
     writeln!(std::io::stdout().lock())?;
+    Ok(0)
+}
+
+fn write_block(message: &str) -> Result<u8, SandboxError> {
+    serde_json::to_writer(
+        std::io::stdout().lock(),
+        &serde_json::json!({"decision":"block", "reason":message, "systemMessage":message}),
+    )?;
     Ok(0)
 }
 

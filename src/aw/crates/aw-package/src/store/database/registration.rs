@@ -107,6 +107,11 @@ impl RegistrationPointer {
     }
 }
 
+fn inaccessible(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+}
+
 pub(crate) fn check_registered(
     paths: &DatabasePaths,
     prefix: &Path,
@@ -119,33 +124,17 @@ pub(crate) fn check_registered(
         RegistrationPointer::read_current(prefix)
     };
     match pointer {
-        Ok(Some(pointer)) => require(
-            pointer.installation_id == installation_id
-                && pointer.database_root == paths.root
-                && pointer.scope == paths.scope()
-                && pointer.package_manager == paths.manager(),
-            "prefix registration does not match the central package database",
-        ),
+        Ok(Some(pointer)) => check_pointer(&pointer, paths, installation_id),
         Ok(None) => match paths::entries(&prefix.join(".local-packages")) {
             Ok(entries) => require(
                 entries.is_empty(),
                 "unexpected package records conflict with the central package database",
             ),
             Err(error) if paths::missing(&error) => Ok(()),
-            Err(Error::Io(error))
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) =>
-            {
-                Ok(())
-            }
+            Err(Error::Io(error)) if inaccessible(&error) => Ok(()),
             Err(error) => Err(error),
         },
-        Err(Error::Io(error))
-            if error.kind() == std::io::ErrorKind::PermissionDenied
-                || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) =>
-        {
-            Ok(())
-        }
+        Err(Error::Io(error)) if inaccessible(&error) => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -161,6 +150,14 @@ pub(super) fn require_registered(
             "registered raw installation is missing its registration pointer",
         )
     })?;
+    check_pointer(&pointer, paths, installation_id)
+}
+
+fn check_pointer(
+    pointer: &RegistrationPointer,
+    paths: &DatabasePaths,
+    installation_id: &str,
+) -> Result<()> {
     require(
         pointer.installation_id == installation_id
             && pointer.database_root == paths.root

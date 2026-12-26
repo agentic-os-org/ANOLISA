@@ -65,6 +65,10 @@ def test_unicode_output_does_not_depend_on_locale(
         arguments += ["--output", str(destination)]
     result = run_summary(*arguments)
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    if to_file:
+        assert result.stdout.decode("utf-8").splitlines() == [
+            f"Written to {destination}"
+        ]
     text = (destination.read_bytes() if to_file else result.stdout).decode("utf-8")
     assert TITLE in text
     if format_name == "csv":
@@ -79,7 +83,8 @@ def test_raw_utf8_batch_is_decoded_as_utf8(tmp_path: Path) -> None:
     assert list(csv.reader(io.StringIO(result.stdout.decode("utf-8"))))[1][1] == TITLE
 
 
-def test_raw_utf8_reports_retain_failure_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_raw_utf8_reports_retain_failure_text(tmp_path: Path, encoding: str) -> None:
     source = batch_file(tmp_path / "input.json", title="ASCII control")
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -96,7 +101,7 @@ def test_raw_utf8_reports_retain_failure_text(tmp_path: Path) -> None:
             },
             ensure_ascii=False,
         ),
-        encoding="utf-8",
+        encoding=encoding,
     )
     original = report.read_bytes()
     result = run_summary(
@@ -113,11 +118,27 @@ def test_utf8_config_can_select_a_unicode_trace_directory(tmp_path: Path) -> Non
     config.parent.mkdir()
     folder = "traces_目录_€_😀"
     config.write_text(f'defaults:\n  trace_dir: "{folder}"\n', encoding="utf-8")
-    batch_file(tmp_path / folder / "run/batch_results.json", title="Config control")
+    batch_file(tmp_path / folder / "run/batch_results.json", title="Unrelated batch")
+    batch_file(
+        config.parent / folder / "run/batch_results.json", title="Config control"
+    )
     result = run_summary("--config", str(config), "--format", "csv")
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
     rows = list(csv.reader(io.StringIO(result.stdout.decode("utf-8"))))
     assert rows[1][1] == "Config control"
+
+
+def test_unicode_config_still_protects_batch_from_output(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("defaults:\n  trace_dir: 运行\n", encoding="utf-8")
+    source = batch_file(tmp_path / "运行" / "batch_results.json")
+    original = source.read_bytes()
+
+    result = run_summary("--config", str(config), "--output", str(source))
+
+    assert result.returncode == 2
+    assert b"--output would overwrite input file" in result.stderr
+    assert source.read_bytes() == original
 
 
 def test_ascii_csv_and_newlines_are_unchanged(tmp_path: Path) -> None:

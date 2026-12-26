@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, patch
 from aw_sdk import AwError
 from aw_sdk.profile_source import ProfileSource, function_code_sha256
 from source_fixture import fake_source
-from test_profile_eval import capability, document, field, target
+from profile_fixture import capability, document, field, target
 
 MODULE = "aw_profile_patch_demo"
 

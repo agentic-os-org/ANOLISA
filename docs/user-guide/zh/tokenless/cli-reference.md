@@ -275,6 +275,13 @@ OpenAI `{"function": {...}}` Wrapper、Gemini `{"functionDeclarations": [...]}` 
 或裸 `{name, description, parameters}` 定义。该结构不要传 `--batch`；非函数工具及
 `tools` 之外的字段会原样保留。
 
+如果任一数字在 Schema 解析时无法保留精确值（例如 `18446744073709551617`、
+`1.234567890123456789` 或 `1e-400`），CLI 仅在有 Token 收益时移除格式化空白。
+全部数字和字符串字面量、描述及批次条目都会保留。该规则也适用于 `--no-stash` 和
+dry-run 模式：不暂存描述，实际或预测节省仅来自无损压紧。字符串中的数字文本不会
+触发此检查。Rust/Python 的原始字符串 API `compress_schema` 以 `passthrough` 返回
+完整原始字节，不预测节省。两个入口均无法恢复调用方传入 JSON 前已经丢失的精度。
+
 ```bash
 tokenless compress-schema -f request.json
 ```
@@ -301,6 +308,9 @@ tokenless compress-schema -f request.json
 | 删除 `title` | 是 |
 | 移除描述中的围栏代码和行内代码，再合并空白 | 是 |
 | 最大递归深度 | 32 |
+
+规范化后，字符数未超过上限的描述会原样保留，不会截断或写入 Stash。
+超出上限的描述会被截断，输出文本（包括可能附加的恢复指令）不会超过上限。
 
 示例：
 
@@ -547,6 +557,8 @@ tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
 Session ID 不存在时以非零退出码失败，而不是输出 0% 对比，行为与 `stats diff --session` 一致。`stats summary --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝，行为与 `stats diff --limit` 一致。
+
+如果任一会话在比较范围内有记录无法读取，命令会报告查询错误并退出，不输出对比结果。`--limit` 先为每个会话选出最近的记录，再读取内容。范围以外的旧记录不影响本次对比。
 
 `stats summary --json` 的百分比字段（`chars_saved_percent`、`tokens_saved_percent`）与 `--compare --json` 的 `saved_percent` 都按节省量除以原始未压缩量计算；summary 与 compare 字段会把节省量钳制为 0，而 `stats diff --json` 保留负值。详见[效果度量 → 节省率字段定义](measuring-savings.md#节省率字段定义)。
 

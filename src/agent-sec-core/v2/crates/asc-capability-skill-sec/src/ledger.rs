@@ -140,9 +140,13 @@ impl Ledger {
         identity: &SkillIdentity,
         deadline: Instant,
     ) -> Result<bool, SkillSecError> {
+        let ids = self.ids(deadline)?;
         let latest = self.latest(key, identity, false, deadline).ok().flatten();
         let newest = self.newest(key, identity, false, deadline)?;
         if let Some(manifest) = newest
+            && ids
+                .last()
+                .is_some_and(|highest| highest == &manifest.version_id)
             && latest.as_ref() != Some(&manifest)
             && self.snapshot(&manifest, deadline).is_ok()
         {

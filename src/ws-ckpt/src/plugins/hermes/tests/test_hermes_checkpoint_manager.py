@@ -1,5 +1,6 @@
 """Tests for hermes plugin checkpoint_manager module."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -9,6 +10,7 @@ from hermes.checkpoint_manager import (
     CheckpointResult,
     CommandOutput,
     map_error_to_message,
+    resolve_workspace_path,
 )
 from hermes.config import HermesPluginConfig
 
@@ -60,6 +62,56 @@ class TestMapErrorToMessage:
         assert "snap1" in msg
         assert "\x1b" not in msg
 
+    def test_snapshot_not_found_keeps_id_even_when_id_contains_timeout(self):
+        stderr = "Error [SnapshotNotFound]: snapshot not found: timeout-fix"
+        msg = map_error_to_message(stderr)
+        assert "Snapshot 'timeout-fix' not found." in msg
+        assert "timed out" not in msg.lower()
+
+    def test_workspace_not_found_keeps_path_containing_timeout(self):
+        stderr = "Error [WorkspaceNotFound]: workspace not found: /tmp/timeout-ws"
+        msg = map_error_to_message(stderr)
+        assert "Workspace not found." in msg
+        assert "timed out" not in msg.lower()
+
+    def test_generic_error_with_timeout_in_path_is_not_misclassified(self):
+        msg = map_error_to_message("failed to read /tmp/timeout-fix/config.toml")
+        assert "timed out" not in msg.lower()
+        assert "/tmp/timeout-fix/config.toml" in msg
+
+    @pytest.mark.parametrize(
+        "snapshot_id",
+        ["timeout-fix", "active write", "already exists", "timeout", " timeout "],
+    )
+    @pytest.mark.parametrize("typed", [True, False])
+    def test_snapshot_not_found_id_takes_priority_over_generic_keywords(
+        self, snapshot_id, typed
+    ):
+        prefix = "Error [SnapshotNotFound]: " if typed else ""
+        stderr = f"{prefix}snapshot not found: {snapshot_id}"
+        msg = map_error_to_message(stderr)
+        assert msg == f"Snapshot '{snapshot_id}' not found."
+        assert "timed out" not in msg.lower()
+
+    def test_typed_snapshot_not_found_drops_only_line_endings(self):
+        for ending in ("", "\n", "\r\n"):
+            stderr = (
+                "Error [SnapshotNotFound]: snapshot not found:  timeout " + ending
+            )
+            assert (
+                map_error_to_message(stderr)
+                == "Snapshot ' timeout ' not found."
+            )
+
+    def test_real_timeout_diagnostics_still_map(self):
+        for stderr in (
+            "Command timed out after 240 seconds",
+            "Timed out reading frame payload after 30s",
+            "Command timeout reached",
+            "timeout occurred",
+        ):
+            assert "timed out" in map_error_to_message(stderr).lower()
+
     def test_have_cwd_inside_workspace(self):
         msg = map_error_to_message("processes have cwd inside workspace")
         assert "NOT retryable" in msg
@@ -88,6 +140,89 @@ class TestMapErrorToMessage:
         msg = map_error_to_message("binary not found on path, snapshot not found")
         assert "CLI not found" in msg
 
+    def test_workspace_not_found_path_keywords_take_priority(self):
+        for keyword in (
+            "snapshot",
+            "timeout",
+            "already exists",
+            "active write",
+            "insufficient",
+            "cwd scan failed",
+            "have cwd inside workspace",
+            "daemon is not running",
+        ):
+            stderr = f"Error [WorkspaceNotFound]: workspace not found: /tmp/{keyword}-ws"
+            msg = map_error_to_message(stderr)
+            assert msg == "Workspace not found."
+            assert "Snapshot" not in msg
+            assert "timed out" not in msg.lower()
+
+    def test_structured_workspace_not_found_variants(self):
+        for stderr in (
+            "Error [WorkspaceNotFound]: not found",
+            "workspace not found: /tmp/snapshot",
+            "list failed [WorkspaceNotFound]: workspace not found: /tmp/timeout",
+        ):
+            msg = map_error_to_message(stderr, {"id": "ws1"})
+            assert msg.startswith("Workspace not found.")
+            assert "ws1" in msg
+
+    def test_snapshot_not_found_in_workspace_form_keeps_id(self):
+        for stderr, expected in (
+            ("snapshot not found in ws1: snap1", "Snapshot 'snap1' not found."),
+            (
+                "Error [SnapshotNotFound]: snapshot not found in ws1: timeout-snap",
+                "Snapshot 'timeout-snap' not found.",
+            ),
+        ):
+            msg = map_error_to_message(stderr)
+            assert msg == expected
+            assert "timed out" not in msg.lower()
+
+    def test_default_error_strips_ansi_without_prefix(self):
+        for stderr, expected in (
+            ("\x1b[31mred error\x1b[0m", "red error"),
+            ("some random error", "some random error"),
+        ):
+            assert map_error_to_message(stderr) == expected
+
+    def test_typed_snapshot_not_found_variants_keep_actionable_diagnostic(self):
+        for detail in (
+            "ambiguous snapshot prefix 'snap': 2 matches",
+            "Snapshot 'snap1' is unavailable: subvolume is missing",
+            "snapshot 'snap1' matches in multiple workspaces, please specify --workspace/-w",
+            "snapshot subvolume is missing: snap1; record removed",
+            "no head set — no lineage available, use --snapshot instead",
+            "lineage chain broken at depth 2 (parent_id is None)",
+            "parent snapshot 'snap1' not found in index",
+            "lineage cycle detected at snapshot 'snap1'",
+        ):
+            stderr = f"Error [SnapshotNotFound]: {detail}"
+            msg = map_error_to_message(stderr, {"id": "ancestors=5"})
+            assert detail in msg
+            assert "Snapshot 'ancestors=5' not found." not in msg
+            assert "Snapshot not found." not in msg
+
+    def test_typed_snapshot_not_found_variants_strip_ansi(self):
+        msg = map_error_to_message(
+            "\x1b[31mError [SnapshotNotFound]: ambiguous snapshot prefix 'snap': 2 matches\x1b[0m"
+        )
+        assert "ambiguous snapshot prefix 'snap': 2 matches" in msg
+        assert "\x1b" not in msg
+
+    def test_typed_workspace_not_found_wins_over_snapshot_pattern_in_path(self):
+        msg = map_error_to_message(
+            "Error [WorkspaceNotFound]: workspace not found: /tmp/snapshot not found: ws"
+        )
+        assert msg == "Workspace not found."
+        assert "Snapshot" not in msg
+
+    def test_ansi_colored_timeout_still_maps(self):
+        msg = map_error_to_message(
+            "\x1b[31mTimed out reading frame payload after 30s\x1b[0m"
+        )
+        assert msg == "Command timed out."
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -115,7 +250,9 @@ class TestDataclasses:
 class TestCheckpointManager:
     def _make(self, workspace="/ws", auto=False):
         cfg = HermesPluginConfig(workspace=workspace, auto_checkpoint=auto)
-        return CheckpointManager(cfg)
+        manager = CheckpointManager(cfg)
+        manager._checkpoint_cli_supported = True
+        return manager
 
     def test_config_property(self):
         mgr = self._make("/my/ws", True)
@@ -189,27 +326,63 @@ class TestCheckpointManager:
         assert args == ["ws-ckpt", "init", "--workspace", "/resolved/ws"]
         assert mgr.config.workspace == "ws-default"
 
-    @patch("hermes.checkpoint_manager.subprocess.run")
-    def test_create_checkpoint_success(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        mgr = self._make("/ws")
-        result = mgr.create_checkpoint(snapshot_id="abc123", message="test")
-        assert result.success is True
-        assert result.snapshot == "abc123"
+    @pytest.mark.parametrize("snapshot_id", [
+        "abc123",
+        "Empty workspace, no snapshot created.",
+        "周报 Empty workspace, no snapshot created. 备份",
+    ])
+    def test_create_checkpoint_success(self, snapshot_id: str) -> None:
+        payload = json.dumps({
+            "schema": "ws-ckpt.checkpoint.v1", "status": "succeeded",
+            "created": True, "snapshot_id": snapshot_id,
+        })
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        version = CommandOutput(0, "ws-ckpt 0.8.0\n", "")
+        created = CommandOutput(0, payload, "Empty workspace, no snapshot created.")
+        with patch.object(mgr, "_run", side_effect=[version, created, created]) as run:
+            for _ in range(2):
+                result = mgr.create_checkpoint(snapshot_id, "test")
+                assert result.success and not result.skipped
+                assert result.snapshot == snapshot_id
+            assert run.call_count == 3
+            assert run.call_args_list[0].args[0] == ["--version"]
+            assert "--json" in run.call_args.args[0]
 
-    @patch("hermes.checkpoint_manager.subprocess.run")
-    def test_create_checkpoint_skipped_from_stderr(self, mock_run):
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout="",
-            stderr="\x1b[33m⚠ Empty workspace, no snapshot created.\x1b[0m\n",
-        )
-        mgr = self._make("/ws")
-        result = mgr.create_checkpoint(snapshot_id="empty")
-        assert result.success is True
-        assert result.skipped is True
-        assert result.snapshot == ""
-        assert result.reason == "Empty workspace, no snapshot created."
+    @pytest.mark.parametrize("version", ["ws-ckpt 0.7.9", "invalid"])
+    def test_unsupported_cli_does_not_create_checkpoint(self, version: str) -> None:
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(mgr, "_run", return_value=CommandOutput(0, version, "")) as run:
+            result = mgr.create_checkpoint("test")
+            assert not result.success and "0.8.0" in result.message
+            run.assert_called_once_with(["--version"])
+
+    def test_checkpoint_json_outcomes(self) -> None:
+        def response(exit_code: int, **fields: object) -> CommandOutput:
+            payload = json.dumps({"schema": "ws-ckpt.checkpoint.v1", **fields})
+            return CommandOutput(exit_code, payload, "")
+
+        replies = [
+            CommandOutput(0, "ws-ckpt 1.0.0", ""),
+            response(0, status="skipped", created=False, reason="No files to save"),
+            response(1, status="unknown", created=None, code="IpcError", message="timeout"),
+            response(2, status="known_no_effect", created=False, code="WorkspaceNotFound", message="gone"),
+            CommandOutput(0, "not JSON", ""),
+            response(0, status="succeeded", created=True, snapshot_id="wrong"),
+            response(0, schema="other", status="succeeded", created=True, snapshot_id="s1"),
+        ]
+        mgr = CheckpointManager(HermesPluginConfig(workspace="/ws", auto_checkpoint=True))
+        with patch.object(mgr, "_run", side_effect=replies):
+            skipped = mgr.create_checkpoint("empty")
+            assert skipped.success and skipped.skipped and not skipped.snapshot
+            assert skipped.reason == skipped.message == "No files to save"
+            lost = mgr.create_checkpoint("lost")
+            assert not lost.success and not lost.skipped and not lost.snapshot
+            assert "unknown" in lost.message and "ws-ckpt list" in lost.message
+            assert "retry" in lost.message
+            failed = mgr.create_checkpoint("fail")
+            assert not failed.success and "Workspace not found" in failed.message
+            for _ in range(3):
+                assert not mgr.create_checkpoint("s1").success
 
     @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_with_metadata(self, mock_run):
@@ -226,6 +399,37 @@ class TestCheckpointManager:
         self._make("/ws").create_checkpoint("s1", message, {"turn": 1})
         args = mock_run.call_args[0][0]
         assert args[-3:] == [f"--message={message}", "--metadata", '{"turn": 1}']
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_init_and_checkpoint_attach_leading_dash_option_values(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        mgr = self._make("-dir")
+        mgr.init_workspace()
+        assert mock_run.call_args[0][0] == ["ws-ckpt", "init", "--workspace=-dir"]
+
+        mgr.create_checkpoint(snapshot_id="-snap1", message="-bullet")
+        assert mock_run.call_args[0][0] == [
+            "ws-ckpt",
+            "checkpoint",
+            "--json",
+            "--workspace=-dir",
+            "--snapshot=-snap1",
+            "--message=-bullet",
+        ]
+
+    @patch("hermes.checkpoint_manager.get_manager")
+    def test_resolve_workspace_path_attaches_leading_dash_workspace(self, mock_get_manager):
+        mgr = MagicMock()
+        mgr._run.return_value = MagicMock(
+            exit_code=0,
+            stdout='{"workspaces": [{"path": "/resolved/-ws"}]}',
+            stderr="",
+        )
+        mock_get_manager.return_value = mgr
+        assert resolve_workspace_path("-ws") == "/resolved/-ws"
+        mgr._run.assert_called_once_with(
+            ["status", "--workspace=-ws", "--format", "json"]
+        )
 
     @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_failure(self, mock_run):
@@ -271,3 +475,13 @@ class TestCheckpointManager:
         mgr.create_checkpoint(snapshot_id="s1", message="agent turn")
         args = mock_run.call_args[0][0]
         assert args[args.index("--message") + 1] == "agent turn"
+
+
+class TestResolveWorkspacePathControlChars:
+    @pytest.mark.parametrize(
+        "bad_ws",
+        ["/ws\n* * * * * cmd", "/ws\rdir", "/ws\tdir", "ws\nid", "/ws\x7fdel"],
+    )
+    def test_rejects_control_characters(self, bad_ws):
+        with pytest.raises(ValueError, match="control"):
+            resolve_workspace_path(bad_ws)

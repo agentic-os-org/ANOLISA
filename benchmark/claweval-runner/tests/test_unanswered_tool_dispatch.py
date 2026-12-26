@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from ce_runner.session_trace_converter import convert_session_to_trace
 
 
@@ -88,6 +89,52 @@ def test_pending_dispatch_uses_call_position_before_later_final_answer(
     assert events[-1]["final_text"] == "Final answer"
 
 
+@pytest.mark.parametrize("mcporter", [False, True])
+@pytest.mark.parametrize("case", ["ordered", "reversed", "missing", "early"])
+def test_dispatches_follow_tool_use_order_on_timestamp_ties(
+    tmp_path: Path, mcporter: bool, case: str
+) -> None:
+    def call(key: str) -> dict[str, Any]:
+        args = (
+            {"command": f"mcporter call lookup query:{key}"}
+            if mcporter
+            else {"query": key}
+        )
+        return {
+            "type": "toolCall",
+            "name": "exec" if mcporter else "lookup",
+            "id": key,
+            "arguments": args,
+        }
+
+    request = _message("assistant", [call("a"), call("b")], 0)
+    failed = _message("toolResult", [{"type": "text", "text": "failed"}], 1)
+    failed["message"].update(toolCallId="a", isError=True)
+    found = _message("toolResult", [{"type": "text", "text": "found"}], 2)
+    found["message"]["toolCallId"] = "b"
+    rows = {
+        "ordered": [request, failed, found],
+        "reversed": [request, found, failed],
+        "missing": [request, found],
+        "early": [found, request, failed],
+    }[case]
+
+    events, meta = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert meta["tool_dispatches"] == len(calls)
+    assert [e["tool_use_id"] for e in calls] == (
+        ["a", "mcporter_a", "b", "mcporter_b"] if mcporter else ["a", "b"]
+    )
+    assert [
+        (e["request_body"]["query"], e["response_status"], e["response_body"])
+        for e in calls
+        if e["tool_name"] == "lookup"
+    ] == [
+        ("a", 500, "" if case == "missing" else "failed"),
+        ("b", 200, "found"),
+    ]
+
+
 def test_completed_call_is_not_emitted_again_at_session_end(tmp_path: Path) -> None:
     call = {"type": "toolCall", "id": "completed", "name": "lookup", "arguments": {}}
     result = _message("toolResult", [{"type": "text", "text": "found"}], 1)
@@ -96,6 +143,500 @@ def test_completed_call_is_not_emitted_again_at_session_end(tmp_path: Path) -> N
     dispatches = [event for event in events if event["type"] == "tool_dispatch"]
     assert len(dispatches) == metadata["tool_dispatches"] == 1
     assert dispatches[0]["response_status"] == 200
+
+
+@pytest.mark.parametrize("is_exec", [False, True])
+@pytest.mark.parametrize("is_error", [False, True])
+def test_result_stored_before_call_keeps_its_body_and_status(
+    tmp_path: Path, is_exec: bool, is_error: bool
+) -> None:
+    call = {
+        "type": "toolCall",
+        "id": "read",
+        "name": "exec" if is_exec else "lookup",
+        "arguments": {"command": "mcporter call lookup account:42"} if is_exec else {},
+    }
+    request = _message("assistant", [call], 0)
+    result = _message("toolResult", [{"type": "text", "text": "reply"}], 1)
+    result["message"].update(toolCallId="read", isError=is_error)
+    # Lexical order reverses this pair and microsecond precision ties it.
+    request["timestamp"] = "2026-01-01T10:00:00.0000001Z"
+    result.pop("timestamp")
+    result["message"]["timestamp"] = "2026-01-01T05:00:00.0000002-05:00"
+
+    events, metadata = _convert(tmp_path, [result, request])
+    dispatches = [e for e in events if e["type"] == "tool_dispatch"]
+    assert len(dispatches) == metadata["tool_dispatches"] == (2 if is_exec else 1)
+    assert all(d["response_body"] == "reply" for d in dispatches)
+    assert all(d["response_status"] == (500 if is_error else 200) for d in dispatches)
+    assert [e["message"]["role"] for e in events if e["type"] == "message"] == [
+        "assistant",
+        "user",
+    ]
+
+
+@pytest.mark.parametrize("when", ["2026-01-01T10:00:00Z", "2026-01-01T10:00:01Z", ""])
+def test_earlier_or_undated_orphan_cannot_answer_a_later_call(
+    tmp_path: Path, when: str
+) -> None:
+    result = _message("toolResult", [{"type": "text", "text": "old"}], 0)
+    result["timestamp"] = when
+    result["message"]["toolCallId"] = "same"
+    call = {"type": "toolCall", "id": "same", "name": "lookup", "arguments": {}}
+    events, _ = _convert(tmp_path, [result, _message("assistant", [call], 1)])
+    (dispatch,) = [event for event in events if event["type"] == "tool_dispatch"]
+    assert dispatch["response_status"] == 500
+    assert dispatch["response_body"] == ""
+
+
+def test_reordered_parallel_results_remain_bound_to_their_calls(tmp_path: Path) -> None:
+    calls = [
+        {"type": "toolCall", "id": key, "name": "lookup", "arguments": {}}
+        for key in ("first", "second", "missing")
+    ]
+    replies = []
+    for key in ("second", "first"):
+        reply = _message("toolResult", [{"type": "text", "text": key}], 2)
+        reply["message"].update(toolCallId=key, isError=key == "first")
+        replies.append(reply)
+    events, meta = _convert(tmp_path, [*replies, _message("assistant", calls, 1)])
+    assert meta["tool_dispatches"] == 3
+    assert {
+        e["tool_use_id"]: (e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    } == {"first": (500, "first"), "second": (200, "second"), "missing": (500, "")}
+
+
+def test_orphan_cannot_displace_an_existing_match(tmp_path: Path) -> None:
+    orphan = _message("toolResult", [{"type": "text", "text": "old"}], 3)
+    result = _message("toolResult", [{"type": "text", "text": "actual"}], 2)
+    orphan["message"]["toolCallId"] = result["message"]["toolCallId"] = "read"
+    call = {"type": "toolCall", "id": "read", "name": "lookup", "arguments": {}}
+    events, _ = _convert(tmp_path, [orphan, _message("assistant", [call], 1), result])
+    (dispatch,) = [event for event in events if event["type"] == "tool_dispatch"]
+    assert dispatch["response_body"] == "actual"
+
+
+@pytest.mark.parametrize("layout", ["before", "between", "both", "separate"])
+def test_early_named_reply_cannot_credit_a_different_tool(
+    tmp_path: Path, layout: str
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    listing = dict(call, name="list")
+    first = _message("assistant", [call], 0)
+    second = _message("assistant", [listing], 1)
+    group = _message("assistant", [call, listing], 0)
+    success = _message("toolResult", [{"type": "text", "text": "inbox"}], 2)
+    success["message"].update(toolCallId="x", toolName="list")
+    failed = _message("toolResult", [{"type": "text", "text": "offline"}], 3)
+    failed["message"].update(toolCallId="x", toolName="lookup", isError=True)
+    rows = {
+        "before": [success, group, failed],
+        "between": [first, success, second, failed],
+        "both": [failed, success, group],
+        "separate": [success, failed, first, second],
+    }[layout]
+    events, meta = _convert(tmp_path, rows)
+    assert meta["tool_dispatches"] == 2
+    assert [
+        (e["tool_name"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [("lookup", 500, "offline"), ("list", 200, "inbox")]
+
+
+@pytest.mark.parametrize("other", ["list", "lookup"])
+@pytest.mark.parametrize("name", [None, "", "unrelated"])
+def test_unnamed_result_after_both_requests_cannot_answer_the_first(
+    tmp_path: Path, other: str, name: str | None
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    early = _message("toolResult", [{"type": "text", "text": "inbox"}], 3)
+    early["message"]["toolCallId"] = "x"
+    if name is not None:
+        early["message"]["toolName"] = name
+    rows = [
+        _message("assistant", [call], 0),
+        early,
+        _message("assistant", [dict(call, name=other)], 2),
+    ]
+    events, _ = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == 3
+    assert [
+        (e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [(500, ""), (500, "")]
+
+
+@pytest.mark.parametrize("case", ["tie", "missing", "repeat", "duplicate"])
+def test_unproven_early_result_does_not_answer_a_sibling(
+    tmp_path: Path, case: str
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    listing = dict(call, name="list")
+    early = _message("toolResult", [{"type": "text", "text": "old"}], 2)
+    early["message"].update(toolCallId="x", toolName="list")
+    calls = [listing, listing] if case == "repeat" else [listing]
+    rows = [_message("assistant", [call], 0), early, _message("assistant", calls, 1)]
+    if case == "tie":
+        early["timestamp"] = rows[-1]["timestamp"]
+    if case == "missing":
+        del early["timestamp"]
+    if case == "duplicate":
+        actual = _message("toolResult", [{"type": "text", "text": "new"}], 3)
+        actual["message"].update(toolCallId="x", toolName="list")
+        rows.append(actual)
+    events, _ = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    bodies = [e["response_body"] for e in events if e["type"] == "tool_dispatch"]
+    assert bodies == (["", "new"] if case == "duplicate" else [""] * (1 + len(calls)))
+
+
+@pytest.mark.parametrize(
+    "order", ["list-first", "read-first", "missing", "duplicate", "clock-skew"]
+)
+def test_overlapping_id_keeps_each_tools_result(tmp_path: Path, order: str) -> None:
+    calls = [
+        {"type": "toolCall", "id": "shared", "name": name, "arguments": {"n": i}}
+        for i, name in enumerate(["list", "ce-mock-T001__lookup"])
+    ]
+    listing = _message("toolResult", [{"type": "text", "text": "inbox"}], 1)
+    listing["message"].update(toolCallId="shared", toolName="list")
+    read = _message("toolResult", [{"type": "text", "text": "unavailable"}], 2)
+    read["message"].update(
+        toolCallId="shared",
+        toolName="ce-mock-T001__lookup",
+        isError=False,
+        details={
+            "status": "error",
+            "mcpServer": "ce-mock-T001",
+            "mcpTool": "lookup",
+            "structuredContent": {"clawEvalStatus": 503},
+        },
+    )
+    replies = {
+        "list-first": [listing, read],
+        "read-first": [read, listing],
+        "missing": [listing],
+        "duplicate": [listing, listing, read],
+        "clock-skew": [listing, read],
+    }[order]
+    # Finishing the first call cannot turn its pending sibling into a new use.
+    rows = [_message("assistant", calls, 3 if order == "clock-skew" else 0), *replies]
+    expected = {
+        "list": ({"n": 0}, 200, "inbox"),
+        "lookup": ({"n": 1}, 503, "unavailable"),
+    }
+    if order == "missing":
+        expected["lookup"] = ({"n": 1}, 500, "")
+    if order == "duplicate":
+        # Once both replies arrive, a later call can reuse the ID on its own.
+        rows.append(_message("assistant", [dict(calls[0], name="next")], 3))
+        reply = _message("toolResult", [{"type": "text", "text": "done"}], 4)
+        reply["message"]["toolCallId"] = "shared"
+        rows.append(reply)
+        expected["next"] = ({"n": 0}, 200, "done")
+    events, meta = _convert(tmp_path, rows)
+    assert meta["tool_dispatches"] == len(expected)
+    assert {
+        e["tool_name"]: (e["request_body"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    } == expected
+
+
+@pytest.mark.parametrize(
+    "other, reply_name",
+    [("lookup", "lookup"), ("list", ""), ("list", "other"), ("list", ["lookup"])],
+)
+def test_overlapping_id_does_not_guess_between_calls(
+    tmp_path: Path, other: str, reply_name: object
+) -> None:
+    rows = [
+        _message(
+            "assistant",
+            [{"type": "toolCall", "id": "x", "name": name, "arguments": {"n": i}}],
+            i,
+        )
+        for i, name in enumerate(["lookup", other])
+    ]
+    reply = _message("toolResult", [{"type": "text", "text": "unknown"}], 2)
+    reply["message"].update(toolCallId="x", toolName=reply_name)
+    events, _ = _convert(tmp_path, [*rows, reply])
+    assert [
+        (e["request_body"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [({"n": 0}, 500, ""), ({"n": 1}, 500, "")]
+
+
+@pytest.mark.parametrize(
+    "reply, status, body",
+    [
+        ("success", 200, "mail"),
+        ("error", 500, "unavailable"),
+        ("missing", 500, ""),
+        ("unnamed", 200, "mail"),
+    ],
+)
+def test_late_reply_after_sequential_id_reuse(
+    tmp_path: Path, reply: str, status: int, body: str
+) -> None:
+    listing = {"type": "toolCall", "id": "x", "name": "list", "arguments": {}}
+    read = dict(listing, name="lookup")
+    old = _message("toolResult", [{"type": "text", "text": "inbox"}], 1)
+    old["message"].update(toolCallId="x", toolName="list")
+    rows = [
+        _message("assistant", [listing], 0),
+        old,
+        _message("assistant", [read], 2),
+        old,
+    ]
+    if reply != "missing":
+        actual = _message("toolResult", [{"type": "text", "text": body}], 3)
+        actual["message"].update(toolCallId="x", isError=reply == "error")
+        if reply != "unnamed":
+            actual["message"]["toolName"] = "lookup"
+        rows.append(actual)
+
+    events, meta = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    assert meta["tool_dispatches"] == 2
+    assert [
+        (e["tool_name"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [("list", 200, "inbox"), ("lookup", status, body)]
+
+
+@pytest.mark.parametrize(
+    "outcome, status, body",
+    [("success", 200, "second"), ("error", 500, "unavailable"), ("missing", 500, "")],
+)
+def test_replayed_result_predating_same_tool_reuse(
+    tmp_path: Path, outcome: str, status: int, body: str
+) -> None:
+    call = {
+        "type": "toolCall",
+        "id": "x",
+        "name": "lookup",
+        "arguments": {"account": 1},
+    }
+    old = _message("toolResult", [{"type": "text", "text": "first"}], 1)
+    old["message"].update(toolCallId="x", toolName="lookup")
+    # The replay predates the new request by less than a microsecond.
+    old["timestamp"] = "2026-01-01T10:00:01.0000001Z"
+    request = _message("assistant", [dict(call, arguments={"account": 2})], 2)
+    request.pop("timestamp")
+    request["message"]["timestamp"] = "2026-01-01T05:00:01.0000002-05:00"
+    rows = [_message("assistant", [call], 0), old, request, old]
+    if outcome != "missing":
+        reply = _message("toolResult", [{"type": "text", "text": body}], 3)
+        reply["message"].update(
+            toolCallId="x", toolName="lookup", isError=outcome == "error"
+        )
+        rows.append(reply)
+
+    events, _ = _convert(tmp_path, rows)
+    assert len([e for e in events if e["type"] == "message"]) == len(rows)
+    assert [
+        (e["request_body"]["account"], e["response_status"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [(1, 200, "first"), (2, status, body)]
+
+
+@pytest.mark.parametrize("missing", [None, "call", "reply"])
+def test_reused_id_keeps_file_order_for_tied_or_missing_times(
+    tmp_path: Path, missing: str | None
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    old = _message("toolResult", [{"type": "text", "text": "first"}], 1)
+    request = _message("assistant", [call], 2)
+    reply = _message("toolResult", [{"type": "text", "text": "second"}], 2)
+    for result in (old, reply):
+        result["message"]["toolCallId"] = "x"
+    if missing == "call":
+        request.pop("timestamp")
+    elif missing == "reply":
+        reply.pop("timestamp")
+    events, _ = _convert(
+        tmp_path, [_message("assistant", [call], 0), old, request, reply]
+    )
+    assert [e["response_body"] for e in events if e["type"] == "tool_dispatch"] == [
+        "first",
+        "second",
+    ]
+
+
+def test_late_reply_does_not_block_same_tool_reuse(tmp_path: Path) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    first = _message("toolResult", [{"type": "text", "text": "one"}], 1)
+    second = _message("toolResult", [{"type": "text", "text": "two"}], 3)
+    for reply in (first, second):
+        reply["message"].update(toolCallId="x", toolName="lookup")
+    rows = [
+        _message("assistant", [call], 0),
+        first,
+        first,
+        _message("assistant", [call], 2),
+        second,
+    ]
+    events, _ = _convert(tmp_path, rows)
+    assert [e["response_body"] for e in events if e["type"] == "tool_dispatch"] == [
+        "one",
+        "two",
+    ]
+
+
+def test_sequential_id_reuse_still_matches_unnamed_replies(tmp_path: Path) -> None:
+    rows = []
+    for i, name in enumerate(["list", "lookup"]):
+        call = {"type": "toolCall", "id": "x", "name": name, "arguments": {}}
+        result = _message("toolResult", [{"type": "text", "text": name}], 2 * i + 1)
+        result["message"]["toolCallId"] = "x"
+        rows.extend([_message("assistant", [call], 2 * i), result])
+    events, _ = _convert(tmp_path, rows)
+    assert [
+        (e["tool_name"], e["response_body"])
+        for e in events
+        if e["type"] == "tool_dispatch"
+    ] == [("list", "list"), ("lookup", "lookup")]
+
+
+def _background_call(rows, session_id, outcome=None, *, action="poll", text="waiting"):
+    key = str(len(rows))
+    if outcome is None:
+        tool = "exec"
+        args = {"command": f"mcporter call lookup query:{session_id}"}
+        details = {"status": "running", "sessionId": session_id}
+    else:
+        tool = "process"
+        args = {"action": action, "sessionId": session_id}
+        details = {"sessionId": session_id, **outcome}
+
+    call = {"type": "toolCall", "name": tool, "id": key, "arguments": args}
+    rows.append(_message("assistant", [call], len(rows)))
+    reply = _message("toolResult", [{"type": "text", "text": text}], len(rows))
+    reply["message"].update(toolCallId=key, toolName=tool, details=details)
+    rows.append(reply)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        None,
+        {"status": "running"},
+        {"status": "failed", "exitCode": 1},
+        {"status": "completed", "exitCode": 2},
+        {"status": "completed", "exitCode": False},
+        {"status": "completed", "exitSignal": "SIGTERM"},
+        {"status": "completed", "exitCode": 0, "sessionId": "other"},
+    ],
+)
+def test_background_lookup_needs_confirmed_success(tmp_path, outcome):
+    rows = []
+    _background_call(rows, "one")
+    if outcome:
+        _background_call(rows, "one", outcome)
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[0]["tool_name"] == "exec"
+    assert calls[0]["response_status"] == 200
+    assert calls[1]["tool_name"] == "lookup"
+    assert calls[1]["response_status"] == 500
+
+
+@pytest.mark.parametrize("drained", [False, True])
+@pytest.mark.parametrize(
+    "output, status",
+    [
+        ('{"status_code":404,"content":"not found"}', 200),
+        ('{"status_code":200,"content":"article"}', 200),
+        ('{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}', 422),
+        ("Error: no reply", 500),
+    ],
+)
+def test_background_result_uses_process_output(
+    tmp_path: Path, drained: bool, output: str, status: int
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    if drained:
+        _background_call(rows, "one", {"status": "running"}, text=output)
+    terminal = "(no new output)" if drained else output
+    display = terminal + "\n\nProcess exited with code 0."
+    done = {"status": "completed", "exitCode": 0, "aggregated": output}
+    _background_call(rows, "one", done, text=display)
+
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[0]["response_body"] == "waiting"
+    assert calls[-1]["response_body"] == display
+    assert calls[1]["tool_name"] == "lookup"
+    assert calls[1]["response_body"] == output
+    assert calls[1]["response_status"] == status
+
+
+@pytest.mark.parametrize("aggregated", [None, "", "   ", 42, {"unexpected": True}])
+def test_background_result_without_output_keeps_poll_text(
+    tmp_path: Path, aggregated: Any
+) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0, "aggregated": aggregated}
+    _background_call(rows, "one", done, text="found")
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[1]["response_body"] == "found"
+
+
+def test_background_output_cannot_clear_a_poll_error(tmp_path: Path) -> None:
+    rows = []
+    _background_call(rows, "one")
+    done = {"status": "completed", "exitCode": 0, "aggregated": "partial"}
+    _background_call(rows, "one", done, text="Error: no reply")
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[1]["response_status"] == 500
+
+
+def test_background_polls_resolve_only_their_own_lookup(tmp_path):
+    rows = []
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one")
+    _background_call(rows, "two")
+    _background_call(rows, "two", {"status": "running"})
+    _background_call(rows, "two", done, text="found")
+    _background_call(rows, "one", done, action="kill")
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert [e["response_body"] for e in calls if e["tool_name"] == "exec"] == [
+        "waiting",
+        "waiting",
+    ]
+    assert [
+        (e["request_body"]["query"], e["response_status"], e["response_body"])
+        for e in calls
+        if e["tool_name"] == "lookup"
+    ] == [("one", 500, "waiting"), ("two", 200, "found")]
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_completed_background_lookup_keeps_tool_diagnostic(tmp_path, early):
+    rows = []
+    _background_call(rows, "one")
+    error = "Error: no reply"
+    if early:
+        _background_call(rows, "one", {"status": "running"}, text=error)
+    done = {"status": "completed", "exitCode": 0}
+    _background_call(rows, "one", done, text="finished" if early else error)
+    events, _ = _convert(tmp_path, rows)
+    calls = [e for e in events if e["type"] == "tool_dispatch"]
+    assert calls[1]["response_status"] == 500
+    assert calls[-1]["response_status"] == 200
 
 
 def _message(role: str, content: list[dict[str, Any]], second: int) -> dict[str, Any]:

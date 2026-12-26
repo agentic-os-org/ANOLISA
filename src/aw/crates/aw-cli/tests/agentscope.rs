@@ -25,12 +25,7 @@ fn setup(fixture: &Fixture, version: &str) -> Value {
 }
 
 fn launch(fixture: &Fixture) -> Command {
-    let mut command = fixture.command();
-    command
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "sdk"]);
-    command
+    fixture.agent_command("run", "sdk")
 }
 
 #[test]

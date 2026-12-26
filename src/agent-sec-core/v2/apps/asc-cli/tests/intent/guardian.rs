@@ -99,8 +99,14 @@ async fn setup_guardian(dir: &common::Directory, extra: &str) -> Server {
     pap.create_policy("read", &source).unwrap();
     let service =
         AuthorizationService::new(Arc::new(PapAuthorizationPolicy::new(pap)), Arc::new(Sink));
-    let server =
-        Server::configured(&socket, Arc::new(Reviewer), None, Some(Arc::new(service))).await;
+    let server = Server::configured(
+        &socket,
+        Arc::new(Reviewer),
+        None,
+        Some(Arc::new(service)),
+        None,
+    )
+    .await;
     common::executable(&dir.0);
     let helper = dir.0.join("linux-sandbox");
     fs::write(

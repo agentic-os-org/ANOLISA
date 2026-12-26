@@ -20,15 +20,24 @@ import base64
 import json
 import math
 import os
+import pathlib
+import stat
 import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Callable
 
 import httpx
 
-from .agent import last_agent_error, run_agent, run_agent_with_user_agent
-from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log
+from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
+from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
+from .sandbox_helpers import resolve_sandbox_image
+from .snapshot_images import sandbox_reference_paths
+
+if TYPE_CHECKING:
+    from claw_eval.models.task import TaskDefinition
+    from claw_eval.runner.sandbox_runner import ContainerHandle, SandboxRunner
 
 
 def _atomic_write_json(path: Path, payload: object) -> None:
@@ -99,6 +108,12 @@ def _decode_json_object(resp: httpx.Response, endpoint: str) -> tuple[dict | Non
     return payload, None
 
 
+def trial_error_message(exc: Exception) -> str:
+    # Dispatch and aggregation use a nonempty error to identify failed trials.
+    message = str(exc)
+    return message if message.strip() else type(exc).__name__
+
+
 def _normalize_read_response(data: dict) -> dict:
     """Convert media-format /read responses to the standard encoding/content format.
 
@@ -130,14 +145,31 @@ def _normalize_read_response(data: dict) -> dict:
     return data
 
 
+def _file_capture_error(message: str) -> dict:
+    # A successful /read can also return an error, e.g. a missing answer.
+    # Keep that task outcome distinct from a response we could not collect.
+    return {"error": message, "capture_failed": True}
+
+
+def _read_snapshot_file(client: httpx.Client, sandbox_url: str, path: str) -> dict:
+    try:
+        response = client.post(f"{sandbox_url}/read", json={"path": path})
+        data, error = _decode_json_object(response, "/read")
+        if error is not None:
+            return _file_capture_error(error)
+        return _normalize_read_response(data)
+    except (httpx.HTTPError, OSError) as exc:
+        return _file_capture_error(trial_error_message(exc))
+
+
 def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     """Collect environment data from sandbox container after agent loop.
 
-    Runs env_snapshot_commands and reads env_snapshot_files declared in task.yaml.
+    Runs env_snapshot_commands and reads declared outputs and grader PNGs.
     """
     task_data = task_data if isinstance(task_data, dict) else {}
     timeout = _resolve_snapshot_timeout(task_data)
-    client = httpx.Client(timeout=max(timeout + 5.0, 15.0))
+    client = httpx.Client(timeout=max(timeout + 5.0, 15.0), trust_env=False)
     snapshot: dict = {}
 
     raw_commands = task_data.get("env_snapshot_commands")
@@ -178,82 +210,179 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                     )
                     glob_result, err = _decode_json_object(resp, "/glob")
                     if err is not None:
-                        snapshot[f"file:{pattern}"] = {"error": err}
+                        snapshot[f"file:{pattern}"] = _file_capture_error(err)
                         log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
                         continue
                     raw_file_list = glob_result.get("files")
-                    if raw_file_list is None:
-                        file_list = []
-                    elif isinstance(raw_file_list, list):
-                        file_list = raw_file_list
-                    else:
+                    if not isinstance(raw_file_list, list):
                         err = (
                             f"/glob returned invalid 'files' field "
                             f"({type(raw_file_list).__name__})"
                         )
-                        snapshot[f"file:{pattern}"] = {"error": err}
+                        snapshot[f"file:{pattern}"] = _file_capture_error(err)
                         log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
                         continue
-                    log(f"  [env_snapshot] glob '{pattern}' -> {len(file_list)} file(s)")
-                    for f_entry in file_list:
+                    log(
+                        f"  [env_snapshot] glob '{pattern}' -> {len(raw_file_list)} file(s)"
+                    )
+                    for f_entry in raw_file_list:
                         if (
                             not isinstance(f_entry, dict)
                             or not isinstance(f_entry.get("path"), str)
                             or not f_entry["path"]
                         ):
+                            snapshot[f"file:{pattern}"] = _file_capture_error(
+                                "/glob returned a malformed file entry"
+                            )
                             log(
                                 f"  [WARNING] env_snapshot glob '{pattern}' skipped "
                                 f"malformed entry: {f_entry!r}"
                             )
                             continue
                         entry_path = f_entry["path"]
-                        try:
-                            resp2 = client.post(
-                                f"{sandbox_url}/read",
-                                json={"path": entry_path},
-                            )
-                            read_result, read_err = _decode_json_object(resp2, "/read")
-                            if read_err is not None:
-                                snapshot[f"file:{entry_path}"] = {"error": read_err}
-                            else:
-                                snapshot[f"file:{entry_path}"] = _normalize_read_response(
-                                    read_result
-                                )
-                        except Exception as exc:
-                            snapshot[f"file:{entry_path}"] = {"error": str(exc)}
+                        snapshot[f"file:{entry_path}"] = _read_snapshot_file(
+                            client, sandbox_url, entry_path
+                        )
                 else:
-                    resp = client.post(
-                        f"{sandbox_url}/read",
-                        json={"path": pattern},
-                    )
-                    read_result, read_err = _decode_json_object(resp, "/read")
-                    if read_err is not None:
-                        snapshot[f"file:{pattern}"] = {"error": read_err}
-                        log(f"  [WARNING] env_snapshot file failed: {pattern}: {read_err}")
-                    else:
-                        snapshot[f"file:{pattern}"] = _normalize_read_response(read_result)
+                    result = _read_snapshot_file(client, sandbox_url, pattern)
+                    snapshot[f"file:{pattern}"] = result
+                    if result.get("capture_failed"):
+                        log(
+                            f"  [WARNING] env_snapshot file failed: {pattern}: {result['error']}"
+                        )
             except Exception as exc:
-                snapshot[f"file:{pattern}"] = {"error": str(exc)}
+                snapshot[f"file:{pattern}"] = _file_capture_error(
+                    trial_error_message(exc)
+                )
                 log(f"  [WARNING] env_snapshot file failed: {pattern}: {exc}")
+
+        # These files arrive after the agent exits. A declared output or
+        # glob may already have captured a reference under the same key.
+        for path in sandbox_reference_paths(task_data.get("sandbox_grader_files")):
+            key = f"file:{path}"
+            if key not in snapshot:
+                snapshot[key] = _read_snapshot_file(client, sandbox_url, path)
     finally:
         client.close()
 
     return snapshot
 
 
+def _read_local_grader_file(task_root: Path, rel_path: object) -> bytes | None:
+    """Validate and read a regular file strictly inside *task_root*.
+
+    Returns ``None`` when a valid in-bounds relative path does not exist, so
+    optional grader files remain skippable. Raises ``ValueError`` for invalid
+    paths, traversal or symlink escapes, and non-regular files.
+    """
+    if not isinstance(rel_path, str):
+        raise ValueError(
+            "local_grader_files entry must be a string path, "
+            f"got {type(rel_path).__name__}"
+        )
+    if (
+        not rel_path
+        or not rel_path.strip()
+        or "\x00" in rel_path
+        or rel_path.endswith(("/", "\\"))
+    ):
+        raise ValueError(f"Invalid local_grader_files path: {rel_path!r}")
+
+    rel_posix = PurePosixPath(rel_path)
+    rel_win = pathlib.PureWindowsPath(rel_path)
+    if (
+        rel_posix.is_absolute()
+        or rel_posix.root
+        or rel_win.is_absolute()
+        or rel_win.drive
+        or rel_win.root
+        or not rel_posix.parts
+        or ".." in rel_posix.parts
+        or ".." in rel_win.parts
+    ):
+        raise ValueError(
+            f"local_grader_files path must be relative to task directory: {rel_path!r}"
+        )
+
+    try:
+        resolved = (task_root / rel_path).resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"local_grader_files path cannot be resolved: {rel_path!r}: {exc}"
+        ) from exc
+
+    if resolved == task_root or not resolved.is_relative_to(task_root):
+        raise ValueError(
+            f"local_grader_files path escapes task directory: {rel_path!r}"
+        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(resolved, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(
+            f"local_grader_files entry cannot be opened: {rel_path!r}: {exc}"
+        ) from exc
+
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(
+                f"local_grader_files entry must be a regular file: {rel_path!r}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> None:
     """Populate host-side local grader files into *env_snapshot* before saving."""
-    if not (hasattr(task_def, "local_grader_files") and task_def.local_grader_files):
+    raw_files = getattr(task_def, "local_grader_files", None)
+    if raw_files is None:
         return
-    task_root = Path(task_dir)
-    for rel_path in task_def.local_grader_files:
-        local_path = task_root / rel_path
-        if local_path.exists():
-            content = base64.b64encode(local_path.read_bytes()).decode()
-            env_snapshot[f"local_file:{rel_path}"] = {
+    if not isinstance(raw_files, (list, tuple)):
+        raise ValueError(
+            "local_grader_files must be a list or tuple, "
+            f"got {type(raw_files).__name__}"
+        )
+    if not raw_files:
+        return
+
+    if not isinstance(task_dir, (str, os.PathLike)):
+        raise ValueError(
+            f"Invalid task directory for local_grader_files: {task_dir!r}"
+        )
+    raw_task_dir = os.fsdecode(os.fspath(task_dir))
+    if not raw_task_dir or not raw_task_dir.strip() or "\x00" in raw_task_dir:
+        raise ValueError(
+            f"Invalid task directory for local_grader_files: {task_dir!r}"
+        )
+
+    try:
+        task_root = Path(raw_task_dir).resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid task directory for local_grader_files: {exc}"
+        ) from exc
+
+    entries: dict[str, dict[str, str]] = {}
+    for rel_path in raw_files:
+        data = _read_local_grader_file(task_root, rel_path)
+        if data is not None:
+            entries[f"local_file:{rel_path}"] = {
                 "encoding": "base64",
-                "content": content,
+                "content": base64.b64encode(data).decode(),
             }
+    env_snapshot.update(entries)
 
 
 def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
@@ -266,7 +395,10 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
 
     # Save the full snapshot as JSON for grader
     snapshot_json_path = snapshot_dir / "env_snapshot.json"
-    _atomic_write_json(snapshot_json_path, snapshot)
+    # Each attempt has its own capture directory, even for the same trial.
+    _atomic_write_json(
+        snapshot_json_path, {**snapshot, "env_snapshot_id": snapshot_dir.name}
+    )
 
     # Also save binary files (screenshots, etc.) without clobbering env_snapshot.json
     # or duplicate basenames from distinct sandbox directories.
@@ -309,14 +441,43 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
     return str(snapshot_json_path)
 
 
+def inject_sandbox_files(
+    runner: SandboxRunner,
+    handle: ContainerHandle,
+    task_def: TaskDefinition,
+    task_dir: str,
+    *,
+    grader: bool = False,
+) -> None:
+    """Check the successful upload count before using the sandbox."""
+    if grader:
+        field = "sandbox_grader_files"
+        files = getattr(task_def, field, None)
+        injected = runner.inject_grader_files(handle, task_def, task_dir=task_dir)
+    else:
+        field = "sandbox_files"
+        files = getattr(task_def, field, None)
+        if not files:
+            # SandboxRunner uses the legacy manifest only without sandbox_files.
+            field = "environment.fixtures"
+            files = getattr(getattr(task_def, "environment", None), "fixtures", None)
+        injected = runner.inject_files(handle, task_def, task_dir=task_dir)
+
+    # A rejected write can leave a partial workspace without raising.
+    if files and injected < len(files):
+        raise RuntimeError(f"Incomplete {field} injection ({injected}/{len(files)})")
+
+
 def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
-                         model_config: dict, sandbox_image: str = None,
+                         model_config: dict, sandbox_image: str | None = None,
                          timeout: int = DEFAULT_AGENT_TIMEOUT_S,
                          gateway_port: int = 0,
                          ua_config: dict = None,
                          config_path: str | None = None,
-                         skip_cleanup_dirs: bool = False) -> dict:
+                         skip_cleanup_dirs: bool = False,
+                         *, on_unarchived_session: Callable[[str], None] | None = None) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
+    resolved_image = resolve_sandbox_image(sandbox_image)
     from .infra import (_resolve_config_path, cleanup_mock_services,
                         configure_tools, kill_mcp_bridges, reset_services,
                         restart_gateway, start_mock_services)
@@ -325,14 +486,14 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
     from claw_eval.runner.sandbox_runner import SandboxRunner
 
     task_def = TaskDefinition.from_yaml(task_yaml)
-    task_id = task_def.task_id
+    task_id = validate_task_id(task_def.task_id)
     raw_task_data = load_task_yaml(task_yaml)
     task_data = raw_task_data if isinstance(raw_task_data, dict) else {}
 
     try:
         # --- Start Docker container ---
         sandbox_cfg = SandboxConfig(
-            image=sandbox_image or "claw-eval-agent:latest",
+            image=resolved_image,
         )
         runner = SandboxRunner(sandbox_cfg)
 
@@ -342,16 +503,13 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         injector = None
         tool_ctx = None
         succeeded = False
+        session_file = None
 
         try:
             sandbox_url = handle.sandbox_url
 
             # --- Inject task files ---
-            n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
-            expected = len(task_def.sandbox_files) if task_def.sandbox_files else 0
-            log(f"  [sandbox] Injected {n_injected}/{expected} files into container")
-            if expected and n_injected < expected:
-                log(f"  [WARNING] inject_files: only {n_injected}/{expected} files injected")
+            inject_sandbox_files(runner, handle, task_def, task_dir)
 
             # --- Configure MCP with sandbox bridge ---
             if config_path is not None:
@@ -363,8 +521,9 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                     task_yaml, sandbox_url=sandbox_url
                 )
             cleanup_mock_services()
-            reset_services(task_yaml)
             start_mock_services(task_yaml, task_dir)
+            # The pinned services record successful health probes in their audit.
+            reset_services(task_yaml, after_start=True)
 
             active_config_path = _resolve_config_path(config_path, context=tool_ctx)
             try:
@@ -372,6 +531,10 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                     return {"task_id": task_id, "error": "Gateway restart timed out"}
             except RuntimeError as e:
                 return {"task_id": task_id, "error": f"Gateway user-bus check failed: {e}"}
+
+            # Reserve a common stem for snapshots and any pre-conversion archive.
+            snapshot_stem = f"{task_id}_{os.urandom(4).hex()}"
+            temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
 
             # --- Run openclaw agent ---
             session_id = f"claweval-{task_id}-{int(time.time())}-{os.getpid()}"
@@ -384,9 +547,10 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 and isinstance(ua_section, dict)
                 and ua_section.get("enabled", False)
             )
-            if ua_enabled:
+            dialogue = DialogueProgress() if ua_enabled else None
+            if dialogue is not None:
                 session_file = run_agent_with_user_agent(
-                    session_id, task_yaml, timeout, ua_config, agent_id=agent_id)
+                    session_id, task_yaml, timeout, ua_config, agent_id=agent_id, progress=dialogue)
             else:
                 session_file = run_agent(session_id, task_yaml, timeout,
                                          agent_id=agent_id)
@@ -395,49 +559,61 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 return {"task_id": task_id, "error": last_agent_error() or "No session file found"}
 
             # --- Inject grader-only files AFTER agent loop ---
-            n_grader = runner.inject_grader_files(handle, task_def, task_dir=task_dir)
-            if task_def.sandbox_grader_files and n_grader < len(task_def.sandbox_grader_files):
-                log(f"  [WARNING] inject_grader_files: only {n_grader}/{len(task_def.sandbox_grader_files)} files injected")
+            inject_sandbox_files(runner, handle, task_def, task_dir, grader=True)
 
             # --- Collect env snapshot + host local grader files before destroying container ---
             env_snapshot = collect_env_snapshot(sandbox_url, task_data)
             attach_local_grader_files(env_snapshot, task_def, task_dir)
-            # Use a temp path for snapshot (will be updated with actual trace path later)
-            snapshot_stem = f"{task_id}_{os.urandom(4).hex()}"
-            temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
             env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
 
-            # Pre-fetch mock-service audit data BEFORE finally stops mock services.
+            # An empty capture still belongs to this run. Without a path the
+            # converter would query the service again after teardown.
             audit_data_path = ""
-            try:
+            if task_data.get("services"):
                 from .session_trace_converter import fetch_audit_data
+
                 audit = fetch_audit_data(task_data)
-                if audit:
-                    audit_dir = os.path.join(trace_dir, "audit_snapshots")
-                    audit_data_path = os.path.join(audit_dir, f"{snapshot_stem}.json")
-                    _atomic_write_json(Path(audit_data_path), audit)
-                    log(f"  [audit] saved {list(audit.keys())} -> {audit_data_path}")
-            except Exception as audit_exc:
-                log(f"  [audit] WARN: failed to pre-fetch audit data: {audit_exc}")
+                audit_path = (
+                    Path(trace_dir) / "audit_snapshots" / f"{snapshot_stem}.json"
+                )
+                _atomic_write_json(audit_path, audit)
+                audit_data_path = str(audit_path)
+                log(f"  [audit] saved {list(audit)} -> {audit_path}")
 
             succeeded = True
 
         finally:
             cleanup_interrupt: BaseException | None = None
+
+            def cleanup_failed_task():
+                # Until conversion takes ownership, this may be the only copy.
+                archive = None
+                try:
+                    if session_file:
+                        from .pipeline import archive_session_alongside_trace
+
+                        archive = archive_session_alongside_trace(session_file, temp_trace_path)
+                        log(f"  [sandbox] Retained session: {archive or session_file}")
+                finally:
+                    if session_file and not archive and on_unarchived_session is not None:
+                        on_unarchived_session(session_file)
+                    if injector is not None and tool_ctx is not None:
+                        if skip_cleanup_dirs or (session_file and not archive):
+                            injector.cleanup(tool_ctx, skip_dirs=True)
+                        else:
+                            injector.cleanup(tool_ctx)
+
+            def cleanup_interrupted_handoff():
+                if succeeded and cleanup_interrupt is not None:
+                    cleanup_failed_task()
+
             teardown_steps = (
                 ("cleanup_mock_services", cleanup_mock_services),
                 ("kill_mcp_bridges", lambda: kill_mcp_bridges(task_yaml)),
-                (
-                    "injector.cleanup",
-                    (
-                        (lambda: injector.cleanup(tool_ctx, skip_dirs=True))
-                        if skip_cleanup_dirs
-                        else (lambda: injector.cleanup(tool_ctx))
-                    )
-                    if (not succeeded and injector is not None and tool_ctx is not None)
-                    else None,
-                ),
+                ("injector.cleanup", cleanup_failed_task if not succeeded else None),
                 ("stop_container", lambda: runner.stop_container(handle)),
+                # An interrupt during teardown also prevents handoff to conversion.
+                ("interrupted handoff", cleanup_interrupted_handoff),
             )
             for step_name, step_fn in teardown_steps:
                 if step_fn is None:
@@ -460,26 +636,36 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             "task_id": task_id,
             "session_file": session_file,
             "session_id": session_id,
+            "dialogue": dialogue,
             "env_snapshot_path": env_snapshot_path,
             "audit_data_path": audit_data_path,
         }
 
     except Exception as e:
-        return {"task_id": task_id, "error": str(e)}
+        return {"task_id": task_id, "error": trial_error_message(e)}
 
 
-def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
-                               trace_dir: str, judge_config: dict,
-                               env_snapshot_path: str = None,
-                               session_id: str = "",
-                               mock_port_offset: int = 0,
-                               audit_data_path: str = None) -> dict:
+def convert_and_grade_sandbox(
+    task_id: str,
+    session_file: str,
+    task_yaml: str,
+    trace_dir: str,
+    judge_config: dict,
+    env_snapshot_path: str = None,
+    session_id: str = "",
+    mock_port_offset: int = 0,
+    audit_data_path: str = None,
+    dialogue: DialogueProgress | None = None,
+    *,
+    task_snapshot: str | None = None,
+) -> dict:
     """Convert openclaw session trace and grade for a sandbox task.
 
     *audit_data_path* (optional) points to a pre-saved audit JSON file.
     When provided, the converter reads this file instead of fetching live
     mock services, preventing cross-trial audit contamination.
     """
+    task_id = validate_task_id(task_id)
     from .infra import cleanup_session
     from .pipeline import phase_convert, phase_grade
     result = {
@@ -489,9 +675,24 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
     }
     try:
         trace_file = os.path.join(trace_dir, f"{task_id}_{os.urandom(4).hex()}.jsonl")
-        if not phase_convert(session_file, task_yaml, trace_file,
-                             mock_port_offset=mock_port_offset,
-                             audit_data_path=audit_data_path):
+        # save_env_snapshot uses the capture directory name as the ID.
+        # Bind it before the first grade without reading large media again.
+        capture_id = None
+        if env_snapshot_path:
+            path = Path(env_snapshot_path)
+            if path.name == "env_snapshot.json" and path.parent.name.endswith(
+                "_snapshot"
+            ):
+                capture_id = path.parent.name
+        if not phase_convert(
+            session_file,
+            task_snapshot or task_yaml,
+            trace_file,
+            mock_port_offset=mock_port_offset,
+            audit_data_path=audit_data_path,
+            dialogue=dialogue,
+            env_snapshot_id=capture_id,
+        ):
             result["error"] = "Trace conversion failed"
             return result
 
@@ -505,10 +706,15 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
         if result["session_archive_file"]:
             cleanup_session(session_file, session_id)
 
-        scores = phase_grade(trace_file, task_yaml, judge_config,
-                             env_snapshot_path=env_snapshot_path)
+        scores = phase_grade(
+            trace_file,
+            task_yaml,
+            judge_config,
+            env_snapshot_path=env_snapshot_path,
+            task_snapshot=task_snapshot,
+        )
         result.update(scores)
         result["trace_file"] = trace_file
     except Exception as e:
-        result["error"] = str(e)
+        result["error"] = trial_error_message(e)
     return result

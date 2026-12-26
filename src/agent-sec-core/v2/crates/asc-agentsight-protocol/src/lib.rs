@@ -8,6 +8,12 @@ pub use asc_file_policy::{
     FileProtectionTopologyMode, FileProtections,
 };
 
+/// Schema version for a process-tree Binding plan.
+pub const AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION: u16 = 2;
+
+/// Schema version for a Binding plan with a verified cgroup identity.
+pub const AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION: u16 = 3;
+
 /// Media type of the `AgentSight` version-1 file-protection payload.
 pub const FILE_PROTECTION_POLICY_MEDIA_TYPE: &str =
     "application/vnd.agentsight.file-protection.v1+json";

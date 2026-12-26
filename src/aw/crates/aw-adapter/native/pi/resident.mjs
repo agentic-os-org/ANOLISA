@@ -6,7 +6,9 @@ import { randomUUID } from "node:crypto";
 import { inputBoundary } from "./submission.mjs";
 import { expandsSkill, prepareSkill } from "./skills.mjs";
 
-async function bounded(promise, milliseconds) {
+const teardownMs = 12000;
+
+async function bounded(promise, milliseconds = teardownMs) {
   let timer;
   try {
     return await Promise.race([promise, new Promise((_, reject) => {
@@ -25,7 +27,6 @@ export async function runWorker(app, sdk, core, args, {
 } = {}) {
   const active = new Map();
   const closed = new WeakSet();
-  let poisoned = false;
 
   const closeSession = async (session) => {
     const record = active.get(session);
@@ -39,32 +40,39 @@ export async function runWorker(app, sdk, core, args, {
     record.scope.failed = true;
     record.inputAbort?.abort();
     record.closing = (async () => {
+      let nativeDrained = false;
       try {
-        try {
-          await bounded((async () => {
-            await record.abort();
-            await record.pending?.catch(() => {});
-            record.bridge.dispose();
-            await record.dispose();
-            await record.bridge.sessionEnd(reason);
-          })(), 12000);
-        } finally {
-          await record.scope.close();
-        }
-        if (startup.resident_policy_reload) await record.scope.release();
-        active.delete(session);
-        closed.add(session);
+        const deadline = performance.now() + teardownMs;
+        await bounded((async () => {
+          await record.abort();
+          await record.pending?.catch(() => {});
+          record.bridge.dispose();
+          await record.dispose();
+        })());
+        nativeDrained = true;
+        await bounded(record.bridge.sessionEnd(reason), deadline - performance.now());
       } catch (error) {
-        poisoned = true;
-        throw error;
+        if (!nativeDrained) throw error;
+        process.stderr.write("AW Pi session end was not confirmed\n");
+      } finally {
+        try {
+          await record.scope.close();
+          // Keep the reservation if native work might still be running.
+          if (nativeDrained && startup.resident_policy_reload) await record.scope.release();
+        } catch {
+          process.stderr.write("AW Pi scope cleanup was not confirmed\n");
+        } finally {
+          active.delete(session);
+          closed.add(session);
+        }
       }
     })();
     return await record.closing;
   };
 
   const createSession = async (options = {}) => {
-    if (poisoned) throw new Error("AW worker requires restart after failed task cleanup");
     const scope = createScope();
+    scope.sessionScoped = true;
     const cwd = realpathSync(options.cwd ?? process.cwd());
     let session;
     let record;
@@ -96,7 +104,6 @@ export async function runWorker(app, sdk, core, args, {
       if (!(session instanceof sdk.AgentSession) || !(session.agent instanceof core.Agent)
           || realpathSync(session.sessionManager.getCwd()) !== cwd || active.has(session))
         throw new Error("Pi factory must return a fresh SDK session with the admitted cwd");
-      if (poisoned) throw new Error("AW worker requires restart after failed task cleanup");
       const nativeStream = session.agent.streamFunction;
       if (typeof nativeStream !== "function") throw new Error("Pi requires its public model stream function");
       const bridge = installSessionBridge(session, cwd, scope, policy);
@@ -213,15 +220,22 @@ export async function runWorker(app, sdk, core, args, {
               await (record ? record.abort() : session.abort());
               record?.bridge.dispose();
               await (record ? record.dispose() : session.dispose());
-            })(), 12000);
+            })());
           }
         } finally {
           await scope.close();
         }
         if (startup.resident_policy_reload) await scope.release();
       } catch (cleanupError) {
-        poisoned = true;
-        throw new AggregateError([error, cleanupError], "AW task creation cleanup failed");
+        // A failed acknowledgement may already include the same cached close rejection.
+        const original = error instanceof AggregateError && error.errors.length === 2 &&
+          error.errors[1] === cleanupError ? error.errors[0] : error;
+        const recovery = "session retired and worker remains usable for new sessions";
+        const message = cleanupError?.message;
+        const cleanup = typeof message === "string" && message.includes("worker restart required")
+          ? new Error(message.replaceAll("worker restart required", recovery))
+          : cleanupError;
+        throw new AggregateError([original, cleanup], `AW Pi session creation cleanup failed; ${recovery}`);
       }
       throw error;
     }

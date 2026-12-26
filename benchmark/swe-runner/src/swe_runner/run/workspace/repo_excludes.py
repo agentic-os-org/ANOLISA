@@ -24,6 +24,33 @@ from swe_runner.run.workspace.patch_policy import REPO_EXCLUDE_RULES
 logger = logging.getLogger(__name__)
 
 
+def _trim_unescaped_trailing_spaces(line: bytes) -> bytes:
+    end = len(line)
+    while end and line[end - 1] == ord(" "):
+        backslashes = 0
+        index = end - 2
+        while index >= 0 and line[index] == ord("\\"):
+            backslashes += 1
+            index -= 1
+        if backslashes % 2:
+            break
+        end -= 1
+    return line[:end]
+
+
+def _existing_exclude_rules(existing: bytes) -> set[bytes]:
+    lines = existing.split(b"\n")
+    if lines and lines[0].startswith(b"\xef\xbb\xbf"):
+        lines[0] = lines[0][3:]
+    rules: set[bytes] = set()
+    for line in lines:
+        line = line.split(b"\x00", 1)[0]
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        rules.add(_trim_unescaped_trailing_spaces(line))
+    return rules
+
+
 def install_repo_exclude_rules(repo_dir: Path, *, instance_id: str) -> None:
     """Append runner patch-exclusion rules into ``.git/info/exclude``.
 
@@ -49,14 +76,17 @@ def install_repo_exclude_rules(repo_dir: Path, *, instance_id: str) -> None:
     info_dir = git_dir / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
     exclude_path = info_dir / "exclude"
-    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
-    existing_lines = {line.strip() for line in existing.splitlines()}
-    missing = [line for line in REPO_EXCLUDE_RULES if line not in existing_lines]
+    # Git treats this file as bytes and existing entries may use a local
+    # encoding, so append rules without round-tripping the file through UTF-8.
+    existing = exclude_path.read_bytes() if exclude_path.exists() else b""
+    existing_lines = _existing_exclude_rules(existing)
+    missing = [line for line in REPO_EXCLUDE_RULES if line.encode("utf-8") not in existing_lines]
     if not missing:
         return
 
-    prefix = "" if not existing or existing.endswith("\n") else "\n"
-    exclude_path.write_text(existing + prefix + "\n".join(missing) + "\n", encoding="utf-8")
+    prefix = b"" if not existing or existing.endswith(b"\n") else b"\n"
+    rules = b"\n".join(line.encode("utf-8") for line in missing) + b"\n"
+    exclude_path.write_bytes(existing + prefix + rules)
     logger.info(
         "REPO_EXCLUDE_INSTALLED instance=%s path=%s added=%d",
         instance_id,

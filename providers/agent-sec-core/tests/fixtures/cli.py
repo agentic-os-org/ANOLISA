@@ -28,7 +28,9 @@ if "scan-pii" in sys.argv:
     source = sys.argv[sys.argv.index("--source") + 1]
     if case.get("pii"):
         risk = re.search(case.get("pii_pattern", "SENSITIVE"), text) is not None
-        case["stdout"] = {"ok": True, "verdict": "deny" if risk else "pass",
+        warning = case.get("pii_warning")
+        verdict = "warn" if warning and warning in text else "pass"
+        case["stdout"] = {"ok": True, "verdict": "deny" if risk else verdict,
                           "summary": {"source": source, "truncated": False,
                                       "bytes_scanned": len(text.encode())}}
         summary = case["stdout"]["summary"]
@@ -46,6 +48,10 @@ if "scan-pii" in sys.argv:
             case["stdout"]["redacted_text"] = re.sub(
                 case.get("pii_pattern", "SENSITIVE"), "[MASKED]", text
             )
+            if warning:
+                case["stdout"]["redacted_text"] = case["stdout"]["redacted_text"].replace(
+                    warning, "[MASKED]"
+                )
             case.update(case.get("redactions_by_text", {}).get(text, case.get("redaction", {})))
 time.sleep(case.get("sleep", 0))
 sys.stderr.write(case.get("stderr", "") + "e" * case.get("stderr_repeat", 0))

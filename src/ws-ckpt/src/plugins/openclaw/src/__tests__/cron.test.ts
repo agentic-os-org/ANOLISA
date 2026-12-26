@@ -7,6 +7,7 @@ vi.mock("fs", () => ({
   rmdirSync: vi.fn(),
   accessSync: vi.fn(),
   statSync: vi.fn(),
+  lstatSync: vi.fn(),
   realpathSync: { native: vi.fn() },
   constants: { X_OK: 1 },
 }));
@@ -16,10 +17,12 @@ vi.mock("../commands.js", async (importOriginal) => ({
   runCrontab: vi.fn(),
 }));
 
-import { accessSync, statSync, mkdirSync, realpathSync, rmdirSync } from "fs";
+import { accessSync, statSync, lstatSync, mkdirSync, realpathSync, rmdirSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
   LOCK_DIR,
+  dedupeCronSchedules,
+  trimCronPadding,
   validateCronExpr,
   parseSchedulesUpdate,
   CrontabManager,
@@ -30,6 +33,7 @@ const mockRunCrontab = runCrontab as ReturnType<typeof vi.fn>;
 const mockMkdirSync = mkdirSync as ReturnType<typeof vi.fn>;
 const mockAccessSync = vi.mocked(accessSync);
 const mockStatSync = vi.mocked(statSync);
+const mockLstatSync = vi.mocked(lstatSync);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -38,6 +42,9 @@ beforeEach(() => {
   mockMkdirSync.mockImplementation(() => undefined);
   mockAccessSync.mockImplementation(() => undefined);
   mockStatSync.mockReturnValue({ isFile: () => true } as ReturnType<typeof statSync>);
+  mockLstatSync.mockImplementation(() => {
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
 });
 
 afterEach(() => {
@@ -77,9 +84,29 @@ describe("validateCronExpr", () => {
   ])("rejects line breaks and percent in %j", (expr) => {
     expect(validateCronExpr(expr)).toBe(false);
   });
+
+  it.each(["# 0 * * *", "PATH=/tmp 0 * * *", "0\u000b* * * *", "0\u007f * * * *"])(
+    "rejects comment, assignment and control tokens in %j",
+    (expr) => {
+      // Comment/assignment fields cannot be recognized as plugin-owned
+      // by CRON_JOB, so a schedule written from them could never be
+      // listed or removed. Control tokens are rejected by validator
+      // policy even where the ownership matcher would still match.
+      expect(validateCronExpr(expr)).toBe(false);
+    },
+  );
 });
 
 describe("parseSchedulesUpdate", () => {
+  it("keeps the first occurrence and removes legacy duplicates in one edit", () => {
+    const a = "0 * * * *", b = "5 4 * * *";
+    const old = [a, b, a];
+    expect(parseSchedulesUpdate("set " + JSON.stringify([a, b, "  " + a + "  "]), [])).toEqual({ schedules: [a, b] });
+    expect(parseSchedulesUpdate("remove " + a, old)).toEqual({ schedules: [b] });
+    expect(parseSchedulesUpdate("add " + b, old)).toEqual({ schedules: [a, b] });
+    expect(old).toEqual([a, b, a]);
+  });
+
   it("add valid expression", () => {
     const r = parseSchedulesUpdate('add "0 * * * *"', []);
     expect("schedules" in r && r.schedules).toEqual(["0 * * * *"]);
@@ -198,14 +225,14 @@ describe("parseSchedulesUpdate", () => {
 const legacyArgs = String.raw`checkpoint -w '/ws' -i "cron-$(date +\%s)" -m "scheduled snapshot" --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
 
 describe("CrontabManager.sync", () => {
-  it.each(["./app", "ws-existing"])("rejects lossy cwd decoding for %s", async (workspace) => {
+  it.each(["./app", "ws-abc123"])("rejects lossy cwd decoding for %s", async (workspace) => {
     // A string lookup would silently select the valid sibling /session-�.
     const raw = Buffer.concat([Buffer.from("/session-"), Buffer.from([0xff])]);
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     vi.mocked(realpathSync.native).mockImplementation((_path, encoding: unknown) =>
       encoding === "buffer" ? raw : raw.toString("utf8"),
     );
-    if (workspace === "ws-existing") vi.stubEnv("PATH", "bin");
+    if (workspace === "ws-abc123") vi.stubEnv("PATH", "bin");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       expect(await CrontabManager.sync(workspace, ["5 4 * * *"])).toBe(false);
@@ -269,7 +296,10 @@ describe("CrontabManager.sync", () => {
     ["a\\b", "/launch/session/a\\b"],
     [".", "/launch/session"],
     ["..", "/launch"],
-    ["ws-abc", "ws-abc"],
+    ["ws-abc123", "ws-abc123"],
+    ["ws-abc123-2", "ws-abc123-2"],
+    ["ws-project", "/launch/session/ws-project"],
+    ["ws-abc", "/launch/session/ws-abc"],
     ["/project", "/project"],
   ])("keeps the CLI target for %s across resync and removal", async (selector, target) => {
     const other = `0 9 * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/other/project'")}\n`;
@@ -505,6 +535,14 @@ describe("cron executable discovery", () => {
     },
   );
 
+  it.each(["# 0 * * *", "PATH=/tmp 0 * * *", "not-a-cron"])(
+    "fails closed on unownable schedule %j before touching crontab",
+    async (schedule) => {
+      expect(await CrontabManager.sync("/ws", [schedule])).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    },
+  );
+
   it("fails closed when a schedule contains % before reading or writing crontab", async () => {
     expect(await CrontabManager.sync("/ws", ["0 * * * *%id"])).toBe(false);
     expect(mockRunCrontab).not.toHaveBeenCalled();
@@ -687,6 +725,13 @@ describe("CrontabManager.listInstalled", () => {
     expect(result).toEqual(["0 * * * *"]);
   });
 
+  it("keeps all five fields when the line is indented", async () => {
+    const line = `  0 2 * * 1 ws-ckpt ${legacyArgs}`;
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: line + "\n", stderr: "" });
+
+    expect(await CrontabManager.listInstalled("/ws")).toEqual(["0 2 * * 1"]);
+  });
+
   it("returns empty for no match", async () => {
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "other line\n", stderr: "" });
     expect(await CrontabManager.listInstalled("/ws")).toEqual([]);
@@ -856,6 +901,38 @@ describe("withLock failure diagnostics", () => {
     }
   });
 
+  it("non-directory lock path reports rm recovery instead of rmdir", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      mockLstatSync.mockReturnValue({
+        isDirectory: () => false,
+        isSymbolicLink: () => false,
+        isFile: () => true,
+      } as ReturnType<typeof statSync>);
+      mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+      const diagnostics: CronSyncDiagnostics = {};
+      const pending = CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics });
+      await vi.advanceTimersByTimeAsync(5100);
+
+      expect(await pending).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(diagnostics.lockError?.kind).toBe("timeout");
+      expect(diagnostics.lockError?.message).toContain("regular file");
+      expect(diagnostics.lockError?.message).toContain("not a directory");
+      expect(diagnostics.lockError?.message).toContain(`\`rm ${LOCK_DIR}\``);
+      expect(diagnostics.lockError?.message).not.toContain(`\`rmdir`);
+      expect(warnSpy.mock.calls[0][0]).toContain(`\`rm ${LOCK_DIR}\``);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { code: "EACCES", message: "permission denied", expectedDetail: "EACCES: permission denied" },
     { code: "EROFS", message: "read-only file system", expectedDetail: "EROFS: read-only file system" },
@@ -1013,5 +1090,75 @@ describe("withLock failure diagnostics", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+});
+
+describe("dedupeCronSchedules and CrontabManager.sync deduplication", () => {
+  it("trims only leading/trailing spaces and tabs without stripping newlines", () => {
+    expect(trimCronPadding("  \t0 * * * *\t  ")).toBe("0 * * * *");
+    expect(trimCronPadding("0 * * * *\n")).toBe("0 * * * *\n");
+    expect(trimCronPadding("\r0 * * * *")).toBe("\r0 * * * *");
+  });
+
+  it("deduplicates schedules by space/tab-trimmed expression while preserving first-seen order", () => {
+    expect(
+      dedupeCronSchedules([
+        "  30 2 * * *  ",
+        "0 * * * *",
+        "\t30 2 * * *\t",
+        "15 4 * * 1-5",
+        "0 * * * *",
+      ]),
+    ).toEqual(["30 2 * * *", "0 * * * *", "15 4 * * 1-5"]);
+  });
+
+  it("CrontabManager.sync emits each normalized schedule once in first-seen order", async () => {
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") {
+        return { exitCode: 1, stdout: "", stderr: "no crontab for user" };
+      }
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const ok = await CrontabManager.sync("/my/ws", [
+      "  0 * * * *  ",
+      "30 2 * * *",
+      "0 * * * *",
+      "\t30 2 * * *\t",
+      "45 5 * * 1-5",
+    ]);
+    expect(ok).toBe(true);
+    const lines = written.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^0 \* \* \* \* /);
+    expect(lines[1]).toMatch(/^30 2 \* \* \* /);
+    expect(lines[2]).toMatch(/^45 5 \* \* 1-5 /);
+  });
+
+  it("CrontabManager.sync replaces existing duplicates and preserves unrelated crontab lines", async () => {
+    const existing = [
+      "# user backup job",
+      "10 3 * * * /usr/local/bin/backup.sh",
+      '0 * * * * /usr/bin/ws-ckpt checkpoint -w \'/my/ws\' -s "cron-$(date +\\%s)" -m "scheduled snapshot" --metadata \'{"auto":true,"type":"cron"}\' >/dev/null 2>&1',
+      '0 * * * * /usr/bin/ws-ckpt checkpoint -w \'/my/ws\' -s "cron-$(date +\\%s)" -m "scheduled snapshot" --metadata \'{"auto":true,"type":"cron"}\' >/dev/null 2>&1',
+    ].join("\n") + "\n";
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") {
+        return { exitCode: 0, stdout: existing, stderr: "" };
+      }
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const ok = await CrontabManager.sync("/my/ws", ["  0 * * * *  ", "0 * * * *"]);
+    expect(ok).toBe(true);
+    const lines = written.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe("# user backup job");
+    expect(lines[1]).toBe("10 3 * * * /usr/local/bin/backup.sh");
+    expect(lines[2]).toMatch(/^0 \* \* \* \* /);
   });
 });

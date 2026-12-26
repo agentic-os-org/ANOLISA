@@ -1474,7 +1474,26 @@ impl AdapterManager {
         // Re-validate the receipt before acting on it (forged-state guard).
         let mut claim_allowed_roots = driver.allowed_external_roots(&ctx);
         trust.extend_allowed_roots(&framework, &mut claim_allowed_roots);
-        claim.validate_with_trust(
+        // A never-published QwenPaw destination may now be a foreign link.
+        // Validate its location (including ancestors), not its target. Keep
+        // the normal receipt and integrity checks for everything else.
+        let mut validation_claim;
+        let checked = if let Some((id, path)) = super::qwenpaw::unpublished_plugin_location(&claim)
+        {
+            use super::claim::{ClaimValidationError, validate_external_link_location};
+            validate_external_link_location(path, &claim_allowed_roots).map_err(|source| {
+                ClaimValidationError::ExternalPath {
+                    id: id.to_string(),
+                    source,
+                }
+            })?;
+            validation_claim = claim.clone();
+            validation_claim.resources.retain(|r| r.id != id);
+            &validation_claim
+        } else {
+            &claim
+        };
+        checked.validate_with_trust(
             &self.layout,
             &claim_allowed_roots,
             &trust.target_roots,
@@ -2907,6 +2926,67 @@ impl AdapterOps for ManagerOps {
         }
     }
 
+    fn create_private_dir(&self, parent: &Path, prefix: &str) -> Result<PathBuf, AdapterError> {
+        validate_ops_path(parent, &self.allowed_roots)?;
+        reject_symlink(parent)?;
+        if prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(AdapterError::Io {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid staging directory prefix",
+                ),
+            });
+        }
+        std::fs::create_dir_all(parent).map_err(|source| AdapterError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)
+            .map(tempfile::TempDir::keep)
+            .map_err(|source| AdapterError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })
+    }
+
+    fn rename_dir_noreplace(&self, source: &Path, dest: &Path) -> Result<(), AdapterError> {
+        validate_ops_path(source, &self.allowed_roots)?;
+        validate_ops_path(dest, &self.allowed_roots)?;
+        reject_symlink(source)?;
+        let metadata =
+            std::fs::symlink_metadata(source).map_err(|source_err| AdapterError::Io {
+                path: source.to_path_buf(),
+                source: source_err,
+            })?;
+        if !metadata.file_type().is_dir() {
+            return Err(AdapterError::Io {
+                path: source.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "exclusive directory rename requires a directory source",
+                ),
+            });
+        }
+        #[cfg(unix)]
+        let result = super::link_transaction::rename(source, dest, false);
+        #[cfg(not(unix))]
+        let result: std::io::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "exclusive directory renames require Linux or macOS",
+        ));
+        result.map_err(|source_err| AdapterError::Io {
+            path: dest.to_path_buf(),
+            source: source_err,
+        })
+    }
+
     fn write_file(&self, path: &Path, contents: &[u8]) -> Result<(), AdapterError> {
         validate_ops_path(path, &self.allowed_roots)?;
         // Refuse to write through an existing symlink at `path`: following it
@@ -4228,6 +4308,7 @@ fn plan_disable_report(claim: &AdapterClaim) -> DisableReport {
             }
             None
         }
+        DriverPayload::QwenPaw(q) if q.never_published => None,
         DriverPayload::QwenPaw(q) => {
             cleanup_ids.push(&q.plugin_resource);
             Some((q.plugin_resource.as_str(), "uninstall"))
@@ -9688,6 +9769,8 @@ dest = "{datadir}/skills"
             driver_payload: DriverPayload::QwenPaw(QwenPawClaim {
                 home_resource: "qwenpaw_home".to_string(),
                 plugin_resource: "qwenpaw_plugin".to_string(),
+                ownership_token: None,
+                never_published: false,
             }),
         };
 

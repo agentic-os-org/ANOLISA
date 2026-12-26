@@ -39,12 +39,17 @@ Exit codes:
     2 - Invalid arguments / config not found
 """
 from __future__ import annotations
-
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
 from typing import Iterable
+from credential_validation import CredentialError, clean_credential
+from probe_paths import (
+    expand_config_path as _expand_path,
+    validate_config_target as _validate_config_target,
+)
 
 try:
     import yaml
@@ -60,27 +65,69 @@ DEFAULT_CONFIG = REPO_DIR / "claw-eval" / "config.yaml"
 ROLE_KEYS = ("model", "judge", "user_agent_model")
 
 
-def _mask(api_key: str) -> str:
-    if not api_key:
+def _configure_stdio_safe() -> None:
+    """Prevent UnicodeEncodeError when printing non-ASCII replies under ASCII locales."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _mask(api_key: object) -> str:
+    if api_key is None:
         return "<empty>"
-    if len(api_key) <= 8:
+    text = str(api_key).strip()
+    if not text:
+        return "<empty>"
+    if len(text) <= 8:
         return "***"
-    return f"{api_key[:4]}...{api_key[-4:]}"
+    return f"{text[:4]}...{text[-4:]}"
 
 
-def collect_targets_from_config(path: Path) -> list[dict]:
+def _clean_credential_field(role: str, field: str, value: object) -> str:
+    """Validate and strip one string credential field from YAML config."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"section '{role}' field '{field}' must be a string, got {type(value).__name__}"
+        )
+    try:
+        return clean_credential(f"section '{role}' field '{field}'", value)
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def collect_targets_from_config(path: Path | str) -> list[dict]:
     """Return one entry per role in the yaml that has all required fields."""
-    if not path.exists():
-        raise FileNotFoundError(path)
-    with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+    resolved = _expand_path(path)
+    _validate_config_target(resolved, raw=path)
+    if not resolved.exists():
+        raise FileNotFoundError(resolved)
+    with open(resolved, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"config root must be a YAML mapping, got {type(data).__name__}"
+        )
 
     targets: list[dict] = []
     for role in ROLE_KEYS:
-        section = data.get(role) or {}
-        api_key = section.get("api_key")
-        base_url = section.get("base_url")
-        model_id = section.get("model_id")
+        section = data.get(role)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            raise ValueError(
+                f"section '{role}' must be a mapping, got {type(section).__name__}"
+            )
+        api_key = _clean_credential_field(role, "api_key", section.get("api_key"))
+        base_url = _clean_credential_field(role, "base_url", section.get("base_url"))
+        model_id = _clean_credential_field(role, "model_id", section.get("model_id"))
         if not (api_key and base_url and model_id):
             continue
         targets.append({
@@ -116,13 +163,13 @@ def test_one(target: dict, timeout: float, max_tokens: int) -> dict:
             "reply": "",
         }
 
-    client = OpenAI(
-        api_key=target["api_key"],
-        base_url=target["base_url"],
-        timeout=timeout,
-    )
     start = time.monotonic()
     try:
+        client = OpenAI(
+            api_key=target["api_key"],
+            base_url=target["base_url"],
+            timeout=timeout,
+        )
         resp = client.chat.completions.create(
             model=target["model_id"],
             messages=[{"role": "user", "content": "ping"}],
@@ -130,7 +177,38 @@ def test_one(target: dict, timeout: float, max_tokens: int) -> dict:
             temperature=0,
         )
         latency_ms = int((time.monotonic() - start) * 1000)
-        reply = (resp.choices[0].message.content or "").strip()
+        choices = getattr(resp, "choices", None)
+        if not choices:
+            gateway_err = getattr(resp, "error", None)
+            detail = (
+                f"gateway error: {gateway_err}"
+                if gateway_err
+                else "empty choices in completion response"
+            )
+            return {
+                "ok": False,
+                "error": detail,
+                "latency_ms": latency_ms,
+                "reply": "",
+            }
+        message = getattr(choices[0], "message", None)
+        if message is None:
+            return {
+                "ok": False,
+                "error": "missing message in completion choice",
+                "latency_ms": latency_ms,
+                "reply": "",
+            }
+        raw_content = getattr(message, "content", None)
+        if isinstance(raw_content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in raw_content
+                if isinstance(part, dict) and part.get("text") is not None
+            ]
+            reply = " ".join(p for p in parts if p).strip()
+        else:
+            reply = (str(raw_content) if raw_content is not None else "").strip()
         return {"ok": True, "error": "", "latency_ms": latency_ms, "reply": reply}
     except Exception as exc:
         latency_ms = int((time.monotonic() - start) * 1000)
@@ -185,7 +263,7 @@ Examples:
   %(prog)s --api-key sk-xxx --base-url https://api.example.com/v1 --model-id qwen3.6-plus
         """,
     )
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG),
+    parser.add_argument("--config", default=None,
                         help=f"YAML config to read (default: {DEFAULT_CONFIG})")
     parser.add_argument("--api-key", help="Test this key directly (skips YAML).")
     parser.add_argument("--base-url", help="Base URL when using --api-key.")
@@ -197,26 +275,63 @@ Examples:
     parser.add_argument("--no-dedupe", action="store_true",
                         help="Test every role even if credentials are identical.")
     args = parser.parse_args(argv)
+    _configure_stdio_safe()
 
-    if args.api_key:
-        if not (args.base_url and args.model_id):
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        print("Error: --timeout must be a finite positive number", file=sys.stderr)
+        return 2
+    if args.max_tokens <= 0:
+        print("Error: --max-tokens must be a positive integer", file=sys.stderr)
+        return 2
+
+    explicit_config: Path | None = None
+    if args.config is not None:
+        try:
+            explicit_config = _expand_path(args.config)
+            _validate_config_target(explicit_config, raw=args.config)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if any(flag is not None for flag in (args.api_key, args.base_url, args.model_id)):
+        try:
+            api_key = clean_credential("--api-key", args.api_key or "")
+            base_url = clean_credential("--base-url", args.base_url or "")
+            model_id = clean_credential("--model-id", args.model_id or "")
+        except CredentialError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if not api_key:
+            if args.api_key is None:
+                print(
+                    "Error: --api-key is required with --base-url or --model-id",
+                    file=sys.stderr,
+                )
+            else:
+                print("Error: --api-key must not be empty", file=sys.stderr)
+            return 2
+        if not (base_url and model_id):
             print("Error: --base-url and --model-id are required with --api-key",
                   file=sys.stderr)
             return 2
         targets = [{
             "role": "cli",
-            "api_key": args.api_key,
-            "base_url": args.base_url,
-            "model_id": args.model_id,
+            "api_key": api_key,
+            "base_url": base_url,
+            "model_id": model_id,
         }]
     else:
+        config_path = explicit_config if explicit_config is not None else DEFAULT_CONFIG
         try:
-            targets = collect_targets_from_config(Path(args.config))
+            targets = collect_targets_from_config(config_path)
         except FileNotFoundError as exc:
             print(f"Error: config not found: {exc}", file=sys.stderr)
             return 2
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+            print(f"Error: invalid config: {exc}", file=sys.stderr)
+            return 2
         if not targets:
-            print(f"Error: no model/judge/user_agent_model entries in {args.config}",
+            print(f"Error: no model/judge/user_agent_model entries in {config_path}",
                   file=sys.stderr)
             return 2
         if not args.no_dedupe:

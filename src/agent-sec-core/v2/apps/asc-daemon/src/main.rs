@@ -4,6 +4,8 @@ mod skill_sec;
 
 use runtime_path::RuntimeLease;
 
+use std::ffi::OsStr;
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -51,7 +53,7 @@ const FINAL_PASS_BUDGET: Duration = Duration::from_secs(5);
 /// The telemetry runtime's own shutdown grace, reserved at the end of the
 /// unit stop budget.
 const TELEMETRY_SHUTDOWN: Duration = Duration::from_secs(2);
-const FALLBACK_POLICY_DATABASE: &str = "/var/lib/agent-sec/policy/policy-state.db";
+const DEFAULT_POLICY_DATABASE: &str = "/var/lib/agent-sec/policy/policy-state.db";
 
 fn main() -> ExitCode {
     let startup_started = Instant::now();
@@ -99,12 +101,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let data_dir = paths.override_dir.as_ref().unwrap_or(&paths.system_dir);
-    let fallback = paths
-        .override_dir
-        .is_none()
-        .then(|| Path::new(FALLBACK_POLICY_DATABASE));
-    let repository = select_policy_database_path(&data_dir.join("policy-state.db"), fallback)
+    let selected = match paths.override_dir {
+        Some(dir) => select_policy_database_path(&dir.join("policy-state.db"), None),
+        None => select_policy_database_path(
+            &paths.system_dir.join("policy-state.db"),
+            Some(Path::new(DEFAULT_POLICY_DATABASE)),
+        ),
+    };
+    let repository = selected
         .map_err(std::io::Error::other)
         .and_then(|path| {
             tracing::info!(target: "asc_process_diagnostic", path = %path.display(), "Policy database selected");
@@ -182,7 +186,7 @@ async fn run(
     let mapping_path = std::path::Path::new("/etc/agent-sec/agent-types.json");
     let agent_types = agent_types::load(mapping_path).map_err(|error| {
         let reason = format!(
-            "automatic deployment paused: {}: {error}",
+            "automatic process policy deployment paused: {}: {error}",
             mapping_path.display()
         );
         telemetry.report(&reason);
@@ -354,7 +358,11 @@ async fn run(
             let queue = policy_runtime.enqueuer();
             move || queue.request_scope_cleanup()
         });
-    if let Err(error) = pap.recover_scopes() {
+    let initializing = pap.clone();
+    let recovered = tokio::task::spawn_blocking(move || initializing.recover_scopes())
+        .await
+        .unwrap_or(Err(asc_pap::PapError::Unavailable));
+    if let Err(error) = recovered {
         report_error(telemetry, &error);
         let stop = tokio::time::Instant::now() + RUNTIME_DRAIN_BUDGET;
         drain_runtimes(skill_worker, discovery_registry, policy_runtime, stop).await;
@@ -365,6 +373,9 @@ async fn run(
         );
     }
     let cleanup = pap.clone();
+    // After a burst of scope removals, resident memory can stay high even after
+    // discovery workers exit. Measure live allocations and allocator retention before
+    // considering idle reclamation. Keep reclamation off the policy revocation path.
     if let Err(error) = policy_runtime.set_scope_cleanup(move || {
         if let Err(error) = cleanup.sweep_deleting_scopes() {
             tracing::warn!(target: "asc_process_diagnostic", %error,
@@ -655,6 +666,17 @@ fn stop_background_jobs(
     discovery_ok && policies_ok
 }
 
+fn audit_cache_kib(value: Option<&OsStr>) -> Result<Option<NonZeroU16>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .map(Some)
+        .ok_or("invalid AGENT_SEC_AUDIT_CACHE_KIB (expected 1..65535), using SQLite default")
+}
+
 fn event_finalizer(
     telemetry: &asc_observability::TelemetryRuntime,
 ) -> Result<(Finalizer, sinks::DurableSinks, QueryHandler), asc_event_sink::SinkError> {
@@ -677,9 +699,15 @@ fn event_finalizer(
             "agent-sec-daemon: observability query storage unavailable; initialization failed",
         );
     }
-    let sinks = Arc::new(ConfiguredSecurityEventSinks::new(
+    let cache_kib = audit_cache_kib(std::env::var_os("AGENT_SEC_AUDIT_CACHE_KIB").as_deref())
+        .unwrap_or_else(|warning| {
+            telemetry.report(warning);
+            None
+        });
+    let sinks = Arc::new(ConfiguredSecurityEventSinks::with_cache_kib(
         jsonl_path,
         sqlite_path.clone(),
+        cache_kib,
     ));
     sinks.warm_sqlite()?;
     if let Err(error) = sinks.prepare_query_indexes() {
@@ -783,6 +811,24 @@ fn watch_policy_health(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn audit_cache_accepts_only_positive_bounded_kib() {
+        use super::{NonZeroU16, OsStr, audit_cache_kib};
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(audit_cache_kib(None), Ok(None));
+        for kib in [1, 512, 2000, u16::MAX] {
+            assert_eq!(
+                audit_cache_kib(Some(OsStr::new(&kib.to_string()))),
+                Ok(NonZeroU16::new(kib))
+            );
+        }
+        for invalid in ["", "0", "-512", "abc", "65536"] {
+            assert!(audit_cache_kib(Some(OsStr::new(invalid))).is_err());
+        }
+        assert!(audit_cache_kib(Some(OsStr::from_bytes(&[0xff]))).is_err());
+    }
+
+    #[test]
     fn file_scope_restart_retires_pending_apply_before_workers_start() {
         use asc_pap::PapRepository;
         use asc_policy_repository::BindingStateRepository;
@@ -807,7 +853,10 @@ mod tests {
             })
             .unwrap();
         let receipt = repository
-            .sync_scope_instances(&binding.scope.scope_id, &[binding.scope.process])
+            .sync_scope_instances(
+                &binding.scope.scope_id,
+                &[binding.scope.instance.process().unwrap().clone()],
+            )
             .unwrap()
             .remove(0);
         repository

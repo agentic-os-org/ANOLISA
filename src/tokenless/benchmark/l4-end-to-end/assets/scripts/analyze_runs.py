@@ -214,6 +214,10 @@ def boot_ci(vals, reps=BOOTSTRAP_REPS):
     return [round(meds[int(0.025 * reps)], 4), round(meds[int(0.975 * reps)], 4)]
 
 
+def _pair_is_clean(clean, host, target):
+    return clean[host]["a"] and clean[host][target]
+
+
 def paired(runs, hosts_map, clean, target, clean_only):
     """Per-instance target/baseline ratios, pooled across hosts.
 
@@ -222,7 +226,7 @@ def paired(runs, hosts_map, clean, target, clean_only):
     """
     pt, rq = [], []
     for host in hosts_map:
-        if clean_only and not (clean[host]["a"] and clean[host][target]):
+        if clean_only and not _pair_is_clean(clean, host, target):
             continue
         arep, ares = load_arm(runs, hosts_map, host, "a")
         brep, bres = load_arm(runs, hosts_map, host, target)
@@ -257,6 +261,19 @@ def paired(runs, hosts_map, clean, target, clean_only):
         "requests_ratio_median": round(st.median(rq), 4) if rq else None,
         "requests_ratio_ci95": boot_ci(rq),
     }
+
+
+def paired_pools(runs, hosts_map, clean, targets):
+    """Reuse the fixed-seed intervals when both pools have the same ordered pairs."""
+    guarded = {}
+    salvage = {}
+    for target in targets:
+        guarded[target] = paired(runs, hosts_map, clean, target, True)
+        if all(_pair_is_clean(clean, host, target) for host in hosts_map):
+            salvage[target] = guarded[target]
+        else:
+            salvage[target] = paired(runs, hosts_map, clean, target, False)
+    return {"guard_clean_pool": guarded, "salvage_all_hosts_pool": salvage}
 
 
 def totals(runs, hosts_map):
@@ -1129,12 +1146,7 @@ def main():
             f"{BOOTSTRAP_REPS}-sample bootstrap median CI (seed {BOOTSTRAP_SEED}); "
             "instances kept only where both arms succeeded, produced a patch, "
             "and returned rc in {0, None}",
-            "guard_clean_pool": {
-                t: paired(args.runs, hosts_map, clean, t, True) for t in targets
-            },
-            "salvage_all_hosts_pool": {
-                t: paired(args.runs, hosts_map, clean, t, False) for t in targets
-            },
+            **paired_pools(args.runs, hosts_map, clean, targets),
         },
     }
     os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)

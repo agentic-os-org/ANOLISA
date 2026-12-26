@@ -249,17 +249,27 @@ WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL�
 可搜索（Linux 用 `O_PATH` 描述符），不要求可读。解析成功后缓存已验证目录，之后路径被
 替换不会把追加引向别处；备份枚举在目录不可读时只影响 best-effort 的保留与权限收紧。
 
-Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
-否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
-`/var/lib/agent-sec/policy/policy-state.db`。先检查两处已有状态，再按目录安全性优先选择 A，
-A 的祖先不安全时选择安全的 B。祖先安全且已有叶目录归 daemon 所有时，先将叶目录修复为 `0700`；
-叶目录属主错误或修复失败直接报错。两处都有库，或选址会绕过另一处已有库时拒绝启动并列出路径与原因。
+**[TARGET V2] DPROC-025 审计写连接页缓存。** daemon 启动时读取
+`AGENT_SEC_AUDIT_CACHE_KIB`，接受 1 到 65535 的整数，单位 KiB。未设置时沿用 SQLite
+默认值，非法值额外产生诊断。配置有效时，每次打开安全事件写连接均按负 KiB 设置
+`cache_size`，包括关闭后重连与损坏恢复。只读连接、策略库、可观测库及双写约定保持不变。
+验证见 `asc-daemon` 的 `audit_cache_accepts_only_positive_bounded_kib`、
+`asc-sqlite-kernel` 的 `a_corrupt_database_is_rebuilt_on_open` 和
+`asc-event-sink` 的 `cache_budget_follows_the_writer_across_reopens_and_leaves_other_connections_alone`。
+
+DPROC-023 将新 Policy 库放在 `/var/lib/agent-sec/policy/policy-state.db`。
+systemd 通过 `StateDirectory=agent-sec/skillsec agent-sec/policy` 创建两个 `0700` 目录。
+显式非空 `AGENT_SEC_DATA_DIR` 只选用该目录下的 `policy-state.db`。
+使用默认配置时，daemon 先检查新路径与旧路径 `/var/log/agent-sec/policy-state.db`。
+只有旧库时继续使用旧库。旧库路径不安全时拒绝启动，诊断给出停机迁移步骤。
+两处都有库时拒绝启动，要求管理员确认权威副本。只有新库或两处都没有库时选用新路径。
+对选定路径逐级验证祖先后，将 daemon 自有的叶目录修复为 `0700`。属主错误或修复失败直接报错。
 默认候选与显式路径都在创建主库前检查孤儿 sidecar（`-wal`、`-shm`、`-journal`）：主库不存在而
 对应 sidecar 存在时，在修复叶目录权限、取得 Policy 锁和初始化数据库之前拒绝启动并保留 sidecar；
 主库存在时的 `-journal` 由 SQLite 回滚恢复处理。显式路径没有第二候选，但同样适用。不能把读取
 错误视为不存在，也不因数据库损坏、schema、锁或 I/O 错误换库。
 预检查不创建文件、不改变祖先权限、不迁移数据；无冲突时才打开或初始化所选库，最终打开再次验证目录。
-`0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy fallback 改变。
+`0700` 私有目录及 `0600` 文件要求保持不变，安全事件和可观测路径不随 Policy 默认路径改变。
 
 scan composition root 还注入共享 telemetry sink。`AGENT_SEC_TELEMETRY_LOG_PATH` 沿用 V1，
 默认 uploader-owned JSONL。路径中的 `~` 优先使用 `HOME`，未设置时查询当前 UID 的系统
@@ -598,7 +608,7 @@ daemon 的 `root_exit_cleans_up_mixed_lua_deployment` 和
 | DPROC-018 | CLI/TUI 不直读 SQLite；query 必须经过 daemon authorization |
 | DPROC-019 | raw/RPM/container/systemd/Helm 生成 checksum、SBOM 和 build metadata |
 | DPROC-024 | V2 分包回滚到旧 V2 `agent-sec-cli` 服务包时，保留事务前的服务启用策略和运行状态；`tests/test-component-rpm-rollback.py` 验证真实 RPM 事务顺序，`tests/v2/packaging/test_rpm_service_migration.py` 验证状态恢复。前者使用隔离 rpmdb 和模拟 systemd，不替代真实 daemon 就绪验收 |
-| DPROC-023 | Policy 默认目录安全性选择与已有状态冲突拒绝；已有自有叶目录修复为 `0700`，仅祖先不安全触发回退；显式数据根不回退，不修改已有数据库；fixture 为 `v2/crates/asc-policy-repository-sqlite/src/path/tests.rs` 和 `v2/apps/asc-daemon/tests/bootstrap.rs` 的同名测试及叶目录修复回归 |
+| DPROC-023 | 新库使用 StateDirectory，保留安全旧库，拒绝不安全旧库和双库冲突。修复自有叶目录权限，显式数据根固定。fixture 为 `v2/crates/asc-policy-repository-sqlite/src/path/tests.rs` 和 `v2/apps/asc-daemon/tests/bootstrap.rs` 的同名测试及叶目录修复回归 |
 
 每个 DPROC ID 必须映射到机器可执行 fixture 或真实部署证据。Rust unit test 不能代替安装后
 service/package、server-side admission 或真实 Kubernetes rollout 验证。
@@ -607,8 +617,13 @@ service/package、server-side admission 或真实 Kubernetes rollout 验证。
 
 daemon 的 `main.rs` 调用策略下发服务初始化入口；`reconciliation.rs` 内部通过
 `AgentSightClientFactory::default()` 注册首版 PEP，并启动 Binding 后台下发；注册没有凭据或网络 I/O。
-具体 PEP 的选择和装配由该初始化模块所有；未来的环境变量选择尚未实现。
-目标地址、默认 token 文件路径及凭据读取由 Client 封装，daemon/CLI 不暴露对应参数，
+具体 PEP 的选择和装配由该初始化模块负责。Kubernetes 容器文件策略使用独立的
+`agentsight-cgroup` 路由，直连 enforcer 私有 UDS。每次下发都完整登记并核验本次响应。
+daemon 不保存或复用登记回执，也不读取或删除历史回执文件。撤销时按持久化的 Binding UUID
+查询原登记及代际。首次 Apply 被拒绝且没有 Binding 时，客户端无法据此找回旧登记 ID。
+详见[换代条件](ACS_CGROUP_TRUSTED_SNAPSHOT_PROPOSAL_zh.md#四就绪与容器换代)。
+
+进程树 HTTP 路由的目标地址、默认 token 文件路径及凭据读取由 Client 封装，daemon/CLI 不暴露对应参数，
 CRUD request 不传递目标凭据。每次 reconcile 尝试创建 Client 并读取最新凭据；
 缺失或无效凭据进入该 Binding 的有界重试，不阻止 UDS 启动，错误不回显文件内容。Client 对非 literal loopback 的 HTTP 拒绝凭据传输，HTTPS 保留证书验证。
 授权仍来自 UDS peer credentials 与既有管理员配置。
@@ -631,6 +646,7 @@ READY 或暂时不可连接也不阻止 daemon 启动。shutdown 先停止 UDS �
 |---|---|---|
 | DPROC-020 | 默认凭据不参与 daemon 启动；PAP 读查询和信号退出可用；reconciliation 不可用时仅拒绝 Binding 写入，Policy/Scope CRUD 仍可完成 | `v2/apps/asc-daemon/tests/bootstrap.rs`；`tests/reconciliation.rs::unavailable_reconciliation_only_rejects_binding_writes` |
 | DPROC-021 | daemon 注入真实 Adapter/核心/Runtime，PAP 接受后下发，Delete 清理及 owned shutdown；真实 CLI/daemon 经生产 Client 发出完整 HTTP 请求 | `v2/apps/asc-daemon/tests/reconciliation.rs::configured_composition_delivers_pap_intent_and_joins_its_workers`；`tests/v2/e2e/test_policy_delivery_e2e.py::test_discovered_binding_delivers_saved_revision_and_cleans_up` |
+| DPROC-025 | 每次下发完整登记并使用当次核验的 ID，忽略历史回执文件。首次 Apply 失败后无法确认冲突归属时不得释放登记或解绑活动策略 | [v5 模拟测试](../../v2/crates/asc-agentsight-client/tests/cgroup.rs) 的 `replay_ignores_legacy_files_and_uses_the_fresh_registration_id`、`registration_conflict_after_a_failed_first_apply_never_authorizes_release`、`replayed_detach_cannot_release_an_active_or_unverified_registration` 和 [SQLite 重启测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts/container_cleanup.rs) |
 
 DPROC-021 的 Rust 组合测试使用 scripted Client；Python E2E 使用真实 CLI/daemon、SQLite、
 procfs、Adapter 和生产 Client，仅 AgentSight HTTP 服务端为 mock。mock 监听默认地址，
@@ -723,11 +739,15 @@ CLI/进程均支持显式 --socket 和非空 AGENT_SEC_DAEMON_SOCKET 覆盖；�
 
 领域状态默认 `/var/lib/agent-sec/skillsec`，root 所有、0700，当前 signing-key.pk8 为 0600。
 `/etc/agent-sec/skillsec.json` 或 --skillsec-config 可注入 stateDir、精确 managedSkillDirs、
-scanners 和 parsers，以及默认开启的 enableDefaultSkillDirs；配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+scanners、parsers 和 enableDefaultSkillDirs。配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+新装 V2 RPM 和首次创建 unit 与配置的核心源码安装显式关闭默认发现。升级保留已有配置。
+源码重装时，只有识别到沿用隐式默认路径的旧 unit 且默认文件缺失，才补写开启配置。
+显式配置丢失、仅有屏蔽链接或失效链接时，新生成的配置关闭默认发现。
+未指定配置且无默认文件、配置未写该字段时仍开启发现，兼容旧部署和 raw 包。
 公开 file-only `make install` / `make install-core` 生成的 system unit 使用
 `--skillsec-config CONFIGDIR/skillsec.json`，读取本次安装的配置；`DESTDIR` 只用于暂存，
 不进入服务参数。RPM/raw 原有 unit 继续使用 native 配置默认值，配置和状态的安全校验不变。
-默认授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
+开启默认发现后，授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
 登录 shell 排除账户，不采信客户端环境。禁用默认目录不影响显式配置或 SkillFS；账户变化重启后生效。
 DPROC-SG-007 的可执行边界为 `apps/asc-daemon/src/skill_sec/defaults.rs` 及 capability 的 `tests/scope.rs`。
 配置、状态与 runtime 路径校验不跟随符号链接。客户端有业务访问权限不意味着有密钥或配置权限。

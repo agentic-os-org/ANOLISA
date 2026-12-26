@@ -21,14 +21,19 @@ circular import issues.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
 import threading
 from datetime import datetime
-from pathlib import Path
+from decimal import Decimal, InvalidOperation
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import yaml
+
+from .mcp_names import mock_mcp_name, sandbox_mcp_name  # noqa: F401 (re-export)
 
 # ── Proxy bypass ─────────────────────────────────────────────────────────────
 # ce-runner only talks to localhost (gateway, mock services, sandbox bridge).
@@ -62,12 +67,60 @@ _SCRIPTS_DIR = str(_REPO_DIR / "scripts")
 # (api_timeout = timeout + 60). Override via the --timeout CLI flag.
 DEFAULT_AGENT_TIMEOUT_S = 600
 
+# Upper bound guaranteed to fit in socket timeouts (32-bit ms on Windows) and
+# threading.Event.wait() across platforms without raising OverflowError.
+MAX_ENV_TIMEOUT_S = min(1_000_000.0, float(threading.TIMEOUT_MAX))
+
+
+def parse_positive_float_env(
+    name: str,
+    default: float,
+    *,
+    max_value: float | None = MAX_ENV_TIMEOUT_S,
+) -> float:
+    """Parse a finite positive float from env var *name*, falling back to *default*."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        log(f"[WARNING] Invalid {name}={raw!r}; falling back to default {default}")
+        return default
+    if not math.isfinite(value) or value <= 0 or (max_value is not None and value > max_value):
+        bound = f" and <= {max_value:g}" if max_value is not None else ""
+        log(
+            f"[WARNING] Invalid {name}={raw!r} "
+            f"(must be a finite number > 0{bound}); falling back to default {default}"
+        )
+        return default
+    return value
+
+
+def parse_nonnegative_int_env(name: str, default: int) -> int:
+    """Parse an integer >= 0 from env var *name*, falling back to *default*."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        log(f"[WARNING] Invalid {name}={raw!r}; falling back to default {default}")
+        return default
+    if value < 0:
+        log(
+            f"[WARNING] Invalid {name}={raw!r} (must be an integer >= 0); "
+            f"falling back to default {default}"
+        )
+        return default
+    return value
+
 
 def _default_openclaw_config() -> str:
     """Resolve openclaw config path: env var > ~/.openclaw/openclaw.json."""
-    env = os.environ.get("OPENCLAW_CONFIG")
+    env = os.environ.get("OPENCLAW_CONFIG", "").strip()
     if env:
-        return env
+        return os.path.expanduser(env)
     return str(Path.home() / ".openclaw" / "openclaw.json")
 
 
@@ -79,7 +132,17 @@ def _default_sessions_dir() -> str:
     return str(Path.home() / ".openclaw" / "agents" / "main" / "sessions")
 
 
+def _resolve_openclaw_config_path() -> str:
+    """Resolve OpenClaw config path dynamically: override > env > ~/.openclaw."""
+    if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        override = str(os.fspath(OPENCLAW_CONFIG)).strip()
+        if override:
+            return os.path.expanduser(override)
+    return _default_openclaw_config()
+
+
 OPENCLAW_CONFIG = _default_openclaw_config()
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 SESSIONS_DIR = _default_sessions_dir()
 
 RESET_PATHS = {
@@ -103,43 +166,56 @@ RESET_PATHS = {
 }
 
 
+def validate_task_id(task_id: object) -> str:
+    """Validate a single-segment, path-safe task ID without surrounding whitespace.
+
+    Rejects non-strings, blank values, leading/trailing whitespace, control
+    characters, path separators, drive/colon prefixes, and leading dots
+    (``"."``, ``".."``, ``".hidden"``) so task-derived agent workspaces,
+    batch metadata, grader lookups, and trace/snapshot filenames share one
+    exact identity and stay within their expected directories.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("expected a nonempty string task_id")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in task_id):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: control characters are not allowed"
+        )
+    if task_id != task_id.strip():
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: leading or trailing whitespace is not allowed"
+        )
+    if "/" in task_id or "\\" in task_id:
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: path separators are not allowed"
+        )
+    win_path = PureWindowsPath(task_id)
+    posix_path = PurePosixPath(task_id)
+    if (
+        task_id.startswith(".")
+        or ":" in task_id
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: must be a single path-safe identifier"
+        )
+    return task_id
+
+
 def task_agent_id(task_id: str) -> str:
     """Return the openclaw agent ID for a claw-eval task.
 
     openclaw normalises agent IDs to lowercase internally, so we return
     lowercase directly to avoid duplicate entries in the config.
     """
-    return f"claweval-{task_id}".lower()
-
-
-def _mcp_server_key(prefix: str, task_id: str) -> str:
-    """Return the MCP server key for a claw-eval task, ensuring ≤ 30 chars.
-
-    openclaw Gateway's ``sanitizeServerName`` truncates server keys longer
-    than 30 characters (TOOL_NAME_MAX_PREFIX = 30), which causes
-    ``tools.deny`` wildcard patterns like ``serverKey__*`` to fail matching
-    actual tool names, leading to cross-session tool leakage.
-
-    Short task_ids use a readable prefix; long ones fall back to MD5 hash.
-    """
-    key = f"{prefix}{task_id}"
-    if len(key) <= 30:
-        return key
-    # Hash fallback: prefix(≤8) + md5_hex[:remainder] = 30 chars
-    import hashlib
-    max_hash_len = 30 - len(prefix)
-    hashed = hashlib.md5(task_id.encode()).hexdigest()[:max_hash_len]
-    return f"{prefix}{hashed}"
-
-
-def mock_mcp_name(task_id: str) -> str:
-    """Return the mock MCP server name for a claw-eval task (≤ 30 chars)."""
-    return _mcp_server_key("ce-mock-", task_id)
-
-
-def sandbox_mcp_name(task_id: str) -> str:
-    """Return the sandbox MCP server name for a claw-eval task (≤ 30 chars)."""
-    return _mcp_server_key("ce-sb-", task_id)
+    safe_task_id = validate_task_id(task_id)
+    return f"claweval-{safe_task_id}".lower()
 
 
 def _agent_sessions_dir(agent_id: str) -> str:
@@ -148,7 +224,8 @@ def _agent_sessions_dir(agent_id: str) -> str:
     openclaw normalises agent IDs to lowercase internally, so we must
     match that when resolving the filesystem path.
     """
-    return str(Path.home() / ".openclaw" / "agents" / agent_id.lower() / "sessions")
+    state_dir = Path(_resolve_openclaw_config_path()).parent
+    return str(state_dir / "agents" / agent_id.lower() / "sessions")
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -208,17 +285,33 @@ def log(msg: str):
                 pass
 
 
-def init_config_defaults():
+def init_config_defaults(config_path: str | Path | None = None):
     """Initialize openclaw config with ce-runner defaults.
 
-    Sets contextWindow=256000, reserveTokensFloor=256000, disables heartbeat,
-    and sets temperature=0. Idempotent — safe to call multiple times.
+    Sets contextWindow=256000, reserveTokensFloor=40000 (or CE_RESERVE_TOKENS),
+    disables heartbeat, and sets temperature=0. Idempotent — safe to call
+    multiple times.
+
+    When *config_path* is provided, passes it to ``configure_openclaw.py``
+    via ``--config`` so defaults are written to that file instead of falling
+    back to ``$OPENCLAW_CONFIG`` or ``~/.openclaw/openclaw.json``.
     """
     script = os.path.join(_SCRIPTS_DIR, "configure_openclaw.py")
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
-    subprocess.run([_PYTHON, script], capture_output=True)
+    raw_target = str(os.fspath(config_path)).strip() if config_path is not None else ""
+    if raw_target:
+        target = os.path.expanduser(raw_target)
+    else:
+        target = _resolve_openclaw_config_path()
+    result = subprocess.run(
+        [_PYTHON, script, f"--config={target}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode != 0:
+        reason = (result.stderr.strip().splitlines() or ["no error output"])[-1]
+        log(f"[WARNING] OpenClaw defaults were not applied: {reason}")
 
 
 def _load_yaml_mapping(path: str, *, allow_empty: bool = False) -> dict:
@@ -235,14 +328,157 @@ def load_task_yaml(task_yaml: str) -> dict:
     return _load_yaml_mapping(task_yaml)
 
 
-def load_config(config_path: str | None) -> dict:
+def resolve_cli_path(
+    path: str | Path | None, *, label: str = "path"
+) -> str | None:
+    """Trim whitespace and expand ``~`` for an optional CLI path argument."""
+    if path is None:
+        return None
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"{label} must be a non-empty path")
+    raw = os.fsdecode(os.fspath(path))
+    if "\x00" in raw:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must not be blank")
+    return os.path.expanduser(cleaned)
+
+
+def resolve_config_file_path(config_path: str | Path | None) -> str | None:
+    """Trim whitespace and expand ``~`` for an optional ``--config`` path."""
+    return resolve_cli_path(config_path, label="config path")
+
+
+def validate_task_dir_name(name: object) -> str:
+    """Validate a single-segment task directory name under ``--tasks-dir``."""
+    if not isinstance(name, str):
+        raise ValueError("task name must be a non-empty string")
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("task name must not be blank")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Invalid task name {name!r}: control characters are not allowed")
+    if "/" in cleaned or "\\" in cleaned:
+        raise ValueError(f"Invalid task name {name!r}: path separators are not allowed")
+    win_path, posix_path = PureWindowsPath(cleaned), PurePosixPath(cleaned)
+    if (
+        cleaned in (".", "..")
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(f"Invalid task name {name!r}: must be a single directory name")
+    return cleaned
+
+
+def _resolve_path_within_root(
+    resolved_root: Path, candidate: Path, *, label: str
+) -> Path:
+    """Resolve *candidate* and verify it stays strictly within *resolved_root*."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        try:
+            fallback = candidate.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(
+                f"{label} cannot be resolved: {candidate}: {exc}"
+            ) from exc
+        if fallback == resolved_root or not fallback.is_relative_to(resolved_root):
+            raise ValueError(
+                f"{label} escapes tasks root {resolved_root}: {candidate}"
+            ) from None
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"{label} cannot be resolved: {candidate}: {exc}"
+        ) from exc
+
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        raise ValueError(
+            f"{label} escapes tasks root {resolved_root}: {candidate}"
+        )
+    return resolved
+
+
+def resolve_task_paths_within_root(
+    tasks_root: str | Path, task_dir: str | Path
+) -> tuple[Path, Path]:
+    """Validate that resolved *task_dir* and ``task.yaml`` stay under *tasks_root*.
+
+    Returns ``(resolved_task_dir, resolved_task_yaml)``. Raises :class:`ValueError`
+    when *tasks_root* cannot be resolved or when *task_dir* or ``task.yaml``
+    cannot be resolved or escapes *tasks_root* (including symlink escapes or
+    resolving to *tasks_root* itself). Raises :class:`FileNotFoundError` when an
+    in-root task directory or ``task.yaml`` is missing or has the wrong file type.
+    """
+    try:
+        resolved_root = Path(tasks_root).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Tasks directory cannot be resolved: {tasks_root}: {exc}"
+        ) from exc
+    if not resolved_root.is_dir():
+        raise ValueError(f"Tasks directory is not a directory: {tasks_root}")
+
+    task_dir_path = Path(task_dir)
+    resolved_task_dir = _resolve_path_within_root(
+        resolved_root, task_dir_path, label="Task directory"
+    )
+    if not resolved_task_dir.is_dir():
+        raise FileNotFoundError(f"Task directory not found: {task_dir}")
+
+    task_yaml_path = task_dir_path / "task.yaml"
+    resolved_task_yaml = _resolve_path_within_root(
+        resolved_root, task_yaml_path, label="Task YAML"
+    )
+    if not resolved_task_yaml.is_file():
+        raise FileNotFoundError(f"Task YAML not found: {task_yaml_path}")
+
+    return resolved_task_dir, resolved_task_yaml
+
+
+def load_config(config_path: str | Path | None) -> dict:
     """Load judge/model config from yaml file."""
-    if not config_path or not os.path.exists(config_path):
+    if config_path is None:
         return {}
-    return _load_yaml_mapping(config_path, allow_empty=True)
+    resolved = resolve_config_file_path(config_path)
+    assert resolved is not None
+    if not os.path.exists(resolved):
+        return {}
+    if os.path.isdir(resolved):
+        raise ValueError(f"Config path is a directory, not a file: {resolved}")
+    return _load_yaml_mapping(resolved, allow_empty=True)
 
 
-def require_valid_config(config_path: str | None,
+def clean_config_value(value: object) -> str:
+    """Return a trimmed scalar config value, or ``""`` when unset or blank."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return ""
+        return str(value).strip()
+    return ""
+
+
+def first_nonblank_config(*values: object) -> str:
+    """Return the first non-blank trimmed config value, or ``""``."""
+    for value in values:
+        cleaned = clean_config_value(value)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def require_valid_config(config_path: str | Path | None,
                          judge_config: dict,
                          model_config: dict) -> None:
     """Fail-fast guard against silently running with an incomplete config.
@@ -253,12 +489,23 @@ def require_valid_config(config_path: str | None,
     scores, ...). This helper aborts early with an actionable message.
     """
     errors: list[str] = []
+    resolved_config: str | None = None
 
-    if config_path and not os.path.exists(config_path):
-        errors.append(f"Config file not found: {config_path}")
+    if config_path is not None:
+        try:
+            resolved_config = resolve_config_file_path(config_path)
+        except ValueError as exc:
+            errors.append(f"Invalid --config path: {exc}")
+        else:
+            assert resolved_config is not None
+            if not os.path.exists(resolved_config):
+                errors.append(f"Config file not found: {resolved_config}")
+            elif not os.path.isfile(resolved_config):
+                errors.append(f"Config path is not a file: {resolved_config}")
 
-    if not config_path and not (
-        os.environ.get("JUDGE_API_KEY") and os.environ.get("MODEL_API_KEY")
+    if config_path is None and not (
+        clean_config_value(os.environ.get("JUDGE_API_KEY"))
+        and clean_config_value(os.environ.get("MODEL_API_KEY"))
     ):
         errors.append(
             "No --config given and JUDGE_API_KEY/MODEL_API_KEY env vars are not both set"
@@ -268,11 +515,11 @@ def require_valid_config(config_path: str | None,
         "api_key": judge_config.get("api_key"),
         "base_url": judge_config.get("base_url"),
         "model": judge_config.get("model"),
-    }.items() if not v]
+    }.items() if not clean_config_value(v)]
     if judge_missing:
         errors.append(
             f"Judge config missing: {', '.join(judge_missing)} "
-            f"(set in {config_path or 'config.yaml'} or env "
+            f"(set in {resolved_config or 'config.yaml'} or env "
             f"JUDGE_API_KEY/JUDGE_BASE_URL/JUDGE_MODEL_ID)"
         )
 
@@ -280,11 +527,11 @@ def require_valid_config(config_path: str | None,
         "api_key": model_config.get("api_key"),
         "base_url": model_config.get("base_url"),
         "model_id": model_config.get("model_id"),
-    }.items() if not v]
+    }.items() if not clean_config_value(v)]
     if model_missing:
         errors.append(
             f"Model config missing: {', '.join(model_missing)} "
-            f"(set in {config_path or 'config.yaml'} or env "
+            f"(set in {resolved_config or 'config.yaml'} or env "
             f"MODEL_API_KEY/MODEL_BASE_URL/MODEL_ID)"
         )
 
@@ -304,6 +551,45 @@ def is_sandbox_task(task_yaml: str) -> bool:
 
 # ── Trace directory helpers ──────────────────────────────────────────────────
 
+def validate_trace_prefix(prefix: object) -> str:
+    """Validate and trim a single-segment trace directory prefix.
+
+    Rejects non-strings, blank values, path separators, drive/root prefixes,
+    dot-prefixed hidden names (``"."``, ``".."``, ``".hidden"``), and control
+    characters so :func:`make_trace_dir` always creates a direct child of
+    ``claw-eval/traces``.
+    """
+    if not isinstance(prefix, str):
+        raise ValueError("trace prefix must be a non-empty string")
+    cleaned = prefix.strip()
+    if not cleaned:
+        raise ValueError("trace prefix must not be blank")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: control characters are not allowed"
+        )
+    if "/" in cleaned or "\\" in cleaned:
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: path separators are not allowed"
+        )
+    win_path = PureWindowsPath(cleaned)
+    posix_path = PurePosixPath(cleaned)
+    if (
+        cleaned.startswith(".")
+        or win_path.drive
+        or win_path.root
+        or win_path.is_absolute()
+        or posix_path.root
+        or posix_path.is_absolute()
+        or len(posix_path.parts) != 1
+        or len(win_path.parts) != 1
+    ):
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: must be a single directory name prefix"
+        )
+    return cleaned
+
+
 def make_trace_dir(prefix: str = "openclaw") -> str:
     """Create an independent trace directory with a readable timestamp prefix.
 
@@ -312,28 +598,100 @@ def make_trace_dir(prefix: str = "openclaw") -> str:
     import tempfile
     from datetime import datetime
 
+    safe_prefix = validate_trace_prefix(prefix)
     ts = datetime.now().strftime("%y-%m-%d-%H-%M")
     trace_root = _REPO_DIR / "claw-eval" / "traces"
     trace_root.mkdir(parents=True, exist_ok=True)
-    return tempfile.mkdtemp(prefix=f"{prefix}_{ts}-", dir=trace_root)
+    created = Path(tempfile.mkdtemp(prefix=f"{safe_prefix}_{ts}-", dir=trace_root))
+    if created.resolve().parent != trace_root.resolve():
+        try:
+            created.rmdir()
+        except OSError:
+            pass
+        raise ValueError(
+            f"Invalid trace prefix {prefix!r}: resolved path escapes {trace_root}"
+        )
+    return str(created)
 
 
-def atomic_write_config(config_path: str, config: dict) -> None:
+def _reject_constant(_token: str) -> float:
+    raise ValueError("it contains NaN or Infinity, which standard JSON does not allow")
+
+
+def _parse_exact_float(token: str) -> float:
+    value = float(token)
+    try:
+        # Compare values, not text: 1.10 and 1e2 may be reformatted safely.
+        exact = math.isfinite(value) and Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        raise ValueError(
+            "it contains a number that cannot be rewritten without changing its value"
+        )
+    return value
+
+
+def _reject_repeated_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """Refuse an object that would lose all but the last value of a key."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        # Do not name the key: errors may end up in shared logs.
+        raise ValueError(
+            "it contains an object with a repeated key, "
+            "and rewriting it would keep only the last value"
+        )
+    return fields
+
+
+def load_config_for_update(config_path: str | Path) -> Any:
+    """Read an OpenClaw config that will be written back.
+
+    Raises ValueError if a number would change or a repeated key would lose a
+    value when rewritten, following the rules of ``scripts/configure_openclaw.py``.
+    That script runs standalone, so it keeps its own copy. The message does not
+    repeat the number or the key.
+    """
+    with open(config_path, encoding="utf-8") as f:
+        try:
+            return json.load(
+                f,
+                object_pairs_hook=_reject_repeated_keys,
+                parse_float=_parse_exact_float,
+                parse_constant=_reject_constant,
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise
+        except ValueError as exc:
+            raise ValueError(f"cannot update OpenClaw config {config_path}: {exc}") from None
+
+
+def atomic_write_config(config_path: str | Path, config: dict) -> None:
     """Atomically write *config* as JSON to *config_path*.
 
     Uses write-to-tempfile + os.replace() so the gateway's chokidar watcher
     never observes a half-written file (which would trigger last-known-good
     recovery and clobber our changes).
 
-    Unconditionally overwrites ``.last-good`` and ``.bak`` to keep backups
-    in sync and prevent the gateway's size-drop guard from restoring stale
-    data.
+    Preserves symlinks and existing permission bits, and atomically refreshes
+    ``.last-good`` and ``.bak`` at ``0o600`` to prevent stale backup recovery.
+
+    Raises ValueError for NaN or Infinity before touching any of the files.
     """
-    import shutil
+    import stat
     import tempfile
 
-    config_dir = os.path.dirname(config_path)
-    data = json.dumps(config, indent=2, ensure_ascii=False)
+    link_path = Path(config_path).expanduser()
+    target = link_path.resolve()
+    target_str = str(target)
+    config_dir = str(target.parent)
+    os.makedirs(config_dir, exist_ok=True)
+    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        pass
 
     fd, tmp_path = tempfile.mkstemp(
         prefix=".openclaw-cfg-", suffix=".tmp", dir=config_dir
@@ -346,14 +704,34 @@ def atomic_write_config(config_path: str, config: dict) -> None:
             os.fsync(f.fileno())
 
         for suffix in (".last-good", ".bak"):
-            target = config_path + suffix
+            backup_path = target_str + suffix
+            bak_tmp: str | None = None
             try:
-                shutil.copy2(tmp_path, target)
-                os.chmod(target, 0o600)
+                bak_fd, bak_tmp = tempfile.mkstemp(
+                    prefix=".openclaw-cfg-", suffix=".bak.tmp", dir=config_dir
+                )
+                with os.fdopen(bak_fd, "w", encoding="utf-8") as bf:
+                    bf.write(data)
+                    bf.write("\n")
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                os.chmod(bak_tmp, 0o600)
+                os.replace(bak_tmp, backup_path)
+                bak_tmp = None
+            except OSError:
+                if bak_tmp is not None:
+                    try:
+                        os.unlink(bak_tmp)
+                    except OSError:
+                        pass
+
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp_path, existing_mode)
             except OSError:
                 pass
 
-        os.replace(tmp_path, config_path)
+        os.replace(tmp_path, target_str)
     except BaseException:
         try:
             os.unlink(tmp_path)

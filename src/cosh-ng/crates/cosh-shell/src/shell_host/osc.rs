@@ -397,6 +397,7 @@ impl OscParser {
                     &command,
                     marker.handoff.as_deref(),
                 );
+                self.flush_pending_clean_control()?;
                 self.current = Some(CurrentCommand {
                     id: command_id.clone(),
                     command: command.clone(),
@@ -423,6 +424,10 @@ impl OscParser {
                 self.events.push(event);
             }
             "precmd" => {
+                // A command boundary ends any partial control sequence: the
+                // marker's own ESC already aborted it at the terminal, so its
+                // buffered bytes belong before the boundary position.
+                self.flush_pending_clean_control()?;
                 self.prompt_ready_display_start = None;
                 // Every precmd establishes a fresh prompt, including the
                 // command-completion path that does not emit `ShellReady`.
@@ -696,6 +701,7 @@ impl OscParser {
     }
 
     pub(super) fn finish_current_on_exit(&mut self, status: i32) -> io::Result<()> {
+        self.flush_pending_clean_control()?;
         let Some(current) = self.current.take() else {
             return Ok(());
         };

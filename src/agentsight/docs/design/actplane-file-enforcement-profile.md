@@ -174,6 +174,68 @@ with a bind alias, a submount, an exclusion and a held descriptor. The full
 object for `bpf_d_path` kernels and both aarch64 objects were rebuilt but not
 loaded on a live kernel.
 
+## ACS cgroup v1 component preview
+
+Applies to branch `feature/sight/cgroup-file-guard`, using the new nested capabilities and no inner cgroup version, with the opt-in `cgroup-file-guard` feature. It supports v1_memory and v2_unified, not mixed in one instance. Legacy PID commands, HTTP routes and the ActPlane release build remain unchanged; this is not a released ACS integration.
+
+### Implemented features
+
+| Feature | Current behavior |
+| --- | --- |
+| Ordinary file I/O | Check cgroup.read/write and file_syscalls in cgroup.coverage_modes. Explicit coverage_mode=file_syscalls denies reads, writes, append and truncation, including previously opened FDs. Directory listing and unrelated attributes remain allowed |
+| Deletion and directories | cgroup.delete plus detailed deletion capabilities; coverage_modes does not restrict deletion-only full policies. Exact-file and same-mount tree deletion; new files/subdirectories, exact-name and existing-subtree exclusions. Overlapping rules remain deny-first |
+| Binding lifecycle | One active Binding per container; atomic new-version replacement, failed-update retention, old-detach isolation, queries, explicit detach and release |
+| Container recreation | Atomically update trusted configuration, then register the new identity; no Sight restart. Configuration omission does not detach old instances |
+| Worker restart | A live Sight holder retains objects, rules, generations and history while restarting its enforcer worker |
+| Denial auditing | Real kernel events associate with Binding versions. A 16 KiB ring, 128-event history and 1–64-event pages expose history_lost/kernel_dropped/malformed_events. Loss sets audit_ready=false without removing rules |
+
+### Capability boundaries
+
+- Full read/write admission is not implemented: cgroup.coverage_modes includes only file_syscalls, and full read/write requests reject. Existing mappings may still access data; all asynchronous paths, unlisted ioctl/special-filesystem operations and preauthorized operations are not guaranteed.
+- Whole-holder/sidecar exit continuity, automatic safe reclamation and lossless permanent auditing are not guaranteed. Existing pins alone do not establish full recovery; incompatible pins reject adoption without clearing.
+- Cross-mount, symlink, special-file and preexisting tree hard-link layouts reject. Directory ancestry is bounded at 64 levels; deeper/unknown identities conservatively deny. Replaced exact objects or changed identities need reapply; there is no automatic tracking.
+- Roots and historical generations consume bounded capacity: eight roots, 256 Binding records, 4096 rules/boundaries, 4096 held references and 512 KiB policy metadata. Exhaustion rejects, not eviction or unlimited updates.
+- Scope covers registered roots and descendants only. Outside-root migration, external execution services and same-process Session isolation are not automatically covered.
+- Control authorization uses private socket permissions and explicit trusted_uid; there is no separate client-process or per-tenant Binding authorization. Business containers must not access control resources.
+- No zero-overhead or unverified production-performance promise. Host Linux 5.10 v1/v2 verification does not replace actual ACS deployment acceptance.
+
+### Integration and verification
+
+Business tasks and Sight must share a kernel with active BPF-LSM, readable BTF, effective BPF/PERFMON and verified sufficient memlock. A trusted source provides real container cgroup directories and business file views; an ID or same-named sidecar file alone is insufficient. Shared PID, privileged, SYS_ADMIN/SYS_PTRACE and long-lived FD retention by the client are not required.
+
+AGENTSIGHT_CGROUP_CONFIG starts the Sight holder and worker through the existing UDS with outer protocol_version=5 and cgroup.operation only, not HTTP/serve. Accept READY only for matching identity, Binding, coverage_mode and generation with enforced/coverage_ready; reconcile unknown outcomes before retrying, never detach first.
+
+See the [interface contract](cgroup-file-protection-interface_zh.md) for configuration, requests, fields and errors. Build and test from `src/agentsight/`:
+
+```bash
+cargo build -p agentsight-enforcer --bins --example cgroup_file_guard --features cgroup-file-guard --locked
+cargo test -p agentsight-enforcer -p agentsight-enforcement-protocol --test cgroup_control --features cgroup-file-guard --locked
+```
+
+Rebuild the feature-specific binary before isolated native tests; do not overwrite it concurrently with a non-feature build. Native ordinary-I/O/deletion/directory fixtures operate on isolated synthetic targets, not existing services.
+
+## PID process-tree isolation
+
+Select `ACTPLANE_PINNED_PROFILE=pid-tree-file-guard` for independent structured
+file policies on up to eight non-overlapping PID trees. Each tree has one active
+binding. Detaching tree A leaves tree B protected, and the same live root of A
+can bind a new policy using a fresh binding ID. A has no policy between detach
+and reapply; this is not an atomic replacement.
+
+The kernel keeps tree membership separate from the active policy. PID and
+kernel start time identify a process, and fork admission inherits its tree
+before the child runs. The runtime publishes the active domain only after
+staging succeeds and withdraws it before cleanup. An inode used by the
+exact-file read/write fast path has one owner; a second binding targeting the
+same inode is rejected rather than overwriting its protection.
+
+The opt-in profile requires BPF LSM and kernel BTF. It accepts only structured
+file policies; use the existing profiles for the policy DSL and credential
+rules. Existing default profile selection is unchanged. The PID-tree profile
+uses a distinct pin layout; stop the owner before changing profiles and
+reapply desired policies after startup. A profile change does not preserve
+coverage during daemon restart.
+
 ## Build Contract
 
 `make build-enforcer` invokes `scripts/build-enforcer.sh`. The script:

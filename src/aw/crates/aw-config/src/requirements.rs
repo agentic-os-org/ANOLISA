@@ -123,13 +123,9 @@ pub fn project_document<'a>(
                 continue;
             }
             has_enabled_steps = true;
-            if !matches_agent(step, target) {
+            let Some(step_tools) = matching_step_tools(step, target, adapter, &event_tools)? else {
                 continue;
-            }
-            let step_tools = tool_selectors(step)?;
-            if !selectors_overlap(&event_tools, &step_tools, adapter) {
-                continue;
-            }
+            };
             let effects = step
                 .get("effects")
                 .map(|effects| {
@@ -167,17 +163,10 @@ pub fn project_document<'a>(
         {
             continue;
         }
-        let required = if !steps.is_empty()
-            && steps
+        let required = event["required"] == true
+            || steps
                 .iter()
-                .all(|step| step.configuration().get("assurance").is_some())
-        {
-            steps
-                .iter()
-                .any(|step| step.configuration()["assurance"] == "enforce")
-        } else {
-            event["required"] == true
-        };
+                .any(|step| step.configuration()["assurance"] == "enforce");
         requirements.push(HookRequirement {
             event: event_name,
             required,
@@ -188,6 +177,20 @@ pub fn project_document<'a>(
         });
     }
     Ok(requirements)
+}
+
+/// Use the same target and tool intersection for short-policy expansion and projection.
+pub(crate) fn matching_step_tools(
+    step: &Value,
+    target: &str,
+    adapter: &str,
+    event_tools: &[String],
+) -> Result<Option<Vec<String>>, Error> {
+    if !matches_agent(step, target) {
+        return Ok(None);
+    }
+    let tools = tool_selectors(step)?;
+    Ok(selectors_overlap(event_tools, &tools, adapter).then_some(tools))
 }
 
 /// Tool selectors that independently govern startup before a live Task exists.
@@ -304,7 +307,7 @@ fn native(selector: &str) -> Option<(&str, &str)> {
         .and_then(|value| value.split_once(':'))
 }
 
-fn positive(value: &Value) -> Result<u64, Error> {
+pub(crate) fn positive(value: &Value) -> Result<u64, Error> {
     // JSON Schema integers include integral decimal and exponent forms. The
     // configured u32 range is exactly representable as f64, as in Host budgets.
     value

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
@@ -63,6 +64,30 @@ class ReportFailureTextTests(unittest.TestCase):
             cls.summarize = load_script("summarize_results")
             cls.analyze = load_script("analyze")
 
+    def test_conflicting_reports_do_not_choose_a_verdict_by_file_order(self) -> None:
+        good = failure_report()
+        contradicts = {"trace_file": TRACE, "status": "succ"}
+        other = {"trace_file": "other.jsonl", "status": "succ"}
+        for module in (self.summarize, self.analyze):
+            for first, second in ((good, contradicts), (contradicts, good)):
+                with (
+                    self.subTest(script=module.__name__, first=first["status"]),
+                    tempfile.TemporaryDirectory() as root,
+                ):
+                    for i, report in enumerate((first, second, first, other, other)):
+                        (Path(root) / f"{i}.json").write_text(
+                            json.dumps(report), encoding="utf-8"
+                        )
+                    with patch.object(
+                        sys, "stderr", new_callable=io.StringIO
+                    ) as errors:
+                        reports = module.load_reports(root)
+                    self.assertEqual(reports, {"other.jsonl": other})
+                    self.assertEqual(errors.getvalue().count(TRACE), 1)
+                    self.assertEqual(
+                        module.extract_failure_info(reports.get(TRACE)), "N/A"
+                    )
+
     def test_both_csv_reports_preserve_classified_reason(self) -> None:
         for module, builder in (
             (self.summarize, self.summarize.build_table),
@@ -89,6 +114,129 @@ class ReportFailureTextTests(unittest.TestCase):
         result = json.loads(json.dumps(result))
         self.assertEqual(result["tasks"][0]["trials"][0]["failure_reason"], REASON)
         self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+
+    def test_csv_and_json_ignore_a_report_for_another_task(self) -> None:
+        for task_id in ("T001", "T002"):
+            attached = task_id == DATA[0]["task_id"]
+            reports = {TRACE: {**failure_report(), "task_id": task_id}}
+            for builder in (self.summarize.build_table, self.analyze.build_summary_table):
+                with self.subTest(task_id=task_id, builder=builder.__name__):
+                    rows = builder(DATA, reports)
+                    expected = f"tool_error | {REASON}" if attached else "N/A"
+                    self.assertEqual(rows[1][rows[0].index("Failure Reason")], expected)
+
+            with self.subTest(task_id=task_id, builder="structured"):
+                result = self.analyze.build_structured_data(DATA, reports, "example")
+                trial = result["tasks"][0]["trials"][0]
+                if attached:
+                    self.assertEqual(trial["failure_reason"], REASON)
+                    self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+                else:
+                    self.assertNotIn("failure_reason", trial)
+                    self.assertEqual(result["failure_distribution"], {})
+
+    def test_mixed_results_preserve_only_the_failed_trial_error(self) -> None:
+        data = [
+            {
+                "task_id": "T001",
+                "avg_score": 1.0,
+                "avg_passed": True,
+                "pass_at_1": 1.0,
+                "pass_hat_k": 0.5,
+                "trials": [
+                    {"trial": 0, "task_score": 0.0, "passed": False, "error": REASON},
+                    {
+                        "trial": 1,
+                        "trace": TRACE,
+                        "task_score": 1.0,
+                        "passed": True,
+                        "input_tokens": 17,
+                        "output_tokens": 5,
+                        "wall_time_s": 2.5,
+                    },
+                ],
+            },
+            {"task_id": "T002", "trials": [], "error": "worker did not start"},
+        ]
+        without_error = deepcopy(data)
+        del without_error[0]["trials"][0]["error"]
+        for reports in ({}, {"unrelated.jsonl": failure_report()}):
+            with self.subTest(reports=reports):
+                for module, builder in (
+                    (self.summarize, self.summarize.build_table),
+                    (self.analyze, self.analyze.build_summary_table),
+                ):
+                    rows = builder(data[:1], reports)
+                    self.assertEqual(rows[0][-1], "Failure Reason")
+                    self.assertEqual(rows[1][-1], REASON)
+                    self.assertEqual(rows[2][-1], "N/A")
+                    self.assertIn(REASON, module.render_table(rows))
+                    baseline = builder(without_error[:1], reports)
+                    self.assertEqual(
+                        [row[:-1] for row in rows],
+                        [row[:-1] for row in baseline] if reports else baseline,
+                    )
+                    rows = builder(data, reports)
+                    csv_bytes = module.render_csv(rows).encode("utf-8")
+                    with io.TextIOWrapper(
+                        io.BytesIO(csv_bytes), encoding="utf-8", newline=""
+                    ) as stream:
+                        parsed = list(csv.reader(stream))
+                    self.assertEqual(parsed, rows)
+                    self.assertTrue(all(len(row) == len(rows[0]) for row in rows))
+                    self.assertEqual([row[3] for row in rows[1:]], ["#1", "#2", ""])
+                    self.assertEqual(rows[3][-1], "worker did not start")
+
+                expected = self.analyze.build_structured_data(
+                    without_error, reports, "example"
+                )
+                result = self.analyze.build_structured_data(data, reports, "example")
+                result = json.loads(json.dumps(result, ensure_ascii=False))
+                self.assertEqual(result["tasks"][0]["trials"][0].pop("error"), REASON)
+                self.assertNotIn("error", result["tasks"][0])
+                self.assertEqual(result["tasks"][1]["trials"], [])
+                self.assertEqual(result, expected)
+
+    def test_execution_error_takes_priority_over_matching_judge_report(self) -> None:
+        data = deepcopy(DATA)
+        data[0]["trials"][0]["error"] = "worker timeout"
+        classification_unavailable = failure_report()
+        classification_unavailable["failure_classification"] = {
+            "category": "other",
+            "key_reason_zh": "LLM error: judge unavailable",
+        }
+        for report in (failure_report(), classification_unavailable):
+            with self.subTest(report=report):
+                reports = {TRACE: report}
+                rows = self.summarize.build_table(data, reports)
+                self.assertEqual(rows[1][-1], "worker timeout")
+                parsed = list(csv.reader(io.StringIO(self.summarize.render_csv(rows))))
+                self.assertEqual(parsed[1][-1], "worker timeout")
+                # A stale judge report cannot explain a worker timeout.
+                # Compare against the same failed execution without a report.
+                expected = self.analyze.build_structured_data(data, {}, "example")
+                result = self.analyze.build_structured_data(data, reports, "example")
+                trial = result["tasks"][0]["trials"][0]
+                self.assertEqual(trial["error"], "worker timeout")
+                self.assertNotIn("failure_category", trial)
+                self.assertNotIn("failure_reason", trial)
+                self.assertNotIn("classification_error", trial)
+                self.assertEqual(result["failure_distribution"], {})
+                self.assertEqual(result, expected)
+
+    def test_empty_and_missing_errors_do_not_add_diagnostics(self) -> None:
+        for trial in (
+            {"passed": True},
+            {"passed": True, "error": ""},
+            {"passed": True, "error": None},
+        ):
+            with self.subTest(trial=trial):
+                data = [{"task_id": "T001", "trials": [trial]}]
+                self.assertNotIn(
+                    "Failure Reason", self.summarize.build_table(data, {})[0]
+                )
+                result = self.analyze.build_structured_data(data, {}, "example")
+                self.assertNotIn("error", result["tasks"][0]["trials"][0])
 
     def test_text_reports_preserve_punctuation(self) -> None:
         for module, builder in (
@@ -123,6 +271,33 @@ class ReportFailureTextTests(unittest.TestCase):
                 self.assertEqual(
                     module.extract_failure_info(report), first[:80] + "; second"
                 )
+
+    def test_invalid_fallback_reason_keeps_other_trials_in_the_summary(self) -> None:
+        neighbor_trace = "T002_other_trial-one.jsonl"
+        data = deepcopy(DATA)
+        data.append({
+            "task_id": "T002",
+            "trials": [{"trace": neighbor_trace, "passed": False}],
+        })
+        builders = (
+            ("summarize", self.summarize.build_table),
+            ("analyze", self.analyze.build_summary_table),
+        )
+        for name, builder in builders:
+            for invalid in (True, 17, 0.5, "legacy reason", {"message": "legacy reason"}):
+                with self.subTest(summary=name, failure_reason=invalid):
+                    rows = builder(data, {
+                        TRACE: {"status": "fail", "failure_reason": invalid},
+                        neighbor_trace: {
+                            "status": "fail",
+                            "failure_reason": [{"message": "keep this reason"}],
+                        },
+                    })
+                    column = rows[0].index("Failure Reason")
+                    self.assertEqual(
+                        [row[column] for row in rows[1:]],
+                        ["unknown", "keep this reason"],
+                    )
 
     def test_summary_cli_csv_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

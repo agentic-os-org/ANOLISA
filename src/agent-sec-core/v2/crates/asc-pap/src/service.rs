@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use asc_foundation_types::{ResourceId, Revision};
@@ -27,6 +28,9 @@ enum WriteTarget<'a> {
 
 /// Policy Administration Point for templates, assignments and owned Binding intent.
 pub struct PapService<R> {
+    // The worker sink is cloned before automatic planning is wired. Observations
+    // must survive planning passes and be visible from both service handles.
+    container_issues: Arc<Mutex<BTreeMap<ResourceId, (u64, crate::ContainerIssue)>>>,
     selection_cache: Arc<crate::selection::SelectionCache>,
     scope_mutations: Arc<Mutex<()>>,
     automatic: Option<Arc<AutomaticScopes>>,
@@ -41,8 +45,7 @@ pub struct PapService<R> {
 struct AutomaticScopes {
     wake: Box<dyn Fn() + Send + Sync>,
     selectors: &'static [asc_policy_cedar::deployment::DeploymentSelector],
-    matchers:
-        Result<std::collections::BTreeMap<String, asc_policy_types::scope::ProcessMatcher>, String>,
+    matchers: Result<crate::automatic::AgentMatchers, String>,
     passes: Mutex<()>,
     diagnostics: Mutex<crate::automatic::PlanningDiagnostics>,
 }
@@ -50,6 +53,7 @@ struct AutomaticScopes {
 impl<R> Clone for PapService<R> {
     fn clone(&self) -> Self {
         Self {
+            container_issues: self.container_issues.clone(),
             selection_cache: self.selection_cache.clone(),
             scope_mutations: self.scope_mutations.clone(),
             automatic: self.automatic.clone(),
@@ -70,6 +74,7 @@ where
     /// Creates PAP with a repository; templates are validated before admission.
     pub fn new(repository: Arc<R>) -> Self {
         Self {
+            container_issues: Arc::default(),
             selection_cache: Arc::default(),
             scope_mutations: Arc::new(Mutex::new(())),
             automatic: None,
@@ -83,11 +88,12 @@ where
     }
 
     /// Enables automatic deployment using the daemon's startup integration configuration.
+    /// Each agent type can have multiple distinct process selectors.
     #[must_use]
     pub fn with_automatic_scopes(
         mut self,
         matchers: Result<
-            std::collections::BTreeMap<String, asc_policy_types::scope::ProcessMatcher>,
+            impl IntoIterator<Item = (String, asc_policy_types::scope::ProcessMatcher)>,
             String,
         >,
         selectors: &'static [asc_policy_cedar::deployment::DeploymentSelector],
@@ -95,7 +101,13 @@ where
     ) -> Self {
         self.automatic = Some(Arc::new(AutomaticScopes {
             wake: Box::new(wake),
-            matchers,
+            matchers: matchers.map(|entries| {
+                let mut grouped = crate::automatic::AgentMatchers::new();
+                for (agent, matcher) in entries {
+                    grouped.entry(agent).or_default().insert(matcher);
+                }
+                grouped
+            }),
             selectors,
             passes: Mutex::new(()),
             diagnostics: Mutex::default(),
@@ -114,21 +126,30 @@ where
     ) -> Result<asc_policy_types::policy::PolicyDetails, PapError> {
         let policy = self.get_policy(id, revision)?;
         let automatic_diagnostics = match &self.automatic {
-            Some(automatic)
-                if crate::is_automatic_source(&policy) && automatic.matchers.is_err() =>
-            {
-                // The management read still works when the full Cedar set exceeds the planning limit.
-                let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
-                    vec![policy.clone()],
-                    automatic.selectors,
-                )?;
-                crate::automatic::derive(policies, automatic.matchers.as_ref(), views)?.diagnostics
+            Some(automatic) if crate::is_automatic_source(&policy) => {
+                let rows = automatic
+                    .diagnostics
+                    .lock()
+                    .map_err(|_| PapError::Unavailable)?
+                    .for_policy(id, revision, |id| self.container_outcome(id));
+                if automatic.matchers.is_err() && rows.is_empty() {
+                    // Report mapping errors before the first pass or above the planning
+                    // limit. An isolated plan cannot reproduce live container outcomes.
+                    let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
+                        vec![policy.clone()],
+                        automatic.selectors,
+                    )?;
+                    crate::automatic::derive(
+                        policies,
+                        automatic.matchers.as_ref(),
+                        views,
+                        self.discovery.as_deref(),
+                    )?
+                    .diagnostics
+                } else {
+                    rows
+                }
             }
-            Some(automatic) if crate::is_automatic_source(&policy) => automatic
-                .diagnostics
-                .lock()
-                .map_err(|_| PapError::Unavailable)?
-                .for_policy(id, revision),
             _ => Vec::new(),
         };
         Ok(asc_policy_types::policy::PolicyDetails {
@@ -534,11 +555,10 @@ where
         owner_uid: Option<u32>,
     ) -> Result<PreparedScope, PapError> {
         selector.validate().map_err(PapError::InvalidScope)?;
-        // The current AgentSight adapter has no cgroup instance contract.
-        if matches!(selector, ScopeSelector::CgroupId { .. }) {
+        if selector.is_cgroup() {
             return Err(PapError::InvalidScope(ValidationError::new(
                 "selector",
-                "cgroup assignments are not supported",
+                "cgroup assignments require a Cedar Cgroup principal",
             )));
         }
         let snapshots = self.manual_scope_snapshots(policies)?;
@@ -816,6 +836,14 @@ where
     /// A retired credential keeps its tombstone, so restoration must not reject
     /// the Scope: independent file Policies still need their discovery worker.
     fn recover_active_scope(&self, scope: &PreparedScope) -> Result<(), PapError> {
+        // Retire assignments created by the old image bootstrap. Only Cedar
+        // derived assignments may own cgroup discovery after the upgrade.
+        if scope.selector.is_cgroup() && scope.automatic_backend().is_none() {
+            if let Some(retiring) = self.repository.begin_scope_delete(&scope.scope_id)? {
+                self.complete_scope_deletion(&retiring, true)?;
+            }
+            return Ok(());
+        }
         if scope.uses_credentials() {
             let execution = self.execution.as_ref().ok_or(PapError::Unavailable)?;
             execution.validate(scope)?;
@@ -866,6 +894,7 @@ where
                 .as_ref()
                 .ok_or(PapError::Unavailable)?
                 .stop(&scope.scope_id)?;
+            self.clear_container_issue(&scope.scope_id);
         }
         self.notify_all(self.repository.finish_scope_discovery(&scope.scope_id)?)?;
         if scope.uses_credentials()
@@ -894,6 +923,13 @@ where
         self.recover_scope_work(true)
     }
 
+    fn process_mapping_error(&self, selector: &ScopeSelector) -> Option<&str> {
+        match &self.automatic.as_ref()?.matchers {
+            Err(reason) if !selector.is_cgroup() => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Reconcile only after Policy persistence. Runtime storage and discovery failures are scoped
     /// to their assignment and retried by the same periodic worker after restart.
     fn reconcile_automatic(
@@ -904,15 +940,12 @@ where
         let Some(automatic) = &self.automatic else {
             return Ok(None);
         };
-        // Recovery can withdraw obsolete members without a matcher. New admission must wait.
-        if let Err(reason) = &automatic.matchers {
-            return match requested {
-                Some(_) => Err(PapError::InvalidScope(ValidationError::new(
-                    "selector",
-                    reason.clone(),
-                ))),
-                None => Ok(None),
-            };
+        if let Some(reason) =
+            requested.and_then(|scope| self.process_mapping_error(&scope.selector))
+        {
+            return Err(PapError::InvalidScope(ValidationError::new(
+                "selector", reason,
+            )));
         }
         let _pass = automatic.passes.lock().map_err(|_| PapError::Persistence)?;
         let file_error = self.reconcile_automatic_scopes(automatic, requested, restore_active)?;
@@ -938,7 +971,12 @@ where
         let (policies, views) = self
             .selection_cache
             .deployment(self.repository.as_ref(), automatic.selectors)?;
-        crate::automatic::derive(policies, automatic.matchers.as_ref(), views)
+        crate::automatic::derive(
+            policies,
+            automatic.matchers.as_ref(),
+            views,
+            self.discovery.as_deref(),
+        )
     }
 
     fn reconcile_automatic_scopes(
@@ -1011,13 +1049,12 @@ where
                 let Some(scope) = &update.candidate else {
                     continue;
                 };
-                let discovery_error = if publication_error.is_none() {
-                    self.start_scope_discovery(scope).err()
-                } else {
-                    None
-                };
-                let error = publication_error.as_ref().or(discovery_error.as_ref());
-                outcomes.push((id.clone(), self.automatic_scope_outcome(id, error)));
+                let (outcome, discovery_error) = self.start_automatic_discovery(
+                    scope,
+                    publication_error.as_ref(),
+                    restore_active,
+                )?;
+                outcomes.push((id.clone(), outcome));
                 if retry == Some(id) && discovery_error.is_some() {
                     retry_error = discovery_error;
                 }
@@ -1026,11 +1063,40 @@ where
                 retry_error = publication_error;
             }
         }
+        let cleanup_error = self.reconcile_unplanned_scopes(current, &desired, retry)?;
+        // Report a rejected file revision after retrying Bindings for the admitted members.
+        let file_error = desired.record_file_failures(file_failures, retry);
+        *automatic
+            .diagnostics
+            .lock()
+            .map_err(|_| PapError::Persistence)? = desired.into_diagnostics(outcomes);
+        cleanup_error.or(retry_error).map_or(Ok(file_error), Err)
+    }
+
+    fn reconcile_unplanned_scopes(
+        &self,
+        current: BTreeMap<ResourceId, PreparedScope>,
+        desired: &crate::automatic::Derived,
+        retry: Option<&ResourceId>,
+    ) -> Result<Option<PapError>, PapError> {
+        let mut retry_error = None;
         for (id, scope) in current {
             if scope.status == ScopeStatus::Deleting {
                 continue;
             }
             let _guard = self.scope_mutation_lock(&scope)?;
+            if desired.container_unavailable
+                && matches!(
+                    scope.selector,
+                    ScopeSelector::KubernetesContainerCgroup { .. }
+                )
+            {
+                // A missing identity is not evidence that this assignment ended.
+                // Still withdraw deleted or superseded sources independently.
+                self.record_startup_issue(&id, "Kubernetes container configuration unavailable");
+                self.withdraw_without_admission(&scope)?;
+                continue;
+            }
             let deleting = self
                 .repository
                 .delete_automatic_scope(&scope, &desired.sources)?;
@@ -1041,13 +1107,51 @@ where
                 }
             }
         }
-        // Report a rejected file revision after retrying Bindings for the admitted members.
-        let file_error = desired.record_file_failures(file_failures, retry);
-        *automatic
-            .diagnostics
-            .lock()
-            .map_err(|_| PapError::Persistence)? = desired.into_diagnostics(outcomes);
-        retry_error.map_or(Ok(file_error), Err)
+        Ok(retry_error)
+    }
+
+    fn start_automatic_discovery(
+        &self,
+        scope: &PreparedScope,
+        publication_error: Option<&PapError>,
+        restore_active: bool,
+    ) -> Result<(crate::automatic::ScopeOutcome, Option<PapError>), PapError> {
+        let id = &scope.scope_id;
+        if publication_error.is_some() {
+            return Ok((self.automatic_scope_outcome(id, publication_error), None));
+        }
+        // A Pod worker rechecks only after its first verified observation.
+        if restore_active && matches!(scope.selector, ScopeSelector::CgroupId { .. }) {
+            self.notify_all(self.repository.recheck_cgroup_bindings(id)?)?;
+        }
+        let error = self.start_scope_discovery(scope).err();
+        let outcome = match &error {
+            Some(error)
+                if matches!(
+                    scope.selector,
+                    ScopeSelector::KubernetesContainerCgroup { .. }
+                ) =>
+            {
+                self.record_startup_issue(id, "Kubernetes discovery startup failed");
+                crate::automatic::ScopeOutcome::Failed(format!(
+                    "Kubernetes discovery startup failed: {error}"
+                ))
+            }
+            _ => self.automatic_scope_outcome(id, error.as_ref()),
+        };
+        Ok((outcome, error))
+    }
+
+    // Successfully spawning a worker does not prove it has observed the target.
+    fn record_startup_issue(&self, id: &ResourceId, reason: &'static str) {
+        if let Ok(generation) = self.repository.automatic_scope_generation(id) {
+            crate::ScopeBindingSink::report_container_issue(
+                self,
+                id,
+                generation,
+                crate::ContainerIssue::Failed(reason),
+            );
+        }
     }
 
     fn current_automatic_scopes(
@@ -1062,12 +1166,40 @@ where
             }
             for scope in page {
                 after = Some(scope.scope_id.clone());
-                if scope.automatic_backend().is_some() {
+                // A missing process plan cannot justify retiring a serving Scope.
+                // Recovery still withdraws superseded members without admitting new ones.
+                if scope.automatic_backend().is_some()
+                    && self.process_mapping_error(&scope.selector).is_none()
+                {
                     current.insert(scope.scope_id.clone(), scope);
                 }
             }
         }
         Ok(current)
+    }
+
+    fn clear_container_issue(&self, id: &ResourceId) {
+        if let Ok(mut issues) = self.container_issues.lock() {
+            issues.remove(id);
+        }
+    }
+
+    fn container_outcome(&self, id: &ResourceId) -> crate::automatic::ScopeOutcome {
+        use crate::automatic::ScopeOutcome;
+        let issue = self
+            .container_issues
+            .lock()
+            .ok()
+            .and_then(|issues| issues.get(id).copied());
+        if let Some((generation, issue)) = issue
+            && self.repository.automatic_scope_generation(id) == Ok(Some(generation))
+        {
+            return match issue {
+                crate::ContainerIssue::Failed(reason) => ScopeOutcome::Failed(reason.into()),
+                crate::ContainerIssue::Waiting => ScopeOutcome::WaitingForCgroup,
+            };
+        }
+        self.automatic_scope_outcome(id, None)
     }
 
     fn automatic_scope_outcome(
@@ -1080,7 +1212,10 @@ where
             crate::automatic::ScopeOutcome::Failed(error.to_string())
         } else {
             match self.repository.scope_discovery_seed(scope_id) {
-                Ok(seed) if seed.instances.is_empty() => {
+                Ok(seed) if seed.selector.is_cgroup() && seed.cgroup.is_none() => {
+                    crate::automatic::ScopeOutcome::WaitingForCgroup
+                }
+                Ok(seed) if seed.instances.is_empty() && seed.cgroup.is_none() => {
                     crate::automatic::ScopeOutcome::WaitingForProcess
                 }
                 Ok(_) => crate::automatic::ScopeOutcome::Assigned,
@@ -1165,12 +1300,12 @@ where
     fn recover_scope_work(&self, restore_active: bool) -> Result<(), PapError> {
         // A database from before the write limit may need administrative repair.
         // Admission requires a complete plan. Withdrawal only needs the committed revision.
-        let admission_paused = match self.reconcile_automatic(None, restore_active) {
+        let over_capacity = match self.reconcile_automatic(None, restore_active) {
             Err(error @ PapError::AutomaticPolicyCapacity) => {
                 tracing::warn!(target: "asc_process_diagnostic", %error, "automatic planning deferred");
                 true
             }
-            Ok(_) => self.automatic.as_ref().is_some_and(|a| a.matchers.is_err()),
+            Ok(_) => false,
             Err(error) => return Err(error),
         };
         let mut after = None;
@@ -1192,7 +1327,9 @@ where
                     };
                     if scope.status == asc_policy_types::scope::ScopeStatus::Deleting {
                         self.complete_scope_deletion(&scope, true)
-                    } else if admission_paused && scope.automatic_backend().is_some() {
+                    } else if scope.automatic_backend().is_some()
+                        && (over_capacity || self.process_mapping_error(&scope.selector).is_some())
+                    {
                         self.withdraw_without_admission(&scope)
                     } else if restore_active && scope.automatic_backend().is_none() {
                         self.recover_active_scope(&scope)
@@ -1250,8 +1387,47 @@ where
 }
 
 impl<R: PapRepository> crate::ScopeBindingSink for PapService<R> {
+    fn report_container_issue(
+        &self,
+        id: &ResourceId,
+        generation: Option<u64>,
+        issue: crate::ContainerIssue,
+    ) {
+        if let Some(generation) = generation
+            && let Ok(mut issues) = self.container_issues.lock()
+            && self.repository.automatic_scope_generation(id) == Ok(Some(generation))
+        {
+            issues.insert(id.clone(), (generation, issue));
+        }
+    }
+
     fn automatic_scope_generation(&self, id: &ResourceId) -> Result<Option<u64>, PapError> {
         self.repository.automatic_scope_generation(id)
+    }
+    fn sync_cgroup_instance(
+        &self,
+        id: &ResourceId,
+        instance: Option<&asc_policy_types::binding::CgroupIdentity>,
+        generation: Option<u64>,
+        recheck: bool,
+    ) -> Result<(), PapError> {
+        let mut intents = self
+            .repository
+            .sync_cgroup_instance(id, instance, generation)?;
+        if recheck && instance.is_some() {
+            // Collect rechecks before waking workers so a newly applied Binding
+            // cannot be selected for another Apply by this same observation.
+            intents.extend(self.repository.recheck_cgroup_bindings(id)?);
+        }
+        self.notify_all(intents)?;
+        if let Ok(mut issues) = self.container_issues.lock()
+            && issues
+                .get(id)
+                .is_some_and(|(seen, _)| Some(*seen) == generation)
+        {
+            issues.remove(id);
+        }
+        Ok(())
     }
     fn sync_observed_instances(
         &self,

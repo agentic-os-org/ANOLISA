@@ -177,12 +177,12 @@ impl Content {
             ));
         }
         self.size += bytes.len();
-        // A root-owned snapshot must never acquire the source's setuid/setgid bits.
+        // Keep snapshots free of privileged bits and write access for non-owners.
         self.files.insert(
             path,
             ContentFile {
                 bytes,
-                mode: 0o644 | (identity.st_mode & 0o111),
+                mode: identity.st_mode & 0o755,
             },
         );
         Ok(())

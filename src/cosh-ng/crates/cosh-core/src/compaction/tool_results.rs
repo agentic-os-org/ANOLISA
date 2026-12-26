@@ -160,6 +160,7 @@ impl ToolResultProjection {
                 role: message.role.clone(),
                 tool_call_id: message.tool_call_id.clone(),
                 name: message.name.clone(),
+                reasoning_content: message.reasoning_content.clone(),
                 tool_calls: message.tool_calls.clone(),
             }
         } else {

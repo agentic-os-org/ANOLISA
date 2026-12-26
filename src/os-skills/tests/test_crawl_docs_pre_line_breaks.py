@@ -1,0 +1,224 @@
+"""Line breaks in cached code blocks must not gain trailing spaces."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+import test_crawl_docs as support  # noqa: E402
+
+
+def _page(body: str) -> str:
+    return f'<h1>Guide</h1><div class="markdown-body">{body}</div>'
+
+
+class PreLineBreakInputTests(unittest.TestCase):
+    """Check the HTML given to markdownify; needs only the standard library."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+
+    def _converter_input(self, body: str):
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", return_value="page text"
+        ) as convert:
+            self.assertIsNotNone(self.crawl_docs.extract_markdown(_page(body), "/x"))
+        return support._simple_soup(convert.call_args.args[0])
+
+    def test_breaks_in_pre_become_plain_newlines(self) -> None:
+        for source, expected in (
+            ("<code>run \\<br>  --flag</code>", "run \\\n  --flag"),
+            ("<code>run \\<br/>\t--flag</code>", "run \\\n\t--flag"),
+            ("one<br>two", "one\ntwo"),
+            ("<code><span>a<br></span><span>  b</span></code>", "a\n  b"),
+            ("<code>a<br><br>b\n\n  c  \nd</code>", "a\n\nb\n\n  c  \nd"),
+            ("<code>a\n  b</code>", "a\n  b"),
+            ("<code>a\r\n  b\r\n\r\nc</code>", "a\n  b\n\nc"),
+            ("<code>a\r  b<br>c</code>", "a\n  b\nc"),
+        ):
+            with self.subTest(source=source):
+                pre = self._converter_input(f"<pre>{source}</pre>").find("pre")
+                self.assertEqual(pre.get_text(), expected)
+                self.assertEqual(pre.find_all("br"), [])
+
+    def test_only_adjacent_inline_code_fragments_merge(self) -> None:
+        body = self._converter_input(
+            "<p><code>--</code><code><span>flag</span></code><code>=3</code></p>"
+            "<p><code>one</code> <code>two</code></p>"
+            "<pre><code>first</code><code>second</code></pre>"
+        )
+        for block, expected in zip(
+            [*body.find_all("p"), *body.find_all("pre")],
+            [["--flag=3"], ["one", "two"], ["first", "second"]],
+        ):
+            self.assertEqual([code.get_text() for code in block.find_all("code")], expected)
+        self.assertEqual(body.find("span").get_text(), "flag")
+
+    def test_breaks_outside_pre_are_left_to_markdownify(self) -> None:
+        body = self._converter_input(
+            "<p>note<br>line</p><p><code>x<br>y</code></p>"
+            "<table><tr><td>a<br>b</td></tr></table><pre>c<br>d</pre>"
+        )
+        for name, count in (("p", 1), ("td", 1), ("pre", 0)):
+            for tag in body.find_all(name):
+                with self.subTest(tag=str(tag)):
+                    self.assertEqual(len(tag.find_all("br")), count)
+
+
+class PreLineBreakMarkdownTests(unittest.TestCase):
+    """Check the saved Markdown with the real converter when it is installed."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+        if not hasattr(cls.crawl_docs.markdownify, "MarkdownConverter"):
+            raise unittest.SkipTest("requires markdownify and beautifulsoup4")
+
+    def _saved(self, body: str) -> str:
+        page = self.crawl_docs.extract_markdown(_page(body), "/x")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "page.md"
+            self.crawl_docs.save_markdown_file(page, path)
+            return path.read_text(encoding="utf-8")
+
+    def test_adjacent_command_fragments_share_one_delimiter_pair(self):
+        saved = self._saved(
+            "<p>Set <code>--mode=</code><code>fast</code> now.</p>"
+            "<p>Use <code>--</code><code>count</code><code>=3</code>.</p>"
+            "<p>Keep <code>foo</code> <code>bar</code> separate.</p>"
+            "<pre><code>first</code><code>second</code></pre>"
+        )
+        self.assertIn("Set `--mode=fast` now.", saved)
+        self.assertIn("Use `--count=3`.", saved)
+        self.assertIn("Keep `foo` `bar` separate.", saved)
+        self.assertIn("firstsecond", saved)
+
+    def test_inline_command_preserves_spaces_in_quoted_arguments(self):
+        saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
+        self.assertIn('printf "a  b"', saved)
+
+    def test_heading_keeps_command_spacing_while_normalizing_prose(self) -> None:
+        saved = self._saved(
+            '<h2><strong>Run</strong>  <code>printf "a  b"</code><br>now</h2>'
+            '<h4>Then\n<code>echo "a\tb"</code></h4>'
+        )
+        self.assertIn('## Run `printf "a  b"` now', saved.splitlines())
+        self.assertIn('#### Then `echo "a\tb"`', saved.splitlines())
+
+    def test_heading_in_a_table_cell_stays_inline(self) -> None:
+        saved = self._saved(
+            "<table><tr><th>Command</th></tr>"
+            '<tr><td><h3>Run <code>printf "a  b"</code></h3></td></tr></table>'
+        )
+        self.assertIn('| Run `printf "a  b"` |', saved.splitlines())
+
+    def test_cached_command_has_one_break_per_source_newline(self) -> None:
+        for newline in ("\r\n", "\r", "\n"):
+            with self.subTest(newline=newline):
+                content = self._saved(
+                    f"<pre><code>run \\{newline}  --flag{newline}</code></pre>"
+                )
+                self.assertEqual(content.split("```")[1], "\nrun \\\n  --flag\n")
+
+    def test_task_list_retains_checked_and_pending_steps(self) -> None:
+        text = self._saved(
+            '<ul><li><input type="checkbox" checked disabled> Install</li>'
+            '<li><input type="checkbox" disabled> Restart</li></ul>'
+        )
+        self.assertIn("- [x] Install", text)
+        self.assertIn("- [ ] Restart", text)
+
+    def test_multiline_task_labels_stay_with_their_markers(self) -> None:
+        text = self._saved(
+            '<ul><li><p><input type="checkbox" checked>\n  Install</p></li>'
+            '<li><label><input type="checkbox"> \n  Restart</label></li>'
+            '<li><input type="checkbox" checked>\n  Finish</li></ul>'
+        )
+        self.assertIn("- [x] Install", text)
+        self.assertIn("- [ ] Restart", text)
+        self.assertIn("- [x] Finish", text)
+
+    def test_nested_task_list_retains_parent_and_child_markers(self) -> None:
+        text = self._saved(
+            '<ul><li><input type="checkbox" checked> Parent'
+            '<ul><li><input type="checkbox"> Child</li></ul></li></ul>'
+        )
+        self.assertIn("- [x] Parent", text.splitlines())
+        child = next(line for line in text.splitlines() if "[ ] Child" in line)
+        self.assertRegex(child, r"^\s+- \[ \] Child$")
+
+    def test_leading_task_label_break_does_not_split_marker(self) -> None:
+        text = self._saved(
+            '<ul><li><p><input type="checkbox" checked><br> Restore</p></li>'
+            '<li><p><input type="checkbox"></p><p>Details only</p></li></ul>'
+        )
+        self.assertIn("- [x] Restore", text.splitlines())
+        self.assertNotIn("[ ]", text)
+        self.assertIn("Details only", text)
+
+    def test_saved_shell_continuation_still_runs(self) -> None:
+        for line_break in ("<br>", "<br/>", "\n"):
+            with self.subTest(line_break=line_break):
+                content = self._saved(
+                    f"<pre><code>printf '%s' \\{line_break}  'guide-ok'</code></pre>"
+                )
+                code = content.split("```")[1]
+                self.assertEqual(code, "\nprintf '%s' \\\n  'guide-ok'\n")
+                result = subprocess.run(
+                    ["/bin/sh", "-c", code], capture_output=True, text=True, timeout=10
+                )
+                self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
+
+    def test_quantity_exponents_and_indices_survive_caching(self) -> None:
+        text = self._saved("<p>2<sup>10</sup> bytes, x<sub>i</sub></p>")
+        self.assertIn("2<sup>10</sup> bytes", text)
+        self.assertIn("x<sub>i</sub>", text)
+
+    def test_explicit_cell_breaks_survive_without_a_pre_or_image(self) -> None:
+        content = self._saved(
+            "<table><tr><th>Action<br>Command</th><th>Unit</th></tr>"
+            "<tr><td><code>stop</code><br/><code>start</code></td>"
+            "<td>demo</td></tr></table>"
+        )
+        rows = [line for line in content.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], "| Action<br>Command | Unit |")
+        self.assertEqual(rows[2], "| `stop`<br>`start` | demo |")
+
+    def test_multiline_pre_in_table_cell_keeps_a_visible_line_boundary(self):
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        content = self._saved(
+            "<table><tr><th>test</th><th>use</th></tr>"
+            "<tr><td>cmd</td><td><pre>echo 1\necho 2</pre></td></tr></table>"
+        )
+        rows = [line for line in content.splitlines() if line.startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[2], "| cmd | ``` echo 1 ```<br>``` echo 2 ``` |")
+        rendered = MarkdownIt("commonmark").enable("table").render(content)
+        self.assertIn("<td><code>echo 1</code><br><code>echo 2</code></td>", rendered)
+        self.assertNotIn("<code>echo 1 echo 2</code>", rendered)
+
+    def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
+        content = self._saved(
+            "<p>note<br>line</p>"
+            "<table><tr><th>h</th><th>i</th></tr>"
+            "<tr><td>a<br>b</td><td><pre>c<br>d</pre></td></tr></table>"
+            "<pre><code>```<br>    x<br>```</code></pre>"
+        )
+        self.assertIn("note  \nline", content)
+        self.assertIn("| a<br>b | ``` c ```<br>``` d ``` |", content)
+        self.assertIn("````\n```\n    x\n```\n````", content)
+
+
+if __name__ == "__main__":
+    unittest.main()

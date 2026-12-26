@@ -19,12 +19,15 @@ from __future__ import annotations
 import contextlib
 import logging
 import shutil
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from swe_runner.common.commands import run_command
+from swe_runner.common.models import validate_docker_pull_registry
+from swe_runner.common.path_validation import resolve_replaceable_directory_path
 from swe_runner.run.workspace.docker_refs import (
     build_pull_image_name,
     default_work_dir,
@@ -54,6 +57,34 @@ def _safe_docker_name(name: str) -> str:
 
 def _default_work_dir(instance_id: str) -> Path:
     return default_work_dir(instance_id)
+
+
+def _remove_path(path: Path) -> bool:
+    """Best-effort removal of a directory, file, symlink, or junction; return whether removed."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+    try:
+        is_link = stat.S_ISLNK(st.st_mode) or path.is_junction()
+        if is_link or not stat.S_ISDIR(st.st_mode):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        return False
+
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _force_remove_container(
@@ -117,47 +148,75 @@ def pull_docker_image(
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
 ) -> None:
     """Use the requested image, allowing an identified local cache when the pull fails."""
-    pull_image_name = build_pull_image_name(image_name, pull_registry)
-    pull = run_command(["docker", "pull", pull_image_name], timeout=pull_timeout)
+    canonical_image = image_name.strip()
+    if not canonical_image:
+        raise ValueError("Docker image name must not be empty")
+    normalized_registry = validate_docker_pull_registry(pull_registry)
+    pull_image_name = build_pull_image_name(canonical_image, normalized_registry)
+    pull_error: str | None = None
+    try:
+        pull = run_command(["docker", "pull", pull_image_name], timeout=pull_timeout)
+    except subprocess.TimeoutExpired:
+        pull_error = f"timed out after {pull_timeout}s"
+    else:
+        if pull.returncode:
+            pull_error = pull.stderr.strip() or f"exit code {pull.returncode}"
+
     source = pull_image_name
-    if pull.returncode:
+    if pull_error is not None:
         # Offline runs can use either a prepared local tag or the mirror's
         # cached image. Prefer the canonical tag that the container will run.
-        for ref in dict.fromkeys((image_name, pull_image_name)):
-            cached = run_command(["docker", "image", "inspect", "--format", "{{.Id}}", ref], timeout=30)
+        for ref in dict.fromkeys((canonical_image, pull_image_name)):
+            try:
+                cached = run_command(["docker", "image", "inspect", "--format", "{{.Id}}", ref], timeout=30)
+            except subprocess.TimeoutExpired:
+                continue
             image_id = cached.stdout.strip()
             if cached.returncode == 0 and image_id:
                 logger.warning(
-                    "Pull of %s failed (%s); found cached %s (%s)", pull_image_name, pull.stderr.strip(), ref, image_id
+                    "Pull of %s failed (%s); found cached %s (%s)",
+                    pull_image_name,
+                    pull_error,
+                    ref,
+                    image_id,
                 )
-                if ref == image_name:
+                if ref == canonical_image:
                     return
                 source = image_id
                 break
         else:
-            raise RuntimeError(f"Cannot pull {pull_image_name} and no usable local image was found: {pull.stderr.strip()}")
+            raise RuntimeError(f"Cannot pull {pull_image_name} and no usable local image was found: {pull_error}")
 
-    if source != image_name:
-        tag = run_command(["docker", "tag", source, image_name], timeout=30)
+    if source != canonical_image:
+        try:
+            tag = run_command(["docker", "tag", source, canonical_image], timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Cannot tag {source} as {canonical_image}: timed out after 30s") from exc
         if tag.returncode:
-            raise RuntimeError(f"Cannot tag {source} as {image_name}: {tag.stderr.strip()}")
+            tag_error = tag.stderr.strip() or f"exit code {tag.returncode}"
+            raise RuntimeError(f"Cannot tag {source} as {canonical_image}: {tag_error}")
 
 
 def prepare_workspace_from_image(
     image_name: str,
     *,
     instance_id: str,
-    work_dir: Path | None = None,
+    work_dir: Path | str | None = None,
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     pull_registry: str | None = None,
     reset_workspace: Callable[[], None] | None = None,
 ) -> Path:
     """Copy `/testbed` from a SWE-bench image into a host work directory."""
-    target_dir = work_dir or _default_work_dir(instance_id)
+    target_dir = (
+        resolve_replaceable_directory_path(work_dir, label="work_dir")
+        if work_dir is not None
+        else _default_work_dir(instance_id)
+    )
     container_name = f"swe-prep-{_safe_docker_name(instance_id)}"
 
+    canonical_image = image_name.strip()
     pull_docker_image(
-        image_name,
+        canonical_image,
         pull_registry=pull_registry,
         pull_timeout=pull_timeout,
     )
@@ -165,8 +224,7 @@ def prepare_workspace_from_image(
     # the requested image or a usable offline fallback is available.
     if reset_workspace is not None:
         reset_workspace()
-    if target_dir.exists():
-        shutil.rmtree(target_dir, ignore_errors=True)
+    _remove_path(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     try:
         stale_interrupt = _force_remove_container(
@@ -180,7 +238,7 @@ def prepare_workspace_from_image(
         cleanup_interrupt: BaseException | None = None
         try:
             run_command(
-                ["docker", "create", "--name", container_name, image_name, "sleep", "1"],
+                ["docker", "create", "--name", container_name, canonical_image, "sleep", "1"],
                 check=True,
             )
             run_command(
@@ -196,8 +254,8 @@ def prepare_workspace_from_image(
             raise cleanup_interrupt
         install_repo_exclude_rules(target_dir, instance_id=instance_id)
     except BaseException:
-        if target_dir.exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            _remove_path(target_dir)
         raise
     return target_dir
 
@@ -214,14 +272,18 @@ class DockerManager:
         image_name: str,
         *,
         instance_id: str = "unknown",
-        work_dir: Path | None = None,
+        work_dir: Path | str | None = None,
         container_timeout: str = "2h",
         pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
         pull_registry: str | None = None,
     ) -> None:
         self.image_name = image_name
         self.instance_id = instance_id
-        self.work_dir = work_dir or _default_work_dir(instance_id)
+        self.work_dir = (
+            resolve_replaceable_directory_path(work_dir, label="work_dir")
+            if work_dir is not None
+            else _default_work_dir(instance_id)
+        )
         self.container_timeout = container_timeout
         self.pull_timeout = pull_timeout
         self.pull_registry = pull_registry
@@ -250,10 +312,12 @@ class DockerManager:
 
     def start(self) -> Path:
         """Pull image, start container, copy /testbed to work_dir, return work_dir."""
+        self.work_dir = resolve_replaceable_directory_path(self.work_dir, label="work_dir")
+        canonical_image = self.image_name.strip()
         logger.info(
             "DOCKER_START instance=%s image=%s pull_registry=%s container=%s work_dir=%s pull_timeout=%ss container_timeout=%s",
             self.instance_id,
-            self.image_name,
+            canonical_image,
             self.pull_registry,
             self.container_name,
             self.work_dir,
@@ -261,18 +325,17 @@ class DockerManager:
             self.container_timeout,
         )
         pull_docker_image(
-            self.image_name,
+            canonical_image,
             pull_registry=self.pull_registry,
             pull_timeout=self.pull_timeout,
         )
-        logger.info("DOCKER_IMAGE_READY instance=%s image=%s", self.instance_id, self.image_name)
+        logger.info("DOCKER_IMAGE_READY instance=%s image=%s", self.instance_id, canonical_image)
 
         # Remove any stale container first so its bind mount is released before
         # clearing work_dir and so reruns don't clash with a leftover container.
         self._remove_stale_container()
 
-        if self.work_dir.exists():
-            shutil.rmtree(self.work_dir, ignore_errors=True)
+        _remove_path(self.work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
         try:
@@ -288,14 +351,17 @@ class DockerManager:
                     "-w",
                     str(self.work_dir),
                     "--rm",
-                    self.image_name,
+                    canonical_image,
                     "sleep",
                     self.container_timeout,
                 ],
                 check=True,
             )
 
-            self._container_id = result.stdout.strip()
+            container_id = result.stdout.strip()
+            if not container_id:
+                raise RuntimeError(f"docker run returned empty container id for {self.container_name}")
+            self._container_id = container_id
             logger.info(
                 "DOCKER_RUN_DONE instance=%s container=%s container_id=%s",
                 self.instance_id,
@@ -327,8 +393,8 @@ class DockerManager:
                 instance_id=self.instance_id,
             )
             self._container_id = None
-            if self.work_dir.exists():
-                shutil.rmtree(self.work_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                _remove_path(self.work_dir)
             raise
 
         return self.work_dir
@@ -435,10 +501,10 @@ class DockerManager:
                 logger.info("DOCKER_STOP_DONE instance=%s container=%s", self.instance_id, self.container_name)
         finally:
             self._container_id = None
-            if self.work_dir.exists():
-                shutil.rmtree(self.work_dir, ignore_errors=True)
-                with contextlib.suppress(BaseException):
-                    logger.info("DOCKER_WORKDIR_REMOVED instance=%s work_dir=%s", self.instance_id, self.work_dir)
+            with contextlib.suppress(OSError):
+                if _remove_path(self.work_dir):
+                    with contextlib.suppress(BaseException):
+                        logger.info("DOCKER_WORKDIR_REMOVED instance=%s work_dir=%s", self.instance_id, self.work_dir)
 
         if pending_interrupt is not None:
             raise pending_interrupt

@@ -1,0 +1,134 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared filesystem path validation for runner APIs."""
+
+from __future__ import annotations
+
+import os
+import stat
+import unicodedata
+from pathlib import Path
+
+from swe_runner.common.dataset_registry import _has_available_home
+
+
+def has_control_chars(value: str) -> bool:
+    """Return whether *value* contains any Unicode ``Cc`` control character."""
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
+    return path.is_dir() if stat.S_ISLNK(st.st_mode) else stat.S_ISDIR(st.st_mode)
+
+
+def _path_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _check_existing_ancestors(target: Path, *, raw: str, label: str) -> None:
+    for ancestor in target.parents:
+        try:
+            anc_st = os.lstat(ancestor)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError as exc:
+            raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+        if not _is_dir_entry(ancestor, anc_st):
+            raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from None
+        break
+
+
+def resolve_io_path(value: Path | str, *, label: str) -> Path:
+    """Validate and expand *value* while preserving literal spaces and ``./~/...``."""
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} must be a non-empty path")
+    if has_control_chars(raw):
+        raise ValueError(f"{label} must not contain control characters: {raw!r}")
+    if not raw.startswith("~"):
+        path = Path(raw)
+        return Path.cwd() / path if str(path).startswith("~") else path
+    if not _has_available_home(raw):
+        raise ValueError(f"cannot expand home directory in {label} {raw!r}: home directory is unavailable")
+    try:
+        expanded = Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"cannot expand home directory in {label} {raw!r}: {exc}") from exc
+    if str(expanded).startswith("~") or has_control_chars(str(expanded)):
+        raise ValueError(f"cannot expand home directory in {label} {raw!r}: invalid home directory")
+    return expanded
+
+
+def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> Path:
+    target = resolve_io_path(value, label=label)
+    raw = os.fspath(value)
+    if not expect_dir and raw.endswith(_path_separators()):
+        raise ValueError(f"{label} must be a file path, not a directory path: {raw!r}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        _check_existing_ancestors(target, raw=raw, label=label)
+        return target
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    if expect_dir and not _is_dir_entry(target, st):
+        raise ValueError(f"{label} must be a directory: {raw!r}")
+    if not expect_dir and target.is_dir():
+        raise ValueError(f"{label} must be a file path, not a directory: {raw!r}")
+    return target
+
+
+def resolve_directory_path(value: Path | str, *, label: str) -> Path:
+    """Validate *value* as a directory path before creating or reading files."""
+    return _resolve_target_path(value, label=label, expect_dir=True)
+
+
+def resolve_replaceable_directory_path(value: Path | str, *, label: str) -> Path:
+    """Validate *value* as a directory path whose target entry itself may be replaced."""
+    target = resolve_io_path(value, label=label)
+    raw = os.fspath(value)
+    if target == target.parent:
+        raise ValueError(f"{label} must not be a root or current directory: {raw!r}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        _check_existing_ancestors(target, raw=raw, label=label)
+        return target
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    if raw.endswith(_path_separators()) and not _is_dir_entry(target, st):
+        raise ValueError(f"{label} must be a directory: {raw!r}")
+    return target
+
+
+def resolve_file_path(value: Path | str, *, label: str) -> Path:
+    """Validate *value* as a file path before opening or probing disk."""
+    return _resolve_target_path(value, label=label, expect_dir=False)
+
+
+def resolve_filesystem_path(value: Path | str, *, label: str) -> Path:
+    """Validate *value* as a file or directory path before probing disk."""
+    target = resolve_io_path(value, label=label)
+    raw = os.fspath(value)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        _check_existing_ancestors(target, raw=raw, label=label)
+        return target
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+    if raw.endswith(_path_separators()) and not _is_dir_entry(target, st):
+        raise ValueError(f"{label} must be a directory: {raw!r}")
+    return target

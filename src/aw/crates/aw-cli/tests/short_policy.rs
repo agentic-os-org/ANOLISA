@@ -1,15 +1,45 @@
+#[path = "support/cli.rs"]
+mod cli;
+#[cfg(target_os = "linux")]
+#[path = "short_policy/command_hooks.rs"]
+mod command_hooks;
+#[path = "short_policy/command_policy.rs"]
+mod command_policy;
+#[path = "short_policy/command_routes.rs"]
+mod command_routes;
+#[allow(dead_code)]
+mod common;
+#[path = "short_policy/config_init_state_reserved.rs"]
+mod config_init_state_reserved;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "launcher/support.rs"]
+mod support;
+#[path = "short_policy/update.rs"]
+mod update;
+#[path = "short_policy/validate_against.rs"]
+mod validate_against;
+
+use cli::{aw, private_dir, write_private};
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+
+const FULL: &[u8] = include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml");
+
+fn add_observer(config: &Path) {
+    let policy = fs::read_to_string(config).unwrap();
+    let observer = r#"hooks:
+  tool.after:
+    - {id: audit, command: [/bin/false], effect: observe, tools: ["*"], mode: best_effort}
+"#;
+    fs::write(config, format!("{policy}\n{observer}")).unwrap();
+}
 
 fn run(args: &[String]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_aw"))
-        .args(args)
-        .output()
-        .unwrap();
+    let output = aw().args(args).output().unwrap();
     assert!(
         output.status.success(),
         "aw {:?}\nstdout: {}\nstderr: {}",
@@ -30,7 +60,6 @@ fn template() -> PathBuf {
 }
 
 fn initialize(root: &Path, short: bool) -> PathBuf {
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let prefix = root.join("prefix");
     fs::create_dir(&prefix).unwrap();
     for (name, source) in [("sec-core", "agent-sec-core"), ("tokenless", "tokenless")] {
@@ -99,12 +128,9 @@ fn validate(config: &Path) -> Value {
 
 #[test]
 fn short_policy_runs_through_init_validate_show_and_descriptor() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let config = initialize(root.path(), true);
-    assert_eq!(
-        fs::read(&config).unwrap(),
-        include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml")
-    );
+    assert_eq!(fs::read(&config).unwrap(), FULL);
     let binding = root.path().join("aw.deployment.json");
     let checked = validate(&config);
     let result = &checked["result"];
@@ -113,8 +139,8 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
         result["policy_source_sha256"],
         "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
     );
-    assert_eq!(result["provider_versions"]["sec-core"], "0.3.0");
-    assert_eq!(result["provider_versions"]["tokenless"], "0.3.0");
+    assert_eq!(result["provider_versions"]["sec-core"], "0.3.2");
+    assert_eq!(result["provider_versions"]["tokenless"], "0.3.2");
     assert_eq!(result["config_revision"].as_str().unwrap().len(), 64);
 
     let output = run(&[
@@ -176,14 +202,109 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
 }
 
 #[test]
+fn default_binding_matches_only_the_initialized_policy_filename() {
+    for (name, other) in [
+        ("aw.yaml", "aw.yml"),
+        ("aw.yml", "aw.yaml"),
+        ("aw.yaml", "aw"),
+    ] {
+        let root = private_dir();
+        let config = root.path().join(name);
+        let binding = root.path().join("aw.deployment.json");
+        let state = root.path().join("state");
+        run(&[
+            text("config"),
+            text("init"),
+            text("--short"),
+            text("--prefix"),
+            root.path().join("prefix").display().to_string(),
+            text("--config"),
+            config.display().to_string(),
+            text("--state-dir"),
+            state.display().to_string(),
+            text("--qoder"),
+            text("/bin/true"),
+        ]);
+        let document: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+        assert_eq!(document["policy_file"], name);
+        assert_eq!(
+            document["configuration"]["spec"]["daemon"]["state_dir"],
+            json!(state)
+        );
+        let checked = validate(&config);
+        assert!(checked["result"].get("schema_only").is_none());
+        let shown = run(&[
+            "config",
+            "show",
+            "--config",
+            config.to_str().unwrap(),
+            "--agent",
+            "qoder",
+        ]
+        .map(text));
+        let view: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(
+            view["effective_revision"],
+            checked["result"]["config_revision"]
+        );
+        // A delayed binding rename can leave both policies beside the winner's binding.
+        let retained = root.path().join(other);
+        fs::copy(&config, &retained).unwrap();
+        check_mismatched_binding(&retained, &binding, name);
+    }
+}
+
+fn check_mismatched_binding(retained: &Path, binding: &Path, winner: &str) {
+    for action in ["show", "validate"] {
+        let mut command = aw();
+        command.args(["config", action, "--config"]).arg(retained);
+        if action == "show" {
+            command.args(["--agent", "qoder"]);
+        }
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains(winner)
+                && error.contains(retained.to_str().unwrap())
+                && error.contains("--binding"),
+            "{error}"
+        );
+        assert!(command
+            .arg("--binding")
+            .arg(binding)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn legacy_binding_accepts_an_aw_json_filename_with_the_same_stem() {
+    let root = private_dir();
+    let config = initialize(root.path(), true);
+    let binding = root.path().join("aw.deployment.json");
+    let retained = root.path().join("aw.json");
+    fs::copy(&config, &retained).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+    assert_eq!(
+        legacy.as_object_mut().unwrap().remove("policy_file"),
+        Some(json!("aw.yaml"))
+    );
+    fs::write(binding, legacy.to_string()).unwrap();
+    assert_eq!(
+        validate(&retained)["result"]["config_revision"],
+        validate(&config)["result"]["config_revision"]
+    );
+}
+
+#[test]
 fn unbound_short_policy_validates_only_the_user_document() {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("aw.yaml");
-    fs::write(
-        &config,
-        include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml"),
-    )
-    .unwrap();
+    fs::write(&config, FULL).unwrap();
     let output = run(&[
         text("config"),
         text("validate"),
@@ -214,7 +335,7 @@ fn broken_binding_link_fails_validation() {
     let config = root.path().join("aw.yaml");
     fs::write(&config, "apiVersion: aw/v1alpha2\nproviders: {}\n").unwrap();
     std::os::unix::fs::symlink("missing.json", config.with_extension("deployment.json")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+    let output = aw()
         .args(["config", "validate", "--config"])
         .arg(config)
         .output()
@@ -225,7 +346,7 @@ fn broken_binding_link_fails_validation() {
 
 #[test]
 fn legacy_init_and_raw_byte_revision_are_unchanged() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let config = initialize(root.path(), false);
     let bytes = fs::read(&config).unwrap();
     assert!(bytes.starts_with(b"apiVersion: aw/v1alpha1\n"));
@@ -240,7 +361,7 @@ fn legacy_init_and_raw_byte_revision_are_unchanged() {
 
 #[test]
 fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let config = initialize(root.path(), true);
     let path = config.with_extension("deployment.json");
     let mut binding: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -250,8 +371,7 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
         "native_name":"run_shell","provider_name":"run_shell","input_pointer":"/command"
     }]}});
     let optional = root.path().join("optional.yaml");
-    fs::write(&optional, "apiVersion: aw/v1alpha2\nproviders:\n  tokenless:\n    tool_output_compression: best_effort\n").unwrap();
-    fs::set_permissions(&optional, fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&optional, "apiVersion: aw/v1alpha2\nproviders:\n  tokenless:\n    tool_output_compression: best_effort\n");
     for profile in [None, Some("mcp.client.python"), Some("mcp.client.ts")] {
         if let Some(profile) = profile {
             binding["configuration"]["spec"]["agents"]["app"]["sdk"] =
@@ -315,8 +435,36 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
 }
 
 #[test]
+fn bound_short_policy_accepts_masking_and_compression_on_one_target() {
+    let root = private_dir();
+    let config = initialize(root.path(), true);
+    let binding = config.with_extension("deployment.json");
+    let scan = "    shell_scan: enforce\n";
+    let mask = "    tool_output_mask: best_effort\n";
+    let compress = "  tokenless:\n    tool_output_compression: best_effort\n";
+    for capabilities in [
+        format!("{scan}{mask}{compress}"),
+        format!("{mask}{compress}"),
+        format!("{scan}{mask}"),
+        format!("{scan}{compress}"),
+    ] {
+        let policy = format!("apiVersion: aw/v1alpha2\nproviders:\n  sec-core:\n{capabilities}");
+        fs::write(&config, &policy).unwrap();
+        let output = aw()
+            .args(["config", "validate", "--config"])
+            .arg(&config)
+            .arg("--binding")
+            .arg(&binding)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{policy}\n{stderr}");
+    }
+}
+
+#[test]
 fn compression_alone_has_only_optional_after_routes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let config = initialize(root.path(), true);
     let path = config.with_extension("deployment.json");
     let mut binding: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -325,7 +473,7 @@ fn compression_alone_has_only_optional_after_routes() {
     fs::write(&path, serde_json::to_vec(&binding).unwrap()).unwrap();
     let source = "apiVersion: aw/v1alpha2\nproviders:\n  tokenless:\n    tool_output_compression: ";
     fs::write(&config, format!("{source}enforce\n")).unwrap();
-    let rejected = Command::new(env!("CARGO_BIN_EXE_aw"))
+    let rejected = aw()
         .args(["config", "validate", "--config"])
         .arg(&config)
         .output()
@@ -368,10 +516,7 @@ fn compression_alone_has_only_optional_after_routes() {
 
     let mask = "apiVersion: aw/v1alpha2\nproviders:\n  sec-core:\n    tool_output_mask: ";
     fs::write(&config, format!("{mask}enforce\n")).unwrap();
-    let rejected = Command::new(env!("CARGO_BIN_EXE_aw"))
-        .args(args)
-        .output()
-        .unwrap();
+    let rejected = aw().args(args).output().unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("failure action is not supported"));
     fs::write(&config, format!("{mask}best_effort\n")).unwrap();
@@ -382,15 +527,10 @@ fn compression_alone_has_only_optional_after_routes() {
 
 #[test]
 fn plan_can_require_complete_coverage_without_changing_the_report() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_dir();
     let config = initialize(root.path(), true);
     let source = root.path().join("source.json");
-    let policy = fs::read_to_string(&config).unwrap();
-    let observer = r#"hooks:
-  tool.after:
-    - {id: audit, command: [/bin/false], effect: observe, tools: ["*"], mode: best_effort}
-"#;
-    fs::write(&config, format!("{policy}\n{observer}")).unwrap();
+    add_observer(&config);
     let declaration = json!({
         "version":"aw-source-capability/v1alpha1",
         "source_id":"qoder-native",
@@ -404,7 +544,7 @@ fn plan_can_require_complete_coverage_without_changing_the_report() {
         }
     });
     let run_both = |source: Option<&Path>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+        let mut command = aw();
         command
             .args(["plan", "--config"])
             .arg(&config)

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Resolve the Redis persistence directory from a live server.
+
+Runs the read-only ``CONFIG GET dir`` command through ``redis-cli`` and
+separates a usable absolute path from authentication, ACL, connection,
+and remote-host failures.
+
+Exit codes: 0 absolute local dir; 2 relative dir; 3 auth required/failed;
+4 CONFIG denied/unavailable; 5 redis-cli missing/connection failed/unexpected
+reply; 6 remote host (run df on the server); 64 usage error (password flag).
+"""
+
+import ipaddress
+import subprocess
+import sys
+
+TIMEOUT_SECONDS = 10
+EXIT_OK = 0
+EXIT_RELATIVE = 2
+EXIT_AUTH = 3
+EXIT_CONFIG = 4
+EXIT_CLI = 5
+EXIT_REMOTE = 6
+EXIT_USAGE = 64
+
+VALUE_OPTIONS = set("-h -p -t -s -u -n --user --name --sni --cacert --cacertdir --cert --key --tls-expected-peer-name --tls-ciphers --tls-ciphersuites --tls-groups".split())
+FLAG_OPTIONS = set("-e -2 -3 -4 -6 --tls --insecure --no-verify-hostname --no-auth-warning".split())
+
+
+def _is_local_host(host):
+    host = host.strip().strip("[]").lower()
+    if not host or host in ("localhost", "0.0.0.0"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if getattr(address, "ipv4_mapped", None) is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def _validate_args(argv):
+    parsed = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-a", "--pass", "--askpass") or arg.startswith(
+            ("-a", "--pass=", "--askpass=")
+        ):
+            return None, "password flags are not allowed; set REDISCLI_AUTH instead"
+        if arg in FLAG_OPTIONS:
+            parsed.append(arg)
+            index += 1
+            continue
+        if arg in VALUE_OPTIONS:
+            if index + 1 >= len(argv):
+                return None, "option %s requires a value" % arg
+            value = argv[index + 1]
+            if arg == "-h" and ("@" in value or value.startswith("-")):
+                return None, (
+                    "invalid host value; pass a hostname or IP without userinfo"
+                )
+            if arg == "-u":
+                if not value.startswith(("redis://", "rediss://")):
+                    return None, (
+                        "unsupported URI scheme; use redis:// or rediss://, "
+                        "or -s for a Unix socket"
+                    )
+                userinfo, _authority = _split_uri(value)
+                if ":" in userinfo and userinfo.split(":", 1)[1]:
+                    return None, "URI contains a password; set REDISCLI_AUTH instead"
+            parsed.extend((arg, value))
+            index += 2
+            continue
+        return None, "unexpected argument; only connection options are allowed"
+    return parsed, None
+
+
+def _split_uri(uri):
+    rest = uri.split("://", 1)[1]
+    userinfo = ""
+    if "@" in rest:
+        userinfo, rest = rest.split("@", 1)
+    return userinfo, rest.split("/", 1)[0]
+
+
+def _uri_host(uri):
+    rest = None
+    for scheme in ("redis://", "rediss://"):
+        if uri.startswith(scheme):
+            rest = uri[len(scheme):]
+            break
+    if rest is None:
+        return False, ""
+    if "@" in rest:
+        rest = rest.split("@", 1)[1]
+    authority = rest.split("/", 1)[0]
+    if authority.startswith("["):
+        end = authority.find("]")
+        host = authority[1:end] if end != -1 else authority[1:]
+    else:
+        host = authority.split(":", 1)[0]
+    return _is_local_host(host), host
+
+
+def _connection_target(args):
+    host = "127.0.0.1"
+    local = True
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "-s" and index + 1 < len(args):
+            return True, ""
+        if arg == "-h" and index + 1 < len(args):
+            host = args[index + 1]
+            local = _is_local_host(host)
+            index += 2
+            continue
+        if arg == "-u" and index + 1 < len(args):
+            local, host = _uri_host(args[index + 1])
+            index += 2
+            continue
+        if arg in VALUE_OPTIONS and index + 1 < len(args):
+            index += 2
+            continue
+        index += 1
+    return local, host
+
+
+def _classify_error(text):
+    stripped = text.strip()
+    upper = stripped.upper()
+    if (
+        upper.startswith("NOAUTH")
+        or upper.startswith("WRONGPASS")
+        or upper.startswith("ERR AUTH")
+        or "SENT AUTH" in upper
+    ):
+        return EXIT_AUTH, (
+            "authentication required or failed: %s; ask the user for "
+            "REDISCLI_AUTH (never pass -a on the command line)" % stripped
+        )
+    if upper.startswith("NOPERM"):
+        return EXIT_CONFIG, (
+            "CONFIG is denied by ACL: %s; read config_file from INFO server "
+            "and aof_enabled from INFO persistence instead" % stripped
+        )
+    if "UNKNOWN COMMAND" in upper or (upper.startswith("ERR") and "CONFIG" in upper):
+        return EXIT_CONFIG, (
+            "CONFIG is unavailable: %s; read config_file from INFO server "
+            "and aof_enabled from INFO persistence instead" % stripped
+        )
+    return None
+
+
+def _parse_reply(stdout, stderr, returncode):
+    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    if lines and lines[0].lower() == "dir":
+        # A wrapper can fail after writing a partial or complete reply.
+        # Never let its path reach the caller's disk check.
+        if returncode != 0:
+            classified = _classify_error(stderr)
+            if classified:
+                return classified[0], "", classified[1]
+            reason = stderr.strip() or "exit status %d" % returncode
+            return EXIT_CLI, "", "redis-cli failed: %s" % reason
+        value = "\n".join(lines[1:])
+        if not value:
+            return EXIT_CLI, "", "CONFIG GET dir returned an empty dir value"
+        if not value.startswith("/"):
+            return EXIT_RELATIVE, "", (
+                "persistence dir is relative to the server working directory: "
+                "%s; resolve it on the server host before checking disk space" % value
+            )
+        return EXIT_OK, value, ""
+    text = "\n".join(line for line in lines if line.strip())
+    if text:
+        classified = _classify_error(text)
+        if classified:
+            return classified[0], "", classified[1]
+        return EXIT_CLI, "", "unexpected reply from CONFIG GET dir: %s" % text
+    if stderr.strip():
+        classified = _classify_error(stderr)
+        if classified:
+            return classified[0], "", classified[1]
+        if returncode != 0:
+            return EXIT_CLI, "", "redis-cli failed: %s" % stderr.strip()
+        return EXIT_CLI, "", "unexpected stderr from redis-cli: %s" % stderr.strip()
+    if returncode != 0:
+        return EXIT_CLI, "", "redis-cli exited with status %d and no output" % returncode
+    return EXIT_CLI, "", "redis-cli returned no output for CONFIG GET dir"
+
+
+def _run(args):
+    command = ["redis-cli"] + list(args) + ["--raw", "CONFIG", "GET", "dir"]
+    try:
+        proc = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            errors="replace",
+            timeout=TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError:
+        return EXIT_CLI, "", "redis-cli not found in PATH"
+    except subprocess.TimeoutExpired:
+        return EXIT_CLI, "", "redis-cli timed out after %d seconds" % TIMEOUT_SECONDS
+    except OSError as error:
+        return EXIT_CLI, "", "could not run redis-cli: %s" % error
+    return _parse_reply(proc.stdout, proc.stderr, proc.returncode)
+
+
+def main(argv):
+    args, error = _validate_args(argv)
+    if error:
+        sys.stderr.write(error + "\n")
+        return EXIT_USAGE
+    code, out, err = _run(args)
+    if code == EXIT_OK:
+        local, host = _connection_target(args)
+        if not local:
+            sys.stderr.write(
+                "persistence dir is %s on remote host %s; run df -h on that "
+                "host (the client's df checks the wrong filesystem)\n" % (out, host)
+            )
+            sys.stdout.write(out + "\n")
+            return EXIT_REMOTE
+        sys.stdout.write(out + "\n")
+        return EXIT_OK
+    if out:
+        sys.stdout.write(out + "\n")
+    if err:
+        sys.stderr.write(err + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

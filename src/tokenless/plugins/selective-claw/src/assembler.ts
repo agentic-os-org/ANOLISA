@@ -1,6 +1,7 @@
 import { normalizeMessageRole, type AgentMessage } from "./openclaw-bridge.js";
 import { estimateTokens, estimateTokenWeight } from "./estimate-tokens.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
+import { truncateText } from "./truncate-text.js";
 
 export interface AssembleInput {
   messages: AgentMessage[];
@@ -134,7 +135,7 @@ export class Assembler {
       const preview = summary
         ? ""
         : turn.messages
-            .map((message) => extractText(message).slice(0, 60))
+            .map((message) => truncateText(extractText(message), 60))
             .join(" | ");
       const line = `Turn ${turn.turnSeq}: ${summary || `[no summary] ${preview}...`}`;
       const lineWeight = escapedContentWeight("\n" + line);

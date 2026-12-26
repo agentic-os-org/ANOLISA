@@ -35,10 +35,7 @@ fn waiting(value: Value, directory: &support::Directory, backend: &Backend) -> V
         Duration::from_secs(2),
     )
     .unwrap();
-    let request = Protocol::new().unwrap().parse_request(&encoded).unwrap();
-    let checked = Protocol::new().unwrap().check_response(&request, &output);
-    assert!(checked.is_ok() || matches!(checked, Err(aw_provider::Error::ProviderFailure { .. })));
-    serde_json::from_slice(&output).unwrap()
+    protocol::checked(&encoded, &output)
 }
 
 #[test]
@@ -110,6 +107,11 @@ fn backend_free_invocations_ignore_missing_and_invalid_socket_paths() {
     plain["event"] = json!({"name":"input.submit", "input":{"text":"hello"},
         "agent":{"adapter":"pi","binding_id":"target","instance_id":"instance"},
         "session_id":"session","turn_id":"turn", "native":{"aw_skill":null,"aw_skill_request":null}});
+    let mut guard = invocation();
+    guard["operation"] = json!("check_session_dir");
+    guard["config"]["session_dir"] = json!({"mode":"observe"});
+    guard["event"]["cwd"] = json!(directory.0);
+    guard["event"]["tool"]["input"] = json!({"command":"cat ../outside"});
     let mut empty = super::prompt::request();
     empty["event"]["input"]["text"] = json!(" \n\t\u{1c}");
     for invalid in [false, true] {
@@ -120,6 +122,7 @@ fn backend_free_invocations_ignore_missing_and_invalid_socket_paths() {
             (&unmapped, "tool_unmapped"),
             (&plain, "skill_not_requested"),
             (&empty, "prompt_pass"),
+            (&guard, "session_directory_escape"),
         ] {
             let reply = waiting(request.clone(), &directory, &backend);
             assert_eq!(reply["status"], "ok");
@@ -156,31 +159,4 @@ fn a_bound_socket_does_not_turn_a_failed_scan_into_success() {
         waiting(invocation(), &directory, &backend)["error_code"],
         "cli_failed"
     );
-}
-
-#[test]
-fn advertised_output_mask_accepts_its_configuration() {
-    let manifest: Value = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
-    let mask = &manifest["capabilities"]["tool_output_mask"];
-    let mut config = manifest["config"].as_object().unwrap().clone();
-    config.extend(mask["config"].as_object().unwrap().clone());
-    let socket = Path::new("/nonexistent-aw-provider-test.sock");
-    let validated = run(
-        json!({"api_version":VERSION,"method":"validate_config","request_id":"v","config":config}),
-        socket,
-    );
-    assert_eq!(validated["status"], "ok");
-    let description = run(
-        json!({"api_version":VERSION,"method":"describe","request_id":"d"}),
-        socket,
-    );
-    let binding = &mask["bindings"][0];
-    let operation = description["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|op| op["name"] == binding["operation"])
-        .unwrap();
-    assert_eq!(operation["events"], json!([binding["event"]]));
-    assert_eq!(operation["effects"], binding["effects"]);
 }

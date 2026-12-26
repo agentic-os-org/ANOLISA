@@ -19,7 +19,6 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    time::Duration,
 };
 
 pub(crate) struct QwenPaw;
@@ -367,16 +366,17 @@ impl Prepared {
         } else {
             event_routes(&self.input.document, context.steps, true)?
         };
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned();
-        let plugin_id = format!("aw-native-{token}");
-        let ready = context.files.directory().join("qwenpaw-ready.json");
+        let readiness = Readiness::for_hooks(
+            context.files.directory().join("qwenpaw-ready.json"),
+            "qwenpaw",
+            hooks.len(),
+        )?;
+        let plugin_id = format!("aw-native-{}", readiness.token);
         let native = context.files.write(
             "qwenpaw-hooks.json",
             &serde_json::to_vec(&json!({
                 "executable": context.executable, "binding": context.binding_path,
-                "ready_path": ready, "ready_token": token, "hooks": hooks,
+                "ready_path": readiness.path, "ready_token": readiness.token, "hooks": hooks,
                 "plugin_id": plugin_id, "native_version": self.version,
                 "reloadable":self.input.options.reloadable,
                 "resident": !self.input.options.reloadable,
@@ -397,13 +397,7 @@ impl Prepared {
             command,
             provider_environment,
             events,
-            readiness: Some(Readiness {
-                path: ready,
-                token,
-                adapter: "qwenpaw".into(),
-                hooks: hooks.len(),
-                timeout: Duration::from_secs(30),
-            }),
+            readiness: Some(readiness),
         })
     }
 }

@@ -54,13 +54,7 @@ pub enum Error {
 /// Result shared by native package operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) fn require(condition: bool, message: impl Into<String>) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::Invalid(message.into()))
-    }
-}
+pub(crate) use crate::require;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

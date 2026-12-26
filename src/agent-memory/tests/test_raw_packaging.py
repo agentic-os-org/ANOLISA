@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import runpy
 import shutil
 import struct
 import subprocess
@@ -60,6 +62,11 @@ class RawPackaging(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
+                # Catch implicit encodings in package.py even on UTF-8 hosts.
+                "-X",
+                "warn_default_encoding",
+                "-W",
+                "error::EncodingWarning:__main__",
                 str(PACKAGER),
                 "--source-dir",
                 str(self.source),
@@ -112,6 +119,7 @@ class RawPackaging(unittest.TestCase):
                     (self.source / "packaging/systemd/anolisa-memory@.service.in").read_text(),
                 )
                 self.assertIn("ExecStart={bindir}/agent-memory serve", unit)
+                self.assertIn("-/run/anolisa", unit.split())
                 self.assertNotIn("ExecStart=/usr/bin/agent-memory", unit)
                 unit_mapping = next(
                     item
@@ -125,10 +133,9 @@ class RawPackaging(unittest.TestCase):
                 mcp_path = "share/anolisa/mcp-servers/agent-memory.json"
                 mcp = json.loads(files[mcp_path])
                 self.assertEqual(mcp["command"], "{bindir}/agent-memory")
-                self.assertEqual(
-                    json.loads((self.source / "config/mcp-server.json").read_text())["command"],
-                    "/usr/bin/agent-memory",
-                )
+                source_mcp = json.loads((self.source / "config/mcp-server.json").read_bytes())
+                self.assertEqual(source_mcp["command"], "/usr/bin/agent-memory")
+                self.assertEqual(mcp["description"], source_mcp["description"])
                 mcp_mapping = next(
                     item for item in contract["component"]["layout"]["files"]
                     if item.get("source") == mcp_path
@@ -165,6 +172,64 @@ class RawPackaging(unittest.TestCase):
         self.assertIn("architecture", self.run_package("aarch64", success=False).stderr)
         self.run_package("riscv64", success=False)
 
+    def test_verify_release_in_ascii_locale(self) -> None:
+        cargo = self.source / "Cargo.toml"
+        cargo.write_bytes(cargo.read_bytes() + "\n# révision\n".encode("utf-8"))
+        result = subprocess.run(
+            [sys.executable, PACKAGER.with_name("verify-release.py"), self.source],
+            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), self.version.encode())
+
+    def test_invalid_release_inputs_fail_through_packager(self) -> None:
+        verify = runpy.run_path(str(PACKAGER))["release"].verify
+        lock = "adapters/agent-memory/openclaw/package-lock.json"
+        for relative, content in (
+            ("Cargo.toml", "package = []"),
+            ("Cargo.toml", 'x = ' + '[' * 5000 + ']' * 5000),
+            ("config/mcp-server.json", "null"),
+            ("config/mcp-server.json", "[" * 20000 + "]" * 20000),
+            (lock, json.dumps({"version": self.version, "packages": []})),
+            (lock, json.dumps({"version": self.version, "packages": {"": None}})),
+            ("packaging/anolisa/raw/component.toml.in", "component = 1"),
+        ):
+            with self.subTest(file=relative, size=len(content)):
+                path = self.source / relative
+                original = path.read_bytes()
+                try:
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        verify(self.source)
+                    error = self.run_package(success=False).stderr
+                    self.assertIn("ERROR:", error)
+                    self.assertNotIn("Traceback", error)
+                finally:
+                    path.write_bytes(original)
+
+    def test_reject_unsafe_version_before_comparison(self) -> None:
+        verify = runpy.run_path(str(PACKAGER))["release"].verify
+        for version in (123, "", " ", "1 2", "1\x7f", '1"', "1\\", "1/2", "1&2"):
+            with self.subTest(version=version):
+                (self.source / "Cargo.toml").write_text(
+                    f'[package]\nname = "agent-memory"\nversion = {json.dumps(version)}\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "invalid Cargo version"):
+                    verify(self.source)
+
+    def test_contract_requires_version_placeholder_in_component(self) -> None:
+        for kind in ("raw", "rpm"):
+            with self.subTest(kind=kind):
+                path = self.source / f"packaging/anolisa/{kind}/component.toml.in"
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original.replace(b"@VERSION@", self.version.encode()) + b"\n# @VERSION@\n")
+                    self.assertIn("@VERSION@", self.run_package(success=False).stderr)
+                finally:
+                    path.write_bytes(original)
+
     def test_version_drift_fails_without_repair(self) -> None:
         path = self.source / "config/mcp-server.json"
         data = json.loads(path.read_text())
@@ -172,6 +237,40 @@ class RawPackaging(unittest.TestCase):
         path.write_text(json.dumps(data))
         self.assertIn("version", self.run_package(success=False).stderr)
         self.assertEqual(json.loads(path.read_text())["version"], "0.0.0")
+
+    def test_ascii_locale_uses_utf8_reads(self) -> None:
+        env = dict(
+            os.environ,
+            LC_ALL="C",
+            LANG="C",
+            PYTHONUTF8="0",
+            PYTHONCOERCECLOCALE="0",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PACKAGER),
+                "--source-dir",
+                str(self.source),
+                "--bin-dir",
+                str(self.bin),
+                "--plugin-dir",
+                str(self.plugin),
+                "--metadata",
+                str(self.metadata),
+                "--target-arch",
+                "x86_64",
+                "--output-dir",
+                str(self.work / "out-ascii"),
+                "--epoch",
+                "1700000000",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("agent-memory", Path(result.stdout.strip()).name)
 
     def test_shared_output_is_not_used(self) -> None:
         shared = self.source / "target/release"

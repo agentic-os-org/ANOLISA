@@ -176,9 +176,10 @@ fn invalid_extraction_never_calls_scanner_and_python_uses_its_declared_language(
         ),
     );
     assert!(consumer.dispatch(&result, false));
-    let args: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(consumer.root.join("scans.jsonl")).unwrap())
-            .unwrap();
+    let args: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(consumer.root.path().join("scans.jsonl")).unwrap(),
+    )
+    .unwrap();
     let args = args.as_array().unwrap();
     let language = args.iter().position(|arg| arg == "--language").unwrap();
     assert_eq!(args[language + 1], "python");

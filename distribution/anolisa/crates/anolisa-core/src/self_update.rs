@@ -20,6 +20,11 @@ use tar::Archive;
 
 use crate::lock::{InstallLock, LockError};
 
+mod contracts;
+
+pub use contracts::ContractCheck;
+use contracts::ContractUpdate;
+
 const DEFAULT_UPDATE_URL: &str = "https://anolisa.oss-cn-hangzhou.aliyuncs.com/anolisa-releases/anolisa/v1/cli/release-manifest.toml";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -178,6 +183,16 @@ pub enum SelfUpdateError {
     /// The downloaded archive could not be extracted.
     #[error("failed to extract binary from archive: {reason}")]
     ExtractFailed { reason: String },
+
+    /// A bundled component contract cannot replace the installed one.
+    #[error("refusing to update component contract {path}: {reason}")]
+    ContractRefused {
+        /// Installed contract path the archive would replace.
+        path: PathBuf,
+
+        /// Why the path must not be overwritten.
+        reason: String,
+    },
 }
 
 // -- Public helpers ---------------------------------------------------
@@ -455,6 +470,10 @@ pub fn download_with_progress(
 /// A CLI-only archive retires the previous worker so discovery falls back to
 /// the updated CLI. Ordinary replacement failures restore both programs.
 ///
+/// Component contracts in the archive are installed under the CLI's sibling
+/// `share/anolisa` tree, as [`perform_update_checked`] describes, without an
+/// ownership check.
+///
 /// An exclusive lock derived from `current_exe` (`{exe}.update-lock`) is
 /// held for the duration, preventing concurrent self-updates targeting
 /// the same binary regardless of `--install-mode`.
@@ -468,6 +487,31 @@ pub fn perform_update(
     artifact: &ReleaseArtifact,
     current_exe: &Path,
     on_progress: Option<&ProgressFn>,
+) -> Result<(), SelfUpdateError> {
+    perform_update_checked(artifact, current_exe, on_progress, &|_, _| Ok(()))
+}
+
+/// [`perform_update`] that also refuses contract paths rejected by `check`.
+///
+/// A release archive carries `share/anolisa/components/<name>/component.toml`
+/// beside the programs. They are installed under the CLI's sibling
+/// `share/anolisa` tree, where the quickstart installer puts them: checked and
+/// staged before any installed file changes, swapped in before the programs,
+/// and restored when the program swap fails. A legacy archive without
+/// contracts leaves installed contracts untouched. Files the archive does not
+/// carry are never removed.
+///
+/// # Errors
+///
+/// As [`perform_update`], plus [`SelfUpdateError::ContractRefused`] when
+/// `check` rejects a contract path, or the installed contract or one of its
+/// directories is a symlink or another non-regular entry. Nothing is replaced
+/// in that case.
+pub fn perform_update_checked(
+    artifact: &ReleaseArtifact,
+    current_exe: &Path,
+    on_progress: Option<&ProgressFn>,
+    check: &ContractCheck<'_>,
 ) -> Result<(), SelfUpdateError> {
     let lock_path = self_update_lock_path(current_exe);
     let _lock = acquire_lock(&lock_path)?;
@@ -502,14 +546,15 @@ pub fn perform_update(
     let extract_result = (|| {
         clean_staging(&worker_staging)?;
         extract_binary_from_archive(&archive, &staging)?;
-        extract_named_binary(
+        let has_worker = extract_named_binary(
             &archive,
             &worker_staging,
             crate::telemetry::TELEMETRY_WORKER_BIN,
-        )
+        )?;
+        Ok((has_worker, contracts::read_archive_contracts(&archive)?))
     })();
     let _ = fs::remove_file(&archive);
-    let has_worker = match extract_result {
+    let (has_worker, archive_contracts) = match extract_result {
         Ok(found) => found,
         Err(error) => {
             let _ = fs::remove_file(&staging);
@@ -539,11 +584,26 @@ pub fn perform_update(
         })?;
     }
 
+    // Stage contracts before touching any installed file, so a refused or
+    // unwritable contract leaves the whole installation as it was.
+    let mut contract_update = match contracts::install_prefix(current_exe) {
+        Some(prefix) if !archive_contracts.is_empty() => {
+            ContractUpdate::stage(prefix, archive_contracts, &orig_meta, check).inspect_err(
+                |_| {
+                    let _ = fs::remove_file(&staging);
+                    let _ = fs::remove_file(&worker_staging);
+                },
+            )?
+        }
+        _ => ContractUpdate::default(),
+    };
+
     // Backup via hard link keeps the executable path present throughout.
     // Falls back to copy when hard_link fails (cross-filesystem, etc.).
     if fs::hard_link(current_exe, &backup).is_err() {
         fs::copy(current_exe, &backup).map_err(|source| {
             let _ = fs::remove_file(&staging);
+            contract_update.discard();
             SelfUpdateError::BackupFailed {
                 path: backup.clone(),
                 source,
@@ -569,16 +629,23 @@ pub fn perform_update(
                 })?;
             }
         }
+        // Contracts go first; a failed program swap puts them back.
+        contract_update.commit()?;
         replace_binary_pair(
             current_exe,
             &worker,
             &staging,
             has_worker.then_some(worker_staging.as_path()),
         )
+        .or_else(|error| {
+            contract_update.roll_back()?;
+            Err(error)
+        })
     })();
     if let Err(error) = replacement {
         let _ = fs::remove_file(&staging);
         let _ = fs::remove_file(&worker_staging);
+        contract_update.discard();
         // Preserve backups only when rollback failed and they may be the
         // sole recovery copy; otherwise clean up the transaction leftovers.
         if !matches!(error, SelfUpdateError::RollbackFailed { .. }) {
@@ -589,6 +656,7 @@ pub fn perform_update(
     }
     let _ = fs::remove_file(&backup);
     let _ = fs::remove_file(&worker_backup);
+    contract_update.finish();
 
     Ok(())
 }

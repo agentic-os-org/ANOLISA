@@ -1,5 +1,6 @@
 """Tests for hermes plugin __init__ module (hooks + register)."""
 
+import json
 from collections.abc import Iterator
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -309,7 +310,11 @@ def test_workspace_change_during_lookup_only_affects_next_hook(hook):
     commands = []
 
     def run(args):
+        if args == ["--version"]:
+            return CommandOutput(0, "ws-ckpt 0.8.1", "")
         commands.append((args[0], args[args.index("--workspace") + 1]))
+        if args[0] == "checkpoint":
+            return CommandOutput(0, _created_reply(args), "")
         if args[0] == "status":
             # A concurrent config update completes during the daemon lookup.
             manager.set_workspace("/next")
@@ -560,6 +565,66 @@ class TestOnSessionStart:
         h._on_session_start()
         mgr.create_checkpoint.assert_called_once()
 
+    @patch("hermes.checkpoint_manager.os.getcwd", return_value="/other")
+    @patch("hermes.get_manager")
+    def test_second_session_keeps_baseline_after_already_initialized(
+        self, mock_get_mgr, _
+    ):
+        cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mgr.init_workspace.side_effect = [
+            CommandOutput(exit_code=0, stdout="ok", stderr=""),
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr="Error [AlreadyInitialized]: workspace is already registered: /ws",
+            ),
+        ]
+        mgr.create_checkpoint.return_value = CheckpointResult(
+            success=True, message="ok", snapshot="s1"
+        )
+        mock_get_mgr.return_value = mgr
+        import hermes as h
+
+        h._on_session_start()
+        h._on_session_start()
+
+        assert mgr.init_workspace.call_count == 2
+        assert mgr.create_checkpoint.call_count == 2
+
+    def test_already_initialized_requires_an_error_line_prefix(self):
+        import hermes as h
+
+        marker = "Error [AlreadyInitialized]:"
+        assert h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=f"\x1b[31m{marker} workspace is already registered\x1b[0m",
+            )
+        )
+        assert not h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "Error [InternalError]: workspace registered but detached at "
+                    f"'demo {marker} copy'; run ws-ckpt recover"
+                ),
+            )
+        )
+        assert not h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "Error [InternalError]: workspace registered but detached at "
+                    f"'demo\u2028{marker} copy'; run ws-ckpt recover"
+                ),
+            )
+        )
+
     def test_cron_lock_timeout_prints_lockdir_and_recovery(
         self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
     ):
@@ -585,6 +650,7 @@ class TestOnSessionStart:
 
         out = capsys.readouterr().out
         assert "[ws-ckpt] Cron sync failed due to cron lock failure:" in out
+        assert "cron jobs may still be active" in out
         assert lock_dir in out
         assert "Timed out acquiring cron lock directory" in out
         assert "Confirm no live holder process is running" in out
@@ -644,6 +710,7 @@ class TestOnSessionStart:
 
         out = capsys.readouterr().out
         assert "[ws-ckpt] Cron sync failed after 3 attempts" in out
+        assert "cron jobs may still be active" in out
         assert lock_dir not in out
         assert "rmdir" not in out
 
@@ -651,6 +718,13 @@ class TestOnSessionStart:
 # ---------------------------------------------------------------------------
 # register
 # ---------------------------------------------------------------------------
+
+
+def _created_reply(args: list[str]) -> str:
+    return json.dumps({
+        "schema": "ws-ckpt.checkpoint.v1", "status": "succeeded",
+        "created": True, "snapshot_id": args[args.index("--snapshot") + 1],
+    })
 
 
 class TestRegister:
@@ -662,7 +736,10 @@ class TestRegister:
         mock_get_mgr.return_value = CheckpointManager(
             HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
         )
-        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        mock_run.side_effect = lambda argv, **kwargs: MagicMock(
+            returncode=0, stderr="",
+            stdout="ws-ckpt 0.8.0" if argv[1] == "--version" else _created_reply(argv),
+        )
         ctx = MagicMock()
         h.register(ctx)
         hooks = {
@@ -676,7 +753,9 @@ class TestRegister:
         hooks["on_session_end"](session_id="a")
 
         commands = [call.args[0] for call in mock_run.call_args_list]
+        assert commands.pop(0) == ["ws-ckpt", "--version"]
         assert [argv[1] for argv in commands] == ["checkpoint"] * 3
+        assert all("--json" in argv for argv in commands)
         assert [argv[argv.index("--message") + 1] for argv in commands] == [
             "update config",
             "write report",

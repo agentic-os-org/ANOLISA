@@ -62,16 +62,12 @@ def prepare_claude_wheel(
     claude_wheel_directory = directory / "wheel-claude"
     installed = directory / "installed"
     with (output / "wheel.log").open("w") as log:
-        subprocess.run(
-            ["uv", "build", "--wheel", "--python", sys.executable,
-             "--out-dir", str(wheel_directory), str(package)],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
-        )
-        subprocess.run(
-            ["uv", "build", "--wheel", "--python", sys.executable,
-             "--out-dir", str(claude_wheel_directory), str(claude_package)],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
-        )
+        for source, destination in ((package, wheel_directory), (claude_package, claude_wheel_directory)):
+            subprocess.run(
+                ["uv", "build", "--wheel", "--python", sys.executable,
+                 "--out-dir", str(destination), str(source)],
+                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
+            )
         (wheel,) = wheel_directory.glob("*.whl")
         (claude_wheel,) = claude_wheel_directory.glob("*.whl")
         subprocess.run(
@@ -237,8 +233,7 @@ def main():
             (output / "process.json").write_text(json.dumps(record))
             if cooperative:
                 attach_claude_worker(process, aw, config, output, env)
-            expected = (-9 if args.scenario in {"stop-failure", "eof-stop-failure", "drain-timeout"}
-                        else 1 if args.scenario == "close-timeout" else 0)
+            expected = -9 if args.scenario in {"stop-failure", "drain-timeout"} else 0
             assert process.wait(timeout=timeout) == expected, (output / "stderr.log").read_text()[-6000:]
         for endpoint in output.glob("*/endpoint.json"):
             with socket.socket() as probe:
@@ -265,7 +260,6 @@ def main():
         if args.scenario == "eof-stop-failure":
             assert "AW interrupt acknowledgement failed: RuntimeError" in (output / "stderr.log").read_text()
             assert not list(output.glob("*/effect"))
-            (output / "result.json").write_text(json.dumps({"tasks": 1, "passed": True}))
         if args.scenario == "observation":
             assert (output / "application-started").exists()
             observed = []

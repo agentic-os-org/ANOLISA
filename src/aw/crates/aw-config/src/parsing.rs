@@ -29,7 +29,10 @@ impl Budget {
     }
 }
 
+pub(super) type ProviderOrder = Vec<(String, Vec<String>)>;
+
 struct Checked<'a> {
+    order: Option<&'a mut ProviderOrder>,
     budget: &'a mut Budget,
     depth: usize,
     key: bool,
@@ -103,6 +106,7 @@ impl<'de> Visitor<'de> for Checked<'_> {
         let mut values = Vec::new();
         while let Some(value) = seq.next_element_seed(Checked {
             budget: self.budget,
+            order: None,
             depth: self.depth + 1,
             key: false,
         })? {
@@ -116,6 +120,7 @@ impl<'de> Visitor<'de> for Checked<'_> {
         let mut values = Map::new();
         while let Some(key) = map.next_key_seed(Checked {
             budget: self.budget,
+            order: None,
             depth: self.depth + 1,
             key: true,
         })? {
@@ -128,7 +133,23 @@ impl<'de> Visitor<'de> for Checked<'_> {
             if values.contains_key(&key) {
                 return Err(self.budget.fail("duplicate mapping key"));
             }
+            // Capture just the two ordered policy maps before JSON sorts their keys.
+            let order = match (self.depth, self.order.as_deref_mut()) {
+                (0, order) if key == "providers" => order,
+                (1, Some(order)) => {
+                    order.push((key.clone(), Vec::new()));
+                    Some(order)
+                }
+                (2, Some(order)) => {
+                    if let Some((_, capabilities)) = order.last_mut() {
+                        capabilities.push(key.clone());
+                    }
+                    None
+                }
+                _ => None,
+            };
             let value = map.next_value_seed(Checked {
+                order,
                 budget: self.budget,
                 depth: self.depth + 1,
                 key: false,
@@ -144,6 +165,13 @@ impl<'de> Visitor<'de> for Checked<'_> {
 }
 
 pub(super) fn parse(input: &[u8]) -> Result<Value, Error> {
+    parse_ordered(input, None)
+}
+
+pub(super) fn parse_ordered(
+    input: &[u8],
+    order: Option<&mut ProviderOrder>,
+) -> Result<Value, Error> {
     let invalid = |reason| Error::Document {
         reason,
         line: None,
@@ -159,6 +187,7 @@ pub(super) fn parse(input: &[u8]) -> Result<Value, Error> {
         .next()
         .ok_or_else(|| invalid("expected one document"))?;
     let value = Checked {
+        order,
         budget: &mut budget,
         depth: 0,
         key: false,

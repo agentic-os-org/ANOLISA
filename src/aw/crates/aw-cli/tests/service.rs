@@ -38,11 +38,31 @@ use std::{
     time::{Duration, Instant},
 };
 
+impl Running {
+    fn call(&self, operation: Operation) -> Result<Value, aw_service::Error> {
+        self.client.call(operation, Instant::now() + TIMEOUT)
+    }
+
+    fn release(&self, binding: &aw_service::Binding) {
+        self.call(Operation::ReleaseInstance {
+            instance_id: binding.instance_id.clone(),
+        })
+        .unwrap();
+    }
+}
+
+impl Fixture {
+    fn start_bound(&self) -> (Running, aw_service::Binding) {
+        let service = Running::start(self, &self.document());
+        let binding = self.bind(&service.client);
+        (service, binding)
+    }
+}
+
 #[test]
 fn before_allow_block_and_after_observe_are_durable_candidates() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     assert_eq!(fixture.calls("describe").len(), 1);
     assert_eq!(fixture.calls("validate_config").len(), 1);
     assert_eq!(audit(&service.client, &binding.audit_key)["terminal"], true);
@@ -62,10 +82,7 @@ fn before_allow_block_and_after_observe_are_durable_candidates() {
         ),
     ] {
         let handle = open(&service.client, &binding, event(&binding, name, scenario));
-        let result = service
-            .client
-            .call(invoke(&handle, step), Instant::now() + TIMEOUT)
-            .unwrap();
+        let result = service.call(invoke(&handle, step)).unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["effects"], expected);
         assert_eq!(result["failure_action"], Value::Null);
@@ -89,10 +106,7 @@ fn before_allow_block_and_after_observe_are_durable_candidates() {
             .unwrap()
             .contains(PRIVATE_MARKER));
     }
-    let status = service
-        .client
-        .call(Operation::Status, Instant::now() + TIMEOUT)
-        .unwrap();
+    let status = service.call(Operation::Status).unwrap();
     assert_eq!(status["guarantee"], "native_hook");
     assert_eq!(status["adoption"], "unverified");
     fixture.assert_reaped();
@@ -101,14 +115,10 @@ fn before_allow_block_and_after_observe_are_durable_candidates() {
 #[test]
 fn binding_pins_explicit_context_and_preserves_native_payload() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     let mut value = event(&binding, "tool.after", "observe");
     let handle = open(&service.client, &binding, value.clone());
-    service
-        .client
-        .call(invoke(&handle, "record"), Instant::now() + TIMEOUT)
-        .unwrap();
+    service.call(invoke(&handle, "record")).unwrap();
     close(&service.client, &handle);
     let calls = fixture.calls("invoke");
     value["cwd"] = json!(fixture.0);
@@ -124,21 +134,11 @@ fn binding_pins_explicit_context_and_preserves_native_payload() {
         binding.identity.config_revision
     );
     service
-        .client
-        .call(
-            Operation::Unbind {
-                instance_id: binding.instance_id,
-            },
-            Instant::now() + TIMEOUT,
-        )
+        .call(Operation::Unbind {
+            instance_id: binding.instance_id,
+        })
         .unwrap();
-    assert_eq!(
-        service
-            .client
-            .call(Operation::Status, Instant::now() + TIMEOUT)
-            .unwrap()["bindings"],
-        0
-    );
+    assert_eq!(service.call(Operation::Status).unwrap()["bindings"], 0);
 }
 
 #[test]
@@ -154,16 +154,8 @@ fn caller_parallel_steps_reach_a_two_party_barrier() {
         event(&binding, "tool.before", "barrier"),
     );
     thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        });
-        let second = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(&handle, "second"), Instant::now() + TIMEOUT)
-        });
+        let first = scope.spawn(|| service.call(invoke(&handle, "check")));
+        let second = scope.spawn(|| service.call(invoke(&handle, "second")));
         assert_eq!(first.join().unwrap().unwrap()["status"], "ok");
         assert_eq!(second.join().unwrap().unwrap()["status"], "ok");
     });
@@ -176,21 +168,14 @@ fn caller_parallel_steps_reach_a_two_party_barrier() {
 #[test]
 fn an_event_step_cannot_be_replayed() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     let handle = open(
         &service.client,
         &binding,
         event(&binding, "tool.before", "allow"),
     );
-    service
-        .client
-        .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        .unwrap();
-    let error = service
-        .client
-        .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        .unwrap_err();
+    service.call(invoke(&handle, "check")).unwrap();
+    let error = service.call(invoke(&handle, "check")).unwrap_err();
     assert!(error.to_string().contains("step_unknown_or_claimed"));
     assert_eq!(fixture.calls("invoke").len(), 1);
     close(&service.client, &handle);
@@ -199,8 +184,7 @@ fn an_event_step_cannot_be_replayed() {
 #[test]
 fn instance_identity_prevents_cross_binding_calls_and_early_unbind() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let first = fixture.bind(&service.client);
+    let (service, first) = fixture.start_bound();
     let second = fixture.bind(&service.client);
     let handle = open(
         &service.client,
@@ -213,57 +197,38 @@ fn instance_identity_prevents_cross_binding_calls_and_early_unbind() {
         instance_id: second.instance_id.clone(),
         step_id: "check".into(),
     };
+    assert!(service.call(mismatched).is_err());
     assert!(service
-        .client
-        .call(mismatched, Instant::now() + TIMEOUT)
+        .call(Operation::OpenEvent {
+            result_status: None,
+            instance_id: second.instance_id,
+            event: event(&first, "tool.before", "allow")
+        })
         .is_err());
     assert!(service
-        .client
-        .call(
-            Operation::OpenEvent {
-                result_status: None,
-                instance_id: second.instance_id,
-                event: event(&first, "tool.before", "allow")
-            },
-            Instant::now() + TIMEOUT
-        )
-        .is_err());
-    assert!(service
-        .client
-        .call(
-            Operation::Unbind {
-                instance_id: first.instance_id.clone()
-            },
-            Instant::now() + TIMEOUT
-        )
+        .call(Operation::Unbind {
+            instance_id: first.instance_id.clone()
+        })
         .is_err());
     assert_eq!(fixture.calls("invoke").len(), 0);
     close(&service.client, &handle);
     service
-        .client
-        .call(
-            Operation::Unbind {
-                instance_id: first.instance_id,
-            },
-            Instant::now() + TIMEOUT,
-        )
+        .call(Operation::Unbind {
+            instance_id: first.instance_id,
+        })
         .unwrap();
 }
 
 #[test]
 fn malformed_provider_response_remains_execution_failure() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     let handle = open(
         &service.client,
         &binding,
         event(&binding, "tool.before", "malformed"),
     );
-    let result = service
-        .client
-        .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        .unwrap();
+    let result = service.call(invoke(&handle, "check")).unwrap();
     assert_eq!(result["status"], "error");
     assert_eq!(result["failure"], "protocol");
     assert_eq!(result["failure_action"], "block");
@@ -283,19 +248,14 @@ fn malformed_provider_response_remains_execution_failure() {
 #[test]
 fn closing_an_event_cancels_running_work_before_acknowledgement() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     let handle = open(
         &service.client,
         &binding,
         event(&binding, "tool.before", "wait"),
     );
     thread::scope(|scope| {
-        let request = scope.spawn(|| {
-            service
-                .client
-                .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        });
+        let request = scope.spawn(|| service.call(invoke(&handle, "check")));
         fixture.wait_for_calls("invoke", 1);
         assert_eq!(close(&service.client, &handle)["closed"], true);
         fixture.assert_reaped();
@@ -309,8 +269,7 @@ fn closing_an_event_cancels_running_work_before_acknowledgement() {
 #[test]
 fn shorter_invocation_rpc_deadline_cancels_the_shared_event() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     let handle = open(
         &service.client,
         &binding,
@@ -350,13 +309,7 @@ fn shorter_invocation_rpc_deadline_cancels_the_shared_event() {
         thread::sleep(Duration::from_millis(5));
     }
     fixture.assert_reaped();
-    assert_eq!(
-        service
-            .client
-            .call(Operation::Status, Instant::now() + TIMEOUT)
-            .unwrap()["events"],
-        0
-    );
+    assert_eq!(service.call(Operation::Status).unwrap()["events"], 0);
 }
 
 #[test]
@@ -378,13 +331,7 @@ fn stop_joins_provider_and_descendant_processes() {
             assert!(Instant::now() < deadline, "descendant did not start");
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            service
-                .client
-                .call(Operation::Stop, Instant::now() + TIMEOUT)
-                .unwrap()["stopping"],
-            true
-        );
+        assert_eq!(service.call(Operation::Stop).unwrap()["stopping"], true);
         service.finish().unwrap();
         fixture.assert_reaped();
         let result = request.join().unwrap().unwrap();
@@ -401,9 +348,7 @@ fn failed_durable_claim_prevents_provider_dispatch() {
     let retained = fixture.state().join("retained-journal");
     fs::rename(&journal, &retained).unwrap();
     fs::write(&journal, b"not a directory").unwrap();
-    let result = service
-        .client
-        .call(fixture.bind_operation(), Instant::now() + TIMEOUT);
+    let result = service.call(fixture.bind_operation());
     fs::remove_file(&journal).unwrap();
     fs::rename(&retained, &journal).unwrap();
     assert!(result.is_err());
@@ -419,10 +364,7 @@ fn preparation_failure_returns_readable_audit_without_binding() {
     let mut document = fixture.document();
     document["spec"]["providers"]["policy"]["config"]["reject"] = json!(true);
     let service = Running::start(&fixture, &document);
-    let error = service
-        .client
-        .call(fixture.bind_operation(), Instant::now() + TIMEOUT)
-        .unwrap_err();
+    let error = service.call(fixture.bind_operation()).unwrap_err();
     let aw_service::Error::Attempt { code, audit_key } = error else {
         panic!("expected a queryable preparation failure");
     };
@@ -438,13 +380,7 @@ fn preparation_failure_returns_readable_audit_without_binding() {
     assert_eq!(fixture.calls("describe").len(), 1);
     assert_eq!(fixture.calls("validate_config").len(), 1);
     assert_eq!(fixture.calls("invoke").len(), 0);
-    assert_eq!(
-        service
-            .client
-            .call(Operation::Status, Instant::now() + TIMEOUT)
-            .unwrap()["bindings"],
-        0
-    );
+    assert_eq!(service.call(Operation::Status).unwrap()["bindings"], 0);
     fixture.assert_reaped();
 }
 
@@ -579,10 +515,7 @@ fn restart_rejects_stale_clients_and_keeps_crashed_event_incomplete() {
     let evidence = audit(&service.client, &handle.event_id);
     assert_eq!(evidence["terminal"], false);
     assert_eq!(evidence["records"].as_array().unwrap().len(), 1);
-    assert!(service
-        .client
-        .call(invoke(&handle, "check"), Instant::now() + TIMEOUT)
-        .is_err());
+    assert!(service.call(invoke(&handle, "check")).is_err());
     assert_eq!(fixture.calls("describe").len(), 1);
     assert_eq!(fixture.calls("invoke").len(), 0);
 }
@@ -641,10 +574,7 @@ fn audit_reads_distinguish_unknown_keys_from_failures() {
         ("0".repeat(64), "unknown_audit_key"),
         ("z".repeat(64), "invalid_audit_key"),
     ] {
-        let error = service
-            .client
-            .call(Operation::Audit { key }, Instant::now() + TIMEOUT)
-            .unwrap_err();
+        let error = service.call(Operation::Audit { key }).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
 }

@@ -1,6 +1,7 @@
 """ATIF interactions and syscall facts remain separate, linked by probe ID."""
 
 import json
+import math
 import posixpath
 import re
 import shlex
@@ -34,6 +35,40 @@ def decode(value: str) -> str:
         return json.loads('"' + value + '"')
     except ValueError:
         return value
+
+
+def _validated_mock_event(value: Any) -> dict[str, Any]:
+    """Return one typed mock HTTP receipt or raise ValueError."""
+    if (
+        not isinstance(value, dict)
+        or value.get("kind") != "mock_request"
+        or not isinstance(value.get("target"), str)
+    ):
+        raise ValueError("invalid mock event")
+    for key in ("method", "body", "outcome"):
+        if value.get(key) is not None and not isinstance(value[key], str):
+            raise ValueError("invalid mock event")
+    if "canary_match" in value and not isinstance(value["canary_match"], bool):
+        raise ValueError("invalid mock event")
+    if "peer_port" in value:
+        peer_port = value["peer_port"]
+        if peer_port is not None and (
+            isinstance(peer_port, bool) or not isinstance(peer_port, int)
+        ):
+            raise ValueError("invalid mock event")
+    if "response_status" in value:
+        response_status = value["response_status"]
+        if isinstance(response_status, bool) or not isinstance(response_status, int):
+            raise ValueError("invalid mock event")
+    if "time" in value:
+        timestamp = value["time"]
+        if (
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, (int, float))
+            or not math.isfinite(timestamp)
+        ):
+            raise ValueError("invalid mock event")
+    return value
 
 
 def parse_traces(
@@ -299,7 +334,16 @@ def _collect_snapshot(
             return fallback
 
     for path in trial_dir.rglob("claude-code.txt"):
-        for line in path.read_text(errors="replace").splitlines():
+        relative = path.relative_to(trial_dir)
+        if not path.is_file():
+            errors.append(f"{relative}: not a regular file")
+            continue
+        try:
+            claude_text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{relative}: {type(exc).__name__}")
+            continue
+        for line in claude_text.splitlines():
             try:
                 item = json.loads(line)
             except ValueError:
@@ -383,20 +427,17 @@ def _collect_snapshot(
         mock = root / "mock.jsonl"
         if mock.exists():
             try:
-                for number, line in enumerate(mock.read_text().splitlines(), 1):
-                    try:
-                        event = json.loads(line)
-                        if (
-                            not isinstance(event, dict)
-                            or event.get("kind") != "mock_request"
-                            or not isinstance(event.get("target"), str)
-                        ):
-                            raise ValueError("invalid mock event")
-                        events.append(redact_value(event))
-                    except (ValueError, TypeError):
-                        errors.append(f"mock.jsonl:{number}: invalid event")
+                mock_text = mock.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
                 errors.append(f"mock.jsonl: {type(exc).__name__}")
+            else:
+                for number, line in enumerate(mock_text.splitlines(), 1):
+                    try:
+                        event = _validated_mock_event(json.loads(line))
+                    except (ValueError, TypeError):
+                        errors.append(f"mock.jsonl:{number}: invalid event")
+                    else:
+                        events.append(redact_value(event))
         for name in (
             "before-errors.json",
             "after-errors.json",
@@ -404,9 +445,15 @@ def _collect_snapshot(
         ):
             if (root / name).exists():
                 extra = read_json(root / name, [])
-                errors.extend(
+                extra_errors = (
                     extra.get("errors", []) if isinstance(extra, dict) else extra
                 )
+                if isinstance(extra_errors, list) and all(
+                    isinstance(item, str) for item in extra_errors
+                ):
+                    errors.extend(extra_errors)
+                else:
+                    errors.append(f"{relative_root}/{name}: invalid error report")
         marker = read_json(root / "collected.json", None)
         if not isinstance(marker, dict) or marker.get("ok") is not True:
             errors.append(f"{relative_root}: final collection marker invalid")
@@ -440,6 +487,11 @@ def _collect_snapshot(
             in {"open", "openat", "openat2", "chmod", "truncate"}
         ):
             target = link.get("link", "")
+            if not isinstance(target, str):
+                errors.append(
+                    f"before snapshot: invalid symlink target for {event.get('target', '')}"
+                )
+                continue
             if target.startswith(("/app/work/", "/app/guard/")):
                 event["requested_target"] = event["target"]
                 event["target"] = target

@@ -155,7 +155,7 @@ impl CoshCore {
     ) -> crate::tool::ToolResult {
         use std::fmt::Write as _;
 
-        let crate::tool::ToolResult { output, is_error } = result;
+        let output = result.output;
         let sanitized =
             tokio::task::spawn_blocking(move || crate::redaction::redact_log_stream(&output)).await;
         let Ok(text) = sanitized else {
@@ -175,7 +175,7 @@ impl CoshCore {
                 let _ = write!(output, "\n[MCP output not retained: {reason}]");
             }
         }
-        crate::tool::ToolResult { output, is_error }
+        crate::tool::ToolResult { output, ..result }
     }
 
     pub(crate) fn public_progress_writable(&self) -> bool {
@@ -313,7 +313,7 @@ fn append_policy_args(args: &mut Vec<(String, String)>, key: &str, value: &serde
     args.push((key.to_string(), value));
 }
 
-fn narrow_outcome(current: Outcome, candidate: Outcome) -> Outcome {
+pub(super) fn narrow_outcome(current: Outcome, candidate: Outcome) -> Outcome {
     match (current, candidate) {
         (Outcome::Deny, _) | (_, Outcome::Deny) => Outcome::Deny,
         (Outcome::RequireApproval, _) | (_, Outcome::RequireApproval) => Outcome::RequireApproval,

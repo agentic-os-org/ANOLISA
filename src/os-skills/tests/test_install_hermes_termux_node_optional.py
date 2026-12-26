@@ -13,7 +13,7 @@ INSTALLER = (
 
 @unittest.skipUnless(os.name == "posix" and Path("/bin/bash").is_file(), "bash required")
 class HermesTermuxNodeTests(unittest.TestCase):
-    def run_step(self, pkg_status, node_status):
+    def run_step(self, pkg_status, node_status, node_body="echo v22.16.0\n"):
         source = INSTALLER.read_text(encoding="utf-8")
         function = re.search(r"^install_node\(\) \{.*?^\}", source, re.M | re.S)
         self.assertIsNotNone(function)
@@ -43,8 +43,8 @@ HAS_NODE=false
                 stub(
                     "node",
                     '[[ "$*" == "--version" ]] || exit 94\n'
-                    'echo v22.16.0\n'
-                    f'exit {node_status}\n',
+                    + node_body
+                    + f'exit {node_status}\n',
                 )
             return subprocess.run(
                 ["/bin/bash", "-c", script],
@@ -67,6 +67,22 @@ HAS_NODE=false
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("could not run after pkg install", result.stdout)
                 self.assertIn("continued: HAS_NODE=false", result.stdout)
+
+    def test_blank_and_whitespace_versions_are_not_reported_as_installed(self):
+        # A pkg shim can exit 0 while printing nothing usable.
+        for body in ("printf '   \\r\\n'\n", "printf '\\n'\n"):
+            with self.subTest(body=body):
+                result = self.run_step(0, 0, body)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("could not run after pkg install", result.stdout)
+                self.assertNotIn("installed via pkg", result.stdout)
+                self.assertIn("continued: HAS_NODE=false", result.stdout)
+
+    def test_padded_version_is_trimmed_in_the_success_line(self):
+        result = self.run_step(0, 0, "printf '  v22.16.0  \\r\\n'\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Node.js v22.16.0 installed via pkg", result.stdout)
+        self.assertIn("continued: HAS_NODE=true", result.stdout)
 
     def test_success_and_package_error_keep_their_behavior(self):
         for pkg_status, node_status, expected in ((0, 0, "true"), (1, None, "false")):

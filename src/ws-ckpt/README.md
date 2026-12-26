@@ -104,13 +104,32 @@ ws-ckpt rollback --workspace ~/my-workspace -s initial
 
 # Delete a snapshot
 ws-ckpt delete --workspace ~/my-workspace -s feature
+
+# Fork a snapshot into an independent workspace
+# (the parent directory must exist and the destination must be absent)
+ws-ckpt fork --workspace ~/my-workspace -s initial --destination ~/my-workspace-variant
+
+# Show the fork provenance tree
+ws-ckpt tree --workspace ~/my-workspace-variant
 ```
+
+`init` accepts directory paths only; relative paths are resolved from the
+caller's working directory. A bare `ws-*` name is a path, not a registry ID.
+An already registered path returns `AlreadyInitialized` without being migrated
+again.
+
+A forked workspace has its own writable subvolume and a pinned `fork-initial`
+checkpoint, so later writes in the source and the fork stay independent. The
+source is recorded in `fork-origin.json` beside the fork's snapshot index;
+`tree --all` shows the whole provenance tree. See the
+[user guide](../../docs/user-guide/en/ws-ckpt/cli-reference.md#creating-an-independent-workspace-from-a-snapshot).
 
 ### Snapshot Management
 
 The Hermes `ws-ckpt-list` tool also accepts `{"limit":20}` for one page and
-`{"limit":20,"cursor":"<next_cursor>"}` to continue. Stop only at `next_cursor:null`;
-`{}` still returns the complete table. See the [user guide](../../docs/user-guide/en/ws-ckpt/framework-integration.md#hermes-snapshot-list-pagination).
+`{"limit":20,"cursor":"<next_cursor>"}` to continue. Add `"reverse":true` to list
+newest snapshots first, and repeat it on every continuation request. Stop only at
+`next_cursor:null`; `{}` still returns the complete table. See the [user guide](../../docs/user-guide/en/ws-ckpt/framework-integration.md#hermes-snapshot-list-pagination).
 
 ```bash
 # List all snapshots

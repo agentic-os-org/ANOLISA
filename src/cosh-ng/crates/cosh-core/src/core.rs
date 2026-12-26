@@ -48,27 +48,43 @@ pub(crate) mod provider_access;
 pub(crate) mod public;
 mod tool_execution;
 
-use self::public::{PublicHeadlessRuntime, PublicTerminalReason};
+use self::public::{narrow_outcome, PublicHeadlessRuntime, PublicTerminalReason};
 #[cfg(test)]
 mod trial_integration_tests;
 
-fn is_sensitive_write(tool_name: &str, params: &serde_json::Value) -> bool {
-    match tool_name {
-        "write_file" => params
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(crate::redaction::contains_sensitive_text),
+fn is_sensitive_write(
+    tool_name: &str,
+    params: &serde_json::Value,
+    sensitive_fields: &[&str],
+) -> bool {
+    let field = match tool_name {
+        "write_file" => "content",
         "save_memory" => {
-            params
-                .get("scope")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|scope| scope == "global")
-                || params
-                    .get("fact")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(crate::redaction::contains_sensitive_text)
+            if params.get("scope").and_then(serde_json::Value::as_str) == Some("global") {
+                return true;
+            }
+            "fact"
         }
-        _ => false,
+        _ => return false,
+    };
+    sensitive_fields.contains(&field)
+        || params
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(crate::redaction::contains_sensitive_text)
+}
+
+fn tool_input_data(
+    tool_kind: String,
+    params: &serde_json::Value,
+    sensitive_write: bool,
+) -> AuditToolData {
+    AuditToolData {
+        tool_kind,
+        input_shape: Some(json_shape(params).to_string()),
+        input_hash: Some(hash_json(params)),
+        execution_path: sensitive_write.then(|| "sensitive_write".to_string()),
+        ..AuditToolData::default()
     }
 }
 
@@ -412,15 +428,35 @@ impl CoshCore {
 
     #[cfg(test)]
     fn classify_tool(&self, tool_name: &str, params: &serde_json::Value) -> Outcome {
-        self.tool_policy_decisions(tool_name, params).0
+        self.tool_policy_decisions(
+            tool_name,
+            params,
+            is_sensitive_write(tool_name, params, &[]),
+        )
+        .0
+    }
+
+    fn audit_tool_policy(
+        &mut self,
+        scope: CoreAuditScope<'_>,
+        name: &str,
+        params: &serde_json::Value,
+        sensitive_write: bool,
+    ) -> Outcome {
+        let (outcome, decisions) = self.tool_policy_decisions(name, params, sensitive_write);
+        for decision in decisions {
+            self.audit.record_policy_decision(scope, name, &decision);
+        }
+        outcome
     }
 
     fn tool_policy_decisions(
         &self,
         tool_name: &str,
         params: &serde_json::Value,
+        sensitive_write: bool,
     ) -> (Outcome, Vec<cosh_types::audit::Decision>) {
-        let granted = self.classify_tool_grant(tool_name, params);
+        let granted = self.classify_tool_grant(tool_name, params, sensitive_write);
         if self.execution_profile.is_public_headless() && granted == Outcome::Allow {
             let Some(public) = &self.public else {
                 return (Outcome::Deny, Vec::new());
@@ -433,7 +469,12 @@ impl CoshCore {
         }
     }
 
-    fn classify_tool_grant(&self, tool_name: &str, params: &serde_json::Value) -> Outcome {
+    fn classify_tool_grant(
+        &self,
+        tool_name: &str,
+        params: &serde_json::Value,
+        sensitive_write: bool,
+    ) -> Outcome {
         if self.execution_profile.is_public_headless()
             && self.compaction.task_results_enabled()
             && tool_name == crate::compaction::READ_TOOL_RESULT
@@ -497,7 +538,7 @@ impl CoshCore {
             return Outcome::Allow;
         }
 
-        if is_sensitive_write(tool_name, params) && mode == ApprovalMode::Auto {
+        if sensitive_write && mode == ApprovalMode::Auto {
             return Outcome::RequireApproval;
         }
 
@@ -691,8 +732,13 @@ impl CoshCore {
                         "prompt approval timed out before reaching a decision surface (request_id={request_id}); nothing was executed and the turn ends here so a late decision cannot split state"
                     ));
                 }
-                ApprovalResult::Interrupted
-                | ApprovalResult::HostExecutedShell { .. }
+                ApprovalResult::Interrupted => {
+                    // No run was appended to the transcript, so unlike the
+                    // tool path there is nothing to close with the
+                    // cancellation marker; only the outcome must report it.
+                    return Ok(AgentTurnOutcome::Cancelled);
+                }
+                ApprovalResult::HostExecutedShell { .. }
                 | ApprovalResult::HostExecutedCheckpoint { .. } => {
                     return Ok(AgentTurnOutcome::Completed);
                 }
@@ -927,6 +973,8 @@ impl CoshCore {
             };
 
             let mut text_buf = String::new();
+            let mut thinking_buf = String::new();
+            let replays_reasoning = self.provider.replays_reasoning();
             let mut streamed_text_bytes = 0;
             let mut tool_calls: Vec<PendingToolCall> = Vec::new();
             let mut usage_info: Option<(u32, u32, u32)> = None;
@@ -973,6 +1021,9 @@ impl CoshCore {
                 match event {
                     GenerateEvent::RequestAccepted => {}
                     GenerateEvent::ThinkingDelta(delta) => {
+                        if replays_reasoning {
+                            thinking_buf.push_str(&delta);
+                        }
                         if !thinking_block_started {
                             self.emit(writer, &OutputMessage::stream_thinking_start(block_index));
                             thinking_block_started = true;
@@ -1287,7 +1338,8 @@ impl CoshCore {
                                 result,
                                 interrupted,
                             } = self.handle_ask_user(&synthetic, None, reader, writer).await;
-                            self.messages.push(Message::assistant(&text_buf));
+                            self.messages
+                                .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                             if result.is_error {
                                 let (status, reason) = if interrupted {
                                     (AuditOutcomeStatus::Cancelled, "interrupted")
@@ -1323,7 +1375,8 @@ impl CoshCore {
                                 text_bytes = text_buf.len(),
                                 "rejected in-band COSH_QUESTION payload"
                             );
-                            self.messages.push(Message::assistant(&text_buf));
+                            self.messages
+                                .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                             self.audit.record_turn_terminal(
                                 turn_scope,
                                 AuditOutcomeStatus::Failed,
@@ -1348,7 +1401,8 @@ impl CoshCore {
                     hook_decision_name(&stop_result.decision),
                 );
                 if let HookDecision::Block(reason) = &stop_result.decision {
-                    self.messages.push(Message::assistant(&text_buf));
+                    self.messages
+                        .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                     self.messages.push(Message::user(&format!(
                         "[Hook rejected response] {reason}. Please revise your answer."
                     )));
@@ -1360,7 +1414,8 @@ impl CoshCore {
                     continue;
                 }
 
-                self.messages.push(Message::assistant(&text_buf));
+                self.messages
+                    .push(Message::assistant(&text_buf).with_reasoning(&thinking_buf));
                 self.audit
                     .record_turn_terminal(turn_scope, AuditOutcomeStatus::Success, None);
                 return Ok(AgentTurnOutcome::Completed);
@@ -1397,8 +1452,10 @@ impl CoshCore {
                     "Provider emitted an incomplete tool call without a function name".to_string(),
                 );
             }
-            self.messages
-                .push(Message::assistant_with_tool_calls(&text_buf, tc_infos));
+            self.messages.push(
+                Message::assistant_with_tool_calls(&text_buf, tc_infos)
+                    .with_reasoning(&thinking_buf),
+            );
 
             let ctx = ToolContext::with_runtime(
                 self.cwd(),
@@ -1523,27 +1580,22 @@ impl CoshCore {
                 }
 
                 let parsed_params = parse_tool_arguments(&tc.arguments);
-                let tool_data = AuditToolData {
-                    tool_kind,
-                    input_shape: Some(match &parsed_params {
-                        Ok(params) => json_shape(params).to_string(),
-                        Err(error) => error.audit_shape().to_string(),
-                    }),
-                    input_hash: Some(match &parsed_params {
-                        Ok(params) => hash_json(params),
-                        Err(_) => hash_bytes(tc.arguments.as_bytes()),
-                    }),
-                    execution_path: parsed_params
-                        .as_ref()
-                        .ok()
-                        .filter(|params| is_sensitive_write(&tc.name, params))
-                        .map(|_| "sensitive_write".to_string()),
-                    ..AuditToolData::default()
+                let sensitive_write = parsed_params
+                    .as_ref()
+                    .is_ok_and(|params| is_sensitive_write(&tc.name, params, &[]));
+                let mut tool_data = match &parsed_params {
+                    Ok(params) => tool_input_data(tool_kind, params, sensitive_write),
+                    Err(error) => AuditToolData {
+                        tool_kind,
+                        input_shape: Some(error.audit_shape().to_string()),
+                        input_hash: Some(hash_bytes(tc.arguments.as_bytes())),
+                        ..AuditToolData::default()
+                    },
                 };
                 self.audit
                     .record_tool_requested(tool_scope, &tc.name, &tool_data);
 
-                let params = match parsed_params {
+                let mut params = match parsed_params {
                     Ok(params) => {
                         invalid_arguments.clear();
                         loop_detected |= loop_detector.record_action(&tc.name, &params);
@@ -1571,12 +1623,12 @@ impl CoshCore {
                         );
                         let hook_input = serde_json::from_str::<serde_json::Value>(&tc.arguments)
                             .unwrap_or_else(|_| serde_json::Value::String(tc.arguments.clone()));
-                        let error_message = invalid_arguments_message(
+                        let rejected = ToolResult::error(invalid_arguments_message(
                             &tc.name,
                             &parse_error,
                             attempt,
                             MAX_INVALID_ARGUMENT_ATTEMPTS,
-                        );
+                        ));
                         let post_hook = self
                             .hook_system
                             .fire_post_tool_use(
@@ -1585,7 +1637,7 @@ impl CoshCore {
                                 &tc.id,
                                 &tc.name,
                                 &hook_input,
-                                &error_message,
+                                &rejected,
                                 None,
                             )
                             .await;
@@ -1609,14 +1661,14 @@ impl CoshCore {
                             let base = post_hook
                                 .updated_tool_response
                                 .as_deref()
-                                .unwrap_or(&error_message);
+                                .unwrap_or(&rejected.output);
                             if let Some(ref extra) = post_hook.additional_context {
                                 format!("{base}\n[Hook context] {extra}")
                             } else {
                                 base.to_string()
                             }
                         } else {
-                            error_message
+                            rejected.output
                         };
                         let result = ToolResult::error(error_message);
                         // Closes the pending tool in the UI before the run ends, so
@@ -1709,11 +1761,8 @@ impl CoshCore {
                     continue;
                 }
 
-                let (outcome, decisions) = self.tool_policy_decisions(&tc.name, &params);
-                for decision in decisions {
-                    self.audit
-                        .record_policy_decision(tool_scope, &tc.name, &decision);
-                }
+                let mut outcome =
+                    self.audit_tool_policy(tool_scope, &tc.name, &params, sensitive_write);
 
                 // 当工具是 skill 且 action=invoke 时，预查 skill_context 透传给
                 // hook（供 agent-sec-core skill-ledger 等扩展使用）。
@@ -1762,7 +1811,7 @@ impl CoshCore {
                 let approval_reasons = hook_result.approval_reasons.clone();
                 let pre_hook_context = hook_result.additional_context.as_deref();
 
-                let (outcome, params) = match hook_result.decision {
+                match hook_result.decision {
                     HookDecision::Block(reason) | HookDecision::HookFailure(reason) => {
                         // ─── SLS: hook-blocked tool call counts as total + fail ───
                         self.metrics.tool_calls_total += 1;
@@ -1791,24 +1840,25 @@ impl CoshCore {
                         continue;
                     }
                     HookDecision::Ask => {
-                        // Apply tool_input_patch even when decision is Ask so that
-                        // sandbox-guard wrapping is preserved through the approval flow.
-                        let params = if let Some(patch) = hook_result.tool_input_patch.clone() {
-                            crate::hook::merge_json_pub(params, patch)
-                        } else {
-                            params
-                        };
-                        (Outcome::RequireApproval, params)
+                        outcome = narrow_outcome(outcome, Outcome::RequireApproval)
                     }
-                    _ => {
-                        let params = if let Some(patch) = hook_result.tool_input_patch {
-                            crate::hook::merge_json_pub(params, patch)
-                        } else {
-                            params
-                        };
-                        (outcome, params)
+                    HookDecision::Allow | HookDecision::Passthrough => {}
+                }
+
+                // tool.requested describes the original call. Recheck the merged
+                // input once, keeping any stricter policy or hook decision.
+                if let Some(patch) = hook_result.tool_input_patch {
+                    let patched = crate::hook::merge_json_pub(params.clone(), patch);
+                    let sensitive =
+                        is_sensitive_write(&tc.name, &patched, &hook_result.sensitive_patch_fields);
+                    if patched != params || sensitive != sensitive_write {
+                        params = patched;
+                        let rechecked =
+                            self.audit_tool_policy(tool_scope, &tc.name, &params, sensitive);
+                        outcome = narrow_outcome(outcome, rechecked);
+                        tool_data = tool_input_data(tool_data.tool_kind, &params, sensitive);
                     }
-                };
+                }
 
                 // Pin approval and execution to the final post-hook skill snapshot.
                 let skill_snapshot = if tc.name == "skill"
@@ -1828,11 +1878,9 @@ impl CoshCore {
                 let skill_requires_approval = skill_snapshot
                     .as_ref()
                     .is_some_and(crate::skill::approval::requires_approval);
-                let outcome = if skill_requires_approval {
-                    Outcome::RequireApproval
-                } else {
-                    outcome
-                };
+                if skill_requires_approval {
+                    outcome = narrow_outcome(outcome, Outcome::RequireApproval);
+                }
                 let approved_ctx = skill_snapshot
                     .as_ref()
                     .map(|skill| ctx.with_approved_skill(skill.clone()));
@@ -1914,7 +1962,7 @@ impl CoshCore {
                             } else {
                                 "policy_approval"
                             },
-                            Some(hash_json(&params)),
+                            tool_data.input_hash.clone(),
                         );
                         let approval_params = match skill_snapshot.as_ref() {
                             Some(skill) if skill_requires_approval => {
@@ -2050,18 +2098,8 @@ impl CoshCore {
                                         result
                                     }
                                 }
-                                ApprovalResult::HostExecutedShell {
-                                    llm_content,
-                                    exit_code,
-                                } => {
-                                    self.metrics.approval_allow += 1;
-                                    let is_error = exit_code.is_some_and(|c| c != 0);
-                                    ToolResult {
-                                        output: llm_content,
-                                        is_error,
-                                    }
-                                }
-                                ApprovalResult::HostExecutedCheckpoint { result } => {
+                                ApprovalResult::HostExecutedShell { result }
+                                | ApprovalResult::HostExecutedCheckpoint { result } => {
                                     self.metrics.approval_allow += 1;
                                     result
                                 }
@@ -2133,7 +2171,7 @@ impl CoshCore {
                         &tc.id,
                         &tc.name,
                         &params_for_post_hook,
-                        &result.output,
+                        &result,
                         skill_context.as_ref(),
                     )
                     .await;
@@ -2166,11 +2204,7 @@ impl CoshCore {
                     {
                         output = format!("{output}\n[Hook context] {extra}");
                     }
-                    ToolResult {
-                        output,
-                        // Preserve the original is_error flag on normal replacement.
-                        is_error: result.is_error,
-                    }
+                    ToolResult { output, ..result }
                 } else {
                     result
                 };
@@ -2220,12 +2254,11 @@ impl CoshCore {
                     // If a hook requests sandbox bypass, present an approval
                     // panel with the original (un-sandboxed) command.
                     // ─── SLS: sandbox blocked ───
-                    // A timed-out or interrupted policy approval ends the
-                    // turn. A second approval could still run the tool.
-                    if let Some(bypass) = failure_hook
-                        .sandbox_bypass_request
-                        .filter(|_| fatal_turn.is_none() && !interrupted)
-                    {
+                    // A policy denial, timeout or interruption cannot be
+                    // turned into a second chance to execute the tool.
+                    if let Some(bypass) = failure_hook.sandbox_bypass_request.filter(|_| {
+                        outcome != Outcome::Deny && fatal_turn.is_none() && !interrupted
+                    }) {
                         self.metrics.sandbox_blocked += 1;
                         self.emit(
                             writer,
@@ -2341,14 +2374,9 @@ impl CoshCore {
                                         }
                                     }
                                     ApprovalResult::HostExecutedShell {
-                                        llm_content,
-                                        exit_code,
+                                        result: host_result,
                                     } => {
-                                        let is_error = exit_code.is_some_and(|c| c != 0);
-                                        result = ToolResult {
-                                            output: llm_content,
-                                            is_error,
-                                        };
+                                        result = host_result;
                                     }
                                     ApprovalResult::HostExecutedCheckpoint { .. } => {
                                         // Sandbox bypass can only resolve a legacy shell tool.
@@ -2520,8 +2548,7 @@ impl CoshCore {
                 crate::tool::shell::run_public_command(params, ctx, true)
                     .await
                     .map(|output| {
-                        command_capture =
-                            Some((output.complete, output.exit_code, output.filtered));
+                        command_capture = Some((output.complete, output.filtered));
                         output.result
                     })
             }
@@ -2546,16 +2573,13 @@ impl CoshCore {
             if !ctx.retain_mcp_result() {
                 output
                     .push_str("\n[MCP output not retained: result reading is forbidden by policy]");
-                return ToolResult {
-                    output,
-                    is_error: result.is_error,
-                };
+                return ToolResult { output, ..result };
             }
             return self.retain_mcp_result(result).await;
         }
-        if let Some((complete, exit_code, filtered)) = command_capture.filter(|_| truncated) {
+        if let Some((complete, filtered)) = command_capture.filter(|_| truncated) {
             use std::fmt::Write as _;
-            let _ = write!(output, "\n[exit code: {}]", exit_code.unwrap_or(-1));
+            let _ = write!(output, "\n[exit code: {}]", result.exit_code.unwrap_or(-1));
             let retained = if complete {
                 self.compaction
                     .retain_filtered_task_result(result.output)
@@ -2575,10 +2599,7 @@ impl CoshCore {
                 }
             }
         }
-        ToolResult {
-            output,
-            is_error: result.is_error,
-        }
+        ToolResult { output, ..result }
     }
 
     async fn wait_for_answer<R: AsyncBufReadExt + Unpin>(
@@ -2836,6 +2857,7 @@ impl CoshCore {
                     return ToolResult {
                         output: result.llm_content,
                         is_error,
+                        exit_code: None,
                     }
                     .into();
                 }
@@ -2941,15 +2963,25 @@ impl CoshCore {
                                     "host_executed_shell response missing result".to_string(),
                                 ));
                             };
-                            let exit_code = result
-                                .metadata
-                                .as_ref()
+                            let metadata = result.metadata.as_ref();
+                            let status = metadata
+                                .and_then(|m| m.get("status"))
+                                .and_then(|v| v.as_str());
+                            let exit_code = metadata
                                 .and_then(|m| m.get("exit_code"))
                                 .and_then(|v| v.as_i64())
                                 .map(|v| v as i32);
+                            // A timed-out command can still exit zero after the host interrupt.
+                            let is_error = status.is_some_and(|s| s != "completed")
+                                || exit_code.is_some_and(|c| c != 0);
                             return ApprovalResult::HostExecutedShell {
-                                llm_content: result.llm_content,
-                                exit_code,
+                                result: ToolResult {
+                                    output: result.llm_content,
+                                    is_error,
+                                    // The host uses -1 for failures without a process status.
+                                    exit_code: exit_code
+                                        .filter(|&c| c != -1 && status != Some("timed_out")),
+                                },
                             };
                         }
                         Some("host_executed_checkpoint_create") => {
@@ -3252,8 +3284,7 @@ enum ApprovalResult {
     AllowedAlways,
     Denied(Option<String>),
     HostExecutedShell {
-        llm_content: String,
-        exit_code: Option<i32>,
+        result: ToolResult,
     },
     HostExecutedCheckpoint {
         result: ToolResult,

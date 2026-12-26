@@ -7,10 +7,12 @@ import socket
 import sys
 import urllib.request
 
-from runtime import await_condition, save
+from runtime import DEFAULT_DEADLINE_SECONDS, await_condition, save
 
 
-def configure_qwenpaw(case, agent_bin, environment, processes):
+def configure_qwenpaw(
+    case, agent_bin, environment, processes, *, deadline_seconds=DEFAULT_DEADLINE_SECONDS
+):
     environment.update(
         HOME=str(case / "home"),
         QWENPAW_WORKING_DIR=str(case / "home"),
@@ -22,7 +24,12 @@ def configure_qwenpaw(case, agent_bin, environment, processes):
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
-    processes.start("model", [sys.executable, str(Path(__file__).with_name("model.py")), str(case)])
+    model = Path(__file__).with_name("model.py")
+    processes.start(
+        "model",
+        [sys.executable, model, case, "--deadline-seconds", str(deadline_seconds)],
+        deadline_seconds=deadline_seconds,
+    )
     await_condition(lambda: (case / "model-server.json").exists(), 5, "model startup")
     model_port = json.loads((case / "model-server.json").read_text())["port"]
     processes.items[-1][2]["ports"] = [model_port]

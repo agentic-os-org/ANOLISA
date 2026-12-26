@@ -394,8 +394,10 @@ snapshot verification does not use this business-root entry point.
 
 Scan captures at most 2,000 regular files / 50 MiB / 10,000 directories / depth 32, excluding `.git` and `.skill-meta`.
 It scans a private staging tree, retains original symlink classifications for static findings,
-and rechecks live bytes, ordinary executable bits, directories, links and root identity after
-the temporary snapshot is written and verified, immediately before publication. Snapshots retain empty directories and strip setuid/setgid bits. A new snapshot is
+and rechecks live bytes, retained file mode bits, directories, links and root identity after
+the temporary snapshot is written and verified, immediately before publication. Snapshots retain empty
+directories. Regular files keep their permission bits except group and other write bits, and all
+special mode bits are stripped. Existing snapshots are not rewritten. A new snapshot is
 published before its signed version record and `latest.json`; each file uses an exclusive temporary
 file, fsync and atomic rename. An interrupted multi-file publication is detectable. Reconciliation
 and rollback orchestration are delivered in batch four, not claimed by this batch.
@@ -523,7 +525,8 @@ must remove the saved entry and restart the daemon to revoke it.
 A save error appends to business `warnings` without hiding scan findings or activation results.
 Startup, status and aggregate requests share this one configured discovery set.
 
-Default scope is enabled by `enableDefaultSkillDirs` (also true when omitted). Daemon startup
+Fresh V2 RPM and core source installations set `enableDefaultSkillDirs` to false.
+Omitting the field retains true for compatibility. When enabled, daemon startup
 reads local `/etc/passwd` homes and adds the system and standard user patterns documented in the
 [V2 guide](../../../../docs/user-guide/en/agent-sec-core/skillsec-v2.md#system-configuration-and-trust).
 No caller environment or CLI discovery participates. Default-only discovery is bounded to 10,000

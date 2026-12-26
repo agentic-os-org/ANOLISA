@@ -30,7 +30,36 @@ impl PapHandler {
         method: PapMethod,
         params: serde_json::Value,
     ) -> DaemonResponse {
-        match dispatch(method, params, self.application.as_ref(), principal) {
+        Self::respond(
+            request_id,
+            dispatch(method, params, self.application.as_ref(), principal),
+        )
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        request_id: RequestId,
+        principal: &Principal,
+        params: &serde_json::Value,
+    ) -> DaemonResponse {
+        let result = if params == &serde_json::json!({}) {
+            self.application
+                .authorization_snapshot(principal)
+                .map_err(PapDispatchError::Application)
+                .and_then(encode)
+        } else {
+            Err(PapDispatchError::BadRequest(
+                INVALID_PARAMETER_MESSAGE.into(),
+            ))
+        };
+        Self::respond(request_id, result)
+    }
+
+    fn respond(
+        request_id: RequestId,
+        result: Result<serde_json::Value, PapDispatchError>,
+    ) -> DaemonResponse {
+        match result {
             // TODO(policy-response-bounds): full PreparedPolicy and BindingView results can exceed
             // the transport response limit after a mutation has committed. Before a durable
             // Repository is exposed, bound public result shapes and verify every mutation result

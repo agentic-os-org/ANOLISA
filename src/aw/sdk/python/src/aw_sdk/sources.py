@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 from aw_sdk._execution_context import ExecutionContext, current_execution_context
@@ -27,20 +27,24 @@ from aw_sdk._source_helpers import (
     tool_executed,
     validate_identity,
 )
-from aw_sdk._source_mutation import build_tool_wrapper, emit_tool_gate
+from aw_sdk._source_mutation import build_tool_wrapper
 from aw_sdk._source_profile import (
     DEFAULT_EVENTS,
     DEFAULT_MAX_STREAM_BYTES,
     SOURCE_PROTOCOL,
-    SUPPORTED_EVENTS,
     SourceDenied,
     SourceResultWithheld,
+    ToolRoutes,
     confirm_source_routes,
-    route_has_strict_after,
+    emit_tool_gate,
+    session_events,
+    skipped_tool_decision,
     source_capabilities,
+    source_presenter,
+    tool_sources,
 )
-from aw_sdk.admission import Admission
-from aw_sdk.client import Instance, Task
+from aw_sdk.admission import Admission, _check_attach_timeout
+from aw_sdk.client import _UNSET, Instance, Task
 from aw_sdk.transport import AwError
 
 DEFAULT_MAX_STREAM_ITEMS = 1024
@@ -84,11 +88,7 @@ class SourceSession:
     ) -> None:
         self._source = source
         self.session_id = validate_identity(str(uuid4()) if session_id is None else session_id)
-        declared = list(source.instance.capabilities["events"])
-        selected = declared if events is None else list(dict.fromkeys(events))
-        if not selected or any(event not in declared for event in selected):
-            raise AwError("admission_event_unavailable")
-        self.events = tuple(selected)
+        self.events = session_events(source.instance.capabilities, events)
         self.admission = Admission(
             source.instance,
             events=list(self.events),
@@ -96,6 +96,7 @@ class SourceSession:
             cwd=cwd,
             environment=environment,
         )
+        self._tools: ToolRoutes | None = None
         self.closed = False
         self._instrumentations: list[Instrumentation] = []
         self._active_streams: set[ActiveStream] = set()
@@ -117,13 +118,16 @@ class SourceSession:
     def fallback(self) -> bool:
         return self.admission.fallback
 
-    def _observe_after(self) -> bool:
-        if self.task is None or self.fallback:
-            return False
-        return any(hook["event"] == "tool.after" for hook in self.task.routes["hooks"])
+    @property
+    def tool_owners(self) -> Mapping[str, str] | None:
+        """Return the fixed tool assignments after a dual-source session prepares."""
+        return getattr(self.task, "tool_owners", None)
 
-    def _strict_after(self) -> bool:
-        return not self.fallback and self.task is not None and route_has_strict_after(self.task.routes)
+    def _observe_after(self, name: str | None = None) -> bool:
+        return not self.fallback and self._tools is not None and self._tools.after(name)
+
+    def _strict_after(self, name: str | None = None) -> bool:
+        return not self.fallback and self._tools is not None and self._tools.strict(name)
 
     def _native_owner(self) -> object | None:
         permit = self._native_step.get()
@@ -159,22 +163,15 @@ class SourceSession:
         finally:
             settled.set_result(None)
 
-    def _verify_route_coverage(self) -> None:
-        """Ensure narrowed session events never skip an admitted Task route."""
-        task = self.admission.task
-        if self.fallback or task is None:
-            return
-        caps = self._source.instance.capabilities
-        for hook in task.routes.get("hooks", []):
-            if hook.get("event") not in self.events:
-                raise AwError("source_route_coverage_incomplete")
-            if not confirm_source_routes(caps, {"hooks": [hook]}):
-                raise AwError("source_route_effect_unsupported")
-
     async def prepare(self) -> None:
         self._require_open()
         await self.admission.prepare()
-        self._verify_route_coverage()
+        if self.task is not None and not self.fallback:
+            if not self.task._active_scope():
+                raise getattr(self.task, "connection_error", None) or AwError("task_closed")
+            hooks = self.task.routes["hooks"]
+            if not self._tools or hooks is not self._tools.hooks or len(hooks) != self._tools.count:
+                self._tools = ToolRoutes(self._source.instance.capabilities, hooks, self.events)
         self._require_open()
 
     def _session_identity(self, session_id: str | None) -> str:
@@ -194,9 +191,8 @@ class SourceSession:
             decision = await self._emit_admitted_lifecycle(
                 event, resolved_session, **fields
             )
-            if decision["decision"] == "block":
-                return decision
-            self._require_open()
+            if decision["decision"] != "block":
+                self._require_open()
             return decision
 
         return await self._run_admitted_call(emit)
@@ -277,10 +273,11 @@ class SourceSession:
         session_id: str | None = None,
         raw_input_json: str | None = None,
         verify_native: Callable | None = None,
+        tool_source: str | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         return await emit_tool_gate(
-            self,
-            "tool.before", name, tool_input, call_id=call_id, session_id=session_id,
+            self, "tool.before", name, tool_input,
+            call_id=call_id, session_id=session_id, tool_source=tool_source,
             raw_input_json=raw_input_json, verify_native=verify_native,
         )
 
@@ -307,6 +304,7 @@ class SourceSession:
     async def after_tool(
         self, name: str, tool_input: Mapping[str, Any], result: Any, *, call_id: str,
         session_id: str | None = None,
+        tool_source: str | None = None,
     ) -> dict[str, Any]:
         """Emit tool.after with original snapshot and normalized result; enforce withholding."""
         with tool_executed():
@@ -317,7 +315,8 @@ class SourceSession:
             await self.prepare()
             return await self._run_admitted_call(
                 lambda: self._after_admitted_tool(
-                    name, tool_input, result, call_id=call_id, session_id=resolved_session
+                    name, tool_input, result, call_id=call_id, session_id=resolved_session,
+                    tool_source=tool_source,
                 )
             )
 
@@ -329,15 +328,15 @@ class SourceSession:
         *,
         call_id: str,
         normalized: bool = False,
+        tool_source: str | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         with tool_executed():
             if self._task_closed:
                 raise AwError("source_session_closed")
             task = self.task
-            if task is None or not self._observe_after():
-                coverage = "unavailable" if self.fallback else "not_configured"
-                return {"decision": "continue", "coverage": coverage}
+            if task is None or not self._observe_after(name):
+                return skipped_tool_decision(self, "tool.after", tool_source)
             resolved_session = self._session_identity(session_id)
             tool_name = validate_identity(name)
             resolved_call = validate_identity(call_id)
@@ -350,17 +349,12 @@ class SourceSession:
                     "name": tool_name,
                     "input": snapshot,
                     "result": result if normalized else normalize_json(result),
+                    **({"aw_tool_source": tool_source} if tool_source is not None else {}),
                 },
             )
-            if decision["decision"] == "withhold":
-                raise SourceResultWithheld(
-                    "tool.after",
-                    session_id=resolved_session,
-                    call_id=resolved_call,
-                    tool_name=tool_name,
-                )
-            if decision["decision"] == "block":
-                raise SourceDenied(
+            if decision["decision"] in ("withhold", "block"):
+                error = SourceResultWithheld if decision["decision"] == "withhold" else SourceDenied
+                raise error(
                     "tool.after",
                     session_id=resolved_session,
                     call_id=resolved_call,
@@ -412,11 +406,7 @@ class SourceSession:
                         self._require_open()
                         yield item
                 finally:
-                    try:
-                        await stream.close()
-                    finally:
-                        if stream.closing is not None and stream.closing.done():
-                            self._active_streams.discard(stream)
+                    await stream.release(self._active_streams)
 
             setattr(wrapped_stream, _INSTRUMENTED_ATTR, True)
             return wrapped_stream
@@ -474,28 +464,21 @@ class SourceSession:
         """Patch methods until restored, with a default snapshot callback for their arguments."""
         self._require_open()
         input_spec, tool_spec = instrumentation_specs(input_methods, tool_methods)
+        if tool_spec and self._source.instance.tool_sources is not None:
+            raise AwError("sdk_tool_sources_unsupported")
         patched: list[tuple[Any, str, str, Any, Any]] = []
         try:
-            for attr, opts in input_spec.items():
-                patched.append(
-                    patch_method(
-                        target,
-                        attr,
-                        self.wrap_input,
-                        {"snapshot_arg": snapshot_arg, **opts},
-                        _INSTRUMENTED_ATTR,
+            for specs, factory, tool in (
+                (input_spec, self.wrap_input, False),
+                (tool_spec, self.wrap_tool, True),
+            ):
+                for attr, opts in specs.items():
+                    defaults = {"snapshot_arg": snapshot_arg}
+                    if tool:
+                        defaults["name"] = attr
+                    patched.append(
+                        patch_method(target, attr, factory, {**defaults, **opts}, _INSTRUMENTED_ATTR)
                     )
-                )
-            for attr, opts in tool_spec.items():
-                patched.append(
-                    patch_method(
-                        target,
-                        attr,
-                        self.wrap_tool,
-                        {"name": attr, "snapshot_arg": snapshot_arg, **opts},
-                        _INSTRUMENTED_ATTR,
-                    )
-                )
         except BaseException:
             Instrumentation(patched).restore()
             raise
@@ -506,8 +489,7 @@ class SourceSession:
     async def close(self, *, timeout_ms: int | None = None) -> None:
         """Drain admitted work, restore patches and release the Task."""
         budget_ms = self.admission.timeout_ms if timeout_ms is None else timeout_ms
-        if type(budget_ms) is not int or not 100 <= budget_ms <= 60000:
-            raise AwError("invalid_attach_timeout")
+        _check_attach_timeout(budget_ms)
         self.closed = True
         if self._closing is None:
             self._closing = asyncio.create_task(self._drain())
@@ -547,7 +529,7 @@ class SourceSession:
         return errors[0] if errors else None
 
     async def __aenter__(self) -> "SourceSession":
-        if self._source.instance.reloadable:
+        if self._source.instance.reloadable or self._source.instance.tool_sources is not None:
             try:
                 await self.prepare()
             except BaseException:
@@ -582,6 +564,7 @@ class LanguageSource:
         availability: str = "required",
         on_approval_requested: Callable | None = None,
         reloadable: bool = False,
+        native_tool_hooks: dict[str, dict[str, Any]] | None = None,
         events: Iterable[str] | None = None,
         replace_input: bool = False,
         replace_result: bool = False,
@@ -589,7 +572,7 @@ class LanguageSource:
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
-        timeout_ms: int = 1000,
+        timeout_ms: int = _UNSET,
         reconnect_ms: int = 1000,
     ) -> "LanguageSource":
         """Create an owned sdk/application Instance with canonical route confirmation."""
@@ -600,14 +583,9 @@ class LanguageSource:
             replace_result=replace_result,
             withhold_result=withhold_result,
         )
-        # Instance infers approval events when a presenter has no declared ask.
-        if callable(on_approval_requested) and not any(
-            "ask" in effects for effects in capabilities["events"].values()
-        ):
-            on_approval_requested = None
         instance = Instance(
             reloadable=reloadable,
-            on_approval_requested=on_approval_requested,
+            on_approval_requested=source_presenter(capabilities, on_approval_requested),
             endpoint=endpoint,
             target=target,
             capabilities=capabilities,
@@ -616,9 +594,15 @@ class LanguageSource:
             cwd=cwd,
             environment=environment,
             config=config,
-            timeout_ms=timeout_ms,
             reconnect_ms=reconnect_ms,
+            **(
+                {"_prepare_timeout_ms": 5000} if timeout_ms is _UNSET else {"timeout_ms": timeout_ms}
+            ),
         )
+        if native_tool_hooks is not None:
+            if reloadable or availability != "required":
+                raise AwError("sdk_tool_sources_unsupported")
+            instance.tool_sources = tool_sources(capabilities, native_tool_hooks)
         return cls(instance, owns_instance=True)
 
     async def connect(self) -> bool:
@@ -656,10 +640,8 @@ class LanguageSource:
         self, *, close_instance: bool | None = None, timeout_ms: int | None = None
     ) -> None:
         """Close active sessions and optionally close the underlying Instance."""
-        if timeout_ms is not None and (
-            type(timeout_ms) is not int or not 100 <= timeout_ms <= 60000
-        ):
-            raise AwError("invalid_attach_timeout")
+        if timeout_ms is not None:
+            _check_attach_timeout(timeout_ms)
         self._closed = True
         errors: list[BaseException] = []
         active = list(self._sessions)
@@ -672,7 +654,10 @@ class LanguageSource:
             )
             errors.extend(result for result in results if isinstance(result, BaseException))
         should_close = self._owns_instance if close_instance is None else close_instance
-        is_pending = lambda err: isinstance(err, AwError) and err.code == "source_close_pending"
+
+        def is_pending(err: BaseException) -> bool:
+            return isinstance(err, AwError) and err.code == "source_close_pending"
+
         if self._sessions:
             for error in errors:
                 if is_pending(error):

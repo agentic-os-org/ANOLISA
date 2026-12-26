@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for qwenpaw-usage/scripts/check_heartbeat.py.
+
+The checker validates the documented heartbeat contract: HEARTBEAT.md in
+the agent workspace, agent.json heartbeat.enabled=true, every as a
+duration or 5-field cron, target main/last/inbox, timeoutSeconds 1..3600,
+and activeHours HH:MM. It must stay read-only and report why heartbeat
+will not run.
+
+Parsing follows QwenPaw's own heartbeat code: the day-of-week field
+accepts numeric cron characters or a single named day/range, target is a
+plain string that falls back to main, timeoutSeconds is coerced like the
+config model, and activeHours values QwenPaw cannot parse disable the
+window instead of failing the run.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "ai"
+    / "qwenpaw-usage"
+    / "scripts"
+    / "check_heartbeat.py"
+)
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("check_heartbeat", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+class CheckerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.workspace = self.root / "workspaces" / "default"
+        _write(self.workspace / "HEARTBEAT.md", "- check mail\n")
+        self.set_heartbeat({"enabled": True, "every": "1h"})
+
+    def set_heartbeat(self, heartbeat):
+        _write(
+            self.workspace / "agent.json",
+            json.dumps({"heartbeat": heartbeat}),
+        )
+
+    def test_parse_every_accepts_durations_and_cron(self):
+        for value, expected in (("30m", 1800), ("1h", 3600), ("1h30m", 5400),
+                                ("90s", 90), ("2h30m15s", 9015)):
+            self.assertEqual(self.mod._parse_every(value), (expected, None))
+        for value in ("0 9 * * *", "*/15 * * * *", "30 8 * * 1-5", "0 0 * * mon",
+                      "0 9 * * mon-fri", "0 9 * * mon/2"):
+            self.assertEqual(self.mod._parse_every(value), (None, None))
+        for value in ("", "0m", "1d", "1h30", "abc", "0 9 * *", "0 9 * * bad",
+                      "0 9 * * mon,wed", "0 9 * * mon,", "0 9 * * 1-5bad", 30):
+            seconds, error = self.mod._parse_every(value)
+            self.assertIsNone(seconds, value)
+            self.assertIsNotNone(error, value)
+
+    def test_parse_every_rejects_out_of_range_cron_fields(self):
+        for value, field in (
+            ("60 9 * * *", "minute"),
+            ("0 25 * * *", "hour"),
+            ("0 0 0 * *", "day"),
+            ("0 0 32 * *", "day"),
+            ("0 0 * 13 *", "month"),
+            ("0 0 * 0 *", "month"),
+            ("0 9 * * 7", "day-of-week"),
+            ("0 9 * * 1-8", "day-of-week"),
+            ("0 9 * * 6-0", "day-of-week"),
+            ("*/0 * * * *", "minute"),
+            ("0 9 1-31 * *", None),
+            ("0 9 * 1-12 *", None),
+            ("0 9 * * 0-6", None),
+            ("0 0 1 1 *", None),
+            ("59 23 31 12 *", None),
+            ("0 9 * * 0", None),
+            ("0 9 * * sun", None),
+            ("0 9 * * mon-sun", None),
+            ("*/15 0-23 1-31 1-12 *", None),
+        ):
+            seconds, error = self.mod._parse_every(value)
+            self.assertIsNone(seconds, value)
+            if field is None:
+                self.assertIsNone(error, value)
+            else:
+                self.assertIn(field, error or "", value)
+
+    def test_out_of_range_cron_field_fails_the_check(self):
+        for value, field in (("0 25 * * *", "hour"), ("60 9 * * *", "minute"),
+                             ("0 0 0 * *", "day"), ("0 0 * 13 *", "month")):
+            with self.subTest(value=value):
+                self.set_heartbeat({"enabled": True, "every": value})
+                problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+                self.assertTrue(
+                    any("heartbeat.every" in p and field in p for p in problems), problems
+                )
+
+    def test_cli_reports_out_of_range_cron_field(self):
+        self.set_heartbeat({"enabled": True, "every": "0 25 * * *"})
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Heartbeat will NOT run", proc.stdout)
+        self.assertIn("hour", proc.stdout)
+
+    def test_valid_workspace_has_no_problems(self):
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertEqual(info["warnings"], [])
+        self.assertEqual(info["heartbeat"]["enabled"], True)
+
+    def test_invalid_heartbeat_fields_are_reported(self):
+        cases = (
+            ({"enabled": False}, "enabled"),
+            ({"enabled": "maybe"}, "enabled"),
+            ({"enabled": " true "}, "enabled"),
+            ({"enabled": True, "every": "1d"}, "every"),
+            ({"enabled": True, "every": "0 9 * * mon,wed"}, "every"),
+            ({"enabled": True, "target": 7}, "target"),
+            ({"enabled": True, "timeoutSeconds": 0}, "timeoutSeconds"),
+            ({"enabled": True, "timeoutSeconds": 3601}, "timeoutSeconds"),
+            ({"enabled": True, "timeoutSeconds": "abc"}, "timeoutSeconds"),
+            ({"enabled": True, "timeoutSeconds": "1e2"}, "timeoutSeconds"),
+            ({"enabled": True, "timeoutSeconds": False}, "timeoutSeconds"),
+            ({"enabled": True, "activeHours": "08:00-22:00"}, "activeHours"),
+            ({"enabled": True, "activeHours": {"start": 8}}, "activeHours"),
+        )
+        for heartbeat, field in cases:
+            self.set_heartbeat(heartbeat)
+            problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+            self.assertTrue(any(field in p for p in problems), (heartbeat, problems))
+
+    def test_values_qwenpaw_coerces_or_accepts_are_valid(self):
+        for heartbeat in (
+            {"enabled": True, "target": "inbox", "timeoutSeconds": 3600,
+             "activeHours": {"start": "08:00", "end": "22:00"}},
+            {"enabled": "true", "timeoutSeconds": "300",
+             "activeHours": {"start": "8:00", "end": "22:00:00"}},
+            {"enabled": True, "timeoutSeconds": "300.0"},
+            {"enabled": 1, "target": "last", "timeoutSeconds": 300.0},
+            {"enabled": True, "every": "0 9 * * mon-fri"},
+        ):
+            self.set_heartbeat(heartbeat)
+            problems, info = self.mod.check_heartbeat(str(self.root), "default")
+            self.assertEqual(problems, [], heartbeat)
+            self.assertEqual(info["warnings"], [], heartbeat)
+
+    def test_upstream_fallbacks_are_warnings_not_failures(self):
+        self.set_heartbeat({"enabled": True, "target": "mail"})
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertTrue(any("target" in w for w in info["warnings"]), info["warnings"])
+        self.set_heartbeat({"enabled": True, "activeHours": {"start": "24:00"}})
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertTrue(any("activeHours.start" in w for w in info["warnings"]), info["warnings"])
+
+    def test_workspace_file_and_agent_json_problems_are_reported(self):
+        (self.workspace / "HEARTBEAT.md").unlink()
+        _write(self.root / "HEARTBEAT.md", "- check mail\n")
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("workspaces" in p for p in problems), problems)
+        _write(self.workspace / "HEARTBEAT.md", "  \n")
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("empty" in p for p in problems), problems)
+        (self.workspace / "agent.json").unlink()
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("agent.json" in p for p in problems), problems)
+        _write(self.workspace / "agent.json", json.dumps({"name": "Default"}))
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("no heartbeat" in p for p in problems), problems)
+
+    def test_env_override_legacy_note_and_invalid_json(self):
+        (self.workspace / "HEARTBEAT.md").rename(self.workspace / "CHECK.md")
+        env = {"QWENPAW_HEARTBEAT_FILE": "CHECK.md"}
+        problems, info = self.mod.check_heartbeat(str(self.root), "default", env)
+        self.assertEqual(problems, [])
+        self.assertTrue(info["heartbeat_file"].endswith("CHECK.md"))
+        _write(
+            self.root / "config.json",
+            json.dumps({"agents": {"defaults": {"heartbeat": {"enabled": True}}}}),
+        )
+        problems, info = self.mod.check_heartbeat(str(self.root), "default", env)
+        self.assertEqual(problems, [])
+        self.assertTrue(info.get("legacy_heartbeat"))
+        _write(self.workspace / "agent.json", "{not json")
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default", env)
+        self.assertTrue(any("cannot read" in p for p in problems), problems)
+
+    def test_null_agent_json_non_object_agents_and_named_dow(self):
+        _write(self.workspace / "agent.json", "null")
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("must contain a JSON object" in p for p in problems), problems)
+        self.set_heartbeat({"enabled": True, "every": "1h"})
+        for agents in ([], None, "bad"):
+            _write(self.root / "config.json", json.dumps({"agents": agents}))
+            problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+            self.assertEqual(problems, [])
+        self.assertEqual(self.mod._parse_every("0 9 * * mon-fri"), (None, None))
+        self.assertIsNotNone(self.mod._parse_every("0 9 * * mon,wed")[1])
+        self.assertIsNotNone(self.mod._parse_every("0 9 * * mon,")[1])
+
+    def test_cli_exit_codes_and_read_only(self):
+        before = sorted(p.name for p in self.workspace.iterdir())
+        ok = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("Heartbeat is enabled", ok.stdout)
+        self.set_heartbeat({"enabled": True, "target": "mail"})
+        warn = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(warn.returncode, 0, warn.stdout + warn.stderr)
+        self.assertIn("Warnings:", warn.stdout)
+        self.set_heartbeat({"enabled": False})
+        bad = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn("Heartbeat will NOT run", bad.stdout)
+        self.assertIn("enabled", bad.stdout)
+        self.assertEqual(before, sorted(p.name for p in self.workspace.iterdir()))
+
+    def test_malformed_or_overflowing_numeric_values_report_problems(self):
+        import os
+
+        huge = "9" * 5000
+        for bad_timeout in ("_1.0", "1_.0", "1__0.0", "_.0", "+_1.0", f"{huge}.0"):
+            self.set_heartbeat({"enabled": True, "timeoutSeconds": bad_timeout})
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(res.returncode, 1, bad_timeout)
+            self.assertEqual(res.stderr, "", bad_timeout)
+            self.assertIn("timeoutSeconds", res.stdout)
+
+        for bad_every in ("999999999999s", "99999999999999s", f"{huge}s"):
+            self.set_heartbeat({"enabled": True, "every": bad_every})
+            for extra_env in ({}, {"PYTHONINTMAXSTRDIGITS": "0"}):
+                res = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env={**os.environ, **extra_env},
+                )
+                self.assertEqual(res.returncode, 1, (bad_every, extra_env))
+                self.assertEqual(res.stderr, "", (bad_every, extra_env))
+                self.assertIn("heartbeat.every", res.stdout)
+
+        self.set_heartbeat(
+            {"enabled": True, "activeHours": {"start": "999999999999:00", "end": "22:00"}}
+        )
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("activeHours.start" in p for p in problems), problems)
+
+    def test_utf8_bom_fallback_encodings_and_deep_json(self):
+        hb_path = self.workspace / "HEARTBEAT.md"
+        agent_path = self.workspace / "agent.json"
+        legacy_path = self.root / "config.json"
+
+        # Empty BOM-only HEARTBEAT.md fails as empty rather than falsely passing.
+        hb_path.write_bytes(b"\xef\xbb\xbf   \n")
+        problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("empty" in p for p in problems), problems)
+
+        # Valid BOM-prefixed HEARTBEAT.md, agent.json, and config.json all succeed.
+        hb_path.write_bytes(b"\xef\xbb\xbf- check inbox\n")
+        agent_path.write_bytes(
+            b"\xef\xbb\xbf" + json.dumps({"heartbeat": {"enabled": True}}).encode("utf-8")
+        )
+        legacy_path.write_bytes(
+            b"\xef\xbb\xbf"
+            + json.dumps(
+                {"agents": {"defaults": {"heartbeat": {"enabled": True}}}}
+            ).encode("utf-8")
+        )
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertTrue(info.get("legacy_heartbeat"))
+
+        # QwenPaw encoding fallback accepts GBK and CP1252/Latin-1 HEARTBEAT.md files.
+        for payload in ("- 检查邮件\n".encode("gbk"), b"\x93check inbox\x94\n"):
+            hb_path.write_bytes(payload)
+            problems, _info = self.mod.check_heartbeat(str(self.root), "default")
+            self.assertEqual(problems, [], payload)
+
+        # Deeply nested BOM-prefixed optional config.json exits 0 without RecursionError.
+        deep_array = b"\xef\xbb\xbf" + (b"[" * 1500) + (b"]" * 1500)
+        legacy_path.write_bytes(deep_array)
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stderr, "")
+
+        # Invalid UTF-8 or deeply nested agent.json exits 1 without a traceback.
+        for bad_agent in (b"\xff\xfe\xfa\xfb", deep_array):
+            agent_path.write_bytes(bad_agent)
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(res.stderr, "")
+            self.assertIn("Heartbeat will NOT run:", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

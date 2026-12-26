@@ -293,3 +293,170 @@ class TestLoadConfig:
         ), patch.dict(os.environ, {}, clear=True):
             cfg = load_config()
         assert cfg.workspace == str(valid_ws)
+
+    @pytest.mark.parametrize(
+        "bad_ws",
+        [
+            "/ws\n* * * * * evil",
+            "/ws\n",
+            "\n/ws",
+            "/ws\rname",
+            "/ws\r",
+            "/ws\tdir",
+            "\t/ws",
+            "\t",
+            "/ws\x7fdel",
+            Path("/ws\n"),
+        ],
+    )
+    @patch("builtins.print")
+    def test_workspace_control_chars_rejected(self, mock_print, bad_ws):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": bad_ws},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == ""
+        assert mock_print.called
+
+    @pytest.mark.parametrize("bad_env", ["/bad\n", "\n/bad", "\t", "/bad\t", "\r/bad"])
+    @patch("builtins.print")
+    def test_env_edge_control_chars_do_not_fallback_to_yaml(self, mock_print, bad_env):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/valid/yaml/ws"},
+        ), patch.dict(os.environ, {"WS_CKPT_WORKSPACE": bad_env}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == ""
+        assert mock_print.called
+
+    def test_yaml_leading_trailing_spaces_still_trimmed(self):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "  /valid/ws  "},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == "/valid/ws"
+
+    def test_trailing_newline_workspace_does_not_sync_cron(self):
+        import hermes
+        from types import SimpleNamespace
+
+        ctx = SimpleNamespace(
+            register_tool=lambda *a, **kw: None,
+            register_hook=lambda *a, **kw: None,
+            register_command=lambda *a, **kw: None,
+        )
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/valid/ws\n", "cronSchedules": ["0 * * * *"]},
+        ), patch.dict(os.environ, {}, clear=True), patch(
+            "hermes.cron._read_crontab"
+        ) as mock_read, patch(
+            "hermes.cron._write_crontab"
+        ) as mock_write:
+            hermes.register(ctx)
+        mock_read.assert_not_called()
+        mock_write.assert_not_called()
+
+    @patch("builtins.print")
+    def test_cron_schedules_trim_whitespace_and_ignore_blank(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={
+                "workspace": "/ws",
+                "cronSchedules": ["  0 * * * *  ", "   ", "\t"],
+            },
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == ["0 * * * *"]
+        assert not mock_print.called
+
+    @patch("builtins.print")
+    def test_cron_schedules_reject_newline_padded_and_dedupe_entries(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={
+                "workspace": "/ws",
+                "cronSchedules": [
+                    "0 * * * *\n",
+                    "\r30 2 * * *",
+                    "0 * * * *",
+                    "  0 * * * *  ",
+                    "15 4 * * *",
+                ],
+            },
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == ["0 * * * *", "15 4 * * *"]
+        assert any("Ignoring invalid cron expression" in str(c) for c in mock_print.call_args_list)
+
+    @patch("builtins.print")
+    def test_all_rejected_cron_schedules_warns_about_existing_jobs(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/ws", "cronSchedules": ["* * * * *\n"]},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == []
+        printed = "\n".join(str(c) for c in mock_print.call_args_list)
+        assert "Ignoring invalid cron expression" in printed
+        assert "previously installed cron jobs may still be active" in printed
+        assert "cronSchedules set []" in printed
+
+    @patch("builtins.print")
+    def test_non_list_cron_schedules_emits_diagnostic(self, mock_print):
+        for raw_val, expected_type in (
+            ("0 * * * *", "str"),
+            (42, "int"),
+            (True, "bool"),
+            ({"0 * * * *": True}, "dict"),
+        ):
+            mock_print.reset_mock()
+            with patch(
+                "hermes.config._read_yaml_config",
+                return_value={"workspace": "/ws", "cronSchedules": raw_val},
+            ), patch.dict(os.environ, {}, clear=True):
+                cfg = load_config()
+            assert cfg.cron_schedules == []
+            assert any(
+                f"non-list cronSchedules configuration: {expected_type}" in str(c)
+                for c in mock_print.call_args_list
+            )
+            assert any(
+                "previously installed cron jobs may still be active" in str(c)
+                for c in mock_print.call_args_list
+            )
+
+    @patch("builtins.print")
+    def test_cron_schedules_warns_on_non_string_items_and_preserves_first_seen_order(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={
+                "workspace": "/ws",
+                "cronSchedules": [
+                    "\t30 2 * * *\t",
+                    None,
+                    123,
+                    {"expr": "0 * * * *"},
+                    "0 * * * *",
+                    "  30 2 * * *  ",
+                    "0 * * * *\n",
+                    "45 6 * * 1-5",
+                    "45 6 * * 1-5",
+                ],
+            },
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == ["30 2 * * *", "0 * * * *", "45 6 * * 1-5"]
+        assert any("Ignoring invalid cron expression" in str(c) for c in mock_print.call_args_list)
+
+    @patch("builtins.print")
+    def test_cron_schedules_none_omitted_without_diagnostic(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/ws", "cronSchedules": None},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == []
+        assert not mock_print.called

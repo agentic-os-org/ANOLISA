@@ -164,6 +164,48 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
         expected = '[guide](url)\n\n## Run `**/*.log`'
         self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_heading_preserves_escaped_brackets_and_odd_backslash_labels(self) -> None:
+        cases = [
+            (
+                r'## **Read** [foo\ ](https://example.com/guide) and \[bar ](https://example.com/lit)',
+                r'## Read [foo\ ](https://example.com/guide) and \[bar ](https://example.com/lit)',
+            ),
+            (
+                r'## **Read** [foo\\ ](https://example.com/guide) and \\[bar ](https://example.com/lit)',
+                r'## Read [foo\\](https://example.com/guide) and \\[bar](https://example.com/lit)',
+            ),
+            (
+                r'### **Check** \\[foo\ ](https://example.com/odd) and \[bar\\ ](https://example.com/esc)',
+                r'### Check \\[foo\ ](https://example.com/odd) and \[bar\\ ](https://example.com/esc)',
+            ),
+            (
+                r'## **Match** \[bar ](https://example.com/x) `**/*.log` [ok ](https://example.com/ok)',
+                r'## Match \[bar ](https://example.com/x) `**/*.log` [ok](https://example.com/ok)',
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_heading_boundaries_stop_unmatched_backticks_while_prose_spans_wrap(self) -> None:
+        cases = [
+            (
+                "## **Use** `unmatched\nSee [guide ](https://example.com/after-heading) and `ok`",
+                "## Use `unmatched\nSee [guide](https://example.com/after-heading) and `ok`",
+            ),
+            (
+                "Intro `unmatched\n## **Next** [guide ](https://example.com/in-heading) and `ok`",
+                "Intro `unmatched\n## Next [guide](https://example.com/in-heading) and `ok`",
+            ),
+            (
+                "## **Guide**\nRun `cmd\n[keep ](https://example.com/code)` and [clean ](https://example.com/prose)",
+                "## Guide\nRun `cmd\n[keep ](https://example.com/code)` and [clean](https://example.com/prose)",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

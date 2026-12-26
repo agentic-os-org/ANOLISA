@@ -279,6 +279,23 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(aw_result.select_result(steps[1:], payload, lambda _: b"invalid"), "original")
         self.assertEqual(aw_result.select_result(steps, payload, lambda _: b'{"aw_replacement":"safe"}'), "safe")
 
+    def test_final_delivery_does_not_extend_withholding_to_an_optional_tool(self) -> None:
+        from aw_hermes_launch import aw_result
+
+        hooks = [
+            {"event": "tool.after", "on_error": "report", "assurance": "best_effort", "step_tools": ["read"]},
+            {"event": "tool.after", "on_error": "withhold_result", "replace_result": True,
+             "step_tools": ["write"], "delivery_tools": ["read", "write"]},
+        ]
+        payload = {"tool_name": "read", "extra": {"result": "original"}}
+        self.assertFalse(aw_result.protects_result(hooks, "read"))
+        self.assertTrue(aw_result.protects_result(hooks, "write"))
+
+        def reply(hook: dict) -> bytes:
+            return b'{}' if hook is hooks[0] else b'{"aw_replacement":"safe"}'
+
+        self.assertEqual(aw_result.select_result(hooks, payload, reply), "safe")
+
     def test_shadow_result_opens_ordered_callbacks_without_replacement_authority(self):
         from aw_hermes_launch import aw_result
 

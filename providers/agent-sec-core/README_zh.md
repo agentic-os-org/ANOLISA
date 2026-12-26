@@ -9,6 +9,7 @@
 
 | 操作 | Hook 阶段 | 用途 | 文档 |
 | --- | --- | --- | --- |
+| `check_session_dir` | `tool.before` | 在本地检查显式路径是否超出会话根目录 | [会话目录检查](../../docs/developer-guide/zh/aw/providers/sec-core.md#在工具调用前检查会话目录) |
 | `scan_code` | `tool.before` | 执行前扫描代码或 Shell 参数 | [配置指南](../../docs/developer-guide/zh/aw/providers/sec-core.md#配置-provider) |
 | `scan_prompt`、`scan_user_input` | `input.submit` | 模型调用前阻断提示词注入与敏感用户输入 | [提交检查配置](../../docs/developer-guide/zh/aw/providers/sec-core.md#用户提交检查) |
 | `scan_tool_input`、`scan_tool_output`、`check_final_tool_output` | `tool.before`、`tool.after` | 阻断敏感工具参数，并对工具输出中的 PII 脱敏或替换 | [工具 PII 示例](examples/aw.tool-pii.yaml) |

@@ -1,33 +1,96 @@
 //! Deployment compilation rejects unsupported wiring before any runtime startup.
 
-use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "deployment_descriptor/required_availability.rs"]
+mod required_availability;
+#[path = "deployment_descriptor/write_config.rs"]
+mod write_config;
 
-fn configuration(root: &std::path::Path, adapter: &str) -> Value {
+use cli::{aw, private_dir, write_private};
+use serde_json::{json, Value};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+fn descriptor_command(path: &Path, target: &str, profile: &str) -> Command {
+    let mut command = aw();
+    command
+        .args(["config", "descriptor", "--config"])
+        .arg(path)
+        .args(["--agent", target, "--profile", profile]);
+    command
+}
+
+fn base_configuration(root: &Path) -> Value {
     let mut document = aw_config::Validator::new()
         .unwrap()
         .parse(include_bytes!("../../aw-config/examples/aw.minimal.yaml"))
         .unwrap()
         .as_value()
         .clone();
-    document["spec"]["agents"] = json!({"business":{"adapter":adapter,"argv":["/absent/agent"]}});
     document["spec"]["daemon"]["state_dir"] = json!(root.join("state"));
-    document["spec"]["daemon"]["endpoint"] = json!("auto");
-    document["spec"]["providers"] = json!({});
     document["spec"]["events"] = json!({});
     document
 }
 
-fn invoke(root: &std::path::Path, document: &Value, profile: &str) -> std::process::Output {
+fn configuration(root: &Path, adapter: &str) -> Value {
+    let mut document = base_configuration(root);
+    document["spec"]["agents"] = json!({"business":{"adapter":adapter,"argv":["/absent/agent"]}});
+    document["spec"]["daemon"]["endpoint"] = json!("auto");
+    document["spec"]["providers"] = json!({});
+    document
+}
+
+fn invoke(root: &Path, document: &Value, profile: &str) -> std::process::Output {
     let config = root.join("aw.json");
-    fs::write(&config, serde_json::to_vec(document).unwrap()).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_aw"))
-        .args(["config", "descriptor", "--config"])
-        .arg(config)
-        .args(["--agent", "business", "--profile", profile])
+    write_private(&config, serde_json::to_vec(document).unwrap());
+    descriptor_command(&config, "business", profile)
         .output()
         .unwrap()
+}
+
+#[test]
+fn approval_profiles_reject_boolean_replacement_before_skipping_tool_after() {
+    use aw_core::{admission, resolver::resolve_shadow_preflight};
+
+    let directory = tempfile::tempdir().unwrap();
+    let validator = aw_config::Validator::new().unwrap();
+    for name in ["openclaw-exec-approvals", "agentscope-factory-approvals"] {
+        let caps = aw_adapter::deployment::profile(name, false)
+            .unwrap()
+            .capabilities;
+        assert!(!caps.events.contains_key("tool.after"));
+        let mut doc = configuration(directory.path(), &caps.adapter);
+        doc["spec"]["providers"]["hook"] = json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/absent/hook"]},
+            "timeout_ms":1000,"max_output_bytes":4096
+        });
+        doc["spec"]["events"]["tool.after"] = json!({
+            "enabled":true, "required":false, "steps":[{
+                "id":"replace","provider":"hook","effects":["replace_result"],
+                "assurance":"best_effort","on_error":"report"
+            }]
+        });
+        let invalid = "policy admission rejected: boolean Hooks cannot replace input or results";
+        for (effect, expected) in [("replace_result", Err(invalid)), ("observe", Ok(0))] {
+            doc["spec"]["events"]["tool.after"]["steps"][0]["effects"] = json!([effect]);
+            let config = validator.parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            let expected = expected.map_err(str::to_owned);
+            let active = admission::preflight(&config, "business", &caps);
+            let shadow = resolve_shadow_preflight(&config, "business", &caps);
+            assert_eq!(
+                active.map(|steps| steps.len()).map_err(|e| e.to_string()),
+                expected,
+                "{name}"
+            );
+            assert_eq!(
+                shadow
+                    .map(|(_, steps)| steps.len())
+                    .map_err(|e| e.to_string()),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -46,7 +109,7 @@ fn one_policy_builds_six_offline_descriptors() {
         ("codex", "codex", Some("codex-gateway-hooks")),
         ("hermes", "hermes", Some("hermes-installed-native-hooks")),
     ];
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_dir();
     let mut document = configuration(directory.path(), "qwenpaw");
     document["spec"]["agents"] = json!({});
     for (target, adapter, _) in targets {
@@ -64,11 +127,9 @@ fn one_policy_builds_six_offline_descriptors() {
     }
     let path = directory.path().join("aw.yaml");
     let bytes = serde_yaml_ng::to_string(&document).unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(&path, &bytes).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&path, bytes.as_bytes());
     let run = |command, args: &[&str]| -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+        let output = aw()
             .args(["config", command, "--config"])
             .arg(&path)
             .args(args)
@@ -107,14 +168,13 @@ fn one_policy_builds_six_offline_descriptors() {
 
 #[test]
 fn descriptor_cli_uses_adapter_profile_choices() {
-    let help = Command::new(env!("CARGO_BIN_EXE_aw"))
+    let help = aw()
         .args(["config", "descriptor", "--help"])
         .output()
         .unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     for name in aw_adapter::deployment::profile_names() {
         assert!(help.contains(name), "profile missing from CLI help: {name}");
         let profile = aw_adapter::deployment::profile(name, false).unwrap();
@@ -126,7 +186,7 @@ fn descriptor_cli_uses_adapter_profile_choices() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let rejected = Command::new(env!("CARGO_BIN_EXE_aw"))
+    let rejected = aw()
         .args([
             "config",
             "descriptor",
@@ -146,8 +206,7 @@ fn descriptor_cli_uses_adapter_profile_choices() {
 
 #[test]
 fn descriptor_binds_exact_configuration_and_selects_native_waiting() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     for (adapter, profile, availability) in [
         ("qoder-sdk", "qoder-public-hooks", "native_fallback"),
         ("qwenpaw", "qwenpaw-installed-native-hooks", "required"),
@@ -199,8 +258,7 @@ fn descriptor_binds_exact_configuration_and_selects_native_waiting() {
 
 #[test]
 fn descriptor_availability_uses_target_requirements_and_profile_minimum() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     for (adapter, profile, always_required) in [
         ("qoder-sdk", "qoder-public-hooks", false),
         ("qwenpaw", "qwenpaw-installed-native-hooks", true),
@@ -237,8 +295,7 @@ fn descriptor_availability_uses_target_requirements_and_profile_minimum() {
 
 #[test]
 fn hermes_frozen_gateway_admits_strict_tools_offline() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let mut document = configuration(directory.path(), "hermes");
     document["spec"]["providers"]["policy"] = json!({
         "protocol":"aw-provider/v1alpha2","config":{},
@@ -275,8 +332,7 @@ fn hermes_frozen_gateway_admits_strict_tools_offline() {
 
 #[test]
 fn qoder_public_descriptor_admits_replacement_with_report_in_both_availability_modes() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let mut document = configuration(directory.path(), "qoder-sdk");
     document["spec"]["providers"]["policy"] = json!({
         "protocol":"aw-provider/v1alpha2","config":{},
@@ -310,8 +366,7 @@ fn qoder_public_descriptor_admits_replacement_with_report_in_both_availability_m
 
 #[test]
 fn descriptor_rejects_profile_mismatch_and_unsupported_empty_hooks() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let mut document = configuration(directory.path(), "qwenpaw");
     let output = invoke(directory.path(), &document, "qoder-public-hooks");
     assert!(!output.status.success());
@@ -331,16 +386,12 @@ fn descriptor_rejects_profile_mismatch_and_unsupported_empty_hooks() {
 #[test]
 fn descriptor_retains_configuration_file_trust_checks() {
     use std::os::unix::fs::symlink;
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let root = directory.path();
     let document = configuration(root, "qoder-sdk");
     let path = root.join("aw.json");
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "descriptor", "--config"])
-            .arg(&path)
-            .args(["--agent", "business", "--profile", "qoder-public-hooks"])
+        descriptor_command(&path, "business", "qoder-public-hooks")
             .output()
             .unwrap()
     };
@@ -373,21 +424,18 @@ fn descriptor_retains_configuration_file_trust_checks() {
 
 #[test]
 fn show_selects_only_one_matching_target_without_disclosing_configuration() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let path = directory.path().join("aw.json");
     let mut document = configuration(directory.path(), "qoder-sdk");
     let show = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_aw"))
-            .args(["config", "show", "--config"])
+        aw().args(["config", "show", "--config"])
             .arg(&path)
             .args(args)
             .output()
             .unwrap()
     };
     document["spec"]["agents"]["second"] = document["spec"]["agents"]["business"].clone();
-    fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&path, serde_json::to_vec(&document).unwrap());
     for args in [
         vec!["--sdk-target", "qoder-sdk"],
         vec!["--sdk-target", "qwenpaw/business"],
@@ -445,8 +493,7 @@ fn show_selects_only_one_matching_target_without_disclosing_configuration() {
 
 #[test]
 fn sdk_target_and_descriptor_resolve_the_same_semantic_socket() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let state = directory.path().join("state");
     let mut document = configuration(directory.path(), "qoder-sdk");
     for (state_dir, configured_endpoint) in [
@@ -458,7 +505,7 @@ fn sdk_target_and_descriptor_resolve_the_same_semantic_socket() {
         document["spec"]["daemon"]["state_dir"] = state_dir;
         document["spec"]["daemon"]["endpoint"] = configured_endpoint;
         let descriptor = invoke(directory.path(), &document, "qoder-public-hooks");
-        let show = Command::new(env!("CARGO_BIN_EXE_aw"))
+        let show = aw()
             .args(["config", "show", "--config"])
             .arg(directory.path().join("aw.json"))
             .args(["--sdk-target", "qoder-sdk/business"])
@@ -491,8 +538,7 @@ fn sdk_target_and_descriptor_resolve_the_same_semantic_socket() {
 
 #[test]
 fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let mut document = configuration(directory.path(), "qoder-sdk");
     document["spec"]["agents"] = json!({
         "qoder": {"adapter": "qoder-sdk", "argv": ["/absent/agent"]},
@@ -506,8 +552,7 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
         });
     }
     let config = directory.path().join("aw.yaml");
-    fs::write(&config, serde_yaml_ng::to_string(&document).unwrap()).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    write_private(&config, serde_yaml_ng::to_string(&document).unwrap());
     for (target, profile, adapter, selected) in [
         ("qoder", "qoder-public-hooks", "qoder-sdk", true),
         ("claude", "claude-resident-hooks", "claude-sdk", false),
@@ -519,7 +564,7 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
         ),
     ] {
         let run = |command: &str, args: &[&str]| -> Value {
-            let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            let output = aw()
                 .args(["config", command, "--config"])
                 .arg(&config)
                 .args(args)
@@ -554,8 +599,7 @@ fn shared_configuration_scopes_descriptor_and_sdk_hints_to_the_selected_target()
 
 #[test]
 fn session_start_hint_is_scoped_to_profiles_with_a_startup_boundary() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = private_dir();
     let base_fields = [
         "availability",
         "configuration_sha256",
@@ -617,7 +661,7 @@ fn session_start_hint_is_scoped_to_profiles_with_a_startup_boundary() {
         )
         .unwrap();
 
-        let show = Command::new(env!("CARGO_BIN_EXE_aw"))
+        let show = aw()
             .args(["config", "show", "--config"])
             .arg(directory.path().join("aw.json"))
             .args(["--sdk-target", adapter])

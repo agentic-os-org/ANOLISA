@@ -28,7 +28,7 @@
 - **setup-mcp** — 在 Copilot Shell 中配置 MCP 服务器
 
 ### 系统管理
-- **alinux-admin** — ALinux 4 系统管理（systemd、SSH、firewalld、NetworkManager）
+- **alinux-admin** — 管理 ALinux 4、Debian 和 Ubuntu 系统（systemd、SSH、dnf、yum、APT、NetworkManager、Netplan、systemd-networkd、firewalld、UFW 和 nftables）
 - **backup-restore** — 系统备份与恢复
 - **ktuner** — 内核参数自动调优（分析、应用、回滚）
 - **storage-resize** — 阿里云磁盘扩容（XFS/EXT4/Btrfs）
@@ -45,7 +45,7 @@
 - **aliyun-ecs** — 通过阿里云 CLI 管理 ECS 实例生命周期
 
 ### 安全
-- **alinux-cve-query** — 查询 Alibaba Cloud Linux CVE 漏洞信息
+- **alinux-cve-query** — 查询 CVE 对 Alibaba Cloud Linux、Debian 和 Ubuntu 的影响及修复情况
 
 ### 其他
 - **anolisa-guide** — ANOLISA 各组件使用、配置与计费指南

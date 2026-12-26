@@ -19,7 +19,11 @@ async def exercise():
             "adapter": "sdk",
             "version": "aw-hook-source/v1",
             "entrypoint": "application",
-            "events": {"session.start": ["observe"], "session.end": ["observe"]},
+            "events": {
+                "session.start": ["observe"],
+                "tool.before": ["observe", "block"],
+                "session.end": ["observe"],
+            },
         },
         install=lambda routes: True,
     )
@@ -31,6 +35,28 @@ async def exercise():
             await task.emit("session.start", {"session_id": "native"})
             key = task.connection["handle"]["binding"]["instance_id"] + "\0native"
             assert json.loads(Path("registry").read_text())["sessions"][key]["active"]
+            dispatched = []
+            for call, name, payload, label in [
+                ("1", "read", {"path": "notes"}, "notes"),
+                ("2", "read", {"path": "../other/notes"}, "escape-path"),
+                ("3", "bash", {"command": 'wc -c "John\'s notes"'}, "wc-c"),
+                ("4", "bash", {"command": 'grep -c "don\'t" notes'}, "grep-c"),
+                ("5", "bash", {"command": "wc -c /etc/passwd"}, "wc-escape"),
+                ("6", "bash", {"command": 'bash -c "cat /etc/passwd"'}, "bash-c-escape"),
+            ]:
+                decision = await task.emit(
+                    "tool.before",
+                    {
+                        "session_id": "native",
+                        "call_id": call,
+                        "name": name,
+                        "input": payload,
+                    },
+                )
+                assert decision["coverage"] == "checked", decision
+                if decision["decision"] != "block":
+                    dispatched.append(label)
+            assert dispatched == ["notes", "wc-c", "grep-c"], dispatched
             await task.emit(
                 "session.end", {"session_id": "native", "reason": "completed"}
             )

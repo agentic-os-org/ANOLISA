@@ -35,16 +35,23 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import os
 import re
 import shlex
 import sys
+import tempfile
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import yaml
@@ -60,86 +67,160 @@ except ImportError:
 
 
 if __package__:
-    from .mcp_mock_services import _shift_url
+    from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
+    from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
+    from .mcp_names import mock_mcp_name, sandbox_mcp_name
+    from .session_order import (
+        FAILED_STOP_REASONS,
+        INTERRUPTED_STOP_REASONS,
+        _event_sort_key,
+        _event_time,
+        _session_timestamp,
+        active_entries,
+        decode_event,
+        normalize_timestamp,
+    )
 else:  # Also support running session_trace_converter.py directly.
-    from mcp_mock_services import _shift_url
+    from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
+    from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
+    from mcp_names import mock_mcp_name, sandbox_mcp_name
+    from session_order import (
+        FAILED_STOP_REASONS,
+        INTERRUPTED_STOP_REASONS,
+        _event_sort_key,
+        _event_time,
+        _session_timestamp,
+        active_entries,
+        decode_event,
+        normalize_timestamp,
+    )
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def normalize_timestamp(ts: str) -> str:
-    """Normalize timestamp format: convert 'Z' suffix to '+00:00'."""
-    if ts and ts.endswith("Z"):
-        ts = ts[:-1] + "+00:00"
-    return ts
+class _PendingCalls:
+    """Match replies across successive uses of one OpenClaw call ID."""
+
+    def __init__(self) -> None:
+        self.by_name: dict[str, list[dict[str, Any]]] = {}
+        self.completed = False
+        self.overlapping = False
+
+    def add(self, call: dict[str, Any], source_timestamp: str) -> None:
+        self.overlapping = bool(self.by_name)
+        # Decide reuse at call time, before a pending sibling can finish.
+        if self.completed:
+            call["reused_at"] = _event_time(source_timestamp)
+        self.by_name.setdefault(call["name"], []).append(call)
+
+    def take(
+        self, name: object, reply_timestamp: str, *, require_name: bool
+    ) -> dict[str, Any] | None:
+        if not self.by_name:
+            return None
+        if not self.overlapping and not require_name:
+            # Older replies without a tool name can still match by ID.
+            name = next(iter(self.by_name))
+        elif not isinstance(name, str) or not name:
+            return None
+
+        # Require a match even for the last call in an overlapping group.
+        # A duplicate reply for a completed tool must not consume it.
+        matches = self.by_name.get(name)
+        if not matches or len(matches) != 1:
+            return None
+        # A replay can match both the ID and the tool name. Compare only
+        # recorded times, never the fallback clock used in the output.
+        start = matches[0].get("reused_at")
+        if start is not None:
+            end = _event_time(reply_timestamp)
+            if end is not None and end < start:
+                return None
+        del self.by_name[name]
+        self.completed = True
+        return matches[0]
 
 
-def _session_timestamp(event: dict) -> str:
-    ts = event.get("timestamp")
-    if not ts and isinstance(event.get("message"), dict):
-        ts = event["message"].get("timestamp")
-    return ts if isinstance(ts, str) else ""
+def _message_payload(event: dict) -> dict:
+    """Return a message event's object payload, rejecting non-object values."""
+    message = event.get("message", {})
+    if not isinstance(message, dict):
+        raise ValueError("Expected message payload to be an object")
+    return message
 
 
-_ISO_TIME_AND_TZ_RE = re.compile(
-    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
-)
-_ZERO_FRACTION = Decimal(0)
-_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
+    """Yield events and whether a reply must match by tool name."""
+    # An ID can identify several tools. Count requests and replies separately
+    # so a repeated name or a duplicate result cannot displace a later match.
+    calls: dict[str, dict[str, int | None]] = defaultdict(dict)
+    replies: dict[str, Counter[str]] = defaultdict(Counter)
+    # Looking backwards lets us spot a reply that follows a request in
+    # recorded time even though the request appears later in the file.
+    future: dict[str, tuple[datetime, Decimal]] = {}
+    early: set[int] = set()
+    for index in reversed(range(len(events))):
+        event = events[index]
+        if event.get("type") != "message":
+            continue
+        message = _message_payload(event)
+        if message.get("role") == "toolResult":
+            name = message.get("toolName")
+            key = message.get("toolCallId")
+            replies[key][name if isinstance(name, str) else ""] += 1
+            if key in future:
+                end = _event_time(_session_timestamp(event))
+                if end is not None and future[key] < end:
+                    early.add(index)
+        elif message.get("role") == "assistant":
+            content = message.get("content")
+            if content is None or isinstance(content, str):
+                continue
+            for block in content:
+                if block.get("type") == "toolCall" and (key := block.get("id")):
+                    tools = calls[key]
+                    name = block.get("name", "")
+                    tools[name] = index if name not in tools else None
+                    start = _event_time(_session_timestamp(event))
+                    if start is not None and (key not in future or start < future[key]):
+                        future[key] = start
 
-
-def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
-    """Return a full-precision UTC ordering key for an ISO timestamp.
-
-    Offset-free timestamps are interpreted as UTC, independent of the host.
-    Retains arbitrary fractional-second digits beyond datetime's microsecond
-    truncation so sub-microsecond instants never collapse into ties.
-    """
-    if not ts:
-        return None
-    normalized = normalize_timestamp(ts)
-    try:
-        instant = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-
-    frac = _ZERO_FRACTION
-    match = _ISO_TIME_AND_TZ_RE.match(normalized)
-    if match is not None:
-        time_part = match.group(1)
-        sep_idx = time_part.find(".")
-        if sep_idx == -1:
-            sep_idx = time_part.find(",")
-        if sep_idx != -1:
-            frac = Decimal("0." + time_part[sep_idx + 1 :])
-    elif instant.microsecond:
-        frac = Decimal(instant.microsecond) / Decimal(1_000_000)
-
-    try:
-        if instant.tzinfo is not None:
-            offset = instant.utcoffset() or timedelta(0)
-            whole_offset = timedelta(days=offset.days, seconds=offset.seconds)
-            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc) - whole_offset
-            if offset.microseconds:
-                frac -= Decimal(offset.microseconds) / Decimal(1_000_000)
-                if frac < 0:
-                    utc_whole -= timedelta(seconds=1)
-                    frac += Decimal(1)
-        else:
-            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc)
-    except OverflowError:
-        return None
-    return utc_whole, frac
-
-
-def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
-    """Order timed events by full-precision UTC instant, untimed events last."""
-    instant = _event_time(event["timestamp"])
-    if instant is None:
-        return (1, _MIN_UTC, _ZERO_FRACTION)
-    return (0, instant[0], instant[1])
+    deferred: dict[int, list[tuple[dict, bool]]] = defaultdict(list)
+    for index, event in enumerate(events):
+        message = event.get("message")
+        require_name = False
+        if (
+            event.get("type") == "message"
+            and isinstance(message, dict)
+            and message.get("role") == "toolResult"
+        ):
+            key = message.get("toolCallId")
+            tools = calls.get(key, {})
+            counts = replies[key]
+            name = message.get("toolName")
+            call = None
+            if len(tools) == 1 and len(counts) == 1 and counts.total() == 1:
+                # Keep ID-only matching for a single request.
+                call = next(iter(tools.values()))
+            elif len(tools) > 1 and isinstance(name, str) and name and name in tools:
+                # Even if we cannot move this row, it must not answer
+                # a different tool that happens to be pending now.
+                require_name = True
+                if counts[name] == 1:
+                    call = tools[name]
+            if index in early and call is None:
+                # ID-only fallback could credit the pending sibling.
+                require_name = True
+            if call is not None and call > index:
+                start = _event_time(_session_timestamp(events[call]))
+                end = _event_time(_session_timestamp(event))
+                if start is not None and end is not None and start < end:
+                    deferred[call].append((event, require_name))
+                    continue
+        yield event, require_name
+        yield from deferred.pop(index, ())
 
 
 def _elapsed_seconds(
@@ -169,8 +250,11 @@ def strip_timestamp_prefix(text: str) -> str:
 
 
 def load_task_yaml(path: str) -> dict:
-    with open(path) as f:
-        return yaml.safe_load(f)
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Task YAML must be a mapping: {path}")
+    return data
 
 
 def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
@@ -182,13 +266,31 @@ def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
     return _shift_url(audit_url, port_offset)
 
 
+class RequiredAuditError(RuntimeError):
+    """A mock service could not provide evidence for a required action."""
+
+
+def _required_audit_services(task: dict) -> set[str]:
+    # ExpectedAction.required defaults to True in claw-eval. A service can
+    # supply evidence for both optional and required actions.
+    return {
+        action["service"]
+        for action in task.get("expected_actions") or []
+        if isinstance(action, dict)
+        and isinstance(action.get("service"), str)
+        and action.get("required", True)
+    }
+
+
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     """Fetch audit data from all mock services declared in task.yaml.
 
     When running in batch mode, mock services are started with port offsets
     (e.g. port 9100 → 9100 + offset).  Pass the same *port_offset* here so
-    the converter hits the correct audit endpoint.
+    the converter hits the correct audit endpoint. Raise RequiredAuditError
+    when a live request fails for a service with a required action.
     """
+    required = _required_audit_services(task)
     audit_data = {}
     services = task.get("services") or []
 
@@ -200,11 +302,29 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
         if not svc_name or not audit_url:
             continue
         try:
-            resp = httpx.get(audit_url, timeout=10)
+            # Direct script execution skips the runner's proxy setup.
+            # Fetch evidence from the same local worker named in the trace.
+            local = urlsplit(audit_url).hostname in _LOOPBACK_HOSTS
+            resp = httpx.get(audit_url, timeout=10, trust_env=not local)
             resp.raise_for_status()
-            audit_data[svc_name] = resp.json()
+            snapshot = resp.json()
         except Exception as e:
-            print(f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}", file=sys.stderr)
+            if svc_name in required:
+                reason = (
+                    f"HTTP {e.response.status_code}"
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else type(e).__name__
+                )
+                raise RequiredAuditError(f"audit {svc_name} failed ({reason})") from e
+            print(
+                f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}",
+                file=sys.stderr,
+            )
+            continue
+
+        if svc_name in required and not isinstance(snapshot, dict):
+            raise RequiredAuditError(f"audit {svc_name} expected a JSON object")
+        audit_data[svc_name] = snapshot
 
     return audit_data
 
@@ -239,7 +359,39 @@ def parse_openclaw_arguments(args_value: Any) -> dict:
     return {}
 
 
-def derive_response_status(response_body: Any, is_error: bool) -> int:
+def _native_mcp_status(details: Any, call_name: str, task_id: str) -> int | None:
+    """Check task identity before dropping the server prefix from a dispatch."""
+    if not isinstance(details, dict):
+        return None
+    server = details.get("mcpServer")
+    tool = details.get("mcpTool")
+    if (
+        not isinstance(server, str)
+        or not server.startswith(("ce-mock-", "ce-sb-"))
+        or not isinstance(tool, str)
+        or not tool
+        or call_name != f"{server}__{tool}"
+    ):
+        return None
+    mock = server.startswith("ce-mock-")
+    if task_id:
+        expected = mock_mcp_name(task_id) if mock else sandbox_mcp_name(task_id)
+        # Older archives can contain the full key before the 30-character cap.
+        legacy = f"ce-mock-{task_id}" if mock else f"ce-sb-{task_id}"
+        if server not in (expected, legacy):
+            raise ValueError("MCP server does not match the task ID. Check the session and task YAML.")
+
+    # OpenClaw records mock errors in details even when isError is false.
+    if not mock or details.get("status") != "error":
+        return None
+    data = details.get("structuredContent")
+    status = data.get("clawEvalStatus") if isinstance(data, dict) else None
+    return status if isinstance(status, int) and 400 <= status < 600 else 500
+
+
+def derive_response_status(
+    response_body: Any, is_error: bool, *, call_name: str = ""
+) -> int:
     """Derive the HTTP response status for a tool_dispatch event.
 
     Openclaw's is_error flag does not reflect HTTP status codes: an MCP tool
@@ -248,12 +400,13 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
     missing fields). To avoid recording such failures as 200, inspect the
     response body for a FastAPI validation-error structure and report 422.
 
-    Falls back to the original is_error-based logic (500 if is_error else 200)
-    when the body cannot be parsed or does not look like a validation error.
+    The native sandbox bridge also returns operation errors as JSON text
+    in successful MCP replies. Other tools may use "error" as ordinary data.
     """
     try:
         parsed = response_body
-        if isinstance(parsed, str):
+        # Only a top-level object can contain FastAPI's validation detail.
+        if isinstance(parsed, str) and parsed.lstrip().startswith("{"):
             parsed = json.loads(parsed)
         if isinstance(parsed, dict):
             detail = parsed.get("detail")
@@ -265,12 +418,191 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
                 for item in detail
             ):
                 return 422
+            if (
+                isinstance(call_name, str)
+                and call_name.startswith("ce-sb-")
+                and "__" in call_name
+            ):
+                error = parsed.get("error")
+                if isinstance(error, str) and error.strip():
+                    return 500
+                # /exec returns -1 for timeout and -N for a signal. Positive
+                # codes are completed commands, e.g. grep finding no match.
+                if call_name.endswith("__Bash"):
+                    code = parsed.get("exit_code")
+                    if type(code) is int and code < 0:
+                        return 500
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return 500 if is_error else 200
 
 
-def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[str, str]] | None:
+def _link_process_polls(calls_by_message: dict[int, list[tuple[str, dict]]]) -> None:
+    """Join background launches to their first terminal poll in call order."""
+    pending: dict[str, dict] = {}
+    for calls in calls_by_message.values():
+        for _, call in calls:
+            details = call.get("process_details")
+            if not details:
+                continue
+            session = details.get("sessionId")
+            if not isinstance(session, str) or not session.strip():
+                continue
+            state = details.get("status")
+            if call["name"] == "exec":
+                if state == "running":
+                    pending[session] = call
+                continue
+
+            request = call["input"]
+            if (
+                not isinstance(request, dict)
+                or request.get("action") != "poll"
+                or request.get("sessionId") != session
+            ):
+                continue
+            launch = pending.get(session)
+            if launch is None:
+                continue
+            if state == "running":
+                # OpenClaw polls return unread output. A diagnostic may
+                # already have been consumed before the final poll.
+                if _mcporter_error(call["result"]):
+                    launch["poll_error"] = True
+            elif state in ("completed", "failed"):
+                launch["terminal_poll"] = call
+                del pending[session]
+
+
+def _mcporter_error(body: str) -> bool:
+    # Diagnostics occupy their own lines. splitlines() also splits Unicode
+    # separators inside valid JSON strings.
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return any(line.lstrip().startswith("Error:") for line in lines)
+
+
+# MCPorter call switches consume no value. Other long options take a value
+# but only tool arguments belong in the virtual request.
+_MCPORTER_SWITCHES = {
+    "--allow-http",
+    "--insecure",
+    "--yes",
+    "--tail-log",
+    "--no-oauth",
+    "--raw",
+    "--raw-strings",
+    "--no-coerce",
+}
+_MCPORTER_CALL_OPTIONS = {
+    "--http-url",
+    "--sse",
+    "--stdio",
+    "--stdio-arg",
+    "--env",
+    "--header",
+    "--cwd",
+    "--name",
+    "--description",
+    "--persist",
+    "--output",
+    "--timeout",
+    "--server",
+    "--mcp",
+    "--tool",
+    "--save-images",
+}
+
+
+def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
+    """Reconstruct inline fields without executing the command or reading files."""
+    payload: dict[str, Any] = {}
+    named: dict[str, str] = {}
+    tokens = iter(parameters)
+    for part in tokens:
+        if part == "--":
+            break
+        flag, equals, value = part.partition("=")
+        if flag in ("--args", "--params", "--json"):
+            try:
+                obj = json.loads(value if equals else next(tokens, ""))
+            except (ValueError, RecursionError):
+                return {}
+            if not isinstance(obj, dict):
+                return {}
+            payload.update(obj)
+            continue
+        if flag.startswith("--"):
+            if flag in _MCPORTER_SWITCHES:
+                continue
+            if not equals:
+                value = next(tokens, None)
+                if value is None or value == "--":
+                    break
+            if flag not in _MCPORTER_CALL_OPTIONS:
+                named[flag[2:]] = value
+            continue
+        # The first delimiter owns the rest, including a URL's query string.
+        pair = re.fullmatch(r"([^:=]+)(:=|:|=)(.*)", part, re.DOTALL)
+        if pair:
+            key, delimiter, value = pair.groups()
+            if delimiter == ":" and not value:
+                value = next(tokens, "")
+            named[key] = value
+    # mcporter processes named pairs after JSON flags in either order.
+    return {**payload, **named}
+
+
+def _mcporter_call_args(argv: list[str]) -> list[str]:
+    """Match MCPorter's global option extraction before it selects a command."""
+    options = {"--config", "--root", "--log-level", "--oauth-timeout"}
+    remaining = []
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--":
+            remaining.append(token)
+            remaining.extend(tokens)
+            break
+        flag, inline, value = token.partition("=")
+        if flag not in options:
+            remaining.append(token)
+            continue
+        if not inline:
+            value = next(tokens, "")
+            # Dots and slashes distinguish paths like --team.json from flags.
+            # MCPorter treats registered short flags as options even with =.
+            if (
+                value == "--"
+                or re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]*(?:=.*)?", value)
+                or value.partition("=")[0] in ("-h", "-v", "-V")
+            ):
+                return []
+        if not value.strip():
+            return []
+    if not remaining:
+        return []
+    # MCPorter also routes a dotted selector directly to the call command.
+    if remaining[0] == "call":
+        remaining = remaining[1:]
+    elif not (remaining[0].startswith("claw-eval-") and "." in remaining[0]):
+        return []
+
+    # A bare "help" can be an option value. Explicit help flags are
+    # options in their own right. A separator ends option processing.
+    takes_value = False
+    for arg in remaining:
+        if arg == "--":
+            break
+        if arg in ("--help", "-h") or (arg == "help" and not takes_value):
+            return []
+        takes_value = (
+            arg.startswith("--") and "=" not in arg and arg not in _MCPORTER_SWITCHES
+        )
+    return remaining
+
+
+def _parse_mcporter_call(
+    command: str, task_tools: set[str]
+) -> tuple[str, dict[str, Any], bool] | None:
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
         return None
@@ -284,21 +616,18 @@ def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[
 
     separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
     command_boundaries = {";", "&&", "||", "|", "&", "("}
-    arguments: list[str] = []
     for index, token in enumerate(tokens[:-1]):
-        if (
-            token.rsplit("/", 1)[-1] == "mcporter"
-            and tokens[index + 1] == "call"
-            and (index == 0 or tokens[index - 1] in command_boundaries)
-        ):
-            for argument in tokens[index + 2:]:
-                if argument in separators:
-                    break
-                arguments.append(argument)
+        if token.rsplit("/", 1)[-1] != "mcporter":
+            continue
+        if index and tokens[index - 1] not in command_boundaries:
+            continue
+        end = index + 1
+        while end < len(tokens) and tokens[end] not in separators:
+            end += 1
+        arguments = _mcporter_call_args(tokens[index + 1 : end])
+        if arguments:
             break
-    if arguments[:1] == ["--config"]:
-        arguments = arguments[2:]
-    if not arguments:
+    else:
         return None
 
     first_arg, *parameters = arguments
@@ -313,8 +642,218 @@ def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[
     if tool_name not in task_tools:
         return None
 
-    input_params = dict(part.split(":", 1) for part in parameters if ":" in part)
-    return tool_name, input_params
+    input_params = _mcporter_arguments(parameters)
+    # A compound command reports the shell's exit code, which may belong
+    # to a different process. Redirection alone still runs a single command.
+    # shlex groups adjacent operators such as "&&(" into one token.
+    # Quoted newlines survive in tokens, while shell line breaks do not.
+    parts = tokens[:-1] if tokens[-1] == ";" else tokens
+    standalone = (
+        index == 0
+        and command.strip().count("\n") == sum(part.count("\n") for part in parts)
+        and not any(
+            part and not part.strip(lexer.punctuation_chars)
+            and part not in {">", ">>", "<", ">&", "<&", "&>", "&>>", "<<<", "<>"}
+            for part in parts
+        )
+    )
+    return tool_name, input_params, standalone
+
+
+# A mock service can expose several reads and writes under the same origin.
+# Its write receipt contains the object also appended to the action list.
+# The path is only needed for older logs that omit the response body.
+_ACTION_RECEIPTS = {
+    "created_events": ("created", "event", "/calendar/events/create"),
+    "drafts": ("draft_saved", "draft", "/gmail/drafts/save"),
+    "sent": ("sent", "message", "/gmail/send"),
+    "sent_messages": ("sent", "message", "/gmail/send"),
+    "submitted_reports": ("submitted", "report", "/finance/report/submit"),
+    "exported_reports": ("exported", "report", "/crm/export"),
+    "orders": ("created", "order", "/inventory/orders/create"),
+    "updated_tickets": ("updated", "ticket", "/helpdesk/tickets/update"),
+    "updated_jobs": ("updated", "job", "/scheduler/jobs/update"),
+    "updated_tasks": ("updated", "task", "/todo/tasks/update"),
+    "created_tasks": TODO_CREATE_RECEIPT,
+    "shared": ("shared", "record", "/notes/share"),
+    "published": ("published", "record", "/rss/publish"),
+}
+
+
+def _produced_action(call: dict, key: str, actions: list) -> bool:
+    status, field, path = _ACTION_RECEIPTS[key]
+    if "response_body" not in call:
+        return call.get("endpoint") == path
+    body = call["response_body"]
+    return (
+        isinstance(body, dict)
+        and body.get("status") == status
+        and field in body
+        and body[field] in actions
+    )
+
+
+def _matches_request(args: dict, request: Any, mcporter: bool) -> bool:
+    """Compare supplied fields only. The service may add optional defaults."""
+    if not args or not isinstance(request, dict):
+        return False
+    for key, value in args.items():
+        if key not in request:
+            return False
+        observed = request[key]
+        # Inline pairs arrive as text, JSON payloads can already be typed.
+        # Preserve string IDs (including leading zeros) and the dispatch itself.
+        if mcporter and isinstance(value, str) and not isinstance(observed, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return False
+        if type(value) is not type(observed) or value != observed:
+            return False
+    return True
+
+
+def _dispatch_tool_name(name: str, task_id: str) -> str:
+    """Strip the complete task server key before interpreting the delimiter."""
+    # A readable key may contain '__' or end in '_'. Older sessions also
+    # used the full task ID for long keys. Hashed keys contain no underscores.
+    if task_id:
+        for prefix in (f"ce-mock-{task_id}__", f"ce-sb-{task_id}__"):
+            if name.startswith(prefix):
+                return name[len(prefix) :]
+    return name.split("__", 1)[-1]
+
+
+def _branch_calls(
+    records: list[dict],
+    active: list[dict],
+    tools: set[str],
+    urls: dict,
+    task_id: str,
+) -> dict:
+    """Index the original call entries, including ancestors of shortened results."""
+    active_ids = {event.get("id") for event in active}
+    calls = defaultdict(list)
+    for event in records:
+        message = event.get("message")
+        if event.get("type") != "message" or not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if message.get("role") != "assistant" or not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            name = block.get("name")
+            if not isinstance(name, str):
+                continue
+            args = parse_openclaw_arguments(block.get("arguments", {}))
+            if not isinstance(args, dict):
+                continue
+            mcporter = name == "exec"
+            if mcporter:
+                parsed = _parse_mcporter_call(args.get("command", ""), tools)
+                if not parsed:
+                    continue
+                name, args, _ = parsed
+            else:
+                name = _dispatch_tool_name(name, task_id)
+            if name in tools and isinstance(urls.get(name), str):
+                path = urlsplit(urls[name])[:3]
+                calls[path].append((event.get("id") in active_ids, args, mcporter))
+    return calls
+
+
+def _branch_audit_keys(task: dict) -> list[tuple[str, str]]:
+    """Include the evidence the grader reads from each required service."""
+    required = _required_audit_services(task)
+    keys = []
+    for action in task.get("expected_actions") or []:
+        if not isinstance(action, dict):
+            continue
+        service, key = action.get("service"), action.get("action_key")
+        if service == "gmail" and key == "sent" and service in required:
+            # T041zh/T042 credit drafts instead of a send. T031zh/T032
+            # show the judge both lists even though sending is optional.
+            keys.extend([("gmail", "sent"), ("gmail", "drafts")])
+        elif action.get("required", True):
+            keys.append((service, key))
+    return list(dict.fromkeys(keys))
+
+
+def _check_branch_audit(
+    task: dict, audits: dict, audit_urls: dict, branch_calls: dict
+) -> None:
+    """Do not credit a discarded write without evidence of active ownership."""
+    if not branch_calls:
+        return
+    for service, key in _branch_audit_keys(task):
+        audit = audit_for_action(audits, service, key).get(service)
+        actions = audit.get(key) if isinstance(audit, dict) else None
+        if not actions:
+            continue
+        origin = urlsplit(audit_urls.get(service, ""))[:2]
+        for call in audit.get("calls") or []:
+            endpoint = call.get("endpoint") if isinstance(call, dict) else None
+            if not isinstance(endpoint, str):
+                continue
+            candidates = branch_calls.get((*origin, endpoint), ())
+            if all(active for active, _, _ in candidates):
+                continue
+            if key in _ACTION_RECEIPTS and isinstance(actions, list):
+                if not _produced_action(call, key, actions):
+                    continue
+                # Neither missing evidence nor two identical requests can
+                # establish which branch produced the recorded action.
+                owners = {
+                    active
+                    for active, args, mcporter in candidates
+                    if _matches_request(args, call.get("request_body"), mcporter)
+                }
+                if owners == {True}:
+                    continue
+            elif any(active for active, _, _ in candidates):
+                # Unknown action formats retain the original endpoint check.
+                continue
+            raise RequiredAuditError(
+                f"Required {service} audit may include a write from a discarded "
+                "session branch. Retry the trial with fresh services."
+            )
+
+
+def _prompt_media_loads(first: dict) -> Iterator[dict]:
+    """Mirror the native runner's loaded images before the initial prompt."""
+    message = first.get("message", {})
+    if message.get("role") != "user":
+        return
+    blocks = message["content"]
+    if blocks and blocks[0].get("text", "").startswith("[user_agent]\n"):
+        return
+    for block in blocks:
+        if block["type"] != "image":
+            continue
+        data, mime = block["data"], block["mime_type"]
+        if not data or not isinstance(data, str):
+            continue
+        if not isinstance(mime, str) or not mime.startswith("image/"):
+            continue
+        try:
+            payload = base64.b64decode(data, validate=True)
+        except ValueError:
+            # Even an error event counts as an image in some graders.
+            continue
+        source = block["source_path"]
+        yield {
+            "type": "media_load",
+            "trace_id": first["trace_id"],
+            "timestamp": first["timestamp"],
+            "modality": "image",
+            "source_path": source if isinstance(source, str) else "",
+            "mime_type": mime,
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "status": "loaded",
+        }
 
 
 def _usage_count(usage: dict, field: str) -> int:
@@ -331,12 +870,28 @@ def _usage_count(usage: dict, field: str) -> int:
     return value
 
 
+def _trace_destination(output: Path, *inputs: str) -> Path:
+    """Follow output symlinks, but never publish a trace over its own inputs."""
+    target = output.resolve()
+    if target.exists():
+        if not target.is_file():
+            raise ValueError(f"Expected a regular trace output file: {output}")
+        for source in inputs:
+            if target.samefile(source):
+                raise ValueError(f"Trace output would overwrite input: {source}")
+    return target
+
+
 def convert_session_to_trace(
     session_path: str,
     task: dict,
     output_path: str,
     mock_port_offset: int = 0,
     preloaded_audit_data: dict | None = None,
+    *,
+    user_agent_rounds: int | None = None,
+    user_agent_done: bool = False,
+    env_snapshot_id: str | None = None,
 ) -> dict:
     """Convert an openclaw session JSONL to claw-eval trace JSONL.
 
@@ -347,34 +902,64 @@ def convert_session_to_trace(
 
     Returns metadata about the conversion.
     """
+    out_path = _trace_destination(Path(output_path), session_path)
     trace_id = str(uuid.uuid4())
     task_id = task.get("task_id", "unknown")
+    # ToolInjector strips the YAML ID before registering its servers.
+    raw_id = task.get("task_id")
+    server_task_id = raw_id.strip() if isinstance(raw_id, str) else ""
     model = "openclaw"
 
     # Read session events
     session_events = []
-    with open(session_path, encoding="utf-8") as f:
-        for line in f:
+    seen_header = False
+    with open(session_path, encoding="utf-8-sig") as f:
+        for line_number, line in enumerate(f, start=1):
             line = line.strip()
             if line:
                 try:
-                    event = json.loads(line)
+                    event = decode_event(line, line_number)
                 except json.JSONDecodeError:
+                    # Ignore plain diagnostics, but never grade a partial session.
+                    if line.startswith("{"):
+                        raise ValueError(
+                            f"Invalid session JSON object at line {line_number}"
+                        ) from None
                     continue
+                # Tool dispatches and the final answer must come from one session.
+                if event.get("type") == "session":
+                    if seen_header:
+                        raise ValueError(f"Second session header at line {line_number}")
+                    seen_header = True
                 # Normalize once for message conversion and final_text extraction.
                 message = event.get("message")
-                if isinstance(message, dict) and isinstance(message.get("content"), str):
-                    text = message["content"]
-                    message["content"] = [{"type": "text", "text": text}] if text else []
+                if isinstance(message, dict):
+                    raw_content = message.get("content")
+                    if isinstance(raw_content, str):
+                        message["content"] = (
+                            [{"type": "text", "text": raw_content}] if raw_content else []
+                        )
+                    elif raw_content is None:
+                        message["content"] = []
                 session_events.append(event)
+
+    records = session_events
+    session_events = list(active_entries(records, lambda event: event))
 
     # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
     first = latest = None
+    undated_dialogue = False
     for event in session_events:
         ts = _session_timestamp(event)
         instant = _event_time(ts)
         if instant is None:
+            # Decide before selecting any turn. Even a late timestamp gap
+            # switches both the final answer and stop reason to file order.
+            if event.get("type") == "message":
+                role = _message_payload(event).get("role")
+                if role in ("user", "assistant"):
+                    undated_dialogue = True
             continue
         if first is None or instant < first:
             first = instant
@@ -382,22 +967,41 @@ def convert_session_to_trace(
         if latest is None or instant > latest:
             latest = instant
 
-    # 2. Convert messages — collect into body_events, sort by timestamp later
+    # 2. Convert messages and collect tool dispatches.
     # Track tool calls for tool_dispatch events
-    tool_call_map = {}  # tool_call_id -> tool_call_info
+    tool_call_map: dict[str, _PendingCalls] = defaultdict(_PendingCalls)
     tool_dispatches = 0
     total_input_tokens = 0
     total_output_tokens = 0
     total_turns = 0
+    last_assistant_key = None
+    last_stop_reason = None
+    dialogue = task.get("user_agent") or {}
+    enabled = isinstance(dialogue, dict) and dialogue.get("enabled", False)
+    max_rounds = dialogue.get("max_rounds", 8) if enabled else 0
+    if user_agent_rounds is not None and not 0 <= user_agent_rounds <= max_rounds:
+        raise ValueError("UserAgent reply count outside the task's round limit")
+    observed_replies = 0
     wall_start = None
     wall_end = None
 
-    body_events = []      # messages + tool_dispatches — will be sorted by timestamp
+    body_events = []
+    calls_by_message: dict[int, list[tuple[str, dict]]] = defaultdict(list)
 
     task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
     endpoint_urls = {}
     for endpoint in task.get("tool_endpoints", []):
-        endpoint_urls.setdefault(endpoint.get("tool_name"), endpoint.get("url", ""))
+        url = endpoint.get("url", "")
+        if isinstance(url, str):
+            url = _shift_url(url, mock_port_offset)
+        endpoint_urls.setdefault(endpoint.get("tool_name"), url)
+
+    branch_calls = {}
+    if len(records) != len(session_events) and _required_audit_services(task):
+        branch_calls = _branch_calls(
+            records, session_events, task_tools, endpoint_urls, server_task_id
+        )
+    del records
 
     # --- mcporter extraction helper ---
     def _try_extract_mcporter_dispatch(
@@ -408,20 +1012,43 @@ def convert_session_to_trace(
         parsed = _parse_mcporter_call(cmd, task_tools)
         if parsed is None:
             return None
-        tool_name, input_params = parsed
+        tool_name, input_params, standalone = parsed
 
         # Build virtual tool_dispatch
         endpoint_url = endpoint_urls.get(tool_name, "")
 
         result_body = tc_info.get("result", "")
-        is_error = tc_info.get("is_error", False)
-        # mcporter prints failures as "Error: ..." lines (including its
-        # "Error: unknown tool ..." form), so that marker alone identifies an
-        # error. Matching the bare word "unknown" instead would flip a
-        # successful call whose body merely contains it (for example
-        # "from": "unknown@example.com") to HTTP 500.
-        if "Error:" in result_body:
-            is_error = True
+        status = tc_info["response_status"]
+        if status == 200 and standalone:
+            details = tc_info.get("process_details", {})
+            if details.get("status") == "running":
+                # Only substitute poll evidence in the virtual dispatch.
+                poll = tc_info.get("terminal_poll", {})
+                details = poll.get("process_details", {})
+                result_body = poll.get("result", result_body)
+                status = poll.get("response_status", 500)
+                if (
+                    type(details.get("exitCode")) is not int
+                    or details.get("exitSignal")
+                    or tc_info.get("poll_error")
+                ):
+                    status = 500
+                # The poll displays only unread output plus an exit notice.
+                # The aggregate still has the tool's original JSON body.
+                output = details.get("aggregated")
+                if isinstance(output, str) and output.strip():
+                    if status == 200:
+                        status = (
+                            500
+                            if _mcporter_error(result_body)
+                            else derive_response_status(output, False)
+                        )
+                    result_body = output
+            code = details.get("exitCode")
+            if details.get("status") == "failed" or (type(code) is int and code != 0):
+                status = 500
+        if status == 200 and _mcporter_error(result_body):
+            status = 500
 
         return {
             "type": "tool_dispatch",
@@ -430,10 +1057,7 @@ def convert_session_to_trace(
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
             "request_body": input_params,
-            "response_status": (
-                422 if tc_info.get("response_status") == 422
-                else derive_response_status(result_body, is_error)
-            ),
+            "response_status": status,
             "response_body": result_body,
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
@@ -441,11 +1065,7 @@ def convert_session_to_trace(
 
     def _make_tool_dispatch(tool_id: str, tc_info: dict):
         """Build a tool_dispatch event from tool_call_map entry."""
-        raw_name = tc_info["name"]
-        if "__" in raw_name:
-            tool_name = raw_name.split("__", 1)[1]
-        else:
-            tool_name = raw_name
+        tool_name = _dispatch_tool_name(tc_info["name"], server_task_id)
 
         endpoint_url = endpoint_urls.get(tool_name, "") if tool_name in task_tools else ""
 
@@ -456,9 +1076,7 @@ def convert_session_to_trace(
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
             "request_body": tc_info.get("input", {}),
-            "response_status": tc_info.get("response_status", derive_response_status(
-                tc_info.get("result", ""), tc_info.get("is_error", False)
-            )),
+            "response_status": tc_info["response_status"],
             "response_body": tc_info.get("result", ""),
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
@@ -474,16 +1092,22 @@ def convert_session_to_trace(
                 body_events.append(virtual)
                 tool_dispatches += 1
 
-    for event in session_events:
+    for event, require_name in _pairing_order(session_events):
         etype = event.get("type", "")
 
         if etype != "message":
             continue
 
-        msg = event.get("message", {})
+        msg = _message_payload(event)
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
+        if content is None:
+            content = []
+        source_timestamp = _session_timestamp(event)
+        # A replay clock can be hours ahead of the next recorded reply.
+        timestamp = normalize_timestamp(
+            source_timestamp or (first_ts if undated_dialogue else now_iso())
+        )
 
         if role == "user":
             # Convert user message
@@ -503,6 +1127,10 @@ def convert_session_to_trace(
                         "source_path": block.get("source_path"),
                     })
 
+            # An offline transcript retains replies, but the [DONE] signal
+            # never reaches OpenClaw. Only a live runner can attest completion.
+            if enabled and ce_content and ce_content[0].get("text", "").startswith("[user_agent]\n"):
+                observed_replies += 1
             body_events.append({
                 "type": "message",
                 "trace_id": trace_id,
@@ -516,7 +1144,6 @@ def convert_session_to_trace(
             })
 
         elif role == "assistant":
-            stop_reason = msg.get("stopReason", "")
             usage = msg.get("usage", {})
             if not isinstance(usage, dict):
                 raise ValueError("Expected assistant usage to be an object")
@@ -550,13 +1177,16 @@ def convert_session_to_trace(
                         "input": tool_input,
                     })
 
-                    # Track for tool_dispatch — timestamp from assistant message
-                    tool_call_map[tool_id] = {
+                    # Each reply fills its call in place. The assistant
+                    # message will occupy the next position in body_events.
+                    call = {
                         "name": tool_name,
                         "input": tool_input,
                         "timestamp": timestamp,
-                        "is_error": True,  # default to error until result proves otherwise
+                        "response_status": 500,  # Unanswered call.
                     }
+                    tool_call_map[tool_id].add(call, source_timestamp)
+                    calls_by_message[len(body_events)].append((tool_id, call))
 
                 elif btype == "thinking":
                     pass  # We'll add it to the message level
@@ -580,24 +1210,69 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
+            # A blank stop cannot complete an earlier failed or pending turn.
+            reason = msg.get("stopReason")
+            if reason in INTERRUPTED_STOP_REASONS:
+                # Keep failed generations for inspection, including usage.
+                body_events[-1]["openclaw_stop_reason"] = reason
+            meaningful = (
+                reason in FAILED_STOP_REASONS
+                or any(b["type"] == "tool_use" or b["text"].strip() for b in ce_content)
+            )
+            key = _event_sort_key(body_events[-1])
+            if meaningful and (
+                undated_dialogue
+                or last_assistant_key is None
+                or key >= last_assistant_key
+            ):
+                last_assistant_key = key
+                last_stop_reason = reason
+
             # ClawEval counts each assistant response as one model turn.
             total_turns += 1
 
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
-            tool_name = msg.get("toolName", "")
             tool_call_id = msg.get("toolCallId", "")
-            is_error = msg.get("isError", False)
+            pending = tool_call_map.get(tool_call_id)
+            tc_info = (
+                pending.take(
+                    msg.get("toolName", ""), source_timestamp, require_name=require_name
+                )
+                if pending
+                else None
+            )
+            call_name = tc_info["name"] if tc_info else ""
+            mock_error = _native_mcp_status(msg.get("details"), call_name, server_task_id)
+            is_error = msg.get("isError", False) or mock_error is not None
 
             result_content = [
                 {"type": "text", "text": block.get("text", "")}
                 for block in content if block.get("type") == "text"
             ] or [{"type": "text", "text": ""}]
             result_text = "\n".join(block["text"] for block in result_content)
-            response_status = (
-                422 if any(derive_response_status(block["text"], is_error) == 422 for block in result_content)
-                else derive_response_status(result_text, is_error)
-            )
+
+            # Collect tool_dispatch with assistant timestamp (from tool_use),
+            # not tool_result timestamp. Will be sorted into correct position.
+            if tc_info is not None:
+                tc_info["result"] = result_text
+                details = msg.get("details")
+                if call_name in ("exec", "process") and isinstance(details, dict):
+                    tc_info["process_details"] = details
+                # A single block is the joined body. For multiple blocks a
+                # validation error can be in one block or span several.
+                if mock_error is not None:
+                    tc_info["response_status"] = mock_error
+                elif len(result_content) > 1 and any(
+                    derive_response_status(block["text"], is_error) == 422
+                    for block in result_content
+                ):
+                    tc_info["response_status"] = 422
+                else:
+                    tc_info["response_status"] = derive_response_status(
+                        result_text, is_error, call_name=call_name
+                    )
+                    is_error = is_error or tc_info["response_status"] == 500
 
             ce_content = [{
                 "type": "tool_result",
@@ -605,13 +1280,6 @@ def convert_session_to_trace(
                 "content": result_content,
                 "is_error": is_error,
             }]
-
-            # Update tool_call_map with result
-            if tool_call_id in tool_call_map:
-                tc = tool_call_map[tool_call_id]
-                tc["result"] = result_text
-                tc["is_error"] = is_error
-                tc["response_status"] = response_status
 
             body_events.append({
                 "type": "message",
@@ -625,21 +1293,50 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            # Collect tool_dispatch with assistant timestamp (from tool_use),
-            # not tool_result timestamp. Will be sorted into correct position.
-            if tool_call_id in tool_call_map:
-                tc_info = dict(tool_call_map[tool_call_id])
-                _append_tool_dispatch(tool_call_id, tc_info)
-                del tool_call_map[tool_call_id]
+    # Match the native loop's tool-use order before the stable time sort.
+    # Otherwise a late success can look like recovery from a later failure.
+    if calls_by_message:
+        _link_process_polls(calls_by_message)
+        messages, body_events = body_events, []
+        for index, message in enumerate(messages):
+            body_events.append(message)
+            for tool_id, call in calls_by_message.get(index, ()):
+                _append_tool_dispatch(tool_id, call)
+        del messages, calls_by_message
 
-    for tool_call_id, tc_info in tool_call_map.items():
-        _append_tool_dispatch(tool_call_id, tc_info)
+    # The model still owes a final reply after receiving a tool result.
+    if last_stop_reason in FAILED_STOP_REASONS:
+        raise ValueError(
+            f"Final assistant turn ended with stopReason={last_stop_reason}"
+        )
 
-    # Sort body events by timestamp (stable sort preserves original order for ties)
-    # Keep unparseable events in source order after the timed events.
-    body_events.sort(key=_event_sort_key)
+    # A generated display time cannot place a prompt relative to its reply.
+    # Emit the same dialogue order used to validate the final stop reason.
+    # Prompt-only archives have no assistant turn to align with a reply.
+    if not undated_dialogue or not total_turns:
+        body_events.sort(key=_event_sort_key)
+        # Generated tool timestamps can precede the recording. The sort
+        # places unparseable times last, outside the recorded time bounds.
+        if body_events and _event_time(body_events[0]["timestamp"]) is not None:
+            first_ts = min(first_ts, body_events[0]["timestamp"], key=_event_time)
+        tail_ts = next(
+            (e["timestamp"] for e in reversed(body_events) if _event_time(e["timestamp"])),
+            first_ts,
+        )
+    else:
+        # Keep the grader's dialogue order. In file order, a clock can go
+        # backwards even between two dated replies. Bound display times only,
+        # leaving tool matching and elapsed time based on the original session.
+        tail_ts = first_ts
+        tail_time = _event_time(first_ts)
+        for event in body_events:
+            instant = _event_time(event["timestamp"])
+            if instant is None or instant < tail_time:
+                event["timestamp"] = tail_ts
+            else:
+                tail_ts, tail_time = event["timestamp"], instant
 
-    # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
+    # 3. Build output: trace_start + body + tail (audit + trace_end)
     output_events: list[dict] = [
         {
             "type": "trace_start",
@@ -650,17 +1347,29 @@ def convert_session_to_trace(
             "timestamp": first_ts,
         },
     ]
+    if env_snapshot_id:
+        output_events[0]["env_snapshot_id"] = env_snapshot_id
+    if body_events:
+        output_events.extend(_prompt_media_loads(body_events[0]))
     output_events.extend(body_events)
 
-    # Extract final_text from the last assistant message with text content
     final_text = ""
-    for event in reversed(session_events):
+    saw_reply = False
+    for event in reversed(body_events):
         if event.get("type") != "message":
             continue
         msg = event.get("message", {})
+        content = msg.get("content", [])
+        if msg.get("role") == "user":
+            # Trace conversion wraps tool results in synthetic user messages.
+            if content and content[0].get("type") == "tool_result":
+                continue
+            if not saw_reply and total_turns:
+                raise ValueError("Session ends with an unanswered user follow-up")
+            break
         if msg.get("role") != "assistant":
             continue
-        content = msg.get("content", [])
+        saw_reply = True
         final_text = "\n".join(
             block.get("text", "") for block in content if block.get("type") == "text"
         ).strip()
@@ -669,6 +1378,9 @@ def convert_session_to_trace(
 
     # 4. Fetch audit data from mock services (or use preloaded data)
     if preloaded_audit_data is not None:
+        for service in sorted(_required_audit_services(task)):
+            if not isinstance(preloaded_audit_data.get(service), dict):
+                raise RequiredAuditError(f"Missing required audit object for {service}")
         audit_data = preloaded_audit_data
     else:
         audit_data = fetch_audit_data(task, port_offset=mock_port_offset)
@@ -681,14 +1393,16 @@ def convert_session_to_trace(
             service_audit_urls[svc_name] = _service_audit_url(
                 svc, port_offset=mock_port_offset
             )
+    _check_branch_audit(task, audit_data, service_audit_urls, branch_calls)
     for svc_name, svc_audit in audit_data.items():
+        tail_ts = max(tail_ts, now_iso(), key=_event_time)
         output_events.append({
             "type": "audit_snapshot",
             "trace_id": trace_id,
             "service_name": svc_name,
             "audit_url": service_audit_urls.get(svc_name, ""),
             "audit_data": svc_audit,
-            "timestamp": now_iso(),
+            "timestamp": tail_ts,
         })
 
     # 5. trace_end — compute wall_time from session timestamps when available
@@ -725,18 +1439,40 @@ def convert_session_to_trace(
         "task_score": 0.0,
         "passed": False,
         "failure_modes": [],
-        "user_agent_rounds": 0,
-        "user_agent_max_rounds": 0,
-        "user_agent_done": True,
-        "timestamp": now_iso(),
+        "user_agent_rounds": observed_replies if user_agent_rounds is None else user_agent_rounds,
+        "user_agent_max_rounds": max_rounds,
+        "user_agent_done": bool(enabled and user_agent_done),
+        "timestamp": max(tail_ts, now_iso(), key=_event_time),
     })
 
-    # Write output
-    out_path = Path(output_path)
+    # Write output atomically so a mid-write failure never truncates a prior trace
+    # Only carry ordinary permission bits to the new inode.
+    mode = out_path.stat().st_mode & 0o777 if out_path.exists() else None
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        for event in output_events:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".ce-trace-", suffix=".tmp", dir=str(out_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            for event in output_events:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            f.flush()
+            if mode is not None:
+                os.chmod(tmp_name, mode)
+            os.fsync(f.fileno())
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
     print(f"[converter] Wrote {len(output_events)} events to {output_path}", file=sys.stderr)
     print(f"[converter]   trace_id={trace_id}", file=sys.stderr)
@@ -764,16 +1500,38 @@ def main():
                         help="Port offset for mock services in batch mode")
     parser.add_argument("--audit-data", default=None,
                         help="Path to pre-saved audit JSON (skips live fetch)")
+    parser.add_argument(
+        "--env-snapshot-id", help="Capture ID from this attempt's env_snapshot.json"
+    )
+    parser.add_argument("--user-agent-rounds", type=int, help="Replies sent during this trial")
+    parser.add_argument("--user-agent-done", action="store_true", help="UserAgent explicitly returned [DONE]")
     args = parser.parse_args()
+
+    inputs = [args.task_yaml]
+    if args.audit_data:
+        inputs.append(args.audit_data)
+    try:
+        destination = _trace_destination(Path(args.output), args.session, *inputs)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     task = load_task_yaml(args.task_yaml)
     preloaded = None
     if args.audit_data:
-        with open(args.audit_data) as f:
+        with open(args.audit_data, encoding="utf-8") as f:
             preloaded = json.load(f)
-    meta = convert_session_to_trace(args.session, task, args.output,
-                                     mock_port_offset=args.mock_port_offset,
-                                     preloaded_audit_data=preloaded)
+        if not isinstance(preloaded, dict):
+            raise ValueError(f"Audit data JSON must be an object: {args.audit_data}")
+    meta = convert_session_to_trace(
+        args.session,
+        task,
+        str(destination),
+        mock_port_offset=args.mock_port_offset,
+        preloaded_audit_data=preloaded,
+        user_agent_rounds=args.user_agent_rounds,
+        user_agent_done=args.user_agent_done,
+        env_snapshot_id=args.env_snapshot_id,
+    )
     print(json.dumps(meta, indent=2))
 
 

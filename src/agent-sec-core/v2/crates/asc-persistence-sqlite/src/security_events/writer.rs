@@ -5,6 +5,7 @@
 //! maintenance pass — now lives in [`asc_sqlite_kernel`]. What is left is type
 //! assembly and v1's defaults.
 
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,7 +38,15 @@ impl SqliteEventWriter<StderrDropSink> {
     ///
     /// Returns [`KernelError`] when the path cannot be normalized.
     pub fn new(path: &Path) -> Result<Self, KernelError> {
-        Self::with_options(path, Some(DEFAULT_MAX_AGE_DAYS), StderrDropSink)
+        Self::with_cache_kib(path, None)
+    }
+
+    /// Uses the default retention policy with an optional writer page cache budget.
+    ///
+    /// # Errors
+    /// Returns the store initialization error for an invalid configuration.
+    pub fn with_cache_kib(path: &Path, kib: Option<NonZeroU16>) -> Result<Self, KernelError> {
+        Self::build(path, Some(DEFAULT_MAX_AGE_DAYS), StderrDropSink, kib)
     }
 
     /// Builds a writer at the resolved default database path.
@@ -66,14 +75,26 @@ impl<S: DropSink> SqliteEventWriter<S> {
         max_age_days: Option<u32>,
         drop_sink: S,
     ) -> Result<Self, KernelError> {
-        let store = Arc::new(SqliteStore::new(
-            path,
-            false,
-            SECURITY_EVENTS_SQLITE_SCHEMA_VERSION,
-            SECURITY_EVENTS_TABLES,
-            Some(Arc::new(SecurityEventsMigrator)),
-            LOG_PREFIX,
-        )?);
+        Self::build(path, max_age_days, drop_sink, None)
+    }
+
+    fn build(
+        path: &Path,
+        max_age_days: Option<u32>,
+        drop_sink: S,
+        cache_kib: Option<NonZeroU16>,
+    ) -> Result<Self, KernelError> {
+        let store = Arc::new(
+            SqliteStore::new(
+                path,
+                false,
+                SECURITY_EVENTS_SQLITE_SCHEMA_VERSION,
+                SECURITY_EVENTS_TABLES,
+                Some(Arc::new(SecurityEventsMigrator)),
+                LOG_PREFIX,
+            )?
+            .with_write_cache_kib(cache_kib),
+        );
         Ok(Self {
             sink: SqliteSink::new(
                 store,

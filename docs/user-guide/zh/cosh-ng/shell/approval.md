@@ -122,6 +122,11 @@ trusted_commands = ["ls", "cat", "echo"]
 input_wait_timeout_secs = 120
 ```
 
+将 `input_wait_timeout_secs` 设为非负整数。计时器只计算已批准的命令等待终端输入的时间。
+例如，在配置文件中设为 `30`，再用 `COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS=60`
+启动 Cosh，本次会话的超时时间就是 60 秒。若环境变量的值无效（如 `60s`），
+配置文件中的 30 秒仍然生效。两处都没有有效值时，默认等待 120 秒。
+
 `trusted_commands`只匹配精确trust key，不按任意命令片段匹配，也不能绕过无法恢复命令的安全门禁。环境变量覆盖见[配置](../configuration.md)。
 
 配置和环境变量也兼容旧值 `balanced`、`suggest` 和 `strict`，并按

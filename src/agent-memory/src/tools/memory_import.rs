@@ -68,10 +68,15 @@ fn reconstruct_markdown(fm: &HashMap<String, String>, body: &str) -> String {
     let mut out = String::from("---\n");
     let mut keys: Vec<&String> = fm.keys().collect();
     keys.sort();
+    let observation = matches!(
+        fm.get("source").map(String::as_str),
+        Some("manual-observe" | "auto-capture")
+    );
     for key in keys {
         let value = &fm[key];
-        // If value is a JSON array, emit as YAML list items
-        if value.starts_with('[') {
+        // Observation writers always emit hint as text, even for "[]" or "".
+        let text_hint = observation && key == "hint";
+        if !text_hint && value.starts_with('[') {
             if let Ok(items) = serde_json::from_str::<Vec<String>>(value) {
                 // The item form is only safe when every item survives the
                 // line-based format verbatim; otherwise re-serialise the
@@ -97,7 +102,7 @@ fn reconstruct_markdown(fm: &HashMap<String, String>, body: &str) -> String {
         }
         let flat_value = sanitize_scalar(value);
         let flat_key = sanitize_scalar(key);
-        if flat_value.is_empty() {
+        if flat_value.is_empty() && !text_hint {
             out.push_str(&format!("{flat_key}:\n"));
         } else {
             out.push_str(&format!("{flat_key}: {flat_value}\n"));
@@ -196,10 +201,12 @@ pub fn memory_import(
         );
     }
 
-    let clear_planned = strategy == ImportStrategy::Overwrite && !archive_is_malformed;
-    // Only a whole-store replacement requires a complete archive. The
-    // exporter counts memories separately from tasks. Check previews too.
-    if clear_planned && archive.total_memories != archive.memories.len() {
+    // The exporter counts only memories. Reject inconsistent counts in
+    // previews too, even when every memory is missing from the payload.
+    if strategy == ImportStrategy::Overwrite
+        && !archive_is_malformed
+        && archive.total_memories != archive.memories.len()
+    {
         return Err(MemoryError::InvalidArgument(format!(
             "cannot overwrite: AMA count mismatch (total_memories={}, memories length={})",
             archive.total_memories,
@@ -207,6 +214,16 @@ pub fn memory_import(
         )));
     }
 
+    let archive_is_empty = archive.memories.is_empty() && archive.tasks.is_empty();
+    if strategy == ImportStrategy::Overwrite && archive_is_empty {
+        tracing::warn!(
+            "overwrite strategy skipped the destructive wipe: \
+             the archive contains no memories or tasks"
+        );
+    }
+
+    let clear_planned =
+        strategy == ImportStrategy::Overwrite && !archive_is_malformed && !archive_is_empty;
     let backup_path = if clear_planned && !dry_run {
         let path = (|| -> Result<PathBuf> {
             let backup = crate::tools::memory_export::memory_export(
@@ -298,6 +315,8 @@ pub fn memory_import(
     );
     if let Some(path) = backup_path {
         summary.push_str(&format!("\nBackup: {}", path.display()));
+    } else if strategy == ImportStrategy::Overwrite && archive_is_empty {
+        summary.push_str("\noverwrite skipped: archive contains no entries");
     }
 
     if !report.errors.is_empty() {

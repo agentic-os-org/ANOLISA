@@ -339,53 +339,76 @@ if [ $1 -eq 0 ]; then
     fi
 
     # --- Qwen Code plugin cleanup ---
+    # A remaining registration can contain user data. Respect the adapter's
+    # decision to keep it when the CLI is unavailable or cleanup fails.
     QWENCODE_SCRIPT="%{_adapterdir_tokenless}/qwencode/scripts/uninstall.sh"
     if [ -x "$QWENCODE_SCRIPT" ]; then
-        bash "$QWENCODE_SCRIPT" || true
-    fi
-    # Clean up extension cache directory (residual linked extension).
-    for cache_dir in "$HOME/.qwen/extensions/tokenless"; do
-        if [ -d "$cache_dir" ]; then
-            rm -rf "$cache_dir" || true
+        if ! bash "$QWENCODE_SCRIPT"; then
+            echo "WARN: Qwen Code cleanup incomplete. Back up local files, then run: qwen extensions uninstall tokenless" >&2
         fi
-    done
+    fi
 
     # --- OpenClaw plugin cleanup ---
-    PLUGIN_DIR="$HOME/.openclaw/extensions/tokenless"
-    if [ -d "$PLUGIN_DIR" ]; then
-        if command -v openclaw &>/dev/null; then
-            openclaw plugins uninstall tokenless --force || true
-        else
-            rm -rf "$PLUGIN_DIR" || true
-        fi
-    fi
-    # Remove stale config entries from openclaw.json even if openclaw CLI is unavailable
-    OPENCLAW_CFG="$HOME/.openclaw/openclaw.json"
-    if [ -f "$OPENCLAW_CFG" ] && command -v jq &>/dev/null; then
-        jq '(.plugins.allow // [] | map(select(. != "tokenless"))) as $allow |
+    OPENCLAW_ROOT="$HOME/.openclaw"
+    OPENCLAW_CFG="$OPENCLAW_ROOT/openclaw.json"
+    openclaw_plugin_present() {
+        for plugin in "$OPENCLAW_ROOT/extensions/tokenless" "$OPENCLAW_ROOT/plugins/tokenless"; do
+            if [ -e "$plugin" ] || [ -L "$plugin" ]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+    # Keep the registration alongside any surviving files for a later retry.
+    # Use the RPM profile only, even when the invoking shell selects another.
+    if openclaw_plugin_present && {
+        ! command -v openclaw >/dev/null 2>&1 ||
+        ! env -u OPENCLAW_HOME -u OPENCLAW_CONFIG_PATH OPENCLAW_STATE_DIR="$OPENCLAW_ROOT" \
+            openclaw plugins uninstall tokenless --force ||
+        openclaw_plugin_present
+    }; then
+        echo "WARN: Inspect and back up $OPENCLAW_ROOT before retrying: openclaw plugins uninstall tokenless" >&2
+    elif [ -f "$OPENCLAW_CFG" ] && command -v jq >/dev/null 2>&1; then
+        if ! openclaw_tmp=$(mktemp "${OPENCLAW_CFG}.tmp.XXXXXX"); then
+            echo "WARN: Cannot create a temporary file for $OPENCLAW_CFG" >&2
+        elif ! jq -e '(.plugins.allow // [] | map(select(. != "tokenless"))) as $allow |
             (.plugins.entries // {} | del(.["tokenless"])) as $entries |
             .plugins.allow = $allow | .plugins.entries = $entries' \
-            "$OPENCLAW_CFG" > "${OPENCLAW_CFG}.tmp" && mv "${OPENCLAW_CFG}.tmp" "$OPENCLAW_CFG"
+            "$OPENCLAW_CFG" > "$openclaw_tmp" || ! mv "$openclaw_tmp" "$OPENCLAW_CFG"; then
+            rm -f "$openclaw_tmp" || true
+            echo "WARN: Could not update $OPENCLAW_CFG. Check its Tokenless entries." >&2
+        fi
     fi
-    # Uninstall hermes plugin (disable + remove via hermes CLI or manual cleanup)
+    # The Hermes adapter checks ownership before removing installed links.
     HERMES_SCRIPT="%{_adapterdir_tokenless}/hermes/scripts/uninstall.sh"
     if [ -f "$HERMES_SCRIPT" ]; then
         bash "$HERMES_SCRIPT" || true
-    elif [ -d "$HOME/.hermes/plugins/tokenless" ]; then
-        rm -rf "$HOME/.hermes/plugins/tokenless" 2>/dev/null || true
+    elif [ -d "${HERMES_HOME:-$HOME/.hermes}/plugins/tokenless" ]; then
+        echo "WARN: Hermes uninstall script missing; inspect ${HERMES_HOME:-$HOME/.hermes}/plugins/tokenless for leftover files." >&2
     fi
-    # Uninstall qwenpaw plugin (via qwenpaw CLI or manual cleanup)
+    # Only the QwenPaw helper can verify ownership of plugin files.
     QWENPAW_SCRIPT="%{_adapterdir_tokenless}/qwenpaw/scripts/uninstall.sh"
     if [ -f "$QWENPAW_SCRIPT" ]; then
         bash "$QWENPAW_SCRIPT" || true
     else
-        # Same resolution as uninstall.sh: QWENPAW_WORKING_DIR, COPAW_WORKING_DIR,
-        # an existing ~/.copaw, else ~/.qwenpaw.
+        # Only the RPM caller's home (normally root) is visible here.
+        # As in uninstall.sh, prefer the default that holds the plugin.
         QWENPAW_WD="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
         if [ -z "$QWENPAW_WD" ]; then
-            if [ -d "$HOME/.copaw" ]; then QWENPAW_WD="$HOME/.copaw"; else QWENPAW_WD="$HOME/.qwenpaw"; fi
+            QWENPAW_WD="$HOME/.qwenpaw"
+            if [ -d "$HOME/.copaw" ] && { [ -d "$HOME/.copaw/plugins/tokenless" ] || [ ! -d "$QWENPAW_WD/plugins/tokenless" ]; }; then
+                QWENPAW_WD="$HOME/.copaw"
+            fi
         fi
-        rm -rf "$QWENPAW_WD/plugins/tokenless" 2>/dev/null || true
+        # RPM does not own this directory, even when empty.
+        QWENPAW_DIR="${QWENPAW_WD%/}/plugins/tokenless"
+        for entry in "$QWENPAW_DIR"/* "$QWENPAW_DIR"/.[!.]* "$QWENPAW_DIR"/..?*; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                echo "WARN: QwenPaw uninstall helper missing. Please review $QWENPAW_DIR manually." >&2
+                echo "Per-user installs require separate cleanup by each user." >&2
+                break
+            fi
+        done
     fi
     # Uninstall claude-code plugin (remove via claude CLI or strip settings.json).
     # Note: %preun runs as root so this only touches root's ~/.claude — per-user
@@ -400,7 +423,20 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Sun Dec 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Wed Dec 23 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Preserve pytest skip reasons and tool descriptions within their limits
+- Keep Hermes JSON valid and preserve native shell and MCP results
+- Back up QwenPaw plugins on upgrade and protect local files on removal
+- Handle long Claude Code and Codex marketplace listings
+
+* Sat Dec 19 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.10-1
+- Compact Git status, history, large patches and Vitest logs
+- Preserve duplicate JSON keys and exact numeric constraints
+- Support DSH 0.3 profiles and retain host error status
+- Protect local plugin files and settings during installation and removal
+- Preserve configuration during stats changes and restrict RTK database access
+
+* Sun Dec 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.9-1
 - Expand diff and Playwright browser_find compression
 - Compress structured results from additional QwenPaw tools
 - Preserve original data when Stash storage fails

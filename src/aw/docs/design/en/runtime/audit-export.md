@@ -50,8 +50,13 @@ existing later keys reachable under concurrent creation and deletion.
 Directory enumeration observes a live directory rather than a transactional
 snapshot; changes during a scan may appear on a later scan. Consumers periodically
 start from the beginning, retain per-chain cursors, and bound their own page loop
-and rescan schedule. The 10,000-entry inventory cap is a current storage-size
-limit on each request, not a retention policy or an index for larger installations.
+and rescan schedule.
+
+The [service retention policy](local-service.md#audit-retention) keeps the last
+4,096 released ordinary and observation chains combined. Older chains and their
+shadow records expire automatically, including during restart recovery.
+Active chains, lifecycle receipts and incomplete, unknown or unverifiable history
+can still push the directory above the 10,000-entry limit per inventory request.
 
 Enumeration includes legacy/private keys. Reading such a chain returns
 `unsupported_history`; it never manufactures an ExecutionEvent. A changed key
@@ -103,9 +108,12 @@ cannot prove that a suffix once existed.
 | `read_limit`, `response_limit` | Report the limit; do not skip records as if consumed |
 | `cancelled`, `storage_unavailable` | Retain the previous checkpoint and retry a read within consumer policy |
 
-Missing bytes are reported as missing or changed history. The exporter has no
-retention writer and cannot attribute deletion to a retention policy. It never
-automatically deletes Journal entries. Read failures do not poison the writer's
+A cursor does not reserve a chain. If the service deletes the chain between
+pages, the next `read` returns `history_missing`. This error alone cannot
+identify the cause of deletion. For long-term storage, run `aw audit-export`
+regularly and save the public records before eviction.
+
+The exporter is read-only. Read failures do not poison the writer's
 Journal or change critical synchronous audit acknowledgement. No export retry
 replays an AW action. Cancellation and deadlines are checked between bounded
 reads and projection steps; local filesystem calls remain cooperative rather

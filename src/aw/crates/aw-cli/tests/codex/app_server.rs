@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) fn app_server_config(f: &Fixture) -> Value {
+    let mut doc = setup(f);
+    let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
+    doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
+    doc
+}
+
 #[test]
 fn app_server_uses_local_stdio_and_the_same_hook_chain() {
     for args in [
@@ -10,15 +17,11 @@ fn app_server_uses_local_stdio_and_the_same_hook_chain() {
         vec!["--listen=stdio://"],
     ] {
         let f = Fixture::new();
-        let mut doc = setup(&f);
-        let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-        doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
+        let mut doc = app_server_config(&f);
         doc["spec"]["events"]["session.start"] = json!({"enabled":true, "steps":[{
             "id":"start","provider":"policy","operation":"start","effects":["observe"],"on_error":"report"
         }]});
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
+        let service = start_installed(&f, &doc);
         let mut launch = command(&f, "run");
         launch.env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "0");
         launch.arg("--").args(&args);
@@ -67,12 +70,8 @@ fn app_server_rejects_remote_and_mutating_startup_options() {
         vec!["--print-startup-config"],
     ] {
         let f = Fixture::new();
-        let mut doc = setup(&f);
-        let cli = doc["spec"]["agents"]["codex"]["argv"][0].clone();
-        doc["spec"]["agents"]["codex"]["argv"] = json!([cli, "app-server"]);
-        f.save(&doc);
-        let service = Service::start(&f, &doc);
-        install(&f);
+        let doc = app_server_config(&f);
+        let service = start_installed(&f, &doc);
         let mut launch = command(&f, "run");
         launch.arg("--").args(args);
         let output = f.run(launch);

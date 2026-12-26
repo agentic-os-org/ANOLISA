@@ -334,6 +334,7 @@ mod tests {
             governed_evidence: HashMap::new(),
             guarded_rollbacks: HashMap::new(),
             recovered_orphans: Default::default(),
+            owner_uid: None,
         };
         fs::write(
             snap_dir.join(INDEX_FILE),
@@ -548,5 +549,243 @@ mod tests {
         assert!(state.get_all_workspace_info().await.is_empty());
         let sf = persist::load_state(&state_dir).unwrap().unwrap();
         assert!(sf.workspaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_state_file_recovers_split_layout_workspaces_into_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let snapshots_root = data_root.join("snapshots");
+        let state_dir = temp.path().join("state");
+        let ws_path = temp.path().join("repo-split");
+        fs::create_dir_all(&ws_path).unwrap();
+        fs::create_dir_all(snapshots_root.join("ws-split").join("snap-1")).unwrap();
+        let index_dir = state_dir.join(INDEXES_DIR).join("ws-split");
+        fs::create_dir_all(&index_dir).unwrap();
+
+        let index = SnapshotIndex {
+            workspace_path: ws_path,
+            snapshots: HashMap::new(),
+            head: None,
+            governed_evidence: HashMap::new(),
+            guarded_rollbacks: HashMap::new(),
+            recovered_orphans: Default::default(),
+            owner_uid: Some(1000),
+        };
+        fs::write(
+            index_dir.join(INDEX_FILE),
+            serde_json::to_string_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(TestBackend {
+            data_root: data_root.clone(),
+            snapshots_root: snapshots_root.clone(),
+        });
+        let config = DaemonConfig {
+            mount_path: data_root,
+            ..DaemonConfig::default()
+        };
+
+        let state = simulate_daemon_boot(&config, &state_dir, backend)
+            .await
+            .expect("boot without state.json must recover split-layout workspace");
+        let infos = state.get_all_workspace_info().await;
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].ws_id, "ws-split");
+        assert_eq!(infos[0].snapshot_count, 1);
+
+        let sf = persist::load_state(&state_dir).unwrap().unwrap();
+        assert_eq!(sf.workspaces.len(), 1);
+        assert_eq!(sf.workspaces[0].ws_id, "ws-split");
+        assert!(!snapshots_root.join("ws-split").join(INDEX_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_state_file_aborts_on_indexes_scan_error_and_recovers_after_fault_clears() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let snapshots_root = data_root.join("snapshots");
+        let state_dir = temp.path().join("state");
+        let indexes_dir = state_dir.join(INDEXES_DIR);
+
+        for (ws_id, snap_id) in [("ws-a", "snap-a1"), ("ws-b", "snap-b1")] {
+            let ws_path = temp.path().join(ws_id);
+            fs::create_dir_all(&ws_path).unwrap();
+            fs::create_dir_all(snapshots_root.join(ws_id).join(snap_id)).unwrap();
+            let index_dir = indexes_dir.join(ws_id);
+            fs::create_dir_all(&index_dir).unwrap();
+            let index = SnapshotIndex {
+                workspace_path: ws_path,
+                snapshots: HashMap::new(),
+                head: None,
+                governed_evidence: HashMap::new(),
+                guarded_rollbacks: HashMap::new(),
+                recovered_orphans: Default::default(),
+                owner_uid: Some(1000),
+            };
+            fs::write(
+                index_dir.join(INDEX_FILE),
+                serde_json::to_string_pretty(&index).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(TestBackend {
+            data_root: data_root.clone(),
+            snapshots_root: snapshots_root.clone(),
+        });
+        let config = DaemonConfig {
+            mount_path: data_root,
+            ..DaemonConfig::default()
+        };
+
+        // Simulate a transient unreadable indexes root (fall back to moving it aside
+        // behind a non-directory blocker if running as root with CAP_DAC_OVERRIDE).
+        let backup_indexes = temp.path().join("indexes-backup");
+        fs::set_permissions(&indexes_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let used_file_blocker = if fs::read_dir(&indexes_dir).is_ok() {
+            fs::set_permissions(&indexes_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&indexes_dir, &backup_indexes).unwrap();
+            fs::write(&indexes_dir, "not-a-dir").unwrap();
+            true
+        } else {
+            false
+        };
+
+        let boot_err = simulate_daemon_boot(&config, &state_dir, backend.clone()).await;
+        assert!(
+            boot_err.is_err(),
+            "startup must fail closed when scanning indexes dir fails"
+        );
+        assert!(
+            !state_dir.join(ws_ckpt_common::STATE_FILE).exists(),
+            "startup must not commit a partial state.json after a directory scan error"
+        );
+
+        if used_file_blocker {
+            fs::remove_file(&indexes_dir).unwrap();
+            fs::rename(&backup_indexes, &indexes_dir).unwrap();
+        } else {
+            fs::set_permissions(&indexes_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let state = simulate_daemon_boot(&config, &state_dir, backend)
+            .await
+            .expect("restart after clearing indexes scan fault must recover all workspaces");
+        let mut recovered: Vec<_> = state
+            .get_all_workspace_info()
+            .await
+            .into_iter()
+            .map(|info| (info.ws_id, info.snapshot_count))
+            .collect();
+        recovered.sort();
+        assert_eq!(
+            recovered,
+            vec![("ws-a".to_string(), 1), ("ws-b".to_string(), 1)]
+        );
+        let sf = persist::load_state(&state_dir).unwrap().unwrap();
+        assert_eq!(sf.workspaces.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_state_file_aborts_on_index_io_error_and_recovers_after_fault_clears() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let snapshots_root = data_root.join("snapshots");
+        let state_dir = temp.path().join("state");
+
+        for (ws_id, snap_id) in [("ws-a", "snap-a1"), ("ws-b", "snap-b1")] {
+            let ws_path = temp.path().join(ws_id);
+            fs::create_dir_all(&ws_path).unwrap();
+            fs::create_dir_all(snapshots_root.join(ws_id).join(snap_id)).unwrap();
+            let index_dir = state_dir.join(INDEXES_DIR).join(ws_id);
+            fs::create_dir_all(&index_dir).unwrap();
+            let mut snapshots = HashMap::new();
+            snapshots.insert(
+                snap_id.to_string(),
+                ws_ckpt_common::SnapshotMeta {
+                    message: Some(format!("checkpoint for {ws_id}")),
+                    metadata: None,
+                    pinned: false,
+                    created_at: chrono::Utc::now(),
+                    missing: false,
+                    parent_id: None,
+                    child_ids: vec![],
+                },
+            );
+            let index = SnapshotIndex {
+                workspace_path: ws_path,
+                snapshots,
+                head: Some(snap_id.to_string()),
+                governed_evidence: HashMap::new(),
+                guarded_rollbacks: HashMap::new(),
+                recovered_orphans: Default::default(),
+                owner_uid: Some(1000),
+            };
+            fs::write(
+                index_dir.join(INDEX_FILE),
+                serde_json::to_string_pretty(&index).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(TestBackend {
+            data_root: data_root.clone(),
+            snapshots_root: snapshots_root.clone(),
+        });
+        let config = DaemonConfig {
+            mount_path: data_root,
+            ..DaemonConfig::default()
+        };
+
+        let ws_b_index = state_dir.join(INDEXES_DIR).join("ws-b").join(INDEX_FILE);
+        let saved_bytes = fs::read(&ws_b_index).unwrap();
+        fs::set_permissions(&ws_b_index, fs::Permissions::from_mode(0o000)).unwrap();
+        let used_dir_blocker = if fs::read_to_string(&ws_b_index).is_ok() {
+            fs::set_permissions(&ws_b_index, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_file(&ws_b_index).unwrap();
+            fs::create_dir(&ws_b_index).unwrap();
+            true
+        } else {
+            false
+        };
+
+        let boot_err = simulate_daemon_boot(&config, &state_dir, backend.clone()).await;
+        assert!(
+            boot_err.is_err(),
+            "startup must fail closed when a registered workspace index.json hits an I/O error"
+        );
+        assert!(
+            !state_dir.join(ws_ckpt_common::STATE_FILE).exists(),
+            "startup must not commit a partial state.json when index.json read fails"
+        );
+
+        if used_dir_blocker {
+            fs::remove_dir(&ws_b_index).unwrap();
+            fs::write(&ws_b_index, &saved_bytes).unwrap();
+        } else {
+            fs::set_permissions(&ws_b_index, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let state = simulate_daemon_boot(&config, &state_dir, backend)
+            .await
+            .expect("restart after clearing index I/O fault must recover all workspaces");
+        let ws_a = state.get_by_wsid("ws-a").expect("ws-a must be recovered");
+        let ws_b = state.get_by_wsid("ws-b").expect("ws-b must be recovered");
+        assert!(ws_a.read().await.index.snapshots.contains_key("snap-a1"));
+        assert_eq!(ws_a.read().await.index.head.as_deref(), Some("snap-a1"));
+        assert!(ws_b.read().await.index.snapshots.contains_key("snap-b1"));
+        assert_eq!(ws_b.read().await.index.head.as_deref(), Some("snap-b1"));
+        let sf = persist::load_state(&state_dir).unwrap().unwrap();
+        let mut ws_ids: Vec<_> = sf.workspaces.iter().map(|w| w.ws_id.as_str()).collect();
+        ws_ids.sort();
+        assert_eq!(ws_ids, vec!["ws-a", "ws-b"]);
     }
 }

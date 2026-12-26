@@ -17,10 +17,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import glob
 import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import time
@@ -30,11 +30,25 @@ from typing import Any
 import httpx
 
 from ._common import (OPENCLAW_CONFIG, RESET_PATHS, _PYTHON,
-                       atomic_write_config, load_task_yaml, log)
+                       atomic_write_config, load_config_for_update, load_task_yaml, log)
 from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
-from .skill_generator import cleanup_task_skill
-from .tool_injector import ToolInjector
+from .skill_generator import (
+    _expand_openclaw_path,
+    _has_available_home,
+    _validate_config_target,
+    cleanup_task_skill,
+)
+from .tool_injector import (
+    ToolInjector,
+    _contains_retained_path,
+    _ensure_dict,
+    _is_claweval_agent_entry,
+    _is_path_link,
+    _is_safe_claweval_agent_id,
+    _remove_owned_dir_or_link,
+    _resolve_retained_path,
+)
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
@@ -52,16 +66,22 @@ def _resolve_config_path(
     4. ``OPENCLAW_CONFIG`` environment variable
     5. Default ``~/.openclaw/openclaw.json``
     """
-    if config_path:
-        return os.path.expanduser(os.fspath(config_path))
+    if config_path is not None:
+        return str(_expand_openclaw_path(config_path, label="config_path"))
     ctx_config = getattr(context, "config_path", None) if context is not None else None
-    if ctx_config:
-        return os.path.expanduser(os.fspath(ctx_config))
+    if ctx_config is not None:
+        return str(_expand_openclaw_path(ctx_config, label="context.config_path"))
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return os.path.expanduser(env_config)
+        if OPENCLAW_CONFIG is None:
+            raise ValueError("OPENCLAW_CONFIG must not be empty")
+        return str(_expand_openclaw_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG"))
+    raw_env = os.environ.get("OPENCLAW_CONFIG")
+    if raw_env is not None and raw_env.strip():
+        return str(_expand_openclaw_path(raw_env, label="OPENCLAW_CONFIG"))
+    if not _has_available_home():
+        raise ValueError(
+            "Cannot resolve default openclaw config path: home directory is unavailable or blank"
+        )
     return str(Path.home() / ".openclaw" / "openclaw.json")
 
 
@@ -133,12 +153,40 @@ def _check_user_bus(env: dict) -> None:
         raise RuntimeError(msg)
 
 
+def _validate_gateway_port(port: object, field: str) -> None:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"{field} must be an integer between 1 and 65535")
+
+
+def _config_object(value: object, field: str) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"OpenClaw {field} must be a JSON object")
+
+
+def _gateway_settings(config: object) -> dict[str, Any]:
+    """A restart can supply its own port, but explicit settings must be valid."""
+    root = _config_object(config, "config root")
+    gateway = _config_object(root.get("gateway", {}), "gateway")
+    if "port" in gateway:
+        _validate_gateway_port(gateway["port"], "gateway.port")
+    return gateway
+
+
 def check_gateway(config_path: str) -> int:
-    with open(config_path) as f:
-        config = json.load(f)
-    port = config["gateway"]["port"]
     try:
-        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3)
+        resolved = _expand_openclaw_path(config_path, label="config_path")
+        _validate_config_target(resolved, config_path)
+        with open(resolved, encoding="utf-8") as f:
+            gateway = _gateway_settings(json.load(f))
+        if "port" not in gateway:
+            raise ValueError("missing gateway.port")
+        port = gateway["port"]
+    except (OSError, ValueError, RecursionError) as exc:
+        log(f"[WARN] Cannot check gateway config {config_path}: {exc}")
+        return 0
+    try:
+        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=3, trust_env=False)
         if r.status_code == 200:
             return port
     except Exception as e:
@@ -160,20 +208,23 @@ def stop_gateway():
 
 def restart_gateway(config_path: str, gateway_port: int):
     """Restart openclaw gateway to pick up new config."""
-    env = _gateway_env()
-    _check_user_bus(env)
-
-    config_path_str = os.path.expanduser(os.fspath(config_path))
+    _validate_gateway_port(gateway_port, "gateway_port")
+    resolved_config = _expand_openclaw_path(config_path, label="config_path")
+    _validate_config_target(resolved_config, config_path)
+    config_path_str = str(resolved_config)
     if not os.path.dirname(config_path_str):
         config_path_str = os.path.abspath(config_path_str)
     with open(config_path_str, encoding="utf-8") as f:
         config = json.load(f)
-    gateway = config.get("gateway")
-    if not isinstance(gateway, dict) or "mode" not in gateway:
-        if not isinstance(gateway, dict):
-            gateway = {}
-            config["gateway"] = gateway
+    gateway = _gateway_settings(config)
+    env = _gateway_env()
+    _check_user_bus(env)
+    if "mode" not in gateway:
+        # Only a rewrite needs exact numbers; a plain restart does not.
+        config = load_config_for_update(config_path_str)
+        gateway = _gateway_settings(config)
         gateway["mode"] = "local"
+        config["gateway"] = gateway
         atomic_write_config(config_path_str, config)
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
@@ -191,7 +242,7 @@ def restart_gateway(config_path: str, gateway_port: int):
     last_err = None
     for _ in range(45):
         try:
-            r = httpx.get(health_url, timeout=3)
+            r = httpx.get(health_url, timeout=3, trust_env=False)
             if r.status_code == 200:
                 time.sleep(8)
                 return True
@@ -670,18 +721,21 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
     return len(reaped)
 
 
-def reset_services(task_yaml: str = None):
+def reset_services(task_yaml: str | None = None, *, after_start: bool = False):
     """Reset remaining services via reset endpoints.
 
     If *task_yaml* is given, reset endpoints are read from the task YAML
-    (preferred).  Otherwise falls back to the hardcoded ``RESET_PATHS``.
+    (preferred). After startup, a probed service must clear its audit.
+    Without task YAML, fall back to the hardcoded ``RESET_PATHS``.
     """
     if task_yaml:
-        reset_services_with_offset(task_yaml, port_offset=0)
+        reset_services_with_offset(task_yaml, port_offset=0, after_start=after_start)
         return
     for port, path in RESET_PATHS.items():
         try:
-            httpx.post(f"http://localhost:{port}{path}", json={}, timeout=3)
+            httpx.post(
+                f"http://localhost:{port}{path}", json={}, timeout=3, trust_env=False
+            )
         except Exception:
             pass
 
@@ -711,7 +765,7 @@ def cleanup_session(session_file: str, session_id: str = ""):
         stem = session_path.stem  # UUID, e.g. "04df1b8b-..."
         try:
             session_path.unlink(missing_ok=True)
-            for f in session_dir.glob(f"{stem}.*"):
+            for f in session_dir.glob(f"{glob.escape(stem)}.*"):
                 f.unlink(missing_ok=True)
         except Exception:
             pass
@@ -753,37 +807,49 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
     if context is not None:
         # Targeted cleanup for a single task
         injector = ToolInjector(cleanup_path)
-        injector.cleanup(context, skip_dirs=skip_dirs)
+        injector.cleanup(
+            context,
+            skip_dirs=skip_dirs,
+            preserve_session_file=preserve_session_file,
+        )
         return
 
-    # Fallback: clean all claweval- agents (batch mode)
+    # Fallback: clean all claweval- agents (single-task and batch cleanup)
     try:
-        with open(cleanup_path, encoding="utf-8") as f:
-            config = json.load(f)
+        config = load_config_for_update(cleanup_path)
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"Expected JSON object in OpenClaw config {cleanup_path}, "
+                f"got {type(config).__name__}"
+            )
 
-        agents_list = config.get("agents", {}).get("list", [])
+        agents_section = _ensure_dict(config, "agents")
+        raw_agents_list = agents_section.get("list")
+        agents_list = raw_agents_list if isinstance(raw_agents_list, list) else []
         removed_ids = [
-            a["id"] for a in agents_list
-            if isinstance(a, dict) and isinstance(a.get("id"), str)
-            and a["id"].lower().startswith("claweval-")
+            a["id"] for a in agents_list if _is_claweval_agent_entry(a)
         ]
 
         # Batch-remove agents from config
-        removed_lower = {aid.lower() for aid in removed_ids}
-        config.setdefault("agents", {})["list"] = [
-            a for a in agents_list
-            if not (isinstance(a, dict) and isinstance(a.get("id"), str)
-                    and a["id"].lower() in removed_lower)
+        agents_section["list"] = [
+            a for a in agents_list if not _is_claweval_agent_entry(a)
         ]
 
         # Remove all ce-runner MCP server entries (ce-mock-*, ce-sb-*, claw-eval-*)
-        servers = config.get("mcp", {}).get("servers", {})
-        stale_keys = [k for k in servers
-                      if k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))]
-        for k in stale_keys:
-            del servers[k]
+        mcp_section = config.get("mcp")
+        servers = mcp_section.get("servers") if isinstance(mcp_section, dict) else None
+        if isinstance(servers, dict):
+            stale_keys = [
+                k for k in servers
+                if isinstance(k, str)
+                and k.startswith(("claw-eval-", "ce-mock-", "ce-sb-"))
+            ]
+            for k in stale_keys:
+                del servers[k]
 
-        config["tools"] = {"profile": "coding"}
+        # Restore tools profile without discarding other user tools settings
+        tools_section = _ensure_dict(config, "tools")
+        tools_section["profile"] = "coding"
         atomic_write_config(cleanup_path, config)
 
         for aid in removed_ids:
@@ -800,16 +866,55 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
         if not skip_dirs:
             # A failed archive may leave the only raw transcript under an agent.
-            retained = Path(preserve_session_file).resolve() if preserve_session_file else None
-            agents_root = Path(cleanup_path).parent / "agents"
-            workspace_root = Path(cleanup_path).parent
-            for aid in removed_ids:
-                agent_dir = agents_root / aid.lower()
-                workspace_dir = workspace_root / f"workspace-{aid.lower()}"
-                for d in (agent_dir, workspace_dir):
-                    if retained is not None and retained.is_relative_to(d.resolve()):
-                        continue
-                    if d.is_dir():
-                        shutil.rmtree(d, ignore_errors=True)
-    except Exception:
-        pass
+            state_dir = Path(cleanup_path).parent
+            if not _is_path_link(state_dir):
+                try:
+                    retained = _resolve_retained_path(preserve_session_file)
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    log(
+                        "[cleanup] skipping directory cleanup: "
+                        f"failed to resolve preserve_session_file "
+                        f"{preserve_session_file!r}: {exc}"
+                    )
+                else:
+                    agents_root = state_dir / "agents"
+                    for aid in removed_ids:
+                        if not _is_safe_claweval_agent_id(aid):
+                            log(f"[cleanup] skipping unsafe agent directory id: {aid!r}")
+                            continue
+                        agent_slug = aid.lower()
+                        for target, allowed_parent in (
+                            (agents_root / agent_slug, agents_root),
+                            (state_dir / f"workspace-{agent_slug}", state_dir),
+                        ):
+                            try:
+                                if _contains_retained_path(target, retained):
+                                    continue
+                            except (OSError, RuntimeError, ValueError) as exc:
+                                log(
+                                    f"[cleanup] skipping directory cleanup for {target}: "
+                                    f"failed to verify retained path: {exc}"
+                                )
+                                continue
+                            try:
+                                if _is_path_link(allowed_parent, strict_errors=True):
+                                    continue
+                                if _is_path_link(target, strict_errors=True):
+                                    log(
+                                        f"[cleanup] skipping unowned directory link: {target}"
+                                    )
+                                    continue
+                                _remove_owned_dir_or_link(
+                                    target,
+                                    allowed_parent,
+                                    unlink_links=False,
+                                )
+                            except OSError as exc:
+                                log(f"[cleanup] rmtree {target} failed: {exc}")
+    except FileNotFoundError:
+        return
+    except ValueError as exc:
+        # Cleanup stays best effort, but a refused config must not go unnoticed.
+        log(f"[cleanup] config cleanup failed: {exc}")
+    except Exception as exc:
+        log(f"[cleanup] config cleanup failed: {exc}")

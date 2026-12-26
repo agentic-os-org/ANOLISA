@@ -129,7 +129,7 @@ command is missing from the image (for example no `curl`), the interval is too
 short, or the process listens on `127.0.0.1` while the probe targets the
 container IP from the network namespace.
 
-**Restart loops**: check `.State.ExitCode` and `.State.RestartCount` with
+**Restart loops**: check `.State.ExitCode` and `.RestartCount` with
 `docker inspect`, then read the logs (next section) for the crash reason.
 `ExitCode 137` means OOM kill or `docker kill` - confirm with
 `.State.OOMKilled`.
@@ -195,10 +195,20 @@ Before any prune, take a read-only inventory and show the affected objects to
 the user for confirmation. Bound the blast radius with `--filter until=...`
 only where the subcommand supports it: container / image / network prune
 accept `until=<timestamp>`, builder prune accepts `until=24h`; volume prune
-supports only `all` / `label` filters, and `system prune`'s time window does
-not apply to volumes. Do not invent filters that will be silently ignored.
-Execute one category at a time (containers, then images, then builder cache)
-and re-check `docker system df` in between.
+supports only `all` / `label` filters. `docker system prune` rejects
+`--filter until=...` combined with `--volumes` before pruning anything:
+`ERROR: The "until" filter is not supported with "--volumes"`
+(exit 1). Run the time-bounded prune without `--volumes` (for example
+`docker system prune --filter until=24h`), then prune anonymous volumes in a
+separate `docker volume prune` step after confirming the inventory. Do not
+invent filters that will be silently ignored. Execute one category at a time
+(containers, then images, then builder cache) and re-check `docker system df`
+in between. `scripts/docker_prune_plan.py --until 24h --volumes` prints the
+ordered inventory and prune commands without executing them.
+For a Unix cutoff, pass at least nine ASCII digits of epoch seconds with
+an optional fraction of up to nine digits, such as
+`--until 1700000000.000000001`. The planner preserves the fraction and
+rejects seconds outside the nonnegative signed 64-bit range.
 
 Before deleting, walk through `references/cleanup-safety-checklist.md`.
 
@@ -235,7 +245,7 @@ Key points:
 | Symptom | Locate with | Action |
 |---------|-------------|--------|
 | Container exits immediately | `docker inspect` `.State.ExitCode` + logs | Fix per exit code; 137 means OOM first |
-| Restart loop | `.State.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
+| Restart loop | `.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
 | Health check never passes | `{{json .State.Health}}` log array | Fix probe command / interval / listen address |
 | Disk full under the docker data-root | `sudo docker info --format '{{.DockerRootDir}}'` + `sudo df -h <data-root>` | Follow the cleanup flow - one category at a time, never `prune -a --volumes` blindly |
 | Container log fills the disk | `DATA_ROOT=$(sudo docker info --format '{{.DockerRootDir}}'); sudo sh -c "du -sh '$DATA_ROOT'/containers/*/*-json.log \| sort -h \| tail"` (the glob must expand inside the privileged shell) | With user confirmation: `sudo truncate -s 0 <file>` - never `rm` (it orphans the fd until the container restarts); log rotation config is a daemon topic (out of scope here) |

@@ -191,7 +191,7 @@ fn package_list_preserves_backend_failures_and_successful_empty_results() {
 
         for case in cases {
             write_backend(&bin.join(backend), case.stdout, case.stderr, case.exit_code);
-            let result = pkg_list(&distro, true);
+            let result = pkg_list(&distro);
             let scenario = format!("{backend}: {}", case.name);
             match case.expected {
                 Expected::Empty => {
@@ -277,7 +277,7 @@ fn check_zypper_table_records(bin: &Path) {
             }
 
             write_backend(&bin.join("zypper"), &list_output, "", 0);
-            let list = pkg_list(&distro, true).unwrap();
+            let list = pkg_list(&distro).unwrap();
             write_backend(&bin.join("zypper"), &search_output, "", 0);
             let search = pkg_search(&distro, "fixture-*").unwrap();
             let expected = if populated { statuses.len() } else { 0 };
@@ -304,7 +304,7 @@ fn check_zypper_table_records(bin: &Path) {
 
     for output in ["", "Loading repository data...\nNo matching items found.\n"] {
         write_backend(&bin.join("zypper"), output, "", 0);
-        assert_eq!(pkg_list(&distro, true).unwrap().total, 0);
+        assert_eq!(pkg_list(&distro).unwrap().total, 0);
         assert_eq!(pkg_search(&distro, "fixture-*").unwrap().total, 0);
     }
 }

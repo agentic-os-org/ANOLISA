@@ -82,11 +82,8 @@ fn clipped_bash_failure_only_fails_the_selected_replacement() {
 #[test]
 fn strict_post_joins_original_callbacks_and_preserves_native_results() {
     let f = Fixture::new();
-    let mut command = Command::new("node");
-    command
-        .current_dir(&f.root)
-        .args(["--test", "--test-reporter=tap"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk/post.test.mjs"));
+    let mut command = node_test("post.test.mjs");
+    command.current_dir(&f.root);
     let output = f.run(command);
     assert!(
         output.status.success(),

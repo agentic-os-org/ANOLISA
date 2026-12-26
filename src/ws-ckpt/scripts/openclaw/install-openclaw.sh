@@ -63,27 +63,29 @@ if PLUGIN_SRC=$(find_plugin_src openclaw); then
 
     # Use whichever allowlist the operator already configured; OpenClaw rejects
     # non-empty tools.allow and tools.alsoAllow in the same scope.
-    allow_value="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
-        "$OPENCLAW_BIN" config get tools.allow --json 2>&1)" && allow_rc=0 || allow_rc=$?
-    if [ "$allow_rc" = "0" ]; then
-        allow_state="value"
-    elif is_unset_config_path "$allow_value"; then
-        allow_state="absent"
-        allow_value="[]"
+    if read_openclaw_config_json "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR" "tools.allow"; then
+        allow_state="$OPENCLAW_CONFIG_STATE"
+        allow_value="$OPENCLAW_CONFIG_VALUE"
+        if [ "$allow_state" = "absent" ]; then
+            allow_value="[]"
+        fi
     else
         allow_state="error"
+        allow_value=""
     fi
 
     also_allow_value=""
     also_allow_state="error"
     if [ "$allow_state" != "error" ]; then
-        also_allow_value="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
-            "$OPENCLAW_BIN" config get tools.alsoAllow --json 2>&1)" && also_allow_rc=0 || also_allow_rc=$?
-        if [ "$also_allow_rc" = "0" ]; then
-            also_allow_state="value"
-        elif is_unset_config_path "$also_allow_value"; then
-            also_allow_state="absent"
-            also_allow_value="[]"
+        if read_openclaw_config_json "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR" "tools.alsoAllow"; then
+            also_allow_state="$OPENCLAW_CONFIG_STATE"
+            also_allow_value="$OPENCLAW_CONFIG_VALUE"
+            if [ "$also_allow_state" = "absent" ]; then
+                also_allow_value="[]"
+            fi
+        else
+            also_allow_state="error"
+            also_allow_value=""
         fi
     fi
 
@@ -142,6 +144,8 @@ try {
         fi
     elif [ "$rc" != "2" ]; then
         echo "ERROR: 'openclaw config get' returned an invalid tools allowlist value; refusing a partial ws-ckpt installation" >&2
+        printf 'tools.allow (%s): %s\ntools.alsoAllow (%s): %s\n' \
+            "$allow_state" "$allow_value" "$also_allow_state" "$also_allow_value" >&2
         exit 1
     fi
 
@@ -154,14 +158,16 @@ try {
     fi
 
     access_key="plugins.entries.ws-ckpt.hooks.allowConversationAccess"
-    access_value="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
-        "$OPENCLAW_BIN" config get "$access_key" --json 2>&1)" && access_rc=0 || access_rc=$?
-    if [ "$access_rc" = "0" ]; then
-        access_state="value"
-    elif is_unset_config_path "$access_value"; then
-        access_state="absent"
-        access_value="null"
+    if read_openclaw_config_json "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR" "$access_key"; then
+        access_state="$OPENCLAW_CONFIG_STATE"
+        access_value="$OPENCLAW_CONFIG_VALUE"
     else
+        access_state="error"
+        access_value=""
+    fi
+    if [ "$access_state" = "absent" ]; then
+        access_value="null"
+    elif [ "$access_state" = "error" ]; then
         echo "ERROR: could not read $access_key via 'openclaw config get'; conversation hooks are not ready" >&2
         printf '%s\n' "$access_value" >&2
         exit 1

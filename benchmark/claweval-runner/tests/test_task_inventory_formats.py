@@ -56,9 +56,18 @@ def test_default_grouped_output_stays_available(
     assert "Grand total: 3 tasks" in output
 
 
+@pytest.mark.parametrize("quoted_keys", [False, True])
 def test_json_inventory_uses_custom_root_and_metadata(
-    tasks: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tasks: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    quoted_keys: bool,
 ) -> None:
+    if quoted_keys:
+        (tasks / "directory-alpha" / "task.yaml").write_text(
+            '"task_id": T002\n\'difficulty\': hard\n"task_name": 邮件整理\n',
+            encoding="utf-8",
+        )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -110,7 +119,11 @@ def test_names_inventory_selects_exact_directory_names(
         ("category", "'\"bar\"'", '"bar"'),
         ("task_name", "Plain title'", "Plain title'"),
         ("category", "'Single quoted'", "Single quoted"),
+        ("task_name", "'Alice''s inbox'", "Alice's inbox"),
         ("task_name", '"Double quoted"', "Double quoted"),
+        ("task_name", r'"A\q"', r"A\q"),
+        ("task_name", r'"\ud800"', r"\ud800"),
+        ("task_name", r'"Say \"yes\""', 'Say "yes"'),
         ("task_name", '"Foo # one\'" # comment', "Foo # one'"),
     ],
 )
@@ -132,6 +145,44 @@ def test_json_inventory_preserves_literal_quotes(
     assert result.returncode == 0, result.stderr
     (row,) = json.loads(result.stdout)
     assert row[field] == expected
+
+
+@pytest.mark.parametrize("first_key", ["task_id", "difficulty"])
+def test_bom_does_not_hide_first_inventory_field(
+    tmp_path: Path, first_key: str
+) -> None:
+    task = tmp_path / "directory-alpha"
+    task.mkdir()
+    fields = ["task_id: T002", "difficulty: hard"]
+    if first_key == "difficulty":
+        fields.reverse()
+    metadata = "\n".join([*fields, "task_name: 邮件整理", ""])
+    (task / "task.yaml").write_text(metadata, encoding="utf-8-sig")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--tasks-dir",
+            str(tmp_path),
+            "--prefix",
+            "T",
+            "--difficulty",
+            "hard",
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    (row,) = json.loads(result.stdout)
+    assert row["directory_name"] == "directory-alpha"
+    assert row["task_id"] == "T002"
+    assert row["difficulty"] == "hard"
+    assert row["task_name"] == "邮件整理"
 
 
 @pytest.mark.parametrize("format_name, expected", [("json", "[]\n"), ("names", "")])
@@ -157,6 +208,56 @@ def test_empty_machine_inventory_has_no_human_message(
     )
     MODULE.main()
     assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize(
+    "name", [" T002", "T002 ", "T001\nT002", "T001\rT002"]
+)
+def test_names_rejects_lossy_selectors_before_writing(
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [{"directory_name": "T000"}, {"directory_name": name}]
+    monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "names"])
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--tasks-file" in captured.err and repr(name) in captured.err
+
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "json"])
+    MODULE.main()
+    assert json.loads(capsys.readouterr().out) == rows
+
+
+def test_first_selected_name_must_survive_batch_bom_decoding(tmp_path: Path) -> None:
+    for name, difficulty in [("T001", "easy"), ("\ufeffT001", "hard")]:
+        task = tmp_path / name
+        task.mkdir()
+        (task / "task.yaml").write_text(f"difficulty: {difficulty}\n", encoding="utf-8")
+
+    command = [sys.executable, str(SCRIPT), "--tasks-dir", str(tmp_path), "--format"]
+    selected = subprocess.run(
+        [*command, "names", "--difficulty", "hard"], capture_output=True
+    )
+    assert selected.returncode == 2, selected.stdout.decode("utf-8-sig")
+    assert selected.stdout == b""
+    assert b"--tasks-file" in selected.stderr
+
+    # Only the very start of a UTF-8-SIG stream consumes a BOM.
+    both = subprocess.check_output([*command, "names"])
+    assert both.decode("utf-8-sig").splitlines() == ["T001", "\ufeffT001"]
+    metadata = subprocess.check_output([*command, "json", "--difficulty", "hard"])
+    assert json.loads(metadata)[0]["directory_name"] == "\ufeffT001"
+
+
+def test_names_keeps_internal_spaces_and_tabs(monkeypatch, capsys) -> None:
+    rows = [{"directory_name": "T001 part\t2"}]
+    monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "names"])
+    MODULE.main()
+    assert capsys.readouterr().out == "T001 part\t2\n"
 
 
 @pytest.mark.parametrize("format_name", ["json", "names"])
@@ -239,3 +340,187 @@ def test_machine_output_is_utf8_with_ascii_stdout(
         assert any(row["task_name"] == "邮件😀" for row in json.loads(output))
     else:
         assert output.splitlines() == ["directory-gamma", "目录😀"]
+
+
+def test_escaped_yaml_metadata_survives_difficulty_and_prefix_filters(
+    tmp_path: Path,
+) -> None:
+    task = tmp_path / "directory"
+    task.mkdir()
+    (task / "task.yaml").write_text(
+        r'task_id: "\u0054001"'
+        "\n"
+        r'difficulty: "h\u0061rd" # generated by an exporter'
+        "\n"
+        r'task_name: "Open \"A #1\" \u2603" # ignore this'
+        "\n"
+        r"category: 'a\nb'"
+        "\n",
+        encoding="utf-8",
+    )
+
+    rows = MODULE.scan_tasks(
+        prefix_filter="T", difficulty_filter="hard", tasks_dir=tmp_path
+    )
+    assert len(rows) == 1
+    assert rows[0]["task_id"] == "T001"
+    assert rows[0]["difficulty"] == "hard"
+    assert rows[0]["task_name"] == 'Open "A #1" ☃'
+    assert rows[0]["category"] == r"a\nb"
+
+
+@pytest.mark.parametrize("bad_dir", ["", "   ", "\t\n", "tasks\x00bad"])
+def test_tasks_dir_rejects_blank_or_nul_without_scanning_cwd(
+    tasks: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_dir: str,
+) -> None:
+    monkeypatch.chdir(tasks)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["list_tasks.py", "--tasks-dir", bad_dir, "--format", "names"],
+    )
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--tasks-dir" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_tasks_dir_expands_tilde_and_preserves_spaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_tasks = tmp_path / "my tasks"
+    task = home_tasks / "T001_demo"
+    task.mkdir(parents=True)
+    (task / "task.yaml").write_text("task_id: T001\ndifficulty: easy\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["list_tasks.py", "--tasks-dir", "~/my tasks", "--format", "names"],
+    )
+    MODULE.main()
+    assert capsys.readouterr().out.splitlines() == ["T001_demo"]
+
+
+def test_scan_tasks_direct_validates_string_and_expands_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_tasks = tmp_path / "tasks"
+    task = home_tasks / "T009_home"
+    task.mkdir(parents=True)
+    (task / "task.yaml").write_text("task_id: T009\ndifficulty: hard\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    rows = MODULE.scan_tasks(tasks_dir="~/tasks")
+    assert [row["directory_name"] for row in rows] == ["T009_home"]
+
+    for bad_dir in ("", "   ", "bad\x00path"):
+        with pytest.raises(ValueError, match="--tasks-dir"):
+            MODULE.scan_tasks(tasks_dir=bad_dir)
+
+
+def test_tasks_dir_unexpandable_home_fails_cleanly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(os.path, "expanduser", lambda path: path)
+    monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--tasks-dir", "~/tasks"])
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    assert "cannot expand home directory" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("blank_home", ["", "   "])
+@pytest.mark.parametrize("tilde_path", ["~", "~/tasks"])
+def test_tasks_dir_blank_home_rejects_tilde_without_root_expansion(
+    tasks: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    blank_home: str,
+    tilde_path: str,
+) -> None:
+    monkeypatch.chdir(tasks)
+    monkeypatch.setenv("HOME", blank_home)
+    monkeypatch.setenv("USERPROFILE", blank_home)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    with pytest.raises(ValueError, match="cannot expand home directory"):
+        MODULE.scan_tasks(tasks_dir=tilde_path)
+
+    monkeypatch.setattr(
+        sys, "argv", ["list_tasks.py", "--tasks-dir", tilde_path, "--format", "names"]
+    )
+    with pytest.raises(SystemExit) as error:
+        MODULE.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot expand home directory" in captured.err
+
+    # Also reject blank HOME when Windows profile vars are absent.
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    with pytest.raises(ValueError, match="cannot expand home directory"):
+        MODULE.scan_tasks(tasks_dir=tilde_path)
+
+
+@pytest.mark.parametrize("home_mode", ["valid", "", "   "])
+@pytest.mark.parametrize(
+    ("rel_path", "expected_task"),
+    [("./~/tasks", "T001_cwd_nested"), ("./~", "T002_cwd_tilde")],
+)
+def test_tasks_dir_relative_dot_tilde_stays_in_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    home_mode: str,
+    rel_path: str,
+    expected_task: str,
+) -> None:
+    home_dir = tmp_path / "home"
+    for target, task_id in (
+        (home_dir / "T998_home_root", "T998"),
+        (home_dir / "tasks" / "T999_home_nested", "T999"),
+    ):
+        target.mkdir(parents=True)
+        (target / "task.yaml").write_text(
+            f"task_id: {task_id}\ndifficulty: easy\n", encoding="utf-8"
+        )
+
+    work_dir = tmp_path / "work"
+    for target, task_id in (
+        (work_dir / "~" / "T002_cwd_tilde", "T002"),
+        (work_dir / "~" / "tasks" / "T001_cwd_nested", "T001"),
+    ):
+        target.mkdir(parents=True)
+        (target / "task.yaml").write_text(
+            f"task_id: {task_id}\ndifficulty: easy\n", encoding="utf-8"
+        )
+
+    home_value = str(home_dir) if home_mode == "valid" else home_mode
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("HOME", home_value)
+    monkeypatch.setenv("USERPROFILE", home_value)
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+
+    rows = MODULE.scan_tasks(tasks_dir=rel_path)
+    assert [row["directory_name"] for row in rows] == [expected_task]
+
+    monkeypatch.setattr(
+        sys, "argv", ["list_tasks.py", "--tasks-dir", rel_path, "--format", "names"]
+    )
+    MODULE.main()
+    assert capsys.readouterr().out.splitlines() == [expected_task]

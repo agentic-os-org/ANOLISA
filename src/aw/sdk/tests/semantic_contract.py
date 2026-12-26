@@ -3,15 +3,13 @@
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from threading import Thread
-import time
 
-from direct_contract import exchange
+from contract_harness import exchange, policy_config, policy_event, serve
 
 
 def run(binary: str, command: list[str], root: Path, environment: dict[str, str]) -> None:
@@ -85,57 +83,22 @@ print(json.dumps(out))
 """)
     calls = root / "calls"
     observations = {"compact.before", "tool.after", "session.start", "session.end"}
-    config = {
-        "apiVersion": "aw/v1alpha1",
-        "kind": "AWConfiguration",
-        "metadata": {"name": "semantic-sdk"},
-        "spec": {
-            "daemon": {"startup": "external", "endpoint": "auto", "state_dir": str(state)},
-            "execution": {"guarantee": "native_hook", "default_event_budget_ms": 3000},
-            "audit": {"enabled": True, "payload": "metadata_only"},
-            "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
-            "providers": {
-                "policy": {
-                    "protocol": "aw-provider/v1alpha2",
-                    "transport": {
-                        "type": "stdio",
-                        "location": "agent",
-                        "argv": [sys.executable, str(provider)],
-                    },
-                    "timeout_ms": 2000,
-                    "max_output_bytes": 4096,
-                    "config": {"calls": str(calls)},
-                    "include_compaction_context": True,
-                }
-            },
-            "events": {
-                event: {
-                    "enabled": True,
-                    "required": True,
-                    "steps": [
-                        {
-                            "id": "check",
-                            "provider": "policy",
-                            "operation": "record" if event in observations else "check",
-                            "effects": (
-                                ["observe"] if event in observations else ["observe", "block"]
-                            ),
-                            "on_error": "report" if event in observations else "block",
-                        }
-                    ],
-                }
-                for event in [
-                    "session.start", "compact.before", "model.before_request", "input.submit",
-                    "tool.before", "tool.after", "turn.stop", "session.end",
-                ]
-            },
+    config = policy_config(
+        "semantic-sdk", state, provider, {"calls": str(calls)},
+        {
+            event: policy_event("check", observe=event in observations)
+            for event in (
+                "session.start", "compact.before", "model.before_request", "input.submit",
+                "tool.before", "tool.after", "turn.stop", "session.end",
+            )
         },
-    }
+    )
+    spec = config["spec"]
+    spec["providers"]["policy"]["include_compaction_context"] = True
     if empty:
-        for event in config["spec"]["events"].values():
+        for event in spec["events"].values():
             event["steps"] = []
     else:
-        spec = config["spec"]
         spec["events"]["model.before_request"]["steps"][0]["on_error"] = mode
         # A second observer shares the attempt but has no content grant.
         observer = dict(spec["providers"]["policy"])
@@ -144,100 +107,80 @@ print(json.dumps(out))
         spec["providers"]["metadata"] = observer
         steps = spec["events"]["compact.before"]["steps"]
         steps.append(dict(steps[0], id="metadata", provider="metadata"))
-    path = root / "semantic.json"
-    path.write_text(json.dumps(config))
     endpoint = state / "aw.sock"
-    with (root / "semantic.log").open("wb") as log:
-        service = subprocess.Popen(
-            [binary, "service", "serve", "--config", str(path), "--state-dir", str(state)],
-            stdout=log,
-            stderr=log,
-        )
-        try:
-            deadline = time.monotonic() + 10
-            while not endpoint.exists():
-                if service.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError((root / "semantic.log").read_text())
-                time.sleep(0.01)
-            received = []
+    with serve(binary, root / "semantic.json", config, endpoint, root / "semantic.log"):
+        received = []
 
-            class Model(BaseHTTPRequestHandler):
-                def do_POST(self) -> None:
-                    self.connection.settimeout(3)
-                    received.append(self.rfile.read(int(self.headers["Content-Length"])))
-                    self.send_response(204)
-                    self.end_headers()
+        class Model(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                self.connection.settimeout(3)
+                received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(204)
+                self.end_headers()
 
-            with HTTPServer(("127.0.0.1", 0), Model) as server:
-                worker = Thread(target=server.serve_forever, args=(0.05,))
-                worker.start()
-                try:
-                    result = subprocess.run(
-                        [*command, str(endpoint), f"http://127.0.0.1:{server.server_port}/v1/responses"],
-                        cwd=root, env=dict(environment, AW_SEMANTIC_EMPTY=str(int(empty))),
-                        text=True, capture_output=True, timeout=30,
-                    )
-                finally:
-                    server.shutdown()
-                    worker.join()
-            assert result.returncode == 0, result.stdout + result.stderr
-            allowed = '{"model": "allowed", "input": "测试"}'.encode()
-            denied = '{"model": "denied", "input": "测试"}'.encode()
-            fault = '{"model": "fault", "input": "测试"}'.encode()
-            expected = [allowed, fault, allowed] if mode == "report" else [allowed, allowed]
-            assert received == ([] if empty else expected), received
-            status = exchange(endpoint, None, {"method": "status"})
-            assert status["result"]["bindings"] == 0, status
-            assert (calls.read_text().splitlines() if calls.exists() else []) == (
-                []
-                if empty
-                else [
-                    "session.start/restored/first-open",
-                    "compact.before/first-open/manual",
-                    "metadata/first-open/manual",
-                    "session.end/restored/first-open/owner_closed",
-                    "session.start/restored/resumed",
-                    "compact.before/resumed/manual",
-                    "metadata/resumed/manual",
-                    "session.end/restored/resumed/owner_closed",
-                    model_call(1, allowed),
-                    model_call(2, fault),
-                    model_call(3, denied),
-                    model_call(4, allowed),
-                    "session.start",
-                    "input.submit",
-                    "tool.before",
-                    "tool.before",
-                    "tool.after",
-                    "turn.stop",
-                    "session.end",
-                ]
-            )
-            if not empty:
-                reasons = {}
-                failures = []
-                for journal in state.rglob("*.jsonl"):
-                    records = journal.read_text()
-                    assert "测试" not in records
-                    assert "private-first-open" not in records
-                    entries = [json.loads(line)["record"] for line in records.splitlines()]
-                    event = entries[0].get("plan", {}).get("event", {})
-                    if event.get("name") == "model.before_request":
-                        failures.extend(
-                            entry["failure_action"] for entry in entries
-                            if entry.get("kind") == "provider" and entry.get("status") == "error"
-                        )
-                    if event.get("session_id") == "session" and event.get("name") in {"turn.stop", "session.end"}:
-                        reasons[event["name"]] = event["reason"]
-                assert failures == [mode], failures
-                assert reasons == {"turn.stop": "timeout", "session.end": "cancelled"}, reasons
-        finally:
-            service.terminate()
+        with HTTPServer(("127.0.0.1", 0), Model) as server:
+            worker = Thread(target=server.serve_forever, args=(0.05,))
+            worker.start()
             try:
-                service.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                service.kill()
-                service.wait(timeout=5)
+                result = subprocess.run(
+                    [*command, str(endpoint), f"http://127.0.0.1:{server.server_port}/v1/responses"],
+                    cwd=root, env=dict(environment, AW_SEMANTIC_EMPTY=str(int(empty))),
+                    text=True, capture_output=True, timeout=30,
+                )
+            finally:
+                server.shutdown()
+                worker.join()
+        assert result.returncode == 0, result.stdout + result.stderr
+        allowed = '{"model": "allowed", "input": "\u6d4b\u8bd5"}'.encode()
+        denied = '{"model": "denied", "input": "\u6d4b\u8bd5"}'.encode()
+        fault = '{"model": "fault", "input": "\u6d4b\u8bd5"}'.encode()
+        expected = [allowed, fault, allowed] if mode == "report" else [allowed, allowed]
+        assert received == ([] if empty else expected), received
+        status = exchange(endpoint, None, {"method": "status"})
+        assert status["result"]["bindings"] == 0, status
+        assert (calls.read_text().splitlines() if calls.exists() else []) == (
+            []
+            if empty
+            else [
+                "session.start/restored/first-open",
+                "compact.before/first-open/manual",
+                "metadata/first-open/manual",
+                "session.end/restored/first-open/owner_closed",
+                "session.start/restored/resumed",
+                "compact.before/resumed/manual",
+                "metadata/resumed/manual",
+                "session.end/restored/resumed/owner_closed",
+                model_call(1, allowed),
+                model_call(2, fault),
+                model_call(3, denied),
+                model_call(4, allowed),
+                "session.start",
+                "input.submit",
+                "tool.before",
+                "tool.before",
+                "tool.after",
+                "turn.stop",
+                "session.end",
+            ]
+        )
+        if not empty:
+            reasons = {}
+            failures = []
+            for journal in state.rglob("*.jsonl"):
+                records = journal.read_text()
+                assert "\u6d4b\u8bd5" not in records
+                assert "private-first-open" not in records
+                entries = [json.loads(line)["record"] for line in records.splitlines()]
+                event = entries[0].get("plan", {}).get("event", {})
+                if event.get("name") == "model.before_request":
+                    failures.extend(
+                        entry["failure_action"] for entry in entries
+                        if entry.get("kind") == "provider" and entry.get("status") == "error"
+                    )
+                if event.get("session_id") == "session" and event.get("name") in {"turn.stop", "session.end"}:
+                    reasons[event["name"]] = event["reason"]
+            assert failures == [mode], failures
+            assert reasons == {"turn.stop": "timeout", "session.end": "cancelled"}, reasons
 
 
 def main() -> None:
@@ -250,15 +193,20 @@ def main() -> None:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     for name in ("typescript", "python"):
-        subprocess.run(
+        completed = subprocess.run(
             [
                 sys.executable,
                 str(Path(__file__).with_name(name + "_package.py")),
                 str(Path(args.bin) / "aw"),
             ],
             check=True,
+            stdout=subprocess.PIPE,
+            text=True,
             timeout=240,
         )
+        receipt = json.loads(completed.stdout)
+        if receipt.get("status") != "passed" or "semantic" not in receipt.get("contracts", ()):
+            raise RuntimeError(f"{name} package did not complete semantic contract: {receipt}")
     (output / "result.json").write_text(
         json.dumps({"status": "passed", "packages": 2, "protocol": "aw-hook-source/v1",
                     "lifecycle": ["session.start", "compact.before", "turn.stop", "session.end"]})

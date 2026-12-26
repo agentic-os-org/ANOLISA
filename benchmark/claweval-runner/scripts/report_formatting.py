@@ -16,12 +16,74 @@
 
 import csv
 import io
+import ntpath
 import os
+import sys
 from typing import Any
 
 
+def index_trial_report(
+    reports: dict[str, dict],
+    conflicts: set[str],
+    trace_file: str,
+    report: dict,
+) -> None:
+    """Keep identical copies but never pick conflicting evidence by file order."""
+    if trace_file in conflicts:
+        return
+    if trace_file in reports and reports[trace_file] != report:
+        del reports[trace_file]
+        conflicts.add(trace_file)
+        print(f"Skipping conflicting reports for {trace_file}", file=sys.stderr)
+        return
+    reports[trace_file] = report
+
+
+def _scores_disagree(current: object, saved: object) -> bool:
+    # Only compare recorded JSON numbers. Older archives can omit either side.
+    return (
+        type(current) in (int, float)
+        and type(saved) in (int, float)
+        and current != saved
+    )
+
+
+def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | None:
+    """Match saved diagnoses to the task, verdict and recorded scores."""
+    if not report or trial.get("error"):
+        return None
+    # Older reports may omit task_id. Do not attach an explicit mismatch.
+    if report.get("task_id", task_id) != task_id:
+        return None
+    passed = trial.get("passed")
+    status = report.get("status")
+    if (passed is True and status == "fail") or (passed is False and status == "succ"):
+        return None
+    # A regrade can change the reason for a failure without changing the
+    # verdict or even the total. Error reports carry a placeholder score.
+    if status not in ("succ", "error"):
+        if _scores_disagree(trial.get("task_score"), report.get("task_score")):
+            return None
+        scores = report.get("scores")
+        if isinstance(scores, dict):
+            for key in ("completion", "robustness", "communication", "safety"):
+                if _scores_disagree(trial.get(key), scores.get(key)):
+                    return None
+    return report
+
+
 def classification_error(report: dict[str, Any]) -> str | None:
-    classification = report.get("failure_classification") or {}
+    if report.get("status") == "succ":
+        return None
+    # Archived reports may contain arbitrary JSON from a classifier. Keep
+    # malformed values out of table cells and distribution keys.
+    classification = report.get("failure_classification", {})
+    if not isinstance(classification, dict):
+        return "Expected failure_classification to be an object"
+    for field in ("category", "key_reason_zh"):
+        value = classification.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"Expected failure_classification.{field} to be text"
     reason = classification.get("key_reason_zh")
     if (
         classification.get("category") == "other"
@@ -56,7 +118,7 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
         result = reason
     else:
         reasons = report.get("failure_reason", [])
-        if reasons:
+        if isinstance(reasons, list) and reasons:
             snippets = []
             for r in reasons:
                 if isinstance(r, dict):
@@ -70,13 +132,22 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
     return result
 
 
+def trace_filename(trace_field: str) -> str:
+    """Read archived drive and UNC paths independently of the reporting host."""
+    if ntpath.isabs(trace_field) and ntpath.splitdrive(trace_field)[0]:
+        basename = ntpath.basename(trace_field)
+        if basename or not trace_field.startswith("//"):
+            return basename
+    return os.path.basename(trace_field)
+
+
 def extract_trial_hash(trace_field: str) -> str:
     """Extract the hash part from a trace field.
 
     E.g. 'traces/.../M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     Or 'M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     """
-    base = os.path.basename(trace_field).replace(".jsonl", "")
+    base = trace_filename(trace_field).replace(".jsonl", "")
     parts = base.rsplit("_", 1)
     return parts[1] if len(parts) == 2 else ""
 
@@ -94,13 +165,92 @@ def fmt(val: Any) -> str:
     return str(val)
 
 
+def _fmt_metric(value: Any) -> str:
+    """Keep rounding from moving a score onto the pass cutoff or an endpoint."""
+    if isinstance(value, float):
+        rounded = round(value, 2)
+        if rounded != value and rounded in (0.0, 0.75, 1.0):
+            return str(value)
+    return fmt(value)
+
+
+def unique_batch_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Check keys before JSON decoding discards earlier trial verdicts."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field in report JSON object")
+    return result
+
+
+def validate_pass_flags(data: list[dict[str, Any]]) -> None:
+    """Reject ambiguous verdicts before either CLI publishes a batch report."""
+    def check_error(record: dict[str, Any], field: str) -> None:
+        error = record.get("error")
+        if error is not None and not isinstance(error, str):
+            raise ValueError(f"{field}.error must be a string or null")
+
+    # Empty objects and strings also iterate zero times. Do not publish
+    # an empty report unless the archive actually contains an array.
+    def check_container(value: Any, expected: type, field: str) -> None:
+        if isinstance(value, expected):
+            return
+        # Both CLIs report malformed JSON values through ValueError.
+        kind = "array" if expected is list else "object"
+        raise ValueError(f"{field} must be an {kind}")
+
+    check_container(data, list, "batch root")
+    seen: set[str] = set()
+    for index, task in enumerate(data):
+        check_container(task, dict, f"task[{index}]")
+        check_error(task, f"task[{index}]")
+        task_id = task.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError(f"task[{index}].task_id must be a non-empty string")
+        if task_id in seen:
+            raise ValueError(f"duplicate task_id: {task_id}")
+        seen.add(task_id)
+        # Archives may omit unknown outcomes or record them as JSON null.
+        overall = task.get("avg_passed")
+        if overall is not None and not isinstance(overall, bool):
+            raise ValueError(f"task[{index}].avg_passed must be a boolean or null")
+        trials = task.get("trials", [])
+        check_container(trials, list, f"task[{index}].trials")
+        for trial_index, trial in enumerate(trials):
+            check_container(trial, dict, f"task[{index}].trials[{trial_index}]")
+            check_error(trial, f"task[{index}].trials[{trial_index}]")
+            passed = trial.get("passed")
+            if passed is not None and not isinstance(passed, bool):
+                raise ValueError(
+                    f"task[{index}].trials[{trial_index}].passed must be a boolean or null"
+                )
+
+
+def count_passed_trials(trials: list[dict[str, Any]]) -> int:
+    """Match the runner even when a retained error still carries a pass."""
+    return sum(1 for t in trials if not t.get("error") and t.get("passed"))
+
+
+def reported_trial_pass(trial: dict[str, Any]) -> bool | None:
+    """Remove a stale pass from trial details while preserving unknown outcomes."""
+    passed = trial.get("passed")
+    return False if passed is True and trial.get("error") else passed
+
+
+def count_passed_tasks(data: list[dict[str, Any]]) -> int:
+    """Count recorded passes unless a task-level error takes precedence."""
+    return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))
+
+
 def build_table(
     data: list[dict[str, Any]], reports: dict[str, dict[str, Any]] | None = None
 ) -> list[list[str]]:
     # Sort tasks alphabetically by task_id
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
-    has_reports = bool(reports) or any(task.get("error") and not task.get("trials") for task in data)
+    show_failure_reason = bool(reports) or any(
+        task.get("error") or any(trial.get("error") for trial in task.get("trials", []))
+        for task in data
+    )
 
     # Column headers
     trial_cols = [
@@ -124,7 +274,7 @@ def build_table(
         + trial_cols
         + ["Avg Score", "Pass@1", "PassHatK", "Overall"]
     )
-    if has_reports:
+    if show_failure_reason:
         header.append("Failure Reason")
 
     rows = [header]
@@ -137,29 +287,41 @@ def build_table(
         pass_at_1 = task.get("pass_at_1")
         pass_hat_k = task.get("pass_hat_k")
         avg_passed = task.get("avg_passed")
+        task_error = task.get("error")
+        overall = "ERROR" if task_error else fmt(avg_passed)
+        summary = [_fmt_metric(avg_score), _fmt_metric(pass_at_1), _fmt_metric(pass_hat_k), overall]
 
         trials = task.get("trials", [])
-        if not trials and task.get("error"):
-            # Native worker failures have no trial record. Retain the task
-            # and diagnostic without inventing a trial ID, score or usage.
-            row = [""] * len(header)
-            row[:3] = [task_id, task_name, difficulty]
-            row[header.index("Overall")] = "ERROR"
-            row[header.index("Failure Reason")] = str(task["error"])
-            rows.append(row)
+        if not trials:
+            has_aggregate = any(
+                value is not None for value in (avg_score, pass_at_1, pass_hat_k, avg_passed)
+            )
+            if task_error or has_aggregate:
+                # Some archives retain the task aggregate without trial details.
+                task_summary = ["", "", "", overall] if task_error else summary
+                row = [task_id, task_name, difficulty] + [""] * len(trial_cols) + task_summary
+                if show_failure_reason:
+                    row.append(str(task_error) if task_error else "")
+                rows.append(row)
+            continue
+        # A retry checkpoint can retain trial 2 while trial 1 is pending.
+        # Fall back per task so legacy rows never mix two numbering schemes.
+        numbers = [trial.get("trial") for trial in trials]
+        use_recorded = all(
+            isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in numbers
+        ) and len(set(numbers)) == len(numbers)
         for i, trial in enumerate(trials, 1):
             trace_field = trial.get("trace", "")
-            trace_basename = os.path.basename(trace_field) if trace_field else ""
+            trace_basename = trace_filename(trace_field) if trace_field else ""
             trial_hash = extract_trial_hash(trace_field)
             # Look up report by basename (e.g. M001_clock_xxxx.jsonl)
-            report = reports.get(trace_basename) if reports else None
-            failure_info = extract_failure_info(report) if has_reports else ""
+            report = compatible_report(task_id, trial, reports.get(trace_basename)) if reports else None
 
             row = [
                 task_id if i == 1 else "",  # only show task_id on first sub-row
                 task_name if i == 1 else "",
                 difficulty if i == 1 else "",
-                f"#{i}",
+                f"#{trial['trial'] if use_recorded else i}",
                 trial_hash,
                 fmt(trial.get("input_tokens")),
                 fmt(trial.get("output_tokens")),
@@ -171,15 +333,24 @@ def build_table(
                 fmt(trial.get("robustness")),
                 fmt(trial.get("communication")),
                 fmt(trial.get("safety")),
-                fmt(trial.get("task_score")),
-                fmt(trial.get("passed")),
-                fmt(avg_score) if i == 1 else "",
-                fmt(pass_at_1) if i == 1 else "",
-                fmt(pass_hat_k) if i == 1 else "",
-                fmt(avg_passed) if i == 1 else "",
+                _fmt_metric(trial.get("task_score")),
+                fmt(reported_trial_pass(trial)),
+                *(summary if i == 1 else [""] * len(summary)),
             ]
-            if has_reports:
-                row.append(failure_info)
+            if show_failure_reason:
+                execution_error = trial.get("error")
+                reason = (
+                    str(execution_error)
+                    if execution_error
+                    else extract_failure_info(report)
+                )
+                if i == 1 and task_error and reason != str(task_error):
+                    # Keep both diagnostics without appending report placeholders.
+                    if execution_error or (report and report.get("status") != "succ"):
+                        reason = f"{task_error} | {reason}"
+                    else:
+                        reason = str(task_error)
+                row.append(reason)
             rows.append(row)
 
     return rows

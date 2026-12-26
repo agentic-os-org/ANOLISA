@@ -1,4 +1,4 @@
-//! Applies daemon execution limits to the shared intent drift check.
+//! Checks intent drift within the caller's deadline.
 
 use std::time::Instant;
 
@@ -11,14 +11,14 @@ use crate::PeerCredentials;
 pub(super) const MODEL: &str = "deepseek-v4.1-flash";
 
 impl IntentService {
-    /// Checks intent drift within the peer's execution limit and request deadline.
+    /// Checks intent drift within the request deadline.
     ///
     /// # Errors
-    /// Returns an error for invalid or oversized state, unavailable transport, execution limits,
+    /// Returns an error for invalid or oversized state, unavailable transport,
     /// cancellation or an expired deadline. Unsupported judgments return an uncertain result.
     pub fn check_drift(
         &self,
-        peer: PeerCredentials,
+        _peer: PeerCredentials,
         state: &DriftState,
         deadline: Instant,
         cancelled: impl Fn() -> bool,
@@ -32,7 +32,6 @@ impl IntentService {
         };
         check()?;
         let drift = state.prepare().map_err(|error| drift_error(&error))?;
-        let _permit = self.acquire(peer.uid())?;
         check()?;
         let result = drift.check(self.provider.as_ref(), MODEL, deadline);
         check()?;

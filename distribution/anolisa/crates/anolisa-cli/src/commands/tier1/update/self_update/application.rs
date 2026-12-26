@@ -380,12 +380,14 @@ pub(crate) trait SelfUpdateOps {
     /// Resolves the running executable only after Apply intent is established.
     fn resolve_current_exe(&self) -> Result<PathBuf, core_self_update::SelfUpdateError>;
 
-    /// Applies the existing verified binary replacement path.
+    /// Applies the existing verified binary replacement path, refusing
+    /// bundled contract paths that `check_contract` rejects.
     fn perform_binary_update(
         &self,
         artifact: &core_self_update::ReleaseArtifact,
         current_exe: &Path,
         on_progress: Option<&ProgressFn>,
+        check_contract: &core_self_update::ContractCheck<'_>,
     ) -> Result<(), core_self_update::SelfUpdateError>;
 }
 
@@ -412,8 +414,14 @@ impl SelfUpdateOps for SystemSelfUpdateOps {
         artifact: &core_self_update::ReleaseArtifact,
         current_exe: &Path,
         on_progress: Option<&ProgressFn>,
+        check_contract: &core_self_update::ContractCheck<'_>,
     ) -> Result<(), core_self_update::SelfUpdateError> {
-        core_self_update::perform_update(artifact, current_exe, on_progress)?;
+        core_self_update::perform_update_checked(
+            artifact,
+            current_exe,
+            on_progress,
+            check_contract,
+        )?;
         // current_exe may resolve to the deleted old mapping after the
         // replacement, so keep the verified install path instead.
         *self.updated_cli.borrow_mut() = Some(current_exe.to_path_buf());
@@ -593,7 +601,8 @@ fn run_self_update_inner(
         }
     } else {
         context.apply_mode = Some("binary");
-        ops.perform_binary_update(artifact, &current_exe, on_progress)
+        let check_contract = |_: &str, path: &Path| refuse_rpm_owned_contract(query, path);
+        ops.perform_binary_update(artifact, &current_exe, on_progress, &check_contract)
             .map_err(|error| self_update_cli_err(error, context))?;
         SelfUpdateApplied::Binary {
             from: current_version.to_string(),
@@ -642,6 +651,29 @@ fn self_update_cli_err(
         // internal mirror can carry credentials in it. `update self`
         // renders this CliError verbatim on stderr.
         reason: common::redact_known_urls(&error.to_string(), &context.sensitive_urls),
+    }
+}
+
+/// Refuse to overwrite a bundled contract that an RPM package owns.
+///
+/// Older component packages shipped these contracts themselves; erasing such
+/// a package later would delete a contract the binary update installed. This
+/// mirrors the quickstart installer's preflight for the same paths.
+pub(in crate::commands::tier1::update) fn refuse_rpm_owned_contract(
+    query: &dyn PackageQuery,
+    path: &Path,
+) -> Result<(), String> {
+    let capability = path
+        .to_str()
+        .ok_or_else(|| "the contract path is not valid UTF-8".to_string())?;
+    match query.what_provides_installed(capability) {
+        Ok(packages) if packages.is_empty() => Ok(()),
+        Ok(packages) => Err(format!(
+            "it is owned by RPM package {}; upgrade that package before updating the CLI",
+            packages.join(", ")
+        )),
+        Err(PackageQueryError::CommandMissing { .. }) => Ok(()),
+        Err(error) => Err(format!("cannot determine whether it is RPM-owned: {error}")),
     }
 }
 

@@ -23,6 +23,13 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) bash_sandbox_approval: bool,
     pub(super) session: Option<Session>,
+    pub(super) session_dir: Option<SessionDir>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SessionDir {
+    pub(super) mode: Mode,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +45,16 @@ pub(super) struct Session {
 pub(super) struct Pii {
     pub(super) input_mode: Mode,
     pub(super) output_mode: OutputMode,
+    #[serde(default)]
+    pub(super) min_severity: Severity,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Severity {
+    #[default]
+    Warn,
+    Deny,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -114,6 +131,7 @@ impl Config {
                 && config.pii.is_none()
                 && config.bash_sandbox.is_none()
                 && config.session.is_none()
+                && config.session_dir.is_none()
                 && !config.bash_sandbox_approval)
             || config.session.as_ref().is_some_and(|s| {
                 !s.registry_path.is_absolute()

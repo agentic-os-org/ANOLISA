@@ -23,7 +23,15 @@ pub const SELECTOR: asc_policy_cedar::deployment::DeploymentSelector =
     asc_policy_cedar::deployment::DeploymentSelector {
         backend: asc_policy_types::policy::DeploymentBackend::ActPlane,
         select: |input| input.selection(file_protection::select_operations(input)),
-        place: file_protection::placement,
+        place: |rule| match file_protection::placement(rule) {
+            asc_policy_cedar::deployment::Placement::Bind(
+                asc_policy_cedar::deployment::SubjectSelector::CgroupId(_)
+                | asc_policy_cedar::deployment::SubjectSelector::Kubernetes { .. },
+            ) => asc_policy_cedar::deployment::Placement::Unassigned(
+                "cgroup targets require AgentSight".into(),
+            ),
+            placement => placement,
+        },
         validate: Some(|files| file_protection::translate_pst(files, cedar_target).map(|_| ())),
     };
 
@@ -81,6 +89,9 @@ impl LuaLsmTranslator {
         if matches!(binding.scope.selector, ScopeSelector::CgroupId { .. }) {
             return reject("UNSUPPORTED_SCOPE_SELECTOR");
         }
+        let Some(process) = binding.scope.instance.process() else {
+            return reject("UNSUPPORTED_SCOPE_SELECTOR");
+        };
         let PolicySource::Cedar(source) = &binding.policy.template else {
             return reject("LUA_LSM_CEDAR_REQUIRED");
         };
@@ -113,7 +124,7 @@ impl LuaLsmTranslator {
         let mut plan = LuaLsmPlan {
             binding_id: binding.binding_id.clone(),
             binding_revision: binding.binding_revision,
-            process: binding.scope.process.clone(),
+            process: process.clone(),
             policy,
             patterns,
             source: String::new(),

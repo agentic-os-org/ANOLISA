@@ -2,6 +2,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/atomic.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
@@ -17,14 +18,14 @@ MODULE_VERSION("0.1");
 
 /* Proc entry */
 static struct proc_dir_entry *proc_entry;
-static int counter = 0;
+static atomic_t counter = ATOMIC_INIT(0);
 
 /* Seq_file show function */
 static int hello_proc_show(struct seq_file *m, void *v)
 {
-    counter++;
+    int val = atomic_inc_return(&counter);
     seq_printf(m, "Hello from /proc/%s!\n", PROC_NAME);
-    seq_printf(m, "Counter: %d\n", counter);
+    seq_printf(m, "Counter: %d\n", val);
     seq_printf(m, "Kernel: %s\n", utsname()->release);
     seq_printf(m, "Architecture: %s\n", utsname()->machine);
     return 0;

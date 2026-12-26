@@ -16,10 +16,8 @@
 denominator of the real batch aggregation.
 """
 
-import ast
 import importlib.util
 import json
-import math
 import os
 import sys
 import types
@@ -68,6 +66,7 @@ def _grade(
                     json.dumps(
                         {
                             "type": "grading_result",
+                            "grading_attempt_id": cmd[cmd.index("--grading-attempt-id") + 1],
                             "scores": {
                                 "completion": score,
                                 "robustness": score,
@@ -123,6 +122,51 @@ def test_successfully_graded_zero_and_positive_scores_remain_authoritative(
     assert result["passed"] is (score >= 0.75)
 
 
+@pytest.mark.parametrize("verdict", ["false", "true", None, [], {}, 2, 1.0])
+def test_invalid_replacement_discards_grade_but_keeps_usage(
+    pipeline: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: Any
+) -> None:
+    trace = tmp_path / "replacement.jsonl"
+    events = [
+        {"type": "trace_start"},
+        {"type": "trace_end", "input_tokens": 42, "output_tokens": 7},
+        {
+            "type": "grading_result", "passed": True, "task_score": 1,
+            "scores": {"completion": 1},
+        },
+        {"type": "grading_result", "passed": verdict, "task_score": 0},
+    ]
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events[:2]), encoding="utf-8")
+
+    def run(cmd: list[str], **kwargs: Any) -> Any:
+        for grade in events[2:]:
+            grade["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    result = pipeline.phase_grade(str(trace), "task.yaml", None)
+    assert result["error"] == "grader_result_unavailable"
+    assert result["passed"] is False
+    assert result["task_score"] == result["completion"] == 0
+    assert (result["input_tokens"], result["output_tokens"]) == (42, 7)
+
+
+@pytest.mark.parametrize("verdict", [False, True, 0, 1])
+def test_valid_grade_after_invalid_verdict(
+    pipeline: Any, tmp_path: Path, verdict: bool | int
+) -> None:
+    trace = tmp_path / "recovered.jsonl"
+    events = [
+        {"type": "grading_result", "passed": "false"},
+        {"type": "grading_result", "passed": verdict, "task_score": 0.25},
+    ]
+    trace.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    scores, seen = pipeline._read_grading_scores(str(trace))
+    assert seen and scores["passed"] is bool(verdict)
+    assert scores["task_score"] == 0.25
+
+
 @pytest.mark.parametrize("returncode", [1, 2])
 def test_failed_regrade_does_not_return_a_previous_score(
     pipeline: Any,
@@ -155,6 +199,101 @@ def test_failed_regrade_does_not_return_a_previous_score(
     assert trace.read_text(encoding="utf-8") == previous_grade
 
 
+@pytest.mark.parametrize("winner", [0.0, 1.0])
+def test_trace_conflict_does_not_credit_the_competing_regrade(
+    pipeline: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    winner: float,
+) -> None:
+    # The other process published by replacement, so the inode changed
+    # just as it does when our own grader fails during teardown.
+    result = _grade(pipeline, monkeypatch, tmp_path, 75, winner)
+    assert result.get("error") == "grader_rc_75"
+    assert result["passed"] is False
+    assert result["task_score"] == 0.0
+    saved = (tmp_path / "fixture.jsonl").read_text(encoding="utf-8")
+    assert json.loads(saved.splitlines()[-1])["task_score"] == winner
+
+
+@pytest.mark.parametrize(
+    "publication, rc",
+    [
+        ("other", 0),
+        ("other", 1),
+        ("ungraded", 0),
+        ("missing", 0),
+        ("wrong_result", 0),
+        ("no_header", 0),
+        ("same", 0),
+        ("same", 1),
+        ("other_attempt", 0),
+        ("other_attempt", 1),
+        ("standalone", 0),
+        ("standalone", 1),
+    ],
+)
+def test_grade_readback_stays_with_its_trial(
+    pipeline: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    publication: str,
+    rc: int,
+) -> None:
+    trace = tmp_path / "trial.jsonl"
+    start = {"type": "trace_start", "trace_id": "a", "task_id": "T093"}
+    trace.write_text("\n" + json.dumps(start) + "\n", encoding="utf-8")
+    replacement_id = "b" if publication in {"other", "ungraded"} else "a"
+    events = [
+        dict(start, trace_id=replacement_id),
+        {"type": "trace_end", "trace_id": replacement_id, "input_tokens": 800},
+        {
+            "type": "grading_result",
+            "trace_id": "b" if publication == "wrong_result" else replacement_id,
+            "task_id": "T093",
+            "task_score": 0.808,
+            "passed": True,
+        },
+    ]
+    if publication == "ungraded":
+        events.pop()
+    if publication == "no_header":
+        events.pop(0)
+    data = ""
+
+    def run(cmd: list[str], **kwargs: Any) -> Any:
+        nonlocal data
+        if publication == "other_attempt":
+            events[-1]["grading_attempt_id"] = "another-grader"
+        elif publication not in {"standalone", "ungraded"}:
+            events[-1]["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        data = "".join(json.dumps(row) + "\n" for row in events)
+        if publication == "missing":
+            trace.unlink()
+        else:
+            staged = tmp_path / "published"
+            staged.write_text(data, encoding="utf-8")
+            staged.replace(trace)
+        return types.SimpleNamespace(returncode=rc)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    result = pipeline.phase_grade(str(trace), "task.yaml", None)
+    if publication == "missing":
+        assert not trace.exists()
+    else:
+        assert trace.read_text(encoding="utf-8") == data
+    if publication == "same":
+        assert not result.get("error")
+        assert result["passed"] and result["task_score"] == 0.808
+        assert result["input_tokens"] == 800
+    else:
+        assert result.get("error") == (
+            "grader_rc_1" if rc else "grader_result_unavailable"
+        )
+        assert not result["passed"] and result["task_score"] == 0.0
+        assert "input_tokens" not in result
+
+
 def test_result_written_before_teardown_failure_remains_authoritative(
     pipeline: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -175,25 +314,9 @@ def test_grader_crash_is_excluded_from_the_real_batch_average(
     failed = dict(result, trial=1, wall_time_s=1.0)
     healthy = dict(failed, trial=2, task_score=0.9, passed=True, error=None)
     entries = [{"task_id": "fixture-task", "trial": trial} for trial in (failed, healthy)]
-    source = RUNNER / "batch_runner.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    run = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_batch"
-    )
+    from ce_runner.batch_resume import aggregate_trials
 
-    def assigns(node: ast.stmt, name: str) -> bool:
-        return isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == name for target in node.targets
-        )
-
-    begin = next(i for i, node in enumerate(run.body) if assigns(node, "task_results"))
-    end = next(i for i, node in enumerate(run.body) if assigns(node, "avg_score_final"))
-    estimator = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pass_at_k"
-    )
-    context = {"math": math, "batch_results": entries}
-    module = ast.Module(body=[estimator, *run.body[begin : end + 1]], type_ignores=[])
-    exec(compile(module, str(source), "exec"), context)
-    assert context["task_results"]["fixture-task"]["avg_score"] == 0.9
-    assert context["avg_score_final"] == 0.9
-    assert context["n_errored"] == 1
+    score = aggregate_trials(entries, task_meta={})["fixture-task"]
+    assert score.result["avg_score"] == 0.9
+    assert score.mean == 0.9
+    assert score.has_errors

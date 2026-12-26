@@ -10,7 +10,7 @@ mod transport;
 
 pub use aw_core::admission::AdapterCapabilities;
 pub use decision::BindingContext;
-pub use event::Event;
+pub use event::{Event, ResultState};
 pub use report::{
     CallFailure, CallRecord, Failure, FailureAction, Invocation, Method, NativeOutput,
     ObligationRecord, ObligationUpdate, PreparationFailure, ProcessOutput, StepOutput, StepTrace,
@@ -109,9 +109,17 @@ impl From<AdmissionError> for Error {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Structured,
+    Native,
+    BooleanHook,
+    DecisionHook,
+}
+
 struct Provider {
-    native: bool,
-    hook: bool,
+    kind: ProviderKind,
+    include_process_identity: bool,
     command: CommandSpec,
     config: Value,
     timeout: Duration,
@@ -200,7 +208,7 @@ impl Host {
     ///
     /// Uses the candidate's already-validated configuration and step requirements
     /// without re-parsing configuration bytes. Structured Providers run `describe`
-    /// and `validate_config` once; boolean hooks and native commands skip discovery.
+    /// and `validate_config` once. Command hooks and native commands skip discovery.
     ///
     /// # Errors
     /// Rejects invalid local context, package lease conflicts, failed mandatory
@@ -237,7 +245,7 @@ impl Host {
             match provider.command.package_references() {
                 Ok(paths) => references.extend(paths),
                 Err(error @ aw_exec::LeaseError::Executable(_))
-                    if !mandatory.contains(id) && !provider.native && !provider.hook =>
+                    if !mandatory.contains(id) && provider.kind == ProviderKind::Structured =>
                 {
                     degraded.push(CallFailure {
                         record: call_record(
@@ -259,7 +267,7 @@ impl Host {
         }
         if providers
             .values()
-            .any(|provider| !provider.native && !provider.hook)
+            .any(|provider| provider.kind == ProviderKind::Structured)
         {
             protocol.validate_cwd(&context.cwd)?;
         }
@@ -441,8 +449,7 @@ impl Host {
     ) -> Transport<'a> {
         Transport {
             protocol: &self.protocol,
-            command: &provider.command,
-            limits: provider.limits,
+            provider,
             deadline: deadline.min(Instant::now() + provider.timeout),
             cancelled,
         }
@@ -457,7 +464,7 @@ impl PreparedProviders {
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
         'providers: for (name, provider) in &self.providers {
-            if provider.native || provider.hook {
+            if provider.kind != ProviderKind::Structured {
                 continue;
             }
             let mut replies = Vec::new();
@@ -466,8 +473,7 @@ impl PreparedProviders {
                 let request_id = record.request_id.clone();
                 let transport = Transport {
                     protocol: &self.protocol,
-                    command: &provider.command,
-                    limits: provider.limits,
+                    provider,
                     deadline: deadline.min(Instant::now() + provider.timeout),
                     cancelled,
                 };
@@ -577,13 +583,22 @@ fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> 
     let (program, args) = strings
         .split_first()
         .ok_or(Error::Invalid("empty Provider argv"))?;
+    let (kind, limit) = match value["protocol"]
+        .as_str()
+        .unwrap_or(aw_config::HOOK_PROTOCOL)
+    {
+        "native-hook/v1alpha1" => (ProviderKind::Native, MAX_MESSAGE_BYTES),
+        aw_config::PROVIDER_PROTOCOL => (ProviderKind::Structured, MAX_MESSAGE_BYTES),
+        aw_config::HOOK_PROTOCOL if value["reply"] == "decision" => {
+            (ProviderKind::DecisionHook, aw_config::MAX_DECISION_BYTES)
+        }
+        aw_config::HOOK_PROTOCOL => (ProviderKind::BooleanHook, aw_config::MAX_BOOLEAN_BYTES),
+        _ => return Err(Error::Invalid("unknown Provider protocol")),
+    };
     let output_bytes = positive(&value["max_output_bytes"])?;
     Ok(Provider {
-        native: value["protocol"] == "native-hook/v1alpha1",
-        hook: value["protocol"]
-            .as_str()
-            .unwrap_or(aw_config::HOOK_PROTOCOL)
-            == aw_config::HOOK_PROTOCOL,
+        kind,
+        include_process_identity: value["include_process_identity"] == true,
         command: CommandSpec {
             program: PathBuf::from(program),
             args: args.iter().map(OsString::from).collect(),
@@ -594,7 +609,7 @@ fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> 
         timeout: Duration::from_millis(positive(&value["timeout_ms"])?),
         limits: Limits {
             input_bytes: MAX_MESSAGE_BYTES,
-            stdout_bytes: output_bytes.min(MAX_MESSAGE_BYTES as u64) as usize,
+            stdout_bytes: output_bytes.min(limit as u64) as usize,
             stderr_bytes: context.stderr_bytes,
         },
     })

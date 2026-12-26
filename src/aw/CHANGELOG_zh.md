@@ -2,6 +2,97 @@
 
 [English](CHANGELOG.md)
 
+## [0.3.2] - 2026-12-24
+
+### 从 0.3.1 升级
+
+1. 重启 AW 前，导出需要保留的审计记录。服务只保留最近释放的 4,096 条审计链。
+   升级后定期运行 `aw audit-export`。
+2. 将策略和部署绑定文件放在服务保留路径之外。运行 `aw config validate` 检查替换顺序。
+   使用 `--against` 比较两份短策略时，为基线策略单独提供部署绑定。
+3. 检查 `aw/v1alpha1` 策略中标有 `required: true` 的事件。即使所有步骤都使用
+   `best_effort`，AW 也会拒绝为这些事件配置 `native_fallback`。
+4. 在 Python 中，用列表传入 ACP 权限选项。传入元组会触发 `invalid_acp_permission`。
+5. 为仅使用 `best_effort` 的 AgentScope 或 Qoder CLI 注册添加强制检查时，
+   请创建新实例。`aw update` 会拒绝此类变更。
+
+### 新增
+
+- `aw config profile` 可离线生成工具配置。该命令会导入目标模块，请只使用可信的
+  Python 或 JavaScript 软件包。`aw instance exec` 启动应用后，应用沿用 AW 的 PID。
+- Qoder 可用 `--resume ID` 恢复已保存的会话。共享的 Node.js 工作进程可将工具调用
+  绑定到已准入的会话。
+- sec-core Provider 可单独检查 Shell 输出。将 `pii.min_severity` 设为 `deny`
+  可放行仅触发警告的内容。
+- 本地命令 Hook 可用 `reply: decision` 返回拒绝原因。设置
+  `include_process_identity: true` 可向 Provider 提供已核验的 Agent 进程信息。
+- Python 和 Node.js 宿主可向 AgentSight v3 发布会话标识。
+  QwenPaw 可将一次回复中的工具调用绑定到原始会话。
+- AW 的 RPM 构建新增 `aw-provider-ws-ckpt` 包。自动检查点仍需显式启用。
+
+### 修复
+
+- 仅配置 `best_effort` Hook 时，AW 服务退出后，已注册的 AgentScope 工作进程和
+  Qoder CLI 会话仍可继续运行。已执行的工具保留结果，且不会重复执行。
+- Python 和 TypeScript 的 `LanguageSource.create()` 在注册和打开任务 Scope 时
+  都需要发现 Provider。两项操作的默认等待时间分别延长至 5 秒。
+- Node.js 应用完成工作后，即使 `instance.start()` 仍在后台尝试连接，进程也可退出。
+- TypeScript SDK 会拒绝包含无效 UTF-8 的 RPC 响应。
+- 受保护的前台 Bash 命令以非零状态退出时，若策略使用 `on_error: report`，
+  检查失败或诊断信息截断后，Qoder SDK 会保留退出码，用固定提示替换正文。
+  同一会话的后续工具仍可执行。
+- 默认情况下，sec-core 守护进程的 socket 暂时缺失时，同一次 Provider 调用中的输出扫描
+  合计最多等待 200 毫秒，且受原截止时间限制。响应丢失后不会重发请求。
+- SDK 清理时保留工具结果、异常、取消状态和退出码。Pi 工作进程关闭会话失败后
+  仍可接受新会话。
+- 慢客户端占用工作线程时，AW 仍可处理管理请求。重复审批只会恢复同一步骤一次。
+- `aw instance setup` 更新失败时会提示原设置的恢复路径。
+  移除时会保留其他进程已替换的文件。
+
+## [0.3.1] - 2026-12-17
+
+### 新增
+
+- **AW**：更新至 v0.3.1，新增 `aw plan --require-complete` 离线 Hook 覆盖完整性检查，使 CI 与发布流水线在部署计划存在覆盖缺口或跳过可选步骤时立即报错阻断
+  （[#12557](https://github.com/agentic-os-org/ANOLISA/pull/12557)）。
+- **AW**：更新至 v0.3.1，支持在 Python 与 Node.js SDK 工作线程上传播作用域化的工具与会话派发身份，使多会话 SDK 应用与文件工具工作线程在主事件循环之外保留逐调用身份归属
+  （[#12194](https://github.com/agentic-os-org/ANOLISA/pull/12194)、
+  [#13174](https://github.com/agentic-os-org/ANOLISA/pull/13174)、
+  [#13175](https://github.com/agentic-os-org/ANOLISA/pull/13175)、
+  [#13176](https://github.com/agentic-os-org/ANOLISA/pull/13176)、
+  [#13361](https://github.com/agentic-os-org/ANOLISA/pull/13361)、
+  [#13362](https://github.com/agentic-os-org/ANOLISA/pull/13362)、
+  [#13363](https://github.com/agentic-os-org/ANOLISA/pull/13363)）。
+- **AW**：更新至 v0.3.1，支持 `sec-core` Provider 在应用 Bash 沙箱封装前请求交互式审批，使运维人员可在沙箱命令恢复执行前确认或拒绝该调用
+  （[#12854](https://github.com/agentic-os-org/ANOLISA/pull/12854)）。
+- **AW**：更新至 v0.3.1，打包可选的 `aw-provider-ws-ckpt` 工作区快照 Provider 归档与短策略模板，使已单独安装 `ws-ckpt` 后端的 Qoder 部署可在 `input.submit` 阶段自动创建工作区快照
+  （[#10326](https://github.com/agentic-os-org/ANOLISA/pull/10326)）。
+
+### 修复
+
+- **AW**：更新至 v0.3.1，将 QwenPaw 原生工具权限拒绝隔离在被拒单次调用范围内，使 Agent 收到脱敏工具错误后可正常继续当前轮及后续轮对话而不再中断整轮运行
+  （[#13641](https://github.com/agentic-os-org/ANOLISA/pull/13641)）。
+- **AW**：更新至 v0.3.1，在服务释放活动注册后支持 Python 与 TypeScript SDK 监听器原位重新注册，同时优先响应显式解绑并忽略旧连接延迟返回的轮询超时，使常驻 SDK 宿主进程就地恢复而不中断新连接上的任务
+  （[#12993](https://github.com/agentic-os-org/ANOLISA/pull/12993)）。
+- **AW**：更新至 v0.3.1，在配置检查中校验守护进程路径、Adapter `shell_tools` 目标与路由效果／`on_error` 组合，并在 `aw status` 与 `aw stop` 中支持校验部署绑定文件，消除策略误配与服务控制目标错配
+  （[#13356](https://github.com/agentic-os-org/ANOLISA/pull/13356)、
+  [#13358](https://github.com/agentic-os-org/ANOLISA/pull/13358)、
+  [#13359](https://github.com/agentic-os-org/ANOLISA/pull/13359)、
+  [#13429](https://github.com/agentic-os-org/ANOLISA/pull/13429)）。
+- **AW**：更新至 v0.3.1，在准入前后保留 Python SDK Profile 的轮次与工具身份、拦截不可投递的仅位置接收者绑定、归类回调输入体积超限并在 `aclose` 清理期间传递取消信号，避免归属丢失、无效回调参数与关闭挂起
+  （[#12037](https://github.com/agentic-os-org/ANOLISA/pull/12037)、
+  [#12725](https://github.com/agentic-os-org/ANOLISA/pull/12725)、
+  [#13273](https://github.com/agentic-os-org/ANOLISA/pull/13273)、
+  [#13355](https://github.com/agentic-os-org/ANOLISA/pull/13355)、
+  [#13360](https://github.com/agentic-os-org/ANOLISA/pull/13360)、
+  [#13389](https://github.com/agentic-os-org/ANOLISA/pull/13389)）。
+- **AW**：更新至 v0.3.1，原子发布启动配置快照、对格式错误的请求帧返回结构化错误，并在 TypeScript SDK `json_string` 解析器中校验键与嵌套深度，避免残留半成品快照阻塞重试并干净拒绝非法协议载荷
+  （[#10812](https://github.com/agentic-os-org/ANOLISA/pull/10812)、
+  [#12255](https://github.com/agentic-os-org/ANOLISA/pull/12255)、
+  [#12723](https://github.com/agentic-os-org/ANOLISA/pull/12723)）。
+
+请配套升级同为 `0.3.1` 的 `aw`、所选 Provider 与应用 SDK 包。Provider 运行时协议保持 `aw-provider/v1alpha2`（若直接从 `0.2.4` 跨版本升级，需将策略从 `aw-provider/v1alpha1` 迁移并重新生成 Deployment Descriptor）。如需回退，请成套恢复上一版本包（若回退至 `0.2.4` 需重新生成 `v1alpha1` Descriptor），并重启服务与 SDK 宿主进程。
+
 ## [0.3.0] - 2026-12-14
 
 ### 变更

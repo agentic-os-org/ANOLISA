@@ -57,39 +57,20 @@ print(json.dumps(reply))
                 ]);
             }
             let service = Service::start(&f, &document);
-            let deadline = || Instant::now() + support::TIMEOUT;
-            let binding: Binding = serde_json::from_value(
-                service
-                    .client
-                    .call(
-                        Operation::Bind {
-                            target: "agent".into(),
-                            capabilities: Capabilities {
-                                post_permission: false,
-                                failure_actions: Default::default(),
-                                adapter: adapter.clone(),
-                                version: "fixture".into(),
-                                entrypoint: "fixture".into(),
-                                events: BTreeMap::from([(
-                                    "tool.before".into(),
-                                    vec!["observe".into(), "block".into(), "replace_input".into()],
-                                )]),
-                            },
-                            cwd: f.root.to_str().unwrap().into(),
-                            environment: BTreeMap::new(),
-                        },
-                        deadline(),
-                    )
-                    .unwrap(),
-            )
-            .unwrap();
-            let path = f.root.join("binding.json");
             let mut steps = json!({"rewrite":"block","security":"block"});
             if verdict.starts_with("native-") {
                 steps["native-veto"] = json!("block");
             }
-            fs::write(&path, json!({"adapter":adapter,"binding":binding,"socket":f.root.join("state/aw.sock"),"cwd":f.root,"events":{"tool.before":{"budget_ms":5000,"steps":steps}}}).to_string()).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let hooks = Hooks::tool(
+                &f,
+                &service,
+                &adapter,
+                BTreeMap::from([(
+                    "tool.before".into(),
+                    vec!["observe".into(), "block".into(), "replace_input".into()],
+                )]),
+                json!({"tool.before":{"budget_ms":5000,"steps":steps}}),
+            );
             let original = native::callback(
                 &adapter,
                 "tool.before",
@@ -101,18 +82,7 @@ print(json.dumps(reply))
                 if step == "native-veto" && !verdict.starts_with("native-") {
                     continue;
                 }
-                let mut command = f.command();
-                command
-                    .args(["hook", "--adapter", &adapter, "--binding"])
-                    .arg(&path)
-                    .args([
-                        "--event",
-                        "tool.before",
-                        "--step",
-                        step,
-                        "--on-error",
-                        "block",
-                    ]);
+                let command = hooks.command(&f, "tool.before", step, "block");
                 let output = f.run_input(command, Some(&serde_json::to_vec(&original).unwrap()));
                 let text = String::from_utf8_lossy(&output.stdout);
                 if step == "rewrite" {
@@ -156,15 +126,7 @@ print(json.dumps(reply))
                 seen["native"],
                 serde_json::from_slice::<Value>(&expected).unwrap()
             );
-            service
-                .client
-                .call(
-                    Operation::ReleaseInstance {
-                        instance_id: binding.instance_id,
-                    },
-                    deadline(),
-                )
-                .unwrap();
+            hooks.release(&service);
             service.released(&f);
         }
     }

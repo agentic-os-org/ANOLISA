@@ -9,6 +9,45 @@ Tokenless 的所有重要变更都会记录在此文件中。
 
 ## [未发布]
 
+## [0.9.11] - 2026-12-23
+
+### 升级说明
+
+- **QwenPaw** 安装脚本升级受管插件时会备份整个旧目录。从 0.9.10 或更早版本升级时，若 `make setup` 提示 `ownership is unverified` 并停止，请先检查该目录。确认之前使用的是自带脚本后，在 `src/tokenless` 目录下沿用原安装设置，执行一次 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`。个人文件保留在脚本打印的备份目录中。重启 QwenPaw 加载新插件。之前使用 `anolisa adapter enable tokenless qwenpaw` 的用户请继续用该命令升级（[#11364](https://github.com/agentic-os-org/ANOLISA/pull/11364)）。
+
+### 修复
+
+- pytest 详细日志保留跳过的测试及其原因。启用 Shell 恢复后，带有 `[ 1/30]` 等计数进度的通过记录可再次压缩（[#14473](https://github.com/agentic-os-org/ANOLISA/pull/14473)、[#15046](https://github.com/agentic-os-org/ANOLISA/pull/15046)）。
+- 启用 Stash 时，`tokenless compress-schema` 会保留规范化后不超过 256 个字符的函数描述和不超过 160 个字符的参数描述，避免过早截断和多余的 Stash 写入（[#14926](https://github.com/agentic-os-org/ANOLISA/pull/14926)）。
+- Hermes 根据退出码识别失败的终端命令，保持工具结果的 JSON 格式有效，并保留全部待办事项（[#14493](https://github.com/agentic-os-org/ANOLISA/pull/14493)）。
+- Claude Code、Qoder CLI 和 QwenWork 保留多模态 MCP 结果及压缩后的文本块结构，写入和编辑确认信息保持完整。Qoder CLI 保留 Bash 诊断信息，QwenWork 保留 macOS 上较长的 Bash 预览及指向完整输出的引用（[#14485](https://github.com/agentic-os-org/ANOLISA/pull/14485)、[#12232](https://github.com/agentic-os-org/ANOLISA/pull/12232)）。
+- npm 无法核实原生平台包版本完全匹配时，会在更新启动器或共享适配器前停止安装。重新安装时启用可选依赖即可获取匹配的二进制文件（[#15003](https://github.com/agentic-os-org/ANOLISA/pull/15003)）。
+- 较长的市场列表不再导致 Claude Code 重复注册或 Codex 漏掉已注册的市场。即使卸载助手缺失，卸载 RPM 也会保留本地 QwenPaw 文件（[#12820](https://github.com/agentic-os-org/ANOLISA/pull/12820)、[#12479](https://github.com/agentic-os-org/ANOLISA/pull/12479)）。
+- L4 解题率分析将评分出错或缺少评分结论的已提交补丁列为未评分。无效的结束时间不会单独导致待完成的运行被判为失败，报告也不再显示负耗时。工具结果提取脚本会将无效的 `--since` 值报告为参数错误（[#11366](https://github.com/agentic-os-org/ANOLISA/pull/11366)、[#12817](https://github.com/agentic-os-org/ANOLISA/pull/12817)、[#14369](https://github.com/agentic-os-org/ANOLISA/pull/14369)、[#14899](https://github.com/agentic-os-org/ANOLISA/pull/14899)）。
+
+## [0.9.10] - 2026-12-19
+
+### 新增
+
+- PostTool 默认无损精简标准英文 `git status` 输出，并精简 `git log` 和 `git show --stat`。宿主支持恢复时，大段日志还可折叠提交正文。设置 `TOKENLESS_VCS_STATUS_ENABLED=0` 或 `TOKENLESS_VCS_LOG_ENABLED=0` 可分别关闭对应功能（[#12050](https://github.com/agentic-os-org/ANOLISA/pull/12050)、[#12246](https://github.com/agentic-os-org/ANOLISA/pull/12246)）。
+- Git 差异压缩支持 `--no-prefix` 补丁。启用 Stash 且宿主支持恢复时，Agent 可以逐文件取回被折叠的锁文件、生成文件、二进制补丁和被整段删除的大文件内容（[#12083](https://github.com/agentic-os-org/ANOLISA/pull/12083)、[#12053](https://github.com/agentic-os-org/ANOLISA/pull/12053)、[#12516](https://github.com/agentic-os-org/ANOLISA/pull/12516)）。
+- Vitest 日志可折叠连续通过或跳过的测试，保留失败详情和汇总。搜索结果压缩支持 Windows 盘符路径，编译器诊断仍交由构建日志压缩器处理（[#11574](https://github.com/agentic-os-org/ANOLISA/pull/11574)、[#13570](https://github.com/agentic-os-org/ANOLISA/pull/13570)）。
+
+### 变更
+
+- 从 DSH `0.3.0-rc.3` 开始，0.3 系列配置也能加载 Tokenless 插件。DSH、Cosh-NG 和 Claude Code 更准确地识别宿主的命令输出格式。Claude Code 可以压缩单个 MCP 文本块内的 Playwright 快照，并保留文本块结构（[#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771)、[#13470](https://github.com/agentic-os-org/ANOLISA/pull/13470)、[#11095](https://github.com/agentic-os-org/ANOLISA/pull/11095)）。
+- Protocol v2 支持从只读 Stash 取回数据，查找时不会创建缺失的数据库。打开大型 Stash 时无需扫描所有缓存内容。在 Unix 上，RTK 统计和命令记录数据库仅限所有者访问（[#13832](https://github.com/agentic-os-org/ANOLISA/pull/13832)、[#9921](https://github.com/agentic-os-org/ANOLISA/pull/9921)、[#13387](https://github.com/agentic-os-org/ANOLISA/pull/13387)、[#13879](https://github.com/agentic-os-org/ANOLISA/pull/13879)）。
+- L1 报告可按压缩类型单独计量，L2 报告展示质量检查覆盖率。L3 分开统计不同场景组，L4 比较时排除评测备份和归属有争议的用量（[#10236](https://github.com/agentic-os-org/ANOLISA/pull/10236)、[#12129](https://github.com/agentic-os-org/ANOLISA/pull/12129)、[#12144](https://github.com/agentic-os-org/ANOLISA/pull/12144)、[#12453](https://github.com/agentic-os-org/ANOLISA/pull/12453)、[#11821](https://github.com/agentic-os-org/ANOLISA/pull/11821)）。
+
+### 修复
+
+- JSON 压缩保留含重复对象键的原文。输入中的整数超出 64 位有符号或无符号整数的表示范围时，Tokenless 跳过 TOON 编码。解析会导致数值约束舍入时，Schema 压缩保留原文（[#12180](https://github.com/agentic-os-org/ANOLISA/pull/12180)、[#13617](https://github.com/agentic-os-org/ANOLISA/pull/13617)、[#12535](https://github.com/agentic-os-org/ANOLISA/pull/12535)）。
+- `tokenless stats enable` 和 `tokenless stats disable` 仅修改 `stats_enabled`，保留符号链接，遇到无效配置时不改动原文件。`tokenless stats diff` 遇到无法读取的记录会报错，避免比较不完整的会话。SLS 会标明试运行的预估节省量（[#12502](https://github.com/agentic-os-org/ANOLISA/pull/12502)、[#13490](https://github.com/agentic-os-org/ANOLISA/pull/13490)、[#12542](https://github.com/agentic-os-org/ANOLISA/pull/12542)、[#12291](https://github.com/agentic-os-org/ANOLISA/pull/12291)）。
+- 共享钩子保留宿主明确报告的错误。Qwen Code 识别序列化工具响应中的错误，QwenPaw 读取命令失败标头，QwenWork 可以处理携带额外元数据的命令结果（[#10152](https://github.com/agentic-os-org/ANOLISA/pull/10152)、[#11782](https://github.com/agentic-os-org/ANOLISA/pull/11782)、[#13012](https://github.com/agentic-os-org/ANOLISA/pull/13012)、[#13093](https://github.com/agentic-os-org/ANOLISA/pull/13093)）。
+- Codex 安装前检查插件市场冲突，清理时保留本地文件。Qwen Code 在保存失败时保护原有设置，手动卸载时保留其他扩展（[#12885](https://github.com/agentic-os-org/ANOLISA/pull/12885)、[#11353](https://github.com/agentic-os-org/ANOLISA/pull/11353)、[#12839](https://github.com/agentic-os-org/ANOLISA/pull/12839)）。
+- Hermes 和 OpenClaw 清理时，如无法确认可安全移除插件，会保留本地插件文件。QwenPaw 卸载脚本在删除前核对已安装的插件包，保留无关插件（[#12168](https://github.com/agentic-os-org/ANOLISA/pull/12168)、[#12883](https://github.com/agentic-os-org/ANOLISA/pull/12883)、[#10931](https://github.com/agentic-os-org/ANOLISA/pull/10931)）。
+- Selective Claw 在缓存丢失后仍按已发布的范围召回内容，归档时对齐对话轮次，并重试临时摘要（[#9277](https://github.com/agentic-os-org/ANOLISA/pull/9277)、[#11820](https://github.com/agentic-os-org/ANOLISA/pull/11820)、[#11833](https://github.com/agentic-os-org/ANOLISA/pull/11833)）。
+
 ## [0.9.9] - 2026-12-06
 
 ### 新增

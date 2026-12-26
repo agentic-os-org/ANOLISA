@@ -1,8 +1,6 @@
 //! Exact OpenClaw selectors survive native policy aliases and completion phases.
 
 use super::*;
-use aw_service::{Binding, Capabilities, Operation};
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, time::Instant};
 
 #[test]
 fn exact_native_selectors_preserve_standalone_callback_names() {
@@ -56,35 +54,6 @@ fn check_names(replacement: bool) {
             );
         }
         let service = Service::start(&fixture, &document);
-        let deadline = || Instant::now() + support::TIMEOUT;
-        let binding: Binding = serde_json::from_value(
-            service
-                .client
-                .call(
-                    Operation::Bind {
-                        target: "agent".into(),
-                        capabilities: Capabilities {
-                            post_permission: false,
-                            failure_actions: Default::default(),
-                            adapter: "openclaw".into(),
-                            version: "fixture".into(),
-                            entrypoint: "fixture".into(),
-                            events: BTreeMap::from([
-                                ("tool.before".into(), vec!["observe".into(), "block".into()]),
-                                (
-                                    "tool.after".into(),
-                                    vec!["observe".into(), "replace_result".into()],
-                                ),
-                            ]),
-                        },
-                        cwd: fixture.root.to_str().unwrap().into(),
-                        environment: BTreeMap::new(),
-                    },
-                    deadline(),
-                )
-                .unwrap(),
-        )
-        .unwrap();
         let mut events = json!({
             "tool.before":{"budget_ms":10000,"steps":{"other":"block","observe":"block"}},
             "tool.after":{"budget_ms":10000,"steps":{"other":"report","observe":"report"}},
@@ -93,32 +62,30 @@ fn check_names(replacement: bool) {
             events["tool.after"]["steps"]["compress"] = json!("report");
             events["tool.after"]["replacement_step"] = json!("compress");
         }
-        let path = fixture.root.join("binding.json");
-        fs::write(
-            &path,
-            json!({"adapter":"openclaw","binding":binding,
-            "socket":fixture.root.join("state/aw.sock"),"cwd":fixture.root,"events":events})
-            .to_string(),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let hooks = Hooks::tool(
+            &fixture,
+            &service,
+            "openclaw",
+            BTreeMap::from([
+                ("tool.before".into(), vec!["observe".into(), "block".into()]),
+                (
+                    "tool.after".into(),
+                    vec!["observe".into(), "replace_result".into()],
+                ),
+            ]),
+            events,
+        );
         let invoke = |event: &str, step: &str, payload: &Value| {
-            let mut command = fixture.command();
-            command
-                .args(["hook", "--adapter", "openclaw", "--binding"])
-                .arg(&path)
-                .args([
-                    "--event",
-                    event,
-                    "--step",
-                    step,
-                    "--on-error",
-                    if event == "tool.before" {
-                        "block"
-                    } else {
-                        "report"
-                    },
-                ]);
+            let command = hooks.command(
+                &fixture,
+                event,
+                step,
+                if event == "tool.before" {
+                    "block"
+                } else {
+                    "report"
+                },
+            );
             fixture.run_input(command, Some(&serde_json::to_vec(payload).unwrap()))
         };
         let mut before = native::callback(
@@ -257,15 +224,7 @@ fn check_names(replacement: bool) {
             vec![("other", true), ("observe", false)]
         };
         scope::audit(&fixture, "tool.after", &expected, "completed");
-        service
-            .client
-            .call(
-                Operation::ReleaseInstance {
-                    instance_id: binding.instance_id,
-                },
-                deadline(),
-            )
-            .unwrap();
+        hooks.release(&service);
         service.released(&fixture);
     }
 }

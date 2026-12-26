@@ -16,14 +16,25 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import patch
 
-from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
-from swe_runner.common.models import DatasetConfig, SWEInstance
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from swe_runner.cli import app
+from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name, resolve_dataset_source
+from swe_runner.common.models import DatasetConfig, EvaluationConfig, SWEInstance
+from swe_runner.evaluation import run_evaluation
 from swe_runner.run.dataset import (
     filter_instances,
     load_dataset,
 )
+from swe_runner.run.io.report import RunReport
 from swe_runner.run.workspace.docker_refs import get_docker_image_name
 
 MOCK_DATASET_ROWS = [
@@ -87,6 +98,32 @@ class TestGetDatasetName:
 
 
 class TestLoadDataset:
+    @pytest.mark.parametrize("name", ["cases.json", "cases[1].jsonl", "cases.parquet"])
+    def test_load_local_file(self, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+        path = tmp_path / name
+        if path.suffix == ".parquet":
+            pq.write_table(pa.Table.from_pylist(MOCK_DATASET_ROWS), path)
+        elif path.suffix == ".jsonl":
+            path.write_text("".join(json.dumps(row) + "\n" for row in MOCK_DATASET_ROWS), encoding="utf-8")
+            # A glob expansion would silently select a different shard.
+            (tmp_path / "cases1.jsonl").write_text(json.dumps(MOCK_DATASET_ROWS[0]) + "\n", encoding="utf-8")
+        else:
+            path.write_text(json.dumps(MOCK_DATASET_ROWS), encoding="utf-8")
+
+        config = DatasetConfig(subset=str(path), split="test", instance_ids=["flask__flask-4992"])
+        assert load_dataset(config) == [_mock_instances()[2]]
+
+    @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
+    def test_load_dataset_directory_with_file_suffix(self, mock_load, tmp_path: Path) -> None:
+        directory = tmp_path / "cases.json"
+        directory.mkdir()
+        mock_load.return_value = MOCK_DATASET_ROWS
+
+        load_dataset(DatasetConfig(subset=str(directory), split="validation"))
+
+        mock_load.assert_called_once_with(str(directory), split="validation")
+
     @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
     def test_load_dataset_uses_correct_path(self, mock_load):
         mock_load.return_value = MOCK_DATASET_ROWS
@@ -171,3 +208,113 @@ class TestGetDockerImageName:
         instance = SWEInstance.from_dataset_row(row)
         name = get_docker_image_name(instance)
         assert name == "image-name-priority:latest"
+
+
+@pytest.fixture
+def isolated_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    return home
+
+
+class TestDatasetSourceValidationAndExpansion:
+    @pytest.mark.parametrize("bad_value", ["", "   ", "lite\x00extra"])
+    @pytest.mark.parametrize("field", ["subset", "split"])
+    def test_dataset_and_evaluation_configs_reject_blank_or_nul(self, field: str, bad_value: str) -> None:
+        with pytest.raises(ValidationError):
+            DatasetConfig(**{field: bad_value})
+        with pytest.raises(ValidationError):
+            EvaluationConfig(**{field: bad_value})
+
+    @pytest.mark.parametrize("bad_subset", ["", "   ", "bad\x00subset"])
+    def test_resolve_dataset_source_rejects_blank_or_nul(self, bad_subset: str) -> None:
+        with pytest.raises(ValueError, match="non-empty string without NUL bytes"):
+            resolve_dataset_source(bad_subset)
+
+    def test_resolve_dataset_source_expands_home_and_keeps_hub_ids_literal(self, isolated_home: Path) -> None:
+        home_file = isolated_home / "datasets" / "tasks.json"
+        home_dir = isolated_home / "datasets" / "custom_dir"
+        assert resolve_dataset_source("lite") == "SWE-bench/SWE-bench_Lite"
+        assert resolve_dataset_source("org/custom-dataset", anchor_local=True) == "org/custom-dataset"
+        assert resolve_dataset_source("org/my~dataset", anchor_local=True) == "org/my~dataset"
+        assert resolve_dataset_source("literal~name", anchor_local=True) == "literal~name"
+        assert resolve_dataset_source("~/datasets/tasks.json") == str(home_file)
+        assert resolve_dataset_source("~/datasets/tasks.json", anchor_local=True) == str(home_file.resolve())
+        assert resolve_dataset_source("~/datasets/custom_dir") == str(home_dir)
+        assert resolve_dataset_source("~/datasets/custom_dir", anchor_local=True) == str(home_dir.resolve())
+
+    @patch("swe_runner.run.dataset.hf_datasets.load_dataset")
+    def test_load_dataset_expands_home_subset_and_guards_constructed_blanks(
+        self, mock_load, isolated_home: Path
+    ) -> None:
+        mock_load.return_value = MOCK_DATASET_ROWS
+        expected = str(isolated_home / "datasets" / "custom_dir")
+        config = DatasetConfig(subset="~/datasets/custom_dir", split="test")
+        assert config.subset == expected
+        load_dataset(config)
+        mock_load.assert_called_once_with(expected, split="test")
+
+        mock_load.reset_mock()
+        load_dataset(DatasetConfig.model_construct(subset="~/datasets/custom_dir", split="test"))
+        mock_load.assert_called_once_with(expected, split="test")
+
+        with pytest.raises(ValueError, match="Dataset split"):
+            load_dataset(DatasetConfig.model_construct(subset="lite", split="   "))
+
+    @pytest.mark.parametrize(
+        ("extra_args", "expected_flag"),
+        [(["--subset", ""], "--subset"), (["--subset", "   "], "--subset"), (["--split", ""], "--split"), (["--split", "   "], "--split")],
+    )
+    def test_run_cli_rejects_blank_subset_or_split_before_logging_and_session(
+        self, tmp_path: Path, extra_args: list[str], expected_flag: str
+    ) -> None:
+        fresh_output, existing_output = tmp_path / "fresh", tmp_path / "existing"
+        run_log = existing_output / "run" / "swe-runner.run.log"
+        run_log.parent.mkdir(parents=True)
+        run_log.write_text("previous log line\n", encoding="utf-8")
+
+        for target in (fresh_output, existing_output):
+            with (
+                patch("swe_runner.cli_commands.setup_logging") as mock_logging,
+                patch("swe_runner.cli_commands.RunSession") as mock_session,
+            ):
+                result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--output", str(target), *extra_args])
+            mock_logging.assert_not_called()
+            mock_session.assert_not_called()
+            assert result.exit_code == 1 and f"Invalid {expected_flag}" in result.output
+
+        assert not fresh_output.exists()
+        assert run_log.read_text(encoding="utf-8") == "previous log line\n"
+
+    def test_run_cli_expands_home_prefixed_subset(self, isolated_home: Path) -> None:
+        report = RunReport(succeeded=0, failed=0, total=0, instance_ids=[])
+        with (
+            patch("swe_runner.cli_commands.setup_logging"),
+            patch("swe_runner.run.session.RunSession.execute", autospec=True, return_value=report) as execute,
+        ):
+            result = CliRunner().invoke(app, ["run", "--agent", "cosh", "--subset", "~/datasets/local_swe"])
+        assert result.exit_code == 0, result.output
+        assert execute.call_args.args[0]._settings.dataset.subset == str(isolated_home / "datasets" / "local_swe")
+
+    @pytest.mark.parametrize("rel_subset", ["~/datasets/tasks.json", "~/datasets/custom_dir"])
+    def test_evaluate_expands_and_anchors_home_prefixed_subset(
+        self, isolated_home: Path, tmp_path: Path, rel_subset: str
+    ) -> None:
+        target = isolated_home / rel_subset.removeprefix("~/")
+        if target.suffix == ".json":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{"instance_id": "case-1"}\n', encoding="utf-8")
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+        preds = tmp_path / "preds.json"
+        preds.write_text(
+            json.dumps([{"instance_id": "case-1", "model_name_or_path": "cosh", "model_patch": "diff\n"}]),
+            encoding="utf-8",
+        )
+        with patch("swebench.run_evaluation") as backend:
+            run_evaluation(preds, tmp_path / "eval_out", subset=rel_subset, run_id="tilde-run")
+        assert backend.call_args.kwargs["dataset_name"] == str(target.resolve())
+        assert not (tmp_path / "~").exists()

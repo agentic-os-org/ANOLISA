@@ -118,6 +118,16 @@ pub fn sanitized_query_path(mode: &str, query: &str) -> String {
     format!("{mode}:len={}", query.len())
 }
 
+/// Unambiguous `mem_diff` audit path for a pair of operands.
+///
+/// Serialized as a JSON two-element string array so filenames containing
+/// delimiters (e.g. ` <-> `) cannot collide across distinct `(left, right)`
+/// pairs. Both failure and success paths in `tools::diff` log the same
+/// formatted pair so consolidation can verify exact retries.
+pub fn diff_audit_path(left: &str, right: &str) -> String {
+    serde_json::to_string(&[left, right]).expect("serializing [&str; 2] cannot fail")
+}
+
 /// True when `path` is a [`sanitized_query_path`] marker rather than a mount
 /// path or a recorded query: it is exactly `<mode>:len=<digits>` for one of the
 /// [`SANITIZED_QUERY_MODES`] the writer emits.
@@ -364,5 +374,21 @@ mod tests {
                 "{path} is a sanitized marker and must be recognized as one"
             );
         }
+    }
+
+    #[test]
+    fn diff_audit_path_round_trips_and_avoids_delimiter_collisions() {
+        let first = diff_audit_path("notes/a", "b <-> c");
+        let second = diff_audit_path("notes/a <-> b", "c");
+        assert_ne!(first, second);
+
+        let parsed_first: [String; 2] = serde_json::from_str(&first).unwrap();
+        let parsed_second: [String; 2] = serde_json::from_str(&second).unwrap();
+        assert_eq!(parsed_first, ["notes/a", "b <-> c"]);
+        assert_eq!(parsed_second, ["notes/a <-> b", "c"]);
+
+        let tricky = diff_audit_path("notes/a.md", "notes/original <-> final.md");
+        let parsed_tricky: [String; 2] = serde_json::from_str(&tricky).unwrap();
+        assert_eq!(parsed_tricky, ["notes/a.md", "notes/original <-> final.md"]);
     }
 }

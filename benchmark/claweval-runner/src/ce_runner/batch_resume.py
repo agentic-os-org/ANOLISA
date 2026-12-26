@@ -20,18 +20,22 @@ import copy
 import json
 import math
 import os
+import stat
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 CHECKPOINT_SCHEMA_VERSION = 1
 CHECKPOINT_FILENAME = "batch_checkpoint.json"
+SEARCH_WARNING = "SERP_DEV_KEY not set — web_search returns empty results"
 
 
-def _default_pass_at_k(n: int, c: int, k: int) -> float:
-    """Unbiased pass@k estimator matching batch_runner.pass_at_k."""
+def pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased pass@k estimator."""
     if n - c < k:
         return 1.0
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
@@ -70,20 +74,115 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
                 pass
 
 
-def validate_resume_args(resume_from: str | None, retry_failed: bool) -> str | None:
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _has_available_home() -> bool:
+    """Return True when a non-blank, control-free home directory is resolvable."""
+    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+        if key in os.environ:
+            if not os.environ[key].strip() or _has_control_chars(os.environ[key]):
+                return False
+            break
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        return False
+    return bool(home_str.strip()) and not _has_control_chars(home_str)
+
+
+def _coerce_resume_path(resume_from: object) -> str | None:
+    if isinstance(resume_from, str):
+        return resume_from
+    if isinstance(resume_from, os.PathLike):
+        raw = os.fspath(resume_from)
+        return raw if isinstance(raw, str) else None
+    return None
+
+
+def normalize_resume_path(resume_from: str | os.PathLike[str]) -> str:
+    """Validate syntax and expand leading ``~`` for ``--resume-from`` without trimming."""
+    raw = _coerce_resume_path(resume_from)
+    if raw is None or not raw.strip():
+        raise ValueError("--resume-from must be a non-empty directory path")
+    if _has_control_chars(raw):
+        raise ValueError("--resume-from must not contain control characters")
+    if raw.startswith("~"):
+        tilde_prefixes = tuple(f"~{sep}" for sep in (os.sep, os.altsep) if sep)
+        if (raw == "~" or raw.startswith(tilde_prefixes)) and not _has_available_home():
+            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+        try:
+            expanded = str(Path(raw).expanduser())
+        except RuntimeError as exc:
+            raise ValueError(
+                "Cannot resolve --resume-from: home directory is unavailable or blank"
+            ) from exc
+        if not expanded.strip() or _has_control_chars(expanded):
+            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+        return expanded
+    # Preserve literal whitespace and anchor ./~/... to cwd so downstream ~ expansion cannot misdirect.
+    candidate = Path(raw)
+    if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
+        return str(Path.cwd() / candidate)
+    return raw
+
+
+def _check_missing_resume_ancestors(candidate: Path, resume_from: object) -> None:
+    for ancestor in candidate.parents:
+        try:
+            anc_st = os.lstat(ancestor)
+            anc_is_dir = stat.S_ISDIR(anc_st.st_mode) or (
+                stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()
+            )
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+        if not anc_is_dir:
+            raise ValueError(f"Resume path has a non-directory ancestor: {ancestor}") from None
+        break
+
+
+def validate_resume_args(
+    resume_from: str | os.PathLike[str] | None, retry_failed: bool
+) -> str | None:
     """Validate --resume-from and --retry-failed CLI arguments before batch setup."""
-    if retry_failed and not (isinstance(resume_from, str) and resume_from.strip()):
+    raw = _coerce_resume_path(resume_from)
+    if retry_failed and (raw is None or not raw.strip()):
         raise ValueError("--retry-failed requires --resume-from DIR")
     if resume_from is None:
         return None
-    if not isinstance(resume_from, str) or not resume_from.strip():
-        raise ValueError("--resume-from must be a non-empty directory path")
-    candidate = Path(resume_from.strip())
-    if not candidate.exists():
-        raise ValueError(f"Resume directory not found: {resume_from}")
-    if not candidate.is_dir():
+    candidate = Path(normalize_resume_path(resume_from))
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        _check_missing_resume_ancestors(candidate, resume_from)
+        raise ValueError(f"Resume directory not found: {resume_from}") from None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
         raise ValueError(f"Resume path is not a directory: {resume_from}")
-    return str(candidate.resolve())
+    try:
+        resolved = candidate.resolve(strict=True)
+        is_dir = resolved.is_dir()
+    except FileNotFoundError:
+        raise ValueError(f"Resume directory not found: {resume_from}") from None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not is_dir:
+        raise ValueError(f"Resume path is not a directory: {resume_from}")
+    return str(resolved)
+
+
+def _validated_task_id(task_id: Any, source: str) -> str:
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{source}: expected non-empty string task_id")
+    return task_id
 
 
 def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
@@ -94,9 +193,47 @@ def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
     )
 
 
+def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: str) -> None:
+    """Reject a recorded trial whose outcome fields carry the wrong type.
+
+    Only the trial number was validated before, so a malformed ``passed`` such
+    as the string ``"false"`` slipped through as a truthy value and was counted
+    as a pass, inflating pass@k on resume; a ``null`` ``task_score`` instead
+    broke average-score aggregation only after other tasks had already run.
+    Validate the error marker here too, before its truth value determines
+    which trials are retried.
+    """
+    error = trial.get("error")
+    if error is not None and not isinstance(error, str):
+        raise ValueError(
+            f"{source}: expected string or null 'error' for task {task_id!r}, "
+            f"got {type(error).__name__}"
+        )
+    if "passed" in trial:
+        passed = trial["passed"]
+        if not isinstance(passed, bool):
+            raise ValueError(
+                f"{source}: expected boolean 'passed' for task {task_id!r}, "
+                f"got {passed!r}"
+            )
+    if "task_score" in trial:
+        score = trial["task_score"]
+        valid = not isinstance(score, bool) and isinstance(score, (int, float))
+        if valid:
+            try:
+                valid = math.isfinite(score)
+            except OverflowError:
+                # An integer beyond float range is not a usable score.
+                valid = False
+        if not valid:
+            raise ValueError(
+                f"{source}: expected finite numeric 'task_score' for task {task_id!r}, "
+                f"got {score!r}"
+            )
+
+
 def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> dict[str, Any]:
-    if not isinstance(task_id, str) or not task_id.strip():
-        raise ValueError(f"{source}: expected non-empty string task_id")
+    task_id = _validated_task_id(task_id, source)
     if not isinstance(trial, dict):
         raise ValueError(f"{source}: expected trial mapping for task {task_id!r}")
     trial_num = trial.get("trial")
@@ -105,18 +242,90 @@ def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> 
             f"{source}: invalid trial number {trial_num!r} for task {task_id!r} "
             f"(expected integer in 1..{max_trials})"
         )
+    _validate_recorded_outcome(task_id, trial, source)
     return {
         "task_id": task_id,
         "trial": copy.deepcopy(trial),
     }
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Duplicate trial records have a defined order. Repeated keys within
+    # one object could silently replace the entire checkpoint or a verdict.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in JSON object")
+    return fields
+
+
 def _read_json_file(path: Path) -> Any:
     try:
         with path.open("r", encoding="utf-8-sig") as handle:
-            return json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return json.load(handle, object_pairs_hook=_unique_fields)
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Failed to read {path}: {exc}") from exc
+
+
+def _read_optional_json(path: Path) -> Any:
+    """Read a companion JSON file, returning None when it is unusable.
+
+    Companion files (legacy summaries, search notes and session maps) are
+    advisory. A missing, unreadable or truncated companion must never block
+    recovery from the authoritative checkpoint or results file.
+    """
+    try:
+        if not path.is_file():
+            return None
+        return _read_json_file(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _warned_trials(results: Any) -> dict[str, list]:
+    """Legacy results only record the search warning at task granularity."""
+    if not isinstance(results, list):
+        return {}
+    return {
+        task["task_id"]: task["trials"]
+        for task in results
+        if isinstance(task, dict)
+        and isinstance(task.get("task_id"), str)
+        and isinstance(task.get("trials"), list)
+        and isinstance(task.get("task_note"), list)
+        and SEARCH_WARNING in task["task_note"]
+    }
+
+
+def _relocate_evidence(
+    root: Path, recorded_dir: Any, entries: list[dict[str, Any]]
+) -> None:
+    """Keep retained evidence local when the entire batch directory moves."""
+    if recorded_dir is None:
+        # Older checkpoints and legacy results only record the root in the map.
+        session_map = _read_optional_json(root / "session_map.json")
+        if isinstance(session_map, dict):
+            recorded_dir = session_map.get("trace_dir")
+    if not isinstance(recorded_dir, str):
+        return
+    previous = Path(recorded_dir)
+    current = root.absolute()
+    if not previous.is_absolute() or previous == current:
+        return
+
+    for entry in entries:
+        trial = entry["trial"]
+        # Match the writer's exact layout. A basename alone can also match
+        # an external trace, and session_origin_file records provenance.
+        for field, folder in (("trace_file", ""), ("session_archive_file", "sessions")):
+            value = trial.get(field)
+            if not isinstance(value, str):
+                continue
+            source = Path(value)
+            if source.parent != previous / folder:
+                continue
+            local = current / folder / source.name
+            if local.is_file():
+                trial[field] = str(local)
 
 
 def load_resume_state(
@@ -125,6 +334,9 @@ def load_resume_state(
     trials: int,
     *,
     retry_failed: bool = False,
+    task_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    judge_model: str | None = None,
+    model_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -136,22 +348,39 @@ def load_resume_state(
     if not isinstance(trials, int) or isinstance(trials, bool) or trials < 1:
         raise ValueError(f"Invalid --trials value: {trials!r} (expected integer >= 1)")
 
-    root = Path(resume_dir)
+    if resume_dir is None:
+        raise ValueError("--resume-from must be a non-empty directory path")
+    resolved_resume_dir = validate_resume_args(resume_dir, False)
+    assert resolved_resume_dir is not None
+    root = Path(resolved_resume_dir)
     checkpoint_path = root / CHECKPOINT_FILENAME
     results_path = root / "batch_results.json"
 
     recorded_task_ids: set[str] = set()
     raw_entries: list[dict[str, Any]] = []
+    saved_definitions = None
+    saved_judge = None
+    saved_graders = None
+    saved_attachments = None
+    saved_grader_files = None
+    saved_inputs = None
+    recorded_dir = None
+    legacy_warnings = {}
     if checkpoint_path.is_file():
         data = _read_json_file(checkpoint_path)
         if not isinstance(data, dict):
             raise ValueError(f"{checkpoint_path}: expected JSON object")
+        recorded_dir = data.get("trace_dir")
         version = data.get("schema_version")
         if version != CHECKPOINT_SCHEMA_VERSION:
             raise ValueError(
                 f"{checkpoint_path}: unsupported schema_version {version!r} "
                 f"(expected {CHECKPOINT_SCHEMA_VERSION})"
             )
+        if "judge_model" in data:
+            saved_judge = data["judge_model"]
+            if not isinstance(saved_judge, str) or not saved_judge.strip():
+                raise ValueError(f"{checkpoint_path}: invalid judge_model")
         saved_trials = data.get("trials_per_task")
         if (
             not isinstance(saved_trials, int)
@@ -172,39 +401,94 @@ def load_resume_state(
                 f"{checkpoint_path}: expected 'selected_tasks' to list non-empty task IDs"
             )
         recorded_task_ids.update(saved_tasks)
+        if "task_yaml_sha256" in data:
+            saved_definitions = data["task_yaml_sha256"]
+            if not isinstance(saved_definitions, dict):
+                raise ValueError(f"{checkpoint_path}: expected task_yaml_sha256 mapping")
+
+        if "task_grader_sha256" in data:
+            saved_graders = data["task_grader_sha256"]
+            if not isinstance(saved_graders, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_grader_sha256 mapping"
+                )
+
+        if "task_sandbox_files_sha256" in data:
+            saved_inputs = data["task_sandbox_files_sha256"]
+            if not isinstance(saved_inputs, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_sandbox_files_sha256 mapping"
+                )
+
+        if "task_grader_files_sha256" in data:
+            saved_grader_files = data["task_grader_files_sha256"]
+            if not isinstance(saved_grader_files, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_grader_files_sha256 mapping"
+                )
+
+        if "task_attachment_sha256" in data:
+            saved_attachments = data["task_attachment_sha256"]
+            if not isinstance(saved_attachments, dict):
+                raise ValueError(
+                    f"{checkpoint_path}: expected task_attachment_sha256 mapping"
+                )
 
         entries_raw = data.get("entries")
         if not isinstance(entries_raw, list):
             raise ValueError(f"{checkpoint_path}: expected 'entries' list")
+        # The writer counts raw entries before deduplication and retry filtering.
+        # A missing entry would otherwise schedule a completed trial again.
+        if "completed_runs" in data:
+            completed = data["completed_runs"]
+            if type(completed) is not int or completed != len(entries_raw):
+                raise ValueError(
+                    f"{checkpoint_path}: expected completed_runs to match the "
+                    f"number of entries ({len(entries_raw)}). Restore the original checkpoint."
+                )
         for item in entries_raw:
             if not isinstance(item, dict):
                 raise ValueError(f"{checkpoint_path}: expected entry mapping in 'entries'")
-            raw_entries.append(
-                _normalize_entry(
-                    item.get("task_id"),
-                    item.get("trial"),
-                    trials,
-                    str(checkpoint_path),
-                )
+            entry = _normalize_entry(
+                item.get("task_id"), item.get("trial"), trials, str(checkpoint_path)
             )
+            if "user_agent_model" in item:
+                model = item["user_agent_model"]
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid user_agent_model")
+                entry["user_agent_model"] = model
+            if "model_id" in item:
+                model = item["model_id"]
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid model_id")
+                entry["model_id"] = model
+            if "web_real_warned" in item:
+                entry["web_real_warned"] = item["web_real_warned"] is True
+            raw_entries.append(entry)
+        if any("web_real_warned" not in e for e in raw_entries):
+            # Old checkpoints lack notes. A missing or damaged companion must
+            # never prevent recovery from the authoritative checkpoint.
+            legacy_warnings = _warned_trials(_read_optional_json(results_path))
     elif results_path.is_file():
         summary_path = root / "batch_summary.json"
-        if summary_path.is_file():
-            summary_data = _read_json_file(summary_path)
-            if isinstance(summary_data, dict) and "trials_per_task" in summary_data:
-                saved_trials = summary_data["trials_per_task"]
-                if (
-                    not isinstance(saved_trials, int)
-                    or isinstance(saved_trials, bool)
-                    or saved_trials != trials
-                ):
-                    raise ValueError(
-                        f"Resume trial count mismatch: {summary_path} recorded "
-                        f"trials_per_task={saved_trials!r}, requested --trials={trials}"
-                    )
+        # Legacy results are authoritative. A truncated or unreadable summary
+        # is only a companion and must not block resuming the recorded trials.
+        summary_data = _read_optional_json(summary_path)
+        if isinstance(summary_data, dict) and "trials_per_task" in summary_data:
+            saved_trials = summary_data["trials_per_task"]
+            if (
+                not isinstance(saved_trials, int)
+                or isinstance(saved_trials, bool)
+                or saved_trials != trials
+            ):
+                raise ValueError(
+                    f"Resume trial count mismatch: {summary_path} recorded "
+                    f"trials_per_task={saved_trials!r}, requested --trials={trials}"
+                )
         data = _read_json_file(results_path)
         if not isinstance(data, list):
             raise ValueError(f"{results_path}: expected JSON array of task results")
+        legacy_warnings = _warned_trials(data)
         for task_item in data:
             if not isinstance(task_item, dict):
                 raise ValueError(f"{results_path}: expected task result mapping")
@@ -212,6 +496,9 @@ def load_resume_state(
             trial_list = task_item.get("trials")
             if not isinstance(trial_list, list):
                 raise ValueError(f"{results_path}: expected 'trials' list for task {tid!r}")
+            if not trial_list:
+                # A worker can fail before producing its first numbered trial.
+                recorded_task_ids.add(_validated_task_id(tid, str(results_path)))
             for trial_obj in trial_list:
                 raw_entries.append(
                     _normalize_entry(tid, trial_obj, trials, str(results_path))
@@ -241,6 +528,91 @@ def load_resume_state(
     for key, entry in latest_by_key.items():
         if retry_failed and entry["trial"].get("error"):
             continue
+        # A failing grade still came from the judge. An execution error
+        # has no grade to protect, even when retained on ordinary resume.
+        if (
+            saved_judge is not None
+            and judge_model is not None
+            and saved_judge != judge_model
+            and not entry["trial"].get("error")
+        ):
+            raise ValueError(
+                f"Judge model mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original judge model or start a new trace directory."
+            )
+        if (
+            model_id is not None
+            and "model_id" in entry
+            and not entry["trial"].get("error")
+            and entry["model_id"] != model_id
+        ):
+            raise ValueError(
+                f"Model mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original model or start a new trace directory."
+            )
+        # Only retained evidence needs to match. A task with no completed
+        # trials, or only discarded errors, can start with a new definition.
+        tid = key[0]
+        if task_meta is not None and saved_definitions is not None:
+            current = task_meta[tid]["task_yaml_sha256"]
+            if saved_definitions.get(tid) != current:
+                raise ValueError(
+                    f"Task definition mismatch for {tid}. Restore the original "
+                    "task.yaml or start a new trace directory."
+                )
+        if task_meta is not None and not entry["trial"].get("error"):
+            inputs = task_meta[tid].get("task_sandbox_files_sha256", [])
+            # A legacy grade cannot acquire today's input digests on resume.
+            if saved_inputs is None and inputs:
+                raise ValueError(
+                    f"Missing sandbox input digests for {tid}. Start a new batch."
+                )
+            if saved_inputs is not None and saved_inputs.get(tid) != inputs:
+                raise ValueError(
+                    f"Sandbox input mismatch for {tid}. Restore the original "
+                    "files or start a new trace directory."
+                )
+        if task_meta is not None:
+            references = task_meta[tid].get("task_grader_files_sha256", [])
+            if saved_grader_files is None:
+                # Never stamp today's references onto an unverified grade.
+                if references and not entry["trial"].get("error"):
+                    raise ValueError(
+                        f"Missing grader file digests for {tid}. "
+                        "Start a new batch to grade with the current files."
+                    )
+            elif saved_grader_files.get(tid) != references:
+                raise ValueError(
+                    f"Grader file mismatch for {tid}. Restore the original "
+                    "files or start a new trace directory."
+                )
+        if task_meta is not None and saved_attachments is not None:
+            current_files = task_meta[tid].get("task_attachment_sha256", [])
+            if saved_attachments.get(tid) != current_files:
+                raise ValueError(
+                    f"Prompt attachment mismatch for {tid}. Restore the original "
+                    "files or start a new trace directory."
+                )
+        if task_meta is not None and saved_graders is not None:
+            digest = task_meta[tid].get("task_grader_sha256")
+            if tid not in saved_graders or saved_graders[tid] != digest:
+                raise ValueError(
+                    f"Grader mismatch for {tid}. Restore the original grader.py "
+                    "or start a new trace directory."
+                )
+        if (
+            task_meta is not None
+            and "user_agent_model" in entry
+            and not entry["trial"].get("error")
+            and entry["user_agent_model"] != task_meta[tid].get("user_agent_model")
+        ):
+            raise ValueError(
+                f"UserAgent model mismatch for {tid} trial {key[1]}. "
+                "Restore the original simulator or start a new trace directory."
+            )
+        if "web_real_warned" not in entry:
+            # Do not borrow a warning from a different revision of the trial.
+            entry["web_real_warned"] = entry["trial"] in legacy_warnings.get(key[0], [])
         retained_entries.append(entry)
         retained_keys.add(key)
 
@@ -252,51 +624,61 @@ def load_resume_state(
             if (tid, trial_num) not in retained_keys
         ]
 
+    _relocate_evidence(root, recorded_dir, retained_entries)
     return retained_entries, pending_trials_by_task
 
 
-def _build_incremental_results(
-    entries: list[dict[str, Any]],
+@dataclass(frozen=True)
+class TaskScore:
+    """Keep summary inputs separate from the public batch_results.json row."""
+
+    result: dict[str, Any]
+    passes: int
+    mean: float | None
+    has_errors: bool
+
+
+def aggregate_trials(
+    entries: Iterable[dict[str, Any]],
     *,
     task_meta: Mapping[str, Mapping[str, Any]],
-    web_real_warned_tasks: Iterable[str],
-    pass_at_k_fn: Callable[[int, int, int], float],
-) -> list[dict[str, Any]]:
-    warned = set(web_real_warned_tasks)
+    pass_at_k_fn: Callable[[int, int, int], float] = pass_at_k,
+) -> dict[str, TaskScore]:
+    """Group in first-seen order. Only the lists are new; trials are read-only."""
     grouped: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
-        grouped.setdefault(entry["task_id"], []).append(copy.deepcopy(entry["trial"]))
+        grouped.setdefault(entry["task_id"], []).append(entry["trial"])
 
-    results_payload: list[dict[str, Any]] = []
-    for tid, trials_list in grouped.items():
-        trials_list.sort(key=lambda t: t.get("trial", 0))
-        n = len(trials_list)
-        c = sum(1 for t in trials_list if t.get("passed"))
-        errors = [t for t in trials_list if t.get("error")]
-        valid = [t for t in trials_list if not t.get("error")]
-        avg_score = sum(t.get("task_score", 0.0) for t in valid) / len(valid) if valid else 0.0
-        results_payload.append({
+    scores = {}
+    for tid, trials in grouped.items():
+        # Reports label trials by position, independent of grader completion order.
+        trials.sort(key=lambda t: t.get("trial", 0))
+        n = len(trials)
+        valid = [t for t in trials if not t.get("error")]
+        c = sum(1 for t in valid if t.get("passed"))
+        # The batch mean uses raw scores, while the pass cutoff uses the published value.
+        # Ordinary sum can put the same trials on opposite sides of a
+        # rounding boundary depending on trial order and Python version.
+        mean = (
+            math.fsum(t.get("task_score", 0.0) for t in valid) / len(valid)
+            if valid
+            else None
+        )
+        avg_score = round(mean, 4) if mean is not None else 0.0
+        meta = task_meta.get(tid, {})
+        result = {
             "task_id": tid,
-            "task_name": task_meta.get(tid, {}).get("task_name", ""),
-            "difficulty": task_meta.get(tid, {}).get("difficulty", ""),
-            "trials": trials_list,
-            "error": (
-                errors[0].get("error", "all trials errored")
-                if (errors and not valid)
-                else None
-            ),
-            "avg_score": round(avg_score, 4),
-            "pass_at_1": pass_at_k_fn(n, c, 1) if n > 0 else 0.0,
-            "pass_hat_k": (c / n) ** n if n > 0 else 0.0,
+            "task_name": meta.get("task_name", ""),
+            "difficulty": meta.get("difficulty", ""),
+            "trials": trials,
+            "error": None if valid else trials[0]["error"],
+            "avg_score": avg_score,
+            "pass_at_1": pass_at_k_fn(n, c, 1),
+            "pass_hat_k": (c / n) ** n,
             "avg_passed": avg_score >= 0.75,
-            "task_note": (
-                ["SERP_DEV_KEY not set — web_search returns empty results"]
-                if tid in warned
-                else []
-            ),
-        })
-
-    return results_payload
+        }
+        scores[tid] = TaskScore(result, passes=c, mean=mean, has_errors=len(valid) < n)
+    return scores
 
 
 def _build_session_map(entries: list[dict[str, Any]], trace_dir: str) -> dict[str, Any]:
@@ -336,20 +718,42 @@ def write_batch_checkpoint(
     trials_per_task: int,
     chunk_size: int,
     n_chunks: int,
+    judge_model: str | None = None,
     web_real_warned_tasks: Iterable[str] = (),
     pass_at_k_fn: Callable[[int, int, int], float] | None = None,
     final_results: list[dict[str, Any]] | None = None,
 ) -> str:
     """Publish each file atomically, using final scores when already computed."""
     trace_dir_str = str(trace_dir)
+    # Retained entries already carry their original flag, including False.
+    # Only newly run trials inherit the current preflight result.
+    warned = set(web_real_warned_tasks)
     snapshot = [
-        {"task_id": item["task_id"], "trial": copy.deepcopy(item["trial"])}
+        {
+            "task_id": item["task_id"],
+            "trial": copy.deepcopy(item["trial"]),
+            # Retained legacy grades have no known simulator. Never infer it
+            # from this run, even if another trial of the same task used it.
+            **(
+                {"user_agent_model": item["user_agent_model"]}
+                if "user_agent_model" in item
+                else {}
+            ),
+            # Retained legacy grades have no known model. Never infer it
+            # from this run, even if another trial of the same task used it.
+            **(
+                {"model_id": item["model_id"]}
+                if "model_id" in item
+                else {}
+            ),
+            "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),
+        }
         for item in list(batch_results)
     ]
-    estimator = pass_at_k_fn or _default_pass_at_k
 
     checkpoint_payload = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "trace_dir": str(Path(trace_dir).absolute()),
         "updated_at": round(time.time(), 3),
         "trials_per_task": trials_per_task,
         "chunk_size": chunk_size,
@@ -358,17 +762,44 @@ def write_batch_checkpoint(
         "completed_runs": len(snapshot),
         "entries": snapshot,
     }
+    if judge_model is not None:
+        checkpoint_payload["judge_model"] = judge_model
+    if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):
+        checkpoint_payload["task_yaml_sha256"] = {
+            tid: meta["task_yaml_sha256"] for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_grader_sha256"] = {
+            tid: meta.get("task_grader_sha256") for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_sandbox_files_sha256"] = {
+            tid: meta.get("task_sandbox_files_sha256", [])
+            for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_grader_files_sha256"] = {
+            tid: meta.get("task_grader_files_sha256", [])
+            for tid, meta in task_meta.items()
+        }
+        checkpoint_payload["task_attachment_sha256"] = {
+            tid: meta.get("task_attachment_sha256", [])
+            for tid, meta in task_meta.items()
+        }
     checkpoint_path = Path(trace_dir_str) / CHECKPOINT_FILENAME
     atomic_write_json(checkpoint_path, checkpoint_payload)
 
     if final_results is None:
-        final_results = _build_incremental_results(
-            snapshot,
-            task_meta=task_meta,
-            web_real_warned_tasks=web_real_warned_tasks,
-            pass_at_k_fn=estimator,
+        scores = aggregate_trials(
+            snapshot, task_meta=task_meta, pass_at_k_fn=pass_at_k_fn or pass_at_k
         )
-    atomic_write_json(Path(trace_dir_str) / "batch_results.json", final_results)
+        final_results = [score.result for score in scores.values()]
+    # Build both incremental and final notes from the same retained trials.
+    warned_ids = {e["task_id"] for e in snapshot if e["web_real_warned"]}
+    results = []
+    for task in final_results:
+        notes = [note for note in task.get("task_note", []) if note != SEARCH_WARNING]
+        if task["task_id"] in warned_ids:
+            notes.append(SEARCH_WARNING)
+        results.append({**task, "task_note": notes})
+    atomic_write_json(Path(trace_dir_str) / "batch_results.json", results)
     session_map = _build_session_map(snapshot, trace_dir_str)
     atomic_write_json(Path(trace_dir_str) / "session_map.json", session_map)
     return str(checkpoint_path)

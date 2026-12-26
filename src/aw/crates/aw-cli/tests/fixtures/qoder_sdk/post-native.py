@@ -30,8 +30,8 @@ SHORT_CASES = [
     "compression_recoverable_failure",
 ]
 CAPABILITIES = {
-    "shell_scan": {"provider": "security", "version": "0.3.0"},
-    "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"},
+    "shell_scan": {"provider": "security", "version": "0.3.2"},
+    "tool_output_compression": {"provider": "tokenless", "version": "0.3.2"},
 }
 PROVIDER_VERSIONS = {
     "sec-core": CAPABILITIES["shell_scan"]["version"],

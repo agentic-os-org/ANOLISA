@@ -50,7 +50,8 @@ def post_tool_payload(call_id: str) -> dict:
         "tool_name": "Bash",
         "tool_response": {
             "stdout": json.dumps({"output": "x" * 400}),
-            "stderr": "warning",
+            # Qoder only replaces Bash dicts when stderr is empty.
+            "stderr": "",
             "exit_code": 0,
         },
     }
@@ -185,7 +186,7 @@ class HookLifecycleStateTest(unittest.TestCase):
             second["hookSpecificOutput"]["updatedToolOutput"],
             {
                 "stdout": json.dumps({"output": "x" * 20}, separators=(",", ":")),
-                "stderr": "warning",
+                "stderr": "",
                 "exit_code": 0,
             },
         )

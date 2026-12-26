@@ -17,6 +17,9 @@ export interface Hook {
   post_permission?: boolean;
   event_tools?: string[];
   step_tools?: string[];
+  /** Tools whose checked result the final callback can deliver. */
+  delivery_tools?: string[];
+  protects_result?: boolean;
   shadow?: { event_tools: string[]; step_tools: string[]; only: boolean };
   assurance?: "enforce" | "best_effort";
   replace_result?: boolean;

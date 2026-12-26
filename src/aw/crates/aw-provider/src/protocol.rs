@@ -1,7 +1,8 @@
 //! Correlate external responses without granting execution or adoption authority.
 
 use crate::{
-    identity, parsing, Error, EventGate, IdentityContext, REQUEST_SCHEMA, RESPONSE_SCHEMA, VERSION,
+    identity, parsing, Error, EventGate, IdentityContext, LinuxProcess, REQUEST_SCHEMA,
+    RESPONSE_SCHEMA, VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -238,10 +239,7 @@ impl Protocol {
             identity::check(value)?;
         }
         if value["method"] == "invoke" {
-            let gate = value["event"]["name"]
-                .as_str()
-                .and_then(EventGate::for_event)
-                .ok_or(Error::Invalid("invocation event is not implemented"))?;
+            let gate = invocation_gate(&value["event"])?;
             for effect in array(&value["allowed_effects"])? {
                 if !effect
                     .as_str()
@@ -287,7 +285,7 @@ impl Protocol {
     /// Rejects an existing digest, a different method or an invalid request. Use
     /// [`Self::parse_request`] for untrusted bytes so duplicate fields remain visible.
     pub fn bind_invocation(&self, value: Value) -> Result<Request, Error> {
-        self.bind_request(value, "invoke", None)
+        self.bind_request(value, "invoke", None, None)
     }
 
     /// Bind an invocation with identity context supplied by the admitting runtime.
@@ -299,10 +297,23 @@ impl Protocol {
         value: Value,
         context: &IdentityContext,
     ) -> Result<Request, Error> {
+        self.bind_runtime_invocation_with_process(value, context, None)
+    }
+
+    /// Bind the verified root process only when this recipient has a grant.
+    ///
+    /// # Errors
+    /// Rejects conflicting or invalid identity and malformed invocations.
+    pub fn bind_runtime_invocation_with_process(
+        &self,
+        value: Value,
+        context: &IdentityContext,
+        process: Option<&LinuxProcess>,
+    ) -> Result<Request, Error> {
         if value.get("identity").is_some() {
             return Err(Error::Invalid("expected an invocation without identity"));
         }
-        self.bind_request(value, "invoke", Some(context))
+        self.bind_request(value, "invoke", Some(context), process)
     }
 
     /// Binds a locally authorized action to its existing identity and exact request bytes.
@@ -312,7 +323,7 @@ impl Protocol {
     /// Rejects missing or mismatched identity, incorrect methods, malformed obligations
     /// and invalid or oversized context.
     pub fn bind_obligation(&self, value: Value) -> Result<Request, Error> {
-        self.bind_request(value, "execute_obligation", None)
+        self.bind_request(value, "execute_obligation", None, None)
     }
 
     fn bind_request(
@@ -320,12 +331,13 @@ impl Protocol {
         mut value: Value,
         method: &str,
         context: Option<&IdentityContext>,
+        process: Option<&LinuxProcess>,
     ) -> Result<Request, Error> {
         if value["method"] != method || value.get("input_digest").is_some() {
             return Err(Error::Invalid("expected an unbound Provider request"));
         }
         crate::exact_input::project_wire_input(&mut value)?;
-        identity::complete_local(&mut value, context);
+        identity::complete_local(&mut value, context, process);
         let digest = binding(&value)?;
         let object = value
             .as_object_mut()
@@ -358,7 +370,7 @@ impl Protocol {
             ));
         }
         crate::exact_input::project_wire_input(&mut value)?;
-        identity::complete_local(&mut value, None);
+        identity::complete_local(&mut value, None, None);
         encode(&value["event"])?;
         let object = value
             .as_object_mut()
@@ -440,104 +452,7 @@ impl Protocol {
                     request.0["config"].clone(),
                 )))
             }
-            Some("invoke") => {
-                if value["input_digest"] != request.0["input_digest"] {
-                    return Err(Error::Invalid("response binding mismatch"));
-                }
-                let gate = request.0["event"]["name"]
-                    .as_str()
-                    .and_then(EventGate::for_event)
-                    .ok_or(Error::Invalid("invocation event is not implemented"))?;
-                let effects = array(&value["effects"])?;
-                if effects
-                    .iter()
-                    .filter(|effect| effect["type"] == "ask")
-                    .count()
-                    > 1
-                {
-                    return Err(Error::Invalid("ambiguous approval effects"));
-                }
-                if value["decision"] != "ask"
-                    && ["reason", "reason_code", "requested_permissions"]
-                        .iter()
-                        .any(|key| value.get(*key).is_some())
-                {
-                    return Err(Error::Invalid("unexpected approval metadata"));
-                }
-                if request.0["decision"] == true {
-                    if value.get("decision").is_none()
-                        || effects.iter().any(|effect| effect["type"] != "observe")
-                    {
-                        return Err(Error::Invalid("expected an advisory decision response"));
-                    }
-                    if let Some(obligations) = value.get("obligations") {
-                        let mut kinds = BTreeSet::new();
-                        for obligation in array(obligations)? {
-                            check_obligation(obligation)?;
-                            if !kinds.insert(obligation["kind"].as_str()) {
-                                return Err(Error::Invalid("duplicate obligation kind"));
-                            }
-                        }
-                        if value["decision"] == "abstain" {
-                            return Err(Error::Invalid("abstention cannot request obligations"));
-                        }
-                    }
-                } else if value.get("decision").is_some() || value.get("obligations").is_some() {
-                    return Err(Error::Invalid("unsolicited decision response"));
-                }
-                let mut replacements = 0;
-                for effect in effects {
-                    let Some(kind) = effect["type"].as_str() else {
-                        return Err(Error::Invalid("expected effect type"));
-                    };
-                    if !gate.allows_effect(kind) {
-                        return Err(Error::Invalid("response effect violates event gate"));
-                    }
-                    if kind == "replace_input"
-                        && value["effects"].as_array().map(Vec::len) != Some(1)
-                    {
-                        return Err(Error::Invalid(
-                            "input replacement must be a sole pre-tool effect",
-                        ));
-                    }
-                    if kind == "replace_input"
-                        && request.0["event"]["tool"]["input"]
-                            .as_object()
-                            .zip(effect["input"].as_object())
-                            .is_none_or(|(original, candidate)| {
-                                original.keys().any(|key| !candidate.contains_key(key))
-                            })
-                    {
-                        return Err(Error::Invalid(
-                            "input replacement must retain original argument keys",
-                        ));
-                    }
-                    if kind == "replace_result" {
-                        replacements += 1;
-                        if replacements > 1 {
-                            return Err(Error::Invalid("multiple result replacements"));
-                        }
-                        if request.0["event"]["tool"]
-                            .get("result_projection")
-                            .is_none()
-                        {
-                            return Err(Error::Invalid(
-                                "replacement response requires a result projection",
-                            ));
-                        }
-                    }
-                    if !array(&request.0["allowed_effects"])?.contains(&effect["type"]) {
-                        return Err(Error::Invalid("response effect was not admitted"));
-                    }
-                }
-                Ok(Reply::Invocation(Outcome {
-                    replacement_json: crate::exact_input::replacement(bytes, effects)?,
-                    value,
-                    interactive: array(&request.0["allowed_effects"])?
-                        .iter()
-                        .any(|v| v == "ask"),
-                }))
-            }
+            Some("invoke") => check_invocation(&request.0, value, bytes),
             Some("execute_obligation") => {
                 if value["input_digest"] != request.0["input_digest"]
                     || value.get("obligation_status").is_none()
@@ -555,6 +470,104 @@ impl Protocol {
             _ => Err(Error::Invalid("unknown request method")),
         }
     }
+}
+
+fn invocation_gate(event: &Value) -> Result<EventGate, Error> {
+    event["name"]
+        .as_str()
+        .and_then(EventGate::for_event)
+        .ok_or(Error::Invalid("invocation event is not implemented"))
+}
+
+fn check_invocation(request: &Value, value: Value, bytes: &[u8]) -> Result<Reply, Error> {
+    if value["input_digest"] != request["input_digest"] {
+        return Err(Error::Invalid("response binding mismatch"));
+    }
+    let gate = invocation_gate(&request["event"])?;
+    let effects = array(&value["effects"])?;
+    if effects
+        .iter()
+        .filter(|effect| effect["type"] == "ask")
+        .count()
+        > 1
+    {
+        return Err(Error::Invalid("ambiguous approval effects"));
+    }
+    if value["decision"] != "ask"
+        && ["reason", "reason_code", "requested_permissions"]
+            .iter()
+            .any(|key| value.get(*key).is_some())
+    {
+        return Err(Error::Invalid("unexpected approval metadata"));
+    }
+    if request["decision"] == true {
+        if value.get("decision").is_none()
+            || effects.iter().any(|effect| effect["type"] != "observe")
+        {
+            return Err(Error::Invalid("expected an advisory decision response"));
+        }
+        if let Some(obligations) = value.get("obligations") {
+            let mut kinds = BTreeSet::new();
+            for obligation in array(obligations)? {
+                check_obligation(obligation)?;
+                if !kinds.insert(obligation["kind"].as_str()) {
+                    return Err(Error::Invalid("duplicate obligation kind"));
+                }
+            }
+            if value["decision"] == "abstain" {
+                return Err(Error::Invalid("abstention cannot request obligations"));
+            }
+        }
+    } else if value.get("decision").is_some() || value.get("obligations").is_some() {
+        return Err(Error::Invalid("unsolicited decision response"));
+    }
+    let allowed = array(&request["allowed_effects"])?;
+    let tool = &request["event"]["tool"];
+    let mut replacements = 0;
+    for effect in effects {
+        let Some(kind) = effect["type"].as_str() else {
+            return Err(Error::Invalid("expected effect type"));
+        };
+        if !gate.allows_effect(kind) {
+            return Err(Error::Invalid("response effect violates event gate"));
+        }
+        if kind == "replace_input" {
+            if effects.len() != 1 {
+                return Err(Error::Invalid(
+                    "input replacement must be a sole pre-tool effect",
+                ));
+            }
+            if tool["input"]
+                .as_object()
+                .zip(effect["input"].as_object())
+                .is_none_or(|(original, candidate)| {
+                    original.keys().any(|key| !candidate.contains_key(key))
+                })
+            {
+                return Err(Error::Invalid(
+                    "input replacement must retain original argument keys",
+                ));
+            }
+        } else if kind == "replace_result" {
+            replacements += 1;
+            if replacements > 1 {
+                return Err(Error::Invalid("multiple result replacements"));
+            }
+            if tool.get("result_projection").is_none() {
+                return Err(Error::Invalid(
+                    "replacement response requires a result projection",
+                ));
+            }
+        }
+        if !allowed.contains(&effect["type"]) {
+            return Err(Error::Invalid("response effect was not admitted"));
+        }
+    }
+    Ok(Reply::Invocation(Outcome {
+        replacement_json: crate::exact_input::replacement(bytes, effects)?,
+        value,
+        interactive: allowed.iter().any(|v| v == "ask"),
+    }))
 }
 
 fn check_obligation(value: &Value) -> Result<(), Error> {

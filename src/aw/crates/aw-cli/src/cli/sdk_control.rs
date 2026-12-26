@@ -57,16 +57,7 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
     let service;
     let client = if process.is_some() && !args.flags.contains_key("--socket") {
         let config = Path::new(args.required("--config")?);
-        let raw = super::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
-        // Preserve legacy mismatch reporting before validating edited input.
-        let short = aw_config::parse_value(&raw)
-            .ok()
-            .is_some_and(|value| value["apiVersion"] == "aw/v1alpha2");
-        let bytes = if short {
-            crate::configuration::load(config, args.flags.get("--binding").map(Path::new))?.bytes
-        } else {
-            raw
-        };
+        let bytes = super::state_paths::sdk(args, config)?;
         service = super::connection::connect_or_start(
             config,
             &bytes,
@@ -88,7 +79,7 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         )?;
         service.parts().0
     } else {
-        &super::connect_service(args, deadline)?
+        &super::connect_endpoint(args, deadline, args.flags.contains_key("--binding"))?
     };
     let call = |command| {
         client.call_cancellable(

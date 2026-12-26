@@ -8,11 +8,17 @@ mod prompt;
 mod sandbox;
 mod scan;
 mod session;
+mod session_dir;
 mod skill;
 mod startup;
 mod tool_pii;
 mod trace_context;
 
+#[cfg(test)]
+#[path = "../tests/support/session_dir.rs"]
+mod test_session_dir;
+
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -165,7 +171,15 @@ fn dispatch(
 ) -> Result<serde_json::Map<String, Value>, &'static str> {
     let value = request.as_value();
     if value["method"] == "describe" {
+        let guard = json!({"name":"check_session_dir", "events":["tool.before"], "effects":["observe","block"]});
+        if socket.as_os_str().is_empty() {
+            return Ok(serde_json::Map::from_iter([(
+                "operations".into(),
+                json!([guard]),
+            )]));
+        }
         let mut operations = vec![
+            guard,
             json!({"name":"scan_code", "events":["tool.before"], "effects":["observe","block"]}),
             json!({"name":"observe_tool", "events":["tool.after"], "effects":["observe"]}),
             json!({"name":"scan_prompt", "events":["input.submit"], "effects":["observe","block"]}),
@@ -202,9 +216,19 @@ fn dispatch(
         return Ok(serde_json::Map::new());
     }
     remaining_budget(value, timeout, started)?;
+    if socket.as_os_str().is_empty() && value["operation"] != "check_session_dir" {
+        return Err("socket_path_required");
+    }
+    let output_grace = Cell::new(Duration::from_millis(200));
     let backend_budget = || {
         if wait_for_backend {
             startup::wait(socket, remaining_budget(value, timeout, started)?)?;
+        } else if transport == Transport::Daemon && value["operation"] == "scan_tool_output" {
+            startup::wait_for_output(
+                socket,
+                remaining_budget(value, timeout, started)?,
+                &output_grace,
+            )?;
         }
         remaining_budget(value, timeout, started)
     };
@@ -244,6 +268,26 @@ fn dispatch(
         return Ok(fields);
     }
     let (effect, reason) = match (value["operation"].as_str(), event["name"].as_str()) {
+        (Some("check_session_dir"), Some("tool.before")) => {
+            let mode = config
+                .session_dir
+                .as_ref()
+                .ok_or("session_dir_not_configured")?
+                .mode;
+            if mode == Mode::Block && !admitted(value, "block") {
+                return Err("block_not_admitted");
+            }
+            if session_dir::escapes(value, config.session.as_ref())? {
+                let effect = if mode == Mode::Block {
+                    "block"
+                } else {
+                    "observe"
+                };
+                (effect, "session_directory_escape")
+            } else {
+                ("observe", "session_directory_pass")
+            }
+        }
         (Some("bind_session"), Some("session.start" | "session.end")) => {
             let session = config.session.as_ref().ok_or("session_not_configured")?;
             if !admitted(value, "observe") {
@@ -288,33 +332,35 @@ fn dispatch(
             }
         }
         (Some("scan_user_input"), Some("input.submit")) => {
-            let mode = config.pii.as_ref().ok_or("pii_not_configured")?.input_mode;
-            if mode == Mode::Block && !admitted(value, "block") {
+            let policy = config.pii.as_ref().ok_or("pii_not_configured")?;
+            if policy.input_mode == Mode::Block && !admitted(value, "block") {
                 return Err("block_not_admitted");
             }
             let text = event["input"]["text"]
                 .as_str()
                 .ok_or("invalid_user_input")?;
             let trace = trace_context::from_event(event);
-            let verdict = match transport {
-                Transport::Cli => pii::call(
+            let report = match transport {
+                Transport::Cli => pii::scan_cli(
                     cli,
                     socket,
                     text,
                     pii::Source::UserInput,
                     &trace,
                     backend_budget()?,
+                    false,
                 ),
-                Transport::Daemon => pii::call_daemon(
+                Transport::Daemon => pii::scan_daemon(
                     socket,
                     text,
                     pii::Source::UserInput,
                     &trace,
                     backend_budget()?,
+                    false,
                 ),
             }
             .map_err(|error| error.code())?;
-            match (mode, verdict) {
+            match (policy.input_mode, report.verdict(policy.min_severity)) {
                 (Mode::Block, pii::Verdict::Risk) => ("block", "pii_risk"),
                 (_, pii::Verdict::Risk) => ("observe", "pii_risk"),
                 (_, pii::Verdict::Pass) => ("observe", "pii_pass"),

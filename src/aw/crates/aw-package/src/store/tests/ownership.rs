@@ -27,18 +27,16 @@ impl Fixture {
         let root = temporary.path().canonicalize().unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let bundle = root.join("bundle");
-        let payload = bundle.join("payload/bin/tool");
-        fs::create_dir_all(payload.parent().unwrap()).unwrap();
-        fs::write(&payload, b"fixture tool").unwrap();
-        fs::set_permissions(&payload, fs::Permissions::from_mode(0o755)).unwrap();
+        let description = super::stage_tool(
+            &bundle,
+            "example.tool",
+            "1.0.0",
+            "bin/tool",
+            b"fixture tool",
+        );
         fs::write(
             bundle.join("package.json"),
-            serde_json::to_vec(&json!({
-                "schema_version":1,"package_id":"example.tool","version":"1.0.0",
-                "os":"linux","arch":std::env::consts::ARCH,"dependencies":[],
-                "files":{"bin/tool":{"sha256":crate::store::digest(&payload).unwrap(),"mode":493}}
-            }))
-            .unwrap(),
+            serde_json::to_vec(&description).unwrap(),
         )
         .unwrap();
         Self {

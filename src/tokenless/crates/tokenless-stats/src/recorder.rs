@@ -164,16 +164,6 @@ fn db_bundle_size(db_path: &Path) -> u64 {
     .sum()
 }
 
-fn ensure_owner_only_permissions(db_path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600)).ok();
-    }
-    #[cfg(not(unix))]
-    let _ = db_path;
-}
-
 fn is_busy_error(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -242,10 +232,223 @@ impl InstantTable {
 
 /// Statistics recorder that stores metrics in SQLite
 pub struct StatsRecorder {
-    db_path: PathBuf,
+    fs_path: Option<PathBuf>,
     conn: Mutex<Connection>,
     busy_timeout: Duration,
     retention: RetentionPolicy,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SqliteTarget {
+    /// Filesystem-backed database path as SQLite itself will open it.
+    /// `create` is `true` unless the URI explicitly clears `SQLITE_OPEN_CREATE`
+    /// (for example `mode=rw` or `mode=ro`).
+    Filesystem { path: PathBuf, create: bool },
+    /// In-memory database, anonymous temporary database, or malformed/non-disk
+    /// URI that should bypass filesystem preflight and go directly to SQLite.
+    NonFilesystem,
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn bytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut s = String::from_utf8(bytes).ok()?;
+        #[cfg(windows)]
+        {
+            let b = s.as_bytes();
+            if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                s.remove(0);
+            }
+        }
+        Some(PathBuf::from(s))
+    }
+}
+
+fn is_registered_sqlite_vfs(vfs_name: &[u8]) -> bool {
+    let Ok(c_vfs) = std::ffi::CString::new(vfs_name) else {
+        return false;
+    };
+    // SAFETY: `c_vfs` is a valid NUL-terminated C string; `sqlite3_vfs_find`
+    // auto-initializes SQLite, locks SQLite's global VFS registry, reads the
+    // name synchronously without retaining the pointer, and returns null when
+    // the VFS is unavailable in the running SQLite build/platform.
+    let vfs_ptr = unsafe { rusqlite::ffi::sqlite3_vfs_find(c_vfs.as_ptr()) };
+    !vfs_ptr.is_null()
+}
+
+/// Resolve how `rusqlite::Connection::open` (with `SQLITE_OPEN_URI`) interprets
+/// `raw_path`, mirroring SQLite's `sqlite3ParseUri` so filesystem permission
+/// preflight targets the exact on-disk path and skips in-memory/temp URIs.
+fn resolve_sqlite_target(raw_path: &Path) -> SqliteTarget {
+    #[cfg(unix)]
+    let bytes: &[u8] = {
+        use std::os::unix::ffi::OsStrExt;
+        raw_path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let Some(bytes) = raw_path.to_str().map(str::as_bytes) else {
+        return SqliteTarget::Filesystem {
+            path: raw_path.to_path_buf(),
+            create: true,
+        };
+    };
+
+    if bytes.is_empty() || bytes == b":memory:" {
+        return SqliteTarget::NonFilesystem;
+    }
+    if !bytes.starts_with(b"file:") {
+        return SqliteTarget::Filesystem {
+            path: raw_path.to_path_buf(),
+            create: true,
+        };
+    }
+
+    let mut i = 5usize;
+    if bytes.get(5) == Some(&b'/') && bytes.get(6) == Some(&b'/') {
+        i = 7;
+        while i < bytes.len() && bytes[i] != b'/' {
+            i += 1;
+        }
+        let authority = &bytes[7..i];
+        if !authority.is_empty() && authority != b"localhost" {
+            return SqliteTarget::NonFilesystem;
+        }
+    }
+
+    let mut filename: Vec<u8> = Vec::new();
+    let mut options: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut key: Vec<u8> = Vec::new();
+    let mut value: Vec<u8> = Vec::new();
+    let mut state: u8 = 0;
+
+    while i < bytes.len() && bytes[i] != b'#' && bytes[i] != 0 {
+        let mut c = bytes[i];
+        i += 1;
+        if c == b'%'
+            && i + 1 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i]), hex_nibble(bytes[i + 1]))
+        {
+            i += 2;
+            let octet = (hi << 4) | lo;
+            if octet == 0 {
+                // Mirror sqlite3ParseUri's default %00 behavior: ignore the
+                // remainder of the current filename, option name, or value.
+                while i < bytes.len()
+                    && bytes[i] != 0
+                    && bytes[i] != b'#'
+                    && (state != 0 || bytes[i] != b'?')
+                    && (state != 1 || (bytes[i] != b'=' && bytes[i] != b'&'))
+                    && (state != 2 || bytes[i] != b'&')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            c = octet;
+        } else if state == 1 && (c == b'&' || c == b'=') {
+            if key.is_empty() {
+                if c == b'=' {
+                    while i < bytes.len() && bytes[i] != 0 && bytes[i] != b'#' && bytes[i] != b'&' {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'&' {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if c == b'&' {
+                options.push((std::mem::take(&mut key), Vec::new()));
+            } else {
+                state = 2;
+            }
+            continue;
+        } else if state == 0 && c == b'?' {
+            state = 1;
+            continue;
+        } else if state == 2 && c == b'&' {
+            options.push((std::mem::take(&mut key), std::mem::take(&mut value)));
+            state = 1;
+            continue;
+        }
+
+        match state {
+            0 => filename.push(c),
+            1 => key.push(c),
+            _ => value.push(c),
+        }
+    }
+    if (state == 1 && !key.is_empty()) || state == 2 {
+        options.push((key, value));
+    }
+
+    const OPEN_READONLY: u8 = 0x01;
+    const OPEN_READWRITE: u8 = 0x02;
+    const OPEN_CREATE: u8 = 0x04;
+    const OPEN_MEMORY: u8 = 0x80;
+    const MODE_MASK: u8 = OPEN_READONLY | OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY;
+
+    let mut flags: u8 = OPEN_READWRITE | OPEN_CREATE;
+    let mut vfs: Option<&[u8]> = None;
+
+    for (opt_key, opt_val) in &options {
+        match opt_key.as_slice() {
+            b"vfs" => {
+                vfs = Some(opt_val.as_slice());
+            }
+            b"cache" => {
+                if opt_val.as_slice() != b"shared" && opt_val.as_slice() != b"private" {
+                    return SqliteTarget::NonFilesystem;
+                }
+            }
+            b"mode" => {
+                let mode = match opt_val.as_slice() {
+                    b"ro" => OPEN_READONLY,
+                    b"rw" => OPEN_READWRITE,
+                    b"rwc" => OPEN_READWRITE | OPEN_CREATE,
+                    b"memory" => OPEN_MEMORY,
+                    _ => return SqliteTarget::NonFilesystem,
+                };
+                let limit = flags & MODE_MASK;
+                if (mode & !OPEN_MEMORY) > limit {
+                    return SqliteTarget::NonFilesystem;
+                }
+                flags = (flags & !MODE_MASK) | mode;
+            }
+            _ => {}
+        }
+    }
+
+    if (flags & OPEN_MEMORY) != 0 || filename.is_empty() || filename == b":memory:" {
+        return SqliteTarget::NonFilesystem;
+    }
+    if let Some(vfs_name) = vfs
+        && (vfs_name == b"memdb" || !is_registered_sqlite_vfs(vfs_name))
+    {
+        return SqliteTarget::NonFilesystem;
+    }
+
+    match bytes_to_path(filename) {
+        Some(path) => SqliteTarget::Filesystem {
+            path,
+            create: (flags & OPEN_CREATE) != 0,
+        },
+        None => SqliteTarget::NonFilesystem,
+    }
 }
 
 impl StatsRecorder {
@@ -292,13 +495,41 @@ impl StatsRecorder {
         backfill_on_open: bool,
         busy_timeout: Duration,
     ) -> StatsResult<Self> {
-        let db_path = db_path.to_path_buf();
-        let mut conn = Connection::open(&db_path)?;
-        // Restrict the stats DB to owner-only — before_text/after_text
-        // columns may contain tool output with sensitive content.
-        ensure_owner_only_permissions(&db_path);
+        let fs_path = match resolve_sqlite_target(db_path) {
+            SqliteTarget::Filesystem { path, create } => {
+                if create {
+                    // Pre-create with owner-only permissions before SQLite opens the
+                    // file so stats.db and its sidecars are never world-readable —
+                    // before_text and after_text may contain sensitive tool output.
+                    crate::path_policy::ensure_private_database_file(&path)?;
+                } else {
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(_) => crate::path_policy::ensure_private_database_file(&path)?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Some(path)
+            }
+            SqliteTarget::NonFilesystem => None,
+        };
+        let mut conn = Connection::open(db_path)?;
+        // Bind maintenance to the file SQLite opened, even after a cwd change.
+        // rusqlite cannot expose non-UTF-8 filenames, so retain a native fallback.
+        let fs_path = fs_path
+            .map(|path| {
+                let opened = conn.path().filter(|name| !name.is_empty()).map(Path::new);
+                std::path::absolute(opened.unwrap_or(&path))
+            })
+            .transpose()?;
 
-        Self::enable_wal(&conn, busy_timeout)?;
+        let wal_result = Self::enable_wal(&conn, busy_timeout);
+        let sidecar_result = match &fs_path {
+            Some(path) => crate::path_policy::restrict_database_sidecars(path),
+            None => Ok(()),
+        };
+        wal_result?;
+        sidecar_result?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
 
         conn.execute(
@@ -524,7 +755,7 @@ impl StatsRecorder {
         }
 
         Ok(Self {
-            db_path,
+            fs_path,
             conn: Mutex::new(conn),
             busy_timeout,
             retention,
@@ -1052,7 +1283,12 @@ impl StatsRecorder {
         }
     }
 
-    /// Query all records for a given session, newest first, with optional limit.
+    /// Query a session's newest records, up to the requested or default limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or any selected row cannot be
+    /// decoded. A partial session would silently skew comparison totals.
     pub fn records_by_session(
         &self,
         session_id: &str,
@@ -1070,7 +1306,8 @@ impl StatsRecorder {
             Self::SELECT_COLS
         ))?;
         let rows = stmt.query_map(rusqlite::params![session_id, n as i64], Self::row_to_record)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StatsError::from)
     }
 
     /// Queries the newest records used to build a session or tool-use diff.
@@ -1266,7 +1503,7 @@ impl StatsRecorder {
         tx.commit()?;
 
         if let Err(error) =
-            Self::reclaim_space_conn(&mut conn, &self.db_path, self.busy_timeout, true)
+            Self::reclaim_space_conn(&mut conn, self.fs_path.as_deref(), self.busy_timeout, true)
         {
             warn_stats(&format!(
                 "[tokenless-stats] WARNING: post-clear compaction failed: {error}"
@@ -1317,14 +1554,14 @@ impl StatsRecorder {
     /// database permissions on Unix.
     pub fn compact(&self) -> StatsResult<ReclaimReport> {
         let mut conn = self.lock_conn();
-        Self::reclaim_space_conn(&mut conn, &self.db_path, self.busy_timeout, true)
+        Self::reclaim_space_conn(&mut conn, self.fs_path.as_deref(), self.busy_timeout, true)
     }
 
     /// Run a best-effort non-blocking WAL checkpoint (`PASSIVE` followed by
     /// zero-timeout `TRUNCATE`).
     pub fn checkpoint_wal(&self) -> StatsResult<ReclaimReport> {
         let mut conn = self.lock_conn();
-        Self::reclaim_space_conn(&mut conn, &self.db_path, self.busy_timeout, false)
+        Self::reclaim_space_conn(&mut conn, self.fs_path.as_deref(), self.busy_timeout, false)
     }
 
     fn apply_retention_at(
@@ -1538,11 +1775,11 @@ impl StatsRecorder {
 
     fn reclaim_space_conn(
         conn: &mut Connection,
-        db_path: &Path,
+        fs_path: Option<&Path>,
         restore_timeout: Duration,
         run_vacuum: bool,
     ) -> StatsResult<ReclaimReport> {
-        let bytes_before = db_bundle_size(db_path);
+        let bytes_before = fs_path.map_or(0, db_bundle_size);
         let mut vacuum_completed = false;
 
         if run_vacuum {
@@ -1568,8 +1805,12 @@ impl StatsRecorder {
 
         let (wal_busy, wal_log_frames, wal_checkpointed_frames) =
             Self::checkpoint_wal_conn(conn, restore_timeout)?;
-        ensure_owner_only_permissions(db_path);
-        let bytes_after = db_bundle_size(db_path);
+        if let Some(path) = fs_path
+            && std::fs::symlink_metadata(path).is_ok()
+        {
+            let _ = crate::path_policy::ensure_private_database_file(path);
+        }
+        let bytes_after = fs_path.map_or(0, db_bundle_size);
 
         Ok(ReclaimReport {
             vacuum_attempted: run_vacuum,

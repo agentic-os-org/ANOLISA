@@ -152,9 +152,12 @@ sudo mount /dev/vg_data/lv_data /mnt/data
 # 创建快照 (原始大小的 10% 用于变更)
 sudo lvcreate -L 1G -s -n lv_data_snap /dev/vg_data/lv_data
 
-# 挂载快照
+# 挂载快照（按文件系统二选一）
 sudo mkdir /mnt/snapshot
+# ext4
 sudo mount /dev/vg_data/lv_data_snap /mnt/snapshot
+# XFS：快照与原卷 UUID 相同，必须加 nouuid
+sudo mount -o nouuid /dev/vg_data/lv_data_snap /mnt/snapshot
 
 # 从快照恢复
 sudo lvconvert --merge /dev/vg_data/lv_data_snap

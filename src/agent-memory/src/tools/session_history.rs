@@ -4,10 +4,14 @@
 //! - `memory_sessions`: list historical session summaries from facts/summary/
 //! - `memory_timeline`: show tool call log from a specific session
 
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
@@ -45,16 +49,74 @@ pub struct TimelineEntry {
     pub error: Option<String>,
 }
 
+// Display order puts the worst retained session at the top of the max-heap.
+struct RankedSession {
+    time: Option<DateTime<Utc>>,
+    path: PathBuf,
+    summary: SessionSummary,
+}
+
+impl RankedSession {
+    fn compare_key(
+        &self,
+        time: &Option<DateTime<Utc>>,
+        created_at: &str,
+        session_id: &str,
+        path: &Path,
+    ) -> Ordering {
+        compare_created_at_descending(
+            (
+                &self.time,
+                &self.summary.created_at,
+                &self.summary.session_id,
+            ),
+            (time, created_at, session_id),
+        )
+        .then_with(|| self.path.as_path().cmp(path))
+    }
+}
+
+impl Ord for RankedSession {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare_key(
+            &other.time,
+            &other.summary.created_at,
+            &other.summary.session_id,
+            &other.path,
+        )
+    }
+}
+
+impl PartialOrd for RankedSession {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedSession {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedSession {}
+
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
+    const EMPTY: &str = "(no historical sessions found)";
     let summary_dir = svc.mount.root.join("facts").join("summary");
-    let mut sessions = Vec::new();
-
     if !summary_dir.exists() {
-        return Ok("(no historical sessions found)".to_string());
+        return Ok(EMPTY.to_string());
     }
 
-    for entry in std::fs::read_dir(&summary_dir)? {
+    // Opening the directory can still fail, even when no summaries are requested.
+    let entries = std::fs::read_dir(&summary_dir)?;
+    if limit == 0 {
+        return Ok(EMPTY.to_string());
+    }
+
+    let mut sessions = BinaryHeap::<RankedSession>::new();
+    for entry in entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -68,54 +130,46 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
             Err(_) => continue,
         };
 
-        let fm = parse_frontmatter_flat(&content);
+        let (session_id, created_at) = session_fields(&content);
+        let session_id = session_id
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy());
+        let time = parse_created_at(created_at);
+
+        // Keep at most limit summaries. Skip body parsing for entries outside the cutoff.
+        if sessions.len() == limit {
+            if sessions.peek().is_some_and(|last| {
+                last.compare_key(&time, created_at, &session_id, &path)
+                    .is_le()
+            }) {
+                continue;
+            }
+            sessions.pop();
+        }
+
         let body = extract_body(&content);
-
-        let session_id = fm.get("session_id").cloned().unwrap_or_else(|| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
-        });
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-
-        // Parse tool_calls count from content
-        let tool_calls = parse_count_from_body(&body);
-        let tools_used = parse_list_from_body(&body, "tools:");
-        let files_modified = parse_list_from_body(&body, "files:");
-
-        sessions.push((
-            parse_created_at(&created_at),
-            path,
-            SessionSummary {
-                session_id,
-                created_at,
-                tool_calls,
-                tools_used,
-                files_modified,
+        sessions.push(RankedSession {
+            time,
+            summary: SessionSummary {
+                session_id: session_id.into_owned(),
+                created_at: created_at.to_owned(),
+                tool_calls: parse_count_from_body(body),
+                tools_used: parse_list_from_body(body, "tools:"),
+                files_modified: parse_list_from_body(body, "files:"),
                 description: body.chars().take(200).collect(),
             },
-        ));
+            path,
+        });
     }
-
-    sessions.sort_by(
-        |(left_time, left_path, left), (right_time, right_path, right)| {
-            compare_created_at_descending(
-                (left_time, &left.created_at, &left.session_id),
-                (right_time, &right.created_at, &right.session_id),
-            )
-            .then_with(|| left_path.cmp(right_path))
-        },
-    );
-    let sessions: Vec<_> = sessions
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, summary)| summary)
-        .collect();
 
     if sessions.is_empty() {
-        return Ok("(no historical sessions found)".to_string());
+        return Ok(EMPTY.to_string());
     }
+    let sessions: Vec<_> = sessions
+        .into_sorted_vec()
+        .into_iter()
+        .map(|item| item.summary)
+        .collect();
 
     svc.audit_log(
         AuditEntry::new("memory_sessions")
@@ -206,31 +260,37 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
 
 // ── Helpers ─────────────────────────────────────────────────────
 
-fn parse_frontmatter_flat(content: &str) -> std::collections::HashMap<String, String> {
-    let mut fm = std::collections::HashMap::new();
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
+// Keep the flat reader's fence and last-value rules, but borrow only the ranking keys.
+fn session_fields(content: &str) -> (Option<&str>, &str) {
+    let Some((header, _)) = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---"))
+    else {
+        return (None, "");
+    };
+    let mut session_id = None;
+    let mut created_at = "";
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "session_id" => session_id = Some(value),
+            "created_at" => created_at = value,
+            _ => {}
         }
     }
-    fm
+    (session_id, created_at)
 }
 
-fn extract_body(content: &str) -> String {
+fn extract_body(content: &str) -> &str {
     // Same fence rule as the canonical key reader, so a file that ends at its
     // closing fence yields an empty body instead of the raw fence block
     // (GH-3580).
     match super::frontmatter::split(content) {
-        Some((_, body)) => body.trim().to_string(),
-        None => content.trim().to_string(),
+        Some((_, body)) => body.trim(),
+        None => content.trim(),
     }
 }
 
@@ -713,11 +773,66 @@ fn quantified_back(head: &str) -> Option<usize> {
     found
 }
 
+fn is_quote(c: char) -> bool {
+    matches!(c, '`' | '\'' | '"')
+}
+
+/// Quoted tool names may contain annotations and commas; quotes only open at
+/// the start of an entry or after list punctuation, so an apostrophe inside
+/// an unquoted name does not hide later statistics.
+fn starts_quote(prev: Option<char>, quote: char) -> bool {
+    is_quote(quote)
+        && prev
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：' | '(' | '（'))
+}
+
+/// Byte ranges strictly inside a paired quote, computed once per list line.
+/// An unmatched quote stays an ordinary character so a half-typed quote or
+/// contraction cannot swallow later list separators and statistics.
+fn quoted_content_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = chars.next() {
+        if starts_quote(prev, c) {
+            let content_start = i + c.len_utf8();
+            if let Some(rel_close) = s[content_start..].find(c) {
+                let close = content_start + rel_close;
+                spans.push((content_start, close));
+                while let Some(&(j, _)) = chars.peek() {
+                    if j <= close {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                prev = Some(c);
+                continue;
+            }
+        }
+        prev = Some(c);
+    }
+    spans
+}
+
+fn inside_spans(spans: &[(usize, usize)], pos: usize) -> bool {
+    spans.iter().any(|&(start, end)| start <= pos && pos < end)
+}
+
+fn find_char_outside_quotes(s: &str, target: char, spans: &[(usize, usize)]) -> Option<usize> {
+    s.char_indices()
+        .find(|&(i, c)| c == target && !inside_spans(spans, i))
+        .map(|(i, _)| i)
+}
+
 /// Recognize a closed parenthetical ASCII count in hand-edited or external
-/// tool lists. A closing quote after the annotation marks it as part of
-/// a tool name.
-fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
+/// tool lists. An annotation inside quotes or followed by a closing quote
+/// belongs to a tool name, not to trailing list statistics.
+fn parenthetical_tool_count_start(rest: &str, spans: &[(usize, usize)]) -> Option<usize> {
     for (start, open) in rest.match_indices(['(', '（']) {
+        if inside_spans(spans, start) {
+            continue;
+        }
         let Some(after_label) = rest[start + open.len()..].strip_prefix('共') else {
             continue;
         };
@@ -729,7 +844,7 @@ fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
         let digit_len = count.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len > 0
             && count[digit_len..].trim_start().starts_with('次')
-            && !continuation.trim_start().starts_with(['`', '\''])
+            && !continuation.trim_start().starts_with(['`', '\'', '"'])
         {
             return Some(start);
         }
@@ -737,33 +852,57 @@ fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
     None
 }
 
+fn parse_list_entries(rest: &str, spans: &[(usize, usize)]) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    for (i, c) in rest.char_indices() {
+        if c == ',' && !inside_spans(spans, i) {
+            entries.push(rest[start..i].trim().to_string());
+            start = i + 1;
+        }
+    }
+    entries.push(rest[start..].trim().to_string());
+    entries
+        .into_iter()
+        .map(|s| {
+            s.trim_matches(|c| matches!(c, '`' | '\'' | '"'))
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
     for line in body.lines() {
         // ASCII folding preserves byte offsets used to slice the original line;
         // Unicode lowercasing can change lengths and invalidate those offsets.
         let lower = line.to_ascii_lowercase();
-        let rest = if prefix == "tools:" && line.contains("使用工具类型:") {
-            // The built-in generator separates the list from byte statistics
-            // with a full-width comma.
-            line.split_once("使用工具类型:").map(|(_, rest)| {
-                let end = rest
-                    .find('，')
-                    .into_iter()
-                    .chain(parenthetical_tool_count_start(rest))
-                    .min();
-                &rest[..end.unwrap_or(rest.len())]
-            })
+        let (rest, tool_line) = if prefix == "tools:" && line.contains("使用工具类型:") {
+            match line.split_once("使用工具类型:") {
+                Some((_, rest)) => (rest, true),
+                None => continue,
+            }
         } else {
             // Match the list label, not prose such as "across 5 tools".
-            lower.find(prefix).map(|pos| &line[pos + prefix.len()..])
+            match lower.find(prefix) {
+                Some(pos) => (&line[pos + prefix.len()..], false),
+                None => continue,
+            }
         };
-        if let Some(rest) = rest {
-            return rest
-                .split(',')
-                .map(|s| s.trim().trim_matches('`').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
+        let spans = quoted_content_spans(rest);
+        let end = if tool_line {
+            // The built-in generator separates the list from byte statistics
+            // with a full-width comma.
+            find_char_outside_quotes(rest, '，', &spans)
+                .into_iter()
+                .chain(parenthetical_tool_count_start(rest, &spans))
+                .min()
+                .unwrap_or(rest.len())
+        } else {
+            rest.len()
+        };
+        return parse_list_entries(&rest[..end], &spans);
     }
     Vec::new()
 }
@@ -900,13 +1039,87 @@ mod tests {
     }
 
     #[test]
+    fn quoted_tool_names_keep_annotations_and_suffixes() {
+        for (body, expected) in [
+            (
+                "工具调用: 使用工具类型: `read(共 42 次) v2`",
+                vec!["read(共 42 次) v2"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次)`",
+                vec!["read(共 42 次)"],
+            ),
+            ("工具调用: 使用工具类型: `read v2`", vec!["read v2"]),
+            (
+                "工具调用: 使用工具类型: \"read(共 42 次) v2\"",
+                vec!["read(共 42 次) v2"],
+            ),
+            (
+                "工具调用: 使用工具类型: 'read(共 42 次) v2'",
+                vec!["read(共 42 次) v2"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次，其中成功 1 次) v2`, `write`",
+                vec!["read(共 42 次，其中成功 1 次) v2", "write"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次, ok) v2`, `write`",
+                vec!["read(共 42 次, ok) v2", "write"],
+            ),
+            (
+                "工具调用: 使用工具类型: `read(共 42 次) v2`, `write` （共 10 次）",
+                vec!["read(共 42 次) v2", "write"],
+            ),
+        ] {
+            assert_eq!(parse_list_from_body(body, "tools:"), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn unterminated_quotes_and_file_lists_keep_expected_entries() {
+        assert_eq!(
+            parse_list_from_body(
+                "使用工具类型: `read, write，总数据量 1234 bytes。",
+                "tools:"
+            ),
+            ["read", "write"]
+        );
+        assert_eq!(
+            parse_list_from_body(
+                "使用工具类型: read, 'write，总数据量 1234 bytes。",
+                "tools:"
+            ),
+            ["read", "write"]
+        );
+        assert_eq!(
+            parse_list_from_body(
+                "使用工具类型: don't, mem_write，总数据量 1234 bytes。",
+                "tools:"
+            ),
+            ["don't", "mem_write"]
+        );
+        assert_eq!(
+            parse_list_from_body("Files: \"a,b\", notes/c.md", "files:"),
+            ["a,b", "notes/c.md"]
+        );
+        assert_eq!(
+            parse_list_from_body("Files: `notes/a,b.md`, `notes/c.md`", "files:"),
+            ["notes/a,b.md", "notes/c.md"]
+        );
+    }
+
+    #[test]
     fn parenthetical_tool_count_requires_ascii_digits_and_a_closing_delimiter() {
         for list in [
             "mem_read（共 1 次",
             "mem_read（共４２次）",
             "mem_read（共 1 次)",
         ] {
-            assert_eq!(parenthetical_tool_count_start(list), None, "{list}");
+            assert_eq!(
+                parenthetical_tool_count_start(list, &quoted_content_spans(list)),
+                None,
+                "{list}"
+            );
         }
     }
 
@@ -925,8 +1138,9 @@ mod tests {
     #[test]
     fn parse_frontmatter_basic() {
         let content = "---\nsession_id: ses_abc\ncreated_at: 2026-06-11T10:00:00Z\n---\nBody";
-        let fm = parse_frontmatter_flat(content);
-        assert_eq!(fm.get("session_id").unwrap(), "ses_abc");
+        let (session_id, created_at) = session_fields(content);
+        assert_eq!(session_id, Some("ses_abc"));
+        assert_eq!(created_at, "2026-06-11T10:00:00Z");
     }
 
     #[test]
@@ -1455,6 +1669,6 @@ mod tests {
             .expect("rule_session_summary always emits one summary fact");
 
         let md = summary.to_markdown(); // exactly what writer.rs puts on disk
-        assert_eq!(parse_count_from_body(&extract_body(&md)), entries.len());
+        assert_eq!(parse_count_from_body(extract_body(&md)), entries.len());
     }
 }

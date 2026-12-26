@@ -91,11 +91,34 @@ Every `invoke` carries four `identity` layers, each with `provenance` (`platform
 | Layer | Fields |
 | --- | --- |
 | `configuration` | `config_revision`, reserved `deployment_id` (`null` in local Service) |
-| `instance` | `target`, root `instance_id`, `startup_generation`, reserved `managed_target` (`null` in local Service) |
+| `instance` | `target`, root `instance_id`, `startup_generation`, optional process reference in `managed_target` |
 | `session` | Root `instance_id`, `native_session_id`, `binding_generation` |
 | `invocation` | Scoped `task_id`, `call_id`, normalized `tool_name`, `input_sha256` |
 
-Use `identity.instance.instance_id` and `identity.session.binding_generation` to correlate across session start, tool callbacks, and session end (`event.agent.instance_id` identifies the active task scope; reserved task generation appears in `binding.task_version`). `Protocol::bind_obligation` preserves the admitted `identity` and `binding` for `execute_obligation`.
+Use `identity.instance.instance_id` and `identity.session.binding_generation` to correlate across session start, tool callbacks, and session end (`event.agent.instance_id` identifies the active task scope; reserved task generation appears in `binding.task_version`). AW checks the grant separately for each `invoke` and `execute_obligation` recipient.
+
+#### Root process identity
+
+Set `include_process_identity: true` on the trusted `aw-provider/v1alpha2` definition, alongside `config`. Private configuration and Hook data cannot grant access. Enable this option only after the recipient supports the object form of `identity.instance.managed_target`.
+
+**Migration from string references.** Earlier `aw-provider/v1alpha2` schemas allowed a string `reference` for `kind: linux_process`. This kind now requires an object with `pid`, `start_ticks`, `pid_namespace` and `boot_id`. To keep an opaque string, configure the sender and receiver to use a different `kind` that both support. Integrations that use the default `managed_target: null` need no changes.
+
+The Service checks the root process before each authorized request. Child tasks use the same root. The reference identifies the managed Agent (`platform_confirmed`) or the verified owner of an application instance (`peer_verified`). A shared host can run several sessions. A tool worker can run in a separate process.
+
+```json
+{
+  "kind": "linux_process",
+  "provenance": "peer_verified",
+  "reference": {
+    "pid": 42,
+    "start_ticks": 456,
+    "pid_namespace": "pid:[123]",
+    "boot_id": "12345678-1234-1234-1234-123456789abc"
+  }
+}
+```
+
+Treat `null` as unavailable. This is the default and also applies if the Service cannot verify the reference. Before you apply a process policy, verify the sender's authority and use the same Linux procfs PID view as the Service. Match all four fields against the live target. Read `start_ticks` from field 22 of `/proc/<pid>/stat`, `pid_namespace` from the `/proc/<pid>/ns/pid` link and `boot_id` from `/proc/sys/kernel/random/boot_id`. If the view or identity differs, stop the binding. A PID can be reused. The request digest covers this reference but grants no authority.
 
 ### Model sends and context compaction
 
@@ -119,7 +142,7 @@ Each event below requires a concrete instance and session (see [Model send check
 | `session.start`, `session.end`: `observe` | Accepted with Provider + Adapter support (blocking, mutations, tool selectors, native steps rejected) |
 | `input.submit`, `turn.stop`: `observe`, `block` | Accepted with Provider + Adapter support (tool selectors and native steps rejected) |
 | `tool.before`: `observe`, `block`, `ask`, `replace_input` | Accepted when both Provider and Adapter support every requested effect |
-| `tool.after`: `observe` / `replace_result` | `observe` when supported; at most one final structured `replace_result` step |
+| `tool.after`: `observe` / `replace_result` | `observe` when supported; one or more trailing structured `replace_result` steps (no non-replacement step after them) |
 | `security.violation`: `observe`, `block` | Accepted on verified final-result boundaries (e.g. DeepSeek Harness) |
 | Unsupported enabled event (even with `required: false`) | Rejected |
 | `events.tool.before.guard` or guarantee beyond `native_hook` | Rejected |
@@ -148,9 +171,14 @@ Confirm that the second command prints:
 
 ## PostTool text replacement
 
-- Must be the **last** enabled step on `tool.after` (earlier observers/boolean/native hooks stay; a second replacement or step after replacement fails admission).
-- Only the replacement step receives `event.tool.result_projection` (`text`, `status`, `content_origin`, optional `command`, optional `text_paths` pair of two distinct JSON Pointers into `tool.result`).
-- A `replace_result` effect requires string `text` (and requires an input projection); `block` may include bounded `text`. Native envelopes and failure status stay intact (except Qoder SDK foreground Bash failures, where Worker drops structured `exitCode` while keeping it in message text).
+- Put all structured `replace_result` steps together at the end of the enforcing `tool.after` steps. AW rejects a later enforcing step without `replace_result`. Earlier observers and native Hooks inspect the original result.
+- AW runs matching replacements in declaration order. After each replacement, AW updates `event.tool.result` and `event.tool.result_projection`. It sets `event.native` to `{}` so later Providers cannot read an original copy there.
+- AW updates only the text slot that the Adapter will replace. Independent fields keep their values even if they contain the same text. When the Adapter declares paired `text_paths`, AW updates both paths.
+- Only replacement steps receive the projection. It contains `text`, `status`, and `content_origin`. Optional fields are `command` and `text_paths` (two distinct JSON Pointers into `tool.result`).
+- Each `invoke` response can contain one `replace_result` effect at most. This effect requires an input projection and a string `text`. A `block` effect can include bounded `text`.
+- A skipped step, an empty effect list, or a recoverable `best_effort` Provider failure preserves the last checked replacement. This also applies to the final step. For the generic SDK, a recoverable `on_error: report` failure also preserves the replacement when you omit `assurance`.
+- A failure with `on_error: withhold_result` withholds the output and skips the remaining replacements. Some Adapters also withhold output for other failures. See the [Codex rules](../agents/codex.md).
+- Replacement preserves the native envelope and failure status. For foreground Bash failures in Qoder SDK, the Worker keeps the exit code in the message and removes the structured `exitCode`.
 - Deploy matching CLI, Service, and Providers together: Host includes `event.cwd` on every `invoke`, which older closed-schema Providers reject.
 
 ### Tokenless composition

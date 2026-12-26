@@ -12,7 +12,10 @@
 
 ## 快速开始
 
-### 1. 一键搭建开发环境
+### 1. 准备开发环境
+
+Debian 和 Ubuntu 用户请按 [模块开发依赖安装步骤](SKILL.md#安装模块开发依赖) 操作。
+以下步骤适用于 Alinux4。
 
 ```bash
 cd kernel-dev
@@ -65,16 +68,16 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 | `scripts/setup.sh` | 一键搭建开发环境 | 首次配置（需 root） |
 | `scripts/check-env.sh` | 检查环境依赖 | 诊断缺失的依赖/工具链 |
 | `scripts/install-deps.sh` | 自动安装依赖 | 安装或补齐依赖（需 root） |
-| `scripts/verify-env.sh` | 全面验证环境（含测试编译） | 确认环境可编译模块 |
+| `scripts/verify-env.sh` | 全面验证环境（含测试编译，支持 Alinux4/Debian/Ubuntu） | 确认环境可编译模块 |
 | `scripts/build-kernel.sh` | 内核编译自动化（SRPM/Upstream） | 编译/安装内核 |
-| `scripts/test-module.sh` | 自动化测试内核模块 | 加载/卸载示例模块 |
+| `scripts/test-module.sh` | 自动化测试内核模块（解析示例 `DEVICE_NAME`/`PROC_NAME` 条目） | 加载/卸载示例模块 |
 
 ## 支持的 Module 类型
 
 - **basic** - 基础模块（Hello World）
 - 更多类型可通过修改模板实现
 
-## 系统要求
+## Alinux4 系统要求
 
 - **操作系统**: Alinux4 (alnx4)
 - **内核版本**: 6.6.102-5.2.alnx4.x86_64

@@ -11,14 +11,25 @@ import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .config import HermesPluginConfig, MSG_TRUNCATE_LEN, load_config
+from .config import (
+    HermesPluginConfig,
+    MSG_TRUNCATE_LEN,
+    emit_diagnostic,
+    load_config,
+)
 
 # Allows the daemon's 180 s bounded reclamation plus RPC overhead.
 DEFAULT_TIMEOUT_S = 240
+
+_TIMEOUT_ERROR_RE = re.compile(
+    r"\b(?:timed\s+out|command\s+timeout|"
+    r"timeout\s+(?:occurred|reached|expired|exceeded))\b"
+)
 
 WS_CKPT_BIN = "ws-ckpt"
 
@@ -43,11 +54,29 @@ class CheckpointResult:
     reason: Optional[str] = None
 
 
+def cli_option_args(flag: str, value: str) -> List[str]:
+    """Attach a leading-dash value to ``flag`` with ``=`` so clap binds it as a value."""
+    if value.startswith("-"):
+        return [f"{flag}={value}"]
+    return [flag, value]
+
+
 def checkpoint_message_args(message: str) -> List[str]:
     """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
-    if message.startswith("-"):
-        return [f"--message={message}"]
-    return ["--message", message]
+    return cli_option_args("--message", message)
+
+
+_SNAPSHOT_NOT_FOUND_RE = re.compile(
+    r"snapshot not found(?: in [^:\r\n]*)?: ([^\r\n]*)", re.IGNORECASE
+)
+
+
+def _is_snapshot_not_found_message(diagnostic: str) -> bool:
+    """True when the diagnostic itself says the snapshot was not found."""
+    return bool(
+        re.search(r"snapshot not found\b", diagnostic, re.IGNORECASE)
+        or re.search(r":\s*not found\s*$", diagnostic, re.IGNORECASE)
+    )
 
 
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
@@ -59,24 +88,51 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if context:
         ctx_str = f" (context: {json.dumps(context)})"
 
-    lowered = stderr.lower()
+    diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", stderr)
+    lowered = diagnostic.lower()
 
     # A filename may itself contain words such as "timeout" or "active write".
     if "cannot be represented as utf-8" in lowered:
-        diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", stderr).strip()
         return (
             "A workspace path cannot be represented as UTF-8. "
             "This is NOT retryable until the filename is fixed. "
             "Use a valid UTF-8 name for the affected file or directory. "
             "The operation and escaped path token are shown in this diagnostic:\n"
-            f"{diagnostic}{ctx_str}"
+            f"{diagnostic.strip()}{ctx_str}"
         )
+
+    # Typed or structured NotFound errors take priority over generic substring
+    # heuristics: snapshot IDs and workspace paths may contain words like
+    # "active write", "already exists", "snapshot", or " timeout ". A typed
+    # WorkspaceNotFound wins over untyped snapshot patterns because the path
+    # itself may contain "snapshot not found: ...". Strip only the diagnostic
+    # separator through the regex and let [^\r\n]* drop line endings.
+    if "[workspacenotfound]" in lowered:
+        return f"Workspace not found.{ctx_str}"
+    snapshot_match = _SNAPSHOT_NOT_FOUND_RE.search(diagnostic)
+    if "[snapshotnotfound]" in lowered:
+        if snapshot_match is not None:
+            snapshot_id = snapshot_match.group(1)
+            if snapshot_id:
+                return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
+            return f"Snapshot not found.{ctx_str}"
+        if _is_snapshot_not_found_message(diagnostic):
+            return f"Snapshot not found.{ctx_str}"
+        # Other typed SnapshotNotFound variants (ambiguous prefix, missing
+        # subvolume, multiple workspaces, broken lineage) keep their actionable
+        # diagnostic instead of collapsing to a generic not-found message.
+        return f"{diagnostic.strip()}{ctx_str}"
+    if snapshot_match is not None:
+        snapshot_id = snapshot_match.group(1)
+        if snapshot_id:
+            return f"Snapshot '{snapshot_id}' not found.{ctx_str}"
+        return f"Snapshot not found.{ctx_str}"
+    if re.search(r"workspace not found:", diagnostic, re.IGNORECASE):
+        return f"Workspace not found.{ctx_str}"
 
     # CLI environment issues take priority over generic "not found" (snapshot)
     if "binary not found" in lowered or "not found on path" in lowered:
         return f"ws-ckpt CLI not found on PATH.{ctx_str}"
-    if "timeout" in lowered:
-        return f"Command timed out.{ctx_str}"
     if "already exists" in lowered:
         return f"Snapshot already exists in this workspace. Use a different ID.{ctx_str}"
     if "active write" in lowered or "write operations" in lowered:
@@ -104,8 +160,10 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
         return f"Snapshot not found.{ctx_str}"
     if "not found" in lowered and "workspace" in lowered:
         return f"Workspace not found.{ctx_str}"
+    if _TIMEOUT_ERROR_RE.search(lowered):
+        return f"Command timed out.{ctx_str}"
 
-    return f"ws-ckpt error: {stderr.strip()}{ctx_str}"
+    return f"{diagnostic.strip()}{ctx_str}"
 
 
 class CheckpointManager:
@@ -119,6 +177,8 @@ class CheckpointManager:
     def __init__(self, config: HermesPluginConfig) -> None:
         self._config = config
         self._turn_count: int = 0
+        self._checkpoint_cli_supported: Optional[bool] = None
+        self._version_lock = threading.Lock()
         # Registrations restored by each session; only that session consumes them.
         self.rollback_workspaces_by_session: Dict[str, Set[str]] = {}
 
@@ -163,6 +223,8 @@ class CheckpointManager:
                 [WS_CKPT_BIN, *args],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=DEFAULT_TIMEOUT_S,
                 env={**os.environ, "WS_CKPT_AGENT_NAME": "hermes"},
             )
@@ -200,7 +262,24 @@ class CheckpointManager:
         Equivalent to: ws-ckpt init --workspace <ws>
         """
         target = workspace if workspace is not None else self._config.workspace
-        return self._run(["init", "--workspace", target])
+        return self._run(["init", *cli_option_args("--workspace", target)])
+
+    def _checkpoint_version_error(self) -> Optional[str]:
+        """Probe once per manager, including concurrent turn-end hooks."""
+        with self._version_lock:
+            if self._checkpoint_cli_supported is None:
+                version = self._run(["--version"])
+                if version.exit_code != 0:
+                    return map_error_to_message(version.stderr)
+                match = re.fullmatch(
+                    r"ws-ckpt ([0-9]+)\.([0-9]+)\.[0-9]+", version.stdout.strip()
+                )
+                self._checkpoint_cli_supported = bool(
+                    match and (int(match[1]), int(match[2])) >= (0, 8)
+                )
+            if not self._checkpoint_cli_supported:
+                return "Upgrade ws-ckpt to 0.8.0 or later to create checkpoints."
+        return None
 
     def create_checkpoint(
         self,
@@ -216,13 +295,17 @@ class CheckpointManager:
         change the configured default while a daemon call is in progress.
 
         Equivalent to:
-            ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
+            ws-ckpt checkpoint --json --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
         target = workspace if workspace is not None else self._config.workspace
+        version_error = self._checkpoint_version_error()
+        if version_error is not None:
+            return CheckpointResult(success=False, message=version_error)
         args = [
             "checkpoint",
-            "--workspace", target,
-            "--snapshot", snapshot_id,
+            "--json",
+            *cli_option_args("--workspace", target),
+            *cli_option_args("--snapshot", snapshot_id),
         ]
 
         if message:
@@ -234,37 +317,65 @@ class CheckpointManager:
             args.extend(checkpoint_message_args(message))
 
         if metadata:
-            args.extend(["--metadata", json.dumps(metadata)])
+            args.extend(cli_option_args("--metadata", json.dumps(metadata)))
 
-        output = self._run(args)
+        return _checkpoint_result(self._run(args), snapshot_id)
 
-        if output.exit_code != 0:
-            return CheckpointResult(
-                success=False,
-                message=map_error_to_message(output.stderr, {"id": snapshot_id}),
-            )
 
-        # CheckpointSkipped is a successful CLI response reported on stderr.
-        combined_output = f"{output.stdout}\n{output.stderr}"
-        if "Empty workspace, no snapshot created." in combined_output:
-            return CheckpointResult(
-                success=True,
-                skipped=True,
-                reason="Empty workspace, no snapshot created.",
-                message="Empty workspace, no snapshot created.",
-            )
-
-        return CheckpointResult(
-            success=True,
-            message=f"Checkpoint created: {snapshot_id}",
-            snapshot=snapshot_id,
-        )
+def _checkpoint_result(output: CommandOutput, snapshot_id: str) -> CheckpointResult:
+    # Exit 1 or 2 can carry a complete verdict on stdout with no stderr.
+    try:
+        reply = json.loads(output.stdout)
+    except json.JSONDecodeError:
+        reply = None
+    unknown = (
+        "Checkpoint outcome unknown. The snapshot may exist. "
+        "Check ws-ckpt list before retrying."
+    )
+    if isinstance(reply, dict) and reply.get("schema") == "ws-ckpt.checkpoint.v1":
+        status = reply.get("status")
+        created = reply.get("created")
+        if status == "unknown" and "created" in reply and created is None:
+            return CheckpointResult(success=False, message=unknown)
+        if status == "known_no_effect" and created is False:
+            code, detail = reply.get("code"), reply.get("message")
+            if isinstance(code, str) and isinstance(detail, str):
+                return CheckpointResult(
+                    success=False,
+                    message=map_error_to_message(
+                        f"Error [{code}]: {detail}", {"id": snapshot_id}
+                    ),
+                )
+        if output.exit_code == 0:
+            if (
+                status == "succeeded"
+                and created is True
+                and reply.get("snapshot_id") == snapshot_id
+            ):
+                return CheckpointResult(
+                    success=True, snapshot=snapshot_id,
+                    message=f"Checkpoint created: {snapshot_id}",
+                )
+            reason = reply.get("reason")
+            if status == "skipped" and created is False and isinstance(reason, str):
+                return CheckpointResult(
+                    success=True, skipped=True, reason=reason, message=reason
+                )
+    return CheckpointResult(
+        success=False,
+        message=map_error_to_message(output.stderr, {"id": snapshot_id})
+        if output.stderr else unknown,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Singleton & workspace helpers (shared by __init__ and tools)
 # ---------------------------------------------------------------------------
 
+# Serialize config read/modify/save and cron sync within this process.
+# Take this before the per-user crontab lock. Config updates may themselves
+# call get_manager() before the singleton has been initialized.
+plugin_config_lock = threading.RLock()
 _manager: Optional[CheckpointManager] = None
 
 
@@ -272,37 +383,47 @@ def get_manager() -> CheckpointManager:
     """Return (or create) the singleton CheckpointManager."""
     global _manager
     if _manager is None:
-        config = load_config()
-        _manager = CheckpointManager(config)
-        print("[ws-ckpt] Plugin initialized", flush=True)
+        with plugin_config_lock:
+            if _manager is None:
+                config = load_config()
+                _manager = CheckpointManager(config)
+                emit_diagnostic("[ws-ckpt] Plugin initialized")
     return _manager
 
 
-def resolve_workspace_path(workspace: str) -> str:
+def resolve_workspace_path(
+    workspace: str, *, require_absolute_path_or_id: bool = False
+) -> str:
     """Resolve bare selectors through the daemon, preserving its registered path."""
+    config_hint = "Use an absolute path or a registered workspace ID."
     if not isinstance(workspace, str) or not workspace.strip():
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path is empty."
         )
-    if "\x00" in workspace:
+    if "\x00" in workspace or any(ord(ch) < 32 or ord(ch) == 127 for ch in workspace):
         raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL character."
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
+        if require_absolute_path_or_id and not Path(workspace).is_absolute():
+            raise ValueError(config_hint)
         return workspace
     try:
-        output = get_manager()._run(["status", "--workspace", workspace, "--format", "json"])
+        output = get_manager()._run(
+            ["status", *cli_option_args("--workspace", workspace), "--format", "json"]
+        )
         if output.exit_code:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
-        resolved_path = (
-            entries[0].get("path")
+        entry = (
+            entries[0]
             if isinstance(entries, list)
             and len(entries) == 1
             and isinstance(entries[0], dict)
-            else None
+            else {}
         )
+        resolved_path = entry.get("path")
         if (
             not isinstance(resolved_path, str)
             or not resolved_path.strip()
@@ -312,12 +433,17 @@ def resolve_workspace_path(workspace: str) -> str:
             or not Path(resolved_path).is_absolute()
         ):
             raise ValueError("expected one registered workspace with an absolute path")
+        # Status can resolve a bare relative directory as well as an ID.
+        if require_absolute_path_or_id and entry.get("ws_id") != workspace:
+            raise ValueError("selector does not match the registered workspace ID")
         return resolved_path
     except (OSError, ValueError, TypeError) as error:
-        raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: {error}. "
-            "Check daemon status or use the registered absolute path."
-        ) from error
+        hint = (
+            config_hint
+            if require_absolute_path_or_id
+            else "Check daemon status or use the registered absolute path."
+        )
+        raise ValueError(f"Cannot resolve workspace {workspace!r}: {error}. {hint}") from error
 
 
 def workspace_registration_path(workspace: str) -> str:
