@@ -277,6 +277,101 @@ class CrawlDocsDestinationTests(unittest.TestCase):
             body.find("img").get("src"), f"<{crawler.BASE_URL}/map(1)%5C).png?from=%5C>"
         )
 
+    def test_literal_prose_backticks_do_not_start_code_spans(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for fragment, expected, code in (
+            (
+                "<p>Press ` to quote, then run <code>ls</code>.</p>",
+                "Press ` to quote, then run ls.",
+                ["ls"],
+            ),
+            ("<p>Type `foo` literally.</p>", "Type `foo` literally.", []),
+            *(
+                (
+                    f"<p>Use {slashes}` and <code>ls</code>.</p>",
+                    f"Use {slashes}` and ls.",
+                    ["ls"],
+                )
+                for slashes in ("\\", "\\\\", "\\\\\\")
+            ),
+            (
+                "<p>Type `foo` with `&lt;ID&gt;` as &lt;instance-id&gt;.</p>",
+                "Type `foo` with <ID> as <instance-id>.",
+                ["<ID>"],
+            ),
+            ("<h2>Use ` and <code>ls</code></h2>", "Use ` and ls", ["ls"]),
+            (
+                "<p>Literal ``pair`` and <code>cmd</code>.</p>",
+                "Literal ``pair`` and cmd.",
+                ["cmd"],
+            ),
+            (
+                "<p>Use &#96; and <code>date</code>.</p>",
+                "Use ` and date.",
+                ["date"],
+            ),
+        ):
+            with self.subTest(fragment=fragment):
+                html = f'<div class="markdown-body">{fragment}</div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                rendered = _simple_soup(MarkdownIt().render(content))
+                self.assertEqual(rendered.get_text().strip(), expected)
+                self.assertEqual([tag.get_text() for tag in rendered.find_all("code")], code)
+
+        html = (
+            '<div class="markdown-body"><table><tr><th>Key</th></tr>'
+            '<tr><td>Press ` and run <code>ls</code></td></tr></table></div>'
+        )
+        content = crawler.extract_markdown(html, "/guide")["content"]
+        table = _simple_soup(MarkdownIt("commonmark").enable("table").render(content))
+        cell = table.find("td")
+        self.assertEqual(cell.get_text(), "Press ` and run ls")
+        self.assertEqual(cell.find("code").get_text(), "ls")
+
+    def test_inline_image_descriptions_remain_literal(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for label in ("a`b`c", "*note* and _x_", "Use ` then **bold**"):
+            image = f'<img src="/a.png" alt="{label}">'
+            for fragment, target in (
+                (f"<h2>{image}</h2>", "h2"),
+                (f"<table><tr><th>Icon</th></tr><tr><td>{image}</td></tr></table>", "td"),
+                (f'<h3><a href="/manual">{image}</a> <code>ls</code></h3>', "h3"),
+                (f"<p>See {image} <code>ls</code></p>", "p"),
+                (f"<figure>{image}</figure>", "p"),
+                (f"<div>{image}</div>", "p"),
+                (f"<blockquote>{image}</blockquote>", "blockquote"),
+            ):
+                with self.subTest(label=label, target=target):
+                    html = f'<div class="markdown-body">{fragment}</div>'
+                    content = crawler.extract_markdown(html, "/guide")["content"]
+                    rendered = _simple_soup(MarkdownIt("commonmark").enable("table").render(content))
+                    section = rendered.find(target)
+                    img = section.find("img")
+                    if img is None:
+                        self.assertEqual(section.get_text(), label)
+                    else:
+                        self.assertEqual(img.get("alt"), label)
+                        self.assertEqual(img.get("src"), crawler.BASE_URL + "/a.png")
+                    if target == "h3":
+                        self.assertEqual(section.find("a").get("href"), crawler.BASE_URL + "/manual")
+                    expected_code = ["ls"] if "<code>" in fragment else []
+                    self.assertEqual([node.get_text() for node in section.find_all("code")], expected_code)
+                    self.assertFalse(section.find_all(["em", "strong"]))
+
     def test_link_keeps_literal_entity_in_query(self):
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
@@ -358,7 +453,7 @@ class CrawlDocsDestinationTests(unittest.TestCase):
                 self.assertEqual(image.get("src"), crawler.BASE_URL + "/keys.png")
                 self.assertEqual(image.get("alt"), label)
 
-    def test_backtick_spans_in_link_text_and_image_alt(self) -> None:
+    def test_link_code_spans_and_literal_image_alt(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
             self.skipTest("requires markdownify")
@@ -380,7 +475,7 @@ class CrawlDocsDestinationTests(unittest.TestCase):
                 link = body.find("a")
                 self.assertEqual(link.get("href"), "/jump")
                 self.assertEqual(link.find("code").get_text(), code)
-                self.assertEqual(body.find("img").get("alt"), f"key ] then {code}")
+                self.assertEqual(body.find("img").get("alt"), label)
 
     def test_heading_image_keeps_the_only_link_to_a_manual(self) -> None:
         crawler = _load_crawl_docs()
