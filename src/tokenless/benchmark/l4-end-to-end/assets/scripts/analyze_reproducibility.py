@@ -22,9 +22,9 @@ import json
 import os
 import re
 import statistics as st
-import sys
 
 from analyze_runs import ACTIVATION_FAILURE_MARKERS, disputed_instances
+from l4_run_results import load_instance_results
 
 EXCLUSION_NOTICE = "token-report instance exclusions (per-turn vs aggregate mismatch):"
 
@@ -146,15 +146,7 @@ def read_cell(runs, hdir, repeat, arm):
     excluded.update(disputed_instances(report))
     inst = report.get("instances", {})
     out = {}
-    for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
-        ok, res = _load_json_file(f)
-        if not ok or not isinstance(res, dict):
-            print(f"skipping unreadable result document: {f}", file=sys.stderr)
-            continue
-        if not isinstance(res.get("instance_id"), str):
-            print(f"skipping result document without string instance_id: {f}", file=sys.stderr)
-            continue
-        iid = res["instance_id"]
+    for iid, res in load_instance_results(base, mode="reproducibility").items():
         tok = inst.get(iid)
         if iid in excluded or not tok:
             continue

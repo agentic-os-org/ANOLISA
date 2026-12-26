@@ -25,6 +25,8 @@ import statistics as st
 import sys
 from datetime import datetime, timezone
 
+from l4_run_results import iter_instance_results, load_instance_results
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 ARMS = ["a", "b", "c", "d"]
@@ -117,11 +119,7 @@ def load_arm(runs, hosts_map, host, arm, *, allow_missing_report=False):
             raise ValueError(
                 f"Expected JSON object in {report_path}, got {type(rep).__name__}"
             )
-    res = {}
-    for f in glob_under(d, "run/results/*.json"):
-        o = json.load(open(f))
-        res[o["instance_id"]] = o
-    return rep, res
+    return rep, load_instance_results(d)
 
 
 # Markers that mean an arm's *activation* evidence failed, i.e. the arm may not have
@@ -1182,14 +1180,14 @@ def report_date(runs, hosts_map):
 
 def instance_count(runs, hosts_map):
     """Distinct instance ids measured across all hosts, from the arm result docs."""
+    # Preflight is best effort. load_arm validates results separately,
+    # including those used for self-reports from guard-refused arms.
     ids = set()
     for host in hosts_map:
         for a in ARMS:
-            for f in glob_under(arm_dir(runs, hosts_map, host, a), "run/results/*.json"):
-                try:
-                    ids.add(json.load(open(f))["instance_id"])
-                except Exception:  # noqa: BLE001
-                    continue
+            directory = arm_dir(runs, hosts_map, host, a)
+            for _, iid, _ in iter_instance_results(directory, mode="preflight"):
+                ids.add(iid)
     return len(ids)
 
 
