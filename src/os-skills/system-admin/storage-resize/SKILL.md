@@ -34,12 +34,14 @@ dependencies:
 
 ### 2. 工具安装
 
+云盘查询需要 Bash 和 Python 3 标准库。使用下文和[示例](examples.md)中的脚本时，先将[云盘查询函数](reference.md#云盘查询函数)复制到脚本的 `set -e` 之后，并保持阿里云 CLI 的默认 JSON 输出。
+
 ```bash
 # 检查并安装必要工具
-yum install -y cloud-utils-growpart xfsprogs e2fsprogs btrfs-progs
+yum install -y python3 cloud-utils-growpart xfsprogs e2fsprogs btrfs-progs
 
 # 验证工具已安装
-which growpart xfs_growfs resize2fs
+which python3 growpart xfs_growfs resize2fs
 ```
 
 ### 3. 权限要求
@@ -106,22 +108,26 @@ mount | grep "on / "
 
 ### 步骤 1: 云平台扩容（使用 aliyun-ecs skill）
 
+系统盘查询要求 `Disks.Disk` 恰有一条记录。数据盘查询和扩容后复查要求指定的 `DiskId` 只匹配一条记录。`Size` 必须是同一条记录中的正整数。JSON 无效、记录不唯一或必需字段缺失时，停止并核对查询结果。
+
+当前容量达到或超过目标时，脚本跳过该盘的快照和扩容。若只需完成此前未做完的 OS 操作，请先核实云盘 ID 和容量，再继续步骤 2。
+
 ```bash
+set -e
 # 获取实例 ID 和地域（ECS 实例内）
 INSTANCE_ID=$(curl -s http://100.100.100.200/latest/meta-data/instance-id)
 REGION_ID=$(curl -s http://100.100.100.200/latest/meta-data/region-id)
+NEW_SIZE=90
+DISK_FIELDS=$(read_disk system "$INSTANCE_ID") || exit 1
+IFS=$'\t' read -r DISK_ID CURRENT_SIZE <<< "$DISK_FIELDS"
+if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
+    echo "系统盘容量已达标，跳过扩容"
+    exit 0
+fi
 
-# 查询系统盘信息
-aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --InstanceId $INSTANCE_ID \
-  --DiskType system
-
-# 执行扩容（例如：40GB → 90GB）
-aliyun ecs ResizeDisk \
-  --DiskId d-bp1234567890abcdef \
-  --NewSize 90 \
-  --RegionId $REGION_ID
+aliyun ecs ResizeDisk --DiskId "$DISK_ID" --NewSize "$NEW_SIZE" --RegionId "$REGION_ID"
+sleep 15
+verify_resize "$DISK_ID" "$NEW_SIZE" || exit 1
 ```
 
 ### 步骤 2: 操作系统内扩容
@@ -249,32 +255,11 @@ echo 1 > /sys/block/nvme0n1/device/rescan_controller
 
 ### 1. 扩容前备份
 
-```bash
-# 创建快照备份
-aliyun ecs CreateSnapshot \
-  --DiskId d-bp1234567890abcdef \
-  --SnapshotName "pre-resize-backup-$(date +%Y%m%d)"
-```
+先确认目标盘容量低于目标值，再用同一个 `DiskId` 创建快照。参见[创建快照后备份再扩容](examples.md#示例四创建快照后备份再扩容)。
 
 ### 2. 在线扩容流程
 
-```bash
-# 1. 云平台扩容
-aliyun ecs ResizeDisk --DiskId <disk-id> --NewSize <new-size> --RegionId <region>
-
-# 2. 等待云平台生效
-sleep 10
-
-# 3. 验证云平台扩容完成
-aliyun ecs DescribeDisks --RegionId <region> --DiskIds "[\"<disk-id>\"]"
-
-# 4. OS 内重新扫描
-echo 1 > /sys/block/nvme0n1/device/rescan_controller
-
-# 5. 扩容分区和文件系统
-growpart /dev/nvme0n1 3
-resize2fs /dev/nvme0n1p3  # 或 xfs_growfs /
-```
+提交扩容请求并等待云平台生效后，使用 `verify_resize "$DISK_ID" "$NEW_SIZE"` 复查原盘。只有确认容量与目标一致后，才重新扫描设备并扩展分区和文件系统。参见[完整流程](#完整流程)。
 
 ### 3. 自动化脚本
 

@@ -2,6 +2,95 @@
 
 ## 完整 CLI 扩容脚本
 
+### 云盘查询函数
+
+将下面的 `read_disk` 和 `verify_resize` 函数复制到本页和[使用示例](examples.md)中调用它们的 Bash 脚本里，放在 `set -e` 之后。运行前请确认已安装 Python 3，并在调用前设置 `REGION_ID`。
+
+`read_disk system 实例ID` 要求 `Disks.Disk` 只有一条记录。`read_disk id 云盘ID` 只取与指定 ID 唯一匹配的记录。两者都输出盘 ID 和容量，第三个参数可指定还需读取的 `Category` 或 `Device`。输出字段用制表符分隔。查询失败、JSON 含重复键或字段校验失败时，停止操作并核对地域、目标盘和 CLI 的 JSON 输出。
+
+```bash
+read_disk() (
+  set -o pipefail
+  expected=""
+  case "$1" in
+    system) filters=(--InstanceId "${2:?missing instance ID}" --DiskType system) ;;
+    id)
+      expected=${2:?missing disk ID}
+      filters=(--DiskIds "[\"$expected\"]")
+      ;;
+    *) echo "Expected system or id" >&2; return 1 ;;
+  esac
+
+  aliyun ecs DescribeDisks --RegionId "${REGION_ID:?missing region ID}" \
+    "${filters[@]}" | python3 -B -c '
+import json
+import re
+import sys
+
+def unique_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+def reject_constant(value: str) -> None:
+    raise ValueError("invalid JSON number " + value)
+
+def select_disk(reply: object, expected: str) -> dict:
+    disks = reply.get("Disks") if isinstance(reply, dict) else None
+    rows = disks.get("Disk") if isinstance(disks, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("expected an array of objects at Disks.Disk")
+    if expected:
+        rows = [row for row in rows if row.get("DiskId") == expected]
+    if len(rows) != 1:
+        raise ValueError("expected exactly one matching disk")
+    return rows[0]
+
+def text_field(disk: dict, key: str) -> str:
+    value = disk.get(key)
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value) or not value.isprintable():
+        raise ValueError("missing or invalid " + key)
+    return value
+
+def disk_fields(disk: dict, detail: str) -> list:
+    disk_id = text_field(disk, "DiskId")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", disk_id):
+        raise ValueError("invalid DiskId")
+    size = disk.get("Size")
+    if type(size) is not int or not 0 < size < 2**63:
+        raise ValueError("Size must be a positive signed 64-bit integer")
+    fields = [disk_id, str(size)]
+    if detail:
+        fields.append(text_field(disk, detail))
+    return fields
+
+try:
+    reply = json.load(
+        sys.stdin, object_pairs_hook=unique_fields, parse_constant=reject_constant
+    )
+    disk = select_disk(reply, sys.argv[1])
+    print("\t".join(disk_fields(disk, sys.argv[2])))
+except (ValueError, RecursionError) as error:
+    sys.exit("DescribeDisks: " + str(error))
+' "$expected" "${3-}"
+)
+
+verify_resize() {
+  local fields actual_size
+  case "${2-}" in
+    ''|*[!0-9]*) echo "Expected a numeric target size" >&2; return 1 ;;
+  esac
+  fields=$(read_disk id "$1") || return 1
+  IFS=$'\t' read -r _ actual_size <<< "$fields"
+  echo "   云平台容量：${actual_size}GB"
+  if [ "$actual_size" -ne "$2" ]; then
+    echo "云盘 $1 尚未确认达到目标容量 ${2}GB，请复查后再操作分区" >&2
+    return 1
+  fi
+}
+```
+
 ### 系统盘扩容脚本（增强版）
 
 ```bash
@@ -26,14 +115,8 @@ echo ""
 
 # ========== 步骤 1: 获取系统盘信息 ==========
 echo "🔍 查询系统盘信息..."
-DISK_INFO=$(aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --InstanceId $INSTANCE_ID \
-  --DiskType system)
-
-SYSTEM_DISK_ID=$(echo "$DISK_INFO" | grep -o '"DiskId": "[^"]*"' | head -1 | cut -d'"' -f4)
-CURRENT_SIZE=$(echo "$DISK_INFO" | grep -o '"Size": [0-9]*' | head -1 | awk '{print $2}')
-DISK_CATEGORY=$(echo "$DISK_INFO" | grep -o '"Category": "[^"]*"' | head -1 | cut -d'"' -f4)
+DISK_FIELDS=$(read_disk system "$INSTANCE_ID" Category) || exit 1
+IFS=$'\t' read -r SYSTEM_DISK_ID CURRENT_SIZE DISK_CATEGORY <<< "$DISK_FIELDS"
 
 echo "   云盘 ID: $SYSTEM_DISK_ID"
 echo "   当前容量：${CURRENT_SIZE}GB"
@@ -51,7 +134,7 @@ fi
 echo "📸 创建快照备份..."
 SNAPSHOT_NAME="pre-resize-$(date +%Y%m%d-%H%M%S)"
 aliyun ecs CreateSnapshot \
-  --DiskId $SYSTEM_DISK_ID \
+  --DiskId "$SYSTEM_DISK_ID" \
   --SnapshotName "$SNAPSHOT_NAME"
 echo "   ✅ 快照创建请求已提交：$SNAPSHOT_NAME"
 echo ""
@@ -59,9 +142,9 @@ echo ""
 # ========== 步骤 4: 执行扩容 ==========
 echo "💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
 RESIZE_RESULT=$(aliyun ecs ResizeDisk \
-  --DiskId $SYSTEM_DISK_ID \
-  --NewSize $NEW_SIZE \
-  --RegionId $REGION_ID \
+  --DiskId "$SYSTEM_DISK_ID" \
+  --NewSize "$NEW_SIZE" \
+  --RegionId "$REGION_ID" \
   --ClientToken $(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "resize-$(date +%s)"))
 
 REQUEST_ID=$(echo "$RESIZE_RESULT" | grep -o '"RequestId": "[^"]*"' | cut -d'"' -f4)
@@ -72,17 +155,7 @@ echo ""
 echo "⏳ 等待云平台扩容完成..."
 sleep 15
 
-# 验证云盘容量
-NEW_DISK_INFO=$(aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --DiskIds "[\"$SYSTEM_DISK_ID\"]")
-
-ACTUAL_SIZE=$(echo "$NEW_DISK_INFO" | grep -o '"Size": [0-9]*' | head -1 | awk '{print $2}')
-echo "   云平台容量：${ACTUAL_SIZE}GB"
-
-if [ "$ACTUAL_SIZE" -ne "$NEW_SIZE" ]; then
-  echo "⚠️  警告：云平台容量未达预期"
-fi
+verify_resize "$SYSTEM_DISK_ID" "$NEW_SIZE" || exit 1
 echo ""
 
 # ========== 步骤 6: OS 内重新扫描设备 ==========
