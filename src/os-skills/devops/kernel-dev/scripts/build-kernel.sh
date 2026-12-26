@@ -289,6 +289,11 @@ validate_upstream_version() {
     fi
 }
 
+usable_upstream_source() {
+    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] &&
+        [ -f "$1/Makefile" ] && [ -r "$1/Makefile" ]
+}
+
 # Only publish completed downloads and extractions. A killed job may leave
 # its private staging directory behind, but a retry never reads from it.
 prepare_upstream_source() (
@@ -296,16 +301,25 @@ prepare_upstream_source() (
     local name="linux-$kernel_ver"
     cd "$WORK_DIR" || exit 1
     local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
-    local stage
+    local stage backup=""
 
-    if [ -s "$tarball" ] && [ -d "$src_dir" ] && [ -r "$src_dir" ] && [ -x "$src_dir" ] \
-       && [ -f "$src_dir/Makefile" ] && [ -r "$src_dir/Makefile" ]; then
+    if [ -s "$tarball" ] && usable_upstream_source "$src_dir"; then
         success "Source directory exists: $src_dir"
         return 0
     fi
 
     stage=$(mktemp -d "$PWD/.$name.XXXXXXXX") || exit 1
-    trap 'rm -rf -- "$stage"' EXIT
+    cleanup_source_stage() {
+        if [ -n "$backup" ] && [ -d "$backup" ]; then
+            # Never erase the only remaining copy or replace a concurrent build.
+            if [ -e "$src_dir" ] || ! mv -T -- "$backup" "$src_dir"; then
+                printf 'Could not restore kernel source. Previous tree kept at %s\n' "$backup" >&2
+                return 1
+            fi
+        fi
+        rm -rf -- "$stage"
+    }
+    trap cleanup_source_stage EXIT
     cd "$stage" || exit 1
 
     if [ ! -s "$tarball" ]; then
@@ -320,19 +334,25 @@ prepare_upstream_source() (
         success "Source tarball exists: $tarball"
     fi
 
-    if [ -d "$src_dir" ] && { [ ! -r "$src_dir" ] || [ ! -x "$src_dir" ] \
-       || [ ! -f "$src_dir/Makefile" ] || [ ! -r "$src_dir/Makefile" ]; }; then
-        warn "Incomplete source directory: $src_dir; re-extracting"
-        mv -T -- "$src_dir" "$stage/incomplete" || exit 1
-    fi
-
-    if [ ! -d "$src_dir" ]; then
+    if ! usable_upstream_source "$src_dir"; then
+        # Keep any local .config in place until the replacement is usable.
+        mkdir unpack && cd unpack || exit 1
         info "Extracting source..."
-        if ! tar -xf "$tarball" || [ ! -d "$name" ]; then
+        if ! tar -xf "$tarball" || ! usable_upstream_source "$name"; then
             error "Failed to extract kernel archive: $tarball"
             exit 1
         fi
+        if usable_upstream_source "$src_dir"; then
+            success "Source directory exists: $src_dir"
+            return 0
+        fi
+        if [ -d "$src_dir" ]; then
+            warn "Replacing incomplete source directory: $src_dir"
+            backup="$stage/previous"
+            mv -T -- "$src_dir" "$backup" || exit 1
+        fi
         mv -T -- "$name" "$src_dir" || exit 1
+        backup=""
         success "Extracted to: $src_dir"
     fi
 )

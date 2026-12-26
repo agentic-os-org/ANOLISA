@@ -222,7 +222,7 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                             printf '%s' "$2" > "{url_record}"
                             printf 'archive-bytes' > "linux-{version}.tar.xz"
                         }}
-                        tar() {{ mkdir -p "linux-{version}"; }}
+                        tar() {{ mkdir -p "linux-{version}"; touch "linux-{version}/Makefile"; }}
                         command() {{
                             if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                             builtin command "$@"
@@ -287,7 +287,7 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                     touch "{wget_called}"
                     printf 'valid-bytes' > linux-6.13.4.tar.xz
                 }}
-                tar() {{ mkdir -p linux-6.13.4; }}
+                tar() {{ mkdir -p linux-6.13.4; touch linux-6.13.4/Makefile; }}
                 command() {{
                     if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                     builtin command "$@"
@@ -361,7 +361,7 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                         grep -qx complete "$2" || return 1
                         mkdir linux-6.13.4
                         if [ "$stop" = tar ]; then exit 74; fi
-                        touch linux-6.13.4/ready
+                        touch linux-6.13.4/Makefile linux-6.13.4/ready
                     }}
                     make() {{ test -f ready; }}
                     build_upstream
