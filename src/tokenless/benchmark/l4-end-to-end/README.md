@@ -121,6 +121,27 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+For each host, repeat, and arm they read, the run and reproducibility
+analyzers count equivalent result copies once. They accept legacy files
+directly under `run/results/` and nested summaries whose paths match
+their instance IDs. For example, `team/case` is stored in
+`run/results/team/case.json`. Nested JSON that cannot be decoded or
+whose ID does not match its path is ignored, as in SWE resume.
+
+A missing `run/results/` directory counts as empty. If an analyzer
+cannot scan a directory or read a JSON file, it leaves the previous
+report untouched. Check the reported path and restore access before
+rerunning. The preliminary instance count remains best effort.
+
+Whitespace and object key order may differ. Decoded values must agree in
+type as well as value.
+For example, a return code of `0` conflicts with `false` or `0.0` because
+the run analyzer uses the string form of the code to select pairs.
+The reproducibility analyzer skips ineligible cells before reading their
+results. If copies for an instance disagree, the analyzer reports both
+paths and leaves any existing report untouched. Keep both files for
+inspection and move the extra copy out of `run/results/` before rerunning.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.
