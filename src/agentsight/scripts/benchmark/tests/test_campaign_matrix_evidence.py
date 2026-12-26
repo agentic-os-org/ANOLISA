@@ -168,6 +168,48 @@ def test_final_report_requires_an_exact_repetition_number(
     assert (tmp_path / "final-report.md").is_file()
 
 
+def test_capacity_confirmation_requires_exact_confirm_repetition_votes() -> None:
+    # An oversized vote record can hold a contradictory majority while still
+    # meeting both pass/fail confirmation counts; it must block the audit.
+    campaign_data, items, capacities, recovery, faults, regression = (
+        complete_formal_evidence(3)
+    )
+    for version in campaign_evidence.VERSIONS:
+        capacities[version]["confirmation"]["500"] = ["PASS"] * 2 + ["FAIL"] * 3
+    issues = campaign_evidence.audit_campaign(
+        campaign_data, items, capacities, recovery, faults, regression
+    )
+    assert any(
+        "more than confirm_repetitions votes" in issue for issue in issues
+    ), issues
+
+    campaign_data, items, capacities, recovery, faults, regression = (
+        complete_formal_evidence(3)
+    )
+    for version in campaign_evidence.VERSIONS:
+        capacities[version]["confirmation"]["550"] = ["FAIL"] * 2 + ["PASS"] * 3
+    issues = campaign_evidence.audit_campaign(
+        campaign_data, items, capacities, recovery, faults, regression
+    )
+    assert any(
+        "more than confirm_repetitions votes" in issue for issue in issues
+    ), issues
+
+    # A valid two-to-one majority with exactly confirm_repetitions votes passes.
+    campaign_data, items, capacities, recovery, faults, regression = (
+        complete_formal_evidence(3)
+    )
+    for version in campaign_evidence.VERSIONS:
+        capacities[version]["confirmation"]["500"] = ["PASS", "PASS", "FAIL"]
+        capacities[version]["confirmation"]["550"] = ["FAIL", "FAIL", "PASS"]
+    assert (
+        campaign_evidence.audit_campaign(
+            campaign_data, items, capacities, recovery, faults, regression
+        )
+        == []
+    )
+
+
 @pytest.mark.parametrize("repetitions", [1, 3])
 @pytest.mark.parametrize(
     "matrix_inputs", ["matching", "baseline_drift", "both_drift", "missing"]
