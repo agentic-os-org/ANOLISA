@@ -759,7 +759,11 @@ def validate_positive_int(value, flag):
 
 
 def build_model(model_id, args):
-    model_id = strip_provider_prefix(model_id)
+    return _build_model_from_id(strip_provider_prefix(model_id), args)
+
+
+def _build_model_from_id(model_id, args):
+    """Build a provider entry without stripping slashes from a canonical ID."""
     defaults = MODEL_DEFAULTS.get(model_id)
     if defaults is None:
         context_window = validate_positive_int(args.context_window, "--context-window")
@@ -872,7 +876,7 @@ def build_config(args):
                     "baseUrl": base_url,
                     "apiKey": api_key,
                     "api": provider_api,
-                    "models": [build_model(model, args) for model in model_refs],
+                    "models": [_build_model_from_id(model, args) for model in model_refs],
                 },
             },
         },

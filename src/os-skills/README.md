@@ -69,6 +69,12 @@ documentation.
 - `shell-scripting`
 - `upgrade-alinux-kernel`
 
+## OpenClaw Model Selection
+
+The OpenClaw installer normalizes optional provider prefixes on `--model-id`
+and `--extra-model` selections before deduplication, keeping configured model
+references consistent. See the [user guide](../../docs/user-guide/en/os-skills/index.md).
+
 ## Skill Format
 
 Each skill lives in its own directory with at least a `SKILL.md` file:
