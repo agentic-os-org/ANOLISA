@@ -17,7 +17,7 @@ pub(super) fn is_search_results(scan: &str) -> bool {
     total >= 3 && hits * 10 >= total * 8
 }
 
-fn line_is_search_hit(line: &str) -> bool {
+pub(in crate::post_tool) fn line_is_search_hit(line: &str) -> bool {
     let bytes = line.as_bytes();
     // Windows drive prefixes contain a colon before the path/line separator.
     // Skip that colon only when it has the conventional `C:\` or `C:/` form.

@@ -29,6 +29,8 @@ mod vcs_status;
 use tokenless_compressors::SearchResultsCompressor;
 use tokenless_protocol::ContentType;
 
+pub(super) use search_results::line_is_search_hit;
+
 /// Detection inspects at most this many leading bytes.
 pub const MAX_SCAN_BYTES: usize = 64 * 1024;
 /// Detection inspects at most this many leading lines.

@@ -6,6 +6,7 @@ mod fact_guard;
 pub(crate) mod file_read;
 mod mixed;
 mod pipeline;
+mod search_context;
 mod stash_ledger;
 
 #[cfg(test)]
