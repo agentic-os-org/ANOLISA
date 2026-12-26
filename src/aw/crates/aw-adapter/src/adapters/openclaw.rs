@@ -1,5 +1,7 @@
 //! OpenClaw Gateway plugin registration with persistent native state.
 
+mod plugin;
+
 use super::super::{
     adapter::{
         self, Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan,
@@ -301,58 +303,19 @@ impl PreparedLaunch for Prepared {
             "openclaw-plugin/reload.mjs",
             include_bytes!("../../native/openclaw/reload.mjs"),
         )?;
+        context.files.write(
+            "openclaw-plugin/tool-hooks.mjs",
+            include_bytes!("../../native/shared/tool-hooks.mjs"),
+        )?;
         let ready = context.files.directory().join("ready.json");
         let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
-        let mut hooks = json!({"before":[],"after":[]});
-        let mut events = BTreeMap::new();
-        for name in [
-            "compact.before",
-            "session.start",
-            "input.submit",
-            "tool.before",
-            "tool.after",
-            "security.violation",
-            "turn.stop",
-            "session.end",
-        ] {
-            let selected = adapter::native_steps(
-                &self.input.document,
-                context.steps,
-                name,
-                matches!(name, "tool.before" | "tool.after")
-                    && adapter::observation_enabled(&self.input.document, &self.input.target),
-            );
-            if selected.is_empty() {
-                continue;
-            }
-            let budget = budget(&self.input.document, name)?;
-            let group = match name {
-                "tool.before" => "before",
-                "tool.after" => "after",
-                "security.violation" => "final",
-                _ => name,
-            };
-            hooks[group] = json!(selected
-                .iter()
-                .map(|step| json!({"step":step.step_id,"onError":step.on_error,"budgetMs":budget,"replaceResult":step.replaces_result}))
-                .collect::<Vec<_>>());
-            events.insert(
-                name.into(),
-                HookEvent {
-                    budget_ms: budget,
-                    replacement_step: selected
-                        .iter()
-                        .rfind(|step| step.replaces_result)
-                        .map(|step| step.step_id.clone()),
-                    steps: selected
-                        .into_iter()
-                        .map(|step| (step.step_id.clone(), step.on_error.clone()))
-                        .collect(),
-                },
-            );
-        }
+        let plugin::Registration {
+            hooks,
+            selectors,
+            mut events,
+        } = plugin::register(&self.input, context.steps)?;
         let mut settings = self.settings.clone();
         let plugins = object(&mut settings, "plugins")?;
         let load = plugins
@@ -383,7 +346,7 @@ impl PreparedLaunch for Prepared {
             PLUGIN.into(),
             json!({"enabled":true,"config":{
                 "binary":context.executable,"binding":context.binding_path,
-                "ready":{"path":ready,"token":token},"hooks":hooks,
+                "ready":{"path":ready,"token":token},"hooks":hooks,"toolSelectors":selectors,
                 "reloadable":self.input.options.reloadable,
             }}),
         );

@@ -145,7 +145,7 @@ pub(crate) const QODER_SDK: Profile = Profile {
 pub(crate) const OPENCLAW: Profile = Profile {
     name: "openclaw",
     result: ResultDelivery::None,
-    additional_failure_events: &[],
+    additional_failure_events: &["tool.before"],
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::openclaw::OpenClaw,
     events: &[

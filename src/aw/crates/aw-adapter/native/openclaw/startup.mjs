@@ -1,6 +1,6 @@
 /** Explicit preload for a prepared native foreground Gateway. */
 import { spawnSync } from 'node:child_process';
-import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, writeSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 
 function nodeInterpreter(shebang, environment) {
@@ -70,14 +70,27 @@ export function prepareGateway(descriptor) {
   const reply = JSON.parse(result.stdout);
   if (typeof reply.binding !== 'string' || !isAbsolute(reply.binding))
     throw new Error('AW native preparation returned an invalid binding');
+  let releaseAttempted = false;
   const release = () => {
-    const stopped = spawnSync(options.binary, ['instance', 'release', '--binding', reply.binding],
-      { encoding: 'utf8', timeout: 15000, maxBuffer: 65536, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (stopped.error || stopped.status !== 0) {
-      process.stderr.write('AW native Gateway preparation cleanup failed\n');
-      return false;
-    }
-    return true;
+    if (releaseAttempted) return;
+    releaseAttempted = true;
+    try {
+      // spawnSync waits for the helper to exit even after sending the timeout signal.
+      const stopped = spawnSync(options.binary, ['instance', 'release', '--binding', reply.binding],
+        { timeout: 15000, killSignal: 'SIGKILL', stdio: 'ignore' });
+      if (!stopped.error && stopped.status === 0) return;
+    } catch { /* A launch error also leaves cleanup unconfirmed. */ }
+    try {
+      const warning = 'AW native Gateway preparation cleanup failed\n';
+      // Keep the native file offset. Reopen pipes separately so a full pipe
+      // cannot stall exit or change the shared descriptor's blocking mode.
+      if (fstatSync(2).isFile()) {
+        writeSync(2, warning);
+        return;
+      }
+      const fd = openSync('/proc/self/fd/2', constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOCTTY);
+      try { writeSync(fd, warning); } finally { closeSync(fd); }
+    } catch { /* Drop diagnostics on backpressure, closed pipes and unavailable sinks. */ }
   };
   try {
     if (typeof reply.instance_id !== 'string' || !reply.instance_id || !reply.environment)
@@ -101,9 +114,7 @@ export function prepareGateway(descriptor) {
     process.env.NODE_DISABLE_COMPILE_CACHE = '1';
     delete process.env.AW_INSTANCE_BOOTSTRAP;
     // Exit listeners run while the native owner can still authenticate release.
-    process.once('exit', code => {
-      if (!release() && code === 0) process.exitCode = 1;
-    });
+    process.once('exit', release);
     return reply.instance_id;
   } catch (error) {
     release();

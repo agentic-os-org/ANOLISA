@@ -4,12 +4,14 @@ use super::*;
 #[test]
 fn native_gateway_checks_launch_identity_and_completed_run_replay() {
     let fixture = Fixture::new();
-    for (script, count) in [("startup.mjs", 12), ("reload.mjs", 9)] {
+    for (script, count) in [("startup.mjs", 15), ("reload.mjs", 9)] {
         let mut command = Command::new("node");
         command
             .args(["--test", "--test-reporter=tap"])
             .arg(source(script));
-        let output = fixture.run(command);
+        // The startup suite exercises the real 15-second release timeout.
+        let output = support::Process::spawn(&fixture, command)
+            .finish_with_timeout(std::time::Duration::from_secs(35));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success()

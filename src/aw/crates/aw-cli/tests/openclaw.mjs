@@ -228,6 +228,79 @@ test('normalized call-ID collisions withhold without selecting a native call', a
 const event = { toolName: 'custom/tool', params: { words: ['a b', '$literal'], unicode: '你好' }, toolCallId: 'call-1', runId: 'run-1' };
 const context = { sessionId: 'session-1', sessionKey: 'agent:main', toolCallId: 'call-1', runId: 'run-1' };
 
+test('disabled tool events install no callbacks or result middleware', t => {
+  const f = setup(t);
+  assert.deepEqual(f.callbacks.map(row => row.name), ['gateway_start']);
+  assert.equal(f.middlewares.length, 0);
+});
+
+test('only matching mandatory before checks own native input and local failures', async t => {
+  const native = { params: { path: 'native rewrite' } };
+  const runner = { runBeforeToolCall: async (input, ctx) => {
+    for (const row of f.callbacks.filter(row => row.name === 'before_tool_call')) {
+      const reply = await row.callback(input, ctx);
+      if (reply?.block) return reply;
+    }
+    return native;
+  } };
+  const f = setup(t, [{ step: 'block', onError: 'block', budgetMs: 1000 }, 'empty'], ['error'], true, [], [], () => runner);
+  f.api.pluginConfig.toolSelectors = {
+    before: [
+      { event_tools: ['native:openclaw:exec'], step_tools: ['*'], onError: 'block' },
+      { event_tools: ['*'], step_tools: ['read'], onError: 'report' },
+    ],
+    after: [{ event_tools: ['*'], step_tools: ['exec', 'apply_patch', 'automations'] }],
+  };
+  await f.callbacks.find(row => row.name === 'gateway_start').callback();
+  const input = { ...event, params: { value: 1n } };
+  assert.equal(await runner.runBeforeToolCall(input, context), native);
+  const after = f.callbacks.find(row => row.name === 'after_tool_call').callback;
+  assert.equal(await after(input, context), undefined);
+  assert.deepEqual(f.warnings, []);
+  assert.equal(existsSync(join(f.root, 'calls.jsonl')), false);
+  f.api.pluginConfig.binary = join(f.root, 'missing');
+  const read = { ...event, toolName: 'read' };
+  assert.equal(await runner.runBeforeToolCall(read, context), native);
+  assert.equal(f.warnings.length, 2);
+  assert.equal((await runner.runBeforeToolCall({ ...event, toolName: 'exec' }, context)).block, true);
+  delete f.api.pluginConfig.toolSelectors.before[1].onError;
+  assert.equal((await runner.runBeforeToolCall(read, context)).block, true);
+  f.api.pluginConfig.toolSelectors.before[1].onError = 'report';
+  f.api.pluginConfig.binary = binary;
+  assert.deepEqual(await runner.runBeforeToolCall(read, context), { block: true, blockReason: 'fixture policy' });
+  const aliases = ['Bash', 'bash', 'apply-patch', 'cron'];
+  for (const toolName of aliases) await after({ ...event, toolName }, context);
+  assert.deepEqual(f.rows().filter(row => row.phase === 'start').map(row => [row.event, row.received.event.toolName]),
+    [['tool.before', 'read'], ...aliases.map(name => ['tool.after', name])]);
+});
+
+test('report-only callback failures preserve one native result or exception', async t => {
+  const f = setup(t, ['error'], ['error']);
+  const [before, after] = f.callbacks;
+  let calls = 0;
+  const execute = async tool => {
+    assert.equal(await before.callback(event, context), undefined);
+    calls++;
+    try { return tool(); }
+    finally { assert.equal(await after.callback(event, context), undefined); }
+  };
+  const result = { content: ['native result'] };
+  assert.equal(await execute(() => result), result);
+  const error = Error('native failure');
+  await assert.rejects(execute(() => { throw error; }), actual => actual === error);
+  assert.equal(calls, 2);
+  assert.deepEqual(f.rows().map(row => row.event), ['tool.before', 'tool.after', 'tool.before', 'tool.after']);
+  assert.equal(f.warnings.length, 4);
+});
+
+test('synchronous callback launch errors respect the configured failure action', async t => {
+  const f = setup(t, ['optional', { step: 'required', onError: 'block', budgetMs: 1000 }]);
+  f.api.pluginConfig.binary = 'invalid\0binary';
+  assert.equal(await f.callbacks[0].callback(event, context), undefined);
+  assert.equal((await f.callbacks[1].callback(event, context)).block, true);
+  assert.equal(f.warnings.length, 2);
+});
+
 test('final checks own their payload and native argument snapshots across awaits', async t => {
   const f = setup(t, [], [], true, ['slow', 'first']);
   globalThis[Symbol.for('aw.openclaw.finalPatched')] = true;
