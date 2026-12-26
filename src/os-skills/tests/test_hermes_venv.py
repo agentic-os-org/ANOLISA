@@ -174,6 +174,64 @@ echo "ready=$VENV_DEPS_OK"
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(calls.exists(), "untrusted interpreter was executed")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+    def test_occupied_hermes_entry_is_not_reused_or_removed(self) -> None:
+        for kind in ("directory", "fifo", "executable-link"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                entry = root / "venv/bin/hermes"
+                entry.parent.mkdir(parents=True)
+                (root / "venv/pyvenv.cfg").touch()
+                python = entry.with_name("python")
+                python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                python.chmod(0o755)
+                if kind == "directory":
+                    entry.mkdir()
+                    (entry / "keep").touch()
+                elif kind == "fifo":
+                    os.mkfifo(entry, 0o755)
+                else:
+                    entry.symlink_to(python)
+
+                result = self.setup_venv(root, "linux")
+                output = result.stdout + result.stderr
+                self.assertFalse((root / "created").exists(), output)
+                if kind == "executable-link":
+                    self.assertEqual(result.returncode, 0, output)
+                    self.assertIn("ready=true", output)
+                    self.assertTrue(entry.is_symlink())
+                else:
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn("venv/bin/hermes", output)
+                    if kind == "directory":
+                        self.assertTrue((entry / "keep").is_file())
+                    else:
+                        self.assertTrue(entry.is_fifo())
+
+    def test_setup_path_keeps_working_link_when_entry_is_a_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entry = root / "venv/bin/hermes"
+            entry.mkdir(parents=True)
+            link = root / ".local/bin/hermes"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(BASH)
+            source = SCRIPT.read_text(encoding="utf-8").rstrip()
+            harness = source.removesuffix("main") + "\nsetup_path\n"
+            result = subprocess.run(
+                [BASH, "-s", "--", "--dir", td],
+                input=harness,
+                cwd=root,
+                env={"HOME": td, "PATH": os.environ["PATH"], "DISTRO": "linux", "SHELL": BASH},
+                capture_output=True, text=True, timeout=10,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertTrue(link.samefile(BASH), output)
+            self.assertIn("hermes entry point", output)
+            self.assertNotIn("hermes command ready", output)
+            self.assertFalse((root / ".bashrc").exists())
+
     def test_recreates_incomplete_virtual_environment(self) -> None:
         for distro in ("linux", "termux"):
             with self.subTest(distro=distro), tempfile.TemporaryDirectory() as td:

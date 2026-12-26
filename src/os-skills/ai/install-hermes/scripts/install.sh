@@ -244,7 +244,7 @@ get_command_link_display_dir() {
 get_hermes_command_path() {
     local link_dir
     link_dir="$(get_command_link_dir)"
-    if [ -x "$link_dir/hermes" ]; then
+    if [ -f "$link_dir/hermes" ] && [ -x "$link_dir/hermes" ]; then
         echo "$link_dir/hermes"
     else
         echo "hermes"
@@ -1043,8 +1043,8 @@ check_venv_deps_satisfied() {
     # venv python must be executable
     [ -x "$venv_python" ] || return 1
 
-    # hermes entry point must exist
-    [ -x "$venv_hermes" ] || return 1
+    # A searchable directory also passes -x.
+    [ -f "$venv_hermes" ] && [ -x "$venv_hermes" ] || return 1
 
     # main package must be importable
     if ! "$venv_python" -c "import hermes_cli" 2>/dev/null; then
@@ -1214,7 +1214,13 @@ setup_venv() {
         return 0
     fi
 
-    if can_reuse_venv && check_venv_deps_satisfied; then
+    # A failed probe normally triggers a rebuild. Preserve occupied entries.
+    if can_reuse_venv && [ -e venv/bin/hermes ] && [ ! -f venv/bin/hermes ]; then
+        log_error "Not a regular file: $INSTALL_DIR/venv/bin/hermes. Move it aside and retry."
+        return 1
+    fi
+
+    if check_venv_deps_satisfied; then
         log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
         VENV_DEPS_OK=true
         return 0
@@ -1465,7 +1471,7 @@ setup_path() {
     fi
 
     # Verify the entry point script was actually generated
-    if [ ! -x "$HERMES_BIN" ]; then
+    if [ ! -f "$HERMES_BIN" ] || [ ! -x "$HERMES_BIN" ]; then
         log_warn "hermes entry point not found at $HERMES_BIN"
         log_info "This usually means the pip install didn't complete successfully."
         if [ "$DISTRO" = "termux" ]; then
