@@ -771,6 +771,11 @@ timeout = 5
 policy = "observe"      # observe（默认）| block
 ```
 
+再次运行 `deploy.sh` 或 `anolisa adapter enable sec-core hermes` 会保留你的
+`config.toml`，追加其中未定义的能力配置段，并把随包默认值写到 `config.toml.dist`。
+已有配置段中默认值的变化不会自动应用。`adapter enable` 不会改动符号链接形式的
+`config.toml`，需要自行添加新配置段。
+
 `timeout` 是 Hermes 每个 capability 的必填项。`prompt-scan-user-input` 本身是非阻断
 的 audit-only 能力，不注册 `transform_llm_output`，也没有 `enable_block` 或 `policy`
 字段。PII Checker 和 Skill Ledger 的旧 `warn` / `ask` policy 会降级为 `observe` 并写

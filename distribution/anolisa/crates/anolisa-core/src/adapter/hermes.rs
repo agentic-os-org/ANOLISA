@@ -22,14 +22,16 @@ use std::time::Duration;
 use super::AdapterError;
 use super::claim::{
     AdapterClaim, CLAIM_SCHEMA_VERSION, ClaimResource, ClaimResourceKind, ClaimStatus,
-    DRIVER_SCHEMA_VERSION, DriverPayload, HermesClaim, validate_plugin_id,
+    DRIVER_SCHEMA_VERSION, DriverPayload, HermesClaim, MaterializedFile, validate_plugin_id,
 };
 use super::driver::{
     AdapterBundle, AdapterCondition, AdapterConditionKind, AdapterStatusReport, AdapterSummary,
     ClaimResourceRef, ConditionStatus, DetectResult, DisableReport, DriverCtx, DriverPlan,
     FrameworkCommand, FrameworkDriver, HostEnv, PreparedEnable, find_binary_in_path,
 };
-use super::managed_files::{MaterializedMapping, copy_materialized_resource};
+use super::managed_files::{
+    MaterializedMapping, copy_materialized_resource, copy_materialized_resource_keeping,
+};
 
 /// Default timeout for a Hermes CLI invocation.
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,6 +40,8 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 /// the [`HermesClaim`] payload and condition reports.
 const RES_HOME: &str = "hermes_home";
 const RES_PLUGIN: &str = "hermes_plugin";
+/// Plugin-root file holding the user's settings (e.g. enforcement policy).
+const USER_CONFIG: &str = "config.toml";
 
 /// Hermes driver. Stateless; all per-operation context arrives via
 /// [`DriverCtx`].
@@ -307,7 +311,16 @@ impl FrameworkDriver for HermesDriver {
             })?;
             validate_plugin_id(&plugin_id)?;
 
-            copy_materialized_resource(claim, RES_PLUGIN, &claim.resource_root, ctx.ops)?;
+            let shipped = copy_materialized_resource_keeping(
+                claim,
+                RES_PLUGIN,
+                &claim.resource_root,
+                Some(Path::new(USER_CONFIG)),
+                ctx.ops,
+            )?;
+            if let Some(shipped) = shipped {
+                add_new_capabilities(&shipped.with_file_name(USER_CONFIG), &shipped, ctx)?;
+            }
 
             let enable_cmd = build_enable_cmd(&plugin_id);
             let program = enable_cmd.program.clone();
@@ -700,6 +713,65 @@ fn read_yaml_id(root: &Path, filename: &str) -> Result<Option<String>, AdapterEr
         }
     }
     Ok(None)
+}
+
+/// Whether a receipt entry is the plugin's user-editable settings file.
+pub(super) fn is_user_config(claim: &AdapterClaim, file: &MaterializedFile) -> bool {
+    claim.framework == "hermes"
+        && file.resource_id == RES_PLUGIN
+        && file.relative_path == Path::new(USER_CONFIG)
+}
+
+/// Extend a kept user config with the capability tables `shipped` introduces.
+fn add_new_capabilities(
+    config: &Path,
+    shipped: &Path,
+    ctx: &DriverCtx,
+) -> Result<(), AdapterError> {
+    let (Some(user), Some(shipped)) = (ctx.ops.read_file(config)?, ctx.ops.read_file(shipped)?)
+    else {
+        return Ok(());
+    };
+    let (Ok(user), Ok(shipped)) = (std::str::from_utf8(&user), std::str::from_utf8(&shipped))
+    else {
+        return Ok(());
+    };
+    match append_missing_capabilities(user, shipped) {
+        Some(merged) => ctx.ops.write_file(config, merged.as_bytes()),
+        None => Ok(()),
+    }
+}
+
+/// Append the `[capabilities.<id>]` tables of `shipped` that `user` does not
+/// define: a capability without a table is not registered by the plugin.
+/// `None` when there is nothing to add or `user` cannot be extended safely
+/// (invalid TOML, or an inline `capabilities = {..}` table).
+fn append_missing_capabilities(user: &str, shipped: &str) -> Option<String> {
+    let user_table: toml::Table = user.parse().ok()?;
+    let shipped_table: toml::Table = shipped.parse().ok()?;
+    let defined = user_table.get("capabilities");
+    let mut merged = user.to_string();
+    for id in shipped_table.get("capabilities")?.as_table()?.keys() {
+        if defined.and_then(|table| table.get(id)).is_some() {
+            continue;
+        }
+        let header = format!("[capabilities.{id}]");
+        let mut lines = shipped.lines().skip_while(|line| *line != header);
+        if lines.next().is_none() {
+            continue;
+        }
+        let mut candidate = format!("{merged}\n{header}\n");
+        for line in lines.take_while(|line| !line.starts_with('[')) {
+            if !line.is_empty() {
+                candidate.push_str(line);
+                candidate.push('\n');
+            }
+        }
+        if candidate.parse::<toml::Table>().is_ok() {
+            merged = candidate;
+        }
+    }
+    (merged != user).then_some(merged)
 }
 
 /// Human-readable form of a command for dry-run/preview output. Display
@@ -1257,5 +1329,22 @@ mod tests {
             condition.kind == AdapterConditionKind::VerificationSupported
                 && condition.status == ConditionStatus::True
         }));
+    }
+
+    #[test]
+    fn append_missing_capabilities_leaves_unextendable_configs_alone() {
+        let shipped = "[capabilities.a]\nenabled = true\n\n[capabilities.b]\nenabled = true\n";
+
+        for user in [
+            "capabilities = { a = { enabled = false } }\n",
+            "[capabilities.a\n",
+            "capabilities.a.enabled = false\ncapabilities.b.enabled = false\n",
+        ] {
+            assert_eq!(append_missing_capabilities(user, shipped), None, "{user}");
+        }
+        assert_eq!(
+            append_missing_capabilities("capabilities.a.enabled = false\n", shipped).as_deref(),
+            Some("capabilities.a.enabled = false\n\n[capabilities.b]\nenabled = true\n")
+        );
     }
 }

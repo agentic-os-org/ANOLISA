@@ -1310,6 +1310,145 @@ skills = ["sec-audit"]
     }
 }
 
+const HERMES_CONFIG_V1: &str = "[capabilities.code-scan]\nenable_block = false\n";
+const HERMES_CONFIG_V2: &str = "[capabilities.code-scan]\nenable_block = false\n\n\
+                                [capabilities.pii-scan]\nenabled = true\n";
+
+/// Enable a Hermes plugin that ships a `config.toml`. Returns its packaged
+/// root, the installed config path and the manager.
+fn enable_hermes_plugin_with_config(
+    guard: &OpenClawEnvGuard,
+    world: &World,
+) -> (PathBuf, PathBuf, AdapterManager) {
+    let root = world
+        .layout
+        .datadir
+        .join("adapters")
+        .join(COMPONENT)
+        .join("hermes");
+    std::fs::create_dir_all(&root).expect("Hermes plugin source");
+    std::fs::write(root.join("plugin.yaml"), "name: tokenless\n").expect("Hermes manifest");
+    std::fs::write(root.join("config.toml"), HERMES_CONFIG_V1).expect("shipped config");
+    write_openclaw_manifest(
+        &world.layout,
+        &format!(
+            r#"[[adapters]]
+framework = "hermes"
+source = "adapters/{COMPONENT}/hermes"
+dest = "{{datadir}}/adapters/{{component}}/hermes/"
+
+[adapters.hermes]
+plugin_id = "{COMPONENT}"
+"#
+        ),
+    );
+    record_owned_adapter_files(&world.layout, &root);
+    let hermes_home = world._root.path().join("hermes-home");
+    let fake_hermes = world._root.path().join("hermes");
+    std::fs::write(&fake_hermes, "#!/bin/sh\nexit 0\n").expect("fake hermes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_hermes, std::fs::Permissions::from_mode(0o755))
+            .expect("executable fake hermes");
+    }
+    guard.set("HERMES_BIN", &fake_hermes);
+    guard.set("HERMES_HOME", &hermes_home);
+    let manager = AdapterManager::new(
+        world.layout.clone(),
+        Some(world.user_home.clone()),
+        "tester".to_string(),
+    );
+    manager
+        .enable(COMPONENT, Some("hermes"), false)
+        .expect("enable Hermes plugin");
+    let config = hermes_home
+        .join("plugins")
+        .join(COMPONENT)
+        .join("config.toml");
+    (root, config, manager)
+}
+
+#[cfg(unix)]
+#[test]
+fn hermes_reenable_keeps_user_config_and_adds_new_capabilities() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = OpenClawEnvGuard::acquire();
+    let world = stage();
+    let (root, config, manager) = enable_hermes_plugin_with_config(&guard, &world);
+    assert_eq!(
+        std::fs::read_to_string(&config).expect("installed config"),
+        HERMES_CONFIG_V1
+    );
+
+    // A comment naming the new capability does not count as its table.
+    let edited = "# pii-scan: see [capabilities.pii-scan]\n\
+                  [capabilities.code-scan]\nenable_block = true\n";
+    std::fs::write(&config, edited).expect("edit config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict config");
+    std::fs::write(root.join("config.toml"), HERMES_CONFIG_V2).expect("upgrade shipped config");
+    record_owned_adapter_files(&world.layout, &root);
+
+    let expected = format!("{edited}\n[capabilities.pii-scan]\nenabled = true\n");
+    for _ in 0..2 {
+        manager
+            .enable(COMPONENT, Some("hermes"), false)
+            .expect("re-enable Hermes plugin");
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("kept config"),
+            expected
+        );
+    }
+    let mode = std::fs::metadata(&config)
+        .expect("config metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(config.with_file_name("config.toml.dist")).expect("dist"),
+        HERMES_CONFIG_V2
+    );
+    let status = manager.status(Some(COMPONENT)).expect("Hermes status");
+    let materialized = status.entries[0]
+        .report
+        .conditions
+        .iter()
+        .find(|condition| {
+            condition.kind
+                == anolisa_core::adapter::driver::AdapterConditionKind::MaterializedBundleMatches
+        })
+        .expect("materialized condition");
+    assert_eq!(
+        materialized.status,
+        anolisa_core::adapter::driver::ConditionStatus::True
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hermes_reenable_leaves_a_symlinked_config_untouched() {
+    let guard = OpenClawEnvGuard::acquire();
+    let world = stage();
+    let (_root, config, manager) = enable_hermes_plugin_with_config(&guard, &world);
+    let dotfile = world._root.path().join("my-hermes-config.toml");
+    let edited = "[capabilities.code-scan]\nenable_block = true\n";
+    std::fs::write(&dotfile, edited).expect("user config");
+    std::fs::remove_file(&config).expect("remove installed config");
+    std::os::unix::fs::symlink(&dotfile, &config).expect("link config");
+
+    manager
+        .enable(COMPONENT, Some("hermes"), false)
+        .expect("re-enable Hermes plugin");
+
+    assert_eq!(std::fs::read_link(&config).expect("still a link"), dotfile);
+    assert_eq!(
+        std::fs::read_to_string(&dotfile).expect("user config"),
+        edited
+    );
+}
+
 #[test]
 fn hermes_reenable_prunes_removed_managed_skill_files() {
     let guard = OpenClawEnvGuard::acquire();

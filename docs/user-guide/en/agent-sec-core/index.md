@@ -834,6 +834,12 @@ timeout = 5
 policy = "observe"      # observe (default) | block
 ```
 
+Running `deploy.sh` or `anolisa adapter enable sec-core hermes` again keeps
+your `config.toml`, appends sections for capabilities it does not define, and
+writes the shipped defaults to `config.toml.dist`. Changed defaults in existing
+sections are not applied. `adapter enable` leaves a symlinked `config.toml`
+untouched, so add new sections to it yourself.
+
 `timeout` is a required key for every Hermes capability. `prompt-scan-user-input`
 is audit-only and does not register `transform_llm_output`; it has no `enable_block`
 or `policy` field. Hermes maps legacy `warn` / `ask` policies for PII Checker and
