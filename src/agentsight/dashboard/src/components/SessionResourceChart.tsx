@@ -173,6 +173,7 @@ export const SessionResourceChart: React.FC<SessionResourceChartProps> = ({
             <ReferenceArea
               key={`${phase.kind}-${phase.start_timestamp_ns}-${index}`}
               yAxisId="cpu"
+              ifOverflow="hidden"
               x1={phase.start_timestamp_ns / 1_000_000}
               x2={phase.end_timestamp_ns / 1_000_000}
               fill={getPhaseColor(phase.kind)}
