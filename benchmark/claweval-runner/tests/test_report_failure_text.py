@@ -107,9 +107,38 @@ class ReportFailureTextTests(unittest.TestCase):
             with self.subTest(script=module.__name__):
                 self.assertEqual(module.extract_failure_info(report), REASON)
 
+    def test_structured_json_keeps_unclassified_diagnostics(self) -> None:
+        for status, reasons, expected in (
+            ("fail", [{"reasoning": REASON}], REASON),
+            ("error", [{"message": "Missing grade"}], "Missing grade"),
+            (
+                "fail",
+                [{"reasoning": "x" * 100}, {"message": "y"}, {"message": "z"}],
+                "x" * 80 + "; y",
+            ),
+        ):
+            with self.subTest(status=status, reason=expected):
+                reports = {TRACE: {"status": status, "failure_reason": reasons}}
+                result = self.analyze.build_structured_data(DATA, reports, "example")
+                trial = result["tasks"][0]["trials"][0]
+                self.assertEqual(trial["failure_reason"], expected)
+                self.assertEqual(self.summarize.build_table(DATA, reports)[1][-1], expected)
+                self.assertFalse(trial["passed"])
+                self.assertNotIn("failure_category", trial)
+                self.assertEqual(result["failure_distribution"], {})
+
+    def test_structured_json_omits_unusable_fallback(self) -> None:
+        for reasons in (None, "invalid", [{"task_score": 0.2}]):
+            with self.subTest(reasons=reasons):
+                reports = {TRACE: {"status": "fail", "failure_reason": reasons}}
+                result = self.analyze.build_structured_data(DATA, reports, "example")
+                self.assertNotIn("failure_reason", result["tasks"][0]["trials"][0])
+
     def test_structured_json_preserves_classified_reason(self) -> None:
         result = self.analyze.build_structured_data(
-            DATA, {TRACE: failure_report()}, "example"
+            DATA,
+            {TRACE: {**failure_report(), "failure_reason": [{"message": "fallback"}]}},
+            "example",
         )
         result = json.loads(json.dumps(result))
         self.assertEqual(result["tasks"][0]["trials"][0]["failure_reason"], REASON)

@@ -1153,6 +1153,11 @@ failure reasons, and execution timing. It omits `failure_classification` and
 requires neither judge credentials nor the OpenAI SDK. Classification remains
 enabled by default.
 
+When `analyze.py` reads archived reports without a classification, the trial's
+`failure_reason` in `report.json` keeps the same explanation as the CSV (up
+to two messages of 80 characters each). These messages do not add a failure
+category. If no explanation is available, the field stays absent.
+
 When `--config` is passed to `generate_trial_reports.py` or `analyze.py`,
 leading `~` is expanded when a home directory is available (and rejected if
 home is unavailable or blank) while preserving the original path (without

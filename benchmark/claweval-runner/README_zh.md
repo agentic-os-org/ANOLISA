@@ -949,6 +949,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
+当 `analyze.py` 读取没有分类的归档报告时，`report.json` 中试验的 `failure_reason`
+会保留与 CSV 相同的说明，最多两条，每条最多 80 个字符。这些说明不计入失败类别
+统计。没有可用说明时，仍省略该字段。
+
 向 `generate_trial_reports.py` 或 `analyze.py` 显式传入 `--config` 时，会在主目录可用时展开开头的
 `~` 并保留原始路径（不裁剪首尾空格）；若主目录不可用或为空白则直接拒绝，空白值、目录或包含 NUL 字节的路径也会直接报错，不再静默回退到仓库默认目录。
 `defaults.trace_dir`、`defaults.tasks_dir` 以及显式 `--trace-dir`/`--tasks-dir`/`--output-dir`

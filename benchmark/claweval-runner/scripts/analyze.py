@@ -58,6 +58,7 @@ from report_formatting import (
     count_passed_trials,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
+    fallback_failure_reason,
     fmt as fmt,
     index_trial_report,
     render_csv as render_csv,
@@ -586,6 +587,8 @@ def build_structured_data(
                 fc = report.get("failure_classification", {})
                 cat = fc.get("category", "")
                 reason = fc.get("key_reason_zh", "")
+                if not cat and not reason:
+                    reason = fallback_failure_reason(report)
                 if cat:
                     trial_entry["failure_category"] = cat
                     failure_dist[cat] = failure_dist.get(cat, 0) + 1
