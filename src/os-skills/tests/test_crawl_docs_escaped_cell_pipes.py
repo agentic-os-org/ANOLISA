@@ -116,6 +116,16 @@ class EscapedCellPipesUnitTests(unittest.TestCase):
     def test_even_backslashes_before_a_pipe_are_escaped(self) -> None:
         self.assertEqual(self.module._escape_cell_pipes("a\\\\|b"), "a\\\\\\|b")
 
+    def test_code_pipes_need_a_table_escape_after_literal_backslashes(self) -> None:
+        for count in range(4):
+            with self.subTest(count=count):
+                slashes = "\\" * count
+                code = f"`` a`b{slashes}|c ``"
+                self.assertEqual(
+                    self.module._escape_cell_pipes(r"keep\| " + code + " |"),
+                    r"keep\| " + code.replace("|", r"\|") + r" \|",
+                )
+
     def test_text_without_pipes_is_unchanged(self) -> None:
         for text in ("", "no pipes", "/mode approval"):
             with self.subTest(text=text):
@@ -165,6 +175,15 @@ class RealConverterTests(unittest.TestCase):
         if not hasattr(crawler.markdownify, "MarkdownConverter"):
             raise unittest.SkipTest("markdownify has no MarkdownConverter")
         cls.module = crawler
+
+    def test_grep_patterns_stay_distinct_in_header_and_body(self) -> None:
+        markdown = self.module._convert_guide(
+            r"<table><tr><th><code>grep 'foo\|bar'</code></th><th>Match</th></tr>"
+            r"<tr><td><code>grep 'foo|bar'</code></td><td>literal</td></tr></table>"
+        )
+        self.assertIn(r"| `grep 'foo\\|bar'` | Match |", markdown)
+        self.assertIn(r"| `grep 'foo\|bar'` | literal |", markdown)
+        self.assertEqual(list(_bodies(markdown)), [2], markdown)
 
     def test_cell_pipes_are_escaped_with_the_real_converter(self) -> None:
         markdown = self.module._convert_guide(HEADER_ROW)
