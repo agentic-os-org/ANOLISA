@@ -363,6 +363,22 @@ impl SqliteStore {
             )));
         }
         let evicted = self.enforce_capacity(&tx, now as i64)?;
+        // Writers can use different TTLs. The newest write may expire first
+        // and be evicted by this transaction, even on a refresh.
+        if evicted > 0 {
+            let retained: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stash WHERE hash = ? AND generation = ?)",
+                rusqlite::params![key, generation],
+                |row| row.get(0),
+            )?;
+            if !retained {
+                warn_soft(&format!(
+                    "[tokenless-ccr] WARNING: stash write evicted: key={key} generation={generation} capacity={}",
+                    self.capacity
+                ));
+                return Err(StashError::Backend("stash write evicted".into()));
+            }
+        }
         tx.commit()?;
         self.maybe_checkpoint_best_effort(&conn, expired + evicted);
         Ok(StashWrite {
