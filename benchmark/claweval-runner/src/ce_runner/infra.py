@@ -36,6 +36,7 @@ from .parallel import (reset_services_with_offset,
 from .skill_generator import (
     _expand_openclaw_path,
     _has_available_home,
+    _has_control_chars,
     _validate_config_target,
     cleanup_task_skill,
 )
@@ -76,8 +77,11 @@ def _resolve_config_path(
             raise ValueError("OPENCLAW_CONFIG must not be empty")
         return str(_expand_openclaw_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG"))
     raw_env = os.environ.get("OPENCLAW_CONFIG")
-    if raw_env is not None and raw_env.strip():
-        return str(_expand_openclaw_path(raw_env, label="OPENCLAW_CONFIG"))
+    if raw_env is not None:
+        if _has_control_chars(raw_env):
+            raise ValueError("OPENCLAW_CONFIG must not contain control characters")
+        if raw_env.strip():
+            return str(_expand_openclaw_path(raw_env, label="OPENCLAW_CONFIG"))
     if not _has_available_home():
         raise ValueError(
             "Cannot resolve default openclaw config path: home directory is unavailable or blank"
@@ -197,9 +201,16 @@ def check_gateway(config_path: str) -> int:
 def stop_gateway():
     """Stop gateway before cleanup to eliminate file-watcher races."""
     env = _gateway_env()
-    result = subprocess.run(
-        ["openclaw", "gateway", "stop"],
-        capture_output=True, timeout=30, env=env)
+    try:
+        result = subprocess.run(
+            ["openclaw", "gateway", "stop"],
+            capture_output=True, timeout=30, env=env)
+    except subprocess.TimeoutExpired as exc:
+        log(f"[WARN] gateway stop timed out after {exc.timeout}s: {exc}")
+        return
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"[WARN] gateway stop failed: {exc}")
+        return
     if result.returncode != 0:
         stderr = result.stderr.decode(errors="replace").strip()
         log(f"[WARN] gateway stop exited with code {result.returncode}: {stderr}")
@@ -288,6 +299,22 @@ _NON_MOCK_SERVICE_EXECUTABLES = frozenset({
 _NON_MOCK_SERVICE_PY_MODULES = frozenset({
     "pytest", "unittest", "ruff", "flake8", "mypy",
 })
+_OPENCLAW_BIN_NAMES = frozenset({
+    "openclaw", "openclaw.mjs", "openclaw.js", "openclaw.cjs",
+    "openclaw.cmd", "openclaw.exe", "openclaw.bat",
+})
+_NODE_BIN_NAMES = frozenset({"node", "node.exe", "nodejs", "nodejs.exe"})
+_ENV_VALUE_FLAGS = frozenset({
+    "-u", "--unset", "-C", "--chdir", "-S", "--split-string",
+})
+_NODE_VALUE_FLAGS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "--input-type", "-C", "--conditions", "--env-file", "--env-file-if-exists",
+    "--redirect-warnings", "--title", "--diagnostic-dir",
+})
+_OPENCLAW_VALUE_FLAGS = frozenset({
+    "-c", "--config", "--profile", "--log-level", "--cwd", "--state-dir",
+})
 
 
 @dataclass(frozen=True)
@@ -342,9 +369,123 @@ def _normalize_task_yaml(path: str) -> str:
     return os.path.normpath(os.path.abspath(path))
 
 
+def _exe_basename(token: str) -> str:
+    """Return the lowercased basename of *token* across POSIX and Windows paths."""
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _unwrap_env_tokens(tokens: list[str]) -> list[str]:
+    """Strip leading ``env [opts] [VAR=VAL ...]`` wrappers from command tokens."""
+    idx = 0
+    while idx < len(tokens) and _exe_basename(tokens[idx]) in ("env", "env.exe"):
+        idx += 1
+        opts_done = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not opts_done and tok == "--":
+                opts_done = True
+                idx += 1
+            elif not opts_done and tok in _ENV_VALUE_FLAGS:
+                idx += 2
+            elif not opts_done and tok.startswith("-"):
+                idx += 1
+            elif "=" in tok and not tok.startswith("="):
+                idx += 1
+            else:
+                break
+    return tokens[idx:]
+
+
+def _is_non_target_tool(tokens: list[str]) -> bool:
+    """Return True when *tokens* invoke an editor, search tool, or test runner."""
+    unwrapped = _unwrap_env_tokens(tokens)
+    if not unwrapped:
+        return True
+    exe = _exe_basename(unwrapped[0]).removesuffix(".exe")
+    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
+        return True
+    for idx, tok in enumerate(unwrapped[:-1]):
+        if tok == "-m":
+            mod_root = unwrapped[idx + 1].split(".")[0].lower()
+            if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
+                return True
+    return False
+
+
+def _find_openclaw_agent_invocation(tokens: list[str]) -> tuple[int, int] | None:
+    """Return ``(openclaw_idx, subcmd_idx)`` for an ``openclaw agent`` command."""
+    if not tokens:
+        return None
+    exe = _exe_basename(tokens[0])
+    openclaw_idx: int | None = None
+    if exe in _OPENCLAW_BIN_NAMES:
+        openclaw_idx = 0
+    elif exe in _NODE_BIN_NAMES:
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--":
+                if i + 1 < len(tokens) and _exe_basename(tokens[i + 1]) in _OPENCLAW_BIN_NAMES:
+                    openclaw_idx = i + 1
+                break
+            if tok in ("-e", "--eval", "-p", "--print") or tok.startswith(("--eval=", "--print=")):
+                start = i + 2 if tok in ("-e", "--eval", "-p", "--print") else i + 1
+                try:
+                    dash_idx = tokens.index("--", start)
+                except ValueError:
+                    return None
+                if dash_idx + 1 < len(tokens) and _exe_basename(tokens[dash_idx + 1]) in _OPENCLAW_BIN_NAMES:
+                    openclaw_idx = dash_idx + 1
+                break
+            if tok in _NODE_VALUE_FLAGS:
+                i += 2
+            elif tok.startswith("-"):
+                i += 1
+            else:
+                if _exe_basename(tok) in _OPENCLAW_BIN_NAMES:
+                    openclaw_idx = i
+                break
+    else:
+        return None
+
+    if openclaw_idx is None:
+        return None
+    j = openclaw_idx + 1
+    while j < len(tokens):
+        tok = tokens[j]
+        if tok == "--":
+            return None
+        if tok in _OPENCLAW_VALUE_FLAGS:
+            j += 2
+        elif tok.startswith("-"):
+            j += 1
+        else:
+            return (openclaw_idx, j) if tok == "agent" else None
+    return None
+
+
+def _is_openclaw_agent_args(args: str, markers: list[str]) -> bool:
+    """Return True when *args* invokes ``openclaw agent`` with a non-blank marker."""
+    effective_markers = [m for m in markers if isinstance(m, str) and m.strip()]
+    if not effective_markers:
+        return False
+    tokens = _unwrap_env_tokens(_tokenize_args(args))
+    match = _find_openclaw_agent_invocation(tokens)
+    if match is None:
+        return False
+    openclaw_idx, subcmd_idx = match
+    arg_text = " ".join(
+        tok for idx, tok in enumerate(tokens[openclaw_idx + 1:], start=openclaw_idx + 1)
+        if idx != subcmd_idx
+    )
+    return any(m in arg_text for m in effective_markers)
+
+
 def _is_mcp_bridge_args(args: str) -> bool:
     """Return True when *args* invokes a ce_runner MCP stdio bridge."""
     tokens = _tokenize_args(args)
+    if _is_non_target_tool(tokens):
+        return False
     return any(tok in _MCP_BRIDGE_MODULES for tok in tokens)
 
 
@@ -371,18 +512,8 @@ def _args_match_task_yaml(args: str, target_path: str) -> bool:
 def _is_mock_service_args(args: str) -> bool:
     """Return True when *args* belongs to a spawned HTTP mock service."""
     tokens = _tokenize_args(args)
-    if not tokens:
+    if _is_non_target_tool(tokens):
         return False
-
-    exe = os.path.basename(tokens[0]).lower().removesuffix(".exe")
-    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
-        return False
-
-    for idx, tok in enumerate(tokens[:-1]):
-        if tok == "-m":
-            mod_root = tokens[idx + 1].split(".")[0].lower()
-            if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
-                return False
 
     if any("mcp_mock_services" in tok for tok in tokens):
         return False
@@ -640,9 +771,12 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
                                 orphans_only: bool = False):
     """Reap stray openclaw agent processes tagged with a claw-eval marker.
 
-    Scans ``ps -ww -eo pid,ppid,pgid,args`` and terminates any process whose
-    argv contains both ``"openclaw"`` and one of *markers* (default
-    ``["claweval-"]``).  Also covers openclaw MCP stdio bridge processes
+    Scans ``ps -ww -eo pid,ppid,pgid,args`` and terminates processes whose
+    parsed argv invokes ``openclaw agent`` (directly, via ``env``, or through
+    ``node`` / ``--eval ... --``) with at least one non-blank marker from
+    *markers* (default ``["claweval-"]``), sparing ``openclaw gateway``,
+    blank markers, and unrelated host tools, editors, or test runners.  Also
+    covers openclaw MCP stdio bridge processes
     (``python -m ce_runner.mcp_mock_services`` /
     ``ce_runner.mcp_sandbox_tools``) which have no ``openclaw``/``claweval-``
     tokens in their argv.  Termination uses process-group SIGTERM only when the
@@ -658,6 +792,7 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
     """
     if markers is None:
         markers = ["claweval-"]
+    effective_markers = [m for m in markers if isinstance(m, str) and m.strip()]
 
     entries = _snapshot_processes("reap-orphan")
     if entries is None:
@@ -666,8 +801,8 @@ def reap_orphan_agent_processes(markers: list[str] | None = None,
     root_pids: list[int] = []
     for entry in entries:
         is_openclaw_match = (
-            "openclaw" in entry.args
-            and any(m in entry.args for m in markers)
+            bool(effective_markers)
+            and _is_openclaw_agent_args(entry.args, effective_markers)
         )
         is_bridge_match = _is_mcp_bridge_args(entry.args)
         if not (is_openclaw_match or is_bridge_match):
