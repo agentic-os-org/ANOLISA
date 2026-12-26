@@ -1899,6 +1899,59 @@ test('causal attribution: an unrecognized error hides raw API details behind a d
 const sameDeps = (a, b) =>
   a.length === b.length && a.every((dep, i) => Object.is(dep, b[i]));
 
+test('agent sessions: keep the selected agent and displayed rows in sync on reload', async () => {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs(['fetchSessions', 'fetchTrajectories']);
+  const t = (key) => key;
+  const page = loadPageModule('src/pages/AgentSessionsPage.tsx', {
+    'react-router-dom': { useNavigate: () => () => {} },
+    '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US' },
+    '../utils/apiClient': stubs,
+    '../utils/semanticSearchFilter': loadPageModule('src/utils/semanticSearchFilter.ts', {}),
+    '../utils/sessionModel': loadPageModule('src/utils/sessionModel.ts', {}),
+    '../components/CopyButton': componentStub('CopyButton'),
+  }, driver).AgentSessionsPage;
+  const select = () => findElement(driver.render(page).element, (n) => n.type === 'select');
+  const hasRow = (id) => Boolean(findElement(driver.render(page).element,
+    (n) => n.type === 'tr' && n.props?.key === id));
+  function load() {
+    const pending = driver.render(page).callbacks[0]();
+    const sessions = calls.fetchSessions.at(-1);
+    const logs = calls.fetchTrajectories.at(-1);
+    return (agents, failedLogs = false) => {
+      sessions.resolve(agents.map((agent_name) => ({
+        session_id: agent_name, agent_name, last_seen_ns: Date.now() * 1e6,
+        conversation_count: 1, total_input_tokens: 2, total_output_tokens: 3,
+      })));
+      if (failedLogs) logs.reject(new Error('collector unavailable'));
+      else logs.resolve([]);
+      return pending;
+    };
+  }
+
+  await load()(['Qoder', 'Codex']);
+  const late = load();
+  select().props.onChange({ target: { value: 'Qoder' } });
+  findElement(driver.render(page).element,
+    (n) => n.type === 'button' && n.children.includes('as.timePreset.last24h')).props.onClick();
+  await load()(['Codex']);
+  assert.equal(select().props.value, 'all');
+  assert.ok(hasRow('Codex'));
+
+  select().props.onChange({ target: { value: 'Codex' } });
+  await load()(['codex', 'Qoder']);
+  await late(['Qoder']);
+  assert.equal(select().props.value, 'codex');
+  assert.ok(hasRow('codex'));
+  assert.ok(!hasRow('Qoder'));
+
+  await load()(['Qoder'], true);
+  assert.equal(select().props.value, 'codex');
+  assert.ok(findElement(select(), (n) => n.type === 'option' && n.props.value === 'codex'));
+  await load()([]);
+  assert.equal(select().props.value, 'all');
+});
+
 for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true], [true, true]]) {
   test(`agent sessions: independent sources survive ebpf failure=${ebpfFails}, log failure=${logsFail}`, async () => {
     const driver = createHooksDriver();

@@ -18,14 +18,16 @@ const test = require('node:test');
 const readSource = (relativePath) => readFileSync(join(process.cwd(), relativePath), 'utf8');
 
 function assertGuardOrdering(source, refName, markers, description) {
-  const [before, check, after] = markers.map((marker) => source.indexOf(marker));
-  assert.ok(before >= 0, `${description}: marker before the guard not found (${markers[0]})`);
-  assert.ok(check >= 0, `${description}: guard check not found for ${refName}`);
-  assert.ok(after >= 0, `${description}: marker after the guard not found (${markers[2]})`);
-  assert.ok(
-    before < check && check < after,
-    `${description}: the ${refName} check must sit after the await and before the state write`,
-  );
+  let previous = -1;
+  for (const [index, marker] of markers.entries()) {
+    const position = source.indexOf(marker);
+    assert.ok(position >= 0, `${description}: missing ${refName} marker (${marker})`);
+    assert.ok(
+      position > previous,
+      `${description}: ${marker} must follow ${markers[index - 1]} in the ${refName} guard sequence`,
+    );
+    previous = position;
+  }
 }
 
 test('skill-metrics: the filter-driven loader drops stale responses', () => {
@@ -67,7 +69,9 @@ test('agent-sessions: the range loader and its 10 s poll drop stale responses', 
     [
       'const [ebpf, logs] = await Promise.allSettled',
       'if (requestId !== loadRequestIdRef.current) return;',
-      'setMerged(mergeSessions(',
+      'const next = mergeSessions(',
+      'setMerged(next);',
+      'setAgentFilter((selected) => {',
     ],
     'AgentSessionsPage.loadData',
   );
