@@ -97,6 +97,7 @@ import tempfile
 import threading
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Any, NamedTuple
 
 from harbor.agents.base import BaseAgent
@@ -578,7 +579,11 @@ def _routing_reply(reply: dict[str, Any] | None) -> dict[str, Any]:
 
 def _token_count(value: object) -> int | None:
     """Accept whole JSON numbers, excluding booleans and negative counts."""
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, Decimal):
+        # Keep the previous magnitude bound for exponent notation before
+        # converting to int. A tiny nonzero fraction must not round to zero.
+        if not value.is_finite() or value.adjusted() > 308 or value != value.to_integral_value():
+            return None
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
@@ -631,8 +636,10 @@ def _session_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     """Validate a whole round before either running total can change."""
     try:
-        event = json.loads(line.decode("utf-8-sig"), object_pairs_hook=_session_object)
-    except (ValueError, RecursionError):
+        event = json.loads(
+            line.decode("utf-8-sig"), object_pairs_hook=_session_object, parse_float=Decimal
+        )
+    except (ValueError, RecursionError, InvalidOperation):
         # A damaged JSONL record must not discard neighboring measurements.
         return None
     if not isinstance(event, dict) or event.get("type") != "message":
