@@ -304,9 +304,73 @@ class TestHandlers:
         mock_cwd_guard.assert_not_called()
         mock_cmd.assert_not_called()
 
+    @pytest.mark.parametrize("value", [5, True, ["note"], {"text": "note"}, None])
+    @patch("hermes.tools._resolve_workspace", return_value=("/default", None))
+    @patch("hermes.tools._resolve_and_check_workspace_cwd", return_value=("/default", None))
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
+    def test_checkpoint_rejects_non_string_message(
+        self, mock_cmd, mock_cwd_guard, mock_resolve, value
+    ):
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1", "message": value}))
+
+        assert result == {"success": False, "error": "'message' must be a string"}
+        mock_cmd.assert_not_called()
+        mock_cwd_guard.assert_not_called()
+        mock_resolve.assert_not_called()
+
     def test_rollback_missing_target(self):
         result = json.loads(handle_ws_ckpt_rollback({}))
         assert result["success"] is False
+
+    @pytest.mark.parametrize("value", [123, True, ["snap1"], {"id": "snap1"}, None])
+    @patch("hermes.tools.get_manager")
+    @patch("hermes.tools._resolve_workspace", return_value=("/default", None))
+    @patch("hermes.tools._resolve_and_check_workspace_cwd", return_value=("/default", None))
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "rolled back"))
+    def test_rollback_rejects_non_string_target(
+        self, mock_cmd, mock_cwd_guard, mock_resolve, mock_manager, value
+    ):
+        result = json.loads(handle_ws_ckpt_rollback({"target": value}))
+
+        assert result == {"success": False, "error": "'target' must be a string"}
+        mock_cmd.assert_not_called()
+        mock_cwd_guard.assert_not_called()
+        mock_resolve.assert_not_called()
+        mock_manager.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("args", "field"),
+        [
+            ({"from": 1}, "from"),
+            ({"from": False}, "from"),
+            ({"from": ["snap1"]}, "from"),
+            ({"from": {"id": "snap1"}}, "from"),
+            ({"from": None}, "from"),
+            ({"from": "snap1", "to": 2}, "to"),
+            ({"from": "snap1", "to": True}, "to"),
+            ({"from": "snap1", "to": ["snap2"]}, "to"),
+            ({"from": "snap1", "to": {"id": "snap2"}}, "to"),
+            ({"from": "snap1", "to": None}, "to"),
+        ],
+    )
+    @patch("hermes.tools._require_workspace", return_value=("/default", None))
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "diff"))
+    def test_diff_rejects_non_string_ids(self, mock_cmd, mock_workspace, args, field):
+        result = json.loads(handle_ws_ckpt_diff(args))
+
+        assert result == {"success": False, "error": f"'{field}' must be a string"}
+        mock_workspace.assert_not_called()
+        mock_cmd.assert_not_called()
+
+    @pytest.mark.parametrize("value", [1, True, ["snap1"], {"id": "snap1"}, None])
+    @patch("hermes.tools._resolve_workspace", return_value=("/default", None))
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "deleted"))
+    def test_delete_rejects_non_string_snapshot(self, mock_cmd, mock_resolve, value):
+        result = json.loads(handle_ws_ckpt_delete({"snapshot": value}))
+
+        assert result == {"success": False, "error": "'snapshot' must be a string"}
+        mock_resolve.assert_not_called()
+        mock_cmd.assert_not_called()
 
     def test_rollback_both_target_and_num_ancestors(self):
         result = json.loads(handle_ws_ckpt_rollback({"target": "snap1", "num_ancestors": 2}))
@@ -592,6 +656,22 @@ class TestHandleWsCkptConfig:
         assert result == {"success": False, "error": "'action' must be a string"}
         mock_workspace.assert_not_called()
         mock_cmd.assert_not_called()
+
+    @pytest.mark.parametrize("value", [7, True, ["workspace"], {"key": "x"}, None])
+    @patch("hermes.tools._persist_plugin_yaml")
+    @patch("hermes.tools._require_workspace")
+    @patch("hermes.tools._run_ws_ckpt_cmd")
+    def test_config_rejects_non_string_key(
+        self, mock_cmd, mock_workspace, mock_persist, value
+    ):
+        result = json.loads(
+            handle_ws_ckpt_config({"action": "update", "key": value, "value": "/new"})
+        )
+
+        assert result == {"success": False, "error": "'key' must be a string"}
+        mock_cmd.assert_not_called()
+        mock_workspace.assert_not_called()
+        mock_persist.assert_not_called()
 
     # --- view ---
     @pytest.mark.parametrize("args", [{}, {"action": ""}, {"action": "  VIEW  "}])

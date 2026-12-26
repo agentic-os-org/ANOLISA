@@ -545,7 +545,10 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
     if action not in ("update", "set"):
         return _err(f'Unknown action: {action}. Use "view" or "update".')
 
-    key = (args.get("key") or "").strip()
+    key = args.get("key", "")
+    if not isinstance(key, str):
+        return _err("'key' must be a string")
+    key = key.strip()
     value = args.get("value")
     if not key:
         return _err(
@@ -798,14 +801,17 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     if not snapshot_id:
         return _err("'id' is required")
 
+    message = args.get("message", "")
+    if not isinstance(message, str):
+        return _err("'message' must be a string")
+    message = message.strip() or "manual checkpoint"
+
     workspace, ws_err = _resolve_workspace(args)
     if ws_err:
         return ws_err
     _, rejection = _resolve_and_check_workspace_cwd(workspace)
     if rejection:
         return rejection
-
-    message = (args.get("message") or "").strip() or "manual checkpoint"
 
     cmd = [
         "ws-ckpt",
@@ -822,7 +828,10 @@ def handle_ws_ckpt_rollback(
     args: Dict[str, Any], session_id: str = "", **_kwargs: Any
 ) -> str:
     """Handle ws-ckpt-rollback tool call."""
-    target = (args.get("target") or "").strip()
+    target = args.get("target", "")
+    if not isinstance(target, str):
+        return _err("'target' must be a string")
+    target = target.strip()
     num_ancestors = args.get("num_ancestors")
     preview_arg = args.get("preview", False)
     if isinstance(preview_arg, str):
@@ -947,8 +956,14 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
 
 def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-diff tool call."""
-    from_id = (args.get("from") or "").strip()
-    to_id = (args.get("to") or "").strip()
+    from_id = args.get("from", "")
+    if not isinstance(from_id, str):
+        return _err("'from' must be a string")
+    from_id = from_id.strip()
+    to_id = args.get("to", "")
+    if not isinstance(to_id, str):
+        return _err("'to' must be a string")
+    to_id = to_id.strip()
     if not from_id:
         return _err("'from' is required")
 
@@ -969,7 +984,10 @@ def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
 
 def handle_ws_ckpt_delete(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-delete tool call."""
-    snapshot = (args.get("snapshot") or "").strip()
+    snapshot = args.get("snapshot", "")
+    if not isinstance(snapshot, str):
+        return _err("'snapshot' must be a string")
+    snapshot = snapshot.strip()
     if not snapshot:
         return _err("'snapshot' is required")
 
