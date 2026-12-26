@@ -1079,3 +1079,74 @@ fn ansi_c_quoted_escapes_decode_to_the_plain_spelling() {
         guarded.findings
     );
 }
+
+/// `from shutil import rmtree` / `from os import dup2` (and a module alias
+/// such as `import shutil as sh`) strip the qualifying module from the call
+/// site; the rule must still fire on the bare primitive name while preserving
+/// the full evidence span for qualified calls.
+#[test]
+fn aliased_python_primitives_are_reported() {
+    for (code, rule, expected_evidence) in [
+        (
+            "shutil.rmtree('/tmp/x')",
+            "py-recursive-delete",
+            "shutil.rmtree(",
+        ),
+        (
+            "from shutil import rmtree\nrmtree('/tmp/x')",
+            "py-recursive-delete",
+            "rmtree(",
+        ),
+        (
+            "import shutil as sh\nsh.rmtree('/tmp/x')",
+            "py-recursive-delete",
+            "rmtree(",
+        ),
+        (
+            "os.removedirs('/tmp/a/b')",
+            "py-recursive-delete",
+            "os.removedirs(",
+        ),
+        (
+            "from os import removedirs\nremovedirs('/tmp/a/b')",
+            "py-recursive-delete",
+            "removedirs(",
+        ),
+        ("os.dup2(s.fileno(), 0)", "py-reverse-shell", "os.dup2("),
+        (
+            "from os import dup2\ndup2(s.fileno(), 0)",
+            "py-reverse-shell",
+            "dup2(",
+        ),
+        (
+            "import os as o\no.dup2(s.fileno(), 0)",
+            "py-reverse-shell",
+            "dup2(",
+        ),
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        let finding = result
+            .findings
+            .iter()
+            .find(|f| f.rule_id == rule)
+            .unwrap_or_else(|| {
+                panic!("{code:?} must be reported by {rule}: {:?}", result.findings)
+            });
+        assert_eq!(finding.evidence, [expected_evidence], "{code:?}");
+    }
+
+    for code in [
+        "custom_rmtree('/tmp/x')",
+        "my_removedirs('/tmp/a/b')",
+        "my_dup2(1, 2)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result.findings.is_empty(),
+            "{code:?} must stay quiet: {:?}",
+            result.findings
+        );
+    }
+}

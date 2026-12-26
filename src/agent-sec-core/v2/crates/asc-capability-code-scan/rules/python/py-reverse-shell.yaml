@@ -7,5 +7,5 @@ desc_zh: >-
   代码使用 pty.spawn() 或 os.dup2()，这些是建立反弹 Shell 连接的核心操作。
 regex: |-
   \bpty\.spawn\s*\(
-  |\bos\.dup2\s*\(
+  |\b(?:os\.)?dup2\s*\(
 severity: warn
