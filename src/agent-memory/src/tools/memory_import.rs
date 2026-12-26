@@ -201,6 +201,19 @@ pub fn memory_import(
         );
     }
 
+    // The exporter counts only memories. Reject inconsistent counts in
+    // previews too, even when every memory is missing from the payload.
+    if strategy == ImportStrategy::Overwrite
+        && !archive_is_malformed
+        && archive.total_memories != archive.memories.len()
+    {
+        return Err(MemoryError::InvalidArgument(format!(
+            "cannot overwrite: AMA count mismatch (total_memories={}, memories length={})",
+            archive.total_memories,
+            archive.memories.len()
+        )));
+    }
+
     let archive_is_empty = archive.memories.is_empty() && archive.tasks.is_empty();
     if strategy == ImportStrategy::Overwrite && archive_is_empty {
         tracing::warn!(
