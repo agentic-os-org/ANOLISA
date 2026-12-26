@@ -56,6 +56,7 @@ mod mount_file;
 mod package_validate;
 mod sls_ops;
 mod tools;
+mod view_diff;
 
 use mount_args::Mount;
 
@@ -260,6 +261,10 @@ enum Commands {
         /// Preview only — do not write skillfs-views.toml
         #[arg(long)]
         dry_run: bool,
+
+        /// Compare effective visibility with a candidate configuration without writing files
+        #[arg(long, value_name = "CANDIDATE", conflicts_with_all = ["primary_count", "dry_run"])]
+        diff: Option<PathBuf>,
     },
 
     /// Validate skill files
@@ -559,8 +564,9 @@ async fn run(
             source,
             primary_count,
             dry_run,
+            diff,
         } => {
-            let result = cmd_classify(source, primary_count, dry_run).await;
+            let result = cmd_classify(source, primary_count, dry_run, diff.as_deref()).await;
             finish_sls(guard, err_reason(&result));
             result
         }
@@ -2737,6 +2743,7 @@ async fn cmd_classify(
     source: PathBuf,
     primary_count: usize,
     dry_run: bool,
+    diff: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     info!(source = %source.display(), "classifying skills");
 
@@ -2754,9 +2761,8 @@ async fn cmd_classify(
     // A skill whose SKILL.md cannot be loaded (unreadable, oversized, ...) is
     // absent from the store, so it silently drops out of the generated
     // skillfs-views.toml — and the views config then hides it from every
-    // mount. Surface every load error instead, mirroring cmd_mount. Warnings,
-    // not failure: classify still produces a valid config for the skills that
-    // did load (exit 0), matching mount's precedent.
+    // mount. Like cmd_mount, ordinary classification can still use
+    // the skills that loaded. A diff could miss the only changed skill.
     if !load_errors.is_empty() {
         // Attacker-influenceable bytes: skill names come verbatim from
         // directory names, and the error text embeds those paths. Both the
@@ -2791,6 +2797,13 @@ async fn cmd_classify(
                 escape_ctl_stderr(&err.error)
             );
         }
+    }
+
+    if let Some(candidate) = diff {
+        if !load_errors.is_empty() {
+            return Err("Cannot compare views after skill load errors".into());
+        }
+        return view_diff::report(&source, candidate, &store);
     }
 
     let mut all_names: Vec<String> = store.list().iter().map(|s| s.to_string()).collect();

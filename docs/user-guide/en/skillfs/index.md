@@ -767,11 +767,20 @@ skillfs list /path/to/skills
 skillfs list /path/to/skills --enabled-only
 skillfs classify /path/to/skills --primary-count 6
 skillfs classify /path/to/skills --dry-run
+skillfs classify /path/to/skills --diff /path/to/candidate.toml
 ```
 
 `list` reports discovered skills and metadata. `classify` generates or previews
 `skillfs-views.toml`; the first N skills go to the default view and the rest go
 to a secondary view.
+
+Use `--diff` for a read-only configuration preview. SkillFS compares the
+existing `skillfs-views.toml` and the candidate over the same source scan.
+The preview shows how these files would change visibility in the default and
+named secondary views. If the scan reports a load error, `--diff` exits
+with status 1 and prints no preview. Correct the reported problem and
+run the command again. Ordinary `classify` and `--dry-run` still warn
+and continue with the skills that loaded.
 
 To choose which skills to keep in the default view, use the `skillfs-mount`
 skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. The script
