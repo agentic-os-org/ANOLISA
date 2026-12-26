@@ -1,0 +1,31 @@
+Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): 24 rows
+TestSerial00	0.00
+TestSerial01	0.00
+TestSerial02	0.00
+TestSerial03	0.00
+TestSerial04	0.00
+TestSerial05	0.00
+TestSerial06	0.00
+TestSerial07	0.00
+TestSerial08	0.00
+TestSerial09	0.00
+TestSerial10	0.00
+TestSerial11	0.00
+TestSerial12	0.00
+TestSerial13	0.00
+TestSerial14	0.00
+TestSerial15	0.00
+TestSerial16	0.00
+TestSerial17	0.00
+TestSerial18	0.00
+TestSerial19	0.00
+TestSerial20	0.00
+TestSerial21	0.00
+TestSerial22	0.00
+TestSerial23	0.00
+=== RUN   TestFixtureFailure
+    serial_test.go:155: intentional fixture failure: expected three records, got two
+--- FAIL: TestFixtureFailure (0.00s)
+FAIL
+FAIL	example.test/fixture	0.006s
+FAIL
