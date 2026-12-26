@@ -994,3 +994,136 @@ fn a_label_removed_during_the_unchanged_path_is_not_a_batch_failure() {
         "a real store error must still fail the batch"
     );
 }
+
+#[actix_web::test]
+async fn run_judgements_skips_stale_rows_without_consuming_limit() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let (trajectories, labels) = stores("judge-skip-budget");
+    insert(&trajectories, "eligible-old", &failing_atif());
+    insert(&trajectories, "eligible-new", &failing_atif());
+    run_triage(
+        Some(&trajectories),
+        &labels,
+        &TriageQuery::default(),
+        &TriageConfig::default(),
+    )
+    .unwrap();
+
+    // Ensure the stale rows sort strictly ahead of both eligible rows.
+    std::thread::sleep(Duration::from_millis(2));
+    insert(&trajectories, "stale-1", &failing_atif());
+    insert(&trajectories, "stale-2", &failing_atif());
+    run_triage(
+        Some(&trajectories),
+        &labels,
+        &TriageQuery::default(),
+        &TriageConfig::default(),
+    )
+    .unwrap();
+
+    // Mutate stale rows in trajectories.db without re-triaging so their stored
+    // source_content_hash no longer matches.
+    let updated_atif = failing_atif().replace("check the file", "check the updated file");
+    insert(&trajectories, "stale-1", &updated_atif);
+    insert(&trajectories, "stale-2", &updated_atif);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_finished = std::sync::Arc::clone(&finished);
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if server_finished.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "client did not send its request");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0; 4096];
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        while bytes.len() < header_end + length {
+            let mut buffer = [0; 4096];
+            let n = stream.read(&mut buffer).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+        }
+        let verdict =
+            serde_json::json!({"label":"bad","reason":"fixture failure","cited_steps":[2]});
+        let body = serde_json::json!({
+            "id":"fixture","object":"chat.completion","created":0,"model":"fixture",
+            "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":verdict.to_string()}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let client = LlmClient::with_config(url, "fixture-placeholder", "fixture");
+    let report = actix_web::rt::time::timeout(
+        Duration::from_secs(15),
+        run_judgements(
+            &trajectories,
+            &labels,
+            &client,
+            &JudgeQuery {
+                session_ids: None,
+                limit: Some(1),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    finished.store(true, std::sync::atomic::Ordering::Release);
+    server.join().unwrap();
+
+    assert_eq!(report.examined, 3);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.judged, 1);
+    assert_eq!(report.judged_bad, 1);
+    // Respect limit=1 on actual judge calls: only one of the two eligible rows is judged.
+    let judged_count = ["eligible-old", "eligible-new"]
+        .into_iter()
+        .filter(|id| labels.get_label(id).unwrap().unwrap().llm_label.is_some())
+        .count();
+    assert_eq!(judged_count, 1);
+}
