@@ -1,0 +1,8 @@
+.cache/
+assets/bin/
+assets/manifest.json
+dist/
+node_modules/
+out/
+*.tgz
+*.tgz.sha256
