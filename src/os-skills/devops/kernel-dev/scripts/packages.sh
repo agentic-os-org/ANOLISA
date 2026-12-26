@@ -109,6 +109,15 @@ install_packages() {
     fi
 }
 
+# Print the package manager command to reinstall one or more packages.
+reinstall_package_command() {
+    if [ "$PKG_MGR" = apt-get ]; then
+        printf 'apt-get install --reinstall -y %s\n' "$*"
+    else
+        printf '%s reinstall -y %s\n' "$PKG_MGR" "$*"
+    fi
+}
+
 # Parse an exact uppercase key from an os-release file using last-assignment
 # precedence, stripping optional outer single/double quotes and rejecting empty
 # or whitespace-only values.
