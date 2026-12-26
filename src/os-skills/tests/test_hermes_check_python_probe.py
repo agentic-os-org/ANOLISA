@@ -67,6 +67,33 @@ class HermesCheckPythonProbeTest(unittest.TestCase):
                 self.assertIn("uv python install 3.11", res.stdout); self.assertNotIn("SUCCESS: Python", res.stdout)
                 self.assertEqual((state.get("INSTALL_CALLS"), state.get("PYTHON_PATH")), ("1", None))
 
+    def test_uv_candidate_must_run_code_before_and_after_install(self) -> None:
+        # CPython can print its version without initializing the standard library.
+        version_only = (
+            'if [ "$1" = "--version" ]; then echo "Python 3.11.9"; exit 0; fi\n'
+            'echo "No module named encodings" >&2\nexit 1\n'
+        )
+        working = (
+            'if [ "$1" = "--version" ]; then echo "Python 3.11.12"; exit 0; fi\n'
+            '[ "$1" = "-c" ] || exit 91\n'
+        )
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                result, state, installed = self._run_uv(
+                    pre_out="{PRE}\\n",
+                    post_out="{POST}\\n",
+                    pre_body=version_only,
+                    post_body=working if recovered else version_only,
+                )
+                self.assertEqual(state["INSTALL_CALLS"], "1", result.stdout)
+                if recovered:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(state["PYTHON_PATH"], str(installed))
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertNotIn("PYTHON_PATH", state)
+                    self.assertIn("no usable interpreter", result.stdout)
+
     def test_healthy_preexisting_python_succeeds_without_invoking_uv_install(self) -> None:
         for label, find_out, ver_out, expected_ver in (("standard", "{PRE}\\n", 'echo "Python 3.11.9"\n', "Python 3.11.9"), ("padded_crlf_multiline", "  {PRE}  \\r\\nignored\\n", 'printf "  Python 3.11.11 \\r\\nextra\\n"\n', "Python 3.11.11")):
             with self.subTest(case=label):

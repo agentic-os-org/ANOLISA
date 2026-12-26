@@ -407,12 +407,14 @@ install_uv() {
 
 check_python() {
     local cand="" py_ver=""
+    # --version can succeed even when Python cannot initialize its stdlib.
+    local startup_probe='import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'
 
     if [ "$DISTRO" = "termux" ]; then
         log_info "Checking Termux Python..."
         if cand="$(command -v python 2>/dev/null)" && [ -n "$cand" ]; then
             if { [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; } \
-                && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+                && "$cand" -c "$startup_probe" >/dev/null 2>&1 \
                 && py_ver="$("$cand" --version 2>/dev/null)"; then
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
@@ -434,7 +436,7 @@ check_python() {
         hash -r 2>/dev/null || true
         if cand="$(command -v python 2>/dev/null)" && [ -n "$cand" ] \
             && { [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; } \
-            && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+            && "$cand" -c "$startup_probe" >/dev/null 2>&1 \
             && py_ver="$("$cand" --version 2>/dev/null)"; then
             py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
             py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
@@ -457,7 +459,8 @@ check_python() {
         cand="${cand%%$'\n'*}"; cand="${cand//$'\r'/}"
         cand="${cand#"${cand%%[![:space:]]*}"}"; cand="${cand%"${cand##*[![:space:]]}"}"
         if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
-            if py_ver="$("$cand" --version 2>/dev/null)"; then
+            if "$cand" -c "$startup_probe" >/dev/null 2>&1 \
+                && py_ver="$("$cand" --version 2>/dev/null)"; then
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
                 if [ -n "$py_ver" ]; then
@@ -479,6 +482,7 @@ check_python() {
             cand="${cand%%$'\n'*}"; cand="${cand//$'\r'/}"
             cand="${cand#"${cand%%[![:space:]]*}"}"; cand="${cand%"${cand##*[![:space:]]}"}"
             if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ] \
+                && "$cand" -c "$startup_probe" >/dev/null 2>&1 \
                 && py_ver="$("$cand" --version 2>/dev/null)"; then
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
