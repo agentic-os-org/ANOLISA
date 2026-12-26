@@ -134,6 +134,110 @@ test("ACP v1 preserves exact numbers and withholds persistent options", () => {
   );
 });
 
+test("ACP approval scope preserves nested permissions and avoids prototype leakage", () => {
+  const perms = Object.create(null);
+  perms.__proto__ = { polluted: true };
+  perms.filesystem = {
+    roots: [{ path: "/tmp/work", writable: true }],
+    mode: "read-write",
+  };
+  const acp = toAcpPermissionRequest({
+    sessionId: "sess-nested",
+    reasonCode: "policy_ask",
+    reason: "needs review",
+    toolCall: {
+      toolCallId: "call-nested",
+      name: "bash",
+      nativeName: "Bash",
+      cwd: "/tmp/work",
+      requestedPermissions: perms,
+      rawInputJson: '{"command":"ls"}',
+    },
+  });
+  const text = acp.toolCall.content[0].content.text;
+  const scopeJson = text
+    .slice("Approval scope\n".length)
+    .split("\n\nTool input (JSON)\n")[0];
+  assert.equal(
+    scopeJson,
+    [
+      "{",
+      '  "cwd": "/tmp/work",',
+      '  "nativeName": "Bash",',
+      '  "reason": "needs review",',
+      '  "reasonCode": "policy_ask",',
+      '  "requestedPermissions": {',
+      '    "__proto__": {',
+      '      "polluted": true',
+      "    },",
+      '    "filesystem": {',
+      '      "mode": "read-write",',
+      '      "roots": [',
+      "        {",
+      '          "path": "/tmp/work",',
+      '          "writable": true',
+      "        }",
+      "      ]",
+      "    }",
+      "  }",
+      "}",
+    ].join("\n"),
+  );
+
+  // Sparse arrays must serialize holes as null (matching JSON.stringify).
+  const sparse = new Array(3);
+  sparse[1] = { z: 1, a: 2 };
+  const sparseAcp = toAcpPermissionRequest({
+    sessionId: "sess-sparse",
+    toolCall: {
+      toolCallId: "call-sparse",
+      name: "bash",
+      cwd: null,
+      requestedPermissions: { holes: new Array(3), mixed: sparse },
+      rawInputJson: "{}",
+    },
+  });
+  const sparseJson = sparseAcp.toolCall.content[0].content.text
+    .slice("Approval scope\n".length)
+    .split("\n\nTool input (JSON)\n")[0];
+  assert.deepEqual(JSON.parse(sparseJson), {
+    cwd: null,
+    requestedPermissions: {
+      holes: [null, null, null],
+      mixed: [null, { a: 2, z: 1 }, null],
+    },
+  });
+});
+
+test("ACP option and response validation rejects array options and inherited fields", () => {
+  const options = [
+    { optionId: "allow", kind: "allow_once", name: "Allow once" },
+    { optionId: "reject", kind: "reject_once", name: "Reject once" },
+  ];
+  const inheritedOption = Object.create(options[0]);
+  const arrayOption = Object.assign([], options[0]);
+  for (const badList of [
+    [inheritedOption, options[1]],
+    [arrayOption, options[1]],
+  ]) {
+    assert.throws(() => SingleUseAcpOptions.fromNative(badList), {
+      code: "invalid_acp_permission",
+    });
+  }
+  const inheritedResponse = Object.create({
+    outcome: { outcome: "cancelled" },
+  });
+  const inheritedBody = {
+    outcome: Object.create({ outcome: "cancelled" }),
+  };
+  for (const badResponse of [inheritedResponse, inheritedBody]) {
+    assert.throws(
+      () => resolveAcpPermissionResponse("req-1", options, badResponse),
+      { code: "invalid_acp_permission" },
+    );
+  }
+});
+
 test(
   "approval resumes the held rewrite and aborts a withdrawn native prompt",
   { skip: !BINARY, timeout: 15000 },
