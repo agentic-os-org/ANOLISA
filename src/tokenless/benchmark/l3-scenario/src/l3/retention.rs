@@ -174,6 +174,10 @@ fn scan_numbers(text: &str) -> Vec<f64> {
         if bytes[i] == b'-' {
             i += 1;
         }
+        // Consume the whole run of number-ish characters, even when it
+        // turns out malformed (a dotted version, a hex identifier):
+        // recovering inside such a token would invent numbers that were
+        // never written as numbers.
         while i < bytes.len()
             && (bytes[i].is_ascii_digit()
                 || bytes[i] == b'.'
@@ -183,7 +187,15 @@ fn scan_numbers(text: &str) -> Vec<f64> {
         {
             i += 1;
         }
-        if let Ok(value) = text[start..i].parse::<f64>() {
+        // A sentence-ending period joins the run ("999.9."), and the
+        // trailing '.' makes f64::parse reject an otherwise valid
+        // number. Trim trailing periods before parsing; a malformed
+        // token still fails to parse and contributes nothing.
+        let mut end = i;
+        while end > start && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        if let Ok(value) = text[start..end].parse::<f64>() {
             out.push(value);
         }
     }
@@ -706,13 +718,25 @@ mod tests {
     #[test]
     fn number_scan_reads_negatives_and_exponents() {
         let found = scan_numbers("a -500.0 b 1.5e3 c 42 d -2E-2");
-        assert!(found.contains(&-500.0), "got {found:?}");
-        assert!(found.contains(&1500.0), "got {found:?}");
-        assert!(found.contains(&42.0), "got {found:?}");
-        assert!(
-            found.iter().any(|v| (v + 0.02).abs() < 1e-12),
-            "got {found:?}"
-        );
+        assert_eq!(found, vec![-500.0, 1500.0, 42.0, -0.02]);
+    }
+
+    #[test]
+    fn number_scan_keeps_sentence_periods_outside_numbers() {
+        let found = scan_numbers("Minimum is -500.0. Maximum is 999.9.");
+        assert_eq!(found, vec![-500.0, 999.9]);
+        let found = scan_numbers("Minimum is -5e2. Maximum is 9.999e2.");
+        assert_eq!(found, vec![-500.0, 999.9]);
+        // Dotted versions and malformed exponents stay unmatched.
+        assert!(scan_numbers("version 1.2.3").is_empty());
+        assert!(scan_numbers("1.2.3e4").is_empty());
+        assert!(scan_numbers("value 1e and 2e+").is_empty());
+        // No recovering numbers from inside a malformed token: a hex
+        // identifier contributes only its leading digit run.
+        assert_eq!(scan_numbers("trace_419d6ee0860446df"), vec![419.0]);
+        // Plain and trailing-period boundaries.
+        assert_eq!(scan_numbers("1.2"), vec![1.2]);
+        assert_eq!(scan_numbers("999."), vec![999.0]);
     }
 
     #[test]
