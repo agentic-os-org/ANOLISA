@@ -384,6 +384,13 @@ error. Once the sandbox recovers, use `--resume-from DIR --retry-failed`
 to rerun affected batch trials. A completed command with a nonzero exit
 status still goes to the task grader.
 
+For the pinned recovery, migration, encoder and packet decoder tasks, the
+injected Python verifier writes a JSON report even when the agent output
+is missing. If the report is absent or unreadable, grading stops before
+replacing any previous score. Check the verifier's stdout and stderr in
+`env_snapshot.json`. Restore the matching snapshot for a regrade or
+retry the trial. A valid report with zero correct results still counts.
+
 For `env_snapshot_files`, a failed request or unreadable response from
 `/glob` or `/read` leaves the trace ungraded. Look for `capture_failed` in
 `env_snapshot.json` and retry with `--resume-from DIR --retry-failed`.
