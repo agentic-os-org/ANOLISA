@@ -233,9 +233,10 @@ def load_grading_result(
                 )
             # Legacy events may omit the ID. A later grade cannot undo a conflict.
             if "trace_id" in event:
+                declared = event["trace_id"]
                 if trace_id is missing:
-                    trace_id = event["trace_id"]
-                elif event["trace_id"] != trace_id:
+                    trace_id = declared
+                elif type(declared) is not type(trace_id) or declared != trace_id:
                     raise ConflictingTraceId(f"Conflicting trace_id at line {number}")
             if event.get("type") == "grading_result":
                 grading = event
