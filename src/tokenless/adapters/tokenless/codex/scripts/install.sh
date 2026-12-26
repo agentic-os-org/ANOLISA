@@ -32,13 +32,20 @@
 
 set -euo pipefail
 
-USER_HOME="${HOME:-}"
-case "$USER_HOME" in
-    /*) ;;
-    *) USER_HOME="" ;;
-esac
+# Resolve shared helpers before the roots are normalized.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=./_common.sh
+source "$SCRIPT_DIR/_common.sh"
+PLUGIN_SRC="$(cd "$SCRIPT_DIR/.." && pwd)"   # codex/ directory
 
-PREFIX="${TOKENLESS_INSTALL_PREFIX:-${USER_HOME:+$USER_HOME/.local}}"
+# An explicit prefix is authoritative: a relative path would install into the
+# caller's working directory and disagree with the uninstaller.
+PREFIX_OVERRIDE="$(abs_or_empty "${TOKENLESS_INSTALL_PREFIX:-}")"
+if [[ -n "${TOKENLESS_INSTALL_PREFIX:-}" && -z "$PREFIX_OVERRIDE" ]]; then
+    echo "[tokenless] TOKENLESS_INSTALL_PREFIX must be an absolute path" >&2
+    exit 1
+fi
+PREFIX="${PREFIX_OVERRIDE:-${USER_HOME:+$USER_HOME/.local}}"
 if [[ -z "$PREFIX" ]]; then
     echo "[tokenless] TOKENLESS_INSTALL_PREFIX or HOME must be set" >&2
     exit 1
@@ -49,19 +56,12 @@ MARKETPLACE_NAME="anolisa-tokenless"
 PLUGIN_ID="tokenless@${MARKETPLACE_NAME}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 
-# Resolve codex binary via shared helper (see _common.sh).
-
-# Resolve the codex plugin source directory.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck source=./_common.sh
-source "$SCRIPT_DIR/_common.sh"
-PLUGIN_SRC="$(cd "$SCRIPT_DIR/.." && pwd)"   # codex/ directory
-
 # The paths and the CLI lookup are inert - no writes, no CLI calls - so they are
 # resolved before Phase 1: the dry-run preview needs them to name what it would
 # do, and a host without the tokenless binary must see the build it would run.
 CODEX_BIN="$(resolve_codex)"
-MARKETPLACE_ROOT="${XDG_DATA_HOME:-}"
+# A relative XDG_DATA_HOME is ignored, as the XDG basedir spec requires.
+MARKETPLACE_ROOT="$(abs_or_empty "${XDG_DATA_HOME:-}")"
 if [[ -z "$MARKETPLACE_ROOT" && -n "$USER_HOME" ]]; then
     MARKETPLACE_ROOT="$USER_HOME/.local/share"
 fi
