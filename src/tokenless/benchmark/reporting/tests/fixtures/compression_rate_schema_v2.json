@@ -1,0 +1,475 @@
+{
+  "schema_version": 2,
+  "headline_tokenizer": "o200k_base",
+  "component_domains": {
+    "schema_version": 1,
+    "headline_tokenizer": "o200k_base",
+    "billing_tokens": "not measured by this offline tokenizer",
+    "payload_hash_algorithm": "blake3",
+    "measurement_scope": "isolated component candidates; runtime final arbitration excluded",
+    "independent_payloads": 15,
+    "rows": [
+      {
+        "sample_id": "json-pretty",
+        "domain": "json",
+        "mode": "default/no-recovery",
+        "payload_hash": "cee587d5c2032247ab14ac54",
+        "output_hash": "24c0a21351befc65dad46526",
+        "tokenizer": "o200k_base",
+        "tokens_before": 6142,
+        "tokens_after": 4545,
+        "bytes_before": 25000,
+        "bytes_after": 20813,
+        "engine_estimate_before": 6250,
+        "engine_estimate_after": 5204,
+        "compression_rate": 0.26001302507326607,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.26679200000000003,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "recoverability": "Lossless",
+          "stash_writes": 0,
+          "numeric_literals_retained": true
+        }
+      },
+      {
+        "sample_id": "json-numeric-literals",
+        "domain": "json",
+        "mode": "default/no-recovery",
+        "payload_hash": "252a5cde7a58938a1e8b32d5",
+        "output_hash": "57cb3c4d48e4f2c37eac074b",
+        "tokenizer": "o200k_base",
+        "tokens_before": 42,
+        "tokens_after": 33,
+        "bytes_before": 104,
+        "bytes_after": 91,
+        "engine_estimate_before": 26,
+        "engine_estimate_after": 23,
+        "compression_rate": 0.2142857142857143,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.0035,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "recoverability": "Lossless",
+          "stash_writes": 0,
+          "numeric_literals_retained": true
+        }
+      },
+      {
+        "sample_id": "schema-canonical",
+        "domain": "schema",
+        "mode": "default",
+        "payload_hash": "3f496d860ff1884254be749c",
+        "output_hash": "e7409e79cdd13dc1d0bec28b",
+        "tokenizer": "o200k_base",
+        "tokens_before": 320,
+        "tokens_after": 169,
+        "bytes_before": 1387,
+        "bytes_after": 732,
+        "engine_estimate_before": 347,
+        "engine_estimate_after": 183,
+        "compression_rate": 0.47187500000000004,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.02325,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "output_is_object": true,
+          "scope": "schema representation; descriptions may be shortened"
+        }
+      },
+      {
+        "sample_id": "toon-rows",
+        "domain": "toon",
+        "mode": "representation-only",
+        "payload_hash": "f60219a5d4b83e7918230338",
+        "output_hash": "b4cf1a06b35d3d0e249a98fc",
+        "tokenizer": "o200k_base",
+        "tokens_before": 1003,
+        "tokens_after": 706,
+        "bytes_before": 2881,
+        "bytes_after": 1396,
+        "engine_estimate_before": 721,
+        "engine_estimate_after": 349,
+        "compression_rate": 0.2961116650049851,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.067375,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "scope": "isolated TOON representation, not runtime acceptance"
+        }
+      },
+      {
+        "sample_id": "search-3",
+        "domain": "search-results",
+        "mode": "direct component",
+        "payload_hash": "31c8c1c98adaf115df4a25a8",
+        "output_hash": "4b2aec8fbdd2a2e61a4c271f",
+        "tokenizer": "o200k_base",
+        "tokens_before": 42,
+        "tokens_after": 42,
+        "bytes_before": 171,
+        "bytes_after": 164,
+        "engine_estimate_before": 43,
+        "engine_estimate_after": 41,
+        "compression_rate": 0.0,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.003333,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_numbered_row_suffixes_retained": true,
+          "source_rows": 3
+        }
+      },
+      {
+        "sample_id": "paths-3",
+        "domain": "path-list",
+        "mode": "direct component",
+        "payload_hash": "052766fcb642758d45ae9ae4",
+        "output_hash": "052766fcb642758d45ae9ae4",
+        "tokenizer": "o200k_base",
+        "tokens_before": 27,
+        "tokens_after": 27,
+        "bytes_before": 120,
+        "bytes_after": 120,
+        "engine_estimate_before": 30,
+        "engine_estimate_after": 30,
+        "compression_rate": 0.0,
+        "candidate_changed": false,
+        "expanded": false,
+        "latency_ms": 0.004209,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_file_names_retained": true
+        }
+      },
+      {
+        "sample_id": "search-64",
+        "domain": "search-results",
+        "mode": "direct component",
+        "payload_hash": "d91479fdd7c801dc5a0a3285",
+        "output_hash": "04bae66931d7c921e94e4398",
+        "tokenizer": "o200k_base",
+        "tokens_before": 896,
+        "tokens_after": 469,
+        "bytes_before": 3756,
+        "bytes_after": 1431,
+        "engine_estimate_before": 939,
+        "engine_estimate_after": 358,
+        "compression_rate": 0.4765625,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.011791,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_numbered_row_suffixes_retained": true,
+          "source_rows": 64
+        }
+      },
+      {
+        "sample_id": "paths-64",
+        "domain": "path-list",
+        "mode": "direct component",
+        "payload_hash": "8bf857a2e67406ce796bc058",
+        "output_hash": "953186be2690e143fc6f54dd",
+        "tokenizer": "o200k_base",
+        "tokens_before": 576,
+        "tokens_after": 364,
+        "bytes_before": 2614,
+        "bytes_after": 1120,
+        "engine_estimate_before": 654,
+        "engine_estimate_after": 280,
+        "compression_rate": 0.3680555555555556,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.012292,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_file_names_retained": true
+        }
+      },
+      {
+        "sample_id": "search-256",
+        "domain": "search-results",
+        "mode": "direct component",
+        "payload_hash": "d556d208540e2b9cd7487f52",
+        "output_hash": "d47385250b688e5f80922091",
+        "tokenizer": "o200k_base",
+        "tokens_before": 3584,
+        "tokens_after": 1813,
+        "bytes_before": 15396,
+        "bytes_after": 5775,
+        "engine_estimate_before": 3849,
+        "engine_estimate_after": 1444,
+        "compression_rate": 0.494140625,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.040833,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_numbered_row_suffixes_retained": true,
+          "source_rows": 256
+        }
+      },
+      {
+        "sample_id": "paths-256",
+        "domain": "path-list",
+        "mode": "direct component",
+        "payload_hash": "7fdf10f684a81d0cad98c919",
+        "output_hash": "5132cc461a1367538738e741",
+        "tokenizer": "o200k_base",
+        "tokens_before": 2304,
+        "tokens_after": 1324,
+        "bytes_before": 10642,
+        "bytes_after": 4156,
+        "engine_estimate_before": 2661,
+        "engine_estimate_after": 1039,
+        "compression_rate": 0.4253472222222222,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.040375,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_file_names_retained": true
+        }
+      },
+      {
+        "sample_id": "csv-64",
+        "domain": "tabular",
+        "mode": "lossless full-table",
+        "payload_hash": "af831f4066e0b0de632383c3",
+        "output_hash": "8590b7f61609c9683337d4e0",
+        "tokenizer": "o200k_base",
+        "tokens_before": 774,
+        "tokens_after": 708,
+        "bytes_before": 2168,
+        "bytes_after": 1712,
+        "engine_estimate_before": 542,
+        "engine_estimate_after": 428,
+        "compression_rate": 0.0852713178294574,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.028541999999999998,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_messages_retained": true,
+          "original_rows": 64,
+          "retained_rows": 64,
+          "stash_writes": 0
+        }
+      },
+      {
+        "sample_id": "tsv-64",
+        "domain": "tabular",
+        "mode": "lossless full-table",
+        "payload_hash": "77d72debfc532589de2bda9f",
+        "output_hash": "1edce95df55e8cad8a886bd4",
+        "tokenizer": "o200k_base",
+        "tokens_before": 1034,
+        "tokens_after": 643,
+        "bytes_before": 2168,
+        "bytes_after": 1712,
+        "engine_estimate_before": 542,
+        "engine_estimate_after": 428,
+        "compression_rate": 0.37814313346228234,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.026625,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "all_messages_retained": true,
+          "original_rows": 64,
+          "retained_rows": 64,
+          "stash_writes": 0
+        }
+      },
+      {
+        "sample_id": "build-log-no-recovery",
+        "domain": "build-log",
+        "mode": "default/no-recovery",
+        "payload_hash": "574864a6b9d9f9a879b27b97",
+        "output_hash": "574864a6b9d9f9a879b27b97",
+        "tokenizer": "o200k_base",
+        "tokens_before": 1426,
+        "tokens_after": 1426,
+        "bytes_before": 4285,
+        "bytes_after": 4285,
+        "engine_estimate_before": 1072,
+        "engine_estimate_after": 1072,
+        "compression_rate": 0.0,
+        "candidate_changed": false,
+        "expanded": false,
+        "latency_ms": 1.090959,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "diagnostic_retained": true,
+          "recoverability": "Lossless",
+          "all_omitted_blocks_retrievable": true,
+          "recovered_blocks": 0,
+          "recovered_lines": 0,
+          "omitted_blocks": 0,
+          "omitted_lines": 0,
+          "stash_errors": 0
+        }
+      },
+      {
+        "sample_id": "build-log-with-recovery",
+        "domain": "build-log",
+        "mode": "recovery-available",
+        "payload_hash": "574864a6b9d9f9a879b27b97",
+        "output_hash": "ae4bc175617cffc1d61bce7e",
+        "tokenizer": "o200k_base",
+        "tokens_before": 1426,
+        "tokens_after": 116,
+        "bytes_before": 4285,
+        "bytes_after": 369,
+        "engine_estimate_before": 1072,
+        "engine_estimate_after": 93,
+        "compression_rate": 0.9186535764375876,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.147125,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "diagnostic_retained": true,
+          "recoverability": "Retrievable",
+          "all_omitted_blocks_retrievable": true,
+          "recovered_blocks": 1,
+          "recovered_lines": 96,
+          "omitted_blocks": 1,
+          "omitted_lines": 96,
+          "stash_errors": 0
+        }
+      },
+      {
+        "sample_id": "html-page",
+        "domain": "html",
+        "mode": "direct renderer; runtime capability/recovery gates excluded",
+        "payload_hash": "59f082677749d9d54cdf93ec",
+        "output_hash": "b28f72396fa3aad6d290eeef",
+        "tokenizer": "o200k_base",
+        "tokens_before": 1162,
+        "tokens_after": 61,
+        "bytes_before": 3142,
+        "bytes_after": 274,
+        "engine_estimate_before": 786,
+        "engine_estimate_after": 69,
+        "compression_rate": 0.9475043029259896,
+        "candidate_changed": true,
+        "expanded": false,
+        "latency_ms": 0.126,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "applicable": true,
+          "required_facts_retained": true,
+          "scope": "rendered view is not byte-lossless; production use requires recovery"
+        }
+      },
+      {
+        "sample_id": "search-negative-control",
+        "domain": "search-results",
+        "mode": "unsupported-control",
+        "payload_hash": "e254876a9242dedacf0acf25",
+        "output_hash": "e254876a9242dedacf0acf25",
+        "tokenizer": "o200k_base",
+        "tokens_before": 4,
+        "tokens_after": 4,
+        "bytes_before": 26,
+        "bytes_after": 26,
+        "engine_estimate_before": 7,
+        "engine_estimate_after": 7,
+        "compression_rate": 0.0,
+        "candidate_changed": false,
+        "expanded": false,
+        "latency_ms": 0.00029099999999999997,
+        "latency_basis": "in-process component call; tokenization excluded",
+        "checks": {
+          "rejected": true
+        }
+      }
+    ],
+    "cost": null
+  },
+  "legacy_estimates": {
+    "tokenizer": "bytes/4 estimate; not headline or billing",
+    "canonical": {
+      "response": {
+        "raw_tokens": 5204,
+        "raw_bytes": 20813,
+        "compressed_tokens": 5204,
+        "compressed_bytes": 20813,
+        "compressed_toon_tokens": 4290,
+        "toon_bytes": 17157,
+        "toon_only_tokens": 4290,
+        "savings_pct": 0.0,
+        "savings_with_toon_pct": 17.6,
+        "toon_only_savings_pct": 17.6
+      },
+      "schema": {
+        "raw_tokens": 347,
+        "raw_bytes": 1387,
+        "compressed_tokens": 183,
+        "compressed_bytes": 732,
+        "compressed_toon_tokens": 176,
+        "toon_bytes": 704,
+        "toon_only_tokens": 355,
+        "savings_pct": 47.3,
+        "savings_with_toon_pct": 49.3,
+        "toon_only_savings_pct": -2.3
+      }
+    },
+    "stacking": {
+      "baseline_tokens": 5551,
+      "configs": [
+        {
+          "config": "baseline",
+          "tokens": 5551,
+          "savings_pct": 0.0
+        },
+        {
+          "config": "response_only",
+          "tokens": 5551,
+          "savings_pct": 0.0
+        },
+        {
+          "config": "toon_only",
+          "tokens": 4645,
+          "savings_pct": 16.3
+        },
+        {
+          "config": "schema_only",
+          "tokens": 5387,
+          "savings_pct": 3.0
+        },
+        {
+          "config": "response_toon",
+          "tokens": 4637,
+          "savings_pct": 16.5
+        },
+        {
+          "config": "schema_response",
+          "tokens": 5387,
+          "savings_pct": 3.0
+        },
+        {
+          "config": "full_stack",
+          "tokens": 4466,
+          "savings_pct": 19.5
+        }
+      ]
+    }
+  },
+  "cost_analysis": {
+    "status": "not_measured",
+    "models": null,
+    "reason": "requires actual provider usage, deployment-region pricing and cache accounting"
+  },
+  "rtk": {
+    "available": false,
+    "samples": null
+  }
+}

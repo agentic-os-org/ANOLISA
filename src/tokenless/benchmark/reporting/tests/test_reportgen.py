@@ -88,6 +88,92 @@ def test_declared_hash_cannot_override_verified_text(tmp_path, field):
         l2(path)
 
 
+def component_domain_document(algorithm="blake3", payload="cee587d5c2032247ab14ac54", output="24c0a21351befc65dad46526"):
+    document = {
+        "schema_version": 2,
+        "headline_tokenizer": "o200k_base",
+        "component_domains": {
+            "schema_version": 1,
+            "payload_hash_algorithm": algorithm,
+            "rows": [
+                {
+                    "sample_id": "json-pretty",
+                    "domain": "json",
+                    "mode": "default/no-recovery",
+                    "payload_hash": payload,
+                    "output_hash": output,
+                    "tokenizer": "o200k_base",
+                    "tokens_before": 6142,
+                    "tokens_after": 4545,
+                }
+            ],
+        },
+    }
+    if algorithm is None:
+        del document["component_domains"]["payload_hash_algorithm"]
+    return document
+
+
+def test_captured_component_domain_producer_output_generates_reports(tmp_path):
+    path = Path(__file__).parent / "fixtures" / "compression_rate_schema_v2.json"
+    document = json.loads(path.read_text())
+    source = document["component_domains"]
+    assert document["schema_version"] == 2
+    assert source["schema_version"] == 1
+    assert source["payload_hash_algorithm"] == "blake3"
+    assert len(source["rows"]) == 16
+    required_row_fields = {
+        "sample_id",
+        "domain",
+        "mode",
+        "payload_hash",
+        "output_hash",
+        "tokenizer",
+        "tokens_before",
+        "tokens_after",
+        "bytes_before",
+        "bytes_after",
+        "engine_estimate_before",
+        "engine_estimate_after",
+        "compression_rate",
+        "candidate_changed",
+        "expanded",
+        "latency_ms",
+        "latency_basis",
+        "checks",
+    }
+    assert all(required_row_fields <= row.keys() for row in source["rows"])
+    assert all(
+        len(row[field]) == 24 and all(char in "0123456789abcdef" for char in row[field])
+        for row in source["rows"]
+        for field in ("payload_hash", "output_hash")
+    )
+
+    rows = l1(path)
+    assert len(rows) == 16
+    assert [row.input_hash for row in rows] == [row["payload_hash"] for row in source["rows"]]
+    assert [row.output_hash for row in rows] == [row["output_hash"] for row in source["rows"]]
+    output = tmp_path / "reports"
+    assert main(["--l1", str(path), "--out", str(output)]) == 0
+    assert (output / "tokenless-report_zh.md").is_file()
+    assert (output / "comparison-report_zh.md").is_file()
+
+
+@pytest.mark.parametrize(
+    "algorithm,payload,output",
+    [
+        (None, "cee587d5c2032247ab14ac54", "24c0a21351befc65dad46526"),
+        ("blake3", "a" * 64, "24c0a21351befc65dad46526"),
+        ("blake3", "cee587d5c2032247ab14ac54", "b" * 64),
+        ("blake3", "g" * 24, "24c0a21351befc65dad46526"),
+    ],
+)
+def test_l1_component_domain_rejects_mismatched_hash_formats(tmp_path, algorithm, payload, output):
+    path = save(tmp_path / "component-domains.json", component_domain_document(algorithm, payload, output))
+    with pytest.raises(ReportError, match="指纹"):
+        l1(path)
+
+
 @pytest.mark.parametrize("name", ["tokenless-report_zh.md", "comparison-report_zh.md"])
 def test_output_file_never_overwrites_source_json(tmp_path, name):
     source = data(tmp_path)["l1"]

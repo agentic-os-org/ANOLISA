@@ -28,9 +28,9 @@ def facts(value):
     return passed, total
 
 
-def fingerprint(value, text=None):
+def fingerprint(value, text=None, length=64):
     valid = (
-        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
     )
     actual = digest(text) if isinstance(text, str) else None
     if value is not None and (not valid or actual is not None and value != actual):
@@ -144,6 +144,7 @@ def l1(path):
             return legacy_l1(doc)
         raise ReportError("L1 输入缺少 rows；请使用组件测量 JSON 或 legacy canonical")
     result = []
+    hash_length = 24 if source.get("payload_hash_algorithm") == "blake3" else 64
     for index, raw in enumerate(source["rows"]):
         if not isinstance(raw, dict):
             raise ReportError(f"L1 行 {index} 必须是对象")
@@ -168,8 +169,8 @@ def l1(path):
             text_field(case.get("domain", raw.get("domain")), "l1", index, "domain", "unknown"),
             before,
             after,
-            input_hash=fingerprint(raw.get("input_sha256", raw.get("payload_hash")), text),
-            output_hash=fingerprint(raw.get("output_sha256", raw.get("output_hash")), output),
+            input_hash=fingerprint(raw.get("input_sha256", raw.get("payload_hash")), text, hash_length),
+            output_hash=fingerprint(raw.get("output_sha256", raw.get("output_hash")), output, hash_length),
             dataset=dataset,
             tokenizer=text_field(
                 raw.get("tokenizer")
