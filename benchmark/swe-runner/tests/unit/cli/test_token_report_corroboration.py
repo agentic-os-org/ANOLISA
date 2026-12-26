@@ -48,6 +48,29 @@ def token_report(root: Path, target: Path):
     )
 
 
+def test_token_report_rejects_hard_linked_store_under_two_profiles(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    store = make_profile(root, "first", [])
+    target = tmp_path / "report.json"
+    result = token_report(root, target)
+    assert result.exit_code == 0, result.output
+    original = target.read_bytes()
+    assert json.loads(original)["totals"]["prompt_tokens"] == 40
+    alias = root / "second" / "agents" / "second" / "agent/openclaw-agent.sqlite"
+    alias.parent.mkdir(parents=True)
+    try:
+        alias.hardlink_to(store)
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable: {exc}")
+
+    result = token_report(root, target)
+
+    assert result.exit_code == 1, result.output
+    assert "first" in result.output and "second" in result.output and "same SQLite store" in result.output
+    assert target.read_bytes() == original
+    assert alias.samefile(store)
+
+
 @pytest.mark.parametrize("wrong_type", ["trace.artifacts", "model.completed"])
 @pytest.mark.parametrize("wrong_first", [True, False], ids=["mismatch-first", "mismatch-last"])
 def test_all_reported_billing_observations_must_match(tmp_path: Path, wrong_type: str, wrong_first: bool) -> None:
