@@ -219,37 +219,159 @@ gunzip -c /backups/disk_vda_20240315.img.gz \
 
 ## 方法四：LVM 快照（适用于 LVM 环境）
 
-若根分区在 LVM 逻辑卷上，可创建即时快照，不影响系统运行。
+若根分区在 LVM 逻辑卷上，可从只读快照归档。先用 `sudo lvs` 和 `sudo vgs` 核对源卷和可用空间。
+按写入量和备份时长调整示例中的 `5G`，快照空间写满会使快照失效。
+确认 `/mnt/snap` 供本次备份独占，目标目录 `/backups/system` 有足够空间且没有同名归档。
+将下面的完整代码块保存为独立脚本，用 Bash 执行。XFS 快照与原卷的 UUID 相同，挂载时需加 `nouuid`，ext4 只用 `ro`。
 
 ```bash
-# 查看当前 LVM 卷组和逻辑卷
+#!/bin/bash
+set -euo pipefail
+
+source_lv=/dev/aliyun_vg/root
+snapshot="${source_lv%/*}/root_snap"
+mount_dir=/mnt/snap
+dest=/backups/system
+created=0
+mounted=0
+keep_snapshot=0
+defer_signal=0
+pending_signal=0
+
+on_signal() {
+    pending_signal=$1
+    if (( defer_signal )); then
+        return 0
+    fi
+    exit "$pending_signal"
+}
+
+prepare_mount_dir() {
+    local rc=0
+    if [[ ! -d "$mount_dir" ]]; then
+        sudo mkdir "$mount_dir"
+        return
+    fi
+    mountpoint -q "$mount_dir" || rc=$?
+    case $rc in
+        32) return 0 ;;  # util-linux confirmed this is not a mount point.
+        0) printf '%s is already mounted\n' "$mount_dir" >&2; return 1 ;;
+        *) return "$rc" ;;
+    esac
+}
+
+mount_source_state() {
+    # 0: mounted from this snapshot, 1: confirmed not mounted, 2: unknown.
+    local source
+    command -v findmnt >/dev/null 2>&1 || return 2
+    if ! source=$(findmnt -n -o SOURCE --mountpoint "$mount_dir" 2>&1); then
+        [[ -z $source ]] && return 1
+        return 2
+    fi
+    [[ $source == "$snapshot" ]] && return 0
+    return 2
+}
+
+mount_snapshot() {
+    local fs_type opts=ro rc=0 state
+    fs_type=$(sudo blkid -o value -s TYPE "$snapshot") || rc=$?
+    if (( rc )) || [[ -z $fs_type ]]; then
+        printf 'Cannot determine filesystem type for %s\n' "$snapshot" >&2 || :
+        return "$((rc ? rc : 1))"
+    fi
+    if [[ $fs_type == xfs ]]; then
+        opts=ro,nouuid
+    fi
+    defer_signal=1
+    rc=0
+    sudo mount -o "$opts" "$snapshot" "$mount_dir" || rc=$?
+    if (( rc == 0 )); then
+        mounted=1
+    elif (( pending_signal )); then
+        state=0
+        mount_source_state || state=$?
+        case $state in
+            0) mounted=1 ;;
+            1) ;;
+            *)
+                keep_snapshot=1
+                printf 'Mount state for %s at %s is unknown. Keeping %s\n' \
+                    "$snapshot" "$mount_dir" "$snapshot" >&2 || :
+                ;;
+        esac
+    fi
+    defer_signal=0
+    if (( pending_signal )); then
+        exit "$pending_signal"
+    fi
+    return "$rc"
+}
+
+archive_snapshot() {
+    local stamp
+    stamp=$(date +%Y%m%d)
+    sudo tar -czf "$dest/system_snap_$stamp.tar.gz" \
+        --exclude="$mount_dir/proc" --exclude="$mount_dir/sys" \
+        -C "$mount_dir" .
+}
+
+cleanup_snapshot() {
+    local backup_rc=$1 cleanup_rc=0
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e  # A failed diagnostic must not replace the saved status.
+    if (( mounted )); then
+        sudo umount "$mount_dir" || cleanup_rc=$?
+    fi
+    if (( cleanup_rc )); then
+        printf 'umount failed (%d) at %s. Keeping %s\n' \
+            "$cleanup_rc" "$mount_dir" "$snapshot" >&2
+    elif (( keep_snapshot )); then
+        printf 'Keeping %s; verify its mount state before removing it\n' \
+            "$snapshot" >&2
+    elif (( created )); then
+        sudo lvremove -f "$snapshot" || {
+            cleanup_rc=$?
+            printf 'lvremove failed (%d). Check %s\n' "$cleanup_rc" "$snapshot" >&2
+        }
+    fi
+    exit "$((backup_rc ? backup_rc : cleanup_rc))"
+}
+
+trap 'cleanup_snapshot "$?"' EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
 sudo lvs
 sudo vgs
-
-# 创建快照（快照大小建议为原始卷的 20%，根据写入频率调整）
-sudo lvcreate -L 5G -s -n root_snap /dev/aliyun_vg/root
-
-# 查看快照状态（snap_percent 显示空间使用率）
-sudo lvs -o +snap_percent
-
-# XFS 快照与原卷 UUID 相同，必须加 nouuid 才能挂载；ext4 不支持此选项
-MOUNT_OPTS=ro
-if [ "$(sudo blkid -o value -s TYPE /dev/aliyun_vg/root_snap)" = "xfs" ]; then
-    MOUNT_OPTS=ro,nouuid
+prepare_mount_dir
+sudo mkdir -p "$dest"
+defer_signal=1
+rc=0
+sudo lvcreate -L 5G -s -n "${snapshot##*/}" "$source_lv" || rc=$?
+if (( rc == 0 )); then
+    created=1
+elif (( pending_signal )) && sudo lvs "$snapshot" >/dev/null 2>&1; then
+    created=1
 fi
-
-# 只读挂载快照，挂载成功才创建 tar 备份，避免把空目录当成备份
-sudo mkdir -p /mnt/snap
-sudo mount -o "$MOUNT_OPTS" /dev/aliyun_vg/root_snap /mnt/snap && \
-sudo tar -czf "/backups/system/system_snap_$(date +%Y%m%d).tar.gz" \
-    --exclude=/mnt/snap/proc \
-    --exclude=/mnt/snap/sys \
-    -C /mnt/snap .
-
-# 卸载并删除快照（快照空间写满会失效，用完及时清理）
-sudo umount /mnt/snap
-sudo lvremove -f /dev/aliyun_vg/root_snap
+defer_signal=0
+if (( pending_signal )); then
+    exit "$pending_signal"
+fi
+if (( rc )); then
+    exit "$rc"
+fi
+sudo lvs -o +snap_percent
+mount_snapshot
+archive_snapshot
 ```
+
+脚本返回首个失败步骤的退出码。创建或挂载期间收到信号时，先记录命令结果和本次创建的资源，再按信号退出并清理。
+挂载失败时跳过归档和卸载，只删除本次创建的快照。卸载失败时保留快照。
+挂载被中断且无法确认挂载状态时保留快照并报告路径。清理报错后，用 `findmnt --mountpoint /mnt/snap` 和 `sudo lvs` 检查残留资源，
+确认快照归本次任务所有且已卸载后再删除。归档失败时不要使用可能残缺的文件。
+脚本返回 0 后，用 `sudo tar -tzf` 检查本次归档，确认可读再报告成功。
 
 ---
 
