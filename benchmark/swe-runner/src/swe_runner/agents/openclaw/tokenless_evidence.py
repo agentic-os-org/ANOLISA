@@ -659,9 +659,8 @@ def _scan_shell_segments(
                     )
                     if arith_end is not None:
                         _flush()
-                        current.append("_")
                         i = arith_end
-                        at_word_start = False
+                        at_word_start = True
                         continue
                 _flush()
                 i, _ = _scan_shell_segments(
