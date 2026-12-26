@@ -52,7 +52,7 @@ def _prepared(work_dir: Path) -> PreparedAgentRun:
 def _work_dir_shapes(tmp_path: Path) -> list[Path]:
     file_path = tmp_path / "work-file"
     file_path.write_text("not a directory", encoding="utf-8")
-    return [tmp_path / "missing-work-dir", file_path]
+    return [tmp_path / "missing-work-dir", file_path, file_path / "child"]
 
 
 def test_run_missing_or_file_work_dir_reports_working_directory(tmp_path: Path) -> None:
@@ -61,6 +61,11 @@ def test_run_missing_or_file_work_dir_reports_working_directory(tmp_path: Path) 
             CoshAdapter(cosh_path=sys.executable).run(_prepared(work_dir))
         assert not isinstance(caught.value, AgentNotFoundError)
         assert str(caught.value) == f"Agent working directory does not exist: {work_dir}"
+
+
+def test_run_malformed_work_dir_keeps_validation_error(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="must not contain control characters"):
+        CoshAdapter(cosh_path=sys.executable).run(_prepared(tmp_path / "invalid\nname"))
 
 
 def test_run_missing_or_unusable_cosh_reports_agent_not_found(tmp_path: Path) -> None:

@@ -37,6 +37,10 @@ def _path_separators() -> tuple[str, ...]:
     return tuple(sep for sep in (os.sep, os.altsep) if sep)
 
 
+class NonDirectoryPathError(ValueError):
+    """A path component that must be a directory is a different kind of entry."""
+
+
 def _check_existing_ancestors(target: Path, *, raw: str, label: str) -> None:
     for ancestor in target.parents:
         try:
@@ -44,9 +48,9 @@ def _check_existing_ancestors(target: Path, *, raw: str, label: str) -> None:
         except FileNotFoundError:
             continue
         except NotADirectoryError as exc:
-            raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+            raise NonDirectoryPathError(f"{label} has a non-directory ancestor: {raw!r}") from exc
         if not _is_dir_entry(ancestor, anc_st):
-            raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from None
+            raise NonDirectoryPathError(f"{label} has a non-directory ancestor: {raw!r}") from None
         break
 
 
@@ -82,9 +86,9 @@ def _resolve_target_path(value: Path | str, *, label: str, expect_dir: bool) -> 
         _check_existing_ancestors(target, raw=raw, label=label)
         return target
     except NotADirectoryError as exc:
-        raise ValueError(f"{label} has a non-directory ancestor: {raw!r}") from exc
+        raise NonDirectoryPathError(f"{label} has a non-directory ancestor: {raw!r}") from exc
     if expect_dir and not _is_dir_entry(target, st):
-        raise ValueError(f"{label} must be a directory: {raw!r}")
+        raise NonDirectoryPathError(f"{label} must be a directory: {raw!r}")
     if not expect_dir and target.is_dir():
         raise ValueError(f"{label} must be a file path, not a directory: {raw!r}")
     return target
