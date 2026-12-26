@@ -407,6 +407,9 @@ run metadata, or input manifests identify another agent, the runner stops before
 starting the batch. This also applies to `--redo` and `--retry-failed` because
 predictions outside the selected batch remain on disk. Older output without
 agent information still uses the instance IDs to resume.
+A missing manifest directory is normal on a first run. If the runner cannot
+scan the directory or read an existing manifest due to an I/O error, it stops
+before opening the run log. Restore access or choose a different output directory.
 
 By default, resume skips every instance with a readable result file.
 `--retry-failed` skips only results with `success: true`, so preparation failures,

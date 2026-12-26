@@ -15,6 +15,7 @@
 """A shared output directory must never mix SWE predictions from different agents."""
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -24,7 +25,7 @@ from typer.testing import CliRunner
 from swe_runner.cli import app
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
 from swe_runner.run.execution.orchestrator import Orchestrator
-from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.output_store import RunOutputStore, RunResumeError
 
 
 def _files(root: Path) -> dict[Path, bytes]:
@@ -165,3 +166,50 @@ def test_cli_preserves_log_when_predictions_cannot_be_read(tmp_path: Path) -> No
     assert "Cannot check saved run" in result.output
     session.assert_not_called()
     assert (run / "swe-runner.run.log").read_bytes() == b"previous log"
+
+
+def test_cli_preserves_log_when_manifest_root_is_not_a_directory(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "input-manifests").write_bytes(b"not a directory")
+    (run / "swe-runner.run.log").write_bytes(b"previous log")
+    original = _files(tmp_path)
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        result = CliRunner().invoke(app, ["run", "--agent", "openclaw", "--redo", "--output", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Cannot check saved run" in result.output
+    session.assert_not_called()
+    assert _files(tmp_path) == original
+
+
+def test_manifest_listing_error_stops_before_batch_preparation(tmp_path: Path, sample_instance: SWEInstance) -> None:
+    root = tmp_path / "input-manifests"
+    root.mkdir()
+    agent = Mock()
+    agent.name = "openclaw"
+    original_scan = os.scandir
+
+    def scan(path: Path):
+        if Path(path) == root:
+            raise PermissionError("cannot list manifests")
+        return original_scan(path)
+
+    with (
+        patch("os.scandir", side_effect=scan),
+        patch.object(Orchestrator, "_run_prepared_batch", return_value=[]),
+        pytest.raises(RunResumeError, match="cannot list manifests"),
+    ):
+        Orchestrator(agent, retry_failed=True).run_batch([sample_instance], tmp_path)
+    agent.prepare_batch.assert_not_called()
+
+
+def test_resume_ignores_missing_manifests_but_still_checks_results(tmp_path: Path) -> None:
+    root = tmp_path / "input-manifests"
+    (root / "unfinished").mkdir(parents=True)
+    (root / "note.txt").write_text("not a manifest", encoding="utf-8")
+    store = RunOutputStore(tmp_path)
+    store.results_dir.mkdir()
+    (store.results_dir / "old.json").write_text('{"instance_id": "old", "agent_name": "cosh"}', encoding="utf-8")
+    assert store.check_resume("cosh") == {"old"}
+    with pytest.raises(RunResumeError, match="--output"):
+        store.check_resume("openclaw")

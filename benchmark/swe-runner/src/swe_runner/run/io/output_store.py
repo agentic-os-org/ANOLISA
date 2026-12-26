@@ -53,6 +53,29 @@ def _check_agent(saved: object, requested: str, path: Path) -> None:
         )
 
 
+def _check_manifest_agents(root: Path, agent_name: str) -> None:
+    # After an interrupted batch the manifest may be the only record of the
+    # agent. Path.glob can silently skip an inaccessible directory.
+    try:
+        entries = os.scandir(root)
+    except FileNotFoundError:
+        return
+    with entries:
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            path = Path(entry.path) / "input_manifest.json"
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                continue
+            except ValueError:
+                logger.warning("OUTPUT_LOAD_MANIFEST_SKIP file=%s", path)
+                continue
+            if isinstance(manifest, dict):
+                _check_agent(manifest.get("agent_name"), agent_name, path)
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     """Replace *path* with *payload* without leaving a truncated or temp file behind."""
     serialized = json.dumps(payload, indent=2)
@@ -211,14 +234,7 @@ class RunOutputStore:
         for prediction in self._load_predictions().values():
             if isinstance(prediction, dict):
                 _check_agent(prediction.get("model_name_or_path"), agent_name, self.predictions_path)
-        for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
-            try:
-                manifest = json.loads(path.read_text(encoding="utf-8-sig"))
-            except ValueError:
-                logger.warning("OUTPUT_LOAD_MANIFEST_SKIP file=%s", path)
-                continue
-            if isinstance(manifest, dict):
-                _check_agent(manifest.get("agent_name"), agent_name, path)
+        _check_manifest_agents(self.output_dir / "input-manifests", agent_name)
 
         return self.load_attempted_instance_ids(successful_only=successful_only, agent_name=agent_name)
 
