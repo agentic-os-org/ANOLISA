@@ -64,6 +64,7 @@ from report_formatting import (
     render_table as render_table,
     reported_trial_pass,
     trace_filename as archived_trace_filename,
+    trial_numbers,
     unique_batch_fields,
     validate_pass_flags,
 )
@@ -555,13 +556,15 @@ def build_structured_data(
         if task.get("error"):
             task_entry["error"] = task["error"]
 
-        for trial in task.get("trials", []):
+        trials = task.get("trials", [])
+        for number, trial in zip(trial_numbers(trials), trials):
             trace_field = trial.get("trace", "")
             trace_basename = archived_trace_filename(trace_field)
             trial_hash = extract_trial_hash(trace_field)
             report = compatible_report(task["task_id"], trial, reports.get(trace_basename)) if reports else None
 
             trial_entry = {
+                "trial": number,
                 "trial_id": trial_hash,
                 "input_tokens": trial.get("input_tokens"),
                 "output_tokens": trial.get("output_tokens"),

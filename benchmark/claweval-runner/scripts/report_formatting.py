@@ -241,6 +241,16 @@ def count_passed_tasks(data: list[dict[str, Any]]) -> int:
     return sum(1 for t in data if t.get("avg_passed") and not t.get("error"))
 
 
+def trial_numbers(trials: list[dict[str, Any]]) -> list[int]:
+    """Keep retry gaps, falling back to file order for the whole task."""
+    numbers = [trial.get("trial", 0) for trial in trials]
+    if all(
+        isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in numbers
+    ) and len(set(numbers)) == len(numbers):
+        return numbers
+    return list(range(1, len(trials) + 1))
+
+
 def build_table(
     data: list[dict[str, Any]], reports: dict[str, dict[str, Any]] | None = None
 ) -> list[list[str]]:
@@ -304,13 +314,7 @@ def build_table(
                     row.append(str(task_error) if task_error else "")
                 rows.append(row)
             continue
-        # A retry checkpoint can retain trial 2 while trial 1 is pending.
-        # Fall back per task so legacy rows never mix two numbering schemes.
-        numbers = [trial.get("trial") for trial in trials]
-        use_recorded = all(
-            isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in numbers
-        ) and len(set(numbers)) == len(numbers)
-        for i, trial in enumerate(trials, 1):
+        for i, (number, trial) in enumerate(zip(trial_numbers(trials), trials), 1):
             trace_field = trial.get("trace", "")
             trace_basename = trace_filename(trace_field) if trace_field else ""
             trial_hash = extract_trial_hash(trace_field)
@@ -321,7 +325,7 @@ def build_table(
                 task_id if i == 1 else "",  # only show task_id on first sub-row
                 task_name if i == 1 else "",
                 difficulty if i == 1 else "",
-                f"#{trial['trial'] if use_recorded else i}",
+                f"#{number}",
                 trial_hash,
                 fmt(trial.get("input_tokens")),
                 fmt(trial.get("output_tokens")),

@@ -1317,6 +1317,8 @@ In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
 Otherwise both scripts number that task's rows from #1 in file order.
+In `report.json`, each trial's integer `trial` field uses the same number.
+The separate `trial_id` remains the trace suffix and may be empty.
 
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
