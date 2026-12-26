@@ -205,6 +205,26 @@ pub enum PathType {
     Invalid,
 }
 
+impl PathType {
+    /// Return the inbox skill name when this path is an inbox candidate's
+    /// root manifest (`/.skillfs-inbox/<skill>/SKILL.md`).
+    ///
+    /// The inbox maps the candidate directory onto the physical
+    /// `source/<skill>` slot, so its root manifest shares the physical
+    /// `SKILL.md` path with a flat skill but is classified as
+    /// [`PathType::InboxPassthrough`] rather than [`PathType::SkillMd`].
+    /// Store-sync sites must treat this shape like the flat manifest.
+    pub fn inbox_manifest_skill(&self) -> Option<&str> {
+        match self {
+            PathType::InboxPassthrough {
+                skill_name,
+                relative_path,
+            } if relative_path == Path::new("SKILL.md") => Some(skill_name),
+            _ => None,
+        }
+    }
+}
+
 /// Parse a path into its type.
 ///
 /// When `in_place` is true the FUSE root IS the skills directory, so
