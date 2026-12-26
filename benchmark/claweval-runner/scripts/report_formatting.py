@@ -16,6 +16,7 @@
 
 import csv
 import io
+import math
 import ntpath
 import os
 import sys
@@ -223,6 +224,51 @@ def validate_pass_flags(data: list[dict[str, Any]]) -> None:
                 raise ValueError(
                     f"task[{index}].trials[{trial_index}].passed must be a boolean or null"
                 )
+
+
+_TASK_MEASUREMENTS = ("avg_score", "pass_at_1", "pass_hat_k")
+_TRIAL_MEASUREMENTS = (
+    "input_tokens",
+    "output_tokens",
+    "model_time_s",
+    "tool_time_s",
+    "other_time_s",
+    "wall_time_s",
+    "completion",
+    "robustness",
+    "communication",
+    "safety",
+    "task_score",
+)
+
+
+def _finite_measurement(value: Any) -> bool:
+    """Accept JSON numbers except bool, NaN, Infinity and overflowing ints."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def validate_measurements(data: list[dict[str, Any]]) -> None:
+    """Reject invalid numeric measurements before either exporter writes output."""
+    for task_index, task in enumerate(data):
+        for field in _TASK_MEASUREMENTS:
+            value = task.get(field)
+            if value is not None and not _finite_measurement(value):
+                raise ValueError(
+                    f"task[{task_index}].{field} must be a finite number or null"
+                )
+        for trial_index, trial in enumerate(task.get("trials", [])):
+            for field in _TRIAL_MEASUREMENTS:
+                value = trial.get(field)
+                if value is not None and not _finite_measurement(value):
+                    raise ValueError(
+                        f"task[{task_index}].trials[{trial_index}].{field} "
+                        "must be a finite number or null"
+                    )
 
 
 def count_passed_trials(trials: list[dict[str, Any]]) -> int:
