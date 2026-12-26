@@ -17,6 +17,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from benchmark_stats import numeric
+
 Captured = dict[str, list[tuple[str, int | None]]]
 
 
@@ -249,6 +251,15 @@ def _coerce_optional_status(status: Any) -> int | None:
         return None
 
 
+def outcome_count(metric: str, value: Any) -> int | None:
+    """Distinguish a measured zero from a missing or invalid k6 count."""
+    count = numeric(value)
+    if count is None or count < 0 or not count.is_integer():
+        logging.warning("Skipping invalid k6 count for %s", metric)
+        return None
+    return value if type(value) is int else int(count)
+
+
 def load_expected(path: Path) -> tuple[set[str], set[str]]:
     """Return request IDs from legacy k6 output containing per-request tags."""
     expected: set[str] = set()
@@ -271,7 +282,7 @@ def load_expected(path: Path) -> tuple[set[str], set[str]]:
         metric = item.get("metric")
         value = data.get("value")
         status = data.get("status")
-        if metric == "benchmark_http_success" and value:
+        if metric == "benchmark_http_success" and outcome_count(metric, value):
             successful.add(request_id)
         status_code = _coerce_optional_status(status)
         if status_code is not None and 200 <= status_code < 300:
