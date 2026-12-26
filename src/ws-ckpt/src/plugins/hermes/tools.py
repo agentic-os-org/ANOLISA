@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from typing import Any, Dict, Optional, Tuple
@@ -28,7 +29,9 @@ from .checkpoint_manager import (
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
+    init_already_registered,
     plugin_config_lock,
+    strip_ansi,
     workspace_registration_path,
     resolve_workspace_path,
     map_error_to_message,
@@ -622,14 +625,27 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
 
     # All plugin keys share one YAML mapping. Serialize from the first
     # read through activation, including any migration of installed jobs.
+    # Run slow daemon workspace initialization outside plugin_config_lock so
+    # concurrent session hooks and config updates are not stalled behind init.
     with plugin_config_lock:
-        return _update_plugin_config(key, value)
+        response, init_target = _update_plugin_config(key, value)
+    if init_target is None:
+        return response
+    mgr, resolved_workspace, msg, warnings = init_target
+    init_warning = _init_workspace_warning(mgr, resolved_workspace)
+    if init_warning:
+        warnings = [init_warning, *warnings]
+    if warnings:
+        msg += "\n\n" + "\n".join(warnings)
+    return _ok(msg)
 
 
-def _update_plugin_config(key: str, value: Any) -> str:
+def _update_plugin_config(
+    key: str, value: Any
+) -> Tuple[str, Optional[Tuple[Any, str, str, list]]]:
     if key == "autoCheckpoint":
         if value is None:
-            return _err('autoCheckpoint requires a value: "true" or "false"')
+            return _err('autoCheckpoint requires a value: "true" or "false"'), None
         normalized = str(value).strip().lower()
         # LLM tool callers and shell users emit a wide vocabulary; accept the
         # common bool aliases instead of failing silently for anyone who didn't
@@ -639,77 +655,75 @@ def _update_plugin_config(key: str, value: Any) -> str:
         elif normalized in ("false", "0", "no", "off", "disabled"):
             coerced = False
         else:
-            return _err(f'autoCheckpoint must be "true" or "false" (got "{value}")')
+            return _err(f'autoCheckpoint must be "true" or "false" (got "{value}")'), None
         if coerced:
             workspace, ws_err = _require_workspace()
             if ws_err:
-                return ws_err
+                return ws_err, None
             _, rejection = _resolve_and_check_workspace_cwd(workspace)
             if rejection:
-                return rejection
+                return rejection, None
         err = _persist_plugin_yaml(autoCheckpoint=coerced)
         if err:
-            return _err(f"Failed to persist config: {err}")
+            return _err(f"Failed to persist config: {err}"), None
         get_manager().set_auto_checkpoint(coerced)
-        return _ok(f"Config updated: autoCheckpoint = {coerced}")
+        return _ok(f"Config updated: autoCheckpoint = {coerced}"), None
 
     if key == "workspace":
         if value is None:
-            return _err("workspace requires a path value")
+            return _err("workspace requires a path value"), None
         if not isinstance(value, str):
-            return _err("workspace must be a string path")
+            return _err("workspace must be a string path"), None
         new_path = value.strip()
         if not new_path:
-            return _err("workspace requires a path value")
+            return _err("workspace requires a path value"), None
         if "\n" in new_path or "\r" in new_path:
             # The workspace path is interpolated into crontab lines; a
             # line break would install everything after it as an
             # independent cron entry (see cron.py _build_cron_line).
-            return _err("workspace must be a single-line path without line breaks")
+            return _err("workspace must be a single-line path without line breaks"), None
         if "\x00" in new_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in new_path):
-            return _err("workspace must not contain NUL or control characters")
+            return _err("workspace must not contain NUL or control characters"), None
         # Refuse when the session cwd is inside the NEW workspace: ws-ckpt
         # replaces the workspace inode, so every ws-ckpt tool call from this
         # session would then be refused by the same guard — switching the
         # config now would silently point the plugin at a workspace it
         # cannot operate on. Mirrors the autoCheckpoint branch above.
-        _, rejection = _resolve_and_check_workspace_cwd(
+        resolved_workspace, rejection = _resolve_and_check_workspace_cwd(
             new_path, require_absolute_path_or_id=True
         )
         if rejection:
-            return rejection
+            return rejection, None
         mgr = get_manager()
         old_path = mgr.config.workspace
         from .cron import CrontabManager
         cron_map = mgr.config.cron_schedules
         err = _persist_plugin_yaml(workspace=new_path, cronSchedules=cron_map)
         if err:
-            return _err(f"Failed to persist config: {err}")
+            return _err(f"Failed to persist config: {err}"), None
         mgr.set_workspace(new_path)
         warnings = CrontabManager.migrate(old_path, new_path, cron_map)
         msg = f"Config updated: workspace = {new_path}"
-        if warnings:
-            msg += "\n\n" + "\n".join(warnings)
-        return _ok(msg)
+        return "", (mgr, resolved_workspace, msg, warnings)
 
     if key == "cronSchedules":
         if value is None:
             return _err(
                 'cronSchedules requires a value. '
                 'Use: add "EXPR", remove "EXPR", or set \'["EXPR"]\''
-            )
+            ), None
         from .cron import STALE_CRON_WARNING, CrontabManager, parse_schedules_update
         mgr = get_manager()
         ws = mgr.config.workspace
         if not ws:
-            return _err(_NO_WORKSPACE_MSG)
+            return _err(_NO_WORKSPACE_MSG), None
         current = list(mgr.config.cron_schedules)
         new_schedules, err_msg = parse_schedules_update(str(value), current)
         if err_msg:
-            return _err(err_msg)
+            return _err(err_msg), None
         err = _persist_plugin_yaml(cronSchedules=new_schedules)
         if err:
-            return _err(f"Failed to persist config: {err}")
+            return _err(f"Failed to persist config: {err}"), None
         mgr.config.cron_schedules = new_schedules
         cron_note = ""
         CrontabManager.clear_last_lock_error()
@@ -731,11 +745,32 @@ def _update_plugin_config(key: str, value: Any) -> str:
         return _ok(
             f"cronSchedules updated: {new_schedules or '(disabled)'}"
             + cron_note
-        )
+        ), None
 
     return _err(
         f"Unknown config key: {key}. Available: autoCheckpoint, "
         "workspace, cronSchedules, maxSnapshotsNum, maxSnapshotsDuration."
+    ), None
+
+
+def _init_workspace_warning(mgr: Any, resolved_workspace: str) -> Optional[str]:
+    """Initialize the workspace and return a warning string when setup fails."""
+    init_output = mgr.init_workspace(workspace=resolved_workspace)
+    if init_output.exit_code == 0 or init_already_registered(init_output):
+        return None
+    reason = (
+        strip_ansi(init_output.stderr).strip()
+        or strip_ansi(init_output.stdout).strip()
+        or f"ws-ckpt init exited with code {init_output.exit_code}"
+    )
+    sep = "" if reason[-1] in ".!?" else "."
+    retry_cmd = shlex.join(
+        ["ws-ckpt", "init", *cli_option_args("--workspace", resolved_workspace)]
+    )
+    return (
+        f"WARNING: Failed to initialize workspace {resolved_workspace}: {reason}{sep} "
+        "Config saved, but checkpoint operations may fail until initialized. "
+        f"Run `{retry_cmd}` to retry."
     )
 
 

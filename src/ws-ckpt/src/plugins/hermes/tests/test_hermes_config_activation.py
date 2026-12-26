@@ -13,7 +13,7 @@ from typing import Any
 import hermes
 import pytest
 from hermes import checkpoint_manager, cron, tools
-from hermes.checkpoint_manager import CheckpointManager
+from hermes.checkpoint_manager import CheckpointManager, CommandOutput
 from hermes.config import HermesPluginConfig
 
 
@@ -26,6 +26,7 @@ class ConfigHarness:
     lines: list[str]
     writes: list[list[str]]
     commands: list[list[str]]
+    init_calls: list[str]
     failure: str = ""
 
     def load(self) -> dict[str, Any]:
@@ -70,6 +71,7 @@ def config_harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ConfigHar
         lines=[cron._build_cron_line(old_workspace, "0 * * * *", "/usr/bin/ws-ckpt")],
         writes=[],
         commands=[],
+        init_calls=[],
     )
     host_config = ModuleType("hermes_cli.config")
     host_config.is_managed = lambda: harness.failure == "managed"
@@ -83,6 +85,11 @@ def config_harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ConfigHar
     monkeypatch.setattr(cron, "_write_crontab", harness.write_cron)
     monkeypatch.setattr(cron.shutil, "which", lambda _command: "/usr/bin/ws-ckpt")
     monkeypatch.setattr(tools, "_run_ws_ckpt_cmd", harness.run_command)
+    def record_init(workspace: str | None = None) -> CommandOutput:
+        harness.init_calls.append(workspace or "")
+        return CommandOutput(0, "initialized", "")
+
+    monkeypatch.setattr(harness.manager, "init_workspace", record_init)
     return harness
 
 
@@ -108,6 +115,7 @@ def test_rejected_update_keeps_active_configuration(
     assert harness.stored == original_stored
     assert harness.lines == original_lines
     assert harness.writes == []
+    assert harness.init_calls == []
 
     # Follow the real hook and command resolution after the rejected update.
     hermes._on_session_start()
@@ -140,6 +148,7 @@ def test_saved_update_activates_configuration_and_preserves_cron_warnings(
     assert harness.manager.config.cron_schedules == expected_schedules
     assert harness.stored["plugins"]["ws-ckpt"]["workspace"] == expected_workspace
     assert harness.stored["plugins"]["ws-ckpt"]["cronSchedules"] == expected_schedules
+    assert harness.init_calls == ([harness.new_workspace] if key == "workspace" else [])
     followup = json.loads(tools.handle_ws_ckpt_checkpoint({"id": "followup"}))
     assert followup["success"] is True
     assert harness.commands[0][2:4] == ["-w", expected_workspace]
@@ -181,6 +190,7 @@ def test_auto_checkpoint_persistence_failure_keeps_existing_setting(
     assert harness.manager.config.auto_checkpoint is True
     assert harness.stored["plugins"]["ws-ckpt"]["autoCheckpoint"] is True
     assert harness.writes == []
+    assert harness.init_calls == []
 
 
 @pytest.mark.parametrize("overlap", ["add", "move", "session_start", "first_load"])
@@ -259,3 +269,43 @@ def test_overlapping_updates_keep_active_saved_and_installed_schedules_together(
     assert h.lines == [
         cron._build_cron_line(workspace, expr, "/usr/bin/ws-ckpt") for expr in schedules
     ]
+
+
+def test_workspace_init_runs_after_migrate_and_outside_config_lock(
+    config_harness: ConfigHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = config_harness
+    init_entered = Event()
+    release_init = Event()
+    seen_lines_at_init: list[str] = []
+
+    def blocking_init(workspace: str | None = None) -> CommandOutput:
+        seen_lines_at_init[:] = list(h.lines)
+        h.init_calls.append(workspace or "")
+        init_entered.set()
+        assert release_init.wait(5)
+        return CommandOutput(0, "initialized", "")
+
+    monkeypatch.setattr(h.manager, "init_workspace", blocking_init)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ws_future = pool.submit(
+            tools.handle_ws_ckpt_config,
+            {"action": "update", "key": "workspace", "value": h.new_workspace},
+        )
+        assert init_entered.wait(5)
+        # Crontab migration already completed before init started.
+        assert seen_lines_at_init == [
+            cron._build_cron_line(h.new_workspace, "0 * * * *", "/usr/bin/ws-ckpt")
+        ]
+        # Concurrent config update acquires plugin_config_lock without blocking on init.
+        concurrent_future = pool.submit(
+            tools.handle_ws_ckpt_config,
+            {"action": "update", "key": "autoCheckpoint", "value": "false"},
+        )
+        concurrent_result = json.loads(concurrent_future.result(timeout=2))
+        assert concurrent_result["success"] is True
+        release_init.set()
+        ws_result = json.loads(ws_future.result(timeout=5))
+        assert ws_result["success"] is True
+        assert h.init_calls == [h.new_workspace]
