@@ -1636,6 +1636,12 @@ def has_package_manager() -> bool:
     return bool(system_package_manager())
 
 
+OPENCLAW_REUSE_ERROR = (
+    "Cannot reuse OpenClaw. Check 'openclaw --version' or retry "
+    "with --force-install-openclaw to reinstall it."
+)
+
+
 def dependency_precheck(args):
     print("\n--- Dependency precheck ---\n")
     print(f"  python={sys.version.split()[0]}")
@@ -1653,8 +1659,10 @@ def dependency_precheck(args):
     node_ok = major >= 22
     npm_ok = command_exists("npm")
     has_openclaw = command_exists("openclaw")
-    # Config-only runs returned above. A real skipped install now needs the CLI.
-    require_cli = args.skip_install_openclaw and not args.dry_run
+    # A pending Node upgrade or a forced reinstall may repair the launcher.
+    require_cli = not args.dry_run and (
+        args.skip_install_openclaw or (node_ok and not args.force_install_openclaw)
+    )
     can_sudo = _is_root() or command_exists("sudo")
 
     node_status = (
@@ -1711,7 +1719,10 @@ def dependency_precheck(args):
             npm_available_after_actions = True
 
         if has_openclaw and not args.force_install_openclaw:
-            print("  openclaw_cli=ok")
+            if require_cli and not openclaw_status:
+                issues.append(OPENCLAW_REUSE_ERROR)
+            else:
+                print("  openclaw_cli=ok")
         elif not npm_available_after_actions:
             issues.append("OpenClaw is missing and npm is not available to install it.")
         elif not can_sudo:
@@ -1830,12 +1841,11 @@ def npm_install_openclaw(args):
 
 def ensure_openclaw(args):
     print("\n--- Checking OpenClaw ---\n")
-    if command_exists("openclaw"):
-        print(f"  openclaw={command_output(['openclaw', '--version']) or 'unknown'}")
-    else:
-        print("  openclaw=missing")
-
     if command_exists("openclaw") and not args.force_install_openclaw:
+        version = command_output(["openclaw", "--version"], require_success=True)
+        if not version and not args.dry_run:
+            raise SystemExit(OPENCLAW_REUSE_ERROR)
+        print(f"  openclaw={version or 'unknown'}")
         print("  [OK] OpenClaw requirement satisfied")
         return
 
@@ -1850,7 +1860,13 @@ def ensure_openclaw(args):
 
     if not command_exists("openclaw"):
         raise SystemExit("openclaw is still missing after npm install.")
-    print(f"  [OK] OpenClaw installed: {command_output(['openclaw', '--version']) or 'unknown'}")
+    version = command_output(["openclaw", "--version"], require_success=True)
+    if not version:
+        raise SystemExit(
+            "Cannot verify OpenClaw after npm install. Check 'openclaw --version' "
+            "and make sure PATH selects the installed CLI."
+        )
+    print(f"  [OK] OpenClaw installed: {version}")
 
 
 def tail_file(path, max_bytes=4000):
