@@ -71,6 +71,50 @@ class BuildKernelSourceCacheTest(unittest.TestCase):
                 ["linux-6.13.4", "linux-6.13.4.tar.xz"],
             )
 
+    def test_failed_refresh_preserves_previous_tree(self) -> None:
+        for failure in ("tar", "missing_makefile", "publish", "restore"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work with spaces"
+                source = work / "linux-6.13.4"
+                source.mkdir(parents=True)
+                (source / ".config").write_bytes(b"keep me")
+                archive = work / "linux-6.13.4.tar.xz"
+                archive.write_bytes(b"cached")
+                script = """
+                    source "$1"
+                    WORK_DIR="$2"
+                    failure="$3"
+                    tar() {
+                        mkdir linux-6.13.4
+                        [ "$failure" != tar ] || return 2
+                        [ "$failure" = missing_makefile ] || touch linux-6.13.4/Makefile
+                    }
+                    mv() {
+                        if [ "${!#}" = "$WORK_DIR/linux-6.13.4" ]; then
+                            [ "$failure" != restore ] || return 1
+                            if [ "$failure" = publish ] && [ ! -e "$WORK_DIR/tried" ]; then
+                                touch "$WORK_DIR/tried"
+                                return 1
+                            fi
+                        fi
+                        command mv "$@"
+                    }
+                    prepare_upstream_source 6.13.4 unused || exit 1
+                """
+                result = subprocess.run(
+                    ["bash", "-c", script, "test", str(SCRIPT), str(work), failure],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(archive.read_bytes(), b"cached")
+                if failure == "restore":
+                    saved, = work.rglob(".config")
+                    self.assertIn(str(saved.parent), result.stderr)
+                    self.assertEqual(saved.read_bytes(), b"keep me")
+                else:
+                    self.assertEqual((source / ".config").read_bytes(), b"keep me")
+                    self.assertEqual(list(work.glob(".linux-*")), [])
+
     def test_valid_cached_source_without_redownload_is_reused(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

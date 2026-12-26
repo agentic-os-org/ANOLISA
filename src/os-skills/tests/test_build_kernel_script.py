@@ -155,7 +155,7 @@ class BuildKernelScriptTestCase(unittest.TestCase):
                     printf '%s' "$2" > "{url_record}"
                     printf 'archive' > linux-6.13.4.tar.xz
                 }}
-                tar() {{ mkdir -p linux-6.13.4; }}
+                tar() {{ mkdir -p linux-6.13.4; touch linux-6.13.4/Makefile; }}
                 command() {{
                     if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                     builtin command "$@"
