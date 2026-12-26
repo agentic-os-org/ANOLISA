@@ -156,7 +156,7 @@ def _redact_observability_value(
             if safe_item is not _DROP:
                 redacted[key] = safe_item
         return redacted
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [
             item
             for item in (

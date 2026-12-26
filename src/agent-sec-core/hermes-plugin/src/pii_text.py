@@ -36,17 +36,19 @@ def text_sha256(text: str) -> str:
 
 def extract_user_text(messages: Any, values: dict[str, Any]) -> str:
     """Extract only the current user input from Hermes hook payloads."""
-    for key in ("user_message", "user_input", "prompt"):
-        value = values.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
+    if isinstance(values, dict):
+        for key in ("user_message", "user_input", "prompt"):
+            value = values.get(key)
+            extracted = _content_to_text(value)
+            if extracted.strip():
+                return extracted
 
-    if not isinstance(messages, list):
+    if not isinstance(messages, (list, tuple)):
         return ""
 
     for message in reversed(messages):
         role = _message_value(message, "role")
-        if role != "user":
+        if not isinstance(role, str) or role.strip().lower() != "user":
             continue
         return _content_to_text(_message_value(message, "content"))
     return ""
@@ -55,16 +57,31 @@ def extract_user_text(messages: Any, values: dict[str, Any]) -> str:
 def _content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
+    if isinstance(content, dict):
+        return _block_to_text(content)
+    if isinstance(content, (list, tuple)):
         parts: list[str] = []
         for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-                continue
-            text = _message_value(item, "text")
-            if isinstance(text, str):
-                parts.append(text)
+            part = _block_to_text(item)
+            if part:
+                parts.append(part)
         return "\n".join(parts)
+    return ""
+
+
+def _block_to_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    text = _message_value(item, "text")
+    if isinstance(text, str):
+        return text
+    if isinstance(text, dict):
+        nested = text.get("value")
+        if isinstance(nested, str):
+            return nested
+    nested_content = _message_value(item, "content")
+    if isinstance(nested_content, str):
+        return nested_content
     return ""
 
 
