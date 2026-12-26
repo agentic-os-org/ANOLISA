@@ -1,5 +1,7 @@
 # Storage resize - 使用示例
 
+使用 `read_disk` 或 `verify_resize` 的脚本需要 Python 3 标准库。请把[云盘查询函数](reference.md#云盘查询函数)复制到相应脚本的 `set -e` 之后。当前容量已达到或超过目标时，跳过该盘的快照和扩容。复查失败时，先核实原盘的云端容量，再继续 OS 操作。
+
 ## 示例一：系统盘在线扩容（NVMe 设备）
 
 ### 场景说明
@@ -24,25 +26,24 @@ echo "   地域：$REGION_ID"
 
 # ========== 步骤 2: 查询系统盘信息 ==========
 echo -e "\n🔍 查询系统盘信息..."
-DISK_INFO=$(aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --InstanceId $INSTANCE_ID \
-  --DiskType system)
-
-SYSTEM_DISK_ID=$(echo "$DISK_INFO" | grep -o '"DiskId": "[^"]*"' | head -1 | cut -d'"' -f4)
-CURRENT_SIZE=$(echo "$DISK_INFO" | grep -o '"Size": [0-9]*' | head -1 | awk '{print $2}')
+DISK_FIELDS=$(read_disk system "$INSTANCE_ID") || exit 1
+IFS=$'\t' read -r SYSTEM_DISK_ID CURRENT_SIZE <<< "$DISK_FIELDS"
 
 echo "   系统盘 ID: $SYSTEM_DISK_ID"
 echo "   当前容量：${CURRENT_SIZE}GB"
 
 # ========== 步骤 3: 执行云平台扩容 ==========
 NEW_SIZE=90
+if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
+    echo "系统盘容量已达标，跳过扩容"
+    exit 0
+fi
 echo -e "\n💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
 
 aliyun ecs ResizeDisk \
-  --DiskId $SYSTEM_DISK_ID \
-  --NewSize $NEW_SIZE \
-  --RegionId $REGION_ID
+  --DiskId "$SYSTEM_DISK_ID" \
+  --NewSize "$NEW_SIZE" \
+  --RegionId "$REGION_ID"
 
 echo "   ✅ 云平台扩容请求已提交"
 
@@ -50,17 +51,7 @@ echo "   ✅ 云平台扩容请求已提交"
 echo -e "\n⏳ 等待云平台扩容完成..."
 sleep 15
 
-# 验证云平台扩容完成
-NEW_DISK_INFO=$(aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --DiskIds "[\"$SYSTEM_DISK_ID\"]")
-
-ACTUAL_SIZE=$(echo "$NEW_DISK_INFO" | grep -o '"Size": [0-9]*' | head -1 | awk '{print $2}')
-echo "   云平台容量：${ACTUAL_SIZE}GB"
-
-if [ "$ACTUAL_SIZE" -ne "$NEW_SIZE" ]; then
-    echo "   ⚠️  云平台容量未达预期，继续尝试..."
-fi
+verify_resize "$SYSTEM_DISK_ID" "$NEW_SIZE" || exit 1
 
 # ========== 步骤 5: OS 内重新扫描设备 ==========
 echo -e "\n🔍 OS 内重新扫描 NVMe 设备..."
@@ -125,12 +116,8 @@ MOUNTPOINT="/data"
 
 # ========== 步骤 1: 查询数据盘信息 ==========
 echo "🔍 查询数据盘信息..."
-DISK_INFO=$(aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --DiskIds "[\"$DISK_ID\"]")
-
-CURRENT_SIZE=$(echo "$DISK_INFO" | grep -o '"Size": [0-9]*' | head -1 | awk '{print $2}')
-DEVICE_NAME=$(echo "$DISK_INFO" | grep -o '"Device": "[^"]*"' | head -1 | cut -d'"' -f4)
+DISK_FIELDS=$(read_disk id "$DISK_ID" Device) || exit 1
+IFS=$'\t' read -r DISK_ID CURRENT_SIZE DEVICE_NAME <<< "$DISK_FIELDS"
 
 echo "   数据盘 ID: $DISK_ID"
 echo "   当前容量：${CURRENT_SIZE}GB"
@@ -138,18 +125,23 @@ echo "   设备名称：$DEVICE_NAME"
 echo "   挂载点：$MOUNTPOINT"
 
 # ========== 步骤 2: 执行云平台扩容 ==========
+if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
+    echo "数据盘容量已达标，跳过扩容"
+    exit 0
+fi
 echo -e "\n💳 执行云盘扩容：${CURRENT_SIZE}GB → ${NEW_SIZE}GB..."
 
 aliyun ecs ResizeDisk \
-  --DiskId $DISK_ID \
-  --NewSize $NEW_SIZE \
-  --RegionId $REGION_ID
+  --DiskId "$DISK_ID" \
+  --NewSize "$NEW_SIZE" \
+  --RegionId "$REGION_ID"
 
 echo "   ✅ 云平台扩容请求已提交"
 
 # ========== 步骤 3: 等待云平台生效 ==========
 echo -e "\n⏳ 等待云平台扩容完成..."
 sleep 15
+verify_resize "$DISK_ID" "$NEW_SIZE" || exit 1
 
 # ========== 步骤 4: OS 内重新扫描设备 ==========
 echo -e "\n🔍 OS 内重新扫描设备..."
@@ -273,29 +265,31 @@ df -h /
 
 ## 示例四：创建快照后备份再扩容
 
+以下示例在目标盘容量低于 90 GB 时提交快照请求。确认快照完成后，再按示例一用同一个 `DISK_ID` 和 `NEW_SIZE` 执行扩容并复查容量。
+
 ```bash
 #!/bin/bash
 set -e
 
 DISK_ID="d-bp1234567890abcdef"
 REGION_ID="cn-hangzhou"
+NEW_SIZE=90
+DISK_FIELDS=$(read_disk id "$DISK_ID") || exit 1
+IFS=$'\t' read -r DISK_ID CURRENT_SIZE <<< "$DISK_FIELDS"
+if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
+    echo "云盘容量已达标，跳过快照和扩容"
+    exit 0
+fi
 SNAPSHOT_NAME="pre-resize-backup-$(date +%Y%m%d-%H%M%S)"
 
 # ========== 步骤 1: 创建快照 ==========
 echo "📸 创建快照备份..."
 
 aliyun ecs CreateSnapshot \
-  --DiskId $DISK_ID \
+  --DiskId "$DISK_ID" \
   --SnapshotName "$SNAPSHOT_NAME"
 
 echo "   ✅ 快照创建请求已提交"
-
-# ========== 步骤 2: 等待快照完成 ==========
-echo -e "\n⏳ 等待快照完成..."
-# 实际使用中应轮询检查快照状态
-
-# ========== 步骤 3: 执行扩容 ==========
-# ...（参考示例一的扩容流程）
 ```
 
 ---
@@ -321,18 +315,23 @@ for DISK_ID in "${DISK_IDS[@]}"; do
     echo "处理磁盘：$DISK_ID"
     echo "========================================"
     
-    # 云平台扩容
+    DISK_FIELDS=$(read_disk id "$DISK_ID") || exit 1
+    IFS=$'\t' read -r DISK_ID CURRENT_SIZE <<< "$DISK_FIELDS"
+    if [ "$CURRENT_SIZE" -ge "$NEW_SIZE" ]; then
+        echo "云盘容量已达标，跳过 $DISK_ID"
+        continue
+    fi
     aliyun ecs ResizeDisk \
-      --DiskId $DISK_ID \
-      --NewSize $NEW_SIZE \
-      --RegionId $REGION_ID
+      --DiskId "$DISK_ID" \
+      --NewSize "$NEW_SIZE" \
+      --RegionId "$REGION_ID"
     
     echo "   ✅ 云平台扩容请求已提交"
     sleep 5
 done
 
-echo -e "\n✅ 所有磁盘云平台扩容请求已提交"
-echo "   请分别登录各实例执行 OS 内扩容操作"
+echo -e "\n✅ 已处理磁盘列表"
+echo "   请逐盘复查云端容量后再执行 OS 内扩容操作"
 ```
 
 ---
@@ -393,11 +392,9 @@ echo "   地域：$REGION_ID"
 echo "   可用区：$ZONE_ID"
 
 # 查询系统盘
-SYSTEM_DISK=$(aliyun ecs DescribeDisks \
-  --RegionId $REGION_ID \
-  --InstanceId $INSTANCE_ID \
-  --DiskType system)
+DISK_FIELDS=$(read_disk system "$INSTANCE_ID" Category) || exit 1
+IFS=$'\t' read -r SYSTEM_DISK_ID CURRENT_SIZE DISK_CATEGORY <<< "$DISK_FIELDS"
 
 echo -e "\n💿 系统盘信息:"
-echo "$SYSTEM_DISK" | grep -E '"DiskId"|"Size"|"Category"'
+echo "   $SYSTEM_DISK_ID  ${CURRENT_SIZE}GB  $DISK_CATEGORY"
 ```
