@@ -426,6 +426,7 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
         (ErrorCode::CwdOccupied, "known_no_effect"),
         (ErrorCode::DiskSpaceInsufficient, "known_no_effect"),
         (ErrorCode::InvalidPath, "known_no_effect"),
+        (ErrorCode::WriteLockConflict, "known_no_effect"),
         (ErrorCode::InternalError, "unknown"),
     ] {
         let code_name = format!("{code:?}");
