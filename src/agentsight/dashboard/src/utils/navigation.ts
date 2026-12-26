@@ -46,6 +46,7 @@ export const NAV_ROUTES: readonly NavRoute[] = [
   { path: HEALTH_PATH, labelKey: 'nav.agentHealth', icon: '🩺', capability: 'agent_health' },
   { path: OBSERVABILITY_PATH, labelKey: 'nav.agentObservability', icon: '📊', capability: 'agent_observability' },
   { path: '/sessions', labelKey: 'nav.sessions', icon: '🗂️', capability: 'sessions' },
+  { path: '/resources', labelKey: 'nav.resources', icon: '📈', capability: 'resource_anomalies' },
   { path: '/savings', labelKey: 'nav.tokenSavings', icon: '⚡', capability: 'token_savings' },
   { path: '/optimization', labelKey: 'nav.optimization', icon: '🔬', capability: 'optimization' },
   { path: '/skills', labelKey: 'nav.skillMetrics', icon: '🧩', capability: 'skills' },

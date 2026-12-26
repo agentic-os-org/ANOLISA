@@ -124,20 +124,7 @@ impl GenAISqliteStore {
             // migration blocks below, which guarantees the columns exist first.
         )?;
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS agent_resource_samples (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp_ns INTEGER NOT NULL,
-                pid INTEGER NOT NULL,
-                agent_name TEXT,
-                cpu_percent REAL NOT NULL,
-                memory_bytes INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_resource_pid_timestamp
-                ON agent_resource_samples(pid, timestamp_ns);
-            CREATE INDEX IF NOT EXISTS idx_resource_timestamp
-                ON agent_resource_samples(timestamp_ns);",
-        )?;
+        super::resource_schema::initialize(&conn)?;
 
         // ── Forward-compatible migrations ──────────────────────────────────────
         // Each block checks for a column's existence before ALTER TABLE, making
@@ -432,7 +419,10 @@ impl GenAISqliteStore {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (resource_count, resource_bytes): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COUNT(*) * 64 FROM agent_resource_samples",
+            "SELECT COUNT(*), COUNT(*) * 80 + (
+                SELECT COALESCE(SUM(octet_length(anomalies)), 0)
+                FROM agent_resource_samples WHERE anomalies IS NOT NULL
+             ) FROM agent_resource_samples",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -531,7 +521,7 @@ impl GenAISqliteStore {
                 expired_before,
             ),
             PruneTable::Resources => (
-                "SELECT id, 64 FROM agent_resource_samples
+                "SELECT id, 80 + COALESCE(octet_length(anomalies), 0) FROM agent_resource_samples
                  WHERE ?1 IS NULL OR timestamp_ns < ?1
                  ORDER BY timestamp_ns, id LIMIT ?2",
                 "DELETE FROM agent_resource_samples WHERE id = ?1

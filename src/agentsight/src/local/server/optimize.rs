@@ -1378,6 +1378,8 @@ mod tests {
         );
         let storage_config = StorageConfig::default();
         let local_state = web::Data::new(super::super::LocalState {
+            #[cfg(target_os = "macos")]
+            resource: Default::default(),
             trajectory_store: Arc::new(RwLock::new(None)),
             db_path,
             storage_budget: Arc::new(crate::storage_budget::StorageBudget::new(

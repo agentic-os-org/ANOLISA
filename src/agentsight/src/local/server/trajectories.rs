@@ -399,6 +399,8 @@ mod tests {
         let db_path = PathBuf::from("/nonexistent/trajectories.db");
         let storage_config = StorageConfig::default();
         web::Data::new(LocalState {
+            #[cfg(target_os = "macos")]
+            resource: Default::default(),
             trajectory_store: Arc::new(RwLock::new(store)),
             database_manager: manager(&db_path),
             db_path,
@@ -419,6 +421,8 @@ mod tests {
     ) -> web::Data<LocalState> {
         let storage_config = StorageConfig::default();
         web::Data::new(LocalState {
+            #[cfg(target_os = "macos")]
+            resource: Default::default(),
             trajectory_store: Arc::new(RwLock::new(Some(store))),
             database_manager: manager(&db_path),
             db_path,
@@ -440,6 +444,8 @@ mod tests {
     ) -> web::Data<LocalState> {
         let storage_config = StorageConfig::default();
         web::Data::new(LocalState {
+            #[cfg(target_os = "macos")]
+            resource: Default::default(),
             trajectory_store: Arc::new(RwLock::new(Some(store))),
             database_manager: manager(&db_path),
             db_path,

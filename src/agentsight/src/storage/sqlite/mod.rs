@@ -33,6 +33,7 @@ pub use token_consumption::{
 pub use http::HttpStore;
 
 // Re-export GenAI SQLite storage
+pub(crate) use genai::ResourceDetails;
 pub use genai::{
     GenAISqliteStore, PendingCallInfo, PendingOrigin, ResourceSample, SessionPhase,
     SessionResourceTimeline, SseEnrichment,

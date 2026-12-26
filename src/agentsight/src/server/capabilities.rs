@@ -51,7 +51,7 @@ fn detect_capabilities(
     enforcement: bool,
     token_savings: bool,
 ) -> Vec<&'static str> {
-    let mut caps = vec!["agent_observability", "sessions"];
+    let mut caps = vec!["agent_observability", "sessions", "resource_anomalies"];
     if token_savings {
         caps.push("token_savings");
     }
@@ -141,6 +141,7 @@ mod tests {
             vec![
                 "agent_observability",
                 "sessions",
+                "resource_anomalies",
                 "optimization",
                 "skills",
                 "reuse_labels",
@@ -159,6 +160,7 @@ mod tests {
             vec![
                 "agent_observability",
                 "sessions",
+                "resource_anomalies",
                 "token_savings",
                 "optimization",
                 "skills",
