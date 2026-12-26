@@ -110,6 +110,43 @@ records and native messages/model requests are retained; runtime directories and
 the owned daemon container are removed. Multi-block/media, managed MCP and
 background PII result delivery require separate native acceptance.
 
+## Check native subagent identity
+
+Use the [probe](../../../src/aw/tests/subagent_probe.py) to check which parent
+call started each of two concurrent subagents of the same type. A loopback
+model issues both `Agent` calls in one turn. It waits for both child requests
+before it returns two distinct results. The probe uses a temporary home and
+workspace. It needs no model credentials or AW Service.
+
+On Linux, install Python 3.11 or later. Put the CLI under test on `PATH`.
+Run the corresponding command from the repository root.
+
+```bash
+python3 -B src/aw/tests/subagent_probe.py claude
+python3 -B src/aw/tests/subagent_probe.py kimi
+```
+
+Check that the JSON summary shows `parent_calls` and `child_results` equal to 2.
+The probe checks all callbacks in one native session.
+
+| CLI tested | `child_identity` | Native evidence |
+| --- | --- | --- |
+| Claude Code 2.1.228 | `linked` | Each `tool_use_id` has a distinct `PostToolUse.tool_response.agentId`. The same `agent_id` appears at `SubagentStart` and `SubagentStop`. |
+| Kimi Code CLI 2.10.0 | `unknown` | Each parent call has a `tool_call_id`. The two same-name children have no stable ID in their lifecycle callbacks. |
+
+Both report `terminal_status` as `unknown`. A launch acknowledgement or a
+message cannot confirm success, failure or cancellation. Never assign results
+by name, time, callback order or text.
+
+The probe exits with a nonzero status if requests do not overlap or callback
+counts are wrong. It also rejects conflicting IDs, duplicate stable IDs
+within one callback type and duplicate child results.
+Without stable child IDs, as in Kimi, a replay of one start can replace a
+lost start. The probe sees the same records as for two distinct starts and
+reports `child_identity=unknown`. Check the CLI version and native fields
+before using the mapping.
+The probe leaves the AW Hook catalog unchanged.
+
 ## One native target
 
 Use a clean, committed checkout with manifest-required Python, Node 24.16.0, uv 0.11.13 and SDK dependencies.
