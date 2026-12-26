@@ -1274,6 +1274,8 @@ tools counts once. A mismatch adds `trace_end_turns` to the CSV status and
 shows the recorded count beside the observed count in the console. The
 `trace_end_mismatch` summary counts each affected trial once, even when
 token totals also disagree.
+A second session header also yields `insufficient_evidence`, even if the IDs
+match. The CSV keeps the active branch counts for inspection.
 If a session or trace object exceeds Python's JSON nesting or integer digit
 limit, the audit reports the file and line and marks the trial
 `insufficient_evidence`. Counts from readable records remain in the CSV.
