@@ -1957,16 +1957,21 @@ _NODE_VALUE_FLAGS = frozenset(
     {
         "-C",
         "--conditions",
+        "--disable-warning",
         "--diagnostic-dir",
         "--disable-proto",
         "--dns-result-order",
         "--env-file",
         "--env-file-if-exists",
         "--experimental-loader",
+        "--experimental-default-type",
+        "--experimental-config-file",
         "--heapsnapshot-near-heap-limit",
         "--heapsnapshot-signal",
         "--icu-data-dir",
         "--import",
+        "--inspect-port",
+        "--debug-port",
         "--input-type",
         "--inspect-publish-uid",
         "--loader",
@@ -1980,12 +1985,28 @@ _NODE_VALUE_FLAGS = frozenset(
         "--report-filename",
         "--report-signal",
         "--title",
+        "--watch-path",
+        "--v8-pool-size",
+        "--secure-heap",
+        "--trace-event-categories",
+        "--test-reporter",
+        "--test-reporter-destination",
+        "--allow-fs-read",
+        "--allow-fs-write",
+        "--localstorage-file",
         "--tls-cipher-list",
         "--unhandled-rejections",
         "--use-largepages",
     }
 )
 _NODE_INLINE_CODE_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-c", "--check"})
+_NODE_NO_SCRIPT_FLAGS = frozenset({
+    "--run",
+    "--test",
+    "--build-snapshot",
+    "--build-snapshot-config",
+    "--experimental-sea-config",
+})
 
 
 def _is_openclaw_node_script(script):
@@ -2032,6 +2053,15 @@ def is_openclaw_listener_command(command):
                         extra = tokens[idx].split()
                     tokens = tokens[:idx] + extra + tokens[idx + 1 :]
                 continue
+            if (tok.startswith("-S") and tok != "-S") or tok.startswith("--split-string="):
+                split_used = True
+                value = tok[2:] if tok.startswith("-S") else tok.split("=", 1)[1]
+                try:
+                    extra = shlex.split(value)
+                except ValueError:
+                    extra = value.split()
+                tokens = tokens[:idx] + extra + tokens[idx + 1 :]
+                continue
             if tok in ("-u", "--unset", "-C", "--chdir", "-P"):
                 idx += 2
                 continue
@@ -2056,6 +2086,8 @@ def is_openclaw_listener_command(command):
                 j += 1
                 break
             if tok in _NODE_INLINE_CODE_FLAGS or tok.startswith(("--eval=", "--print=")):
+                return False
+            if tok in _NODE_NO_SCRIPT_FLAGS or tok.startswith("--test-"):
                 return False
             if tok in _NODE_VALUE_FLAGS:
                 j += 2
