@@ -187,7 +187,7 @@ def main():
                 total += 1
                 try:
                     m = measure(atif_json)
-                except (json.JSONDecodeError, AttributeError, TypeError):
+                except (ValueError, RecursionError, AttributeError, TypeError):
                     unparsable += 1
                     continue
 
