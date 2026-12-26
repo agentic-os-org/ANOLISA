@@ -35,6 +35,13 @@ pub fn is_codex_rollout(events: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Prefer the current session ID, falling back to the legacy ID.
+pub fn session_meta_id<'a>(session_id: Option<&'a str>, id: Option<&'a str>) -> Option<&'a str> {
+    session_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| id.filter(|id| !id.is_empty()))
+}
+
 /// Version 1 complements the byte count so every pre-classification (raw size)
 /// entry is rescanned. The store compares mtime separately.
 pub(crate) fn scan_fingerprint_v1(file_size: i64) -> i64 {
@@ -203,11 +210,11 @@ pub fn convert_codex_events(
         match envelope_type(e) {
             "session_meta" => {
                 if session_id.is_none() {
-                    session_id = payload
-                        .get("session_id")
-                        .or_else(|| payload.get("id"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
+                    session_id = session_meta_id(
+                        payload.get("session_id").and_then(|v| v.as_str()),
+                        payload.get("id").and_then(|v| v.as_str()),
+                    )
+                    .map(String::from);
                 }
                 if version.is_none() {
                     version = payload
@@ -849,6 +856,66 @@ fn payload_type_str(payload: &serde_json::Value) -> &str {
 mod tests {
     use super::*;
     use crate::qoder::load_jsonl_events;
+
+    #[test]
+    fn session_meta_id_prefers_the_current_id() {
+        assert_eq!(session_meta_id(Some("x"), Some("y")), Some("x"));
+    }
+
+    #[test]
+    fn session_meta_id_falls_back_to_the_legacy_id() {
+        assert_eq!(session_meta_id(None, Some("y")), Some("y"));
+        assert_eq!(session_meta_id(Some(""), Some("x")), Some("x"));
+    }
+
+    #[test]
+    fn session_meta_id_ignores_empty_ids() {
+        assert_eq!(session_meta_id(None, None), None);
+        assert_eq!(session_meta_id(Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn later_session_meta_supplies_a_missing_id() {
+        let content = r#"{"type":"session_meta","payload":{"cwd":"/work"}}
+{"type":"session_meta","payload":{"id":"later"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Hello"}}"#;
+        let trajectory = convert_codex_events(&load_jsonl_events(content), "codex").unwrap();
+        assert_eq!(trajectory.session_id.as_deref(), Some("later"));
+    }
+
+    #[test]
+    fn session_meta_prefers_the_first_nonempty_string_id() {
+        for (metadata, expected) in [
+            (
+                serde_json::json!({"session_id": null, "id": "legacy"}),
+                Some("legacy"),
+            ),
+            (
+                serde_json::json!({"session_id": "", "id": "legacy"}),
+                Some("legacy"),
+            ),
+            (
+                serde_json::json!({"session_id": 9, "id": "legacy"}),
+                Some("legacy"),
+            ),
+            (
+                serde_json::json!({"session_id": "current", "id": "legacy"}),
+                Some("current"),
+            ),
+            (serde_json::json!({"id": ""}), None),
+            (serde_json::json!({}), None),
+            (serde_json::json!("not an object"), None),
+        ] {
+            let content = format!(
+                "{}\n{}",
+                serde_json::json!({"type": "session_meta", "payload": metadata}),
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Hello"}}"#,
+            );
+            let trajectory = convert_codex_events(&load_jsonl_events(&content), "codex").unwrap();
+            assert_eq!(trajectory.session_id.as_deref(), expected, "{content}");
+            assert_eq!(trajectory.steps.len(), 1);
+        }
+    }
 
     /// Fixture modeled on a real `~/.codex/sessions/**/rollout-*.jsonl` file.
     fn fixture_events() -> Vec<serde_json::Value> {
