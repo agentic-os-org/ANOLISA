@@ -467,7 +467,12 @@ results lack those digests, start a new batch for tasks with grader files
 and retained grades, including failing grades. Tasks without grader files
 and retries that discard all errors and retain no grades can still resume.
 
-The grader code check covers the selected file at batch selection time.
+A queued trial compiles only the grader source bytes that match the digest
+recorded at selection. The worker checks the file again after loading.
+On a mismatch it leaves the trace ungraded and reports `grader_rc_75`.
+Restore the selected file and use `--resume-from DIR --retry-failed`
+to rerun affected trials, or start a new batch for the new revision.
+
 Imported helpers and other external fixtures are outside its scope.
 Check other unrecorded inputs before the first resume, since the next
 checkpoint records them as the baseline.

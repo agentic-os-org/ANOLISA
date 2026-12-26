@@ -14,14 +14,16 @@
 
 """A resumed batch must not merge scores from different judges or agent models."""
 
+import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from ce_runner import batch_runner, run_task
+from ce_runner import batch_runner, pipeline, run_task, sandbox
 from tests.test_batch_resume import _make_batch_args, _make_task_dir, _patch_batch_env
 
 Batch = tuple[Path, Path, list, list, dict, Callable[..., None]]
@@ -462,3 +464,33 @@ def test_invalid_saved_model_id_preserves_the_checkpoint(
     assert error.value.code == 1
     assert not gateway and not work
     assert path.read_bytes() == before
+
+
+def test_queued_grade_keeps_the_selected_digest(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks, traces, _, _, _, run = batch
+    grader = tasks / "T001" / "grader.py"
+    grader.write_bytes(b"original")
+    commands = []
+
+    def convert(*args: Any, **kwargs: Any) -> bool:
+        grader.write_bytes(b"replacement")
+        return True
+
+    def launch(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        commands.append(cmd)
+        return SimpleNamespace(returncode=75)
+
+    monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", sandbox.convert_and_grade_sandbox)
+    monkeypatch.setattr(pipeline, "phase_convert", convert)
+    monkeypatch.setattr(pipeline, "archive_session_alongside_trace", lambda *args: "")
+    monkeypatch.setattr(pipeline, "subprocess", SimpleNamespace(run=launch, DEVNULL=-3))
+    run("judge-a")
+    (command,) = commands
+    expected = command[command.index("--expected-grader-sha256") + 1]
+    assert expected == hashlib.sha256(b"original").hexdigest()
+    results = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    trial = results[0]["trials"][0]
+    assert trial["error"] == "grader_rc_75"
+    assert not trial["passed"]

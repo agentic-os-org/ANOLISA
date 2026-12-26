@@ -45,7 +45,7 @@ from ._common import (OPENCLAW_CONFIG, _REPO_DIR, _resolve_openclaw_config_path,
                        make_trace_dir, parse_positive_float_env,
                        require_valid_config, resolve_cli_path,
                        resolve_config_file_path, resolve_task_paths_within_root,
-                       task_agent_id, validate_task_dir_name,
+                       task_agent_id, task_grader_digest, validate_task_dir_name,
                        validate_task_id, validate_trace_prefix)
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
@@ -288,14 +288,9 @@ def _collect_task_inputs(
             attachments = _prompt_file_digests(task, task_yaml)
             if attachments:
                 metadata[task_id]["task_attachment_sha256"] = attachments
-            # Match the pinned get_grader lookup, including renamed task folders.
-            grader = Path(directory).parent / task_id / "grader.py"
-            if not grader.exists():
-                grader = Path(directory) / "grader.py"
-            if grader.is_file():
-                with grader.open("rb") as source:
-                    digest = hashlib.file_digest(source, "sha256")
-                metadata[task_id]["task_grader_sha256"] = digest.hexdigest()
+            digest = task_grader_digest(Path(directory), task_id)
+            if digest is not None:
+                metadata[task_id]["task_grader_sha256"] = digest
     return task_yamls, directory_map, metadata
 
 
@@ -1282,6 +1277,7 @@ def _run_batch(
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
                     dialogue=exec_result.get("dialogue"),
+                    expected_grader_sha256=task_meta[task_id].get("task_grader_sha256", "missing"),
                 )
                 grade_futures[gfut] = (task_id, trial, timer, sid, session_file)
                 log(f"  >> grading {task_id} trial {trial}")
