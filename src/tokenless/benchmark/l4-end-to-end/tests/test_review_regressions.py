@@ -1934,6 +1934,33 @@ def test_run_report_treats_input_directories_as_literal_paths(
     assert report(runs, configs) == plain
 
 
+def test_tokenless_activation_requires_json_true(tmp_path: Path) -> None:
+    evidence = (
+        tmp_path / "host1/out/repeat-1/arm-b/run/openclaw-tokenless-evidence"
+    )
+    evidence.mkdir(parents=True)
+    raw_records = {
+        "true": b'{"strong": true}',
+        "false": b'{"strong": false}',
+        "string_false": b'{"strong": "false"}',
+        "one": b'{"strong": 1}',
+        "null": b'{"strong": null}',
+        "empty": b"{}",
+        "malformed": b"{",
+        "non_object_true": b"true",
+        "non_object_array": b"[true]",
+        "non_utf8": b'{"strong": true, "note": "' + b"\xff\xfe" + b'"}',
+    }
+    for name, payload in raw_records.items():
+        (evidence / f"{name}.json").write_bytes(payload)
+
+    result = load_analysis("analyze_runs").tokenless_activation(
+        str(tmp_path), {"host1": "host1"}
+    )
+
+    assert result == {"host1": {"instances": 10, "strong": 1}}
+
+
 def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -> None:
     solve = load_analysis("analyze_solve_rate")
     host = tmp_path / "host1"
