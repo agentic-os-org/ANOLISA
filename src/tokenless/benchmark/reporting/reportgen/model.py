@@ -70,6 +70,11 @@ class Row:
     resolved_set_hash: str | None = None
     # 目录级导入状态不属于任何测量行的成绩或限制。
     unbound_score_directories: list[tuple[str, int]] = field(default_factory=list)
+    worker_output_varies: bool = False
+
+    @property
+    def has_multiple_outputs(self):
+        return self.worker_output_varies or len(self.output_hashes) > 1
 
     @property
     def rate(self):
@@ -145,6 +150,7 @@ def combine(rows):
                 )
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
+            existing.worker_output_varies |= row.worker_output_varies
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))
             existing.unbound_score_directories = list(
                 dict.fromkeys([*existing.unbound_score_directories, *row.unbound_score_directories])
@@ -185,7 +191,7 @@ def combine(rows):
             outputs.setdefault(row.independent_key, set()).add(row.output_hash)
     for row in grouped.values():
         row.output_hashes = sorted(outputs.get(row.independent_key, []))
-        if len(row.output_hashes) > 1:
+        if row.has_multiple_outputs:
             row.notes.append("同一输入观察到不同输出；不能声明确定性")
     return sorted(
         grouped.values(),

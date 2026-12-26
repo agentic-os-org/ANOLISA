@@ -42,7 +42,7 @@ def independent(rows):
     for aliases in grouped.values():
         outputs = {(row.output_hash, row.before, row.after) for row in aliases}
         if len(outputs) != 1 or any(
-            row.rate is None or len(row.output_hashes) > 1 for row in aliases
+            row.rate is None or row.has_multiple_outputs for row in aliases
         ):
             continue
         observation = deepcopy(aliases[0])

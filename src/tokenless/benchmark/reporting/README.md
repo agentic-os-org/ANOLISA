@@ -64,6 +64,12 @@ remain visible for provenance; different outputs are excluded from stable
 summaries. PureStage facts and latency remain unmeasured when only Router
 measurements exist. Timing descriptions retain their actual measurement bases.
 
+An L1 worker can retain only the last output of repeated calls. When
+`unique_output_hashes` exceeds one, the report flags that row and excludes
+the input from stable savings and paired comparisons for that configuration.
+A missing or null count leaves the existing cross-row checks in effect.
+A supplied count must be a positive integer.
+
 Optional model-result directories contain `plan.json` and `stats.json` generated
 by the evaluator. Only matching layer, row, product, mode and both original-input
 and processed-output hashes are attached. A score for the same name but different input is not reused.
