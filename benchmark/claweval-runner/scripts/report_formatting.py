@@ -94,6 +94,22 @@ def classification_error(report: dict[str, Any]) -> str | None:
     return None
 
 
+def fallback_failure_reason(report: dict[str, Any]) -> str | None:
+    """Summarize up to two recorded explanations when there is no classification."""
+    reasons = report.get("failure_reason")
+    if not isinstance(reasons, list):
+        return None
+    snippets = []
+    for item in reasons:
+        if isinstance(item, dict):
+            message = item.get("reasoning", item.get("message", ""))
+            if message:
+                snippets.append(str(message)[:80])
+                if len(snippets) == 2:
+                    break
+    return "; ".join(snippets) or None
+
+
 def extract_failure_info(report: dict[str, Any] | None) -> str:
     """Extract failure reason from a trial report.
 
@@ -117,17 +133,7 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
     elif reason:
         result = reason
     else:
-        reasons = report.get("failure_reason", [])
-        if isinstance(reasons, list) and reasons:
-            snippets = []
-            for r in reasons:
-                if isinstance(r, dict):
-                    msg = r.get("reasoning", r.get("message", ""))
-                    if msg:
-                        snippets.append(str(msg)[:80])
-            result = "; ".join(snippets[:2]) if snippets else "unknown"
-        else:
-            return "unknown"
+        result = fallback_failure_reason(report) or "unknown"
     # csv.writer quotes delimiters without changing the diagnostic text.
     return result
 
