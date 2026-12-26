@@ -664,7 +664,7 @@ swe-runner analyze-traces \
 
 与 `--run-metadata` 同时指定 `--openclaw-profiles-dir` 时，trace 采集会直接扫描该目录，
 覆盖 `run_metadata.json` 中记录的 `openclaw_profile_dirs` 路径，同时保留记录的
-`session_ids` 与实例绑定关系。
+`session_ids` 与实例绑定关系。未显式指定目录时，优先使用记录中的各个 profile 路径。
 
 `--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
 正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。

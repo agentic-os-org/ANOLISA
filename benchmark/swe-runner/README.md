@@ -747,7 +747,8 @@ swe-runner analyze-traces \
 When `--openclaw-profiles-dir` is passed with `--run-metadata`, trace collection
 scans that directory instead of the `openclaw_profile_dirs` paths recorded in
 `run_metadata.json`, while keeping the recorded `session_ids` and instance
-bindings.
+bindings. Without the override, collection uses the recorded per-profile
+paths when available.
 
 `--openclaw-profiles-dir` and `--end` require `--start` or `--run-metadata`.
 Both normal and `--dry-run` invocations reject invalid collection options before
