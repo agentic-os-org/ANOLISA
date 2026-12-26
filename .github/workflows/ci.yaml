@@ -317,12 +317,14 @@ jobs:
           sparse-checkout: |
             /scripts/check-component-versions.py
             /tests/test-check-component-versions.sh
+            /tests/test_check_component_versions.py
             Cargo.toml
             component*.toml*
             /deprecated/copilot-shell/package.json
             /src/agent-memory/adapters/**/*.json
             /src/agent-memory/config/
             /src/agent-sec-core/openclaw-plugin/package.json
+            /src/ktuner/ktuner.spec.in
             /src/os-skills/cosh-extension.json
             /src/tokenless/adapters/**/*.in
             /src/ws-ckpt/src/plugins/openclaw/package*.json
@@ -333,6 +335,9 @@ jobs:
 
       - name: Regression test tokenless catalog version mismatch detection
         run: bash tests/test-check-component-versions.sh
+
+      - name: Regression test ktuner version metadata
+        run: python3 tests/test_check_component_versions.py
 
   check-build-runtime-deps:
     name: Check unified build scripts
