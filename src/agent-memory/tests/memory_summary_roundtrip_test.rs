@@ -536,14 +536,56 @@ fn memory_sessions_preserve_filename_fallback_and_last_header_values() {
     )
     .unwrap();
 
+    std::fs::write(
+        summaries.join("empty.md"),
+        "---\nsession_id: \n---\nempty id",
+    )
+    .unwrap();
+
     let all: Vec<serde_json::Value> =
-        serde_json::from_str(&memory_sessions(&svc, 2).unwrap()).unwrap();
-    assert_eq!(all.len(), 2);
+        serde_json::from_str(&memory_sessions(&svc, 3).unwrap()).unwrap();
+    assert_eq!(all.len(), 3);
     assert_eq!(all[0]["session_id"], "last");
     assert_eq!(all[0]["created_at"], "2026-12-11");
     assert_eq!(all[0]["description"], "note");
-    assert_eq!(all[1]["session_id"], "fallback");
-    assert_eq!(all[1]["created_at"], "");
+    assert_eq!(all[1]["session_id"], "");
+    assert_eq!(all[1]["description"], "empty id");
+    assert_eq!(all[2]["session_id"], "fallback");
+    assert_eq!(all[2]["created_at"], "");
+}
+
+#[test]
+fn memory_sessions_rank_complete_headers_and_skip_invalid_bodies() {
+    use agent_memory::tools::session_history::memory_sessions;
+
+    let (_dir, svc) = service();
+    let summaries = svc.mount.root.join("facts/summary");
+    std::fs::create_dir_all(&summaries).unwrap();
+    std::fs::write(
+        summaries.join("older.md"),
+        "---\ncreated_at: 2025-01-01T00:00:00Z\n---\nold",
+    )
+    .unwrap();
+    let padding = "x".repeat(8192);
+    let late = format!(
+        "---\ncreated_at: 2024-01-01T00:00:00Z\nnotes: {padding}\nsession_id: later\ncreated_at: 2026-01-01T00:00:00Z\n---\n摘要\n{padding}\n37 tool calls"
+    );
+    std::fs::write(summaries.join("later.md"), late).unwrap();
+    let mut invalid = format!("---\ncreated_at: 2027-01-01T00:00:00Z\n---\n{padding}").into_bytes();
+    invalid.push(0xff);
+    std::fs::write(summaries.join("invalid.md"), invalid).unwrap();
+
+    let result: Vec<serde_json::Value> =
+        serde_json::from_str(&memory_sessions(&svc, 1).unwrap()).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0]["session_id"], "later");
+    assert_eq!(result[0]["tool_calls"], 37);
+    assert!(
+        result[0]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("摘要")
+    );
 }
 
 #[test]
