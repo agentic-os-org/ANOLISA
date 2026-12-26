@@ -224,9 +224,10 @@ def json_lines(path: Path) -> Iterable[dict[str, Any]]:
     # Decode each record separately: TextIOWrapper can reject an entire read
     # buffer when a later line contains a torn multibyte character.
     with opener(path, mode="rb") as handle:
-        for line in handle:
+        for index, line in enumerate(handle):
             try:
-                item = json.loads(line.decode("utf-8"))
+                # A file signature is only valid at the start of the stream.
+                item = json.loads(line.decode("utf-8-sig" if index == 0 else "utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 skipped += 1
                 continue
