@@ -126,12 +126,15 @@ def _safe_unlink_file(target: Path, expected_parent: Path) -> None:
             return
     except (OSError, RuntimeError):
         return
-    if target.is_symlink():
+    try:
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+            return
+        if not target.exists() or target.is_dir():
+            return
         target.unlink(missing_ok=True)
+    except OSError:
         return
-    if not target.exists() or target.is_dir():
-        return
-    target.unlink(missing_ok=True)
 
 
 def resolve_openclaw_dir(

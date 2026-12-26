@@ -571,3 +571,29 @@ class TestServiceExecFailures:
         with pytest.raises(SystemExit) as exc:
             _service_exec.main()
         assert exc.value.code == expected_code and "missing-bin" in capsys.readouterr().err
+
+
+def test_cleanup_task_skill_ignores_unlink_errors_and_continues(tmp_path: Path) -> None:
+    from ce_runner.skill_generator import cleanup_task_skill
+
+    state = tmp_path / "state"
+    (state / "mcporter").mkdir(parents=True)
+    workspace = state / "workspace-claweval-t001"
+    workspace.mkdir()
+    mcporter = state / "mcporter" / "claw-eval-t001.json"
+    mcporter.write_text("{}", encoding="utf-8")
+    tools_md = workspace / "TOOLS.md"
+    tools_md.write_text("# tools", encoding="utf-8")
+
+    original = Path.unlink
+
+    def deny_mcporter(self: Path, *args: object, **kwargs: object) -> None:
+        if self == mcporter:
+            raise PermissionError(13, "denied", str(self))
+        original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with patch.object(Path, "unlink", deny_mcporter):
+        cleanup_task_skill("T001", openclaw_dir=state)
+
+    assert mcporter.exists()
+    assert not tools_md.exists()
