@@ -888,6 +888,51 @@ on Linux x86_64. The published 0.3.1 SDKs lack this writer. The host supplies
 one unique key per session lifetime to both policy submission and tool dispatch.
 Keep the original key on queued work. Use a new key when a session is recreated.
 
+#### Select the carrier at deployment
+
+Initialize once in each Python worker process and each Node.js Worker before
+tool dispatch. Use an acknowledged `task` or supply its AW root instance ID.
+If you supply both, the IDs must match. Choose the entry point for your host.
+
+| Host | Call | Disabled result |
+| --- | --- | --- |
+| Python SDK | `aw_sdk.deployment.open_optional_session_carrier(task=task)` | `None` |
+| QwenPaw | `aw_sdk_qwenpaw.open_optional_sight_carrier(task=task)` | `None` |
+| Node.js | `openOptionalSightSessionWriterSync({ task })` from `@anolisa/aw-sdk/tid-carrier` | `null` |
+
+An explicit boolean `enabled` takes precedence. Otherwise, an explicit socket
+path, peer UID, timeout, registration ID, instance key, FD or handoff enables
+Sight. Node.js ignores `undefined` options. With only identity settings or no
+options, set `AW_SIGHT_CARRIER_ENABLED=1` to enable Sight. An unset flag or
+`0` skips native loading, connection and mapping. Other flag values fail
+when the factory reads the flag.
+
+Use a trusted environment. Explicit arguments override environment values.
+For socket delivery, set `AW_SIGHT_CARRIER_PEER_UID` and optionally
+`AW_SIGHT_CARRIER_SOCKET`. Use `AW_SIGHT_CARRIER_AW_INSTANCE_ID` for the
+AW root. Use `AW_SIGHT_CARRIER_REGISTRATION_ID` and
+`AW_SIGHT_CARRIER_INSTANCE_KEY` to check the sender's UUIDs.
+For a launcher FD, supply `fd`, `handoff` and
+the expected registration ID. Omit socket options. Follow the delivery and
+readiness checks below.
+
+For each admitted Task, call `carrier.bind_session(task, session_key)` in
+Python or `writer.bindSession(task, sessionKey)` in Node.js. Run the tool
+with `await binding.run(operation)`. For a direct Python pool submission,
+run `binding.run_sync` on the executing thread. Use `carrier.capture` inside
+the tool for a deferred synchronous callback.
+
+For the QwenPaw plugin, pass `tid_carrier=carrier` to `QwenPawPlugin`.
+Keep `carrier.request(session_id, session_key)` open through reply consumption.
+QwenPaw keeps the last marker during stream close and suspended tool cleanup.
+
+For normal shutdown, stop dispatch and wait for all calls to finish. Close
+each binding with `binding.close()`, then call `carrier.close()` in Python or
+`writer.close()` in Node.js. A busy writer reports `tid_carrier_busy`.
+Wait for pending work before you retry close. To revoke one binding early,
+close that binding. Subsequent protected entries fail with
+`tid_carrier_session_unacknowledged`. Other bindings can continue.
+
 #### Receive a map directly at worker startup
 
 Call the optional SDK client once in the worker that writes the table, before
@@ -1161,10 +1206,19 @@ try {
 }
 ```
 
-`close()` permanently rejects new calls with `tid_carrier_closed`. Keep the
-Task open until all accepted calls finish. To cancel work in progress, pass
-the Task signal to each tool. Use `AbortSignal.any` to include a tool's own
-signal. Enforce access independently at the point of use.
+By default, `AsyncSessionCarrier` lets accepted calls finish after
+`binding.close()`. New calls fail with `tid_carrier_closed`. Keep the Task
+open until all accepted calls finish.
+
+The optional Sight writer uses `revokeOnClose: true`. You can also pass
+this option to `new AsyncSessionCarrier(publish, { revokeOnClose: true })`.
+Closing a binding immediately rejects new calls and bound callback entry
+with `tid_carrier_session_unacknowledged`. The carrier stops publishing
+the key on resumption. A pending call that would succeed rejects with the
+same error when it settles. Ordinary Promise continuations can still run
+without the marker. Use `bindCallback` for each protected entry and pass
+the Task signal to each tool for cancellation. Use `AbortSignal.any` to
+include a tool's own signal. Enforce access independently at the point of use.
 
 The carrier records the active dispatch when Node creates an asynchronous
 resource. It publishes that identity on callback entry and restores the

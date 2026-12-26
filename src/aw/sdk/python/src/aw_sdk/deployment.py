@@ -8,9 +8,14 @@ import os
 import re
 import stat
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 from aw_sdk.configuration import claude_transport_hints
 from aw_sdk.transport import AwError
+
+if TYPE_CHECKING:
+    from aw_sdk.client import Task
+    from aw_sdk.sight_session_writer import SightSessionCarrier
 
 LIMIT = 4 * 1024 * 1024
 # Unicode White_Space excludes the U+001C–U+001F controls removed by str.strip().
@@ -405,3 +410,54 @@ def bind_release(document: dict, installed: str) -> None:
             if installed not in pins:
                 raise AwError("source_probe_package_mismatch")
             target["code_sha256"] = pins[installed]
+
+
+class SightDeployment(TypedDict, total=False):
+    """Trusted worker settings. A Task or an AW ID alone leaves Sight disabled."""
+
+    enabled: bool
+    task: "Task"
+    aw_instance_id: str
+    peer_uid: int
+    socket_path: str
+    registration_id: str
+    instance_key: str
+    timeout_ms: int
+    fd: int
+    handoff: list
+
+
+def sight_enabled(options: SightDeployment) -> bool:
+    """Only explicit carrier settings or AW_SIGHT_CARRIER_ENABLED=1 opt in."""
+    if "enabled" in options:
+        if type(options["enabled"]) is not bool:
+            raise AwError("tid_carrier_invalid_call")
+        return options["enabled"]
+    if options.keys() - SightDeployment.__annotations__.keys():
+        raise AwError("tid_carrier_invalid_call")
+    if options.keys() - {"task", "aw_instance_id"}:
+        return True
+    flag = os.environ.get("AW_SIGHT_CARRIER_ENABLED", "0")
+    if flag not in ("0", "1"):
+        raise AwError("tid_carrier_invalid_call")
+    return flag == "1"
+
+
+def sight_peer_uid(options: SightDeployment) -> int:
+    if "peer_uid" in options:
+        return options["peer_uid"]
+    value = os.environ.get("AW_SIGHT_CARRIER_PEER_UID", "")
+    if not re.fullmatch(r"[0-9]{1,10}", value):
+        raise AwError("tid_carrier_invalid_call")
+    return int(value)
+
+
+def open_optional_session_carrier(
+    **options: Unpack[SightDeployment],
+) -> "SightSessionCarrier | None":
+    """Skip even the optional Linux writer import on unconfigured workers."""
+    if not sight_enabled(options):
+        return None
+    from aw_sdk.sight_session_writer import SightSessionCarrier
+
+    return SightSessionCarrier.from_deployment(**options)

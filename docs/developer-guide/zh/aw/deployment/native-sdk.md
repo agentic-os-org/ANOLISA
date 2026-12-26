@@ -676,6 +676,45 @@ SDK 在本地计算 SHA-256，AW 仅收到
 已发布的 0.3.1 SDK 尚未提供此写入器。宿主为每次会话生命周期提供唯一键，
 向策略下发端和工具派发端传递同一个键。排队任务保留原键。重建会话时使用新键。
 
+#### 按部署配置选用载体
+
+派发工具前，在每个 Python 工作进程和每个 Node.js Worker 中各初始化一次。
+传入已确认准入的 `task` 或它所属的 AW 根实例 ID。两者同时提供时，ID 必须一致。
+按宿主选择入口。
+
+| 宿主 | 调用 | 关闭时的返回值 |
+| --- | --- | --- |
+| Python SDK | `aw_sdk.deployment.open_optional_session_carrier(task=task)` | `None` |
+| QwenPaw | `aw_sdk_qwenpaw.open_optional_sight_carrier(task=task)` | `None` |
+| Node.js | 从 `@anolisa/aw-sdk/tid-carrier` 导入并调用 `openOptionalSightSessionWriterSync({ task })` | `null` |
+
+显式布尔参数 `enabled` 优先。省略该参数时，显式传入 socket 路径、对端 UID、超时、
+登记 ID、实例键、FD 或交付数据中的任一项即可启用 Sight。Node.js 忽略值为 `undefined` 的选项。
+只传身份信息或未传参数时，设置 `AW_SIGHT_CARRIER_ENABLED=1` 启用 Sight。
+该变量未设置或值为 `0` 时，工厂跳过原生依赖加载、连接和映射。工厂读到其他值时报错。
+
+使用可信环境。显式参数优先于对应环境变量。
+通过 socket 交付时，设置 `AW_SIGHT_CARRIER_PEER_UID`，按需设置 `AW_SIGHT_CARRIER_SOCKET`。
+用 `AW_SIGHT_CARRIER_AW_INSTANCE_ID` 指定 AW 根实例。
+用 `AW_SIGHT_CARRIER_REGISTRATION_ID` 和 `AW_SIGHT_CARRIER_INSTANCE_KEY` 核对发送方的 UUID。
+使用启动器交付的 FD 时，提供 `fd`、`handoff` 和预期登记 ID，省略 socket 选项。
+按下文要求核验交付和就绪状态。
+
+对每个已准入的 Task，在 Python 中调用 `carrier.bind_session(task, session_key)`，
+在 Node.js 中调用 `writer.bindSession(task, sessionKey)`。用 `await binding.run(operation)` 执行工具。
+直接向 Python 线程池提交任务时，在执行线程调用 `binding.run_sync`。
+需要延后调用同步回调时，在工具内用 `carrier.capture` 绑定回调。
+
+使用 QwenPaw 插件时，向 `QwenPawPlugin` 传入 `tid_carrier=carrier`。
+在 `carrier.request(session_id, session_key)` 上下文中处理完整回复。
+QwenPaw 在关闭流和清理已挂起的工具时保留最后一次标记。
+
+正常退出时，停止派发，等待全部调用结束。用 `binding.close()` 逐一关闭绑定，
+再调用 Python 的 `carrier.close()` 或 Node.js 的 `writer.close()`。
+写入器忙时报告 `tid_carrier_busy`。等待在途任务完成后再重试关闭。
+如需提前撤销某个绑定，关闭该绑定。后续受保护的入口会报 `tid_carrier_session_unacknowledged`。
+其他绑定仍可继续使用。
+
 #### 在工作进程启动时直接接收标记表
 
 在实际写表的工作进程中，派发工具前调用一次可选的 SDK 客户端。
@@ -903,7 +942,14 @@ try {
 }
 ```
 
-`close()` 只阻止新调用，后续调用均返回 `tid_carrier_closed` 错误。在已接收的调用全部结束前，保持 Task 有效。
+默认情况下，调用 `binding.close()` 后，`AsyncSessionCarrier` 允许已接收的调用完成。
+新调用会报 `tid_carrier_closed`。在已接收的调用全部结束前，保持 Task 有效。
+
+可选 Sight 写入器使用 `revokeOnClose: true`。也可以用
+`new AsyncSessionCarrier(publish, { revokeOnClose: true })` 选择此行为。
+关闭绑定后，新调用和已绑定回调的入口立即报 `tid_carrier_session_unacknowledged`。
+在途调用恢复时，载体停止发布该键。原本会成功的在途调用在结束时报同一个错误。
+普通 Promise 后续代码仍可在没有标记的情况下执行。用 `bindCallback` 绑定每个受保护的入口。
 如需取消在途操作，将 Task 的取消信号传给各工具。工具另有取消信号时，用 `AbortSignal.any` 合并。
 在实际访问资源时独立执行权限检查。
 

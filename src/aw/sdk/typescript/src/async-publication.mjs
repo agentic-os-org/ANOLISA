@@ -47,6 +47,10 @@ export class AsyncPublication {
     this.#publish = publish;
   }
 
+  get busy() {
+    return this.#pending !== 0;
+  }
+
   #write(value) {
     const result = this.#publish(value);
     if (result === true) return;

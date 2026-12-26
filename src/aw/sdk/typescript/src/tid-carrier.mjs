@@ -87,6 +87,20 @@ function keyIdentity(task, sessionKey) {
   return Object.freeze({ instanceId: binding.instance_id, sessionKey });
 }
 
+function captureScope(task, instanceId) {
+  const { instance, binding, connection, signal } = task;
+  const scopeId = binding.instance_id;
+  if (!validId(scopeId)) throw new AwError("tid_carrier_binding_mismatch");
+  const { handle } = connection;
+  const root = handle.binding;
+  // A replacement must never renew a retained dispatch, even with the same IDs.
+  let valid = true;
+  return () => valid &&= task.instance === instance && task.signal === signal &&
+    !signal?.aborted && task.connection === connection && task.binding === binding &&
+    binding.instance_id === scopeId && connection.handle === handle && handle.binding === root &&
+    root.instance_id === instanceId && task._activeScope();
+}
+
 function addon() {
   try {
     return createRequire(import.meta.url)("./tid-carrier.node");
@@ -205,11 +219,17 @@ function checkOperation(operation, arity, expected) {
 /** One writer per event loop. Dispatch again at every native worker entry. */
 export class AsyncSessionCarrier {
   #publication;
+  #revokeOnClose;
 
-  constructor(publish) {
+  constructor(publish, { revokeOnClose = false } = {}) {
+    this.#revokeOnClose = revokeOnClose;
     if (typeof publish !== "function" || types.isProxy(publish) || deferred(publish))
       throw new AwError("tid_carrier_invalid_writer");
     this.#publication = new AsyncPublication(publish);
+  }
+
+  get busy() {
+    return this.#publication.busy;
   }
 
   /** Bind a listener to the active dispatch until its operation settles. */
@@ -218,13 +238,14 @@ export class AsyncSessionCarrier {
     return this.#publication.bind(callback);
   }
 
-  /** Close stops new calls. Operations already in progress keep their original Task. */
+  /** By default close drains accepted calls. Sight bindings revoke on close. */
   bindSession(task, sessionKey) {
     if (arguments.length !== 2) throw new AwError("tid_carrier_binding_mismatch");
-    let dispatch = this.#capture(task, sessionKey);
+    const revoke = this.#revokeOnClose;
+    let dispatch = this.#capture(task, sessionKey, () => !revoke || !!dispatch);
     return Object.freeze({
       async run(operation) {
-        if (!dispatch) throw new AwError("tid_carrier_closed");
+        if (!dispatch) throw new AwError(revoke ? "tid_carrier_session_unacknowledged" : "tid_carrier_closed");
         checkOperation(operation, arguments.length, 1);
         return dispatch(operation);
       },
@@ -237,18 +258,11 @@ export class AsyncSessionCarrier {
     return this.#capture(task, sessionKey)(operation);
   }
 
-  #capture(task, sessionKey) {
+  #capture(task, sessionKey, active = () => true) {
     const marker = keyIdentity(task, sessionKey);
-    const { instance, binding, connection, signal } = task;
-    const scopeId = binding.instance_id;
-    const { handle } = connection;
-    const root = handle.binding;
-    // A replacement must never renew a retained dispatch, even with the same IDs.
-    let valid = true;
-    const live = () => valid &&= task.instance === instance && task.signal === signal &&
-      !signal?.aborted && task.connection === connection && task.binding === binding &&
-      binding.instance_id === scopeId && connection.handle === handle && handle.binding === root &&
-      root.instance_id === marker.instanceId && task._activeScope();
+    const { signal } = task;
+    const admitted = captureScope(task, marker.instanceId);
+    const live = () => active() && admitted();
     return async operation => {
       try {
         return await this.#publication.run(marker, live, operation);
@@ -271,7 +285,7 @@ export class SessionCarrier {
   runToolSync(task, sessionId, sessionEpoch, fn) {
     this.#sync.check(fn);
     const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
-    return this.#sync.run(Object.freeze({ instanceId, sessionId, sessionEpoch }), fn);
+    return this.#sync.run(Object.freeze({ instanceId, sessionId, sessionEpoch }), fn, task);
   }
 }
 
@@ -300,17 +314,20 @@ class SyncPublication {
     if (this.#failed) throw new AwError("tid_carrier_publication_failed");
   }
 
-  run(marker, fn) {
+  run(marker, fn, task) {
     const previous = this.#current;
+    // Profile worker tokens are single-use and have no local Task object.
+    const live = task instanceof Task ? captureScope(task, marker.instanceId) : () => true;
     this.#write(marker);
-    this.#current = marker;
+    this.#current = { marker, live };
     let result;
     try {
       result = fn();
     } finally {
-      this.#current = previous;
+      const marked = this.#current;
+      this.#current = previous?.live() ? previous : null;
       try {
-        this.#write(previous);
+        if (marked || this.#current) this.#write(this.#current?.marker ?? null);
       } catch (error) {
         this.#failed = true;
         discardPromise(result);
@@ -319,6 +336,11 @@ class SyncPublication {
     }
     return eager(result);
   }
+}
+
+function validId(value) {
+  return typeof value === "string" && /\P{White_Space}/u.test(value) &&
+    !/\p{Cc}/u.test(value) && value.isWellFormed();
 }
 
 function validUuid(value) {
@@ -338,7 +360,7 @@ export function createSightSessionWriter(fd, handoff, binding) {
   const { registrationId, awInstanceId } = binding ?? {};
   if (!validUuid(registrationId) ||
       handoff[3].registration_id !== registrationId ||
-      typeof awInstanceId !== "string" || !awInstanceId.trim())
+      !validId(awInstanceId))
     throw new AwError("tid_carrier_binding_mismatch");
   const { sightV3 } = addon();
   if (!sightV3) throw new AwError("tid_carrier_native_unavailable");
@@ -365,7 +387,7 @@ export function createSightSessionWriter(fd, handoff, binding) {
   publish.runToolSync = function (task, sessionKey, fn) {
     if (arguments.length !== 3) throw new AwError("tid_carrier_unsupported_tool");
     sync.check(fn);
-    return sync.run(keyIdentity(task, sessionKey), fn);
+    return sync.run(keyIdentity(task, sessionKey), fn, task);
   };
   publish.close = () => write();
   return publish;
@@ -376,7 +398,7 @@ export function connectSightSessionWriterSync({
   socketPath = process.env.AW_SIGHT_CARRIER_SOCKET ?? "/run/agent-sec-core/carrier.sock",
   peerUid, registrationId, instanceKey, awInstanceId, timeoutMs = 1000,
 }) {
-  if (typeof socketPath !== "string" || !socketPath.isWellFormed() ||
+  if (!validId(socketPath) || !isAbsolute(socketPath) ||
       !Number.isInteger(peerUid) || peerUid < 0 || peerUid >= 0xffffffff ||
       !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
     throw new AwError("tid_carrier_invalid_call");
@@ -406,4 +428,65 @@ export function connectSightSessionWriterSync({
     writer?.close();
     throw error;
   }
+}
+
+/** Open a worker-local Sight writer only for an explicit deployment selection. */
+export function openOptionalSightSessionWriterSync(options = {}) {
+  const { enabled } = options;
+  if (enabled !== undefined && typeof enabled !== "boolean")
+    throw new AwError("tid_carrier_invalid_call");
+  if (enabled === false) return null;
+  const settings = ["peerUid", "socketPath", "registrationId", "instanceKey", "timeoutMs", "fd", "handoff"];
+  if (enabled === undefined &&
+      !settings.some(key => Object.hasOwn(options, key) && options[key] !== undefined)) {
+    const flag = process.env.AW_SIGHT_CARRIER_ENABLED ?? "0";
+    if (flag === "0") return null;
+    if (flag !== "1") throw new AwError("tid_carrier_invalid_call");
+  }
+  const {
+    task, fd, handoff, socketPath, timeoutMs,
+    registrationId = process.env.AW_SIGHT_CARRIER_REGISTRATION_ID,
+    instanceKey = process.env.AW_SIGHT_CARRIER_INSTANCE_KEY,
+    awInstanceId = process.env.AW_SIGHT_CARRIER_AW_INSTANCE_ID,
+  } = options;
+  const admitted = task === undefined ? undefined : taskBinding(task).instance_id;
+  const instance = awInstanceId === undefined ? admitted : awInstanceId;
+  if (!validId(instance) || (task !== undefined && admitted !== instance) ||
+      (registrationId !== undefined && !validUuid(registrationId)) ||
+      (instanceKey !== undefined && !validUuid(instanceKey)))
+    throw new AwError("tid_carrier_binding_mismatch");
+
+  let writer;
+  if (fd !== undefined || handoff !== undefined) {
+    if (fd === undefined || handoff === undefined || registrationId === undefined ||
+        socketPath !== undefined || options.peerUid !== undefined || timeoutMs !== undefined)
+      throw new AwError("tid_carrier_invalid_call");
+    if (!validUuid(handoff?.[3]?.instance_key) ||
+        (instanceKey !== undefined && handoff[3].instance_key !== instanceKey))
+      throw new AwError("tid_carrier_binding_mismatch");
+    writer = createSightSessionWriter(fd, handoff, { registrationId, awInstanceId: instance });
+  } else {
+    let { peerUid } = options;
+    if (peerUid === undefined) {
+      const value = process.env.AW_SIGHT_CARRIER_PEER_UID;
+      if (!/^[0-9]{1,10}$/.test(value)) throw new AwError("tid_carrier_invalid_call");
+      peerUid = Number(value);
+    }
+    writer = connectSightSessionWriterSync({
+      socketPath, timeoutMs, peerUid, registrationId, instanceKey, awInstanceId: instance,
+    });
+  }
+  const carrier = new AsyncSessionCarrier(writer, { revokeOnClose: true });
+  const close = writer.close;
+  writer.close = () => {
+    if (carrier.busy) throw new AwError("tid_carrier_busy");
+    close();
+  };
+  writer.bindSession = function (task, key) {
+    if (arguments.length !== 2) throw new AwError("tid_carrier_binding_mismatch");
+    if (taskBinding(task).instance_id !== instance) throw new AwError("tid_carrier_binding_mismatch");
+    return carrier.bindSession(task, key);
+  };
+  writer.bindCallback = carrier.bindCallback.bind(carrier);
+  return writer;
 }
