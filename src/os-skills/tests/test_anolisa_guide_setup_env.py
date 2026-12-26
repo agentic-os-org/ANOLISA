@@ -95,7 +95,7 @@ class SetupEnvironmentTests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertIn("not allowed with argument", err.getvalue())
 
-    def test_existing_broken_venv_recreates_with_clear_without_force(self):
+    def test_existing_broken_venv_recreates_in_clean_directory_without_force(self):
         spec = importlib.util.spec_from_file_location("guide_setup_clear", SCRIPT)
         guide = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guide)
@@ -110,15 +110,17 @@ class SetupEnvironmentTests(unittest.TestCase):
 
             def fake_run(command, **_):
                 recorded.append(list(command))
-                if command[:4] == [sys.executable, "-m", "venv", "--clear"]:
-                    venv_python.unlink()
+                if command[:3] == [sys.executable, "-m", "venv"]:
+                    self.assertFalse(guide.VENV_DIR.exists())
+                    venv_python.parent.mkdir(parents=True)
                     venv_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 return subprocess.CompletedProcess(command, 0)
 
             with contextlib.redirect_stdout(out), patch.object(guide.sys, "argv", [str(SCRIPT)]), patch.object(guide.subprocess, "run", side_effect=fake_run), self.assertRaises(SystemExit) as exit_call:
                 guide.main()
             self.assertEqual(exit_call.exception.code, 0, out.getvalue())
-            self.assertEqual(recorded[0][:4], [sys.executable, "-m", "venv", "--clear"])
+            self.assertEqual(recorded[0], [sys.executable, "-m", "venv", str(guide.VENV_DIR)])
+            self.assertEqual(list(root.glob("*.backup.*")), [])
             self.assertTrue(venv_python.exists())
             self.assertIn("[完成]", out.getvalue())
 

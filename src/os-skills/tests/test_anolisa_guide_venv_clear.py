@@ -71,6 +71,52 @@ class TestAnolisaGuideVenvClear(unittest.TestCase):
             self.assertTrue(setup_env.create_venv())
         self.assertTrue(venv_python.exists())
 
+    def test_failed_dependency_install_restores_environment_after_recreation(self) -> None:
+        venv_python = self._seed_broken_venv()
+        original_target = os.readlink(venv_python)
+        marker = self.venv_dir / "stale.txt"
+
+        def fail_install() -> bool:
+            # Exercise the real venv command, including removal of stale files.
+            self.assertTrue(venv_python.is_file())
+            self.assertFalse(marker.exists())
+            return False
+
+        with (
+            mock.patch.object(setup_env, "USER_CACHE_DIR", self.base_dir),
+            mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+            mock.patch.object(setup_env, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(setup_env, "install_dependencies", side_effect=fail_install) as install,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            setup_env.main([])
+        self.assertEqual(result.exception.code, 1)
+        install.assert_called_once_with()
+        self.assertEqual(marker.read_text(encoding="utf-8"), "stale artifact")
+        self.assertEqual(os.readlink(venv_python), original_target)
+        self.assertEqual(list(self.base_dir.glob("*.backup.*")), [])
+
+    def test_repair_does_not_overwrite_a_previous_backup(self) -> None:
+        venv_python = self._seed_broken_venv()
+        backup = self.base_dir / f".{self.venv_dir.name}.backup.{os.getpid()}"
+        backup.mkdir()
+        (backup / "keep").write_bytes(b"previous")
+        with (
+            mock.patch.object(setup_env, "USER_CACHE_DIR", self.base_dir),
+            mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+            mock.patch.object(setup_env, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(setup_env, "create_venv") as create,
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            setup_env.main([])
+        self.assertEqual(result.exception.code, 1)
+        create.assert_not_called()
+        self.assertTrue(venv_python.is_symlink())
+        self.assertEqual((backup / "keep").read_bytes(), b"previous")
+
     def test_main_recovers_broken_venv_without_force_flag(self) -> None:
         venv_python, out, real_run = self._seed_broken_venv(), io.StringIO(), subprocess.run
 
