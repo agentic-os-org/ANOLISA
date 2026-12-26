@@ -499,6 +499,9 @@ python3 <skill_dir>/scripts/compare_skill_sources.py \
   --config /path/to/skillfs-mount.toml --skill demo --format json
 ```
 
+配置文件路径或 skill 目录名以 `-` 开头时，用 `=` 连接选项和值，
+例如 `--config=-mount.toml` 或 `--skill=-draft`。
+
 `skillfs` 不在 `PATH` 时用 `--skillfs /path/to/skillfs` 指定。`--skill` 必须精确匹配
 skill 目录名。输出会列出两侧选中的副本（来源、包 ID 与声明的版本（如有）、
 `SKILL.md` 路径）、是否出现在默认 `/skills` 目录，以及建议的下一步。

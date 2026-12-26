@@ -162,6 +162,9 @@ python3 <skill_dir>/scripts/compare_skill_sources.py \
   --config /path/to/skillfs-mount.toml --skill review --format json
 ```
 
+配置文件路径或 skill 目录名以 `-` 开头时，用 `=` 连接选项和值，
+例如 `--config=-mount.toml` 或 `--skill=-draft`。
+
 `--skill` 必须填写精确的 skill **目录名**（不是 frontmatter 名称）。如果 `skillfs`
 不在 `PATH` 中，用 `--skillfs /path/to/skillfs` 指定构建。脚本使用配置查询报告中的
 `mountpoint` 发起运行查询，对比两份 schema version 1 JSON 报告，输出配置侧和 worker

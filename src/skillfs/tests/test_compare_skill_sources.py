@@ -41,9 +41,10 @@ from pathlib import Path
 state = Path(os.environ["FAKE_SKILLFS_STATE"])
 with (state / "calls.jsonl").open("a", encoding="utf-8") as stream:
     stream.write(json.dumps(sys.argv[1:]) + "\\n")
-if "--config" in sys.argv:
+options = {arg.partition("=")[0] for arg in sys.argv[1:]}
+if "--config" in options:
     key = "config"
-elif "--mountpoint" in sys.argv:
+elif "--mountpoint" in options:
     key = "runtime"
 else:
     key = "other"
@@ -284,10 +285,8 @@ class CompareSkillSourcesTestCase(unittest.TestCase):
         expected = [
             [
                 "explain",
-                "--config",
-                str(self.config_path),
-                "--skill",
-                skill,
+                f"--config={self.config_path}",
+                f"--skill={skill}",
                 "--format",
                 "json",
             ]
@@ -296,10 +295,8 @@ class CompareSkillSourcesTestCase(unittest.TestCase):
             expected.append(
                 [
                     "explain",
-                    "--mountpoint",
-                    mountpoint,
-                    "--skill",
-                    skill,
+                    f"--mountpoint={mountpoint}",
+                    f"--skill={skill}",
                     "--format",
                     "json",
                 ]
@@ -330,6 +327,27 @@ class TestMatchesAndChanges(CompareSkillSourcesTestCase):
         )
         self.assertIn("Next steps:", out)
         self.assert_queries(mountpoint=reported)
+
+    def test_dash_prefixed_config_and_skill(self) -> None:
+        selected = copy_report(TEAM, "-draft")
+        self.set_responses(
+            response(config_report(requested_skill="-draft", selected=selected)),
+            response(runtime_report(requested_skill="-draft", selected=selected)),
+        )
+        proc = self.run_raw(
+            "--config=-mount.toml",
+            "--skill=-draft",
+            "--skillfs",
+            str(self.fake),
+            "--format",
+            "json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["verdict"], "match")
+        config, runtime = self.calls()
+        self.assertIn("--config=-mount.toml", config)
+        self.assertIn("--skill=-draft", config)
+        self.assertIn("--skill=-draft", runtime)
 
     def test_issue_steps_source_order_edit_then_remount(self) -> None:
         self.set_responses(

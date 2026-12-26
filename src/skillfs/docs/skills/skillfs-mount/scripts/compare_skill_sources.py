@@ -499,13 +499,13 @@ def _next_steps(
 
 
 def compare_skill_sources(skillfs: str, config_path: str, skill: str) -> dict[str, Any]:
-    config_query = _run_query(skillfs, "--config", config_path, "--skill", skill)
+    # Keep leading dashes in paths and skill names from becoming explain options.
+    skill_arg = f"--skill={skill}"
+    config_query = _run_query(skillfs, f"--config={config_path}", skill_arg)
     config_side, mountpoint, skip_reason = _evaluate_config(config_query, skill)
     runtime_query = None
     if mountpoint is not None:
-        runtime_query = _run_query(
-            skillfs, "--mountpoint", mountpoint, "--skill", skill
-        )
+        runtime_query = _run_query(skillfs, f"--mountpoint={mountpoint}", skill_arg)
     runtime_side = _evaluate_runtime(runtime_query, skill, skip_reason)
 
     selection_matches: bool | None
