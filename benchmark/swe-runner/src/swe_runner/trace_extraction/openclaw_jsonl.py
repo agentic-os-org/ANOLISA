@@ -41,7 +41,7 @@ DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
 _LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DECODER = json.JSONDecoder()
 _NS_FIELDS = ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs")
-_TIME_FIELDS = (*_NS_FIELDS, "timestamp", "created_at", "createdAt", "time")
+_TIME_FIELDS = (*_NS_FIELDS, "timestamp", "created_at", "createdAt", "time", "message.timestamp")
 
 
 def _logical_records(physical_line: str) -> Iterable[str]:
@@ -150,7 +150,10 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
 
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
     for key in _TIME_FIELDS:
-        value = entry.get(key)
+        # A wrapped Pi message may be the only clock in the record. Prefer
+        # every usable envelope field and keep the native millisecond unit.
+        nested = key == "message.timestamp"
+        value = _entry_message(entry).get("timestamp") if nested else entry.get(key)
         if value is None:
             continue
         try:
@@ -161,7 +164,7 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
                     continue
                 instant = value
             elif isinstance(value, int) and value >= 0:
-                instant = parse_time_value(str(value))
+                instant = value * 1_000_000 if nested else parse_time_value(str(value))
             elif isinstance(value, str) and value.strip():
                 instant = parse_time_value(value)
             else:

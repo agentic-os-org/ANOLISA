@@ -107,6 +107,46 @@ def test_reconstruction_preserves_messages_and_usage(tmp_path: Path) -> None:
     assert trace["steps"][0]["assistant_output"] == [{"type": "text", "content": "I will inspect the repository."}]
 
 
+@pytest.mark.parametrize("envelope", [{}, {"timestamp": "invalid"}])
+def test_message_clock_filters_wrapped_sessions(tmp_path: Path, envelope: dict[str, str]) -> None:
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    for delta in (-1, 0, 1):
+        message = {
+            "role": "assistant",
+            "timestamp": 1_700_000_000_000 + delta,
+            "usage": {"input": 10, "output": 2},
+        }
+        event = {"type": "message", "message": message, **envelope}
+        (sessions / f"run{delta}.jsonl").write_text(json.dumps(event), encoding="utf-8")
+
+    instant = 1_700_000_000_000_000_000
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+    assert [trace["session_id"] for trace in traces] == ["run0"]
+    assert traces[0]["steps"][0]["timestamp_ns"] == instant
+    assert traces[0]["first_event_at"] == traces[0]["last_event_at"] == "2023-11-14T22:13:20+00:00"
+    assert traces[0]["total_input_tokens"] == 10
+
+    selected = iter_openclaw_jsonl_traces(
+        profiles_root=tmp_path, start_ns=instant, end_ns=instant, session_ids={"run-1"}
+    )
+    assert [trace["session_id"] for trace in selected] == ["run-1"]
+
+
+def test_message_clock_is_only_a_fallback() -> None:
+    message = {"timestamp": 1_700_000_000_000}
+    assert _timestamp_ns({"message": message, "time": "2026-01-01T00:00:00Z"}) == 1_767_225_600_000_000_000
+    assert _timestamp_ns({"message": message, "timestamp_ns": 0}) == 0
+    # Native message clocks are in milliseconds even close to the epoch.
+    assert _timestamp_ns({"message": {"timestamp": 123}}) == 123_000_000
+    assert _timestamp_ns({"message": {"timestamp": "2024-01-01T00:00:00Z"}}) == 1_704_067_200_000_000_000
+
+
+@pytest.mark.parametrize("timestamp", [None, True, -1, 10**25, "invalid"])
+def test_bad_message_clock_remains_undated(timestamp: object) -> None:
+    assert _timestamp_ns({"message": {"timestamp": timestamp}}) is None
+
+
 def test_window_collection_preserves_other_sessions(tmp_path: Path) -> None:
     sessions = tmp_path / "profile" / "agents" / "agent" / "sessions"
     _write_session(sessions / "a-malformed.jsonl", malformed=True)
