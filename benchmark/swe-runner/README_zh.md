@@ -479,8 +479,11 @@ SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型
 
 使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
 SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
-也要换用新的 `--run-id`。评测过程中请勿修改文件。此检查不适用于 Hub 数据集、
-目录或未记录摘要的旧运行。
+也要换用新的 `--run-id`。指定的本地目录含有 `<split>.parquet` 时，工具会校验
+所选分片的实例 ID 和文件摘要。例如，使用 `--subset ./dataset --split dev` 时，
+修改 `dev.parquet` 需要新的运行 ID，修改 `test.parquet` 则不影响续跑。
+评测过程中请勿修改所选文件。摘要校验不适用于 Hub 数据集、其他目录布局
+或未记录摘要的旧运行。
 
 使用单个 Parquet 文件进行评测需要 SWE-bench 5.0.0 或更高版本。
 使用 SWE-bench 4.x 时，请为 `evaluate` 提供本地 JSON 数组或 JSONL 文件。
