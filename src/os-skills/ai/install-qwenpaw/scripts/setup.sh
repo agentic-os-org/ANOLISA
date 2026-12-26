@@ -95,6 +95,8 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
+LOG_FILE="$QWENPAW_DIR/qwenpaw.log"
+PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
 
 echo "=============================="
 echo " QwenPaw 安装部署"
@@ -117,6 +119,20 @@ for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/
     exit 1
   fi
 done
+for state_file in "$LOG_FILE" "$PID_FILE"; do
+  if [ -L "$state_file" ] || [ -d "$state_file" ]; then
+    echo "错误: 状态文件不能是符号链接或目录: $state_file" >&2
+    exit 1
+  fi
+  if [ -e "$state_file" ] && [ ! -f "$state_file" ]; then
+    echo "错误: 状态文件必须是普通文件: $state_file" >&2
+    exit 1
+  fi
+done
+if [ -e "$LOG_FILE" ] && [ ! -w "$LOG_FILE" ]; then
+  echo "错误: 日志文件必须可写: $LOG_FILE" >&2
+  exit 1
+fi
 
 # ── 步骤 1: 检查并安装 uv ─────────────────────────────────
 echo "[1/6] 检查 uv..."
@@ -478,15 +494,6 @@ fi
 
 # ── 步骤 6: 启动服务 ─────────────────────────────────────
 echo "[6/6] 启动服务..."
-PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
-if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
-  echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
-  exit 1
-fi
-if [ -L "$QWENPAW_DIR/qwenpaw.log" ] || [ -d "$QWENPAW_DIR/qwenpaw.log" ]; then
-  echo "错误: 日志文件不能是符号链接或目录: $QWENPAW_DIR/qwenpaw.log" >&2
-  exit 1
-fi
 # 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）
 OLD_QWENPAW_PID="$(python3 - "$PID_FILE" "$$" "$PPID" <<'PY'
 import os, re, stat, subprocess, sys
