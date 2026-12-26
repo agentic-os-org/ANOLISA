@@ -71,7 +71,7 @@ pub struct WorkerResponse {
     pub compressed: Option<String>,
     #[serde(default)]
     pub strategy_used: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "worker_timing")]
     pub wall_time_s: Option<f64>,
     /// Headroom's own before/after token counts — cross-check evidence only;
     /// authoritative counts come from tiktoken-rs on the Rust side.
@@ -81,6 +81,27 @@ pub struct WorkerResponse {
     pub hr_tokens_after: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+// Timing is optional. Only JSON numbers can supply a measurement, but
+// an unusable clock value must not discard a successful compression.
+fn worker_timing<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+    // Validate the JSON framing before converting the optional number.
+    // Deserializing into Value would reject the whole response for 1e400.
+    let raw = Box::<serde_json::value::RawValue>::deserialize(de)?;
+    let token = raw.get();
+    let Ok(seconds) = token.parse::<f64>() else {
+        return Ok(None);
+    };
+    // Reject underflow without treating the exponent in 0e-400 as
+    // evidence of a nonzero measurement.
+    let mantissa = token
+        .split_once(['e', 'E'])
+        .map_or(token, |(digits, _)| digits);
+    if seconds == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return Ok(None);
+    }
+    Ok(seconds.is_finite().then_some(seconds))
 }
 
 /// A running headroom worker. Dropping it closes stdin (the protocol's
