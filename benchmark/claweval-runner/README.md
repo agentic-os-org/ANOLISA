@@ -87,7 +87,14 @@ directory are rejected before gateway probes or writes, while literal spaces and
 `./~/...` paths (anchored to the current directory) are preserved. When
 `OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
 requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
-UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank.
+UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank;
+in `ce_runner.infra`, control-whitespace-only `OPENCLAW_CONFIG` values (such as
+`\n`, `\r`, `\t`, or `\x85`) are rejected instead of falling back to the default
+path. During cleanup, orphan-agent reaping matches parsed `openclaw agent`
+invocations (including `env` and `node` / `--eval ... --` launchers) carrying a
+non-blank marker as well as MCP bridge processes, while sparing `openclaw
+gateway` and unrelated host tools, editors, or test runners; gateway stop
+timeouts or command errors log a warning so chunk teardown still completes.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,

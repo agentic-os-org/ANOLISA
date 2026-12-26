@@ -74,7 +74,12 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 拒绝空白显式路径、Unicode 控制字符、目录或非目录父路径目标，以及主目录为空白/不可用时的
 `~` 或默认路径回退，同时保留字面空格并将 `./~/...` 锚定在当前目录。设置 `OPENCLAW_CONFIG`
 时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
-按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
+按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`；在
+`ce_runner.infra` 中，仅含控制空白字符的 `OPENCLAW_CONFIG`（如 `\n`、`\r`、`\t` 或 `\x85`）
+会被直接拒绝而不会静默回退到默认路径。清理阶段回收孤儿 Agent 进程时，仅匹配经参数解析确认的
+`openclaw agent` 进程（含 `env` 与 `node` / `--eval ... --` 启动包装）及带有非空标记的调用和
+MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具、编辑器或测试运行器；停止网关
+遇到超时或命令/系统错误时仅记录警告并返回，确保批次 chunk 清理流程继续执行。
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
