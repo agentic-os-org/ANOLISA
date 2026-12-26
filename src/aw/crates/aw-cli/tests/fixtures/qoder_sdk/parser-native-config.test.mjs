@@ -110,6 +110,18 @@ test("native MCP errors pass through strict Post before response delivery", asyn
   assert.equal(posts, 1);
   assert.equal(f.transport.closed, true);
   assert.equal(f.transport.responses.has("error"), false);
+
+  const checked = await fixture(t, undefined, { mcpServers: { native: server } }, undefined, profile);
+  checked.resident.config.hooks = [{ event: "tool.after", step: "mask", on_error: "withhold_result",
+    replace_result: true }];
+  checked.scope.invoke = async (_hook, payload) => {
+    assert.equal(payload.tool_response.isError, true);
+    const updatedToolOutput = JSON.stringify({ ...payload.tool_response, content: [{ type: "text", text: "safe" }] });
+    return { code: 0, stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput } }) };
+  };
+  nativeCall(checked, "masked");
+  assert.deepEqual((await checked.response("masked")).response.mcp_response.result,
+    { content: [{ type: "text", text: "safe" }], isError: true });
 });
 
 test("native MCP cancellation retains scope until the handler finalizer settles", async t => {
@@ -253,8 +265,15 @@ test("native MCP fresh registration between calls retains policy and native exec
     events.push("original"); return { content: [] };
   });
   const f = await fixture(t, undefined, { mcpServers: { native: server } }, undefined, profile);
-  f.resident.config.hooks = [{ event: "tool.before", step: "check", on_error: "block" }];
-  f.scope.invoke = async () => { events.push("checked"); return { code: 0, stdout: Buffer.from('{}') }; };
+  f.resident.config.hooks = [
+    { event: "tool.before", step: "check", on_error: "block" },
+    { event: "tool.before", step: "rewrite", on_error: "block", replace_input: true,
+      step_tools: ["native:qoder-sdk:mcp__native__late"] },
+  ];
+  f.scope.invoke = async hook => {
+    if (hook.step === "check") events.push("checked");
+    return { code: 0, stdout: Buffer.from('{}') };
+  };
   nativeCall(f, "before-refresh");
   assert.equal((await f.response("before-refresh")).subtype, "success");
   registration.remove();
@@ -263,6 +282,11 @@ test("native MCP fresh registration between calls retains policy and native exec
   });
   nativeCall(f, "after-refresh");
   assert.equal((await f.response("after-refresh")).subtype, "success");
+  server.instance.registerTool("late", { inputSchema: {} }, async () => {
+    events.push("late"); return { content: [] };
+  });
+  nativeCall(f, "late-call", "late");
+  assert.equal((await f.response("late-call")).subtype, "error");
   assert.deepEqual(events, ["checked", "original", "checked", "replacement"]);
   assert.equal(f.scope.invocations.size, 0);
 });

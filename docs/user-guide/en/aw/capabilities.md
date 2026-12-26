@@ -174,7 +174,7 @@ Python and Node.js applications can apply AW policies to existing MCP clients vi
 
 | Entrypoint | Managed MCP | Idle policy updates |
 | --- | --- | --- |
-| Qoder SDK | In-process handlers with Query identity | Ordinary or prepared native factory; all Queries must close |
+| Qoder SDK | AW binds each in-process or remote MCP call to one Query. [`createQoderRemoteMcpServer`](../../../developer-guide/en/aw/agents/qoder-sdk.md#remote-mcp-clients) requires an ordinary or prepared resident Query factory. The `--reloadable`, public-Hook and final-result profiles do not support it. | Ordinary or prepared native factory; all Queries must close |
 | QwenPaw App | Explicitly wrapped MCP client calls | Ordinary or prepared native App; all replies and cleanup must drain |
 | AgentScope SDK | Exposed native tool callbacks | Ordinary or prepared native factory; reply, tool, and Scope cleanup must finish |
 | Claude SDK resident | In-process handlers; single-text compression (`report` faults keep original) | Prepared native factory; all clients must disconnect and finish cleanup |
