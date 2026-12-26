@@ -416,6 +416,12 @@ impl TokenConsumptionStore {
         Ok(deleted as u64)
     }
 
+    /// Timestamp of the oldest stored row, `None` when the table is empty.
+    pub(crate) fn oldest_timestamp_ns(&self) -> rusqlite::Result<Option<i64>> {
+        let sql = format!("SELECT MIN(timestamp_ns) FROM {}", self.table_name);
+        self.conn.query_row(&sql, [], |row| row.get(0))
+    }
+
     /// Delete the oldest N records by timestamp.
     ///
     /// Used for size-based pruning when the database file exceeds its

@@ -6,7 +6,6 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct MaintenanceCursor {
     phase: usize,
-    table: usize,
     cutoff: Option<u64>,
     retry_after: Option<std::time::Instant>,
     capacity_dirty: bool,
@@ -77,19 +76,26 @@ impl Storage {
             *cursor = MaintenanceCursor::default();
             return Ok(true);
         }
-        let mut deleted = 0;
-        for _ in 0..4 {
-            deleted = match cursor.table {
-                0 => self.audit_store.delete_oldest_batch(1)?,
-                1 => self.token_store.delete_oldest_batch(1)?,
-                2 => self.http_store.delete_oldest_batch(1)?,
-                _ => self.token_consumption_store.delete_oldest_batch(1)?,
-            };
-            cursor.table = (cursor.table + 1) % 4;
-            if deleted > 0 {
-                break;
-            }
-        }
+        // Delete the globally oldest row. Taking turns between the tables would
+        // drain a small table's newest rows while a large one keeps older ones.
+        let oldest = [
+            self.audit_store.oldest_timestamp_ns()?,
+            self.token_store.oldest_timestamp_ns()?,
+            self.http_store.oldest_timestamp_ns()?,
+            self.token_consumption_store.oldest_timestamp_ns()?,
+        ];
+        let table = oldest
+            .iter()
+            .enumerate()
+            .filter_map(|(table, timestamp)| timestamp.map(|timestamp| (timestamp, table)))
+            .min();
+        let deleted = match table {
+            Some((_, 0)) => self.audit_store.delete_oldest_batch(1)?,
+            Some((_, 1)) => self.token_store.delete_oldest_batch(1)?,
+            Some((_, 2)) => self.http_store.delete_oldest_batch(1)?,
+            Some(_) => self.token_consumption_store.delete_oldest_batch(1)?,
+            None => 0,
+        };
         cursor.capacity_dirty |= deleted > 0;
         cursor.phase = 4;
         if deleted == 0 {
@@ -155,6 +161,50 @@ mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(timestamps, [i64::MAX]);
+        }
+        drop(db);
+        drop(storage);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn paced_size_cleanup_deletes_oldest_rows_across_tables_first() {
+        let dir = std::env::temp_dir().join(format!("paced-oldest-{}", uuid::Uuid::new_v4()));
+        let config = SqliteConfig {
+            base_path: dir.clone(),
+            retention_days: 0,
+            max_db_size_mb: 1,
+            ..SqliteConfig::default()
+        };
+        let storage = Storage::with_sqlite_config(&config).unwrap();
+        let db = rusqlite::Connection::open(config.db_path()).unwrap();
+        // Old bulky HTTP rows, then a few newer small rows in every other table.
+        let mut record = super::super::tests::sample_http_record();
+        record.request_body = Some("x".repeat(300 * 1024));
+        for timestamp in 1..=8 {
+            record.timestamp_ns = timestamp;
+            storage.http_store.insert(&record).unwrap();
+        }
+        for timestamp in 100_i64..104 {
+            db.execute("INSERT INTO audit_events(event_type,timestamp_ns,pid,comm) VALUES ('fixture',?1,1,'fixture')", [timestamp]).unwrap();
+            db.execute("INSERT INTO token_records(timestamp_ns,pid,comm,provider,input_tokens,output_tokens) VALUES (?1,1,'fixture','fixture',1,1)", [timestamp]).unwrap();
+            db.execute("INSERT INTO token_consumption(timestamp_ns,comm,provider,model,total_input_tokens,total_output_tokens) VALUES (?1,'fixture','fixture','fixture',1,1)", [timestamp]).unwrap();
+        }
+        let mut cursor = MaintenanceCursor::default();
+        assert!((0..100).any(|_| storage.maintain_step(1024 * 1024, &mut cursor).unwrap()));
+        let count = |table: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert!((1..8).contains(&count("http_records")));
+        for table in ["audit_events", "token_records", "token_consumption"] {
+            assert_eq!(
+                count(table),
+                4,
+                "{table} lost rows newer than surviving ones"
+            );
         }
         drop(db);
         drop(storage);
