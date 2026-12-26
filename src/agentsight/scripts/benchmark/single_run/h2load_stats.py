@@ -20,12 +20,33 @@ def duration_ms(value: str) -> float | None:
     return milliseconds if math.isfinite(milliseconds) else None
 
 
+def _completed_2xx(requests: re.Match[str], started: int, succeeded: int) -> int | None:
+    """Return the completed 2xx count only when the header counters determine it."""
+    if succeeded == 0:
+        return 0
+    if requests["received_2xx"] is None:
+        return None
+    try:
+        received_2xx, received_3xx, received_4xx, received_5xx = map(
+            int, requests.group("received_2xx", "received_3xx", "received_4xx", "received_5xx")
+        )
+    except ValueError:
+        return None
+    if received_2xx + received_3xx + received_4xx + received_5xx > started:
+        return None
+    # Headers can precede a reset. Only completed 2xx and 3xx requests
+    # contribute to succeeded, so the two bounds must agree.
+    lower = max(0, succeeded - received_3xx)
+    upper = min(succeeded, received_2xx)
+    return lower if lower == upper else None
+
+
 def summarize_h2load(path: Path | None) -> dict[str, Any]:
     """Parse h2load's request, throughput, timeout, and latency summary."""
     result: dict[str, Any] = {
         "available": False,
         "requests": 0,
-        "http_success": 0,
+        "http_success": None,
         "timeouts": 0,
         "throughput": None,
         "latency": stats([]),
@@ -41,21 +62,43 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
     except OSError:
         return result
     requests = re.search(
-        r"requests:\s+(\d+) total,\s+\d+ started,\s+\d+ done,\s+"
-        r"(\d+) succeeded,\s+\d+ failed,\s+\d+ errored,\s+(\d+) timeout",
+        r"^[ \t]*requests:[ \t]+(?P<total>\d+) total,[ \t]+(?P<started>\d+) started,[ \t]+"
+        r"(?P<done>\d+) done,[ \t]+(?P<succeeded>\d+) succeeded,[ \t]+"
+        r"(?P<failed>\d+) failed,[ \t]+(?P<errored>\d+) errored,[ \t]+(?P<timeouts>\d+) timeout\b"
+        r"(?:[ \t]*\r?\n[ \t]*status codes:[ \t]+(?P<received_2xx>\d+) 2xx,[ \t]+"
+        r"(?P<received_3xx>\d+) 3xx,[ \t]+(?P<received_4xx>\d+) 4xx,[ \t]+"
+        r"(?P<received_5xx>\d+) 5xx\b)?",
         text,
+        re.MULTILINE,
     )
     finished = re.search(r"finished in\s+\S+,\s+([0-9]+(?:\.[0-9]+)?) req/s", text)
     timing = re.search(r"(?m)^[ \t]*(time for request|request)[ \t]*:[ \t]*([^\r\n]*)", text)
     if requests:
         try:
-            total, succeeded, timeouts = map(int, requests.groups())
+            total, started, done, succeeded, failed, errored, timeouts = map(
+                int,
+                requests.group("total", "started", "done", "succeeded", "failed", "errored", "timeouts"),
+            )
         except ValueError:
             # A damaged counter must not discard independent rate and latency rows.
             pass
         else:
-            if succeeded + timeouts <= total:
-                result.update(available=True, requests=total, http_success=succeeded, timeouts=timeouts)
+            # Bound size_t before deriving a rate. The fixed-count runner
+            # includes unissued requests in failed, so successes and failures
+            # add up to the planned total even when fewer requests started.
+            if (
+                total.bit_length() <= 64
+                and succeeded <= done <= started <= total
+                and succeeded + failed == total
+                and timeouts <= errored <= failed
+                and succeeded + timeouts <= started
+            ):
+                result.update(
+                    available=True,
+                    requests=started,
+                    http_success=_completed_2xx(requests, started, succeeded),
+                    timeouts=timeouts,
+                )
     if finished:
         throughput = float(finished.group(1))
         if math.isfinite(throughput):
