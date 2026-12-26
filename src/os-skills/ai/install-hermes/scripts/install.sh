@@ -505,35 +505,54 @@ check_python() {
 
 check_git() {
     log_info "Checking Git..."
+    GIT_VERSION=""
 
-    local git_out=""
-    local git_ver=""
+    _parse_git_version() {
+        local LC_ALL=C
+        local line="${1%%$'\n'*}"
+        local prefix='^[[:blank:]]*git[[:blank:]]+version[[:blank:]]+'
+        local apple='([[:blank:]]+\(Apple Git-[0-9]+(\.[0-9]+)*\))?'
+        local banner_re="${prefix}([^[:blank:]]+)${apple}[[:blank:]]*$"
 
-    if command -v git >/dev/null 2>&1; then
-        if git_out="$(git --version 2>/dev/null)" && [ -n "$git_out" ]; then
-            if git_ver="$(printf '%s\n' "$git_out" | awk 'NR==1 {print $3}')" && [ -n "$git_ver" ]; then
-                GIT_VERSION="$git_ver"
-                log_success "Git $GIT_VERSION found"
-                return 0
-            fi
-        fi
-        log_error "Git on PATH is not usable (git --version did not report a version)"
-    else
+        # A wrapper may append diagnostics. Only the first line identifies Git.
+        line="${line%$'\r'}"
+        [[ $line =~ $banner_re ]] || return 1
+        local version="${BASH_REMATCH[1]}"
+
+        # Match the whole field, including release candidates and build suffixes.
+        # Older Git releases can have more than three numeric components.
+        local release='[0-9]+(\.[0-9]+)+'
+        local candidate='([.-]rc[0-9]+)?'
+        local build='\.(windows|msysgit)\.[0-9]+|(\.[0-9]+)*\.g[0-9a-f]+(\.dirty)?|\.dirty'
+        local package='(-[0-9]|\+[[:alnum:]])[[:alnum:]]*([.+~-][[:alnum:]]+)*'
+        local version_re="^${release}${candidate}($build|$package)?$"
+        [[ $version =~ $version_re ]] || return 1
+        GIT_VERSION="$version"
+    }
+
+    _probe_git_version() {
+        local output
+        # A failing shim can still print a plausible version on stdout.
+        output="$(git --version 2>/dev/null)" || return 1
+        _parse_git_version "$output"
+    }
+
+    if ! command -v git >/dev/null 2>&1; then
         log_error "Git not found"
+    elif _probe_git_version; then
+        log_success "Git $GIT_VERSION found"
+        return 0
+    else
+        log_error "Git on PATH is not usable (git --version did not report a version)"
     fi
 
     if [ "$DISTRO" = "termux" ]; then
         log_info "Installing Git via pkg..."
         if pkg install -y git >/dev/null; then
             hash -r 2>/dev/null || true
-            if command -v git >/dev/null 2>&1 \
-                && git_out="$(git --version 2>/dev/null)" \
-                && [ -n "$git_out" ]; then
-                if git_ver="$(printf '%s\n' "$git_out" | awk 'NR==1 {print $3}')" && [ -n "$git_ver" ]; then
-                    GIT_VERSION="$git_ver"
-                    log_success "Git $GIT_VERSION installed"
-                    return 0
-                fi
+            if command -v git >/dev/null 2>&1 && _probe_git_version; then
+                log_success "Git $GIT_VERSION installed"
+                return 0
             fi
         fi
         log_error "Git installation via pkg did not produce a usable git binary"

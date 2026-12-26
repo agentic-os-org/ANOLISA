@@ -29,7 +29,11 @@ description: One-click installation and configuration of Hermes Agent by Nous Re
 git --version   # 必须可用
 ```
 
-> `install.sh` 会直接校验 `git --version` 的退出状态与版本号输出；若检测到损坏的 `git` 二进制或未安装 Xcode Command Line Tools 的 macOS `/usr/bin/git` 占位 shim，会给出对应平台的安装指引并中止，避免误判为已就绪。
+`install.sh` 要求 `git --version` 以状态码 0 退出，且标准输出首行符合 `git version <版本号>` 格式。版本号至少包含两段用点分隔的数字，不设最低版本要求。
+
+- `git version 2.43.0`、候选版 `2.48.0.rc1` 和带发行版后缀的 `2.45.1.windows.1` 均可通过。git-describe 构建如 `2.43.0.rc2.123.gabcdef`、`2.43.0.rc2.123.gabcdef.dirty` 和 `2.43.0.rc2.dirty` 也可通过。对于 `git version 2.39.5 (Apple Git-154)`，脚本只记录 `2.39.5`。
+- 如果首行是 `git version unavailable` 或 `developer tools missing`，即使后续行包含版本号，检查也会失败。除 Termux 外，脚本会给出对应平台的安装指引并中止。macOS 缺少 Xcode Command Line Tools 时可运行 `xcode-select --install`。
+- 在 Termux 上，首次检查失败后脚本会尝试执行 `pkg install -y git`。安装成功后会按同一规则复查。安装或复查失败时，脚本会显示 `pkg install git` 提示并中止。
 
 ### 执行安装
 
