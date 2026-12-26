@@ -559,6 +559,13 @@ def audit_campaign(
             issues.append(f"{version} capacity fail confirmation is incomplete")
         if len(passes) < confirmations or len(fails) < confirmations:
             issues.append(f"{version} capacity repetitions are incomplete")
+        # The probe records exactly confirm_repetitions votes per level; a
+        # longer record could hold a contradictory majority while still
+        # meeting the pass/fail confirmation counts.
+        if len(passes) > confirmations or len(fails) > confirmations:
+            issues.append(
+                f"{version} capacity confirmation has more than confirm_repetitions votes"
+            )
 
     maxima = [
         capacities.get(version, {}).get("maximum_sustainable_qps")
