@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,18 @@ def load_run(directory: Path) -> dict[str, Any]:
 
 
 def number(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def mapping(value: Any) -> dict[str, Any]:
+    """Return a nested report object, treating malformed sections as absent."""
+    return value if isinstance(value, dict) else {}
 
 
 AUTHORITATIVE_RESOURCE_KEYS = {
@@ -134,13 +146,13 @@ def run_value(run: dict[str, Any], key: str) -> float | None:
     latency = summary.get("latency_ms") if isinstance(summary.get("latency_ms"), dict) else {}
     tps = summary.get("tokens_per_second") if isinstance(summary.get("tokens_per_second"), dict) else {}
     if key == "rss_peak":
-        return number((resources.get("rss_mb") or {}).get("max"))
+        return number(mapping(resources.get("rss_mb")).get("max"))
     if key == "rss_avg":
-        return number((resources.get("rss_mb") or {}).get("avg"))
+        return number(mapping(resources.get("rss_mb")).get("avg"))
     if key == "cpu_avg":
-        return number((resources.get("cpu_pct") or {}).get("avg"))
+        return number(mapping(resources.get("cpu_pct")).get("avg"))
     if key == "cpu_p95":
-        return number((resources.get("cpu_pct") or {}).get("p95"))
+        return number(mapping(resources.get("cpu_pct")).get("p95"))
     if key == "qps":
         return number(summary.get("effective_qps"))
     if key == "tps":
@@ -159,9 +171,9 @@ def run_value(run: dict[str, Any], key: str) -> float | None:
     if key == "token_accuracy":
         return number(report.get("token_accuracy"))
     if key == "fd_slope":
-        return number((resources.get("file_descriptors") or {}).get("slope_per_hour"))
+        return number(mapping(resources.get("file_descriptors")).get("slope_per_hour"))
     if key == "thread_slope":
-        return number((resources.get("threads") or {}).get("slope_per_hour"))
+        return number(mapping(resources.get("threads")).get("slope_per_hour"))
     return None
 
 
@@ -176,7 +188,7 @@ def run_rss_slope(run: dict[str, Any], warmup: float, window: float) -> float | 
         )
         if post is not None:
             return post
-    return number((run["resources"].get("rss_mb") or {}).get("slope"))
+    return number(mapping(run["resources"].get("rss_mb")).get("slope"))
 
 
 def stability_counts(run: dict[str, Any]) -> tuple[int, int]:
