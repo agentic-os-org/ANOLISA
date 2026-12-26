@@ -125,6 +125,10 @@ _FALSE_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+_PROSE_MARKUP_RE = re.compile(
+    _INLINE_CODE_RE.pattern + r"|<!--.*?(?P<end>-->|$)", re.DOTALL
+)
+_PARAGRAPH_BREAK_RE = re.compile(r"^[ \t]*(?:>.*)?$", re.MULTILINE)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
 _HEREDOC_OP_RE = re.compile(
@@ -141,6 +145,36 @@ class _MarkdownSegment(NamedTuple):
     content: str
 
 
+def _opening_fence(line: str) -> re.Match[str] | None:
+    match = _FENCE_OPEN_RE.match(line)
+    if match and match[1].startswith("`") and "`" in match[2]:
+        return None
+    return match
+
+
+def _visible_prose(prose: str, in_comment: bool) -> tuple[str, bool]:
+    """Keep text around HTML comments and carry open comments across fences."""
+    if in_comment:
+        _, end, prose = prose.partition("-->")
+        if not end:
+            return "", True
+    if "<!--" not in prose:
+        return prose, False
+
+    parts = []
+    start = 0
+    for token in _PROSE_MARKUP_RE.finditer(prose):
+        if token[1]:  # Inline code can contain a literal comment delimiter.
+            continue
+        parts.append(prose[start : token.start()])
+        if not token["end"]:
+            return "".join(parts), True
+        parts.append(" " + "\n" * token[0].count("\n"))
+        start = token.end()
+    parts.append(prose[start:])
+    return "".join(parts), False
+
+
 def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
     """Split *text* into top-level prose and fenced code block segments.
 
@@ -155,20 +189,24 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
 
     segments: list[_MarkdownSegment] = []
     prose_lines: list[str] = []
+    in_comment = False
     in_fence = False
     fence_char = ""
     fence_len = 0
     fence_lang = ""
     fence_lines: list[str] = []
 
-    for line in re.split(r"\r?\n", text):
+    lines = re.split(r"\r?\n", text)
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
         if not in_fence:
-            match = _FENCE_OPEN_RE.match(line)
+            # A comment can enclose an entire example fence. Once a real
+            # fence starts, its contents (including heredocs) stay literal.
+            match = None if in_comment else _opening_fence(line)
             if match:
                 marker, raw_info = match.group(1), match.group(2)
-                if marker[0] == "`" and "`" in raw_info:
-                    prose_lines.append(line)
-                    continue
                 if prose_lines:
                     segments.append(
                         _MarkdownSegment(
@@ -186,7 +224,19 @@ def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
                 fence_lang = info_tokens[0].lower() if info_tokens else ""
                 fence_lines = []
                 continue
-            prose_lines.append(line)
+            # Inline code can wrap within a paragraph, but never across a
+            # fence. A comment can span either boundary.
+            start = index - 1
+            if not _PARAGRAPH_BREAK_RE.match(line):
+                while index < len(lines):
+                    row = lines[index]
+                    if _opening_fence(row) or _PARAGRAPH_BREAK_RE.match(row):
+                        break
+                    index += 1
+            prose, in_comment = _visible_prose(
+                "\n".join(lines[start:index]), in_comment
+            )
+            prose_lines.append(prose)
             continue
 
         stripped = line.strip(" \t")
@@ -370,7 +420,7 @@ def _has_affirmative_task_complete(text: str) -> bool:
             continue
         # Code spans may wrap within prose. Blank lines and quoted examples
         # end the paragraph so unmatched backticks cannot hide a later signal.
-        for paragraph in re.split(r"(?m)^[ \t]*(?:>.*)?$", segment.content):
+        for paragraph in _PARAGRAPH_BREAK_RE.split(segment.content):
             # JSON permits a newline before or after the field separator.
             prose = _INLINE_CODE_RE.sub(_inline_status_value, paragraph)
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
