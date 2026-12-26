@@ -376,9 +376,22 @@ SELECT table_schema,
        ROUND(SUM(data_length+index_length)/1024/1024/1024, 1) AS gb
 FROM information_schema.tables
 GROUP BY table_schema ORDER BY SUM(data_length+index_length) DESC;"
-df -h "$(mysql --batch --raw -N -e 'SELECT @@datadir;')"   # free space where data lives
-df -h .                                                    # free space where the dump lands
 ```
+
+Run both disk checks below on the database host, from the intended dump
+directory. Confirm that the shell sees the server's filesystem and that
+`mysql` connects to the same instance as above. Replace `<skill-dir>` with
+the directory containing this `SKILL.md`. If you used a defaults file, pass
+`--defaults-extra-file=/path/extra.cnf` after the script name.
+
+```bash
+dir="$(bash "<skill-dir>/scripts/mysql_datadir.sh")" && df -h "$dir" && df -h .
+```
+
+The helper prints one absolute path only if `SELECT @@datadir` succeeds.
+Stop the preflight if the lookup or either disk check fails. For a remote
+dump, check the data directory on the database host and the destination
+on the host writing the dump. A local `df` cannot verify a remote path.
 
 **Logical backup** (InnoDB; `--single-transaction` gives the lock-free
 consistent snapshot - the dump options below decide whether it stays
