@@ -16,7 +16,14 @@ PACKAGE = ROOT / "packaging/raw/package.py"
 
 
 class RawPackagingTests(unittest.TestCase):
-    def build(self, source: Path, output: Path, arch: str = "x86_64", version: str | None = None):
+    def build(
+        self,
+        source: Path,
+        output: Path,
+        arch: str = "x86_64",
+        version: str | None = None,
+        epoch: str = "1234567890",
+    ):
         if version is None:
             version = tomllib.loads((source / "component.toml").read_text())["component"]["version"]
         return subprocess.run(
@@ -32,7 +39,7 @@ class RawPackagingTests(unittest.TestCase):
                 "--target-arch",
                 arch,
                 "--epoch",
-                "1234567890",
+                epoch,
             ],
             capture_output=True,
             text=True,
@@ -274,6 +281,47 @@ class RawPackagingTests(unittest.TestCase):
             with tarfile.open(archive) as package:
                 contract = package.extractfile("./.anolisa/component.toml").read()
             self.assertEqual(tomllib.loads(contract.decode("utf-8"))["component"]["description"], description)
+
+    def test_rebuild_preserves_hard_linked_snapshot(self):
+        """A rebuild must not rewrite companion files through shared inodes (#13930)."""
+        version = tomllib.loads((ROOT / "component.toml").read_text())["component"]["version"]
+        archive_name = f"os-skills-{version}-linux-x86_64.tar.gz"
+        companions = (
+            archive_name,
+            f"{archive_name}.sha256",
+            f"{archive_name}.cdx.json",
+            f"{archive_name}.cdx.json.sha256",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            current = out / "current"
+            retained = out / "retained"
+            self.assertEqual(self.build(ROOT, current).returncode, 0)
+            # Mirrors `cp -al current retained`: shared file inodes, separate directory.
+            retained.mkdir()
+            for name in companions:
+                try:
+                    os.link(current / name, retained / name)
+                except OSError as error:
+                    self.skipTest(f"hard links unavailable: {error}")
+            before = {name: (retained / name).read_bytes() for name in companions}
+            result = self.build(ROOT, current, epoch="1234567891")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            after = {name: (retained / name).read_bytes() for name in companions}
+            changed = [
+                name
+                for name in companions
+                if hashlib.sha256(after[name]).hexdigest()
+                != hashlib.sha256(before[name]).hexdigest()
+            ]
+            self.assertEqual(changed, [], "rebuild rewrote retained snapshot files")
+            for name in companions:
+                current_bytes = (current / name).read_bytes()
+                self.assertNotEqual(
+                    hashlib.sha256(current_bytes).hexdigest(),
+                    hashlib.sha256(before[name]).hexdigest(),
+                )
+                self.assertFalse((current / name).samefile(retained / name))
 
 
 if __name__ == "__main__":
