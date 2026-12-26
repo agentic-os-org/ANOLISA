@@ -439,7 +439,9 @@ make qwenpaw-install
 
 自带安装脚本在隔离的临时工作目录中准备插件，再发布到 `<工作目录>/plugins/tokenless/`
 （`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的 `~/.copaw`，否则
-`~/.qwenpaw`）。新安装带有 `.tokenless-owner` 归属标记；升级时，整个旧目录及用户文件会保留
+`~/.qwenpaw`）。只有 `HOME` 是绝对路径时，脚本才会使用默认工作目录。如果 `HOME`
+未设置、为空或为相对路径，请在检测、安装和卸载前显式指定工作目录。
+新安装带有 `.tokenless-owner` 归属标记；升级时，整个旧目录及用户文件会保留
 在安装器打印的备份位置。无标记的旧目录或其他插件目录若文件不同，会被拒绝；检查内容后可设置
 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`，保留备份并安装新插件。符号链接和普通文件始终被拒绝，
 旧目录冲突也会使 `make setup` 停止。启动或重启 QwenPaw 后插件才会加载。
