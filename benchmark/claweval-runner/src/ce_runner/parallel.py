@@ -41,6 +41,7 @@ from .mcp_mock_services import (
     _validate_shifted_port,
 )
 from .tool_injector import ToolInjector
+from .worker_paths import validate_dir_path, validate_file_path
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
 
@@ -91,8 +92,12 @@ def setup_parallel_workers(
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
     """Start mock services for a task with the given port offset."""
     port_offset = _validate_port_offset(port_offset)
-    task = load_task_yaml(task_yaml) or {}
-    project_root = os.path.abspath(os.path.join(task_dir, "..", ".."))
+    normalized_yaml = str(
+        validate_file_path(task_yaml, label="task_yaml", must_exist=True)
+    )
+    resolved_task_dir = validate_dir_path(task_dir, label="task_dir", must_exist=True)
+    task = load_task_yaml(normalized_yaml) or {}
+    project_root = os.path.abspath(os.path.join(str(resolved_task_dir), "..", ".."))
     services = _validate_services_list(task.get("services"))
     spawned: list = []
 
@@ -201,7 +206,10 @@ def reset_services_with_offset(
     port_offset = _validate_port_offset(port_offset)
     if port_offset < 0:
         raise ValueError(f"port_offset must be non-negative, got {port_offset!r}")
-    task = load_task_yaml(task_yaml) or {}
+    normalized_yaml = str(
+        validate_file_path(task_yaml, label="task_yaml", must_exist=True)
+    )
+    task = load_task_yaml(normalized_yaml) or {}
     validated: list[tuple[str, str, bool]] = []
     for svc in _validate_services_list(task.get("services")):
         if not isinstance(svc, dict):

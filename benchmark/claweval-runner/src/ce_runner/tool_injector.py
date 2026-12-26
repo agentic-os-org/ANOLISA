@@ -71,6 +71,11 @@ from ._common import (OPENCLAW_CONFIG, _PYTHON, _agent_sessions_dir,
                        validate_task_dir_name, validate_task_id)
 from .sandbox_helpers import resolve_sandbox_image
 from .skill_generator import cleanup_task_skill
+from .worker_paths import (
+    expand_worker_path,
+    resolve_openclaw_config_target,
+    validate_file_path,
+)
 
 # Fixed sandbox tool names (from mcp_sandbox_tools.py)
 _SANDBOX_TOOL_NAMES = ["Bash", "Read", "Write", "Edit", "Glob", "Grep",
@@ -294,9 +299,9 @@ def _collect_retained_dependencies(raw_path: Path) -> tuple[frozenset[Path], fro
 
 
 def _resolve_retained_path(preserve_session_file: str | Path | None) -> _RetainedPath | None:
-    if not preserve_session_file:
+    if preserve_session_file is None or preserve_session_file == "":
         return None
-    raw_path = Path(preserve_session_file).expanduser()
+    raw_path = expand_worker_path(preserve_session_file, label="preserve_session_file")
     resolved = raw_path.resolve()
     traversed_links, traversed_dirs = _collect_retained_dependencies(raw_path)
     required_paths = frozenset((resolved, *traversed_links, *traversed_dirs))
@@ -399,12 +404,7 @@ def resolve_openclaw_state_dir(config_path: str | Path | None = None) -> Path:
     parent directory of ``OPENCLAW_CONFIG`` when set, falling back to
     ``~/.openclaw`` when neither is specified.
     """
-    if config_path:
-        return Path(config_path).expanduser().parent
-    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env_config:
-        return Path(env_config).expanduser().parent
-    return Path.home() / ".openclaw"
+    return resolve_openclaw_config_target(config_path, label="config_path").parent
 
 
 @dataclass
@@ -427,15 +427,9 @@ class ToolInjector:
     """
 
     def __init__(self, config_path: str | Path | None = None, **kwargs):
-        if config_path:
-            self.config_path = os.path.expanduser(os.fspath(config_path))
-        else:
-            env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
-            self.config_path = (
-                os.path.expanduser(env_config)
-                if env_config
-                else str(Path.home() / ".openclaw" / "openclaw.json")
-            )
+        self.config_path = str(
+            resolve_openclaw_config_target(config_path, label="config_path")
+        )
 
     def _state_dir(self) -> Path:
         """Return the OpenClaw state directory for this injector's config."""
@@ -460,11 +454,14 @@ class ToolInjector:
         Returns:
             ToolInjectionContext describing the injected resources.
         """
-        task = load_task_yaml(task_yaml)
+        normalized_yaml = str(
+            validate_file_path(task_yaml, label="task_yaml", must_exist=True)
+        )
+        task = load_task_yaml(normalized_yaml)
         if not isinstance(task, dict):
-            raise ValueError(f"Task YAML must be a mapping: {task_yaml}")
-        task_id = _extract_valid_task_id(task, task_yaml)
-        abs_task_yaml = os.path.abspath(task_yaml)
+            raise ValueError(f"Task YAML must be a mapping: {normalized_yaml}")
+        task_id = _extract_valid_task_id(task, normalized_yaml)
+        abs_task_yaml = os.path.abspath(normalized_yaml)
         agent_id = task_agent_id(task_id)
         mcp_name = mock_mcp_name(task_id)
         sandbox_mcp = None
@@ -666,6 +663,13 @@ class ToolInjector:
         if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1:
             raise ValueError(f"parallel must be a positive integer, got {parallel!r}")
         resolved_image = resolve_sandbox_image(sandbox_image)
+        validated_yamls = [
+            (
+                task_yaml,
+                str(validate_file_path(task_yaml, label="task_yaml", must_exist=True)),
+            )
+            for task_yaml in task_yamls
+        ]
 
         # Refuse an unusable config before loading tasks or running configure_openclaw.py.
         _load_openclaw_config(self.config_path)
@@ -678,11 +682,11 @@ class ToolInjector:
         seen_worker_ids: dict[str, str] = {}
         seen_mcp_keys: dict[str, str] = {}
 
-        for idx, task_yaml in enumerate(task_yamls):
-            task = load_task_yaml(task_yaml)
+        for idx, (task_yaml, normalized_yaml) in enumerate(validated_yamls):
+            task = load_task_yaml(normalized_yaml)
             if not isinstance(task, dict):
-                raise ValueError(f"Task YAML must be a mapping: {task_yaml}")
-            task_id = _extract_valid_task_id(task, task_yaml)
+                raise ValueError(f"Task YAML must be a mapping: {normalized_yaml}")
+            task_id = _extract_valid_task_id(task, normalized_yaml)
             if task_id in seen_task_ids:
                 raise ValueError(f"Duplicate task_id in parallel setup: {task_id}")
             seen_task_ids.add(task_id)
@@ -695,7 +699,7 @@ class ToolInjector:
             seen_worker_ids[agent_id] = task_yaml
             loaded_tasks[task_yaml] = task
 
-            abs_task_yaml = os.path.abspath(task_yaml)
+            abs_task_yaml = os.path.abspath(normalized_yaml)
             port_offset = idx * 50  # PORT_STRIDE
 
             mock_name = mock_mcp_name(task_id)
@@ -737,7 +741,7 @@ class ToolInjector:
             from claw_eval.models.task import TaskDefinition
             from claw_eval.runner.sandbox_runner import SandboxRunner
 
-            task_def = TaskDefinition.from_yaml(task_yaml)
+            task_def = TaskDefinition.from_yaml(normalized_yaml)
             sandbox_cfg = SandboxConfig(image=resolved_image)
             runner = SandboxRunner(sandbox_cfg)
 
