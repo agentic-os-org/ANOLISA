@@ -6,7 +6,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, GuardedCheckpointRejectionCodeV2 as Code, Request, Response,
+    decode_payload, encode_frame, GuardedCheckpointRejectionCodeV2 as Code,
+    GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2, Request, Response,
     WorkspaceGenerationTokenV2, GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
@@ -53,10 +54,27 @@ impl Fixture {
     }
     fn exchange(
         &self,
-        mut command: Command,
+        command: Command,
         input: Option<&str>,
         reply: impl FnOnce(&Request) -> Response,
     ) -> (Output, Option<Request>) {
+        let mut reply = Some(reply);
+        let (output, mut requests) = self.exchange_many(command, input, |_, req| {
+            reply.take().expect("exchange expected at most one request")(req)
+        });
+        assert!(
+            requests.len() <= 1,
+            "expected at most one request, got {}",
+            requests.len()
+        );
+        (output, requests.pop())
+    }
+    fn exchange_many(
+        &self,
+        mut command: Command,
+        input: Option<&str>,
+        mut reply: impl FnMut(usize, &Request) -> Response,
+    ) -> (Output, Vec<Request>) {
         let socket = self.0.join("mock.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -77,9 +95,11 @@ impl Fixture {
         }
         drop(child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
-        let request = loop {
+        let mut requests = Vec::new();
+        loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(10)))
                         .unwrap();
@@ -93,27 +113,27 @@ impl Fixture {
                     let mut bytes = vec![0; len as usize];
                     stream.read_exact(&mut bytes).unwrap();
                     let request: Request = decode_payload(&bytes).unwrap();
-                    stream
-                        .write_all(&encode_frame(&reply(&request)).unwrap())
-                        .unwrap();
-                    break Some(request);
+                    let response = reply(requests.len(), &request);
+                    requests.push(request);
+                    stream.write_all(&encode_frame(&response).unwrap()).unwrap();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if child.try_wait().unwrap().is_some() {
-                        break None;
+                        break;
                     }
                     if Instant::now() >= deadline {
-                        child.kill().unwrap();
+                        let _ = child.kill();
+                        let _ = child.wait();
                         panic!("CLI timed out");
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => panic!("accept: {e}"),
             }
-        };
+        }
         drop(listener);
         std::fs::remove_file(socket).unwrap();
-        (child.wait_with_output().unwrap(), request)
+        (child.wait_with_output().unwrap(), requests)
     }
 }
 impl Drop for Fixture {
@@ -430,4 +450,206 @@ fn check_dot_selectors(command: &str) {
     );
     assert_eq!(json(&out)["status"], "error");
     assert_eq!(json(&out)["code"], "WorkspaceNotFound");
+}
+
+fn rollback_confirmation() -> String {
+    serde_json::json!({
+        "ws_id": "ws-123456",
+        "generation": vec![7; 32],
+        "diff_digest": vec![5; 32],
+        "operation_id": "rb-op-1",
+        "operation_digest": vec![3; 32],
+    })
+    .to_string()
+}
+
+fn current_uid() -> u32 {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+            sock.peer_cred().unwrap().uid()
+        })
+}
+
+#[test]
+fn guarded_rollback_preview_and_execute_normalize_caller_relative_paths() {
+    let f = Fixture::new();
+    let expected = f.path();
+    let uid = current_uid();
+
+    for selector in ["./grel", "grel/"] {
+        let mut preview_cmd = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"));
+        preview_cmd
+            .args([
+                "rollback",
+                "--guarded",
+                "--json",
+                "--preview",
+                "-w",
+                selector,
+                "-s",
+                "snap1",
+            ])
+            .current_dir(f.caller());
+        let (out, requests) = f.exchange_many(preview_cmd, None, |idx, req| match (idx, req) {
+            (0, req) => strict_identity(req, &expected),
+            (
+                1,
+                Request::GuardedRollbackPreviewV2 {
+                    registered_path,
+                    ws_id,
+                    expected_generation,
+                    target_snapshot_id,
+                },
+            ) => {
+                assert_eq!(registered_path, &expected);
+                Response::GuardedRollbackPreviewV2Ok {
+                    protocol_version: GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
+                    registered_path: registered_path.clone(),
+                    ws_id: ws_id.clone(),
+                    generation: *expected_generation,
+                    target_snapshot_id: target_snapshot_id.clone(),
+                    diff_digest: [5; 32],
+                    changes: vec![],
+                    caller_uid: uid,
+                }
+            }
+            other => panic!("unexpected preview exchange: {other:?}"),
+        });
+        assert!(out.status.success(), "preview {selector}: {}", json(&out));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(json(&out)["status"], "preview");
+        assert_eq!(json(&out)["registered_path"], expected);
+
+        let mut exec_cmd = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"));
+        exec_cmd
+            .args([
+                "rollback",
+                "--guarded",
+                "--json",
+                "-w",
+                selector,
+                "-s",
+                "snap1",
+            ])
+            .current_dir(f.caller());
+        let (out, requests) = f.exchange_many(
+            exec_cmd,
+            Some(&rollback_confirmation()),
+            |idx, req| match (idx, req) {
+                (0, req) => strict_identity(req, &expected),
+                (
+                    1,
+                    Request::GuardedRollbackV2 {
+                        registered_path,
+                        ws_id,
+                        expected_generation,
+                        target_snapshot_id,
+                        expected_diff_digest,
+                        operation_id,
+                        operation_digest,
+                    },
+                ) => {
+                    assert_eq!(registered_path, &expected);
+                    Response::GuardedRollbackV2Ok {
+                        evidence: GuardedRollbackEvidenceV2 {
+                            ws_id: ws_id.clone(),
+                            registered_path: registered_path.clone(),
+                            expected_generation: *expected_generation,
+                            target_snapshot_id: target_snapshot_id.clone(),
+                            expected_diff_digest: *expected_diff_digest,
+                            operation_id: operation_id.clone(),
+                            operation_digest: *operation_digest,
+                            caller_uid: uid,
+                            outcome: GuardedRollbackOutcomeV2::Succeeded {
+                                resulting_generation: WorkspaceGenerationTokenV2::from_bytes(
+                                    [9; 32],
+                                ),
+                            },
+                        },
+                    }
+                }
+                other => panic!("unexpected execute exchange: {other:?}"),
+            },
+        );
+        assert!(out.status.success(), "execute {selector}: {}", json(&out));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(json(&out)["status"], "succeeded");
+    }
+
+    // Negative invariants: absolute dotted paths and parent traversals remain rejected.
+    let dotted_abs = format!("{}/./grel", f.caller().display());
+    let parent_rel_wire = format!("{}/../daemon/grel", f.caller().display());
+    for (selector, expected_wire, expected_code) in [
+        (
+            dotted_abs.as_str(),
+            dotted_abs.as_str(),
+            "WorkspaceNotFound",
+        ),
+        (
+            "../daemon/grel",
+            parent_rel_wire.as_str(),
+            "InvalidRegistrationPath",
+        ),
+    ] {
+        let mut preview_cmd = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"));
+        preview_cmd
+            .args([
+                "rollback",
+                "--guarded",
+                "--json",
+                "--preview",
+                "-w",
+                selector,
+                "-s",
+                "snap1",
+            ])
+            .current_dir(f.caller());
+        let (out, request) = f.exchange(preview_cmd, None, |req| strict_identity(req, &expected));
+        assert!(!out.status.success());
+        assert_eq!(json(&out)["status"], "error");
+        assert_eq!(json(&out)["code"], expected_code);
+        assert!(matches!(
+            request,
+            Some(Request::WorkspaceIdentityV2 { registration_path })
+                if registration_path == expected_wire
+        ));
+    }
+}
+
+#[test]
+fn guarded_rollback_result_keeps_generated_workspace_id_without_cwd() {
+    let f = Fixture::new();
+    let cwd = f.0.join("removed-result");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut child = Command::new("sh");
+    child
+        .arg("-c")
+        .arg(r#"rmdir "$1" && shift && exec "$@""#)
+        .arg("sh")
+        .arg(&cwd)
+        .arg(env!("CARGO_BIN_EXE_ws-ckpt"))
+        .args([
+            "rollback",
+            "--guarded",
+            "--json",
+            "--result",
+            "-w",
+            "ws-123456",
+        ])
+        .current_dir(&cwd);
+    let (out, request) = f.exchange(child, Some(&rollback_confirmation()), |req| {
+        assert!(matches!(
+            req,
+            Request::GuardedRollbackEvidenceV2 { ws_id, operation_id, .. }
+                if ws_id == "ws-123456" && operation_id == "rb-op-1"
+        ));
+        Response::GuardedRollbackEvidenceV2Ok { evidence: None }
+    });
+    assert!(out.status.success(), "result: {}", json(&out));
+    assert!(request.is_some());
+    assert_eq!(json(&out)["status"], "result");
 }

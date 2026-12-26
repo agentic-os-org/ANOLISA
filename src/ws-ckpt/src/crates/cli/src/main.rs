@@ -837,7 +837,7 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 emit_json(
                     rollback::run_json(
-                        if guarded && check {
+                        if guarded && !result {
                             resolve_guarded_registration_arg(&workspace)
                         } else {
                             resolve_workspace_arg(&workspace)
@@ -1385,7 +1385,7 @@ fn resolve_workspace_arg(workspace: &str) -> Result<String> {
     resolve_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
 }
 
-/// Resolve a guarded check without following registration symlinks.
+/// Resolve a guarded registration path without following registration symlinks.
 fn resolve_guarded_registration_arg(workspace: &str) -> Result<String> {
     let resolved = resolve_workspace_arg(workspace)?;
     if std::path::Path::new(workspace).is_absolute() {
