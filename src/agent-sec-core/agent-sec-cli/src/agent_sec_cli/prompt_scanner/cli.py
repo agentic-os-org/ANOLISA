@@ -105,40 +105,69 @@ def _print_result(result: ActionResult, output_format: str) -> None:
     """Print a middleware scan result in the requested format."""
     if output_format == "text":
         # ``data`` is a dict by contract, but guard against a malformed
-        # result so display never crashes on ``None``.
-        _print_text(result.data or {})
+        # result so display never crashes on ``None`` or non-dict values.
+        data = result.data if isinstance(result.data, dict) else {}
+        _print_text(data)
     else:
         typer.echo(result.stdout)
 
 
 def _format_text(d: dict[str, Any]) -> str:
     """Format a scan result dict as human-readable text."""
-    verdict = d.get("verdict", "unknown").upper()
+    raw_verdict = d.get("verdict")
+    if isinstance(raw_verdict, str):
+        verdict = (raw_verdict.strip() or "unknown").upper()
+    elif raw_verdict is None:
+        verdict = "UNKNOWN"
+    else:
+        verdict = str(raw_verdict).upper()
+
+    raw_confidence = d.get("confidence")
+    confidence = (
+        float(raw_confidence)
+        if isinstance(raw_confidence, (int, float))
+        and not isinstance(raw_confidence, bool)
+        else 0.0
+    )
+    risk_level = d.get("risk_level") or "unknown"
+    threat_type = d.get("threat_type") or "unknown"
+    summary = d.get("summary")
+    summary_text = "" if summary is None else str(summary)
+
     icon = {"PASS": "✅", "WARN": "⚠️", "DENY": "❌", "ERROR": "💥"}.get(verdict, "?")
     lines = [
         f"{icon}  Verdict : {verdict}",
-        f"    Risk    : {d.get('risk_level', 'unknown')} "
-        f"(score: {d.get('confidence', 0):.3f})",
-        f"    Threat  : {d.get('threat_type', 'unknown')}",
-        f"    Summary : {d.get('summary', '')}",
+        f"    Risk    : {risk_level} (score: {confidence:.3f})",
+        f"    Threat  : {threat_type}",
+        f"    Summary : {summary_text}",
     ]
-    findings = d.get("findings") or []
-    if findings:
+    findings = d.get("findings")
+    if isinstance(findings, list) and findings:
         lines.append("    Findings:")
         for f in findings:
-            lines.append(f"      {f.get('rule_id', '?')} — {f.get('title', '')}")
+            if not isinstance(f, dict):
+                lines.append(f"      {f}")
+                continue
+            rule_id = f.get("rule_id") or "?"
+            title = f.get("title")
+            title_text = "" if title is None else str(title)
+            lines.append(f"      {rule_id} — {title_text}")
             evidence = f.get("evidence")
             if evidence:
-                lines.append(f"        evidence: {evidence[:80]!r}")
+                evidence_text = evidence if isinstance(evidence, str) else str(evidence)
+                lines.append(f"        evidence: {evidence_text[:80]!r}")
     # `elapsed_ms` is the total; break it out when engine construction paid a
     # cold-start cost, so a slow invocation points at the rule-set compile
     # rather than looking like a slow scan.
-    elapsed = d.get("elapsed_ms", 0)
+    raw_elapsed = d.get("elapsed_ms")
+    elapsed = 0 if raw_elapsed is None else raw_elapsed
     engine_init = d.get("engine_init_ms") or 0
     if engine_init:
+        raw_scan_ms = d.get("scan_ms")
+        scan_ms = 0 if raw_scan_ms is None else raw_scan_ms
         lines.append(
             f"    Elapsed : {elapsed} ms "
-            f"(engine init {engine_init}, scan {d.get('scan_ms', 0)})"
+            f"(engine init {engine_init}, scan {scan_ms})"
         )
     else:
         lines.append(f"    Elapsed : {elapsed} ms")
