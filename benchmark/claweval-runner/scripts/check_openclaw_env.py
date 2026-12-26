@@ -164,7 +164,12 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
     if target.is_dir():
         raise IsADirectoryError(f"Config path is a directory: {target}")
 
-    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
+    try:
+        data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
+    except RecursionError:
+        raise ValueError(
+            f"cannot write OpenClaw config {config_path}: it is nested too deeply to serialize"
+        ) from None
     target_str = str(target)
     config_dir = str(target.parent)
 
@@ -307,6 +312,8 @@ def _load_config(
             config = _load_json_noting_rewrite_problems(
                 f, [] if rewrite_problems is None else rewrite_problems
             )
+    except RecursionError:
+        return None, f"config is nested too deeply to inspect ({resolved_config})"
     except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
         kind = (
             "not valid UTF-8" if isinstance(exc, UnicodeDecodeError)

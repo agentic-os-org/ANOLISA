@@ -133,10 +133,14 @@ def _gateway_env() -> dict[str, str]:
     return env
 
 
+class UserBusError(RuntimeError):
+    """The user-bus socket required by openclaw gateway commands is unreachable."""
+
+
 def _check_user_bus(env: dict) -> None:
     """Pre-flight check: verify user-bus socket is reachable.
 
-    Raises RuntimeError with actionable diagnostics if not.
+    Raises UserBusError with actionable diagnostics if not.
     """
     runtime_dir = env.get("XDG_RUNTIME_DIR", "")
     bus_path = os.path.join(runtime_dir, "bus")
@@ -154,7 +158,7 @@ def _check_user_bus(env: dict) -> None:
             "  Fix: ensure 'systemctl --user' works in this shell, "
             "or start batch from a login session (ssh / machinectl shell)."
         )
-        raise RuntimeError(msg)
+        raise UserBusError(msg)
 
 
 def _validate_gateway_port(port: object, field: str) -> None:
@@ -225,8 +229,13 @@ def restart_gateway(config_path: str, gateway_port: int):
     config_path_str = str(resolved_config)
     if not os.path.dirname(config_path_str):
         config_path_str = os.path.abspath(config_path_str)
-    with open(config_path_str, encoding="utf-8") as f:
-        config = json.load(f)
+    try:
+        with open(config_path_str, encoding="utf-8") as f:
+            config = json.load(f)
+    except RecursionError:
+        raise RuntimeError(
+            f"OpenClaw config is nested too deeply to restart: {config_path_str}"
+        ) from None
     gateway = _gateway_settings(config)
     env = _gateway_env()
     _check_user_bus(env)
@@ -236,7 +245,12 @@ def restart_gateway(config_path: str, gateway_port: int):
         gateway = _gateway_settings(config)
         gateway["mode"] = "local"
         config["gateway"] = gateway
-        atomic_write_config(config_path_str, config)
+        try:
+            atomic_write_config(config_path_str, config)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"cannot rewrite OpenClaw config to restart: {exc}"
+            ) from None
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
     result = subprocess.run(["openclaw", "gateway", "restart"], capture_output=True, timeout=30, env=env)
