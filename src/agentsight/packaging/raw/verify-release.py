@@ -32,6 +32,8 @@ TARGET_SOURCES[("linux", "aarch64")] = TARGET_SOURCES[("linux", "x86_64")]
 
 def read_toml(path: Path) -> dict[str, object]:
     """Read one TOML document with path-aware errors."""
+    if path.is_symlink():
+        raise SystemExit(f"ERROR: refusing to read symlinked TOML file: {path}")
     try:
         with path.open("rb") as stream:
             return tomllib.load(stream)
@@ -39,8 +41,23 @@ def read_toml(path: Path) -> dict[str, object]:
         raise SystemExit(f"ERROR: cannot read {path}: {error}") from error
 
 
+def _validate_layout_source(source: object, contract_path: Path) -> str:
+    if not isinstance(source, str) or not source.strip():
+        raise SystemExit(f"ERROR: {contract_path} contains a layout entry without a valid source")
+    if source.startswith("/") or "\\" in source:
+        raise SystemExit(f"ERROR: {contract_path} contains unsafe layout source path: {source!r}")
+    parts = source.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SystemExit(f"ERROR: {contract_path} contains invalid layout source path: {source!r}")
+    return source
+
+
 def verify_release(root: Path, contract_path: Path, os_name: str, arch: str) -> str:
     """Return the synchronized version after validating the raw contract."""
+    target = (os_name, arch)
+    if target not in TARGET_SOURCES:
+        raise SystemExit(f"ERROR: unsupported AgentSight raw target: {os_name}-{arch}")
+
     cargo = read_toml(root / "Cargo.toml")
     package = cargo.get("package")
     source_version = package.get("version") if isinstance(package, dict) else None
@@ -72,12 +89,15 @@ def verify_release(root: Path, contract_path: Path, os_name: str, arch: str) -> 
     files = layout.get("files") if isinstance(layout, dict) else None
     if not isinstance(files, list):
         raise SystemExit(f"ERROR: {contract_path} has no component layout files")
-    sources = {
-        row.get("source")
-        for row in files
-        if isinstance(row, dict) and isinstance(row.get("source"), str)
-    }
-    missing_sources = sorted(TARGET_SOURCES[(os_name, arch)] - sources)
+    sources: set[str] = set()
+    for row in files:
+        if not isinstance(row, dict):
+            raise SystemExit(f"ERROR: {contract_path} contains a non-table component layout entry")
+        source = _validate_layout_source(row.get("source"), contract_path)
+        if source in sources:
+            raise SystemExit(f"ERROR: {contract_path} contains duplicate layout source: {source}")
+        sources.add(source)
+    missing_sources = sorted(TARGET_SOURCES[target] - sources)
     if missing_sources:
         raise SystemExit(
             f"ERROR: {contract_path} is missing packaged layout sources: "
@@ -103,6 +123,8 @@ def main() -> int:
     target = (args.os, args.arch)
     if target not in TARGET_SOURCES:
         raise SystemExit(f"ERROR: unsupported AgentSight raw target: {args.os}-{args.arch}")
+    if args.contract.is_symlink():
+        raise SystemExit(f"ERROR: refusing to read symlinked TOML file: {args.contract}")
     print(
         verify_release(
             args.source_root.resolve(),
