@@ -931,6 +931,11 @@ For example, `mcporter --config run.json call lookup` and
 `mcporter call --config run.json lookup` now produce the same tool record
 and use the same branch checks. Reconvert affected sessions before grading.
 
+A recorded `mcporter call --server claw-eval-demo --tool lookup query:test`
+now supplies the same evidence as `mcporter call claw-eval-demo.lookup query:test`.
+The converter accepts `--mcp` as a server alias and applies the same checks
+to discarded branches. Reconvert the original session before grading.
+
 For a declared tool, `mcporter claw-eval-demo.lookup query:test` also
 counts as a call without the `call` keyword. A separate help argument
 (`--help`, `-h` or `help`) displays usage and earns no tool credit.

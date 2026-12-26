@@ -756,6 +756,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 `mcporter call --config run.json lookup` 现在生成相同的工具记录，
 并执行相同的分支检查。请在评分前重新转换受影响的会话。
 
+转换器现在会将 `mcporter call --server claw-eval-demo --tool lookup query:test`
+与 `mcporter call claw-eval-demo.lookup query:test` 识别为相同的工具调用。
+也可用 `--mcp` 指定服务。两种写法在已丢弃的分支上接受相同的检查。
+请先重新转换原始会话，再评分。
+
 对于任务已声明的工具，省略 `call` 的 `mcporter claw-eval-demo.lookup query:test`
 也会计入调用。独立的帮助参数（`--help`、`-h` 或 `help`）只显示用法，
 不计入工具调用，轨迹仍保留原始 exec 记录。`query:help` 和 `--query help`
