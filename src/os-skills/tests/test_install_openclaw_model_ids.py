@@ -117,7 +117,11 @@ class OpenClawModelIdValidationTests(unittest.TestCase):
                 self.assertIn(expected_provider, config["models"]["providers"])
 
     def test_rejects_control_characters_whitespace_and_empty_prefix_in_ids(self) -> None:
-        for bad_provider in ("my provider", "bailian\nfoo", "bailian\rbar", "bailian\t1", "bailian\x00x", "\x1bbailian"):
+        for bad_provider in (
+            "my provider", "bailian\nfoo", "bailian\rbar", "bailian\t1", "bailian\x00x", "\x1bbailian",
+            "bailian\x80", "bailian\x9f", "bailian\x85", "\x85bailian",
+            "bailian\udc80", "bailian\udc9f", "\udc85bailian",
+        ):
             with self.subTest(flag="--provider-id", value=bad_provider):
                 args = _make_args(self.installer, "--provider-id", bad_provider)
                 with self.assertRaises(SystemExit) as ctx:
@@ -135,6 +139,13 @@ class OpenClawModelIdValidationTests(unittest.TestCase):
                 "qwen\x7f3.6",
                 "bailian\nfoo/qwen3.6-plus",
                 "my provider/qwen3.6-plus",
+                "qwen\x803.6",
+                "qwen\x9f3.6",
+                "qwen\x853.6",
+                "qwen3.6\x85",
+                "\x85qwen3.6",
+                "qwen\udc803.6",
+                "qwen3.6\udc9f",
             ):
                 with self.subTest(flag=flag, value=bad_model):
                     args = _make_args(self.installer, flag, bad_model)

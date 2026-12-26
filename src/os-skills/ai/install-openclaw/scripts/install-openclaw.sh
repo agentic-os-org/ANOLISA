@@ -59,6 +59,50 @@ append_option() {
   esac
 }
 
+has_control_chars() {
+  local value="$1"
+  local LC_ALL=C
+  [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
+  [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+  # Raw single-byte 0x80-0x9F and other invalid UTF-8 are control bytes,
+  # while continuation bytes of valid multibyte characters are not.
+  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in
+        [$'\x80'-$'\xbf']) ;;
+        *) return 0 ;;
+      esac
+      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+        code=$(printf '%d' "'$byte")
+        if [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; then
+          return 0
+        fi
+        lo=0
+        hi=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x20'-$'\x7e']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lo=160; hi=191 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lo=128; hi=159 ;;
+        $'\xf0') need=3; lo=144; hi=191 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lo=128; hi=143 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ "$need" -eq 0 ] && return 1
+  return 0
+}
+
 append_provider() {
   local provider="$1"
   local normalized
@@ -67,12 +111,10 @@ append_provider() {
     echo "missing value for --provider" >&2
     exit 1
   }
-  case "$provider" in
-    *$'\n'*|*$'\r'*|*$'\v'*|*$'\f'*|*$'\x1c'*|*$'\x1d'*|*$'\x1e'*|*$'\x1f'*)
-      echo "invalid value for --provider: must not contain control characters" >&2
-      exit 1
-      ;;
-  esac
+  if has_control_chars "$provider"; then
+    echo "invalid value for --provider: must not contain control characters" >&2
+    exit 1
+  fi
   case "$normalized" in
     aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
@@ -95,6 +137,10 @@ require_nonblank_apikey() {
   trimmed="$(trim_provider_value "$value")"
   if [ -z "$trimmed" ]; then
     echo "missing value for --apikey" >&2
+    exit 1
+  fi
+  if has_control_chars "$trimmed"; then
+    echo "invalid value for --apikey: must not contain control characters" >&2
     exit 1
   fi
 }

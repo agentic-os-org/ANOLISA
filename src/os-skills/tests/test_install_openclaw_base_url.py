@@ -63,6 +63,9 @@ class TestOpenClawBaseUrlValidation(unittest.TestCase):
             "https://example.invalid/apps\r\nanthropic", "https://example.invalid/apps\ranthropic", "https://example.invalid/apps\u00a0anthropic",
             "https://example.invalid/apps\x00anthropic", "\x00https://example.invalid/apps/anthropic", "https://example.invalid/apps/anthropic\x00",
             "https://example.invalid/apps\x1banthropic", "https://example.invalid/apps/anthropic\x7f", "  \x00  ",
+            "https://example.invalid/apps\x80anthropic", "https://example.invalid/apps\x9fanthropic",
+            "https://example.invalid/apps\x85anthropic", "https://example.invalid/apps\udc80anthropic",
+            "https://example.invalid/apps\udc9fanthropic",
         )
         for bad_chars in bad_char_cases:
             with self.subTest(bad_chars=bad_chars), self.assertRaises(SystemExit) as raised:

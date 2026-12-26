@@ -72,6 +72,110 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
             )
             return proc, captured
 
+    def _run_with_stub_python_bytes(
+        self, argv: list[bytes], locale: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[bytes], list[str] | None]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_json = root / "captured_argv.json"
+            bindir = root / "bin"
+            bindir.mkdir()
+            stub_python = bindir / "python3"
+            stub_python.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CAPTURE_ARGV_PATH'], 'w', encoding='utf-8') as f:\n"
+                "    json.dump(sys.argv[1:], f)\n",
+                encoding="utf-8",
+            )
+            stub_python.chmod(0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+            env["CAPTURE_ARGV_PATH"] = str(out_json)
+            if locale is not None:
+                env["LC_ALL"] = locale
+                env["LANG"] = locale
+
+            proc = subprocess.run(
+                [os.fsencode(self.bash), os.fsencode(WRAPPER_SH), *argv],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            captured = (
+                json.loads(out_json.read_text(encoding="utf-8"))
+                if out_json.is_file()
+                else None
+            )
+            return proc, captured
+
+    @unittest.skipUnless(os.name == "posix", "raw byte argv requires POSIX")
+    def test_raw_single_byte_c1_provider_and_apikey_are_rejected(self) -> None:
+        cases = [
+            [b"--provider", b"coding\x80"],
+            [b"--provider=coding\x80"],
+            [b"--provider", b"coding\x85"],
+            [b"--provider=coding\x85"],
+            [b"--provider", b"coding\x9f"],
+            [b"--provider=coding\x9f"],
+            [b"--provider", b"\x85"],
+            [b"--provider=\x85"],
+            [b"--apikey", b"sk-\x80"],
+            [b"--apikey=sk-\x80"],
+            [b"--apikey", b"sk-\x9f"],
+            [b"--apikey=sk-\x9f"],
+            [b"--apikey", b"sk\x85key"],
+            [b"--apikey=sk\x85key"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                proc, captured = self._run_with_stub_python_bytes(argv, locale="C")
+                self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                self.assertIn(b"control characters", proc.stderr)
+                self.assertIsNone(captured)
+
+    @unittest.skipUnless(os.name == "posix", "raw byte argv requires POSIX")
+    def test_raw_utf8_c1_is_rejected_and_valid_bytes_are_forwarded(self) -> None:
+        for argv in (
+            [b"--provider", b"coding\xc2\x80"],
+            [b"--provider=coding\xc2\x9f"],
+            [b"--apikey", b"sk-\xc2\x80"],
+            [b"--apikey=sk\xc2\x9fkey"],
+        ):
+            with self.subTest(argv=argv):
+                proc, captured = self._run_with_stub_python_bytes(argv, locale="C")
+                self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                self.assertIn(b"control characters", proc.stderr)
+                self.assertIsNone(captured)
+
+        proc, captured = self._run_with_stub_python_bytes(
+            [b"--provider", b"coding", b"--apikey", b"sk-ok"], locale="C"
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(captured[1:], ["--billing", "coding", "--api-key", "sk-ok"])
+
+        proc, captured = self._run_with_stub_python_bytes(
+            [b"--provider", b"\xe3\x80\x80token-plan", b"--apikey", b"sk-ok"],
+            locale="C",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(captured[1:], ["--billing", "token", "--api-key", "sk-ok"])
+
+        proc, captured = self._run_with_stub_python_bytes(
+            [b"--provider", b"caf\xc3\xa9", b"--apikey", b"sk-ok"], locale="C"
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(captured[1:], ["--provider-id", "caf\u00e9", "--api-key", "sk-ok"])
+
+        proc, captured = self._run_with_stub_python_bytes(
+            [b"--apikey", b"\tsk-padded "], locale="C"
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(captured[1:], ["--api-key", "\tsk-padded "])
+
     def test_equals_syntax_for_apikey_and_provider_aliases(self) -> None:
         cases = [
             (["--apikey=sk-eq-1", "--provider=aliyun"], ["--api-key", "sk-eq-1", "--billing", "payg"]),
@@ -267,6 +371,37 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
                     self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
                     self.assertIn("control characters", proc.stderr)
                     self.assertIsNone(captured)
+
+    def test_provider_rejects_c0_c1_and_del_control_chars(self) -> None:
+        for value in ("coding\x01", "coding\x1b", "coding\x7f", "coding\x80", "coding\x9f", "coding\x85"):
+            for argv in (["--provider", value], [f"--provider={value}"]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv, locale="C")
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("control characters", proc.stderr)
+                    self.assertIsNone(captured)
+
+    def test_apikey_rejects_embedded_c0_c1_and_del_control_chars(self) -> None:
+        for value in ("sk-\x01", "sk-\x1b", "sk-\x7f", "sk-\x80", "sk-\x9f", "sk\x85key"):
+            for argv in (["--apikey", value], [f"--apikey={value}"]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv, locale="C")
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("control characters", proc.stderr)
+                    self.assertIsNone(captured)
+
+    def test_c1_whitespace_only_values_still_report_missing_value(self) -> None:
+        for argv in (["--provider", "\x85"], ["--provider=\x85"], ["--apikey", "\x85"], ["--apikey=\x85"]):
+            with self.subTest(argv=argv):
+                proc, captured = self._run_with_stub_python(argv, locale="C")
+                self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                self.assertIn("missing value", proc.stderr)
+                self.assertIsNone(captured)
+
+    def test_apikey_leading_and_trailing_whitespace_is_still_forwarded(self) -> None:
+        proc, captured = self._run_with_stub_python(["--apikey", "\tsk-padded "], locale="C")
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(captured[1:], ["--api-key", "\tsk-padded "])
 
     def test_unicode_space_padded_alias_keeps_its_plan_endpoint_in_the_c_locale(self) -> None:
         config = self._run_real_wrapper("\u00a0coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", locale="C")
