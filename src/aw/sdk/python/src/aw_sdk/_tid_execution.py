@@ -5,15 +5,62 @@ import os
 import threading
 from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 import inspect
 from types import coroutine
-from typing import Callable
+from typing import Any, Callable
 
 from aw_sdk._tid_streams import AsyncGeneratorSteps, GeneratorSteps, StreamLifetimes
 from aw_sdk.transport import AwError
+
+
+class _ScopeLost(BaseException):
+    """Unwind a suspended tool without entering its ordinary error handlers."""
+
+
+class AdmittedSteps(GeneratorSteps):
+    """Check admission on entry and unwind a suspended tool on Scope loss."""
+
+    _started = False
+    _failure: AwError | None = None
+
+    def _step(self, name: str, *args: Any) -> Any:
+        with self.enter(), ExitStack() as stack:
+            if self._failure is None:
+                try:
+                    stack.enter_context(self.carrier._scope(self.slot))
+                    self._started = True
+                except AwError as error:
+                    if not self._started or error.code not in (
+                        "tid_carrier_session_unacknowledged",
+                        "tid_carrier_binding_mismatch",
+                    ):
+                        raise
+                    self._failure = error
+                    if name != "throw" or not isinstance(
+                        args[0], asyncio.CancelledError
+                    ):
+                        name, args = "throw", (_ScopeLost(),)
+            if self._failure is not None:
+                # Only the suspended coroutine can enter its cleanup scope.
+                stack.enter_context(
+                    self.carrier._scope(self.carrier._close_slot(self.slot))
+                )
+            try:
+                return self.invoke(name, *args)
+            except BaseExceptionGroup as group:
+                if self._failure is None:
+                    raise
+                lost, others = group.split(_ScopeLost)
+                if lost is None:
+                    raise
+                raise (others or self._failure) from None
+            except (StopIteration, _ScopeLost):
+                if self._failure is not None:
+                    raise self._failure from None
+                raise
 
 
 class ThreadExecution:
@@ -218,10 +265,13 @@ class ThreadExecution:
             def step():
                 return bound(slot, owners)
 
-            async def child():
+            def start() -> Any:
                 nonlocal started
                 started = True
-                result = await self._await_in(slot, None, step, lambda: coro)
+                return coro
+
+            async def child():
+                result = await self._await_in(slot, None, step, start)
                 # A Task returns its coroutine's value after exactly one await.
                 if inspect.isawaitable(result):
                     return result
@@ -232,7 +282,13 @@ class ThreadExecution:
                 # Cancellation before the first step leaves the input untouched.
                 # Its close can run a finalizer if the caller primed it.
                 if not started:
-                    with step(), self._scope(slot):
+                    with step(), ExitStack() as stack:
+                        try:
+                            stack.enter_context(self._scope(slot))
+                        except AwError as error:
+                            if error.code != "tid_carrier_session_unacknowledged":
+                                raise
+                            stack.enter_context(self._scope(self._close_slot(slot)))
                         wrapped.close()
                         close = getattr(coro, "close", None)
                         if callable(close):
@@ -276,6 +332,9 @@ class ThreadExecution:
         task_factory._aw_tid_carrier = submit._aw_tid_carrier = self
         with self._lock:
             self._check()
+            for prior in tuple(self._loops):
+                if prior.is_closed():
+                    del self._loops[prior]
             loop.set_task_factory(task_factory)
             loop.run_in_executor = submit
             self._loops[loop] = (original, submit, prior_factory, task_factory)

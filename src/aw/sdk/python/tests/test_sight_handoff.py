@@ -1,6 +1,7 @@
 """Exercise descriptor ownership and receipts without requiring BPF privileges."""
 
 import json
+import mmap
 import os
 import socket
 import tempfile
@@ -149,3 +150,50 @@ class HandoffTests(unittest.TestCase):
                     )
                 peer.connect.assert_called_with(expected)
                 os.environ["AW_SIGHT_CARRIER_SOCKET"] = "/from-env"
+
+    def test_optional_environment_handoff(self) -> None:
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "AW_SIGHT_CARRIER_ENABLED": "1",
+                    "AW_SIGHT_CARRIER_SOCKET": self.path,
+                    "AW_SIGHT_CARRIER_PEER_UID": str(os.geteuid()),
+                    "AW_SIGHT_CARRIER_AW_INSTANCE_ID": "worker",
+                    "AW_SIGHT_CARRIER_REGISTRATION_ID": self.status["registration_id"],
+                    "AW_SIGHT_CARRIER_INSTANCE_KEY": self.status["instance_key"],
+                },
+                clear=True,
+            )
+        )
+        for override in (
+            {"peer_uid": os.geteuid() + 1},
+            {"instance_key": str(uuid4())},
+        ):
+            count = None if "peer_uid" in override else 1
+            receipt = self.pool.submit(self.serve, count)
+            with self.assertRaisesRegex(AwError, "binding_mismatch"):
+                sight.SightSessionWriter.from_deployment(**override)
+            self.assertEqual(receipt.result(timeout=4), b"")
+
+        def fixture(fd: int, stride: int, *, sender_verified: bool) -> mmap.mmap:
+            self.assertTrue(sender_verified)
+            return map_region(fd, stride)
+
+        with patch.object(sight, "map_region", side_effect=fixture):
+            receipt = self.pool.submit(self.serve)
+            writer = sight.SightSessionWriter.from_deployment()
+            assert writer is not None
+            self.addCleanup(writer.close)
+            self.assertEqual(
+                json.loads(receipt.result(timeout=4)),
+                {
+                    "registration_id": self.status["registration_id"],
+                    "carrier_abi": 3,
+                },
+            )
+            self.assertTrue(writer(sight.SessionKeyIdentity("worker", "文é ")))
+            self.assertTrue(writer(None))
+        self.listener.close()
+        with self.assertRaisesRegex(AwError, "handoff_failed"):
+            sight.SightSessionWriter.from_deployment()

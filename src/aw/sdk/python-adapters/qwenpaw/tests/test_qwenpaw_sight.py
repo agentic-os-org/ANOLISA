@@ -66,7 +66,7 @@ class _MappedCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(digest, expected.digest())
 
 
-class SightTests(_MappedCase):
+class _SightCase(_MappedCase):
     def setUp(self):
         self.instance = Instance(
             endpoint="unused",
@@ -96,6 +96,8 @@ class SightTests(_MappedCase):
             session, adapter="qwenpaw", binding_id="app", cwd=self.instance.cwd
         )
 
+
+class SightTests(_SightCase):
     async def test_bound_callbacks_and_workers(self):
         carrier = self.carrier
         carrier.install_executor()
