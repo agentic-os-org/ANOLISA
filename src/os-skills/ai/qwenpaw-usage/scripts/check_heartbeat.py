@@ -22,30 +22,43 @@ _UNREADABLE = object()
 _OVERFLOW = object()
 
 
-def _cron_field_in_range(field, low, high):
-    """Return True when every value, range and step in a cron field fits low..high."""
+def _cron_field_in_range(field: str, low: int, high: int) -> bool:
+    """Check each comma-separated expression against its own numeric span."""
     for part in field.split(","):
-        base, _, step = part.partition("/")
-        if step and (not step.isdigit() or int(step) < 1):
-            return False
-        if base == "*":
-            continue
-        if "-" in base:
-            start, _, end = base.partition("-")
-            if not (start.isdigit() and end.isdigit()):
+        base, slash, step = part.partition("/")
+        start, end = low, high
+        try:
+            if base != "*":
+                first, dash, last = base.partition("-")
+                if not first.isdecimal() or (dash and not last.isdecimal()):
+                    return False
+                start = int(first)
+                if dash:
+                    end = int(last)
+                if not low <= start <= end <= high:
+                    return False
+            # APScheduler measures a step from the first value to the last.
+            # A bare start with a step (20/3) runs through the field maximum.
+            if slash and (not step.isdecimal() or not 1 <= int(step) <= end - start):
                 return False
-            if not low <= int(start) <= int(end) <= high:
-                return False
-        elif base.isdigit():
-            if not low <= int(base) <= high:
-                return False
-        else:
+        except ValueError:
+            # Python can reject very long decimal strings during conversion.
             return False
     return True
 
 
-def _cron_dow_in_range(field):
+def _cron_dow_in_range(field: str) -> bool:
     lowered = field.lower()
+    if lowered.startswith(CRON_DOW_NAMES):
+        # Named weekdays use a different scheduler expression. Preserve the
+        # existing positive-step check without applying numeric span rules.
+        lowered, slash, step = lowered.partition("/")
+        if slash:
+            try:
+                if int(step) < 1:
+                    return False
+            except ValueError:
+                return False
     for index, name in enumerate(CRON_DOW_NAMES):
         lowered = lowered.replace(name, str(index))
     return _cron_field_in_range(lowered, 0, 6)
