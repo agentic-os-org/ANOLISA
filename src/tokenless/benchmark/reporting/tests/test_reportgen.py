@@ -1194,6 +1194,8 @@ def test_missing_prediction_files_are_not_observed_zero(tmp_path):
         "2026-12-01",
         "2026-02-30T00:00:00Z",
         "2026-12-01T01:45:00+00:60",
+        "2026-12-01T24:00:00Z",
+        "2026-12-01T24:00:00.500Z",
     ],
 )
 def test_l4_invalid_end_time_cannot_establish_completion(tmp_path, ended_at):
@@ -1245,12 +1247,14 @@ def test_l4_completion_rules_agree_with_the_standalone_collector():
     for value, expected in [
         ("2026-12-01T00:00:00Z", True),
         ("2026-12-01T00:00:00.123456789Z", True),
+        ("2026-12-01T23:59:59.999Z", True),
         ("2026-12-01t00:00:00z", True),
         ("2026-12-01 00:00:00-07:30", True),
         ("2026-12-01T00:00:00+00:60", False),
         ("2026-12-01T00:00:00-24:00", False),
         ("20261201T000000Z", False),
         ("2026-12-01T24:00:00Z", False),
+        ("2026-12-01T24:00:00.500Z", False),
     ]:
         assert valid_end_time(value) is collector(value) is expected, value
 
