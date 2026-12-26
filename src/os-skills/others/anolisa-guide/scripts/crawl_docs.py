@@ -120,21 +120,31 @@ def _is_transparent_container(node: Any) -> bool:
 
 
 def _is_chomping_anchor(node: Any) -> bool:
-    """Return True for an anchor without an href, whose convert_a chomps text."""
     return getattr(node, "name", None) == "a" and _is_transparent_container(node)
+
+
+def _trailing_in_anchor(node: Any) -> bool:
+    """Whether node is trailing content of an href-less anchor (chomped)."""
+    while node.next_sibling is None:
+        node = node.parent
+        if not _is_transparent_container(node):
+            return False
+        if _is_chomping_anchor(node):
+            return True
+    return False
 
 
 def _leading_markdown_kind(node: Any, leading: bool = False) -> Optional[str]:
     """Classify how a node's Markdown starts: word, emphasis, other, or None.
 
-    `leading` marks content at the start of an href-less anchor, whose
-    convert_a chomps leading whitespace before rendering.
-    """
+    `leading` marks chomped href-less anchor start content."""
     if isinstance(node, str):
         if type(node).__name__ in _INVISIBLE_MARKUP_NODES:
             return None
         text = node.lstrip() if leading else node
         if not text:
+            return None
+        if not text.strip() and _trailing_in_anchor(node):
             return None
         if text[0].isspace():
             return "other"
@@ -165,14 +175,6 @@ def _following_label_target(label: Any, body: Any) -> Tuple[Optional[str], Any]:
     following = label.next_sibling
     while True:
         while following is not None:
-            if (
-                isinstance(following, str)
-                and not following.strip()
-                and following.next_sibling is None
-                and any(_is_chomping_anchor(parent) for parent in node.parents)
-            ):
-                following = None
-                continue
             kind = _leading_markdown_kind(following)
             if kind is not None:
                 return kind, node
@@ -187,8 +189,8 @@ def _following_label_target(label: Any, body: Any) -> Tuple[Optional[str], Any]:
 def _separate_bold_labels(body: Any) -> None:
     """Let CommonMark close bold warning labels before the following word.
 
-    Out of scope: tags markdownify flattens or drops (unknown/ruby-like tags,
-    empty linked anchors, empty code) and symbol-leading text (emoji, ©).
+    Out of scope: flattened/dropped tags (unknown, ruby-like, empty linked
+    anchors, empty code) and symbol-leading text (emoji, ©).
     """
     for label in body.find_all(["b", "strong"]):
         if not label.get_text().endswith((":", "：")):

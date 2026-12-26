@@ -55,9 +55,7 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
             "small", "font", "ins", "abbr", "cite", "var", "time",
         ):
             with self.subTest(tag=tag):
-                content = self._content(
-                    f"<p><strong>Note:</strong><{tag}>Restart.</{tag}></p>"
-                )
+                content = self._content(f"<p><strong>Note:</strong><{tag}>Restart.</{tag}></p>")
                 self.assertNotIn("**Note:**Restart", content)
                 self.assertIn("**Note:** ", content)
                 self.assertIn("Restart.", content)
@@ -73,10 +71,7 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
             ),
             ("<p><strong>Note:</strong><em> Restart.</em></p>", "**Note:** *Restart.*"),
             ("<p><strong>Note:</strong><b> Restart.</b></p>", "**Note:** **Restart.**"),
-            (
-                "<p><strong>Note:</strong><span><em> Restart.</em></span></p>",
-                "**Note:** *Restart.*",
-            ),
+            ("<p><strong>Note:</strong><span><em> Restart.</em></span></p>", "**Note:** *Restart.*"),
         ))
 
     def test_punctuation_leading_inline_elements_keep_tight_spacing(self) -> None:
@@ -117,10 +112,7 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
     def test_wrapped_bold_labels_use_the_wrapper_following_content(self) -> None:
         self._assert_content((
             ("<p><span><strong>Note:</strong></span>Restart.</p>", "**Note:** Restart."),
-            (
-                "<p><span><strong>Note:</strong></span><em>Restart.</em></p>",
-                "**Note:** *Restart.*",
-            ),
+            ("<p><span><strong>Note:</strong></span><em>Restart.</em></p>", "**Note:** *Restart.*"),
             ("<p><u><b>Note:</b></u>Restart.</p>", "**Note:** Restart."),
             (
                 "<p><strong>Note:</strong><span><b>Warning:</b></span>Restart.</p>",
@@ -137,15 +129,20 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
             ('<p><strong>Note:</strong><a name="x">Restart.</a></p>', "**Note:** Restart."),
             ('<p><strong>Note:</strong><a name="x"></a>Restart.</p>', "**Note:** Restart."),
             ('<p><a name="x"><strong>Note:</strong></a>Restart.</p>', "**Note:** Restart."),
-            (
-                '<p><strong>Note:</strong><a name="x"><code>foo</code></a></p>',
-                "**Note:**`foo`",
-            ),
+            ('<p><strong>Note:</strong><a name="x"><code>foo</code></a></p>', "**Note:**`foo`"),
             ('<p><strong>Note:</strong><a name="x"> Restart.</a></p>', "**Note:** Restart."),
             ('<p><strong>Note:</strong><a name="x">\nRestart.</a></p>', "**Note:** Restart."),
             ('<p><strong>Note:</strong><a name="x"> </a>Restart.</p>', "**Note:** Restart."),
             ('<p><a name="x"><strong>Note:</strong> </a>Restart.</p>', "**Note:** Restart."),
         ))
+        for markup in (
+            '<p><a name="x"><span><strong>Note:</strong> </span>Restart.</a></p>',
+            '<p><a name="x"><span><span><strong>Note:</strong> </span></span>Restart.</a></p>',
+            '<p><a name="x"><span><strong>Note:</strong>  </span>Restart.</a></p>',
+            '<p><a name="x"><span><strong>Note:</strong> </span><span>Restart.</span></a></p>',
+        ):
+            with self.subTest(markup=markup):
+                self.assertIn("**Note:** Restart.", self._content(markup))
 
     def test_processing_instructions_stay_visible_text(self) -> None:
         content = self._content(
