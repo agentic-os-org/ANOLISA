@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -1256,26 +1257,50 @@ pub(crate) fn read_disk_info_from(block_dir: &Path) -> Result<Vec<DiskInfo>> {
 /// and was typed HDD while its disks read SSD. [`md_member_disk_names`] closes
 /// that gap from the array's own `slaves` directory.
 fn resolve_md_array_types(disks: &mut [DiskInfo], block_dir: &Path) {
-    for index in 0..disks.len() {
-        let name = disks[index].name.clone();
-        if !name.starts_with("md") || disks[index].disk_type != DiskType::HDD {
+    // A member may itself be an array. Snapshot the links once so resolving
+    // a stack never has to reread sysfs or reorder the inventory.
+    let mut pending = Vec::new();
+    for (index, disk) in disks.iter().enumerate() {
+        if !disk.name.starts_with("md") || disk.disk_type != DiskType::HDD {
             continue;
         }
 
-        let member_disks = md_member_disk_names(&block_dir.join(&name));
-        let mut members = 0usize;
-        let mut solid_state = true;
-        for member in disks.iter() {
-            if member.holders.iter().any(|holder| holder == &name)
-                || member_disks.iter().any(|disk| disk == &member.name)
-            {
-                members += 1;
-                solid_state &= matches!(member.disk_type, DiskType::SSD | DiskType::NVMe);
+        let Some(mut unaccounted) = md_member_disk_names(&block_dir.join(&disk.name)) else {
+            continue;
+        };
+        let mut members = Vec::new();
+        for (i, member) in disks.iter().enumerate() {
+            if unaccounted.remove(&member.name) || member.holders.contains(&disk.name) {
+                members.push(i);
             }
         }
+        // A device-mapper volume is excluded from the inventory. Its own
+        // queue can confirm non-rotational media. Otherwise a visible SSD
+        // alone cannot override the array's rotational flag.
+        let mapped_ssd = |name: &String| {
+            name.starts_with("dm-")
+                && read_sysfs_u64(&block_dir.join(name).join("queue/rotational")) == Some(0)
+        };
+        if !members.is_empty() && unaccounted.iter().all(mapped_ssd) {
+            pending.push((index, members));
+        }
+    }
 
-        if members > 0 && solid_state {
-            disks[index].disk_type = DiskType::SSD;
+    // Only a newly resolved child can change its parent's answer. Stop on
+    // a pass without progress, even if the links form a cycle.
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|(index, members)| {
+            let solid_state = members
+                .iter()
+                .all(|&i| matches!(disks[i].disk_type, DiskType::SSD | DiskType::NVMe));
+            if solid_state {
+                disks[*index].disk_type = DiskType::SSD;
+            }
+            !solid_state
+        });
+        if pending.len() == before {
+            break;
         }
     }
 }
@@ -1287,16 +1312,20 @@ fn resolve_md_array_types(disks: &mut [DiskInfo], block_dir: &Path) {
 /// — and its kobject then lives under the whole disk's, so the disk the
 /// inventory holds is the parent directory. The whole-disk member itself
 /// resolves to its own directory.
-fn md_member_disk_names(md_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(md_dir.join("slaves")) else {
-        return Vec::new();
+///
+/// Keep holder-only layouts working. If a listed link cannot be resolved,
+/// the remaining links provide only a partial view of the array.
+fn md_member_disk_names(md_dir: &Path) -> Option<HashSet<String>> {
+    let entries = match fs::read_dir(md_dir.join("slaves")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
     };
     entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let target = fs::canonicalize(entry.path()).ok()?;
+        .map(|entry| {
+            let target = fs::canonicalize(entry.ok()?.path()).ok()?;
             let name = target.file_name()?.to_string_lossy().to_string();
-            if target.join("partition").exists() {
+            if target.join("partition").try_exists().ok()? {
                 Some(target.parent()?.file_name()?.to_string_lossy().to_string())
             } else {
                 Some(name)
@@ -2698,6 +2727,47 @@ mod tests {
         assert!(info.memory_gb_host >= info.memory_total_gb);
     }
 
+    #[test]
+    fn md_needs_evidence_for_every_listed_member() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = device_tree(&[
+            ("md0/queue/", ""),
+            ("md0/queue/rotational", "1"),
+            ("md0/slaves/", ""),
+            ("vda/queue/", ""),
+            ("vda/queue/rotational", "1"),
+            ("dm-0/queue/", ""),
+        ]);
+        let slaves = root.join("md0/slaves");
+        for name in ["vda", "dm-0"] {
+            symlink(root.join(name), slaves.join(name))?;
+        }
+
+        // vda counts as solid-state despite its flag. Its mapped peer is
+        // absent from the inventory, so the peer's own queue must agree.
+        let flag = root.join("dm-0/queue/rotational");
+        let medium = || -> Result<DiskType> {
+            let disks = read_disk_info_from(&root)?;
+            assert!(!disks.iter().any(|d| d.name == "dm-0"));
+            Ok(disks
+                .into_iter()
+                .find(|d| d.name == "md0")
+                .unwrap()
+                .disk_type)
+        };
+        fs::write(&flag, "1\n")?;
+        assert_eq!(medium()?, DiskType::HDD);
+        fs::write(&flag, "0\n")?;
+        assert_eq!(medium()?, DiskType::SSD);
+        fs::remove_file(flag)?;
+        assert_eq!(medium()?, DiskType::HDD);
+        fs::remove_dir_all(root.join("dm-0"))?;
+        assert_eq!(medium()?, DiskType::HDD);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// A virtual-disk member of an md array reports `rotational=1`, so the
     /// array — whose flag md derives from those members (v6.6
     /// drivers/md/md.c:6087-6100) — read HDD while the members it is built from
@@ -2844,6 +2914,52 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nested_md_array_medium_is_independent_of_discovery_order() {
+        let dir = device_tree(&[]);
+        let member = |name: &str, disk_type: DiskType, holder: &str| DiskInfo {
+            name: name.into(),
+            disk_type,
+            scheduler: String::new(),
+            available_schedulers: vec![],
+            nr_requests: None,
+            read_ahead_kb: None,
+            rq_affinity: None,
+            hidden: false,
+            holders: vec![holder.into()],
+        };
+        // md0 spans two arrays. One branch has another md layer, so even
+        // two passes in parent-first order would miss the topmost device.
+        for children_first in [false, true] {
+            let mut disks = [
+                member("md0", DiskType::HDD, "dm-0"),
+                member("md1", DiskType::HDD, "md0"),
+                member("md2", DiskType::HDD, "md0"),
+                member("md3", DiskType::HDD, "md1"),
+                member("vda", DiskType::SSD, "md3"),
+                member("vdb", DiskType::SSD, "md2"),
+                member("md4", DiskType::HDD, "dm-1"),
+                member("vdc", DiskType::SSD, "md4"),
+                member("sda", DiskType::HDD, "md4"),
+                member("md5", DiskType::HDD, "md6"),
+                member("md6", DiskType::HDD, "md5"),
+            ];
+            if children_first {
+                disks.reverse();
+            }
+            resolve_md_array_types(&mut disks, &dir);
+            for disk in &disks {
+                match disk.name.as_str() {
+                    "md0" | "md1" | "md2" | "md3" => assert_eq!(disk.disk_type, DiskType::SSD),
+                    // A spinning member or an unresolved cycle prevents promotion.
+                    "md4" | "md5" | "md6" => assert_eq!(disk.disk_type, DiskType::HDD),
+                    _ => {}
+                }
+            }
+        }
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
