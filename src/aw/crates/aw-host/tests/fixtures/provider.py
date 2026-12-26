@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -99,6 +100,9 @@ elif method == "describe":
 elif method == "invoke":
     native = request["event"]["native"]
     scenario = native.get("scenario", request["config"].get("scenario"))
+    if request["config"].get("ignore_sigterm"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        (directory / "ignoring-sigterm").touch()
     delay = request["config"].get("delays_ms", {}).get(request["operation"], 0)
     time.sleep(min(delay, 5000) / 1000)
     if scenario == "wait":
@@ -114,7 +118,8 @@ elif method == "invoke":
         effect = "observe" if scenario == "wait" else scenario
         reply["effects"] = [{"type": effect, "reason_code": "fixture_policy"}]
     if scenario == "replace" and request["operation"] == "replace":
-        reply["effects"] = [{"type": "replace_result", "text": "short result"}]
+        text = request["config"].get("replacement", "short result")
+        reply["effects"] = [{"type": "replace_result", "text": text}]
     if preparation_mode == "arbiter":
         assert request["decision"] is True
         if scenario == "arbiter-timeout":

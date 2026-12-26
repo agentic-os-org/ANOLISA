@@ -242,9 +242,8 @@ fn sdk_chains_result_writers_and_only_releases_checked_text() {
                 let name = format!("writer-{i}");
                 let mut provider = spec["providers"]["policy"].clone();
                 provider["config"] = json!({"mode":mode});
-                if mode == "timeout" {
-                    provider["timeout_ms"] = json!(750);
-                }
+                // Leave room for an optional first writer and its cleanup.
+                provider["timeout_ms"] = json!(if mode == "timeout" { 750 } else { 2500 });
                 spec["providers"][&name] = provider;
                 let mut step = json!({"id":name,"provider":name,"operation":"transform",
                     "effects":["replace_result"],

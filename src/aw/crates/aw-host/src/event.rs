@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod budget;
 mod identity;
 mod result;
 pub use result::ResultState;
@@ -429,7 +430,7 @@ impl<'a> Event<'a> {
         &self,
         step_id: &str,
         environment: Option<&BTreeMap<OsString, OsString>>,
-        deadline: Instant,
+        mut deadline: Instant,
         project_result: Option<ResultProjection>,
     ) -> Result<Invocation, Error> {
         let step = self
@@ -438,6 +439,7 @@ impl<'a> Event<'a> {
             .ok_or(Error::Invalid("step was not admitted for this event"))?;
         let configured = step_configuration(self.host.configuration().as_value(), step)?;
         let shadow = configured["mode"] == "shadow";
+        let best_effort = configured["assurance"] == "best_effort";
         let replaces_result = step.execution.replaces_result()
             || shadow
                 && configured["effects"]
@@ -481,7 +483,7 @@ impl<'a> Event<'a> {
         // Native hooks need the same normalized contract as structured Providers.
         let started = Instant::now();
         let withheld = replaces_result && self.results.withheld()?;
-        let selection = (|| -> Result<bool, Failure> {
+        let mut selection = (|| -> Result<bool, Failure> {
             check(deadline, self.cancelled)?;
             if callback.is_some() {
                 self.host.protocol.validate_event(value)?;
@@ -502,6 +504,12 @@ impl<'a> Event<'a> {
             check(deadline, self.cancelled)?;
             Ok(selected)
         })();
+        if best_effort && !shadow && matches!(selection, Ok(true)) {
+            deadline = self.best_effort_deadline(value, deadline)?;
+            if let Err(error) = check(deadline, self.cancelled) {
+                selection = Err(error.into());
+            }
+        }
         record.elapsed = started.elapsed();
         let (record, result) = match selection {
             Err(error) => (record, Err(error)),
@@ -637,7 +645,6 @@ impl<'a> Event<'a> {
                     (_, "withhold_result") => FailureAction::WithholdResult,
                     _ => FailureAction::Report,
                 });
-        let best_effort = configured["assurance"] == "best_effort";
         if replaces_result && !shadow {
             let projected = value["tool"].get("result_projection").is_some();
             self.results.settle(

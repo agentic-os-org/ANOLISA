@@ -239,6 +239,7 @@ Profile 内设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 - 要在 Shell 命令执行前检查它，请在 `aw/v1alpha2` 策略的 `hooks.tool.before` 中添加 `command` 项。使用可执行文件的绝对路径，设置 `tools: [shell]` 和 `mode: enforce`。将 `timeout_ms` 设为 1 至 55000 的整数（默认 1000）。
   默认情况下，命令须以退出码 0 输出 JSON 布尔值。若要静默通过或说明拒绝原因，请在命令项中设置 `reply: decision`。此时，以退出码 0 返回空 stdout 可继续原生检查。若要阻断，请以退出码 0 输出 `{"decision":"block","reason":"Command denied"}`，或保持 stdout 为空并以退出码 2 结束。退出码为 2 时，AW 会向调用方显示 stderr 中的原因。
   超时或回复无效时，`enforce` 模式会阻断调用。`best_effort` 模式会报告故障并保留原生判断。参见[命令 Hook 回复](../../../developer-guide/zh/aw/configuration.md#命令-hook-回复)。
+- 如果 `best_effort` 命令在启动前就超时，请检查[事件预算](../../../developer-guide/zh/aw/configuration.md#事件预算)。若还有待执行的强制步骤，AW 会预留这些步骤的超时时间，另留 1250 毫秒用于停止可选进程。使用短策略时，在部署绑定文件（如 `aw.deployment.json`）中调高 `configuration.spec.execution.default_event_budget_ms`。使用完整配置时，设置对应事件的预算，例如 `spec.events.tool.after.budget_ms`。确认调用方也为两个步骤和清理留出了足够的时间。
 - 常驻应用部署见[策略更新](../../../developer-guide/zh/aw/deployment/policy-updates.md)、[外部进程接入](../../../developer-guide/zh/aw/deployment/process-attach.md)与[退出和并发设置](../../../developer-guide/zh/aw/deployment/lifecycle.md)。
 
 ## 记录原生配置来源
