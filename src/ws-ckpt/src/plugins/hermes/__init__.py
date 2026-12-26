@@ -13,17 +13,16 @@ call, which is per-turn (one user message), not per-session.
 
 from __future__ import annotations
 
-import re
 import secrets
 import threading
 from datetime import datetime, timezone
 from typing import Any
 
 from .checkpoint_manager import (
-    CommandOutput,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
+    init_already_registered as _init_already_registered,
     plugin_config_lock,
     resolve_workspace_path,
     workspace_registration_path,
@@ -38,7 +37,6 @@ from .tools import TOOLS, check_ws_ckpt_available
 
 _last_user_message: dict[str, str] = {}
 _msg_lock = threading.Lock()
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 # ---------------------------------------------------------------------------
@@ -57,14 +55,6 @@ def _warn_checkpoint_skipped(reason: str) -> None:
         f"[ws-ckpt] Automatic checkpoint skipped: {reason.rstrip('.')}. "
         "Run ws-ckpt-config view to check the configuration."
     )
-
-
-def _init_already_registered(output: CommandOutput) -> bool:
-    """Return True only when the CLI's first diagnostic confirms registration."""
-    if output.exit_code == 0:
-        return False
-    stderr = _ANSI_ESCAPE_RE.sub("", output.stderr)
-    return stderr.startswith("Error [AlreadyInitialized]:")
 
 
 def _resolve_workspace_or_skip(

@@ -30,6 +30,7 @@ _TIMEOUT_ERROR_RE = re.compile(
     r"\b(?:timed\s+out|command\s+timeout|"
     r"timeout\s+(?:occurred|reached|expired|exceeded))\b"
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 WS_CKPT_BIN = "ws-ckpt"
 
@@ -41,6 +42,18 @@ class CommandOutput:
     exit_code: int
     stdout: str
     stderr: str
+
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI CSI escape sequences from CLI output."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def init_already_registered(output: CommandOutput) -> bool:
+    """Return True only when the CLI's first diagnostic confirms registration."""
+    if output.exit_code == 0:
+        return False
+    return strip_ansi(output.stderr).startswith("Error [AlreadyInitialized]:")
 
 
 @dataclass
