@@ -256,7 +256,7 @@ def run_ce_runner(task_dir: Path, config: str | None = None,
     return _find_latest_trace(task_dir.name, dir_pattern=None, before=before)
 
 
-_TraceSnapshot = dict[Path, tuple[int, int, int]]
+_TraceSnapshot = dict[Path, tuple[int, int, int, int]]
 
 
 def _trace_snapshot(
@@ -284,7 +284,7 @@ def _trace_snapshot(
             except OSError:
                 continue
             if stat.S_ISREG(info.st_mode):
-                snapshot[f] = (info.st_mtime_ns, info.st_size, info.st_ino)
+                snapshot[f] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
     return snapshot
 
 

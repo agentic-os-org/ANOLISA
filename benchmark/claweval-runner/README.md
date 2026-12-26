@@ -622,6 +622,10 @@ of a completed call, a reply timestamped before the new request cannot
 answer it, even for the same tool. If the times are equal or unavailable,
 the existing matching rules still apply.
 
+`run_task_compare.py` reports only traces created or updated during each backend
+invocation. An invocation that exits successfully without producing a trace is
+reported as missing, even if earlier runs of the same task have trace files.
+
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
 not erase those measurements. Older traces may omit them.
