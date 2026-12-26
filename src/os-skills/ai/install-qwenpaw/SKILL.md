@@ -98,6 +98,8 @@ fi
 qwenpaw --version
 ```
 
+重新运行 `setup.sh` 时，脚本会优先检查 PATH 中的 `qwenpaw`。如果找不到命令、版本检查失败或输出只有空白，脚本会尝试 `~/.qwenpaw/bin/qwenpaw`。只要其中一个可用，就用通过检查的程序启动服务，跳过 QwenPaw 安装。
+
 找不到命令时手动加 PATH：
 
 ```bash

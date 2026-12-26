@@ -168,14 +168,26 @@ fi
 
 # ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
 echo "[2/6] 安装 QwenPaw..."
-# Non-login shells may not have read the PATH entry written by setup.
-if ! command -v qwenpaw &>/dev/null \
-  && [ -n "${QWENPAW_DIR:-}" ] \
-  && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
-  && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
-  export PATH="$PATH:${QWENPAW_DIR}/bin"
-fi
-if qwenpaw_version="$(qwenpaw --version 2>/dev/null)" && [ -n "$qwenpaw_version" ]; then
+# A stale entry point on PATH can hide a working local install. Keep the
+# selected executable for nohup without changing the lookup of other tools.
+_select_qwenpaw() {
+  local on_path candidate version
+  on_path="$(type -P qwenpaw 2>/dev/null || true)"
+  local candidates=("$on_path")
+  if [ "$on_path" != "$HOME/.qwenpaw/bin/qwenpaw" ]; then
+    candidates+=("$HOME/.qwenpaw/bin/qwenpaw")
+  fi
+  for candidate in "${candidates[@]}"; do
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    if version="$("$candidate" --version 2>/dev/null)" && [[ "$version" == *[![:space:]]* ]]; then
+      qwenpaw_command="$candidate"
+      qwenpaw_version="$version"
+      return 0
+    fi
+  done
+  return 1
+}
+if _select_qwenpaw; then
   echo "  qwenpaw 已安装: $qwenpaw_version"
 else
   uv_pip_args=(pip install qwenpaw)
@@ -189,7 +201,7 @@ else
     curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
   fi
   export PATH="$HOME/.qwenpaw/bin:$PATH"
-  if ! qwenpaw_version="$(qwenpaw --version 2>/dev/null)" || [ -z "$qwenpaw_version" ]; then
+  if ! _select_qwenpaw; then
     echo "  错误: 安装后无法运行 qwenpaw --version，请检查 Python 环境和 PATH。" >&2
     exit 1
   fi
@@ -652,7 +664,7 @@ if [ -n "$OLD_QWENPAW_PID" ]; then
   kill "$OLD_QWENPAW_PID" 2>/dev/null || true
   sleep 2
 fi
-nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
+nohup "$qwenpaw_command" app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
 QWENPAW_PID=$!
 tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")"
 if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$QWENPAW_PID" > "$tmp_pid" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_pid" "$PID_FILE"); then
