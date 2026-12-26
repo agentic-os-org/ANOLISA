@@ -141,6 +141,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 64,
             memory_gb_host: 64,
+            memtotal_kb: None,
             disks: vec![],
             network: vec![],
             sysctl: SysctlValues {
