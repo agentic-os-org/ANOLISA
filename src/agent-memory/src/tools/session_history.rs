@@ -7,8 +7,8 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
-use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -17,6 +17,7 @@ use serde::Serialize;
 use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
+use crate::safe_fs;
 use crate::service::MemoryService;
 
 /// Summary of a historical session.
@@ -104,11 +105,14 @@ impl Eq for RankedSession {}
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
     const EMPTY: &str = "(no historical sessions found)";
-    let summary_dir = svc.mount.root.join("facts").join("summary");
-    if !summary_dir.exists() {
-        return Ok(EMPTY.to_string());
+    let summary_rel = Path::new("facts").join("summary");
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), &summary_rel) {
+        Ok(_) => {}
+        Err(MemoryError::NotFound(_)) => return Ok(EMPTY.to_string()),
+        Err(e) => return Err(e),
     }
 
+    let summary_dir = svc.mount.root.join(&summary_rel);
     // Opening the directory can still fail, even when no summaries are requested.
     let entries = std::fs::read_dir(&summary_dir)?;
     if limit == 0 {
@@ -125,7 +129,11 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let content = match std::fs::read_to_string(&path) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let entry_rel = summary_rel.join(entry.file_name());
+        let content = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), &entry_rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -196,19 +204,22 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
         )));
     }
 
-    let log_path = svc
-        .mount
-        .meta_dir
+    let log_rel = Path::new(svc.mount.meta_dir_name())
         .join("session-logs")
         .join(format!("{session_id}.jsonl"));
-
-    if !log_path.exists() {
-        return Err(MemoryError::NotFound(format!(
-            "session log for '{session_id}' not found"
+    let file = safe_fs::open_read(svc.mount.root_fd.as_fd(), &log_rel).map_err(|e| match e {
+        MemoryError::NotFound(_) => {
+            MemoryError::NotFound(format!("session log for '{session_id}' not found"))
+        }
+        other => other,
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(MemoryError::InvalidArgument(format!(
+            "session log for '{session_id}' is not a regular file"
         )));
     }
 
-    let mut reader = BufReader::new(File::open(&log_path)?);
+    let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut entries = VecDeque::new();
     let mut total: u64 = 0;
@@ -1670,5 +1681,83 @@ mod tests {
 
         let md = summary.to_markdown(); // exactly what writer.rs puts on disk
         assert_eq!(parse_count_from_body(extract_body(&md)), entries.len());
+    }
+
+    #[test]
+    fn memory_sessions_skips_external_and_same_dir_symlinks() {
+        let (_tmp, svc) = timeline_service(b"");
+        let outside = tempfile::tempdir().unwrap();
+        let outside_summary = outside.path().join("outside.md");
+        std::fs::write(
+            &outside_summary,
+            "---\nsession_id: ses_outside\ncreated_at: 2026-10-19T12:00:00Z\n---\nOUTSIDE_SECRET_BODY\n",
+        )
+        .unwrap();
+
+        let summary_dir = svc.mount.root.join("facts").join("summary");
+        std::fs::create_dir_all(&summary_dir).unwrap();
+        let real_summary = summary_dir.join("real.md");
+        std::fs::write(
+            &real_summary,
+            "---\nsession_id: ses_real\ncreated_at: 2026-10-19T10:00:00Z\n---\nREAL_BODY\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_summary, summary_dir.join("leak.md")).unwrap();
+        std::os::unix::fs::symlink(&real_summary, summary_dir.join("alias.md")).unwrap();
+
+        let out = memory_sessions(&svc, 10).unwrap();
+        assert!(out.contains("ses_real"), "real summary missing: {out}");
+        assert!(
+            !out.contains("OUTSIDE_SECRET_BODY") && !out.contains("ses_outside"),
+            "external symlink leaked into memory_sessions: {out}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed.as_array().unwrap().len(),
+            1,
+            "same-dir symlink must not duplicate session entry: {out}"
+        );
+    }
+
+    #[test]
+    fn memory_timeline_rejects_external_and_same_dir_symlinks() {
+        let (_tmp, svc) = timeline_service(
+            concat!(
+                r#"{"ts":"2026-10-19T10:00:00Z","tool":"mem_write","path":"notes/ok.md","ok":true}"#,
+                "\n"
+            )
+            .as_bytes(),
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let outside_log = outside.path().join("secret.jsonl");
+        std::fs::write(
+            &outside_log,
+            concat!(
+                r#"{"ts":"2026-10-19T11:00:00Z","tool":"mem_read","path":"OUTSIDE_SECRET","ok":true}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let logs = svc.mount.meta_dir.join("session-logs");
+        std::os::unix::fs::symlink(&outside_log, logs.join("ses_outside.jsonl")).unwrap();
+        std::os::unix::fs::symlink(
+            logs.join("timeline-test.jsonl"),
+            logs.join("ses_alias.jsonl"),
+        )
+        .unwrap();
+
+        let err_ext = memory_timeline(&svc, "ses_outside", 10).unwrap_err();
+        assert!(
+            matches!(err_ext, MemoryError::PathOutsideMount(_)),
+            "expected PathOutsideMount for external symlink, got {err_ext:?}"
+        );
+        let err_same = memory_timeline(&svc, "ses_alias", 10).unwrap_err();
+        assert!(
+            matches!(err_same, MemoryError::PathOutsideMount(_)),
+            "expected PathOutsideMount for same-dir symlink, got {err_same:?}"
+        );
+        let ok = memory_timeline(&svc, "timeline-test", 10).unwrap();
+        assert!(ok.contains("notes/ok.md"));
     }
 }
