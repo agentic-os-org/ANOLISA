@@ -119,22 +119,69 @@ node_version_ok() {
 
 ensure_path() {
   local dir="$1"
+  local home_dir="$HOME"
+  while [[ "$home_dir" == *//* ]]; do
+    home_dir="${home_dir%%//*}/${home_dir#*//}"
+  done
+  while [[ "$home_dir" == */ && "$home_dir" != "/" ]]; do
+    home_dir="${home_dir%/}"
+  done
+  local home_prefix="${home_dir%/}"
+  local rc="${home_prefix}/.bashrc"
   case "$dir" in
     /*) ;;
-    *) warn "Refusing to add a non-absolute PATH entry to $HOME/.bashrc"; return 0 ;;
+    *) warn "Refusing to add a non-absolute PATH entry to $rc"; return 0 ;;
   esac
   if printf '%s' "$dir" | grep -q '["$`\\]' || [[ "$dir" == *$'\n'* ]]; then
-    warn "Refusing to add an unsafe PATH entry to $HOME/.bashrc"
+    warn "Refusing to add an unsafe PATH entry to $rc"
     return 0
   fi
-  if [[ ":$PATH:" != *":$dir:"* ]]; then
+  while [[ "$dir" == *//* ]]; do
+    dir="${dir%%//*}/${dir#*//}"
+  done
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  local in_path=false path_rest="${PATH:-}" path_entry
+  while :; do
+    if [[ "$path_rest" == *:* ]]; then
+      path_entry="${path_rest%%:*}"
+      path_rest="${path_rest#*:}"
+    else
+      path_entry="$path_rest"
+      path_rest=""
+    fi
+    while [[ "$path_entry" == *//* ]]; do
+      path_entry="${path_entry%%//*}/${path_entry#*//}"
+    done
+    while [[ "$path_entry" == */ && "$path_entry" != "/" ]]; do
+      path_entry="${path_entry%/}"
+    done
+    if [[ "$path_entry" == "$dir" ]]; then
+      in_path=true
+      break
+    fi
+    if [[ -z "$path_rest" ]]; then
+      break
+    fi
+  done
+  if [[ "$in_path" == false ]]; then
     export PATH="$dir:$PATH"
-    local rc="$HOME/.bashrc"
     local line="export PATH=\"$dir:\$PATH\""
-    local match_dir="${dir%/}"
-    match_dir="${match_dir:-/}"
+    local rc_exists=false
+    if [[ -e "$rc" || -L "$rc" ]]; then
+      if [[ ! -f "$rc" ]]; then
+        warn "Could not update $rc (not a regular file) — add: $line"
+        return 0
+      fi
+      if [[ ! -r "$rc" ]]; then
+        warn "Could not update $rc (not readable) — add: $line"
+        return 0
+      fi
+      rc_exists=true
+    fi
     local escaped_dir path_re
-    escaped_dir="$(printf '%s' "$match_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+    escaped_dir="$(printf '%s' "$dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
     local path_head='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'
     local path_tail='/?($|\\$|[:;"'\''[:space:]&|)$])'
     path_re="${path_head}${escaped_dir}${path_tail}"
@@ -142,13 +189,11 @@ ensure_path() {
     # expands to the same directory as the literal path, so recognize those
     # spellings too. Quoted $HOME or ~ is literal and must not suppress the
     # export.
-    local home_dir="${HOME%/}"
-    home_dir="${home_dir:-/}"
     local home_re="" escaped_suffix="" suffix
-    if [[ "$match_dir" == "$home_dir" ]]; then
+    if [[ "$dir" == "$home_dir" ]]; then
       home_re='(\$HOME|\$\{HOME\})'
-    elif [[ "$match_dir" == "$home_dir"/* ]]; then
-      suffix="${match_dir#"$home_dir"}"
+    elif [[ "$dir" == "$home_prefix"/* ]]; then
+      suffix="${dir#"$home_prefix"}"
       while [[ "$suffix" == /* ]]; do
         suffix="${suffix#/}"
       done
@@ -165,26 +210,33 @@ ensure_path() {
     # Only an uncommented PATH= assignment containing this exact directory
     # counts as an existing entry: lookalike paths, unrelated *_PATH variables,
     # inline comments, or separate commands on the same line must not suppress it.
-    local pattern matched=false
-    for pattern in "${patterns[@]}"; do
-      if grep -qE -- "$pattern" "$rc" 2>/dev/null; then
-        matched=true
-        break
-      fi
-    done
+    local pattern matched=false grep_rc=0
+    if [[ "$rc_exists" == true ]]; then
+      for pattern in "${patterns[@]}"; do
+        grep_rc=0
+        grep -qE -- "$pattern" "$rc" 2>/dev/null || grep_rc=$?
+        if (( grep_rc == 0 )); then
+          matched=true
+          break
+        elif (( grep_rc > 1 )); then
+          warn "Could not update $rc (read error) — add: $line"
+          return 0
+        fi
+      done
+    fi
     if [[ "$matched" == false ]]; then
       # Appending with `echo >>` glues the export onto a last line that has no
       # trailing newline (for example an alias), breaking that command and the
       # PATH update. Read the file as-is to detect the missing newline.
-      local existing=""
-      IFS= read -r -d '' existing 2>/dev/null < "$rc" || true
-      if [[ -n "$existing" && "${existing: -1}" != $'\n' ]]; then
-        if ! printf '\n' 2>/dev/null >> "$rc"; then
-          warn "Could not update $rc — add: $line"
-          return 0
+      local prefix=""
+      if [[ "$rc_exists" == true ]]; then
+        local existing=""
+        IFS= read -r -d '' existing 2>/dev/null < "$rc" || true
+        if [[ -n "$existing" && "$existing" != *$'\n' ]]; then
+          prefix=$'\n'
         fi
       fi
-      if ! printf '%s\n' "$line" 2>/dev/null >> "$rc"; then
+      if ! printf '%s%s\n' "$prefix" "$line" 2>/dev/null >> "$rc"; then
         warn "Could not update $rc — add: $line"
         return 0
       fi
