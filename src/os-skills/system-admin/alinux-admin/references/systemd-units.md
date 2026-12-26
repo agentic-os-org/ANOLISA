@@ -96,8 +96,7 @@ StandardError=journal
 Restart=on-failure
 RestartSec=60
 
-[Install]
-WantedBy=multi-user.target
+# 由定时器触发，不需要 [Install]；否则启用服务后每次开机都会执行
 ```
 
 ---
@@ -108,7 +107,8 @@ WantedBy=multi-user.target
 # /etc/systemd/system/db-backup.timer
 [Unit]
 Description=每天 02:00 运行数据库备份
-Requires=db-backup.service
+# 不要写 Requires=db-backup.service：启用定时器和每次开机时都会立即执行一次备份
+# 定时器默认触发同名的 .service，其他名称用 [Timer] 中的 Unit= 指定
 
 [Timer]
 # 每天 02:00 运行
@@ -120,6 +120,13 @@ RandomizedDelaySec=300
 
 [Install]
 WantedBy=timers.target
+```
+
+只启用定时器，不要启用服务：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now db-backup.timer
 ```
 
 ### OnCalendar 语法
@@ -167,7 +174,8 @@ sudo systemctl start db-backup.service
 | 选项 | 说明 |
 |------|------|
 | `NoNewPrivileges=true` | 禁止获取新特权 |
-| `ProtectSystem=strict` | 以只读方式挂载 /usr 和 /boot |
+| `ProtectSystem=strict` | 除 /dev、/proc、/sys 外，整个文件系统只读；需要写入的目录用 `ReadWritePaths=` 放行 |
+| `ProtectSystem=true` | 仅以只读方式挂载 /usr 和 /boot |
 | `ProtectHome=true` | 使 /home 不可见 |
 | `PrivateTmp=true` | 使用独立的 /tmp |
 | `ReadWritePaths=` | 允许写入的路径（白名单） |
