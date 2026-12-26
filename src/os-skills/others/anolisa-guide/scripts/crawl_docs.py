@@ -616,7 +616,9 @@ def _convert_guide(html: str) -> str:
     has_emphasis_in_alt = "<img" in html and re.search(r'<img\b[^>]*\balt="[^"]*[*_]', html)
     has_scripts = "<sup" in html or "<sub" in html
     # The fast path sees HTML entities, while escape() sees decoded text.
-    placeholder = r"(?!br(?:&gt;|>))/?[A-Za-z][A-Za-z0-9-]*"
+    # In <your region>, CommonMark treats the second word as an HTML attribute.
+    word = r"[A-Za-z][A-Za-z0-9-]*"
+    placeholder = rf"(?!br(?:&gt;|>))/?{word}(?:[ \t\r\n]+{word})*"
     has_placeholders = re.search(rf"&lt;{placeholder}&gt;", html)
     if (
         "<pre" not in html and "<code" not in html
