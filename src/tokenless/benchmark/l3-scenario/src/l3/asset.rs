@@ -177,7 +177,12 @@ impl Scenario {
 pub fn load_all(root: &Path) -> Result<Vec<Scenario>, L3Error> {
     let mut paths = Vec::new();
     for suite in [Suite::Pipeline, Suite::Scenario] {
-        collect_json(&root.join(suite.dir()), &mut paths);
+        // A suite may legitimately be absent when a caller is generating a
+        // partial fixture tree.  Once the suite path exists, however, every
+        // enumeration failure must be surfaced.  Silently treating a
+        // permission error (or an iterator error) as an empty suite can make a
+        // partial report replace a previously valid one.
+        collect_json(&root.join(suite.dir()), &mut paths, true)?;
     }
     if paths.is_empty() {
         return Err(L3Error::NoAssets(root.display().to_string()));
@@ -200,25 +205,47 @@ pub fn load_all(root: &Path) -> Result<Vec<Scenario>, L3Error> {
     Ok(out)
 }
 
-/// Recursively gather `*.json` under `dir`, ignoring a missing directory so a
-/// partially generated tree still runs the suites that do exist.
-fn collect_json(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+/// Recursively gather `*.json` under `dir`.
+///
+/// Only a missing top-level suite is optional. Once a directory entry exists,
+/// metadata and iterator errors are returned so a partially enumerated suite
+/// cannot be mistaken for a complete one.
+fn collect_json(dir: &Path, out: &mut Vec<PathBuf>, allow_missing: bool) -> Result<(), L3Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) if allow_missing && source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(())
+        }
+        Err(source) => {
+            return Err(L3Error::AssetRead {
+                path: dir.display().to_string(),
+                source,
+            })
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|source| L3Error::AssetRead {
+            path: dir.display().to_string(),
+            source,
+        })?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_json(&path, out);
+        let metadata = entry.metadata().map_err(|source| L3Error::AssetRead {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if metadata.is_dir() {
+            collect_json(&path, out, false)?;
         } else if path.extension().is_some_and(|e| e == "json") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scenario_with(messages: Vec<Message>, tools: Option<Vec<Value>>) -> Scenario {
         Scenario {
@@ -239,6 +266,49 @@ mod tests {
             tools,
             critical_facts: Vec::new(),
         }
+    }
+
+    fn temporary_root(name: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("tokenless-l3-{name}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn missing_optional_suite_is_ignored() {
+        let root = temporary_root("missing-suite");
+        let scenario_dir = root.join(Suite::Scenario.dir());
+        std::fs::create_dir_all(&scenario_dir).unwrap();
+        let scenario = scenario_with(vec![user_msg("fixture")], None);
+        std::fs::write(
+            scenario_dir.join("one.json"),
+            serde_json::to_vec(&scenario).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_all(&root).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].scenario, "t");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_suite_that_is_not_a_directory_is_an_error() {
+        let root = temporary_root("not-a-directory");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(Suite::Pipeline.dir()), b"not a directory").unwrap();
+
+        let error = load_all(&root).unwrap_err();
+        match error {
+            L3Error::AssetRead { path, source } => {
+                assert!(path.ends_with(Suite::Pipeline.dir()));
+                assert_eq!(source.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn tool_msg(content: &str) -> Message {
