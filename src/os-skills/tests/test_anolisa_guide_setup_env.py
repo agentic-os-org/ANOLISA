@@ -127,11 +127,21 @@ class SetupEnvironmentTests(unittest.TestCase):
         guide = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guide)
         recorded, out = [], io.StringIO()
+        broad_pip_overrides = {
+            "PIP_USER": "1", "PIP_TARGET": "/tmp/outside-target", "PIP_PREFIX": "/tmp/outside-prefix",
+            "PIP_ROOT": "/tmp/outside-root", "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": "/tmp/pip.conf", "PIP_CONSTRAINT": "/tmp/constraints.txt",
+            "PIP_FIND_LINKS": "/tmp/wheels", "PIP_EXTRA_INDEX_URL": "https://extra.example.invalid/simple",
+            "PIP_TRUSTED_HOST": "extra.example.invalid", "PIP_REQUIRE_HASHES": "1",
+            "PIP_REQUIRE_VIRTUALENV": "1", "PIP_NO_BUILD_ISOLATION": "1", "PIP_CACHE_DIR": "/tmp/pip-cache",
+            "PIP_BREAK_SYSTEM_PACKAGES": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1",
+            "PIP_INDEX_URL_EXTRA": "https://leak.example.invalid/simple",
+        }
         polluted_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HTTPS_PROXY": "http://proxy.example.internal:3128",
+            "HTTP_PROXY": "http://proxy.example.internal:3128", "NO_PROXY": "localhost,127.0.0.1",
             "PIP_INDEX_URL": "https://pypi.example.internal/simple", "PYTHONHOME": "/invalid/python-home",
-            "PYTHONPATH": "/invalid/python-path", "PIP_USER": "1", "PIP_TARGET": "/tmp/outside-target",
-            "PIP_PREFIX": "/tmp/outside-prefix", "PIP_ROOT": "/tmp/outside-root", "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+            "PYTHONPATH": "/invalid/python-path", **broad_pip_overrides,
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -153,12 +163,15 @@ class SetupEnvironmentTests(unittest.TestCase):
             check_call = next(item for item in recorded if item[0][:2] == [str(venv_python), "-c"])
             self.assertEqual(install_call[1], str(guide.VENV_DIR))
             self.assertEqual(check_call[1], str(guide.VENV_DIR))
-            for key in ("PYTHONHOME", "PYTHONPATH", "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS"):
-                self.assertNotIn(key, install_call[2])
-            self.assertNotIn("PYTHONHOME", check_call[2])
-            self.assertNotIn("PYTHONPATH", check_call[2])
-            self.assertEqual(install_call[2]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
-            self.assertEqual(install_call[2]["PIP_INDEX_URL"], polluted_env["PIP_INDEX_URL"])
+            for key in ("PYTHONHOME", "PYTHONPATH") + tuple(broad_pip_overrides):
+                self.assertNotIn(key, install_call[2], f"{key} leaked into install subprocess")
+            for key in ("PYTHONHOME", "PYTHONPATH"):
+                self.assertNotIn(key, check_call[2])
+            for key in broad_pip_overrides:
+                self.assertEqual(check_call[2][key], polluted_env[key], f"{key} must stay for non-install probes")
+            for key in ("PIP_INDEX_URL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "PATH"):
+                self.assertEqual(install_call[2][key], polluted_env[key])
+                self.assertEqual(check_call[2][key], polluted_env[key])
 
     def test_stat_permission_error_degrades_check_and_setup_without_traceback(self):
         spec = importlib.util.spec_from_file_location("guide_setup_oserror", SCRIPT)
