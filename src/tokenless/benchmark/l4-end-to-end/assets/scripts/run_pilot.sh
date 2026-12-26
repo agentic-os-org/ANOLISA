@@ -46,7 +46,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/l4_env.sh" "$W"
 export L4_ARMS=${L4_ARMS:-a,b,c}
 export L4_INSTANCE_LIST=${L4_INSTANCE_LIST:-$W/pilot_instances.txt}
-export L4_REPEAT=${L4_REPEAT:-1}
+# shellcheck source=l4_repeat.sh
+. "$HERE/l4_repeat.sh" || exit 2
+export L4_REPEAT
 CAP=${L4_COST_CAP:-300}
 MARGIN=${L4_COST_MARGIN:-20}
 POLL=${L4_COST_POLL_SECS:-30}
