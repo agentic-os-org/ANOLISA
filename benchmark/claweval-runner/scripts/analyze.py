@@ -105,6 +105,7 @@ try:
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        normalize_trace_end,
         resolve_task_id,
     )
 except ImportError:
@@ -209,8 +210,12 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         task_info = _report_metadata(
             load_task_info(task_id, tasks_dir, selected=task_info_by_id)
         )
+        raw_trace_end = None
+        trace_end_repaired = False
         try:
-            grading, trace_end = load_grading_result(trace_path)
+            grading, raw_trace_end = load_grading_result(trace_path)
+            trace_end = normalize_trace_end(raw_trace_end)
+            trace_end_repaired = raw_trace_end != trace_end
         except InvalidTrialEvidence as exc:
             grading = trace_end = None
             error = str(exc)
@@ -238,6 +243,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         cache_key = hashlib.sha256(
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
+
         out_path = trial_report_path(Path(report_dir), trace_path)
         trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
         projected_score = task_score if _finite_number(task_score) else 0
@@ -253,6 +259,21 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 "task_judge_rubric": task_info.get("judge_rubric", "")[:500],
                 "task_primary_dimensions": task_info.get("primary_dimensions", []),
             }
+
+        raw_trace_cache_key = None
+        if trace_end_repaired:
+            raw_evidence = [
+                task_info,
+                grading,
+                raw_trace_end,
+                judge_base_url,
+                judge_model_id,
+            ]
+            if not error and not grading["passed"] and task_info.get("primary_dimensions"):
+                raw_evidence.append("primary-dimensions-v1")
+            raw_trace_cache_key = hashlib.sha256(
+                json.dumps(raw_evidence, sort_keys=True).encode()
+            ).hexdigest()
         migrated_classification = None
         if not error and out_path.is_file():
             try:
@@ -299,6 +320,14 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 if (
                     legacy_key is not None
                     and cached.get("evidence_sha256") == legacy_key
+                    and not grading["passed"]
+                    and cached.get("status") == "fail"
+                    and _valid_classification(classification)
+                ):
+                    migrated_classification = classification
+                if (
+                    raw_trace_cache_key is not None
+                    and cached.get("evidence_sha256") == raw_trace_cache_key
                     and not grading["passed"]
                     and cached.get("status") == "fail"
                     and _valid_classification(classification)

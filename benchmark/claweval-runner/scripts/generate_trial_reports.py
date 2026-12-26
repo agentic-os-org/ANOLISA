@@ -58,6 +58,7 @@ try:
         index_report_tasks,
         load_grading_result,
         load_task_info,
+        normalize_trace_end,
         resolve_task_id,
     )
 except ImportError:
@@ -307,6 +308,7 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
     task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
     try:
         grading, trace_end = load_grading_result(trace_path)
+        trace_end = normalize_trace_end(trace_end)
     except InvalidTrialEvidence as exc:
         grading = trace_end = None
         error = str(exc)
