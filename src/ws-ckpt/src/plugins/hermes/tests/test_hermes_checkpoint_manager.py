@@ -310,6 +310,27 @@ class TestCheckpointManager:
         assert "boom" in out.stderr
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_status_workspace_args(self, mock_run):
+        from hermes.checkpoint_manager import status_workspace_not_found
+
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        mgr = self._make("/my/workspace")
+        mgr.status_workspace()
+        assert mock_run.call_args[0][0] == ["ws-ckpt", "status", "--workspace", "/my/workspace"]
+        mgr.status_workspace(workspace="-ws")
+        assert mock_run.call_args[0][0] == ["ws-ckpt", "status", "--workspace=-ws"]
+        assert mgr.config.workspace == "/my/workspace"
+        assert status_workspace_not_found(
+            CommandOutput(1, "", "\x1b[31mError [WorkspaceNotFound]: missing\x1b[0m")
+        )
+        assert not status_workspace_not_found(
+            CommandOutput(0, "", "Error [WorkspaceNotFound]: misleading stderr on exit 0")
+        )
+        assert not status_workspace_not_found(
+            CommandOutput(1, "", "Error [InternalError]: path Error [WorkspaceNotFound]: decoy")
+        )
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_init_workspace_args(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
         mgr = self._make("/my/workspace")
