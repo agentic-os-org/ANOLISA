@@ -466,7 +466,7 @@ def export_files(args: argparse.Namespace) -> None:
             continue
         try:
             target = export_atif(atif, filepath, Path(args.export_atif).expanduser())
-        except OSError as error:
+        except (OSError, UnicodeEncodeError) as error:
             print(f"  FAIL: cannot export ATIF: {error}", file=sys.stderr)
             counts["failed"] += 1
             continue
@@ -572,7 +572,7 @@ def analyze_file(
                 )
                 print(f"  OK ({dim})", file=diagnostics)
                 status = "analyzed"
-    except OSError as error:
+    except (OSError, UnicodeEncodeError) as error:
         print(f"  FAIL: cannot {operation}: {error}", file=diagnostics)
     except subprocess.TimeoutExpired:
         print("  TIMEOUT (300s)", file=diagnostics)
