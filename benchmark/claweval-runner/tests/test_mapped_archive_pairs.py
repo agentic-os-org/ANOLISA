@@ -163,6 +163,29 @@ def _mapped(tmp_path):
     return run
 
 
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_worker_mapping_is_portable_and_preserves_ambiguity(tmp_path, separator):
+    run = _mapped(tmp_path)
+    mapping = run / "session_map.json"
+    data = json.loads(mapping.read_text())
+    item = data["entries"][0]
+    item["session_file"] = separator.join(["sessions", "T001_t1_saved.session.jsonl"])
+    mapping.write_text(json.dumps(data))
+    assert [(row["trial"], row["status"]) for row in _rows(run)] == [
+        ("T001_converted", "ok")
+    ]
+
+    # The same session cannot identify two different traces across separator styles.
+    _trace(run / "T001_second.jsonl")
+    other = dict(item, trace_file="T001_second.jsonl")
+    other["session_file"] = "sessions/T001_t1_saved.session.jsonl"
+    data["entries"].append(other)
+    mapping.write_text(json.dumps(data))
+    assert sorted(row["status"] for row in _rows(run)) == [
+        "missing_session", "missing_session", "missing_trace"
+    ]
+
+
 def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T001_converted.session.jsonl", tokens=17)
