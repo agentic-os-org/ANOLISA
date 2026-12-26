@@ -10,6 +10,7 @@ mod maven;
 mod pnpm;
 mod scope;
 mod template;
+mod terraform;
 mod trace;
 mod vitest;
 
@@ -412,17 +413,18 @@ fn render_marker(
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Stage1Selection {
     Pnpm,
     Maven,
     Gradle,
     Ctest,
     BuildSteps,
+    Terraform(terraform::Parsed),
     Vitest,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum DetectedRoute {
     Stage1(Stage1Selection),
     Scored(BuildLogFormat),
@@ -521,6 +523,14 @@ fn plan_stage1(
             };
             layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
             Stage1Plan { layouts, residual }
+        }
+        DetectedRoute::Stage1(Stage1Selection::Terraform(parsed)) => {
+            let mut layouts = terraform::plan(lines, parsed);
+            layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
+            Stage1Plan {
+                layouts,
+                residual: ResidualPolicy::KeepResidual,
+            }
         }
         DetectedRoute::Stage1(Stage1Selection::BuildSteps) => {
             let raw_layouts = build_steps::plan(lines);
@@ -695,11 +705,20 @@ fn build_stage2_roles(
     }
 }
 
+enum LogPass {
+    Probe,
+    Compress,
+}
+
 fn detect_log(input: &str) -> DetectedLog {
-    detect_log_with_mode(input, BuildLogMode::Success)
+    classify_log(input, BuildLogMode::Success, LogPass::Probe)
 }
 
 fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
+    classify_log(input, mode, LogPass::Compress)
+}
+
+fn classify_log(input: &str, mode: BuildLogMode, pass: LogPass) -> DetectedLog {
     let mut sample = sample_lines(input);
     let maven = maven::detect(&sample);
     let gradle = gradle::detect(&sample);
@@ -723,6 +742,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
         Some(DetectedRoute::Stage1(Stage1Selection::Ctest))
     } else if build_steps {
         Some(DetectedRoute::Stage1(Stage1Selection::BuildSteps))
+    } else if let Some(parsed) = terraform::detect(&sample, input, pass) {
+        Some(DetectedRoute::Stage1(Stage1Selection::Terraform(parsed)))
     } else if vitest {
         Some(DetectedRoute::Stage1(Stage1Selection::Vitest))
     } else {
