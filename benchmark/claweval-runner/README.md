@@ -587,10 +587,11 @@ result alone leaves the assistant turn unfinished. Restore the complete
 session or retry the trial with `--retry-failed`. A later completed reply
 counts even when timestamped session rows arrive out of order.
 
-After a successful retry, earlier `aborted` and `error` assistant messages
-remain in the trace with `openclaw_stop_reason`. The grader and simulated
-user skip these drafts. Tool dispatches, usage and turn counts remain
-available. Reconvert older sessions before regrading to recover these markers.
+After a successful retry, the trace keeps earlier assistant messages
+interrupted by `length`, `aborted` or `error` with their `openclaw_stop_reason`.
+The grader and simulated user skip these drafts, even if a draft contains
+a tagged answer. Tool dispatches, usage and turn counts remain available.
+Reconvert older sessions before regrading to recover these markers.
 
 In file order, a missing, invalid or backwards timestamp in the trace
 takes the previous event's time, starting at the earliest recorded instant.

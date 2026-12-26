@@ -1199,12 +1199,23 @@ def test_grade_visible_answer_before_blank_rows(
     assert graded[-1]["scores"]["efficiency_turns"] == turns
 
 
-@pytest.mark.parametrize("reason", ["aborted", "error", "stop"])
+@pytest.mark.parametrize(
+    ("reason", "draft", "retry"),
+    [
+        ("aborted", "9.99", "0.24"),
+        ("error", "9.99", "0.24"),
+        ("length", "9.99", "0.24"),
+        ("length", "0.24", "9.99"),
+        ("stop", "9.99", "0.24"),
+    ],
+)
 def test_retry_keeps_interrupted_answer_out_of_grader(
     grader_env: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reason: str,
+    draft: str,
+    retry: str,
 ) -> None:
     from ce_runner import agent
     from ce_runner.session_trace_converter import convert_session_to_trace
@@ -1215,13 +1226,13 @@ def test_retry_keeps_interrupted_answer_out_of_grader(
         {"role": "assistant", "content": "Reading data", "stopReason": "stop"},
         {
             "role": "assistant",
-            "content": "<FINAL_ANSWER>9.99</FINAL_ANSWER>",
+            "content": f"<FINAL_ANSWER>{draft}</FINAL_ANSWER>",
             "stopReason": reason,
             "usage": {"output": 25},
         },
         {
             "role": "assistant",
-            "content": "<FINAL_ANSWER>0.24</FINAL_ANSWER>",
+            "content": f"<FINAL_ANSWER>{retry}</FINAL_ANSWER>",
             "stopReason": "stop",
         },
     ]
@@ -1260,7 +1271,7 @@ def test_retry_keeps_interrupted_answer_out_of_grader(
         texts = [m.message.text for m in history if m.message.role == "assistant"]
         assert texts[0] == "Reading data"
         answer = re.search(r"<FINAL_ANSWER>(.*?)</FINAL_ANSWER>", "\n".join(texts))
-        assert answer and answer[1] == ("9.99" if reason == "stop" else "0.24")
+        assert answer and answer[1] == (draft if reason == "stop" else retry)
         grader_env.scores.efficiency_turns = len(texts)
         return grader_env.scores
 
