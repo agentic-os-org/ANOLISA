@@ -9,12 +9,12 @@ from pathlib import Path
 def render(kind: str, source: Path, destination: Path, bindir: Path) -> None:
     """Keep DESTDIR out of commands used after installation."""
     if kind == "mcp":
-        descriptor = json.loads(source.read_text())
+        descriptor = json.loads(source.read_text(encoding="utf-8"))
         descriptor["command"] = str(bindir / "agent-memory")
         content = json.dumps(descriptor, ensure_ascii=False, indent=2) + "\n"
     else:
-        content = source.read_text().replace("{bindir}", str(bindir))
-    destination.write_text(content)
+        content = source.read_text(encoding="utf-8").replace("{bindir}", str(bindir))
+    destination.write_text(content, encoding="utf-8")
 
 
 if __name__ == "__main__":

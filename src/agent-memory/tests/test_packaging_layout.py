@@ -224,6 +224,50 @@ class PackagingLayout(unittest.TestCase):
         self.assertIn(b"END OF TERMS AND CONDITIONS", license_text)
         self.assertEqual(license_path.stat().st_mode & 0o777, 0o644)
 
+    def test_render_install_uses_utf8_in_ascii_locale(self) -> None:
+        env = {
+            **os.environ,
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        }
+        descriptor = self.work / "mcp.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(self.source / "packaging/render-install.py"),
+                "mcp",
+                str(self.source / "config/mcp-server.json"),
+                str(descriptor),
+                "/usr/bin",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = json.loads(descriptor.read_text(encoding="utf-8"))
+        self.assertEqual(rendered["command"], "/usr/bin/agent-memory")
+        self.assertIn("\u2014", descriptor.read_text(encoding="utf-8"))
+
+        unit = self.work / "unit.service"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(self.source / "packaging/render-install.py"),
+                "systemd",
+                str(self.source / "packaging/systemd/anolisa-memory@.service.in"),
+                str(unit),
+                "/usr/bin",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ExecStart=/usr/bin/agent-memory", unit.read_text(encoding="utf-8"))
+
     def test_install_guides_stdio_clients_without_restarting_the_unit(self) -> None:
         result = self.make("install-core", BINDIR="/opt/memory/bin", MCPDIR="/etc/mcp")
         self.assertEqual(result.returncode, 0, result.stderr)
