@@ -1,0 +1,27 @@
+{"Time":"2026-12-10T22:36:31.07106529+08:00","Action":"start","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger"}
+{"Time":"2026-12-10T22:36:31.07191509+08:00","Action":"start","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes"}
+{"Time":"2026-12-10T22:36:31.073791788+08:00","Action":"run","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger"}
+{"Time":"2026-12-10T22:36:31.074406088+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger","Output":"=== RUN   TestLedger\n"}
+{"Time":"2026-12-10T22:36:31.074851487+08:00","Action":"run","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger/entry-00"}
+{"Time":"2026-12-10T22:36:31.074461788+08:00","Action":"run","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes"}
+{"Time":"2026-12-10T22:36:31.077552485+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"    quotes_test.go:6: processing the latest quote\n"}
+{"Time":"2026-12-10T22:36:31.077975785+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"--- FAIL: TestQuotes (0.00s)\n"}
+{"Time":"2026-12-10T22:36:31.079228984+08:00","Action":"pass","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger/entry-00","Elapsed":0}
+{"Time":"2026-12-10T22:36:31.078438184+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"panic: unexpected quote [recovered, repanicked]\n"}
+{"Time":"2026-12-10T22:36:31.080857182+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"goroutine 6 [running]:\n"}
+{"Time":"2026-12-10T22:36:31.08345238+08:00","Action":"run","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger/entry-02"}
+{"Time":"2026-12-10T22:36:31.087198177+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"\truntime/panic.go:860 +0x13a\n"}
+{"Time":"2026-12-10T22:36:31.088069376+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"\texample.com/tokenless/evaluation/agents/diagnostic-output/quotes/quotes_test.go:7 +0x4d\n"}
+{"Time":"2026-12-10T22:36:31.091418073+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Output":"\ttesting/testing.go:2101 +0x4c5\n"}
+{"Time":"2026-12-10T22:36:31.092369273+08:00","Action":"pass","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger/entry-03","Elapsed":0}
+{"Time":"2026-12-10T22:36:31.091945873+08:00","Action":"fail","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Test":"TestQuotes","Elapsed":0}
+{"Time":"2026-12-10T22:36:31.094238371+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Output":"FAIL\texample.com/tokenless/evaluation/agents/diagnostic-output/quotes\t0.019s\n"}
+{"Time":"2026-12-10T22:36:31.094689571+08:00","Action":"fail","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/quotes","Elapsed":0.023}
+{"Time":"2026-12-10T22:36:31.111433057+08:00","Action":"pass","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger/entry-11","Elapsed":0}
+{"Time":"2026-12-10T22:36:31.111825756+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger","Output":"    ledger_test.go:14: status mismatch: got pending, want posted\n"}
+{"Time":"2026-12-10T22:36:31.112219756+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger","Output":"        last observed entry: 11\n"}
+{"Time":"2026-12-10T22:36:31.112611856+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger","Output":"--- FAIL: TestLedger (0.00s)\n"}
+{"Time":"2026-12-10T22:36:31.113025255+08:00","Action":"fail","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Test":"TestLedger","Elapsed":0}
+{"Time":"2026-12-10T22:36:31.113439155+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Output":"FAIL\n"}
+{"Time":"2026-12-10T22:36:31.113876355+08:00","Action":"output","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Output":"FAIL\texample.com/tokenless/evaluation/agents/diagnostic-output/ledger\t0.042s\n"}
+{"Time":"2026-12-10T22:36:31.114306754+08:00","Action":"fail","Package":"example.com/tokenless/evaluation/agents/diagnostic-output/ledger","Elapsed":0.043}

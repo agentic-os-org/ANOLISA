@@ -26,7 +26,7 @@ mod tabular;
 mod vcs_log;
 mod vcs_status;
 
-use tokenless_compressors::SearchResultsCompressor;
+use tokenless_compressors::{BuildLogCompressor, SearchResultsCompressor};
 use tokenless_protocol::ContentType;
 
 /// Detection inspects at most this many leading bytes.
@@ -75,6 +75,11 @@ pub fn detect(content: &str) -> ContentType {
     }
     if stack_trace::is_stack_trace(scan) {
         return ContentType::StackTrace;
+    }
+    // Native Go test streams look like JSON at their edges, but each line is
+    // a separate event. Require two complete events before choosing BuildLog.
+    if BuildLogCompressor::detect_go_test_jsonl(scan) {
+        return ContentType::BuildLog;
     }
     // Bracket sniff on the content's head and bounded tail: the JSON
     // compressor is the authority — it parses, and non-record JSON passes
