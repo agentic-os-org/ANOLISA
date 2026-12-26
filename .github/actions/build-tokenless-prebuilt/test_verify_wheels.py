@@ -50,6 +50,16 @@ def add_member(archive: zipfile.ZipFile, name: str, payload: bytes, mode: int = 
     archive.writestr(info, payload)
 
 
+def rename_members(path: Path, old_prefix: str, new_prefix: str) -> None:
+    with zipfile.ZipFile(path) as archive:
+        members = [(info, archive.read(info)) for info in archive.infolist()]
+    with zipfile.ZipFile(path, "w") as archive:
+        for info, payload in members:
+            if info.filename.startswith(old_prefix):
+                info.filename = new_prefix + info.filename[len(old_prefix):]
+            archive.writestr(info, payload)
+
+
 def create_runtime(
     directory: Path,
     os_name: str,
@@ -229,6 +239,113 @@ def main() -> int:
         create_runtime(generic, "linux", "x86_64", extension="_native.so")
         create_agentscope(generic)
         run_verifier(generic, "--layout", "flat", "--os", "linux", "--arch", "x86_64")
+
+        # METADATA and WHEEL are looked up by suffix independently; a wheel
+        # with two top-level .dist-info directories is rejected by pip.
+        split = root / "split-dist-info"
+        split.mkdir()
+        split_wheel = create_runtime(split, "windows", "x86_64")
+        rename_members(
+            split_wheel,
+            "anolisa_tokenless-1.2.3.dist-info/WHEEL",
+            "other-1.0.dist-info/WHEEL",
+        )
+        run_verifier(
+            split,
+            "--layout", "flat", "--os", "windows", "--arch", "x86_64",
+            expect_success=False,
+            expect_error="must contain exactly one top-level .dist-info directory",
+        )
+
+        # A second metadata directory without its own headers is just as
+        # unusable: pip rejects the archive for having two .dist-info dirs.
+        extra_dist_info = root / "extra-dist-info"
+        extra_dist_info.mkdir()
+        extra_wheel = create_runtime(extra_dist_info, "windows", "x86_64")
+        with zipfile.ZipFile(extra_wheel, "a") as archive:
+            add_member(archive, "other-1.0.dist-info/INSTALLER", b"pip\n")
+        run_verifier(
+            extra_dist_info,
+            "--layout", "flat", "--os", "windows", "--arch", "x86_64",
+            expect_success=False,
+            expect_error="must contain exactly one top-level .dist-info directory",
+        )
+
+        # pip counts only top-level entries ending in .dist-info and requires
+        # the directory to start with the normalized distribution name.
+        wrong_name = root / "wrong-dist-info-name"
+        wrong_name.mkdir()
+        other_wheel = create_runtime(wrong_name, "windows", "x86_64")
+        rename_members(
+            other_wheel,
+            "anolisa_tokenless-1.2.3.dist-info/",
+            "other-1.0.dist-info/",
+        )
+        run_verifier(
+            wrong_name,
+            "--layout", "flat", "--os", "windows", "--arch", "x86_64",
+            expect_success=False,
+            expect_error="does not start with anolisa-tokenless: other-1.0.dist-info",
+        )
+
+        # Headers below a nested directory are not a top-level .dist-info dir.
+        nested_only = root / "nested-only-dist-info"
+        nested_only.mkdir()
+        nested_wheel = create_runtime(nested_only, "windows", "x86_64")
+        rename_members(
+            nested_wheel,
+            "anolisa_tokenless-1.2.3.dist-info/",
+            "vendor/anolisa_tokenless-1.2.3.dist-info/",
+        )
+        run_verifier(
+            nested_only,
+            "--layout", "flat", "--os", "windows", "--arch", "x86_64",
+            expect_success=False,
+            expect_error="must contain exactly one top-level .dist-info directory, found []",
+        )
+
+        # A nested .dist-info directory in the payload is valid vendored
+        # metadata and must not be counted as a second distribution.
+        vendored = root / "vendored-dist-info"
+        vendored.mkdir()
+        create_runtime(vendored, "windows", "x86_64")
+        with zipfile.ZipFile(next(vendored.glob("*.whl")), "a") as archive:
+            add_member(
+                archive,
+                "anolisa_tokenless/_vendor/dep-1.0.dist-info/METADATA",
+                b"Metadata-Version: 2.4\nName: dep\nVersion: 1.0\n\n",
+            )
+            add_member(
+                archive,
+                "anolisa_tokenless/_vendor/dep-1.0.dist-info/WHEEL",
+                b"Wheel-Version: 1.0\nTag: py3-none-any\n\n",
+            )
+            add_member(archive, "anolisa_tokenless/_vendor/dep/__init__.py", b"")
+        run_verifier(vendored, "--layout", "flat", "--os", "windows", "--arch", "x86_64")
+
+        # The top-level directory must itself hold the headers; a nested copy
+        # cannot satisfy pip's lookup of f"{directory}/WHEEL".
+        top_level_without_headers = root / "top-level-without-headers"
+        top_level_without_headers.mkdir()
+        headers_wheel = create_runtime(top_level_without_headers, "windows", "x86_64")
+        with zipfile.ZipFile(headers_wheel, "a") as archive:
+            add_member(archive, "anolisa_tokenless-1.2.3.dist-info/RECORD", b"")
+        rename_members(
+            headers_wheel,
+            "anolisa_tokenless-1.2.3.dist-info/METADATA",
+            "vendor/anolisa_tokenless-1.2.3.dist-info/METADATA",
+        )
+        rename_members(
+            headers_wheel,
+            "anolisa_tokenless-1.2.3.dist-info/WHEEL",
+            "vendor/anolisa_tokenless-1.2.3.dist-info/WHEEL",
+        )
+        run_verifier(
+            top_level_without_headers,
+            "--layout", "flat", "--os", "windows", "--arch", "x86_64",
+            expect_success=False,
+            expect_error="is missing wheel headers",
+        )
 
         aggregate = root / "aggregate"
         aggregate.mkdir()
