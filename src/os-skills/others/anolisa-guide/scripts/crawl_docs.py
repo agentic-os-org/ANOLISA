@@ -179,10 +179,44 @@ def _next_carried_column(carried, column):
     return min(starts) if starts else None
 
 
-def _insert_gap_cells(row, count, tag_name, before=None):
+def _has_tag_factory(candidate):
+    """Return True if candidate defines a real new_tag() method."""
+    if candidate is None:
+        return False
+    # Inspect class and instance attributes directly so bs4 < 4.15 Tag.__getattr__
+    # cannot treat "new_tag" as a child-tag lookup returning None or a Tag.
+    if callable(getattr(type(candidate), "new_tag", None)):
+        return True
+    inst_dict = getattr(candidate, "__dict__", None)
+    return isinstance(inst_dict, dict) and callable(inst_dict.get("new_tag"))
+
+
+def _tag_factory(node, soup=None):
+    """Return the BeautifulSoup (or compatible) factory for creating new tags."""
+    if _has_tag_factory(soup):
+        return soup
+    factory = None
+    seen = set()
+    current = node
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _has_tag_factory(current):
+            factory = current
+        current = getattr(current, "parent", None)
+    if factory is not None:
+        return factory
+    raise TypeError(
+        "Cannot create gap cell without a BeautifulSoup tag factory"
+    )
+
+
+def _insert_gap_cells(row, count, tag_name, before=None, soup=None):
     """Insert empty cells so later cells keep their column."""
+    if count <= 0:
+        return
+    factory = _tag_factory(row, soup)
     for _ in range(count):
-        gap = row.new_tag(tag_name)
+        gap = factory.new_tag(tag_name)
         if before is None:
             row.append(gap)
         else:
@@ -203,11 +237,12 @@ def _place_carried_cells(row, carried, column, before=None):
     return column
 
 
-def _expand_row_spans(body):
+def _expand_row_spans(body, soup=None):
     """Repeat each cell that spans rows in every row it covers."""
     # Markdown tables have no rowspan. Without the copy, the next row starts
     # one column early and its cells sit under the wrong headers.
     # Inner tables go first, so copies of a cell that holds one are complete.
+    factory = soup if _has_tag_factory(soup) else None
     for table in reversed(body.find_all("table")):
         for rows in _table_row_groups(table):
             pending = {}  # first column -> [rows below, cell, width]
@@ -238,7 +273,10 @@ def _expand_row_spans(body):
                         continue
                     if start > column:
                         _insert_gap_cells(
-                            row, start - column, carried[start][1].name
+                            row,
+                            start - column,
+                            carried[start][1].name,
+                            soup=factory,
                         )
                         column = start
                     column = _place_carried_cells(row, carried, column)
@@ -498,7 +536,7 @@ def extract_markdown(html, url, final_url=None):
             label.name = "p"
 
     _separate_bold_labels(markdown_body)
-    _expand_row_spans(markdown_body)
+    _expand_row_spans(markdown_body, soup)
     _separate_cell_paragraphs(markdown_body)
     _flatten_nested_tables(markdown_body, soup)
     _use_newlines_in_code_blocks(markdown_body)
