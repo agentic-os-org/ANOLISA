@@ -142,6 +142,54 @@ def test_accepts_partial_report_with_one_counter(tmp_path, monkeypatch):
         _check(tmp_path, module, data, summary)
 
 
+def test_mixed_task_needs_its_own_pass_at_slot(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [
+        {"task_id": "A", "trials": [{"passed": True}, {"passed": False}]},
+        {"task_id": "B", "trials": [{}, {}]},
+    ]
+    summary = {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1}
+    with pytest.raises(ValueError, match="pass_at_2"):
+        _check(tmp_path, module, data, summary)
+    _check(tmp_path, module, data, dict(summary, pass_at_2=2, mean_pass_at_1=0.75))
+
+
+@pytest.mark.parametrize(
+    ("observed", "counts", "impossible", "boundary"),
+    [
+        ([True, True, False], {"pass_at_3": 2, "pass_hat_3": 0}, 2, 3),
+        ([False, False, True], {"pass_at_3": 2, "pass_hat_3": 0}, 4, 3),
+        ([True, True, False], {"pass_at_3": 1}, 3, 2),
+        ([False, False, True], {"pass_hat_3": 1}, 3, 4),
+    ],
+)
+def test_mean_respects_passes_per_task(tmp_path, monkeypatch, observed, counts, impossible, boundary):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{"passed": p} for p in observed]}, {"task_id": "B"}]
+    summary = {"trials_per_task": 3, **counts}
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, dict(summary, mean_pass_at_1=impossible / 6))
+    _check(tmp_path, module, data, dict(summary, mean_pass_at_1=boundary / 6))
+
+
+def test_all_pass_can_complete_the_task_with_most_known_passes(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [
+        {"task_id": "A", "trials": [{"passed": True}, {}, {}]},
+        {"task_id": "B", "trials": [{"passed": True}, {"passed": True}, {}]},
+        {"task_id": "C"},
+    ]
+    summary = {"trials_per_task": 3, "pass_at_3": 3, "pass_hat_3": 1}
+    _check(tmp_path, module, data, dict(summary, mean_pass_at_1=5 / 9))
+
+
+def test_one_trial_has_identical_pass_counts(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 1, "pass_at_1": 1, "pass_hat_1": 0}
+    with pytest.raises(ValueError, match="pass_at_1"):
+        _check(tmp_path, module, [{"task_id": "A", "trials": [{}]}], summary)
+
+
 def test_rejects_counts_incompatible_with_observed_trials(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     data = [{"task_id": "A", "trials": [{"passed": True}, {"passed": False}]}]
