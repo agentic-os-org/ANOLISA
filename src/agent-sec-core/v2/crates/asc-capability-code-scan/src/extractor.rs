@@ -562,8 +562,134 @@ fn decode_inline_capture(captures: &fancy_regex::Captures<'_>) -> Option<(String
     }
 }
 
-/// Extracts every inline interpreter payload from a shell command string in
-/// source order.
+/// Matches `[path/]python [flags] [-] <<[-]TAG`, the here-document body and the
+/// closing `TAG` line. Group 1 is the `-` of `<<-`, group 2 the quote around
+/// `TAG`, group 3 the tag and group 4 the body. A script or `-m` module name
+/// between the interpreter and `<<` does not match: the here-document is then
+/// data, not code.
+///
+/// Like Bash, only an exact `TAG` line (tab-indented for `<<-`) closes the body,
+/// so a look-alike line cannot cut the scan short. A closing line with stray
+/// blanks is accepted only when nothing follows it.
+///
+/// The pattern is a fixed literal, so compilation cannot fail.
+fn heredoc_regex(input_len: usize) -> Regex {
+    let mut builder = fancy_regex::RegexBuilder::new(concat!(
+        r"(?:^|[\s;&|(`])",
+        r"(?:[~\w./+-]+/)?python(?:3(?:\.\d+)?)?",
+        r#"(?:[ \t]+(?:-[WX][ \t]+[^\s'"<]+|--?[a-zA-Z0-9-]+)){0,8}(?:[ \t]+-)?"#,
+        r#"[ \t]*<<(-)?[ \t]*(["']?)([A-Za-z_]\w*)\2[^\n]*\n"#,
+        r"((?:[^\n]*\n)*?)",
+        r"(?:(?(1)\t*)\3\r?(?:\n|$)|[ \t]*\3[ \t]*(?:\r?\n)?$)",
+    ));
+    builder.backtrack_limit(crate::engine::backtrack_limit(input_len));
+    builder
+        .build()
+        .expect("here-document extraction pattern is a valid regex")
+}
+
+/// Extracts the body of every Python here-document in `command`.
+fn extract_python_heredocs(command: &str) -> Result<Vec<(String, Language)>, CodeScanError> {
+    let mut results = Vec::new();
+    for captures in heredoc_regex(command.len()).captures_iter(command) {
+        let captures = captures.map_err(|_| CodeScanError::EngineResource)?;
+        if let Some(body) = captures.get(4)
+            && !body.as_str().trim().is_empty()
+        {
+            results.push((body.as_str().to_owned(), Language::Python));
+        }
+    }
+    Ok(results)
+}
+
+/// Whether a here-document line can only be read by Python as a comment or as
+/// printing a literal. Control characters can start a new line in Python, and a
+/// `coding` comment changes how the whole source is decoded.
+fn is_inert_python_line(line: &str) -> bool {
+    if !line
+        .bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+    {
+        return false;
+    }
+    let line = line.trim();
+    if line.starts_with('#') {
+        return !line.contains("coding");
+    }
+    line.is_empty()
+        || ['"', '\''].into_iter().any(|quote| {
+            line.strip_prefix("print(")
+                .and_then(|rest| rest.strip_prefix(quote))
+                .and_then(|rest| rest.strip_suffix(')'))
+                .and_then(|rest| rest.strip_suffix(quote))
+                .is_some_and(|literal| !literal.contains([quote, '\\']))
+        })
+}
+
+/// The first line of `command`, when the rest is a Python here-document body
+/// that is text to both the shell and Python, so that shell rules need to read
+/// only that line.
+///
+/// The accepted shape is deliberately narrow, because whatever is left out of
+/// the Bash scan must be unable to run: `[path/]python [-] <<[-]'TAG'` with no
+/// options (an option value can carry `$(...)` or a pipe), inert body lines,
+/// and the exact `TAG` line last. `None` keeps the Bash scan of the whole
+/// command.
+pub(crate) fn inert_python_heredoc_header(command: &str) -> Option<&str> {
+    const BLANKS: [char; 2] = [' ', '\t'];
+    let (header, rest) = command
+        .trim_start_matches([' ', '\t', '\n'])
+        .split_once('\n')?;
+    let (interpreter, redirect) = header.split_once(BLANKS)?;
+    let name = interpreter.rsplit('/').next()?;
+    let is_python = matches!(name, "python" | "python3")
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    if !is_python
+        || !interpreter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_~./+-".contains(c))
+    {
+        return None;
+    }
+    let redirect = redirect.trim_matches(BLANKS);
+    let redirect = redirect
+        .strip_prefix('-')
+        .filter(|after| after.starts_with(BLANKS))
+        .map_or(redirect, |after| after.trim_start_matches(BLANKS));
+    let word = redirect.strip_prefix("<<")?;
+    let (strip_tabs, word) = word
+        .strip_prefix('-')
+        .map_or((false, word), |after| (true, after));
+    let word = word.trim_start_matches(BLANKS);
+    let tag = ['\'', '"']
+        .into_iter()
+        .find_map(|quote| word.strip_prefix(quote)?.strip_suffix(quote))?;
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut lines = rest.split('\n');
+    for line in lines.by_ref() {
+        let closing = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if closing == tag {
+            return lines.all(str::is_empty).then_some(header);
+        }
+        if !is_inert_python_line(line) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Extracts every inline interpreter payload from a shell command string: the
+/// `-c` snippets in source order, then any Python here-documents. An inert
+/// here-document is the only payload of its command: a `-c` spelled inside it is
+/// printed or commented text.
 ///
 /// Scanning only the first inline invocation lets a benign leading snippet
 /// (e.g. `python3 -c "print(1)"; python3 -c "pickle.loads(data)"`) shadow a
@@ -577,7 +703,13 @@ fn decode_inline_capture(captures: &fancy_regex::Captures<'_>) -> Option<(String
 pub(crate) fn extract_all_inline_code(
     command: &str,
 ) -> Result<Vec<(String, Language)>, CodeScanError> {
-    extract_all_with(&inline_regex(command.len()), command)
+    let heredocs = extract_python_heredocs(command)?;
+    if inert_python_heredoc_header(command).is_some() {
+        return Ok(heredocs);
+    }
+    let mut results = extract_all_with(&inline_regex(command.len()), command)?;
+    results.extend(heredocs);
+    Ok(results)
 }
 
 fn extract_all_with(
@@ -1205,6 +1337,92 @@ mod tests {
                 "len={}",
                 code.len()
             );
+        }
+    }
+
+    #[test]
+    fn python_heredoc_body_is_extracted() {
+        for command in [
+            "python3 <<'EOF'\nimport os\nEOF",
+            "python3 - <<EOF\nimport os\nEOF",
+            "/usr/bin/python3 -W ignore <<-\"EOF\"\n\timport os\n\tEOF",
+            "~/venv/bin/python3 <<EOF\nimport os\nEOF",
+            "python3 <<EOF\nimport os\nEOF ",
+        ] {
+            let found = extract_all_inline_code(command).unwrap();
+            assert_eq!(found.len(), 1, "{command:?}: {found:?}");
+            assert_eq!(found[0].1, Language::Python, "{command:?}");
+            assert_eq!(found[0].0.trim(), "import os", "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_look_alike_line_does_not_close_the_heredoc() {
+        for command in [
+            "python3 <<EOF\nx = \"\"\"\n EOF\n\"\"\"\nimport os\nEOF",
+            "python3 <<EOF\nx = \"\"\"\n\tEOF\n\"\"\"\nimport os\nEOF",
+            "python3 <<-EOF\nx = \"\"\"\nEOF \n\"\"\"\nimport os\nEOF",
+        ] {
+            let found = extract_all_inline_code(command).unwrap();
+            assert!(found[0].0.contains("import os"), "{command:?}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_lone_quoted_heredoc_of_printed_text_is_inert() {
+        for (command, header) in [
+            (
+                "python3 <<'EOF'\nprint(\"rm -rf /etc\")\nEOF",
+                "python3 <<'EOF'",
+            ),
+            (
+                "  /usr/bin/python3.12 - <<-\"EOF\" \n\t# rm -rf /etc\n\n\tprint('a')\n\tEOF\n",
+                "/usr/bin/python3.12 - <<-\"EOF\" ",
+            ),
+        ] {
+            assert_eq!(
+                inert_python_heredoc_header(command),
+                Some(header),
+                "{command:?}"
+            );
+        }
+        for command in [
+            "bash <<'EOF'\n# a\nEOF",
+            "python3 <<EOF\nprint(\"$(id)\")\nEOF",
+            "python3 -W $(id) <<'EOF'\n# a\nEOF",
+            "python3 -W x|sh <<'EOF'\n# a\nEOF",
+            "python3 -u <<'EOF'\n# a\nEOF",
+            "$(id)/python3 <<'EOF'\n# a\nEOF",
+            "id; python3 <<'EOF'\nprint('a')\nEOF",
+            "(python3 <<'EOF'\nprint('a')\nEOF",
+            "python3 <<'EOF' | sh\nprint('id')\nEOF",
+            "python3 <<'EOF'x\nprint('a')\nEOF",
+            "python3 <<'EOF'\nprint('a')\nEOF\nid",
+            "python3 <<'EOF'\nprint('a')\nEOF\nid\nEOF",
+            "python3 <<'EOF'\nprint('a')\n EOF",
+            "python3 <<'EOF'\nprint('a')",
+            "python3 <<'EOF'\ncmd = 'id'\nEOF",
+            "python3 <<'EOF'\nprint('a'); x()\nEOF",
+            "python3 <<'EOF'\nprint('a' + x('b'))\nEOF",
+            "python3 <<'EOF'\n# coding: unicode_escape\nEOF",
+            "python3 <<'EOF'\n# a\rimport os\nEOF",
+        ] {
+            assert_eq!(inert_python_heredoc_header(command), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn heredocs_that_are_not_python_code_are_not_extracted() {
+        for command in [
+            "cat <<EOF\nimport os\nEOF",
+            "python3 <<EOF\nEOF",
+            "python3 <<EOF\n\n   \nEOF",
+            "python3 script.py <<EOF\nimport os\nEOF",
+            "python3 -m json.tool <<EOF\n{}\nEOF",
+            "python3 <<EOF\nimport os",
+        ] {
+            let found = extract_all_inline_code(command).unwrap();
+            assert!(found.is_empty(), "{command:?}: {found:?}");
         }
     }
 }
