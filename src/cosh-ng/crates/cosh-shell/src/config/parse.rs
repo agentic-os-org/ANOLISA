@@ -445,6 +445,13 @@ fn non_empty_string(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+pub(super) fn parse_ai_env_value(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 pub(super) fn parse_bool_value(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
