@@ -61,6 +61,19 @@ class PreLineBreakInputTests(unittest.TestCase):
             self.assertEqual([code.get_text() for code in block.find_all("code")], expected)
         self.assertEqual(body.find("span").get_text(), "flag")
 
+    def test_key_boundaries_do_not_change_literal_examples(self) -> None:
+        body = self._converter_input(
+            "<p><kbd>Ctrl</kbd><kbd>K</kbd></p>"
+            "<p><code>--</code><code>help</code><kbd>Enter</kbd></p>"
+            "<p><kbd>Ctrl</kbd>+<kbd>K</kbd></p>"
+            "<pre><kbd>one</kbd><kbd>two</kbd></pre>"
+        )
+        self.assertEqual(
+            [p.get_text() for p in body.find_all("p")],
+            ["Ctrl K", "--help Enter", "Ctrl+K"],
+        )
+        self.assertEqual(body.find("pre").get_text(), "onetwo")
+
     def test_breaks_outside_pre_are_left_to_markdownify(self) -> None:
         body = self._converter_input(
             "<p>note<br>line</p><p><code>x<br>y</code></p>"
@@ -99,6 +112,18 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertIn("Use `--count=3`.", saved)
         self.assertIn("Keep `foo` `bar` separate.", saved)
         self.assertIn("firstsecond", saved)
+
+    def test_cached_keys_render_as_separate_spans(self) -> None:
+        saved = self._saved(
+            "<p>Press <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd>.</p>"
+            "<p>Run <code>pwd</code><kbd>Enter</kbd>.</p>"
+            "<p><samp>Ready?</samp><kbd>Y</kbd></p>"
+            "<p><kbd><kbd>Ctrl</kbd>+<kbd>K</kbd></kbd></p>"
+        )
+        self.assertIn("Press `Ctrl` `Shift` `P`.", saved)
+        self.assertIn("Run `pwd` `Enter`.", saved)
+        self.assertIn("`Ready?` `Y`", saved)
+        self.assertIn("`Ctrl+K`", saved)
 
     def test_inline_command_preserves_spaces_in_quoted_arguments(self):
         saved = self._saved('<p>Run <code>printf "a  b"</code> now.</p>')
