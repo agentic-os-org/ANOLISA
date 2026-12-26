@@ -108,6 +108,10 @@ class HermesRcPathMatchTests(unittest.TestCase):
             ("inline_comment", 'export PATH="/usr/bin:$PATH" # does not include ~/.local/bin\n'),
             ("other_var_name", 'export MY_PATH="$HOME/.local/bin:$MY_PATH"\n'),
             ("separate_command", 'export PATH="/usr/bin:$PATH"; echo "$HOME/.local/bin"\n'),
+            ("different_prefix", 'export PATH="/opt/foo/.local/bin:$PATH"\n'),
+            ("home_subdir", 'export PATH="$HOME/tools/.local/bin:$PATH"\n'),
+            ("nested_home_prefix", 'export PATH="/opt/home/alice/.local/bin:$PATH"\n'),
+            ("home_subdir_literal", 'export PATH="/home/alice/tools/.local/bin:$PATH"\n'),
         )
         for label, content in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
@@ -134,6 +138,8 @@ class HermesRcPathMatchTests(unittest.TestCase):
             ("unquoted_var_expansion", "PATH=$HOME/.local/bin${PATH:+:$PATH}\n"),
             ("line_continuation", "export PATH=$HOME/.local/bin\\\n:$PATH\n"),
             ("literal_home_single_quoted", "export PATH='/home/alice/.local/bin:/usr/bin'\n"),
+            ("literal_macos_home", "export PATH='/Users/alice/.local/bin:/usr/bin'\n"),
+            ("literal_root_home", "export PATH='/root/.local/bin:/usr/bin'\n"),
             ("with_inline_comment", 'export PATH="$HOME/.local/bin:$PATH" # hermes\n'),
             ("second_statement", 'export PATH="/usr/bin:$PATH"; export PATH="$HOME/.local/bin:$PATH"\n'),
             (
@@ -163,6 +169,10 @@ class HermesRcPathMatchTests(unittest.TestCase):
             ("inline_comment", "fish_add_path /opt/bin # not ~/.local/bin\n"),
             ("separate_command", 'fish_add_path /opt/bin; echo "$HOME/.local/bin"\n'),
             ("other_command_name", 'my_fish_add_path "$HOME/.local/bin"\n'),
+            ("different_prefix", "fish_add_path /opt/foo/.local/bin\n"),
+            ("home_subdir", "fish_add_path $HOME/tools/.local/bin\n"),
+            ("quoted_home_subdir", 'fish_add_path "$HOME/tools/.local/bin"\n'),
+            ("nested_home_prefix", 'fish_add_path "/opt/home/alice/.local/bin"\n'),
         )
         for label, content in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
@@ -185,6 +195,8 @@ class HermesRcPathMatchTests(unittest.TestCase):
             ("tilde_unquoted", "fish_add_path ~/.local/bin\n"),
             ("with_flag_and_slash", 'fish_add_path --prepend "$HOME/.local/bin/"\n'),
             ("indented_with_comment", "  fish_add_path /home/alice/.local/bin # hermes\n"),
+            ("literal_macos_home", "fish_add_path /Users/alice/.local/bin\n"),
+            ("literal_root_home", "fish_add_path /root/.local/bin\n"),
             ("unquoted_var_suffix", "fish_add_path $HOME/.local/bin$suffix\n"),
             ("line_continuation", "fish_add_path $HOME/.local/bin\\\n  /opt/bin\n"),
         )
