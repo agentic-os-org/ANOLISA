@@ -173,10 +173,14 @@ and bundled OpenClaw adapter. Build the plugin with Node 22.23.2 using
 plugin output directory, target, timestamp and TOML build metadata inputs.
 Metadata binds `version`, `target_os`, `target_arch`,
 `binaries.agent-memory` (SHA256) and `plugin.sha256` to the supplied files.
-The packager does not build or execute binaries. It renders the raw installation
+The packager does not build or execute binaries. Malformed metadata sections,
+deeply nested TOML, and contract `platform.os` or `platform.arch` values that are
+not lists of strings are rejected with an `ERROR:` message before any archive is
+written. It renders the raw installation
 contract from `packaging/anolisa/raw/component.toml.in` and Cargo.toml; the RPM contract
 remains separate. Both installation modes leave the user service stopped.
-Run `python3 tests/test_raw_packaging.py` for packaging regressions.
+Run `python3 tests/test_raw_packaging.py` and
+`python3 tests/test_raw_packaging_inputs.py` for packaging regressions.
 
 ## Smoke validation
 

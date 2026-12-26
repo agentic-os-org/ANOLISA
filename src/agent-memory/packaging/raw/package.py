@@ -34,6 +34,7 @@ def package(args: argparse.Namespace) -> Path:
             "raw payload requires AWPRJ=anolisa; "
             "use make install DESTDIR=<temporary-root> for independent layouts"
         )
+    _validate_inputs(args)
     root = args.source_dir
     version = release.verify(root)
     binary = args.bin_dir / "agent-memory"
@@ -123,6 +124,33 @@ def package(args: argparse.Namespace) -> Path:
     return output
 
 
+def _load_toml_table(path: Path, label: str) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except RecursionError as error:
+        raise ValueError(f"{label} is nested too deeply") from error
+
+
+def _validate_inputs(args: argparse.Namespace) -> None:
+    metadata = _load_toml_table(args.metadata, "build metadata")
+    for key in ("binaries", "plugin"):
+        if not isinstance(metadata.get(key), dict):
+            raise ValueError(f"build metadata {key} must be a table")
+    contract = _load_toml_table(
+        args.source_dir / "packaging/anolisa/raw/component.toml.in", "raw contract"
+    )
+    component = contract.get("component")
+    if not isinstance(component, dict):
+        raise ValueError("raw contract component must be a table")
+    platform = component.get("platform")
+    if not isinstance(platform, dict):
+        raise ValueError("raw contract platform must be a table")
+    for key in ("os", "arch"):
+        values = platform.get(key)
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            raise ValueError(f"raw contract platform.{key} must be a list of strings")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, default=Path(__file__).resolve().parents[2])
@@ -138,7 +166,7 @@ def main() -> None:
         if args.epoch < 0:
             raise ValueError("epoch must be non-negative")
         print(package(args))
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         parser.exit(1, f"ERROR: {error}\n")
 
 

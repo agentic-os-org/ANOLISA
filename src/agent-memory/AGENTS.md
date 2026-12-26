@@ -79,8 +79,10 @@ plugin output directories, target, epoch and TOML build metadata. It neither
 builds nor executes the supplied binary. Metadata binds `version`, `target_os`,
 `target_arch`, `binaries.agent-memory` (SHA256) and `plugin.sha256` to the inputs.
 The raw contract comes from [its component template](packaging/anolisa/raw/component.toml.in)
-and the Cargo version. Both raw targets must retain the same payload inventory,
-permissions and reproducibility checks.
+and the Cargo version. Malformed metadata sections, deeply nested TOML and
+non-list `platform.os` or `platform.arch` contract values must fail with `ERROR:`
+before any archive is written. Both raw targets must retain the same payload
+inventory, permissions and reproducibility checks.
 
 ANOLISA owns the RPM integration registry under
 [distribution/anolisa/manifests/components/](../../distribution/anolisa/manifests/components/).
