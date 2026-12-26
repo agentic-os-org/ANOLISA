@@ -368,6 +368,16 @@ def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> Non
             path = trial.get(key)
             if path is not None and not isinstance(path, str):
                 raise ValueError(f"{source}: expected a string or null for {key}")
+        # The report reader accepts unknown counts and integral JSON floats.
+        # Reject unusable counts before running more trials or rewriting the batch.
+        for key in ("input_tokens", "output_tokens"):
+            count = trial.get(key)
+            if count is None:
+                continue
+            if isinstance(count, float) and count.is_integer():
+                count = int(count)
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{source}: invalid {key}")
         for key in fields:
             value = trial.get(key)
             try:
