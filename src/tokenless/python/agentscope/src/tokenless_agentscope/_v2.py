@@ -37,6 +37,7 @@ from anolisa_tokenless import (
 from tokenless_agentscope._contracts import (
     RetrieveToolDeclaration,
     ToolContract,
+    _serialize_visible_context,
     build_tool_contracts,
     retrieve_tool_declaration,
 )
@@ -44,6 +45,17 @@ from tokenless_agentscope._contracts import (
 logger = logging.getLogger(__name__)
 
 _STATE_KEY = "anolisa_tokenless"
+
+
+def _decode_tool_arguments(raw: Any) -> dict[str, Any]:
+    """Decode tool arguments, treating deeply nested JSON as malformed."""
+    try:
+        arguments = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, RecursionError):
+        raise ValueError("AgentScope tool input must decode to a JSON object") from None
+    if not isinstance(arguments, dict):
+        raise TypeError("AgentScope tool input must decode to a JSON object")
+    return arguments
 
 
 def _marker_state(state: Any, session_markers: dict[str, frozenset[str]]) -> frozenset[str]:
@@ -236,9 +248,7 @@ class TokenlessMiddleware(MiddlewareBase):
         transformed = await self.sdk.before_model(
             BeforeModelRequest(
                 tools=tuple(tools),
-                visible_context=json.dumps(
-                    input_kwargs["messages"], ensure_ascii=False, default=str
-                ),
+                visible_context=_serialize_visible_context(input_kwargs["messages"]),
                 capabilities=BeforeModelCapabilities(
                     replace_tools=True,
                     recovery=RecoveryMethod.tool(self.retrieve_tool_name),
@@ -273,10 +283,8 @@ class TokenlessMiddleware(MiddlewareBase):
         contract = self.contract_for(source.name)
         attribution = Attribution(str(agent.name), agent.state.session_id, source.id)
         try:
-            arguments = json.loads(source.input)
-            if not isinstance(arguments, dict):
-                raise TypeError("AgentScope tool input must decode to a JSON object")
-        except (json.JSONDecodeError, TypeError):
+            arguments = _decode_tool_arguments(source.input)
+        except (TypeError, ValueError):
             # AgentScope repairs malformed tool arguments upstream, but the
             # raw string still reaches the middleware. Raising here kills
             # the whole agent reply; instead fail open: forward the call

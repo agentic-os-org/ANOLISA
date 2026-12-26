@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import inspect
-import json
 import logging
 from collections.abc import Mapping
 from dataclasses import replace
@@ -32,6 +31,7 @@ from anolisa_tokenless import (
 )
 from tokenless_agentscope._contracts import (
     ToolContract,
+    _serialize_visible_context,
     build_tool_contracts,
     retrieve_tool_declaration,
 )
@@ -118,7 +118,7 @@ class _ModelProxy:
             transformed = await self._integration.sdk.before_model(
                 BeforeModelRequest(
                     tools=tuple(model_tools),
-                    visible_context=json.dumps(prompt, ensure_ascii=False, default=str),
+                    visible_context=_serialize_visible_context(prompt),
                     capabilities=BeforeModelCapabilities(
                         replace_tools=True,
                         recovery=RecoveryMethod.tool(self._integration.config.retrieve_tool_name),

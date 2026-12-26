@@ -455,6 +455,100 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed[0].attribution.tool_use_id, "call-2")
         self.assertIsNone(observed[0].command)
 
+    async def test_deeply_nested_tool_input_fails_open(self) -> None:
+        """Deeply nested JSON raises RecursionError, not JSONDecodeError.
+
+        json.loads hits the interpreter recursion limit on deeply nested
+        arrays and raises RecursionError, which escaped the fail-open
+        handler and killed the whole agent reply. Treat it like any other
+        malformed input: forward untransformed and keep lossless output.
+        """
+        depth = sys.getrecursionlimit() * 50
+        payload = "[" * depth + "0" + "]" * depth
+        shell = api.TokenlessMiddleware(
+            _config=api.TokenlessConfig(rtk_enabled=False),
+            tool_contracts={
+                "shell": api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, "command")
+            },
+        )
+        shell.config = replace(shell.config, rtk_enabled=True)
+        for name, middleware in (("api", self.middleware), ("shell", shell)):
+            with self.subTest(tool=name):
+                observed = []
+                pre_calls = []
+
+                async def pre_tool(request):
+                    pre_calls.append(request)
+                    return core.PreToolResponse(
+                        arguments=request.arguments,
+                        action=core.PreToolAction.PASSTHROUGH,
+                        output_optimization=core.OutputOptimization.NONE,
+                    )
+
+                async def post_tool(request):
+                    observed.append(request)
+                    return _post_response("short")
+
+                middleware.sdk.pre_tool = pre_tool
+                middleware.sdk.post_tool = post_tool
+                chunk = _ToolChunk([_TextBlock("stream")])
+                response = _ToolResponse([_TextBlock("long " * 100)])
+                forwarded = []
+
+                async def next_handler(**kwargs):
+                    forwarded.append(kwargs["tool_call"].input)
+                    yield chunk
+                    yield response
+
+                output = await _collect(
+                    middleware.on_acting(
+                        self.agent,
+                        {"tool_call": _Call("call-deep", name, payload)},
+                        next_handler,
+                    )
+                )
+                self.assertIs(output[0], chunk)
+                self.assertEqual(output[1].content[0].text, "short")
+                self.assertEqual(forwarded, [payload])
+                self.assertFalse(pre_calls)
+                self.assertEqual(observed[0].capabilities.recovery.kind, "none")
+                self.assertEqual(observed[0].output_optimization, core.OutputOptimization.NONE)
+                self.assertIsNone(observed[0].command)
+
+    async def test_deeply_nested_messages_do_not_break_model_call(self) -> None:
+        """Deeply nested messages must not escape on_model_call as RecursionError.
+
+        json.dumps raises RecursionError on deeply nested message payloads;
+        the model call must still reach the next handler with the compressed
+        tools and a string visible context.
+        """
+        nested: object = 0
+        for _ in range(sys.getrecursionlimit() * 50):
+            nested = [nested]
+        seen = {}
+
+        async def before_model(request):
+            seen["request"] = request
+            return core.BeforeModelResponse(
+                tools=request.tools,
+                visible_markers=frozenset(),
+            )
+
+        self.middleware.sdk.before_model = before_model
+
+        async def next_handler(**kwargs):
+            return kwargs
+
+        result = await self.middleware.on_model_call(
+            self.agent,
+            {"messages": nested, "tools": []},
+            next_handler,
+        )
+        self.assertIsInstance(seen["request"].visible_context, str)
+        self.assertEqual(
+            result["tools"][-1]["function"]["name"], "tokenless_retrieve"
+        )
+
     async def test_model_call_keeps_tools_static_while_markers_change(self) -> None:
         marker = "0123456789abcdef01234567"
         marker_sets = iter((frozenset(), frozenset({marker})))
@@ -751,6 +845,52 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
                 },
                 next_handler,
             )
+
+
+class VisibleContextSerializationTest(unittest.TestCase):
+    """_serialize_visible_context keeps healthy messages when one element fails."""
+
+    def setUp(self) -> None:
+        self.serialize = importlib.import_module(
+            "tokenless_agentscope._v2"
+        )._serialize_visible_context
+
+    def test_normal_message_list_keeps_json_array(self) -> None:
+        messages = [{"role": "user", "content": "hello"}]
+        self.assertEqual(json.loads(self.serialize(messages)), messages)
+
+    def test_cyclic_list_falls_back_to_repr(self) -> None:
+        cyclic: list = []
+        cyclic.append(cyclic)
+        self.assertEqual(self.serialize(cyclic), "[[...]]")
+
+    def test_deeply_nested_messages_fall_back_to_empty_string(self) -> None:
+        nested: object = 0
+        for _ in range(sys.getrecursionlimit() * 50):
+            nested = [nested]
+        self.assertEqual(self.serialize(nested), "")
+
+    def test_mixed_list_keeps_markers_from_healthy_messages(self) -> None:
+        marker = "0123456789abcdef01234567"
+        nested: object = 0
+        for _ in range(sys.getrecursionlimit() * 50):
+            nested = [nested]
+        messages = [{"role": "user", "content": f"recover {marker}"}, nested]
+        serialized = self.serialize(messages)
+        self.assertIn(marker, serialized)
+        self.assertEqual(
+            serialized.splitlines()[0], json.dumps(messages[0], ensure_ascii=False)
+        )
+
+    def test_raising_str_does_not_escape(self) -> None:
+        class Boom:
+            def __str__(self) -> str:
+                raise RuntimeError("boom")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("boom")
+
+        self.assertEqual(self.serialize([Boom()]), "")
 
 
 if __name__ == "__main__":
