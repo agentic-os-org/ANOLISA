@@ -179,6 +179,15 @@ skips the enforcer even when its systemd unit is started separately. See
 [Packaged install with systemd](deployment.md#packaged-install-with-systemd-recommended) for the
 compatibility limit and [Source build](deployment.md#source-build) for source installation.
 
+AgentSight writes `agentsight.enforcement.blocked_operation.count` with the string value `"1"`
+to `/var/log/anolisa/sls/ops/agentsight.jsonl` when it first stores an actual block. Sum these
+increments as numbers over the desired time window. Group by
+`agentsight.enforcement.blocked_operation.type` to see counts by operation, such as `open` or
+`unlink`; unrecognized operations are labeled `unknown`. Notify-only and duplicate events do not
+increment the count. Records contain no file path, command, or session data. The file must already
+be provisioned, and operations telemetry must be enabled (`/etc/anolisa/.telemetry_disabled` must
+be absent).
+
 ActPlane policy application supports both the host's initial PID namespace and a container's
 default PID namespace. `hostPID: true` / `--pid=host` remains supported but is not required when
 the enforcer and its target share a container PID namespace. Capture and analysis are unaffected

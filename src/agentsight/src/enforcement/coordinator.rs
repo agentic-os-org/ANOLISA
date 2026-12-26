@@ -12,6 +12,8 @@ use agentsight_enforcement_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::logging::OpsLog;
+
 use super::store::credential_binding_matches_request;
 use super::{EnforcementClient, EnforcementError, EnforcementStore, EnforcementStoreError};
 
@@ -952,6 +954,7 @@ fn ingest_loop(
 ) {
     let mut backoff = Duration::from_millis(100);
     let mut availability_log = AvailabilityLogTransitions::default();
+    let ops_log = OpsLog::default();
     while ingestion_readiness.is_current(&worker) {
         ingestion_readiness.mark_not_ready(&worker);
         match client.subscribe_required() {
@@ -1026,6 +1029,7 @@ fn ingest_loop(
                                 &worker,
                                 subscription_id,
                                 &event,
+                                &ops_log,
                             ) {
                                 break;
                             }
@@ -1079,6 +1083,7 @@ fn persist_violation_until_stored(
     worker: &Arc<WorkerToken>,
     subscription_id: Uuid,
     event: &ViolationEvent,
+    ops_log: &OpsLog<'_>,
 ) -> bool {
     let mut backoff = Duration::from_millis(100);
     loop {
@@ -1086,7 +1091,20 @@ fn persist_violation_until_stored(
             return false;
         }
         match store.insert_violation(event) {
-            Ok(_) => return ingestion_readiness.mark_ready(worker, subscription_id),
+            Ok(inserted) => {
+                let ready = ingestion_readiness.mark_ready(worker, subscription_id);
+                if inserted && event.blocked {
+                    if let Err(error) = ops_log.append_enforcement_block(&event.operation) {
+                        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+                        WARN_ONCE.call_once(|| {
+                            log::warn!(
+                                "AgentSight could not append enforcement ops telemetry: {error}"
+                            );
+                        });
+                    }
+                }
+                return ready;
+            }
             Err(error) => {
                 ingestion_readiness.mark_unavailable(worker, INGESTION_UNAVAILABLE_MESSAGE.into());
                 eprintln!("AgentSight could not persist enforcement event: {error}");
@@ -1150,6 +1168,116 @@ mod tests {
         assert!(readiness.adopt_subscription(worker, subscription_id));
         assert!(readiness.mark_ready(worker, subscription_id));
         subscription_id
+    }
+
+    #[test]
+    fn enforcement_ops_counts_only_new_blocked_violations() {
+        use agentsight_enforcement_protocol::Effect;
+        use std::fs;
+
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("agentsight.jsonl");
+        let marker = dir.path().join(".telemetry_disabled");
+        let ops_log = OpsLog::new(&path, &marker);
+        let store = EnforcementStore::open(":memory:").expect("fixture store");
+        let readiness = IngestionReadiness::new();
+        let worker = readiness.candidate();
+        readiness.install(Arc::clone(&worker));
+        let subscription_id = make_ready(&readiness, &worker);
+        let persist = |event: &ViolationEvent| {
+            assert!(persist_violation_until_stored(
+                &store,
+                &readiness,
+                &worker,
+                subscription_id,
+                event,
+                &ops_log,
+            ));
+        };
+        let mut event = ViolationEvent {
+            event_id: Uuid::new_v4(),
+            binding_id: Uuid::new_v4(),
+            agent_id: "fixture-agent".into(),
+            session_id: Some("fixture-session".into()),
+            policy_id: "fixture-policy".into(),
+            policy_revision: "fixture-revision".into(),
+            pid: 42,
+            ppid: None,
+            process_start_time: 1,
+            operation: "unlink".into(),
+            target: "/fixture/private-file".into(),
+            effect: Effect::Block,
+            blocked: true,
+            killed: false,
+            rule_id: None,
+            reason: Some("fixture reason".into()),
+            occurred_at_ns: 100,
+            observed_at_ns: 101,
+            actplane_revision: "fixture-backend".into(),
+        };
+
+        persist(&event);
+        assert!(!path.exists(), "do not create an unprovisioned ops file");
+        fs::write(&path, b"").expect("provision fixture ops file");
+        fs::write(&marker, b"").expect("disable fixture telemetry");
+        event.event_id = Uuid::new_v4();
+        persist(&event);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        fs::remove_file(&marker).expect("re-enable fixture telemetry");
+        persist(&event);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            0,
+            "do not replay old entries"
+        );
+
+        event.event_id = Uuid::new_v4();
+        persist(&event);
+        persist(&event);
+        event.event_id = Uuid::new_v4();
+        event.blocked = false;
+        persist(&event);
+        event.event_id = Uuid::new_v4();
+        event.effect = Effect::Notify;
+        persist(&event);
+        event.event_id = Uuid::new_v4();
+        event.effect = Effect::Block;
+        event.blocked = true;
+        event.operation = "unrecognized operation with private data".into();
+        persist(&event);
+
+        let records: Vec<serde_json::Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSONL"))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                serde_json::json!({
+                    "agentsight.enforcement.blocked_operation.count": "1",
+                    "agentsight.enforcement.blocked_operation.type": "unlink",
+                }),
+                serde_json::json!({
+                    "agentsight.enforcement.blocked_operation.count": "1",
+                    "agentsight.enforcement.blocked_operation.type": "unknown",
+                }),
+            ]
+        );
+        assert_eq!(store.violations(20).unwrap().len(), 6);
+
+        let bad_ops_log = OpsLog::new(dir.path(), &marker);
+        event.event_id = Uuid::new_v4();
+        assert!(persist_violation_until_stored(
+            &store,
+            &readiness,
+            &worker,
+            subscription_id,
+            &event,
+            &bad_ops_log,
+        ));
+        assert_eq!(store.violations(20).unwrap().len(), 7);
+        assert!(readiness.is_ready());
     }
 
     #[test]

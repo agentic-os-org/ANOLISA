@@ -149,6 +149,12 @@ AgentSight enforcement unavailable: enforcer I/O failed: No such file or directo
 systemd unit，随包安装的启动脚本也会跳过 enforcer。兼容性限制见[安装包 + systemd](deployment.md#安装包--systemd推荐)，
 源码安装见[源码构建](deployment.md#源码构建)。
 
+AgentSight 首次保存一条实际阻断事件时，向 `/var/log/anolisa/sls/ops/agentsight.jsonl` 写入
+`agentsight.enforcement.blocked_operation.count`，值为字符串 `"1"`。按时间窗口将这些增量转成数值求和，
+也可以按 `agentsight.enforcement.blocked_operation.type` 分组，例如 `open` 或 `unlink`；未识别的操作记为
+`unknown`。仅告警和重复事件不计数，记录不包含文件路径、命令或会话数据。该文件必须已由采集端创建，
+且未通过 `/etc/anolisa/.telemetry_disabled` 禁用运维遥测。
+
 ActPlane 策略下发支持宿主的初始 PID namespace，也支持容器的默认 PID namespace。
 当 enforcer 与目标进程共享容器 PID namespace 时，无需设置 `hostPID: true` / `--pid=host`，
 这些 host PID 部署方式仍然受支持。策略下发错误不影响采集与分析。
