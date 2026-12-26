@@ -76,6 +76,42 @@ def batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    "name, difficulty, expected",
+    [
+        ("2026-12-20", "easy", ("", "easy")),
+        ("Example", "2026-12-20", ("Example", "")),
+        ("true", "42", ("", "")),
+        ("[one, two]", "{level: hard}", ("", "")),
+        ('"  Example  "', '"2026-12-20"', ("  Example  ", "2026-12-20")),
+    ],
+)
+def test_batch_text_metadata_on_write_and_resume(
+    batch: Path, name: str, difficulty: str, expected: tuple[str, str]
+) -> None:
+    task = batch / "tasks" / "T001" / "task.yaml"
+    task.write_text(
+        f"task_id: T001\ntask_name: {name}\ndifficulty: {difficulty}\n",
+        encoding="utf-8",
+    )
+    digest = batch_runner._task_digest(batch_runner.load_task_yaml(str(task)))
+    trace = batch / "run"
+    for fresh in (True, False):
+        if not fresh:
+            # Require the completed checkpoint to regenerate the result.
+            (trace / "batch_results.json").unlink()
+        _run(batch, fresh=fresh)
+        checkpoint = json.loads((trace / batch_resume.CHECKPOINT_FILENAME).read_bytes())
+        [result] = json.loads((trace / "batch_results.json").read_bytes())
+        summary = json.loads((trace / "batch_summary.json").read_bytes())
+        sessions = json.loads((trace / "session_map.json").read_bytes())
+        assert (result["task_name"], result["difficulty"]) == expected
+        assert checkpoint["task_yaml_sha256"] == {"T001": digest}
+        assert checkpoint["completed_runs"] == 1
+        assert result["avg_score"] == summary["avg_score"] == 0.9
+        assert [entry["task_id"] for entry in sessions["entries"]] == ["T001"]
+
+
 def _seed_timeout(trace: Path) -> None:
     batch_resume.write_batch_checkpoint(
         trace,
