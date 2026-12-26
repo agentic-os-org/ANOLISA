@@ -1230,7 +1230,7 @@ Cleanup retains uncertain deployment outcomes until absence is confirmed. The da
 | Option | Purpose |
 |--------|---------|
 | `--socket PATH` | Required absolute daemon socket path; accepted before or after the subcommand |
-| `--timeout-ms N` | Positive unsigned 32-bit integer, default `5000`; connection, sending and receiving share one time budget |
+| `--timeout-ms N` | Positive unsigned 32-bit integer; connection, sending and receiving share one time budget; default varies by command (usually `5000`); the local wait is not capped by the V1 request-envelope limit of 300000 milliseconds |
 | `--limit N` | List page size, `1..=1000`; default `100` |
 | `--offset N` | List offset, unsigned 32-bit integer; default `0` |
 | `--help` | Help at the root, command group or operation level; no daemon connection |
@@ -1263,4 +1263,6 @@ serialized Policy or complete Scope larger than 1 MiB before storing it.
 The timeout covers daemon communication, including waiting for daemon processing. It excludes
 file reading, request encoding, response decoding and output. The CLI never retries automatically.
 A timeout or invalid/missing response after sending does not prove the request was not executed;
-inspect current state before submitting another change.
+inspect current state before submitting another change. The global `--timeout-ms` is a local CLI
+wait and is not capped by the V1 request-envelope limit of 300000 milliseconds; the server still
+limits execution by protocol and method.

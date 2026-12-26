@@ -416,9 +416,14 @@ completed scan/certify and complete analyze return 0 even for risk findings. Inc
 returns 1; invalid analyze input returns 2. Transport failures go to stderr and return 1. Always
 inspect verdict and activation fields as well as the process exit code.
 
-Use `--socket` or `AGENT_SEC_DAEMON_SOCKET` for an explicit endpoint. SkillSec defaults to 60
-seconds; `--timeout-ms` is capped at 120 seconds server-side. A timeout does not establish whether
-a write committed. Read status/history before retrying a mutation. Oversized responses return
+Use `--socket` or `AGENT_SEC_DAEMON_SOCKET` for an explicit endpoint. The global
+`--timeout-ms` controls the CLI's local connect, write and read total wait and
+defaults to 60 seconds for SkillSec; this local wait is not capped by the V1
+request-envelope limit of 300000 milliseconds. The daemon separately limits
+SkillSec execution: the request `timeoutMs` is capped at 120 seconds server-side
+(default 60 seconds), and a longer local wait does not extend that execution
+budget. A timeout does not establish whether a write committed. Read status/history
+before retrying a mutation. Oversized responses return
 `ResponseTooLarge` and `operationMayHaveCommitted=true`, rather than truncated data.
 
 Public audit uses the shared Action Runtime and the private `/var/log/agent-sec` event store.

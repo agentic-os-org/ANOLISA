@@ -719,6 +719,45 @@ mod tests {
     }
 
     #[test]
+    fn explicit_local_timeout_is_not_capped_by_the_v1_envelope_limit() {
+        for (literal, millis) in [
+            ("300001", 300_001),
+            ("600000", 600_000),
+            ("4294967295", 4_294_967_295),
+        ] {
+            let cli = Cli::parse_from_with_socket_env(
+                [
+                    "agent-sec-cli",
+                    "--socket",
+                    "/run/asc.sock",
+                    "--timeout-ms",
+                    literal,
+                    "events",
+                    "--count",
+                ],
+                None,
+            )
+            .unwrap_or_else(|error| panic!("--timeout-ms {literal} must parse: {error}"));
+            assert_eq!(cli.timeout(), Duration::from_millis(millis));
+        }
+        assert!(
+            Cli::parse_from_with_socket_env(
+                [
+                    "agent-sec-cli",
+                    "--socket",
+                    "/run/asc.sock",
+                    "--timeout-ms",
+                    "4294967296",
+                    "events",
+                    "--count",
+                ],
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn environment_socket_is_used_when_the_option_is_omitted() {
         let cli = Cli::parse_from_with_socket_env(
             ["agent-sec-cli", "scan-code", "--code", "echo hello"],
