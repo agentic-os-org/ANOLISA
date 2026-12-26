@@ -429,9 +429,10 @@ fn unavailable_rollback_directory_leaves_live_files_unchanged() {
 fn snapshot_excludes_meta_directory() {
     let (_tmp, svc) = setup();
     svc.write("note.md", "real", false).unwrap();
+    agent_memory::git_repo::init(&svc.mount.root).unwrap();
     let info = svc.mem_snapshot(None).unwrap();
 
-    // Read the archive raw and verify .anolisa/ is not in it.
+    // Inspect the archive independently of the restore filters.
     let archive_path = svc
         .mount
         .meta_dir
@@ -447,12 +448,40 @@ fn snapshot_excludes_meta_directory() {
         .filter_map(|e| e.path().ok().map(|p| p.to_string_lossy().into_owned()))
         .collect();
 
+    assert!(entries.iter().any(|path| path == ".gitignore"));
     for path in &entries {
         assert!(
-            !path.starts_with(".anolisa"),
+            !path.starts_with(".anolisa") && !std::path::Path::new(path).starts_with(".git"),
             "snapshot leaked meta path: {path}"
         );
     }
+}
+
+#[test]
+fn legacy_snapshot_restores_files_without_installing_archived_git_metadata() {
+    let (_tmp, svc) = setup();
+    let snapshot = svc.mem_snapshot(None).unwrap();
+    let archive = svc
+        .mount
+        .meta_dir
+        .join("snapshots")
+        .join(format!("{}.tar.gz", snapshot.id));
+    let old = tempdir().unwrap();
+    std::fs::create_dir(old.path().join(".git")).unwrap();
+    std::fs::write(old.path().join(".git/HEAD"), "old").unwrap();
+    std::fs::write(old.path().join("doc.md"), "saved").unwrap();
+    let gz = flate2::write::GzEncoder::new(
+        std::fs::File::create(archive).unwrap(),
+        flate2::Compression::default(),
+    );
+    let mut tar = tar::Builder::new(gz);
+    tar.append_dir_all(".", old.path()).unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+
+    svc.mem_snapshot_restore(&snapshot.id).unwrap();
+
+    assert_eq!(svc.read("doc.md").unwrap(), "saved");
+    assert!(!svc.mount.root.join(".git").exists());
 }
 
 #[test]
