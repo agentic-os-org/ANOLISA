@@ -283,6 +283,7 @@ fn checkpoint_json_distinguishes_creation_skip_and_daemon_failures() {
             "known_no_effect",
             json!(false),
         ),
+        (ErrorCode::PermissionDenied, "known_no_effect", json!(false)),
         (ErrorCode::InternalError, "unknown", Value::Null),
     ] {
         let expected = format!("{code:?}");
