@@ -1,7 +1,7 @@
 //! Sanitized, versioned diagnostic bundle export for production troubleshooting.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,8 @@ use crate::diagnostics::doctor::run_doctor_report_from_process_cwd;
 use crate::evidence::redact_sensitive_output;
 
 mod health;
+#[cfg(unix)]
+mod tail;
 
 use health::health_json;
 
@@ -427,13 +429,7 @@ struct OpenedSource {
 #[cfg(unix)]
 fn read_opened_source(mut source: OpenedSource) -> io::Result<CollectedFile> {
     let truncated = source.metadata.len() > MAX_SOURCE_BYTES;
-    if truncated {
-        source
-            .file
-            .seek(SeekFrom::End(-(MAX_SOURCE_BYTES as i64)))?;
-    }
-    let mut bytes = Vec::with_capacity(source.metadata.len().min(MAX_SOURCE_BYTES) as usize);
-    source.file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes)?;
+    let bytes = tail::read_tail(&mut source.file, source.metadata.len(), MAX_SOURCE_BYTES)?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
     Ok(CollectedFile {
         path: source.name,
