@@ -115,6 +115,20 @@ For a fleet, set `L4_HOSTS` in shard order and evaluate on each host before
 collection. Inspect every exit code, the solve report's `evaluation_complete`,
 and the economics report's validity/provenance gates before citing results.
 
+A numbered host directory can use a symbolic link or Windows directory
+junction to an external archive. On Windows, `Host1-east` and `host1-west`
+identify the same slot. If a numbered host link under a collection root
+points to a missing target or a file instead of a directory, the report
+commands stop before replacing the output. Restore the archive directory
+or point the command at a complete collection. A dangling link
+such as `host2backup` does not identify a numbered slot and is ignored.
+
+The solve-rate command also checks that it can scan each existing
+collection root and its numbered host directories. If access fails,
+restore read and search permissions before retrying. The previous
+report stays in place. An evaluation directory that has yet to be
+created can still have pending selections in a separate run tree.
+
 If the machine assigned to a fleet slot changes, keep the two collections in
 separate run roots. The solve-rate, economics, and reproducibility reports
 use the slot (for example, `host1`) to identify a shard. If both `host1-east`
