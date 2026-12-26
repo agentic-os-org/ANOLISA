@@ -44,11 +44,16 @@ if [[ -n "$SAVED_CONFIG" ]]; then
     trap - EXIT
     echo "  ✓ Kept existing config.toml (shipped defaults: config.toml.dist)"
     # A capability without a section is not registered, so append the ones this
-    # release introduces. An id mentioned anywhere is left alone, because a
-    # duplicate TOML table would invalidate the whole file.
-    if grep -q '^\[capabilities\.' "$CONFIG"; then
+    # release introduces. A duplicate table would invalidate the whole file, so
+    # every way of defining one counts as present, and an inline
+    # `capabilities = {...}` table cannot be extended at all.
+    if ! grep -qE '^[[:space:]]*capabilities[[:space:]]*=' "$CONFIG"; then
         while IFS= read -r cap; do
-            grep -qF -- "$cap" "$CONFIG" && continue
+            key="(\"$cap\"|'$cap'|$cap)"
+            # [capabilities.<id>] table header
+            grep -qE "^[[:space:]]*\[[[:space:]]*capabilities[[:space:]]*\.[[:space:]]*${key}[[:space:]]*\][[:space:]]*(#.*)?\$" "$CONFIG" && continue
+            # dotted key, or inline table under [capabilities]
+            grep -qE "^[[:space:]]*(capabilities[[:space:]]*\.[[:space:]]*)?${key}[[:space:]]*[.=]" "$CONFIG" && continue
             {
                 echo
                 awk -v header="[capabilities.$cap]" \
