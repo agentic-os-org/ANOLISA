@@ -201,6 +201,33 @@ mod tests {
     }
 
     #[test]
+    fn service_name_prefixes_do_not_turn_tools_into_workloads() {
+        let idle = crate::classify(&info_with(&[]));
+        for name in [
+            "kafka_admin",
+            "kafka.tools",
+            "kafka-topics.sh",
+            "nginx-helper",
+            "postgres_check",
+            "etcd.backup",
+            "clickhouse-keeper",
+        ] {
+            let info = info_with(&[name]);
+            assert!(detect_services(&info).is_empty(), "{name}");
+            assert_eq!(crate::classify(&info), idle, "{name}");
+        }
+    }
+
+    #[test]
+    fn service_name_keeps_clickhouse_server_and_its_truncated_comm() {
+        for name in ["clickhouse-server", "clickhouse-serv"] {
+            let info = info_with(&[name]);
+            assert_eq!(detect_services(&info), ["ClickHouse"], "{name}");
+            assert_eq!(crate::classify(&info), crate::WorkloadType::IoLatency);
+        }
+    }
+
+    #[test]
     fn test_detect_services_matches_truncated_comm_names() {
         // /proc/<pid>/comm is 15 bytes, so nginx workers and postgres
         // background workers are truncated to a "<service>: <role>" prefix and

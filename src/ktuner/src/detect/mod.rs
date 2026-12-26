@@ -1889,14 +1889,18 @@ fn read_processes() -> Result<Vec<ProcessInfo>> {
     Ok(procs)
 }
 
-/// Whether `name` names the process `pattern`, either whole or as the role
-/// prefix a multi-process daemon gives its workers (`nginx: worker process`).
+/// Match a daemon name without treating punctuation in a tool's name as
+/// a role separator. Preserve the ASCII name when `read_comm_from` replaces
+/// an invalid byte immediately after it.
 fn process_name_matches(name: &str, pattern: &str) -> bool {
-    name == pattern
-        || name
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next()
-            .is_some_and(|token| token == pattern)
+    let Some(suffix) = name.strip_prefix(pattern) else {
+        return false;
+    };
+    suffix.is_empty()
+        || suffix.starts_with(':')
+        || suffix.starts_with(char::REPLACEMENT_CHARACTER)
+        // Linux comm truncates clickhouse-server to 15 bytes.
+        || (pattern == "clickhouse" && matches!(suffix, "-server" | "-serv"))
 }
 
 /// Whether the process named `name` is a metrics collector rather than the
@@ -2117,11 +2121,9 @@ const SERVICE_COMPANION_TOOLS: &[&str] = &[
 /// daemon runs as `java` (or the Erlang VM) and is decided from the runtime's
 /// own command line, so an executable called `kafka-topics.sh`, `spark-submit`
 /// or `elasticsearch-keystore` can only be one of its tools. ClickHouse has the
-/// same shape through its multi-call binary. Both share the service's name
-/// prefix with a `-` boundary, which is what `has_process` matches, so a host
-/// that only talks to a service running elsewhere used to get that service's
-/// rules and workload classification. The companions of a comm-named service
-/// are listed separately, in [`SERVICE_COMPANION_TOOLS`].
+/// same shape through its multi-call binary. Filtering by program also
+/// handles cases where comm loses the distinguishing suffix to truncation.
+/// [`SERVICE_COMPANION_TOOLS`] lists companions of comm-named services.
 fn program_names_service_tool(program: &str) -> bool {
     let basename = program.rsplit('/').next().unwrap_or(program);
     if CLICKHOUSE_CLIENT_TOOLS.contains(&basename) || SERVICE_COMPANION_TOOLS.contains(&basename) {
@@ -2585,12 +2587,10 @@ impl SystemInfo {
     /// Whether the sampled process list contains `pattern` as a whole process
     /// name or as the role prefix of one.
     ///
-    /// A plain substring test conflates helpers that merely mention a service
-    /// with the service itself: `etcdctl` matched "etcd" and a daemon's private
-    /// helper matched its parent's name. Daemons also name their workers
-    /// `nginx: worker process` or `postgres: writer`, so the name is compared
-    /// both whole and as its first run of name characters — that keeps
-    /// `nginx: worker process` matching while `etcdctl` does not.
+    /// Workers such as `nginx: worker process` use a colon after the daemon
+    /// name. Other separators can belong to tools such as `kafka_admin`.
+    /// The `clickhouse` service also accepts `clickhouse-server` and its
+    /// truncated Linux comm.
     pub fn has_process(&self, pattern: &str) -> bool {
         self.processes
             .iter()
@@ -4852,7 +4852,7 @@ mod tests {
     /// A companion program that carries a comm-named service's name with a `-`
     /// boundary is a different program, not the service: `consul-template`
     /// renders templates from a Consul cluster running elsewhere and
-    /// `grafana-agent` ships metrics to a Grafana stack. `has_process` matches
+    /// `grafana-agent` ships metrics to a Grafana stack. `has_process` matched
     /// the name's first run, so such a host reported the service, classified
     /// as its workload (Consul is in `profile::classify`'s cache class) and
     /// ran its rules.
