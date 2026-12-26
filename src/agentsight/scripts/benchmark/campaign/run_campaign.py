@@ -16,7 +16,12 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Self, TextIO
+from typing import Any, TextIO, TypeVar
+
+try:
+    from typing import Self
+except ImportError:  # Python 3.10 compatibility for the documented baseline.
+    Self = TypeVar("Self")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SINGLE_RUN_DIR = SCRIPT_DIR.parent / "single_run"
