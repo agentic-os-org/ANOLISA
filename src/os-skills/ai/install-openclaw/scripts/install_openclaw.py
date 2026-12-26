@@ -423,13 +423,29 @@ def strip_provider_prefix(model_id):
     return value.split("/", 1)[1].strip() if "/" in value else value
 
 
+def _is_control_char(ch: str) -> bool:
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F or 0xDC80 <= code <= 0xDCFF
+
+
+def _has_c1_control_chars(value: str) -> bool:
+    return any(
+        0x80 <= ord(ch) <= 0x9F or 0xDC80 <= ord(ch) <= 0xDC9F for ch in value
+    )
+
+
 def _has_forbidden_id_chars(value: str) -> bool:
-    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    return any(ch.isspace() or _is_control_char(ch) for ch in value)
 
 
 def validate_provider_id(value, flag="--provider-id"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    if _has_c1_control_chars(value):
+        raise SystemExit(
+            f"Invalid value for {flag}: provider ID {value!r} must not contain "
+            "whitespace or control characters."
+        )
     normalized = value.strip()
     if not normalized:
         raise SystemExit(
@@ -452,6 +468,11 @@ def validate_provider_id(value, flag="--provider-id"):
 def validate_model_id(value, flag):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    if _has_c1_control_chars(value):
+        raise SystemExit(
+            f"Invalid value for {flag}: model ID {value!r} must not contain "
+            "whitespace or control characters."
+        )
     stripped = value.strip()
     if "/" in stripped:
         prefix, remainder = stripped.split("/", 1)
@@ -493,7 +514,7 @@ def _clean_api_key(raw, source=None):
     cleaned = raw.strip()
     if not cleaned:
         return ""
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+    if any(ch.isspace() or _is_control_char(ch) for ch in cleaned):
         origin = f" from {source}" if source else ""
         raise SystemExit(
             f"Invalid API key{origin}: key must not contain internal whitespace or "
@@ -586,7 +607,7 @@ def validate_base_url(value, flag="--base-url"):
             f"Invalid value for {flag}: base URL must not be empty or whitespace-only. "
             f"Pass an http:// or https:// endpoint URL or omit {flag} for the plan default."
         )
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in normalized):
+    if any(ch.isspace() or _is_control_char(ch) for ch in normalized):
         raise SystemExit(
             f"Invalid value for {flag}: base URL must not contain internal whitespace or control characters. "
             "Pass a clean http:// or https:// endpoint URL."

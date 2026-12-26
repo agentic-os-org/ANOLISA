@@ -54,6 +54,10 @@ class TestOpenClawApiKeyWhitespace(unittest.TestCase):
             ("secret-nul\x00fragment", "secret-nul"), ("\x00leading-nul-secret", "leading-nul-secret"),
             ("trailing-nul-secret\x00", "trailing-nul-secret"), ("secret-esc\x1bfragment", "secret-esc"),
             ("secret-del\x7ffragment", "secret-del"), ("  \x00  ", "\x00"),
+            ("secret-c1\x80fragment", "secret-c1"), ("secret-c1\x9ffragment", "secret-c1"),
+            ("secret-nel\x85fragment", "secret-nel"),
+            ("secret-raw\udc80fragment", "secret-raw"),
+            ("secret-raw\udc9ffragment", "secret-raw"),
         ):
             with self.subTest(raw=raw), self.assertRaises(SystemExit) as raised:
                 self.ioc._clean_api_key(raw, source="environment variable TEST_KEY")
