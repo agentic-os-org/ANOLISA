@@ -65,6 +65,30 @@ def test_tasks_file_runs_under_ce_runner_mode(
     assert cmd[cmd.index("--tasks-file") + 1] == str(tasks_file)
 
 
+def test_relative_tasks_file_keeps_callers_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    (runner / "tasks.txt").write_text("T002\n", encoding="utf-8")
+    (tmp_path / "tasks.txt").write_text("T001\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_task_compare, "REPO_ROOT", runner)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["compare", "--batch", "--mode", "ce-runner", "--tasks-file", "tasks.txt"],
+    )
+
+    run_task_compare.main()
+
+    cmd = run.call_args.args[0]
+    selected = Path(run.call_args.kwargs["cwd"]) / cmd[cmd.index("--tasks-file") + 1]
+    assert selected.read_text(encoding="utf-8") == "T001\n"
+
+
 def test_run_native_batch_direct_call_rejects_tasks_file(monkeypatch: pytest.MonkeyPatch) -> None:
     run = Mock(return_value=subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(subprocess, "run", run)
