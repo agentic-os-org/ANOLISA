@@ -45,7 +45,14 @@ def selected(images, base):
     old = subprocess.run(["git", "show", f"{base}:{CATALOG}"], capture_output=True)
     if old.returncode:
         return images
-    previous = json.loads(old.stdout)
+    try:
+        previous = json.loads(old.stdout)
+    except ValueError:
+        # An unreadable previous catalog cannot prove an image is unchanged;
+        # rebuild everything, as with every other uncertain base above.
+        return images
+    if not isinstance(previous, list):
+        return images
     return [img for img in images if img not in previous or
             any(p.startswith(f"{ROOT}/{img['context']}/") for p in changed)]
 
