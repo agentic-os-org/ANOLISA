@@ -254,7 +254,7 @@ pub(crate) fn trust(
 
 pub(super) fn save_pin(name: &str, pin: String) -> Result<String, String> {
     with_trust_lock(|| {
-        let mut trusted = load_trusted();
+        let mut trusted = load_trusted_checked()?;
         trusted.insert(name.to_string(), pin.clone());
         save_trusted(&trusted)?;
         Ok(pin)
@@ -265,7 +265,7 @@ pub(super) fn save_pin(name: &str, pin: String) -> Result<String, String> {
 /// that was removed (if any), so the result reflects the committed state.
 pub(crate) fn untrust(name: &str) -> Result<Option<String>, String> {
     with_trust_lock(|| {
-        let mut trusted = load_trusted();
+        let mut trusted = load_trusted_checked()?;
         let previous = trusted.remove(name);
         save_trusted(&trusted)?;
         Ok(previous)
@@ -463,5 +463,63 @@ mod tests {
         assert_eq!(removed.as_deref(), Some(pin.as_str()));
         assert!(!load_trusted().contains_key("gone"));
         assert_eq!(untrust("gone").unwrap(), None);
+    }
+
+    #[test]
+    fn corrupt_store_is_not_overwritten_by_save_pin_or_untrust() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap();
+        let tmp = isolated();
+        let path = tmp.path().join(TRUSTED_MCP_STATE);
+        let corrupt = "{not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let save_err = save_pin("probe", "sha256:abc".to_string())
+            .expect_err("save_pin must fail instead of overwriting a corrupt trust store");
+        assert!(save_err.contains(TRUSTED_MCP_STATE), "err={save_err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+
+        let untrust_err = untrust("probe")
+            .expect_err("untrust must fail instead of overwriting a corrupt trust store");
+        assert!(untrust_err.contains(TRUSTED_MCP_STATE), "err={untrust_err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn oversized_store_is_not_overwritten_by_save_pin_or_untrust() {
+        let _lock = TEST_STATE_LOCK.lock().unwrap();
+        let tmp = isolated();
+        let path = tmp.path().join(TRUSTED_MCP_STATE);
+        let oversized = vec![b' '; (MAX_MCP_STATE_BYTES as usize) + 1];
+        std::fs::write(&path, &oversized).unwrap();
+
+        let save_err = save_pin("probe", "sha256:abc".to_string())
+            .expect_err("save_pin must fail instead of overwriting an oversized trust store");
+        assert!(save_err.contains(TRUSTED_MCP_STATE), "err={save_err}");
+        assert_eq!(std::fs::read(&path).unwrap().len(), oversized.len());
+
+        let untrust_err = untrust("probe")
+            .expect_err("untrust must fail instead of overwriting an oversized trust store");
+        assert!(untrust_err.contains(TRUSTED_MCP_STATE), "err={untrust_err}");
+        assert_eq!(std::fs::read(&path).unwrap().len(), oversized.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_store_is_not_overwritten_by_save_pin_or_untrust() {
+        use std::os::unix::fs::symlink;
+
+        let _lock = TEST_STATE_LOCK.lock().unwrap();
+        let tmp = isolated();
+        let missing = tmp.path().join("missing-target.json");
+        let path = tmp.path().join(TRUSTED_MCP_STATE);
+        symlink(&missing, &path).unwrap();
+
+        assert!(save_pin("probe", "sha256:abc".to_string()).is_err());
+        assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(!missing.exists());
+
+        assert!(untrust("probe").is_err());
+        assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(!missing.exists());
     }
 }
