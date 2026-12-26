@@ -531,14 +531,7 @@ fn redact_key_value(input: &str, key: &str) -> String {
             .copied()
             .filter(|byte| *byte == b'"' || *byte == b'\'');
         let content_start = value_start + usize::from(quote.is_some());
-        let value_end = input[content_start..]
-            .find(|ch: char| {
-                quote.map_or(ch.is_whitespace() || ch == ',' || ch == '}', |q| {
-                    ch as u8 == q
-                })
-            })
-            .map(|end| content_start + end)
-            .unwrap_or(input.len());
+        let value_end = value::value_end(input, start, content_start, quote);
         output.push_str(&input[cursor..content_start]);
         output.push_str("<redacted>");
         cursor = value_end;
@@ -692,6 +685,8 @@ fn system_time_ms(time: SystemTime) -> u128 {
         .map(|duration| duration.as_millis())
         .unwrap_or_default()
 }
+
+mod value;
 
 #[cfg(test)]
 #[path = "bundle/tests.rs"]
