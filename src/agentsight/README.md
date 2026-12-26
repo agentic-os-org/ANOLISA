@@ -94,14 +94,13 @@ sudo agentsight trace
 # Trajectory collection only — no root, no CAP_BPF required
 agentsight trace --no-ebpf
 
-# Daemon mode with SLS export
-sudo agentsight trace --daemon \
-  --sls-endpoint <endpoint> \
-  --sls-project <project> \
-  --sls-logstore <logstore>
+# Daemon mode
+sudo agentsight trace --daemon
 ```
 
 > With `--no-ebpf`, `trajectories.db` is written to the shared data directory when it is writable, otherwise to `$HOME/.local/share/agentsight/`. The startup output prints the resolved path and the matching `serve --db` command.
+
+SLS export is configured through `SLS_LOGTAIL_FILE` or `runtime.sls_logtail_path` in `agentsight.json`, not through `agentsight trace` flags. See the [configuration guide](../../docs/user-guide/en/agentsight/configuration.md#external-log-export) and [data and storage](../../docs/user-guide/en/agentsight/data-and-storage.md#external-log-export).
 
 ### `agentsight token`
 
@@ -510,7 +509,7 @@ Feature defaults are listed below. Disable optional features via the `features` 
 | Interruption Detection | `features.interruption_detection.enabled` | `true` | Dead loop / crash / context overflow detection |
 | Audit | `features.audit` | `true` | LLM call audit event persistence |
 | Token Consumption | `features.token_consumption` | `false` | Aggregated token consumption records |
-| SLS Logtail | `features.sls_logtail` | `false` | Write to SLS log file |
+| SLS Logtail | `features.sls_logtail` | `false` | Does not enable export by itself; the Logtail file is enabled by `SLS_LOGTAIL_FILE` or `runtime.sls_logtail_path` (see the trace example above) |
 | Trajectory Collection | `features.trajectory_collection.enabled` | `false` | Periodically scan Qoder/QoderWork session JSONL, convert to ATIF v1.7 and store in `trajectories.db` (trace mode only; `scan_interval_secs` default 30, `scan_dirs` overrides scan roots) |
 
 ### Runtime Resource Limits (`runtime_limits`)
