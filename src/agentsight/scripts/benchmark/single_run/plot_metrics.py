@@ -109,6 +109,8 @@ def parse_args() -> argparse.Namespace:
         help="rolling RSS slope window (default: 15; long runs should use 1800+)",
     )
     args = parser.parse_args()
+    if args.max_points < 1:
+        parser.error("--max-points must be positive")
     if args.rss_target_mb is None:
         args.rss_target_mb = args.max_rss_mb if args.max_rss_mb is not None else 350.0
     base = args.metrics.parent
