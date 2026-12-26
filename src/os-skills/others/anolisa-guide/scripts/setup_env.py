@@ -207,9 +207,11 @@ def _remove_venv_entry(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def _stage_existing_venv_backup(venv_dir: Path) -> Path | None:
-    """Move an existing real venv directory aside before a forced rebuild."""
+def _stage_existing_venv_backup(venv_dir: Path, *, force: bool = True) -> Path | None:
+    """Move an existing real venv directory aside before rebuilding."""
     if _is_link_or_junction(venv_dir) or venv_dir.is_file():
+        if not force:
+            raise OSError(f"refusing to replace non-directory: {venv_dir}")
         venv_dir.unlink()
         return None
     if not venv_dir.exists():
@@ -218,6 +220,8 @@ def _stage_existing_venv_backup(venv_dir: Path) -> Path | None:
     if _is_link_or_junction(backup_dir):
         raise OSError(f"refusing to use symlinked backup path: {backup_dir}")
     if backup_dir.exists():
+        if not force:
+            raise OSError(f"refusing to overwrite previous backup: {backup_dir}")
         _remove_venv_entry(backup_dir)
     os.replace(venv_dir, backup_dir)
     return backup_dir
@@ -504,11 +508,8 @@ def _run_locked_setup(args):
             _report_error(f"无法清理旧虚拟环境: {e}")
             sys.exit(1)
     else:
-        try:
-            had_preexisting_entry = _is_link_or_junction(VENV_DIR) or VENV_DIR.exists()
-        except OSError:
-            had_preexisting_entry = True
-        clean_partial = not had_preexisting_entry
+        # Until the original tree is safely staged, it is not partial output.
+        clean_partial = False
 
     ready_before_setup = False
     failure_message: str | None = None
@@ -517,6 +518,23 @@ def _run_locked_setup(args):
         if check_venv():
             ready_before_setup = True
         else:
+            if not args.force:
+                # A repair must validate the original tree before moving it
+                # out of create_venv's view. A failed probe may be transient.
+                _ensure_safe_parent_dir(VENV_DIR.parent)
+                if (
+                    _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR)
+                    or _inspect_dir_path(VENV_DIR)[0]
+                    or _has_unsafe_venv_subdirs(VENV_DIR)
+                ):
+                    _report_error("虚拟环境或缓存路径不安全")
+                    sys.exit(1)
+                try:
+                    backup_dir = _stage_existing_venv_backup(VENV_DIR, force=False)
+                except OSError as e:
+                    _report_error(f"无法备份旧虚拟环境: {e}")
+                    sys.exit(1)
+                clean_partial = True
             # 创建虚拟环境
             print(f"[创建] {VENV_DIR}")
             if not create_venv():
