@@ -198,6 +198,11 @@ harbor run \
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
 
+The external agent ignores `TASK_COMPLETE` and fenced shell examples inside
+HTML comments. A comment can start after visible text on the same line and
+continues until `-->` or the end of the reply. Inside a shell fence, `<!--`
+and `-->` remain part of the command, including in here-documents.
+
 A successful CLI exit without a JSON reply on either stream stops the trial with an error.
 The no-output timeout permits one retry when neither stream contains an agent reply.
 If the guard fires after a reply arrives on stderr, the trial fails and retains
