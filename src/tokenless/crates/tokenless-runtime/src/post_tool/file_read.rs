@@ -58,12 +58,177 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
-    let operands: Vec<&str> = rest
+    if PRINT_PROGRAMS.contains(program) {
+        return print_program_reads_local_files(program, rest);
+    }
+    false
+}
+
+/// Short options that consume a required argument, per [`PRINT_PROGRAMS`] member.
+///
+/// Transcribed from GNU coreutils (`head`, `tail`, `nl`), `bat` (clap), `less` 530+,
+/// and POSIX `more` (`util-linux more` uses `-<number>` instead of `-n`).
+/// Unknown flags are treated as valueless rather than rejecting the whole command.
+const SHORT_ARG_OPTIONS: &[(&str, &[u8])] = &[
+    ("head", b"cn"),
+    ("tail", b"cns"),
+    ("nl", b"bdfhilnsvw"),
+    ("bat", b"lHrm"),
+    ("less", b"bhjkoOpPtTxyz#\""),
+    ("more", b"n"),
+];
+
+/// Long options that consume a required argument, per [`PRINT_PROGRAMS`] member.
+///
+/// Same sources as [`SHORT_ARG_OPTIONS`]; exact-name matching is used (GNU getopt
+/// unique-prefix abbreviations are not expanded, and options with optional
+/// arguments such as `tail --follow` are deliberately omitted).
+const LONG_ARG_OPTIONS: &[(&str, &[&str])] = &[
+    ("head", &["bytes", "lines"]),
+    (
+        "tail",
+        &[
+            "bytes",
+            "lines",
+            "pid",
+            "sleep-interval",
+            "max-unchanged-stats",
+        ],
+    ),
+    (
+        "nl",
+        &[
+            "body-numbering",
+            "section-delimiter",
+            "footer-numbering",
+            "header-numbering",
+            "line-increment",
+            "join-blank-lines",
+            "number-format",
+            "number-separator",
+            "starting-line-number",
+            "number-width",
+        ],
+    ),
+    (
+        "bat",
+        &[
+            "language",
+            "file-name",
+            "highlight-line",
+            "line-range",
+            "style",
+            "theme",
+            "tabs",
+            "wrap",
+            "terminal-width",
+            "color",
+            "italic-text",
+            "decorations",
+            "paging",
+            "pager",
+            "map-syntax",
+            "ignored-suffix",
+            "config-file",
+            "diff-context",
+        ],
+    ),
+    (
+        "less",
+        &[
+            "buffers",
+            "max-back-scroll",
+            "jump-target",
+            "lesskey-file",
+            "log-file",
+            "LOG-FILE",
+            "pattern",
+            "prompt",
+            "quotes",
+            "shift",
+            "tag",
+            "tag-file",
+            "tabs",
+            "max-forw-scroll",
+            "window",
+        ],
+    ),
+    ("more", &["lines"]),
+];
+
+/// Parses options and operands for [`PRINT_PROGRAMS`] so that option arguments
+/// (e.g. `head -n 50`, `bat --style plain`) and `less`/`more` `+cmd` tokens
+/// are not mistaken for file paths, `--` allows filenames beginning with `-`
+/// or `+`, and stdin (`-`) or empty operands keep the command classified as
+/// command output.
+///
+/// Shares the `--`, short-cluster, dangling-argument, and stdin (`-`) contract
+/// with [`sed_prints_local_files`], but intentionally stays permissive on
+/// unknown flags (skipping them as valueless so benign flags such as
+/// `less --mouse page.html` still classify as `file_read`).
+fn print_program_reads_local_files(program: &str, rest: &[&str]) -> bool {
+    let mut has_operand = false;
+    let mut operands_only = false;
+    let mut index = 0;
+
+    while index < rest.len() {
+        let word = rest[index];
+        index += 1;
+
+        if !operands_only && matches!(program, "less" | "more") && word.starts_with('+') {
+            continue;
+        }
+        if operands_only || !word.starts_with('-') || word == "-" {
+            if word == "-" || word.is_empty() {
+                return false;
+            }
+            has_operand = true;
+            continue;
+        }
+        if word == "--" {
+            operands_only = true;
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if !long.contains('=') && long_option_takes_arg(program, long) {
+                if index >= rest.len() {
+                    return false; // dangling option argument
+                }
+                index += 1;
+            }
+            continue;
+        }
+        // Short option cluster: if a flag takes an argument, either the rest of
+        // the cluster or the next word is consumed as that argument.
+        let bytes = &word.as_bytes()[1..];
+        for (position, &byte) in bytes.iter().enumerate() {
+            if short_option_takes_arg(program, byte) {
+                if position + 1 == bytes.len() {
+                    if index >= rest.len() {
+                        return false; // dangling option argument
+                    }
+                    index += 1;
+                }
+                break;
+            }
+        }
+    }
+
+    has_operand
+}
+
+/// Returns whether `flag` consumes an argument for `program` (see [`SHORT_ARG_OPTIONS`]).
+fn short_option_takes_arg(program: &str, flag: u8) -> bool {
+    SHORT_ARG_OPTIONS
         .iter()
-        .filter(|word| !word.starts_with('-'))
-        .copied()
-        .collect();
-    PRINT_PROGRAMS.contains(program) && !operands.is_empty()
+        .any(|(name, flags)| *name == program && flags.contains(&flag))
+}
+
+/// Returns whether `--name` consumes an argument for `program` (see [`LONG_ARG_OPTIONS`]).
+fn long_option_takes_arg(program: &str, name: &str) -> bool {
+    LONG_ARG_OPTIONS
+        .iter()
+        .any(|(prog, names)| *prog == program && names.contains(&name))
 }
 
 /// Parses the words after `sed` the way its option parser does and returns
@@ -338,6 +503,72 @@ mod tests {
             "sed -nl '1,80p' page.html",
             // With -e given, every operand is a file and there is no -n.
             "sed 5p -e 6p page.html",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn print_program_option_args_stdin_and_double_dash() {
+        for command in [
+            "head -n50 page.html",
+            "head -nw4 page.html",
+            "head --lines 50 page.html",
+            "tail --lines +5 page.html",
+            "nl -w 4 page.html",
+            "nl -s: -w4 page.html",
+            "bat --style plain page.html",
+            "bat -r 1:40 page.html",
+            "bat --file-name report.rs real.md",
+            "less -j 3 page.html",
+            "less -t main src/main.c",
+            "less --tabs 4 page.html",
+            "less -# 4 page.html",
+            "less --shift 4 page.html",
+            "less --quotes '' page.html",
+            "less -X --quotes '' page.html",
+            "less -\\\" '' page.html",
+            "less +G page.html",
+            "less --mouse page.html",
+            "more -n 20 page.html",
+            "more --lines 20 page.html",
+            "more +5 page.html",
+            "cat -- -page.html",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+
+        for command in [
+            // Option arguments alone read stdin, not a local file.
+            "head -n 50",
+            "head -n50",
+            "head --lines 50",
+            "head -c 100",
+            "head -n",
+            "tail -n +5",
+            "tail --lines +5",
+            "nl -w 4",
+            "nl -ba",
+            "bat --style plain",
+            "bat -r 1:40",
+            "bat --file-name report.rs",
+            "less -j 3",
+            "less --tabs 4",
+            "less -# 4",
+            "less --shift 4",
+            "less --quotes ''",
+            "less --quotes",
+            "less -\\\" ''",
+            "less +G",
+            "more -n 20",
+            "more +5",
+            // Explicit stdin (`-`) or empty operands disqualify the command.
+            "cat page.html -",
+            "cat - page.html",
+            "cat a.rs - b.rs",
+            "cat -- -",
+            "cat ''",
+            "cat '' page.html",
         ] {
             assert!(!prints_local_files(command), "{command:?}");
         }
