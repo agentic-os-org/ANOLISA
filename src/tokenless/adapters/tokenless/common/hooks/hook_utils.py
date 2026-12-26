@@ -457,7 +457,7 @@ def warn(msg: str) -> None:
 def try_parse_json(data: str) -> object | None:
     try:
         return json.loads(data)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
 
 
