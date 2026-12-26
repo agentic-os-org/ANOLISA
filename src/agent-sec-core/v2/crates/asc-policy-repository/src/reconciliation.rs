@@ -31,6 +31,31 @@ pub fn apply_binding_write(
     expected: &BindingStateSnapshot,
     write: &BindingStateWrite,
 ) -> Result<(Option<BindingStateSnapshot>, WriteResult), StoreError> {
+    apply_write(current, expected, write, 32)
+}
+
+impl crate::CgroupAttempt {
+    /// A full set of 32 legacy references needs one slot for the replacement.
+    pub const TARGET_LIMIT: usize = 33;
+
+    /// Keep the extra slot local to the shared installation.
+    /// # Errors
+    /// Uses the same conditional write and byte limit as single-source writes.
+    pub fn apply_write(
+        current: &BindingStateSnapshot,
+        expected: &BindingStateSnapshot,
+        write: &BindingStateWrite,
+    ) -> Result<(Option<BindingStateSnapshot>, WriteResult), StoreError> {
+        apply_write(current, expected, write, Self::TARGET_LIMIT)
+    }
+}
+
+fn apply_write(
+    current: &BindingStateSnapshot,
+    expected: &BindingStateSnapshot,
+    write: &BindingStateWrite,
+    target_limit: usize,
+) -> Result<(Option<BindingStateSnapshot>, WriteResult), StoreError> {
     if current.status_version < 1 || expected.status_version < 1 {
         return Err(StoreError::Invalid);
     }
@@ -66,7 +91,7 @@ pub fn apply_binding_write(
         if current.deployments != expected.deployments {
             return Ok(conflict());
         }
-        if deployments.len() > 32
+        if deployments.len() > target_limit
             || serde_json::to_vec(deployments)
                 .map_err(|_| StoreError::Invalid)?
                 .len()

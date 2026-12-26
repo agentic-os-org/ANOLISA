@@ -131,7 +131,7 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 
 ### 3.3 schema 版本与错误
 
-当前 `PRAGMA user_version=3`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
+当前 `PRAGMA user_version=6`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
 表定义位于 [table.rs](../../v2/crates/asc-policy-repository-sqlite/src/table.rs)，
 使用与事件存储一致的声明方式，由共享生成器生成建表和索引 SQL。
 迁移入口为 [migration.rs](../../v2/crates/asc-policy-repository-sqlite/src/migration.rs)，
@@ -139,6 +139,16 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 0→1 初始化三个业务表。1→2 创建单行 `policy_generation` 表并从 0 开始计数，保留已有策略、Scope 和 Binding。每次提交策略新增、变更或删除都在同一事务递增计数。PEP 可以单独读取此值检查缓存，重建时在一个读事务中取得计数和源策略。
 
 2→3 迁移旧 Cedar 策略及固定的策略快照，并建立 Cedar 源码历史表。v3 在 `deployments_json` 的 `results` 和 `targets` 中保存路由 Apply 结果和远端清理记录。已有的目标数组可直接读取，其历史路由结果为空。
+
+3→4 为 Binding 增加 `container_identity`，区分进程实例和 cgroup 实例。
+4→5 先核对 v4 的表及索引，再[重建 bindings 表](../../v2/crates/asc-policy-repository-sqlite/src/session_identity.sql)。
+进程唯一约束保持不变。cgroup 唯一索引使用
+`(scope_id, policy_id, container_identity, COALESCE(session_id, ''))`。
+旧记录的 `session_id` 为 NULL，旧 cgroup 规则仍覆盖整个 cgroup。空串用于标记无会话的基线，不能作为会话 ID。迁移保留原 Binding ID、修订、状态和待清理目标。
+5→6 新增[共享部署表和查询索引](../../v2/crates/asc-policy-repository-sqlite/src/cgroup_deployments.sql)。
+部署表以完整的 cgroup 实例和会话 ID 为键，保存部署身份、修订、成员版本和待清理目标。
+首次协调时复用已有的单一部署。替换或撤销时，组内 Binding 和部署记录在同一事务中更新。
+首次启动新版 daemon 前需完成一致性备份。回退时先恢复升级前备份，再启动旧版 daemon。
 
 runner 在同一个 `BEGIN IMMEDIATE` 事务中读取版本、顺序执行缺失步骤并更新 `user_version`；
 DDL、数据转换及版本号一并提交，失败回滚。步骤可以执行 SQL 或转换持久 JSON，但不得自行

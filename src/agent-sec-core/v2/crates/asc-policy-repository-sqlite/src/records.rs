@@ -132,6 +132,7 @@ pub(crate) fn read_scope(
                 scope_id: scope.scope_id.clone(),
                 selector: scope.selector.clone(),
                 instance: asc_policy_types::binding::BindingInstance::Cgroup(identity.clone()),
+                session_id: None,
             }
             .validate()
             .map_err(|_| StoreError::Corrupt)?;
@@ -141,6 +142,7 @@ pub(crate) fn read_scope(
                 scope_id: scope.scope_id.clone(),
                 selector: scope.selector.clone(),
                 instance: asc_policy_types::binding::BindingInstance::Process(pin.clone()),
+                session_id: None,
             }
             .validate()
             .map_err(|_| StoreError::Corrupt)?;
@@ -291,7 +293,7 @@ pub(crate) fn read_binding(
 ) -> Result<Option<BindingStateSnapshot>, RepositoryError> {
     let mut query = tx.prepare(
         "SELECT spec_json,phase,error_json,status_version,deployments_json,scope_id,
-         policy_id,boot_id,pid_namespace,pid,start_time,binding_revision,container_identity
+         policy_id,boot_id,pid_namespace,pid,start_time,binding_revision,container_identity,session_id
          FROM bindings WHERE binding_id=?1",
     )?;
     let mut rows = query.query([key.as_str()])?;
@@ -339,23 +341,32 @@ pub(crate) fn read_binding(
         || process.map(|p| p.pid) != row.get::<_, Option<u32>>(9)?
         || process.map(|p| p.start_time.to_string()) != row.get::<_, Option<String>>(10)?
         || container.map(encode).transpose()? != row.get::<_, Option<String>>(12)?
+        || spec.scope.session_id != row.get::<_, Option<String>>(13)?
         || spec.binding_revision.get() != row.get::<_, u32>(11)?
     {
         return Err(StoreError::Corrupt.into());
     }
-    if snapshot.deployments.len() > 32 || encode(&snapshot.deployments)?.len() > 1024 * 1024 {
+    validate_targets(&snapshot.deployments, 32)?;
+    Ok(Some(snapshot))
+}
+
+pub(super) fn validate_targets(
+    targets: &[asc_policy_repository::Deployment],
+    limit: usize,
+) -> Result<(), RepositoryError> {
+    if targets.len() > limit || encode(targets)?.len() > 1024 * 1024 {
         return Err(StoreError::Corrupt.into());
     }
-    for (i, d) in snapshot.deployments.iter().enumerate() {
+    for (i, d) in targets.iter().enumerate() {
         if d.presence == asc_policy_types::target::Presence::Absent
-            || snapshot.deployments[..i]
+            || targets[..i]
                 .iter()
                 .any(|p| p.target.same_identity(&d.target))
         {
             return Err(StoreError::Corrupt.into());
         }
     }
-    Ok(Some(snapshot))
+    Ok(())
 }
 
 fn container_identity(
@@ -376,11 +387,12 @@ pub(crate) fn save_binding(
     let c = container_identity(&s.scope.instance);
     tx.execute(
         "INSERT INTO bindings(binding_id,scope_id,policy_id,boot_id,pid_namespace,pid,start_time,
-         binding_revision,spec_json,phase,error_json,status_version,deployments_json,container_identity)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+         binding_revision,spec_json,phase,error_json,status_version,deployments_json,container_identity,session_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
          ON CONFLICT(binding_id) DO UPDATE SET
          scope_id=excluded.scope_id,policy_id=excluded.policy_id,boot_id=excluded.boot_id,
          pid_namespace=excluded.pid_namespace,pid=excluded.pid,start_time=excluded.start_time,container_identity=excluded.container_identity,
+         session_id=excluded.session_id,
          binding_revision=excluded.binding_revision,spec_json=excluded.spec_json,
          phase=excluded.phase,error_json=excluded.error_json,
          status_version=excluded.status_version,deployments_json=excluded.deployments_json",
@@ -402,6 +414,7 @@ pub(crate) fn save_binding(
                 results: b.status.deployments.clone()
             })?,
             c.map(encode).transpose()?,
+            s.scope.session_id,
         ],
     )?;
     Ok(())
@@ -503,7 +516,7 @@ pub(crate) fn validate_records(tx: &Transaction<'_>) -> Result<(), RepositoryErr
         }
     }
     if legacy.is_empty() {
-        Ok(())
+        crate::cgroup::validate(tx)
     } else {
         Err(RepositoryError::LegacyAgentType(legacy))
     }

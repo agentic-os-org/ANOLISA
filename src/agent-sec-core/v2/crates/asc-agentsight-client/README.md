@@ -177,6 +177,27 @@ also pin the Pod UID, container name and full container ID. Only structured
    by Binding lookup. The client reports `AGENTSIGHT_REGISTRATION_CONFLICT`
    if the enforcer rejects a subsequent registration for that reason.
 
+### Session deny policies
+
+Schema 4 uses the same cgroup route for observed Kubernetes memory-v1 targets.
+The [Session client](src/client/cgroup/session.rs) derives the authorization UUID
+from the full instance identity and the exact Session key. It can therefore
+look up a saved target after restart without registering a replacement container.
+Preparation reads the remote version. Only the current attempt retains that
+version. The repository stores the stable target reference before the first write.
+
+After registration the client checks Session ownership and version, then sends
+the complete deny policy with `lifetime=instance` and `coverage_mode=file_syscalls`.
+An identical effective policy needs no write. After a failed Apply the client
+queries the same authorization once. Success requires a matching request,
+`enforced`, `policy_committed` and `coverage_ready`. A blocked installation may
+already have consumed the version. A fresh attempt reads it before retrying.
+
+Removing the last source applies an empty deny policy to the saved authorization.
+This never calls terminal Revoke, detaches the baseline or releases the registration.
+The [scripted socket tests](tests/cgroup/session.rs) cover replacement, cleanup
+and reapplication against the candidate protocol.
+
 ## Executable evidence
 
 From `v2`:

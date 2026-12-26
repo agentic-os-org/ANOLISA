@@ -247,6 +247,17 @@ impl Validate for PreparedScope {
             ));
         }
         for (index, policy) in self.policy_snapshots.iter().enumerate() {
+            if !self.selector.is_cgroup()
+                && policy
+                    .deployment
+                    .as_ref()
+                    .is_some_and(crate::policy::DeploymentSelection::has_sessions)
+            {
+                return Err(ValidationError::new(
+                    "policyTemplates",
+                    "session statements require a cgroup scope",
+                ));
+            }
             if policy
                 .deployment
                 .as_ref()

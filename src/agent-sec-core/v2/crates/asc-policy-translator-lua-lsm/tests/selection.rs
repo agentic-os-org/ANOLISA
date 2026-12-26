@@ -30,6 +30,7 @@ fn direct_translation_replays_the_same_fragment_as_the_daemon() {
     };
     let id = selection.source.statement_id;
     let pinned = DeploymentSelection {
+        session_ids: std::collections::BTreeMap::new(),
         backend: SELECTOR.backend,
         statement_ids: [id.clone()].into(),
         fragments: [(id, cedar)].into(),

@@ -170,12 +170,30 @@ pub enum WriteResult {
     Conflict,
 }
 
+/// A single deployment attempt over a consistent set of source Bindings.
+/// The repository view projects the ordinary PCP writes onto the whole set.
+pub struct CgroupAttempt {
+    pub id: ResourceId,
+    pub sources: Vec<asc_policy_types::binding::PreparedBinding>,
+    pub repository: std::sync::Arc<dyn BindingStateRepository>,
+}
+
 /// Reads are consistent; writes are atomic with PAP and never replace spec.
 /// Compare revision, status version and lifecycle before applying any field.
 /// Removal compares all reconciliation fields. Exact latest-write replay may be
 /// acknowledged within the current call, even after an intervening PAP write.
 /// Errors never establish target absence; no transaction spans remote I/O.
 pub trait BindingStateRepository: Send + Sync {
+    /// Pin the instance and optional session before deciding Apply versus Delete.
+    /// # Errors
+    /// A store without group support cannot safely execute a grouped route.
+    fn cgroup_attempt(
+        self: std::sync::Arc<Self>,
+        _id: &ResourceId,
+    ) -> Result<Option<CgroupAttempt>, StoreError> {
+        Err(StoreError::Invalid)
+    }
+
     /// Checks write availability before starting remote work. Durable stores probe
     /// recovery here; successful reads alone do not prove that writes are possible.
     /// # Errors

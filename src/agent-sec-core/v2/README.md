@@ -414,7 +414,8 @@ object.
 Policy create/update accepts native JSON templates and Cedar source envelopes.
 PAP validates Cedar against its exact schema before saving source; the shared
 source decoder reads historical native Policy, Scope and Binding snapshots.
-Native serialization is unchanged. SQLite schema version 4 stores cgroup identities. Saved Cedar
+Native serialization is unchanged. SQLite schema version 6 stores session IDs
+and the deployment shared by each group of cgroup Bindings. Saved Cedar
 source can be passed to the existing `asc-policy-cedar::pst` entrypoint to
 regenerate the official PST under its saved schema. The PEP Translator supports
 Cedar `forbid` deletion, ordinary-write and file read restrictions. Unsupported semantics reject
@@ -532,6 +533,31 @@ The daemon derives a Scope and discovers instances asynchronously. Check the
 Binding for the intended revision and instance. Saving a Policy alone does
 not establish enforcement. See the [CLI examples](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#cedar-policy-source).
 
+**Session plans are limited to SecCore.** In `when`, join the host cgroup or
+Kubernetes container selector with `principal has sessionId && principal.sessionId == "A"`
+using `&&`. IDs are case-sensitive and limited to 256 UTF-8 bytes.
+Blank IDs, control characters, patterns
+and negated session conditions are rejected. Omitting the session condition
+selects the whole cgroup.
+The [example policies](fixtures/reconciliation/session/) share one Scope and
+one discovery worker. For a verified instance, P0 supplies the baseline, P1
+has separate Bindings for A and B, and P2 adds an independent Binding for A.
+These four Bindings produce three plans. Removing A's statements from P1
+rebuilds A's plan from P2 alone and leaves the other two plans intact. The application
+must withdraw the relevant statements or policies when a session ends.
+
+Session deployment requires the [single-Runtime deny protocol](https://github.com/Daydreamer-Li/anolisa/blob/fbab8da2a91924960e34184bb71f70869271f83c/src/agentsight/docs/design/session-file-guard-integration_zh.md),
+an observed Kubernetes memory-v1 cgroup and a Runtime registered by the platform.
+AW must mark execution with the same Session key. Host and directory targets
+remain unsupported for sessions. Check the Binding receipt before relying on
+ordinary file syscall coverage. The socket tests do not verify live enforcement.
+
+Removing the last Session source clears its denies with a versioned Apply.
+Recreating the policy uses the same authorization and the recorded version.
+SecCore does not initialize sessions without policies. On this candidate,
+managed paths deny access until the first successful Apply. Even an empty
+Session policy can prevent detaching the container baseline.
+
 On a standalone host, use `principal has cgroupId && principal.cgroupId == "5690"`.
 Use the live non-root cgroup's canonical decimal ID as a string. Discovery
 requires the full memory v1 hierarchy at `/sys/fs/cgroup/memory` or a unified
@@ -567,9 +593,19 @@ at startup. Reissue old bootstrap policies with an explicit principal before
 switching deployments. Keep the database private to this deployment.
 Without an explicit Pod UID predicate, a new configured Pod UID selects a new
 Scope. Multiple Policies for one container share discovery and keep independent
-Bindings. Sight b3175f5 admits one active Binding per registration. A second
-Binding reports `AGENTSIGHT_CGROUP_BINDING_CONFLICT` and can retry after
-the active one is removed.
+Bindings. SecCore builds one complete file plan per verified cgroup instance
+and optional session. Each policy contributes only its selected file rules.
+Targets with the same path, kind and exclusions combine their protection bits.
+Conflicting definitions or more than 64 distinct targets fail the group
+before Apply. A failed Session installation may leave the authorization
+blocked. The baseline keeps its previous installation until replacement
+or withdrawal. An unrelated baseline installation on the registration
+still causes `AGENTSIGHT_CGROUP_BINDING_CONFLICT`.
+
+The deployment keeps its own ID and revision across source changes and daemon
+restarts. On upgrade SecCore reuses a single known installation and checks
+unconfirmed sibling references before replacement. Reconciliation serializes
+work per group and checks its membership again when saving results.
 
 The default Kubernetes discovery path (`AGENT_SEC_POD_CGROUP_DIR` unset)
 requires the snapshot helper at runtime. For Linux x86-64 `osharness` images,
@@ -675,13 +711,13 @@ after an absence confirmation while the registration is still valid.
 
 SecCore preserves the version-1 file policy, registers the verified kernel
 identity, then uses the returned registration and current generation for a
-complete replacement. Sight b3175f5 supports one active Binding per registration. Put
-multiple targets in that policy. Protocol v5 carries `command.params.operation`
+complete replacement. Sight b3175f5 supports one active Binding per registration.
+SecCore combines compatible baseline targets in that installation. Protocol v5 carries `command.params.operation`
 without an inner version. Check `get_capabilities` on this socket for the
 target hierarchy, registration, file resolution, enforcement, descendant
 coverage and worker recovery. PID health has a separate capability set.
 
-| Requested protection | Required cgroup capabilities | Apply mode |
+| Baseline protection | Required cgroup capabilities | Apply mode |
 |---|---|---|
 | Cedar read or ordinary write, exact file or same-mount tree | Corresponding `cgroup.read` or `cgroup.write`, plus `file_syscalls` in `cgroup.coverage_modes` | Explicit `coverage_mode=file_syscalls` for the whole revision |
 | Delete, including native JSON | `cgroup.delete` plus `exact_file_delete_protection` or `directory_tree_delete_protection` as applicable | Default `full` for deletion alone. Mixed policies also require the read/write checks above. |
@@ -694,8 +730,9 @@ asynchronous I/O and previously authorized in-flight requests remain outside
 that guarantee. Audit and continuity across a full sidecar exit are separate.
 Before downgrading, withdraw these policies and confirm detachment while
 the client and enforcer still understand the stored coverage mode.
-Restore a consistent pre-upgrade database backup before starting a daemon
-that supports only schema version 3. It cannot open a version 4 database.
+Back up the policy database before first startup. The upgrade to version 6
+preserves previous cgroup Bindings as whole-cgroup rules. Restore a consistent
+pre-upgrade backup before starting an older daemon that cannot open version 6.
 
 ## Scope deletion and Binding lifecycle
 

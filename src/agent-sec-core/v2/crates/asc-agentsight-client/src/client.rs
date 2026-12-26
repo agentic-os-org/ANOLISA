@@ -401,6 +401,10 @@ enum AgentSightScopePlan {
     Cgroup {
         instance: asc_policy_types::binding::CgroupIdentity,
     },
+    Session {
+        instance: asc_policy_types::binding::CgroupIdentity,
+        session_id: String,
+    },
     ProcessTree {
         root_pid: i32,
         process: asc_policy_types::process_discovery::ProcessIdentity,
