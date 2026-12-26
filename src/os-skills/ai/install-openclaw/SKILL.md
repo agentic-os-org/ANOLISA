@@ -143,7 +143,9 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - Hardens its own output against non-UTF-8 terminal encodings (`PYTHONIOENCODING=ascii`, or `LC_ALL=C` without `PYTHONUTF8`): progress output and the resolved config path degrade to backslash escapes instead of an uncaught `UnicodeEncodeError` after the config was already written.
 - Sets `gateway.mode = local`, `gateway.bind = loopback`, and `gateway.auth.mode = none` for local single-machine setup.
 - Starts OpenClaw through `openclaw gateway install` and `openclaw gateway restart` unless `--skip-gateway` is passed.
-- Runs every `openclaw` child command it launches (plugin installs, `doctor --fix`, `gateway stop`/`install`/`restart`/`status --deep`, and the `agent` write-scope smoke test) with `OPENCLAW_CONFIG_PATH` set to the resolved `--config` path, so those commands act on the configuration the script just wrote instead of the default config or an override inherited from the environment.
+- Sets `OPENCLAW_CONFIG_PATH` for each `openclaw` child process to the absolute path selected by `--config` (default `~/.openclaw/openclaw.json`). This overrides any inherited value and leaves the caller's environment unchanged.
+  - Before writing the config, the installer uses this path for `openclaw --version` during dependency precheck, when reusing an existing CLI, and after npm installation. Configuration-only runs (`--skip-install-openclaw --skip-gateway` without `--install-dingtalk-plugin`) skip these CLI version probes.
+  - Plugin installs, `doctor --fix`, Gateway commands, and the `agent` write-scope smoke test use the same path.
 - After the Gateway port is listening, runs a bounded local message smoke test to verify the local operator device has `operator.write`. If stale read-only or unreadable/unserializable local operator device or pairing state exists (including malformed UTF-8, non-finite or precision-losing JSON numbers, duplicate keys, lone surrogates, oversized JSON integers, or deeply nested JSON), the script backs up or skips the broken cache cleanly and retries the message smoke test.
 - If the gateway port is occupied by OpenClaw, it clears that stale listener. If the port is occupied by another process, it stops and prints the process details for the user to decide. Gateway port/process inspection (`fuser`, `lsof`, `ps`) and fallback log-tail diagnostics degrade cleanly on non-ENOENT `OSError` failures such as permission or exec errors.
 - **Auto-installs the tokenless OpenClaw plugin** after OpenClaw is installed, for token usage tracking and response compression. Pass `--skip-tokenless` to opt out.
@@ -160,7 +162,7 @@ openclaw gateway health
 openclaw status
 ```
 
-When a non-default `--config` path was passed, run these checks with the same override, for example `OPENCLAW_CONFIG_PATH=<config-path> openclaw models list`; without it they read the default config instead of the one the script wrote.
+If you passed `--config` or your shell already sets `OPENCLAW_CONFIG_PATH`, copy the checks printed by the installer. To repeat the version probe manually, use the same absolute path, for example `OPENCLAW_CONFIG_PATH="$HOME/.openclaw/openclaw.json" openclaw --version` for the default config.
 
 The script already runs the message smoke test unless `--skip-gateway-write-check` is passed. Do not treat `EMBEDDED FALLBACK` as success; if it mentions `pairing required`, `scope upgrade pending approval`, or `missing scope: operator.write`, read `references/troubleshooting.md`.
 

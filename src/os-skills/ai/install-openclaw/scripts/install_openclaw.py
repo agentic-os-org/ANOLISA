@@ -29,6 +29,7 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import NamedTuple, Optional, Union
 
 
 DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
@@ -1531,9 +1532,9 @@ def _is_current_user_tilde(text):
 def openclaw_env(args, *, base=None):
     """Return the environment for an OpenClaw child command.
 
-    The resolved ``--config`` path is stamped into ``OPENCLAW_CONFIG_PATH`` so every
-    gateway/plugin/agent command this installer launches reads the configuration it
-    just wrote, instead of the default config or an unrelated inherited override.
+    Version probes run before the config is written. They need the same
+    absolute path as later plugin, gateway and agent commands, even when
+    the caller already exported OPENCLAW_CONFIG_PATH.
     """
     env = dict(os.environ if base is None else base)
     # A gateway service can start outside the installer's working directory.
@@ -1583,14 +1584,26 @@ def _command_env(cmd, resolved_cmd, env=None):
     return updated
 
 
+class _PreparedCommand(NamedTuple):
+    """An executable and the child environment used to locate its dependencies."""
+
+    argv: list
+    env: Optional[dict]
+
+
+def _prepare_command(cmd: list, *, env: Optional[dict] = None) -> _PreparedCommand:
+    """Resolve the launcher and extend its PATH from the same environment."""
+    resolved = resolve_command(cmd, env=env)
+    return _PreparedCommand(resolved, _command_env(cmd, resolved, env=env))
+
+
 def _redact_url_userinfo(value: str) -> str:
     # A URL can also appear inside an option such as --registry=https://...
     return re.sub(r"//[^/?#\s]*@", "//***@", value)
 
 
 def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, capture_output=False):
-    resolved_cmd = resolve_command(cmd, env=env)
-    run_env = _command_env(cmd, resolved_cmd, env=env)
+    resolved_cmd, run_env = _prepare_command(cmd, env=env)
     display_cmd = [_redact_url_userinfo(arg) for arg in resolved_cmd]
     print("  $ " + " ".join(display_cmd), flush=True)
     if dry_run:
@@ -1642,13 +1655,15 @@ def command_exists(name):
     return bool(find_command(name))
 
 
-def command_output(cmd, *, require_success=False):
-    resolved_cmd = resolve_command(cmd)
-    run_env = _command_env(cmd, resolved_cmd)
+def command_output(
+    cmd: Union[list, _PreparedCommand], *, require_success: bool = False
+) -> str:
+    """Capture a probe using the caller's environment unless already prepared."""
+    probe = cmd if isinstance(cmd, _PreparedCommand) else _prepare_command(cmd)
     try:
         result = subprocess.run(
-            resolved_cmd,
-            env=run_env,
+            probe.argv,
+            env=probe.env,
             check=False,
             capture_output=True,
             text=True,
@@ -1663,6 +1678,12 @@ def command_output(cmd, *, require_success=False):
     if require_success:
         return ""
     return (result.stdout or result.stderr or "").strip()
+
+
+def openclaw_version(args: argparse.Namespace, *, require_success: bool) -> str:
+    """Probe the selected config with the launcher available at this stage."""
+    probe = _prepare_command(["openclaw", "--version"], env=openclaw_env(args))
+    return command_output(probe, require_success=require_success)
 
 
 def node_major():
@@ -1771,9 +1792,7 @@ def dependency_precheck(args):
         else "missing"
     )
     openclaw_status = (
-        command_output(["openclaw", "--version"], require_success=require_cli)
-        if has_openclaw
-        else "missing"
+        openclaw_version(args, require_success=require_cli) if has_openclaw else "missing"
     )
     package_manager = system_package_manager()
 
@@ -1947,7 +1966,7 @@ def npm_install_openclaw(args):
 def ensure_openclaw(args):
     print("\n--- Checking OpenClaw ---\n")
     if command_exists("openclaw") and not args.force_install_openclaw:
-        version = command_output(["openclaw", "--version"], require_success=True)
+        version = openclaw_version(args, require_success=True)
         if not version and not args.dry_run:
             raise SystemExit(OPENCLAW_REUSE_ERROR)
         print(f"  openclaw={version or 'unknown'}")
@@ -1967,7 +1986,7 @@ def ensure_openclaw(args):
 
     if not command_exists("openclaw"):
         raise SystemExit("openclaw is still missing after npm install.")
-    version = command_output(["openclaw", "--version"], require_success=True)
+    version = openclaw_version(args, require_success=True)
     if not version:
         raise SystemExit(
             "Cannot verify OpenClaw after npm install. Check 'openclaw --version' "
