@@ -141,12 +141,51 @@ read_os_release_field() {
     printf '%s\n' "$value"
 }
 
-# Only os-release identity fields decide the host OS; comments or metadata
-# fields such as VERSION or HOME_URL must not misclassify non-Alinux hosts,
-# and later assignments to the same identity key override earlier ones.
+# A marker can carry a numeric release (Alinux4, alnx4.0). Only fields
+# containing multiple words or components supply a boundary expression.
+is_alinux_marker() {
+    local value="$1" boundary="${2:-}"
+    local marker='([Aa][Ll][Ii][Nn][Uu][Xx]|[Aa][Ll][Nn][Xx])'
+    local version='([0-9]+([.][0-9]+)*)?'
+    local pattern="^${marker}${version}$"
+    if [ -n "$boundary" ]; then
+        pattern="(^|$boundary)${marker}${version}($boundary|$)"
+    fi
+    [[ $value =~ $pattern ]]
+}
+
+# Strip optional padding and outer quotes from an identity field value.
+normalize_alinux_identity_value() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    case "$value" in
+        \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
+    esac
+    printf '%s' "$value"
+}
+
+# Strong identity fields use their own delimiters. Display names match a
+# whole word bounded by any non-alphanumeric character.
+is_alinux_identity_value() {
+    local key="$1" value="$2"
+    case "$key" in
+        ID|VARIANT_ID) is_alinux_marker "$value" ;;
+        ID_LIKE) is_alinux_marker "$value" '[[:space:]]' ;;
+        CPE_NAME) is_alinux_marker "$value" ':' ;;
+        NAME|PRETTY_NAME|VARIANT) is_alinux_marker "$value" '[^[:alnum:]_]' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Keep the last assignment to each identity field, including empty values.
+# Indexed arrays work on Bash 3.2 and keep input out of array subscripts.
+# Explicit strong identity fields take precedence over display names, so a
+# conflicting display name cannot skip the setup confirmation.
 is_alinux_os_release() {
-    local file="${1:-}" line trimmed key value
-    local id="" id_like="" name="" pretty_name="" variant="" variant_id="" cpe_name=""
+    local LC_ALL=C file="${1:-}" line trimmed key i value strong=0
+    local -a fields=(ID ID_LIKE NAME PRETTY_NAME VARIANT VARIANT_ID CPE_NAME)
+    local -a values=()
     [ -n "$file" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$'\r'}"
@@ -156,21 +195,33 @@ is_alinux_os_release() {
         esac
         key="${trimmed%%=*}"
         [ "$key" != "$trimmed" ] || continue
-        value="${trimmed#*=}"
-        case "$key" in
-            ID) id="$value" ;;
-            ID_LIKE) id_like="$value" ;;
-            NAME) name="$value" ;;
-            PRETTY_NAME) pretty_name="$value" ;;
-            VARIANT) variant="$value" ;;
-            VARIANT_ID) variant_id="$value" ;;
-            CPE_NAME) cpe_name="$value" ;;
-        esac
+        for i in "${!fields[@]}"; do
+            # Single brackets keep key comparison exact even with nocasematch.
+            if [ "$key" = "${fields[i]}" ]; then
+                values[i]="${trimmed#*=}"
+                break
+            fi
+        done
     done < "$file"
-    for value in "$id" "$id_like" "$name" "$pretty_name" "$variant" "$variant_id" "$cpe_name"; do
-        case "$value" in
-            *[Aa][Ll][Ii][Nn][Uu][Xx]*|*[Aa][Ll][Nn][Xx]*) return 0 ;;
+    for i in "${!fields[@]}"; do
+        case "${fields[i]}" in
+            ID|ID_LIKE|VARIANT_ID|CPE_NAME) ;;
+            *) continue ;;
         esac
+        value="$(normalize_alinux_identity_value "${values[i]:-}")"
+        [ -n "$value" ] || continue
+        strong=1
+        is_alinux_identity_value "${fields[i]}" "$value" && return 0
+    done
+    (( strong )) && return 1
+    for i in "${!fields[@]}"; do
+        case "${fields[i]}" in
+            NAME|PRETTY_NAME|VARIANT) ;;
+            *) continue ;;
+        esac
+        value="$(normalize_alinux_identity_value "${values[i]:-}")"
+        [ -n "$value" ] || continue
+        is_alinux_identity_value "${fields[i]}" "$value" && return 0
     done
     return 1
 }
