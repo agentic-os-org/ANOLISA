@@ -18,13 +18,13 @@ class ToolContract:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "content_origin", ContentOrigin(self.content_origin))
-        if self.command_field == "":
-            raise ValueError("command_field must not be empty")
-        if (
-            self.command_field is not None
-            and self.content_origin is not ContentOrigin.COMMAND_OUTPUT
-        ):
-            raise ValueError("command_field requires command_output content origin")
+        if self.command_field is not None:
+            if not isinstance(self.command_field, str):
+                raise TypeError("command_field must be a string")
+            if not self.command_field.strip():
+                raise ValueError("command_field must not be empty")
+            if self.content_origin is not ContentOrigin.COMMAND_OUTPUT:
+                raise ValueError("command_field requires command_output content origin")
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,8 @@ class RetrieveToolDeclaration:
 
 def retrieve_tool_declaration(name: str) -> RetrieveToolDeclaration:
     """Builds the static AgentScope retrieval tool declaration."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("retrieve tool name must be a non-empty string")
     return RetrieveToolDeclaration(
         name=name,
         description=(
@@ -119,14 +121,16 @@ def build_tool_contracts(
     overrides: Mapping[str, ToolContract] | None,
 ) -> dict[str, ToolContract]:
     """Returns built-in contracts merged with explicit application contracts."""
+    if overrides is not None and not isinstance(overrides, Mapping):
+        raise TypeError("tool_contracts must be a mapping")
     contracts = {
         **{name: ToolContract(ContentOrigin.COMMAND_OUTPUT, "command") for name in _COMMAND_TOOLS},
         **{name: ToolContract(ContentOrigin.FILE_CONTENT) for name in _FILE_TOOLS},
         **{name: ToolContract(ContentOrigin.API_RESPONSE) for name in _API_TOOLS},
     }
     for name, contract in (overrides or {}).items():
-        if not name:
-            raise ValueError("tool contract name must not be empty")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("tool contract name must be a non-empty string")
         if not isinstance(contract, ToolContract):
             raise TypeError("tool contract values must be ToolContract instances")
         contracts[name] = contract
