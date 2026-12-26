@@ -171,7 +171,14 @@ def _is_link_or_junction(path: Path) -> bool:
 def _inspect_dir_path(path: Path) -> Tuple[bool, Optional[OSError]]:
     """Return (is_unsafe, stat_error) for a managed directory path, failing closed on OSError."""
     try:
-        return _is_link_or_junction(path) or (path.exists() and not path.is_dir()), None
+        if _is_link_or_junction(path):
+            return True, None
+        if not path.exists():
+            # Since Python 3.14, exists() hides permission and I/O errors too.
+            path.lstat()
+        return not path.is_dir(), None
+    except FileNotFoundError:
+        return False, None
     except OSError as exc:
         return True, exc
 

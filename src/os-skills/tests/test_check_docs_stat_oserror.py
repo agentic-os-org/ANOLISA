@@ -67,6 +67,19 @@ class TestCheckDocsStatOSError(unittest.TestCase):
         with mock.patch.object(Path, "is_symlink", deny):
             self.assertTrue(check_docs._has_symlink_cache_path(self.cache_dir, self.user_cache_dir))
 
+    def test_failed_cache_lookup_skips_creation(self) -> None:
+        # Predicates can all return False for the same lookup error on 3.14.
+        with (
+            mock.patch.object(Path, "lstat", _deny_matching(Path.lstat, lambda p: p == self.cache_dir)),
+            mock.patch.object(Path, "mkdir") as mkdir,
+        ):
+            rc, output, crawl = self._run_main()
+        self.assertEqual(rc, 0, output)
+        self.assertIn("[警告] 无法访问缓存目录:", output)
+        self.assertEqual(output.strip().splitlines()[-1], str(self.static_dir))
+        mkdir.assert_not_called()
+        crawl.assert_not_called()
+
     def test_main_falls_back_to_static_when_cache_stat_raises_permission_error(self) -> None:
         for attr, pred in (("is_symlink", lambda p: str(p).startswith(str(self.user_cache_dir))), ("is_dir", lambda p: p == self.cache_dir)):
             with self.subTest(stat_call=attr):

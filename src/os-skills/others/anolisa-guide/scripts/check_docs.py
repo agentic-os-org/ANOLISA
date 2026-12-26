@@ -327,6 +327,11 @@ def _inspect_cache_symlink_path(cache_dir: Path, base_dir: Path) -> Tuple[bool, 
         try:
             if _is_link_or_junction(path):
                 return True, None
+            # Python 3.14 predicates also return False on lookup errors.
+            path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            # Missing components are allowed. Check non-directories separately.
+            continue
         except OSError as exc:
             return True, exc
     return False, None
@@ -646,6 +651,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             static_is_dir = STATIC_DIR.is_dir()
             if not static_is_dir:
                 static_exists = STATIC_DIR.exists()
+                if not static_exists:
+                    STATIC_DIR.lstat()
+    except FileNotFoundError:
+        pass
     except OSError as e:
         static_stat_err = e
     if static_stat_err is not None:
