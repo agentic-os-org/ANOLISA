@@ -728,11 +728,14 @@ fn cgroup_memory_limit_kb_from(root: &Path, self_cgroup: &[u8]) -> u64 {
             return kb;
         }
     }
-    // cgroup v1: the line of the memory controller, walked under the
-    // controller's own mount (`/sys/fs/cgroup/memory`).
+    let memory_root = if is_v1_mount(root) {
+        root.to_path_buf()
+    } else {
+        root.join("memory")
+    };
     if let Some(rel) = cgroup_v1_relative_path(self_cgroup) {
         if let Some(kb) = chain_min_value(
-            &root.join("memory"),
+            &memory_root,
             &rel,
             "memory.limit_in_bytes",
             cgroup_v1_limit_kb_from_content,
@@ -747,12 +750,19 @@ fn cgroup_memory_limit_kb_from(root: &Path, self_cgroup: &[u8]) -> u64 {
         return kb;
     }
     chain_min_value(
-        &root.join("memory"),
+        &memory_root,
         Path::new("/"),
         "memory.limit_in_bytes",
         cgroup_v1_limit_kb_from_content,
     )
     .unwrap_or(0)
+}
+
+/// A single v1 hierarchy can be mounted directly at /sys/fs/cgroup
+/// (cgroups(7), "Mounting v1 controllers"). Its root has the v1-only
+/// tasks file. Names like cpu or memory below it would be child cgroups.
+fn is_v1_mount(root: &Path) -> bool {
+    root.join("tasks").is_file()
 }
 
 /// `/proc/self/cgroup` lines as raw byte slices: split on '\n' with one
@@ -957,12 +967,15 @@ fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
             .any(|c| c == b"cpu")
             .then(|| path_from_bytes(rel))
     });
-    // The common v1 layouts mount cpu alone or together with cpuacct.
-    let v1_roots = [
-        root.join("cpu"),
-        root.join("cpu,cpuacct"),
-        root.join("cpuacct,cpu"),
-    ];
+    let v1_roots = if is_v1_mount(root) {
+        vec![root.to_path_buf()]
+    } else {
+        vec![
+            root.join("cpu"),
+            root.join("cpu,cpuacct"),
+            root.join("cpuacct,cpu"),
+        ]
+    };
     if let Some(rel) = cpu_rel {
         for cpu_root in &v1_roots {
             if let Some(cores) = cpu_chain_limit(cpu_root, &rel, false) {
@@ -1017,13 +1030,18 @@ fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
             return cpus;
         }
     }
+    let cpuset_root = if is_v1_mount(root) {
+        root.to_path_buf()
+    } else {
+        root.join("cpuset")
+    };
     if let Some(rel) = cgroup_v1_controller_relative_path(self_cgroup, "cpuset") {
-        let own_dir = root.join("cpuset").join(cgroup_membership_dir(&rel));
+        let own_dir = cpuset_root.join(cgroup_membership_dir(&rel));
         if let Some(cpus) = own_cpuset_mask(&own_dir, "cpuset.effective_cpus") {
             return cpus;
         }
         if let Some(cpus) = chain_min_value(
-            &root.join("cpuset"),
+            &cpuset_root,
             &rel,
             "cpuset.effective_cpus",
             cpuset_mask_cpus,
@@ -1043,7 +1061,7 @@ fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
         return cpus;
     }
     chain_min_value(
-        &root.join("cpuset"),
+        &cpuset_root,
         Path::new("/"),
         "cpuset.effective_cpus",
         cpuset_mask_cpus,
@@ -3149,6 +3167,54 @@ mod tests {
             fs::write(dir.join("memory.max"), content).expect("write memory.max");
         }
         root
+    }
+
+    #[test]
+    fn single_v1_mount_uses_the_job_instead_of_controller_named_siblings() {
+        let root = cgroup_tree(&[]);
+        let job = root.join("group/job");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(root.join("tasks"), "").unwrap();
+        fs::write(job.join("memory.limit_in_bytes"), "4294967296\n").unwrap();
+        fs::write(job.join("cpuset.effective_cpus"), "4-5\n").unwrap();
+        fs::write(job.join("cpu.cfs_quota_us"), "350000\n").unwrap();
+        fs::write(job.join("cpu.cfs_period_us"), "100000\n").unwrap();
+
+        // With one hierarchy these names belong to unrelated cgroups.
+        for name in ["memory", "cpu", "cpuset"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        fs::write(root.join("memory/memory.limit_in_bytes"), "1073741824\n").unwrap();
+        fs::write(root.join("cpu/cpu.cfs_quota_us"), "100000\n").unwrap();
+        fs::write(root.join("cpu/cpu.cfs_period_us"), "100000\n").unwrap();
+        fs::write(root.join("cpuset/cpuset.effective_cpus"), "0\n").unwrap();
+
+        let membership = b"1:cpuset,cpu,cpuacct,memory:/group/job\n";
+        assert_eq!(
+            cgroup_memory_limit_kb_from(&root, membership),
+            4 * 1024 * 1024
+        );
+        assert_eq!(cgroup_cpu_quota_cores_from(&root, membership), 4);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_v1_mount_applies_parent_quotas_and_root_fallback() {
+        let root = cgroup_tree(&[]);
+        let group = root.join("group");
+        fs::create_dir_all(group.join("job")).unwrap();
+        fs::write(root.join("tasks"), "").unwrap();
+        fs::write(group.join("cpu.cfs_quota_us"), "150000\n").unwrap();
+        fs::write(group.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        fs::write(root.join("cpuset.effective_cpus"), "0-7\n").unwrap();
+        fs::write(root.join("memory.limit_in_bytes"), "8589934592\n").unwrap();
+
+        let membership = b"1:cpuset,cpu,cpuacct,memory:/group/job\n";
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, b""), 8);
+        assert_eq!(cgroup_memory_limit_kb_from(&root, b""), 8 * 1024 * 1024);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
