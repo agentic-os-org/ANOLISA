@@ -122,8 +122,19 @@ checkout_ref() {
     [[ "$ref" != -* ]] && git -C "$repo" checkout "$ref" --
 }
 
+# Git walks up to the parent checkout when a dependency directory is
+# present but has no repository. Check ownership before fetching too.
+require_repo_root() {
+    local repo="$1" top
+    if ! top="$(git -C "$repo" rev-parse --show-toplevel)" || [[ ! "$repo" -ef "$top" ]]; then
+        echo "ERROR: $repo is not a Git worktree root; installation stopped." >&2
+        exit 1
+    fi
+}
+
 # --- Harbor ---
 if [ -d "$ROOT_DIR/harbor" ]; then
+    require_repo_root "$ROOT_DIR/harbor"
     echo "==> harbor/ exists, checking out $HARBOR_REF ..."
     git -C "$ROOT_DIR/harbor" fetch --tags origin 2>/dev/null || true
 else
@@ -137,6 +148,7 @@ fi
 
 # --- Dataset ---
 if [ -d "$ROOT_DIR/dataset" ]; then
+    require_repo_root "$ROOT_DIR/dataset"
     echo "==> dataset/ exists, checking out $DATASET_REF ..."
     git -C "$ROOT_DIR/dataset" fetch --tags origin 2>/dev/null || true
 else
