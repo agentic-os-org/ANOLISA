@@ -388,6 +388,30 @@ def _mark_task_items(body: Any) -> None:
         control.replace_with("[x] " if "checked" in control.attrs else "[ ] ")
 
 
+def _extract_document_title(soup: Any) -> str:
+    """Return a single-line non-empty page title from <h1>, <title>, or default."""
+    for heading in soup.find_all('h1'):
+        # <h1> is the authored heading: keep spaced hyphens and the spaces
+        # around inline elements such as <code>.
+        title = re.sub(r'\s+', ' ', heading.get_text()).strip()
+        if title:
+            return title
+
+    title_tag = soup.find('title')
+    if title_tag is not None:
+        title = re.sub(r'\s+', ' ', title_tag.get_text())
+        # 清理标题中的网页后缀
+        if ' - ' in title:
+            title = title.split(' - ')[0]
+        if 'Alibaba Cloud Linux' in title:
+            title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '')
+        title = title.strip()
+        if title:
+            return title
+
+    return "未知标题"
+
+
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     _load_crawl_dependencies()
@@ -401,19 +425,7 @@ def extract_markdown(html, url, final_url=None):
     soup = BeautifulSoup(html, 'html.parser')
 
     # 提取标题
-    title_tag = soup.find('h1')
-    if title_tag:
-        # <h1> is the authored heading: keep spaced hyphens and the spaces
-        # around inline elements such as <code>.
-        title = re.sub(r'\s+', ' ', title_tag.get_text()).strip()
-    else:
-        title_tag = soup.find('title')
-        title = title_tag.get_text(strip=True) if title_tag else "未知标题"
-        # 清理标题中的网页后缀
-        if ' - ' in title:
-            title = title.split(' - ')[0]
-        if 'Alibaba Cloud Linux' in title:
-            title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
+    title = _extract_document_title(soup)
 
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})

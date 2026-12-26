@@ -83,6 +83,61 @@ class CrawlDocsDocumentTitleTests(unittest.TestCase):
             first_line = target.read_text(encoding="utf-8").splitlines()[0]
         self.assertEqual(first_line, "# Release notes")
 
+    def test_empty_h1_falls_back_to_next_h1_or_head_title(self) -> None:
+        html_with_second_h1 = (
+            "<html><head><title>Head Title - Alibaba Cloud Linux</title></head>"
+            '<body><h1><img src="/logo.png" alt="logo"></h1>'
+            "<h1>Actual Heading</h1>"
+            '<div class="markdown-body"><p>Body.</p></div></body></html>'
+        )
+        self.assertEqual(self._extract(html_with_second_h1)["title"], "Actual Heading")
+
+        html_with_only_empty_h1 = (
+            "<html><head><title>Guide Title - Alibaba Cloud Linux</title></head>"
+            "<body><h1>   \n\t </h1>"
+            '<div class="markdown-body"><p>Body.</p></div></body></html>'
+        )
+        data = self._extract(html_with_only_empty_h1)
+        self.assertEqual(data["title"], "Guide Title")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "faq.md"
+            self.crawl_docs.save_markdown_file(data, target)
+            self.assertEqual(
+                target.read_text(encoding="utf-8").splitlines()[0], "# Guide Title"
+            )
+
+    def test_blank_or_suffix_only_head_title_falls_back_to_default(self) -> None:
+        for raw_title in ("", "   \n ", " - Alibaba Cloud Linux(Alinux)-阿里云帮助中心"):
+            with self.subTest(raw_title=raw_title):
+                html_doc = (
+                    f"<html><head><title>{raw_title}</title></head>"
+                    '<body><div class="markdown-body"><p>Body.</p></div></body></html>'
+                )
+                data = self._extract(html_doc)
+                self.assertEqual(data["title"], "未知标题")
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "faq.md"
+                    self.crawl_docs.save_markdown_file(data, target)
+                    self.assertEqual(
+                        target.read_text(encoding="utf-8").splitlines()[0],
+                        "# 未知标题",
+                    )
+
+    def test_multiline_head_title_collapses_whitespace_to_single_line(self) -> None:
+        html_doc = (
+            "<html><head><title>\n  Release\n  Notes\n  - Alibaba Cloud Linux\n</title></head>"
+            '<body><div class="markdown-body"><p>Body.</p></div></body></html>'
+        )
+        data = self._extract(html_doc)
+        self.assertEqual(data["title"], "Release Notes")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "faq.md"
+            self.crawl_docs.save_markdown_file(data, target)
+            lines = target.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "# Release Notes")
+        self.assertEqual(lines[1], "")
+        self.assertTrue(lines[2].startswith("> **爬取时间**: "))
+
 
 class CrawlDocsDocumentTitleMarkdownTests(unittest.TestCase):
     """Title checks that need the real markdownify converter."""
