@@ -629,6 +629,49 @@ PreTool RTK behavior; this feature does not add a command-rewriting exemption or
 invoke RTK from PostTool. Local corpus and adapter replay results are not evidence
 of live-Agent, whole-task or billing savings.
 
+### MSBuild console output
+
+Tokenless compacts exact diagnostic repeats in MSBuild console output through
+PostTool `build_log_reduction` with `lossless` recoverability. It recognizes
+identical minimal-logger blocks and completed English or Simplified Chinese
+build summaries, including a final host exit-status line. Each reference lists
+one-based positions within the earlier matching diagnostics and records the
+indentation of the repeated lines. A matching diagnostic uses an English
+`warning` or `error` marker, an uppercase letter prefix followed by a numeric
+code, and a bracketed path ending in `proj` or `.sln`. The suffix check
+ignores ASCII case, but the entire path and message must match exactly
+for a reference. The message text can be localized.
+Messages such as `MSBUILD : warning MSB3277: …` and
+`Fixture.proj : warning : …` count toward the totals but stay verbatim
+and unnumbered. Each such summary entry needs a separate earlier copy
+with the same text and line ending, apart from leading spaces.
+Copy each referenced diagnostic with its own line ending and
+apply the recorded indentation. Diagnostic totals, elapsed time, exit status
+and any summary with an unmatched diagnostic remain verbatim.
+For a long build, the totals and elapsed time can identify a possible
+summary even if the sample omits the build status. Tokenless checks the
+status, counts and repeated diagnostics in the full log before adding
+references.
+Count a diagnostic once even if a logger adds a prefix such as `worker:`.
+If an input line already starts with `[MSBuild repeats diagnostic lines`,
+Tokenless adds no further MSBuild references to that input.
+
+For a minimal logger, trailing blank lines are kept as written. If the host
+removed the final newline, Tokenless checks the last diagnostic against the
+original and leaves that line verbatim. An incomplete copy of a diagnostic
+does not qualify for MSBuild references.
+
+For `[MSBuild repeats diagnostic lines 1,3 with 2 leading spaces.]`, count earlier
+warning and error records carrying a diagnostic code and a project suffix. Copy
+the first and third records in order, replace their leading spaces with two
+spaces, and keep each original line ending. This restores the stream after SGR
+cleanup and requires no Stash. When MSBuild compaction yields no edit, any
+other recognized log format can still use its regular compression path.
+
+The minimal logger can also follow one command line beginning with
+`$ `, `+ ` or `++ ` and invoking `msbuild`, `MSBuild.exe` or `dotnet msbuild`.
+Tokenless keeps that line and checks the two diagnostic blocks separately.
+
 ### Gradle build output
 
 Recognized successful Gradle output compacts repeated task headers through the

@@ -7,6 +7,7 @@ mod classify;
 mod ctest;
 mod gradle;
 mod maven;
+mod msbuild;
 mod pnpm;
 mod scope;
 mod template;
@@ -420,6 +421,7 @@ enum Stage1Selection {
     Ctest,
     BuildSteps,
     Vitest,
+    Msbuild(Option<BuildLogFormat>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -551,6 +553,19 @@ fn plan_stage1(
                     run_starts: plan.run_starts,
                 },
             }
+        }
+        DetectedRoute::Stage1(Stage1Selection::Msbuild(fallback)) => {
+            let mut layouts = msbuild::plan(lines);
+            // A reference needs the original diagnostic to stay in the log.
+            // Only allow the ordinary scored fallback when no edits apply.
+            let residual = match fallback {
+                Some(format) if layouts.is_empty() && !has_scoped_compacted_header(lines) => {
+                    ResidualPolicy::Scored(format)
+                }
+                _ => ResidualPolicy::KeepResidual,
+            };
+            layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
+            Stage1Plan { layouts, residual }
         }
         DetectedRoute::Scored(format) => Stage1Plan {
             layouts: Vec::new(),
@@ -726,13 +741,16 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     } else if vitest {
         Some(DetectedRoute::Stage1(Stage1Selection::Vitest))
     } else {
-        detect_scored_format(&sample)
-            .or_else(|| {
-                (mode == BuildLogMode::Success)
-                    .then(|| detect_generic(&sample))
-                    .flatten()
-            })
-            .map(DetectedRoute::Scored)
+        let scored = detect_scored_format(&sample).or_else(|| {
+            (mode == BuildLogMode::Success)
+                .then(|| detect_generic(&sample))
+                .flatten()
+        });
+        if msbuild::detect(&sample) {
+            Some(DetectedRoute::Stage1(Stage1Selection::Msbuild(scored)))
+        } else {
+            scored.map(DetectedRoute::Scored)
+        }
     };
     DetectedLog { route, sample }
 }
