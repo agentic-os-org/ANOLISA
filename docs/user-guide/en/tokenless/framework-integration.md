@@ -696,10 +696,13 @@ published roles and content can be recovered after cache eviction or a restart. 
 message boundary excludes rows later appended to the same archive turn. If the boundary
 or published representation cannot be recovered, the turn is missing after cache loss.
 This includes partial or rewritten turns, mismatched tool role spellings, and older
-mappings saved without a message boundary. Numbers outside the window use the existing
-direct archive lookup and return the stored role and content. A label retained from an older
-window is resolved against the latest successful window: if that number now identifies a
-different turn, `expand_turn` returns that turn's content without indicating the remap,
+mappings saved without a message boundary. Numbers outside the window look up the archive turn
+directly. For a `branchSummary` or `compactionSummary` whose raw host message contains a
+text `summary`, the tool returns the host role and that summary, even if the archive row's
+content is still empty. For other messages it returns the role and content stored in the row.
+
+A label retained from an older window is resolved against the latest successful window:
+if that number now identifies a different turn, `expand_turn` returns its content without indicating the remap,
 rather than reporting the stale label as missing. For example, label `1` can change from
 archive turn 3 to turn 6 after a later assembly. Calls in one session have no window or
 run identifier to distinguish those labels; concurrent runs share this same limitation.
