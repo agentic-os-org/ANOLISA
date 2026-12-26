@@ -476,18 +476,320 @@ def _read_err_tail(err_log: str, n: int = 200) -> str:
     return " ".join(text.split())[-n:]
 
 
+_SIGKILL: int | None = getattr(signal, "SIGKILL", None)
+_POPEN_CLASS = subprocess.Popen
+
+
+def _has_valid_pid(proc: subprocess.Popen) -> bool:
+    """Return True when *proc* exposes a positive integer PID."""
+    pid = getattr(proc, "pid", None)
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def _has_unreaped_ownership(proc: subprocess.Popen) -> bool:
+    """Return True while *proc* has not been reaped.
+
+    Never invokes ``proc.poll()`` on a ``subprocess.Popen`` instance because
+    ``poll()`` calls ``waitpid(WNOHANG)`` and would prematurely reap an exited
+    zombie child before process-group signaling finishes.
+    """
+    if hasattr(proc, "returncode"):
+        if proc.returncode is not None:
+            return False
+        if isinstance(proc, _POPEN_CLASS):
+            return True
+        poll = getattr(proc, "poll", None)
+        return True if not callable(poll) else poll() is None
+    poll = getattr(proc, "poll", None)
+    return callable(poll) and poll() is None
+
+
+def _get_waitid_primitives() -> tuple[Any, int, int] | None:
+    """Return ``(waitid, P_PID, WEXITED | WNOWAIT | WNOHANG)`` when supported."""
+    waitid = getattr(os, "waitid", None)
+    p_pid = getattr(os, "P_PID", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if (
+        not callable(waitid)
+        or not isinstance(p_pid, int)
+        or not isinstance(wexited, int)
+        or not isinstance(wnowait, int)
+        or not isinstance(wnohang, int)
+    ):
+        return None
+    return waitid, p_pid, wexited | wnowait | wnohang
+
+
+def _waitid_observed_exit(result: Any) -> bool:
+    """Return True when a ``waitid(..., WNOHANG)`` result indicates child exit."""
+    if result is None:
+        return False
+    si_pid = getattr(result, "si_pid", None)
+    if isinstance(si_pid, int) and not isinstance(si_pid, bool):
+        return si_pid != 0
+    return True
+
+
+def _can_wait_without_reaping(proc: subprocess.Popen) -> bool:
+    """Return True when *proc* can be awaited with ``os.waitid(..., WNOWAIT)``.
+
+    Restricted to pipe-free, unreaped ``subprocess.Popen`` instances with a
+    valid PID so we never deadlock on unread pipes or invoke the kernel
+    ``waitid`` syscall on duck-typed mock stubs.
+    """
+    if _get_waitid_primitives() is None:
+        return False
+    if not isinstance(proc, _POPEN_CLASS):
+        return False
+    if not _has_valid_pid(proc) or proc.returncode is not None:
+        return False
+    return (
+        getattr(proc, "stdin", None) is None
+        and getattr(proc, "stdout", None) is None
+        and getattr(proc, "stderr", None) is None
+    )
+
+
+def _is_unreaped_zombie(proc: subprocess.Popen) -> bool:
+    """Confirm via non-reaping ``waitid`` that *proc* is still our unreaped zombie."""
+    if not isinstance(proc, _POPEN_CLASS) or not _has_valid_pid(proc):
+        return False
+    if proc.returncode is not None:
+        return False
+    primitives = _get_waitid_primitives()
+    if primitives is None:
+        return False
+    waitid, p_pid, flags = primitives
+    try:
+        return _waitid_observed_exit(waitid(p_pid, proc.pid, flags))
+    except (ChildProcessError, OSError):
+        return False
+
+
+def _wait_without_reaping(proc: subprocess.Popen, timeout: float) -> bool:
+    """Wait up to *timeout* seconds for *proc* to exit without reaping it.
+
+    Leaves an exited child in the zombie state (owned by this process) via
+    ``os.waitid(P_PID, proc.pid, WEXITED | WNOWAIT | WNOHANG)`` so the kernel
+    keeps ``proc.pid`` and its process-group identity pinned until explicit
+    reaping after all signaling finishes.
+
+    Returns ``True`` when *proc* has exited (still unreaped) and ``False`` on
+    timeout.  Raises ``ChildProcessError`` if ownership has already ended.
+    """
+    primitives = _get_waitid_primitives()
+    if primitives is None:
+        raise OSError(errno.ENOSYS, "os.waitid with WNOWAIT is unavailable")
+    waitid, p_pid, flags = primitives
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    delay = 0.0005
+    while True:
+        try:
+            result = waitid(p_pid, proc.pid, flags)
+        except InterruptedError:
+            continue
+        if _waitid_observed_exit(result):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        delay = min(delay * 2, remaining, 0.05)
+        time.sleep(delay)
+
+
+def _signal_owned_process_group(
+    proc: subprocess.Popen,
+    sig: int | None,
+    *,
+    session_leader: bool = False,
+) -> bool:
+    """Best-effort signal of an owned (unreaped) CLI process group.
+
+    Strictly refuses to send any signal once *proc* has been reaped.  On
+    POSIX systems where ``os.getpgid()`` fails with ``ProcessLookupError`` for
+    an unreaped zombie (e.g. BSD/macOS), a ``start_new_session=True`` child
+    confirmed as our unreaped zombie via ``waitid(..., WNOWAIT)`` is signaled
+    at ``proc.pid`` while the kernel still holds that PID/PGID pinned.
+    """
+    if not _has_unreaped_ownership(proc):
+        return False
+
+    killpg = getattr(os, "killpg", None)
+    getpgid = getattr(os, "getpgid", None)
+    if callable(killpg) and callable(getpgid) and sig is not None:
+        if not _has_valid_pid(proc):
+            return False
+        try:
+            pgid: int | None = getpgid(proc.pid)
+        except ProcessLookupError:
+            if session_leader and _is_unreaped_zombie(proc):
+                pgid = proc.pid
+            else:
+                return False
+        except OSError:
+            pgid = None
+        if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
+            try:
+                killpg(pgid, sig)
+                return True
+            except ProcessLookupError:
+                return False
+            except OSError:
+                pass
+
+    action = getattr(
+        proc, "terminate" if sig == signal.SIGTERM else "kill", None
+    )
+    if callable(action):
+        try:
+            action()
+            return True
+        except (ProcessLookupError, OSError):
+            return False
+    return False
+
+
+def _reap_proc(proc: subprocess.Popen) -> None:
+    """Reap *proc* via ``wait()`` to release its PID and avoid zombies."""
+    wait = getattr(proc, "wait", None)
+    if not callable(wait):
+        return
+    try:
+        wait()
+    except (ChildProcessError, OSError):
+        pass
+
+
 def _terminate_process_group(proc: subprocess.Popen) -> None:
-    """Best-effort SIGKILL of the CLI process group to reap orphan grandchildren.
+    """Best-effort SIGKILL of an owned (unreaped) CLI process group.
 
     The CLI is launched with ``start_new_session=True`` so it becomes a process
-    group leader; killing the whole group ensures any background workers it
-    spawned do not survive as orphans.  ProcessLookupError/OSError are ignored
-    because the group may already be gone.
+    group leader; killing the whole group while *proc* is still unreaped
+    ensures any background workers it spawned do not survive as orphans
+    without ever signaling a reaped or recycled PID/PGID.
     """
+    _signal_owned_process_group(proc, _SIGKILL, session_leader=True)
+
+
+def _wait_agent_cli_with_ownership(
+    proc: subprocess.Popen,
+    proc_timeout: int,
+    timeout_label: str,
+) -> tuple[bool, bool]:
+    """Wait without reaping, finish all signaling while owned, then reap.
+
+    Returns ``(timed_out, fell_back)`` where ``fell_back`` is ``True`` only
+    when the initial ``waitid`` syscall was rejected as unsupported before
+    any signaling or reaping occurred.
+    """
+    timed_out = False
+    owned = _has_unreaped_ownership(proc)
+    fell_back = False
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (ProcessLookupError, OSError):
-        pass
+        if owned:
+            try:
+                exited = _wait_without_reaping(proc, proc_timeout)
+            except ChildProcessError:
+                owned = False
+                exited = True
+            except OSError as exc:
+                if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+                    fell_back = True
+                    return False, True
+                raise
+            if not exited and owned:
+                timed_out = True
+                log(f"  [WARNING] {timeout_label} timed out after {proc_timeout}s")
+                _signal_owned_process_group(
+                    proc, signal.SIGTERM, session_leader=True
+                )
+                try:
+                    _wait_without_reaping(proc, 2)
+                except ChildProcessError:
+                    owned = False
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+                        raise
+    finally:
+        if owned and not fell_back:
+            try:
+                # Signal while the leader is still unreaped and its PID/PGID
+                # are kernel-pinned, killing any surviving leader or
+                # background grandchildren before reaping.
+                _terminate_process_group(proc)
+            finally:
+                # End ownership and reap afterward; never signal again.
+                owned = False
+                _reap_proc(proc)
+    return timed_out, False
+
+
+def _wait_agent_cli_fallback(
+    proc: subprocess.Popen,
+    proc_timeout: int,
+    timeout_label: str,
+) -> bool:
+    """Fallback wait when non-reaping ``waitid(WNOWAIT)`` is unavailable.
+
+    Used on platforms without ``os.waitid(..., WNOWAIT)`` (such as Windows),
+    when pipes are attached, or with non-``Popen`` test doubles.  Strictly
+    avoids sending any signal once ``communicate()`` or ``wait()`` reaps
+    *proc* and ends ownership.
+    """
+    timed_out = False
+    owned = _has_unreaped_ownership(proc)
+    try:
+        proc.communicate(timeout=proc_timeout)
+        # communicate() reaped proc; ownership has ended.
+        owned = False
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        log(f"  [WARNING] {timeout_label} timed out after {proc_timeout}s")
+        if owned:
+            _signal_owned_process_group(
+                proc, signal.SIGTERM, session_leader=True
+            )
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            try:
+                wait(timeout=2)
+                # wait(timeout=2) reaped proc; ownership has ended.
+                owned = False
+            except subprocess.TimeoutExpired:
+                # Still owned; finally will SIGKILL and reap.
+                pass
+    finally:
+        if owned:
+            try:
+                _terminate_process_group(proc)
+            finally:
+                owned = False
+                _reap_proc(proc)
+    return timed_out
+
+
+def _wait_agent_cli(
+    proc: subprocess.Popen,
+    proc_timeout: int,
+    timeout_label: str,
+) -> bool:
+    """Wait for a CLI subprocess while retaining ownership until signaling ends.
+
+    On POSIX systems supporting ``os.waitid(..., WNOWAIT)``, awaits *proc*
+    without reaping it so the kernel keeps ``proc.pid`` and its process-group
+    identity pinned until the final ``SIGKILL`` completes, then reaps *proc*
+    afterward.  Never sends any signal after ownership ends.
+    """
+    if _can_wait_without_reaping(proc):
+        timed_out, fell_back = _wait_agent_cli_with_ownership(
+            proc, proc_timeout, timeout_label
+        )
+        if not fell_back:
+            return timed_out
+    return _wait_agent_cli_fallback(proc, proc_timeout, timeout_label)
 
 
 # The tested npm release predates --message-file. Supply only a path to
@@ -631,29 +933,12 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
 
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
-    timed_out = False
     with _agent_cli(
         session_id, message, timeout, agent_id, result_path, err_log
     ) as proc:
         if proc is None:
             return ""
-        try:
-            proc.communicate(timeout=proc_timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            log(f"  [WARNING] Agent process timed out after {proc_timeout}s")
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                _terminate_process_group(proc)
-                proc.wait()
-        finally:
-            # Reap any background grandchildren the CLI may have left behind.
-            _terminate_process_group(proc)
+        timed_out = _wait_agent_cli(proc, proc_timeout, "Agent process")
 
     rc = proc.returncode
     if timed_out:
@@ -933,29 +1218,12 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     # return a different ID, so take the snapshot before each continuation.
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     before = SessionSnapshot(Path(sessions_dir))
-    timed_out = False
     with _agent_cli(
         target_id, message, timeout, agent_id, result_path, err_log
     ) as proc:
         if proc is None:
             return ""
-        try:
-            proc.communicate(timeout=proc_timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            log(f"  [WARNING] Agent continue process timed out after {proc_timeout}s")
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                _terminate_process_group(proc)
-                proc.wait()
-        finally:
-            # Reap any background grandchildren the CLI may have left behind.
-            _terminate_process_group(proc)
+        timed_out = _wait_agent_cli(proc, proc_timeout, "Agent continue process")
 
     rc = proc.returncode
     if timed_out:
