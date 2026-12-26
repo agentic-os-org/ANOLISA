@@ -626,6 +626,11 @@ For each converted trial, `batch_results.json` retains the input and output toke
 counts recorded in the trace, including measured zeros. A failed regrade does
 not erase those measurements. Older traces may omit them.
 
+If the grader cannot start after conversion, the trial remains eligible
+for `--retry-failed`. When the original trace is still identifiable, the
+runner keeps the trace link in `session_map.json` and the token counts in
+`batch_results.json` without crediting a previous grade.
+
 For repeated trials, the batch summary records `mean_pass_at_1` as the mean
 single-attempt pass probability across tasks. The existing `pass_at_N` field
 counts tasks with at least one passing trial among N attempts. For example, if

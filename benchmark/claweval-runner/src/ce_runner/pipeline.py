@@ -272,8 +272,26 @@ def phase_grade(
         f"grader_{Path(resolved_trace).stem}.err.log",
     )
     trace_before, trace_id = _grading_source(resolved_trace)
-    with open(err_log, "wb") as ef:
-        rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=ef).returncode
+    try:
+        with open(err_log, "wb") as ef:
+            rc = subprocess.run(
+                cmd, check=False, stdout=subprocess.DEVNULL, stderr=ef
+            ).returncode
+    except OSError as exc:
+        # No grade is attributable to this launch. Only the original
+        # converted trace can supply usage and a link for the failed trial.
+        if trace_before is None or not trace_id:
+            raise
+        scores, _ = _read_grading_scores(
+            resolved_trace,
+            expected_trace_id=trace_id,
+            expected_attempt_id=attempt_id,
+            ignore_grade_from=trace_before,
+        )
+        if _grading_source(resolved_trace) != (trace_before, trace_id):
+            raise
+        scores["error"] = str(exc).strip() or type(exc).__name__
+        return scores
 
     # Cleanup judgement (tightened):
     #   rc != 0                                  -> keep, [ERROR]

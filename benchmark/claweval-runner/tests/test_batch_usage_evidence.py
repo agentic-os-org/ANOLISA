@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ce_runner import batch_runner, pipeline
+from ce_runner import batch_resume, batch_runner, pipeline, sandbox
 from ce_runner.session_trace_converter import convert_session_to_trace
 
 
@@ -233,3 +233,69 @@ def test_legacy_trace_without_usage_keeps_measurements_absent(tmp_path, monkeypa
     scores = pipeline.phase_grade(str(trace), "task.yaml", grader_config())
     assert scores["passed"] is True
     assert "input_tokens" not in scores and "output_tokens" not in scores
+
+
+@pytest.mark.parametrize("change", ["unchanged", "replaced", "rewritten"])
+def test_grader_launch_failure_keeps_only_original_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    trace = convert_trial(tmp_path, [(83, 0)])
+    session = tmp_path / "session.jsonl"
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: T001\n", encoding="utf-8")
+
+    # A previous grade must never count as the result of a failed launch.
+    with trace.open("a", encoding="utf-8") as stream:
+        stream.write('{"type":"grading_result","task_score":1,"passed":true}\n')
+
+    def convert(source: str, task: str, target: str, **kwargs: object) -> bool:
+        trace.rename(target)
+        return True
+
+    def fail_launch(cmd: list[str], **kwargs: object) -> None:
+        path = Path(cmd[cmd.index("--trace") + 1])
+        if change == "replaced":
+            # Even a competing regrade with the same trace ID is a new file.
+            copy = path.with_suffix(".tmp")
+            copy.write_bytes(path.read_bytes())
+            copy.replace(path)
+        elif change == "rewritten":
+            path.write_text(
+                '{"type":"trace_start","trace_id":"other"}\n'
+                '{"type":"trace_end","input_tokens":999}\n',
+                encoding="utf-8",
+            )
+        raise BlockingIOError("grader unavailable")
+
+    monkeypatch.setattr(pipeline, "phase_convert", convert)
+    monkeypatch.setattr(pipeline.subprocess, "run", fail_launch)
+    trial = sandbox.convert_and_grade_sandbox(
+        "T001", str(session), str(task), str(tmp_path), grader_config()
+    )
+    assert trial["error"] == "grader unavailable"
+    assert trial["passed"] is False and trial["task_score"] == 0
+    if change != "unchanged":
+        assert trial["trace_file"] is None
+        assert "input_tokens" not in trial and "output_tokens" not in trial
+        return
+
+    assert (trial["input_tokens"], trial["output_tokens"]) == (83, 0)
+    trial.update(trial=1, wall_time_s=1)
+    batch_resume.write_batch_checkpoint(
+        tmp_path,
+        [{"task_id": "T001", "trial": trial}],
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    (task_row,) = json.loads((tmp_path / "batch_results.json").read_bytes())
+    (recorded,) = task_row["trials"]
+    assert (recorded["input_tokens"], recorded["output_tokens"]) == (83, 0)
+    (entry,) = json.loads((tmp_path / "session_map.json").read_bytes())["entries"]
+    saved = tmp_path / entry["trace_file"]
+    assert saved.is_file() and saved == Path(recorded["trace_file"])
+    retained, pending = batch_resume.load_resume_state(
+        tmp_path, ["T001"], 1, retry_failed=True
+    )
+    assert not retained and pending == {"T001": [1]}
