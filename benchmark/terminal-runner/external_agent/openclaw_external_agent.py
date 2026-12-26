@@ -110,7 +110,8 @@ _LOG_PREFIX = "OpenClaw"
 _STDLIB_POPEN = subprocess.Popen
 
 _NEGATED_TASK_COMPLETE_RE = re.compile(
-    r"\b(?:not|never|don't|do\s+not|cannot|can't|avoid|without|before|until|instead\s+of|no\s+longer)\b"
+    r"\b(?:not|never|cannot|avoid|without|before|until|instead\s+of|no\s+longer|"
+    r"(?:do|does|did|ca|wo|should|would|could|must|is|are|has|have)n['\u2019]t)\b"
     r"[^.\n!?;]*\bTASK_COMPLETE\b",
     re.IGNORECASE,
 )
