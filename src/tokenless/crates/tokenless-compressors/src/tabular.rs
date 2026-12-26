@@ -43,20 +43,26 @@ pub struct TabularOutcome {
 }
 
 /// Stateless compressor for rectangular, header-first CSV and TSV text.
+/// A single leading PowerShell `#TYPE` line is preserved verbatim and
+/// the table beneath it is compacted as usual.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TabularCompressor;
 
 impl TabularCompressor {
     /// Detects an unambiguous delimiter in at most 64 KiB and ten records.
     /// Requires a header and two data records; a cut-off trailing record is ignored.
+    /// A single leading PowerShell `#TYPE` line is skipped for detection.
     #[must_use]
     pub fn detect(input: &str) -> bool {
-        detect_delimiter(input).is_some()
+        let body = split_type_header(input).map_or(input, |(_, rest)| rest);
+        detect_delimiter(body).is_some()
     }
 
     /// Compacts formatting only when characters and estimated tokens both decrease.
     /// Preserves all cells and their order. Malformed, ambiguous and unsupported
     /// tables stay unchanged; no external storage or retrieval is required.
+    /// A leading PowerShell `#TYPE` line is emitted verbatim before the
+    /// compacted table and counts toward the savings comparison.
     #[must_use]
     pub fn compress(&self, input: &str) -> TabularOutcome {
         let mut outcome = TabularOutcome {
@@ -66,13 +72,21 @@ impl TabularCompressor {
             stash_writes: Vec::new(),
             metrics: TabularMetrics::default(),
         };
-        let Some(table) = Table::parse(input) else {
+        let (header, body) = match split_type_header(input) {
+            Some((header, rest)) => (Some(header), rest),
+            None => (None, input),
+        };
+        let Some(table) = Table::parse(body) else {
             return outcome;
         };
         let count = table.records.len() - 1;
         outcome.metrics.original_rows = count;
         outcome.metrics.retained_rows = count;
-        let full = table.render();
+        let rendered = table.render();
+        let full = match header {
+            Some(header) => format!("{header}{rendered}"),
+            None => rendered,
+        };
         if saves_both(&full, input) {
             outcome.output = full;
             outcome.operations.push(TabularOperation::Compaction);
@@ -122,6 +136,34 @@ impl Table {
         }
         output
     }
+}
+
+/// Splits a single leading PowerShell `#TYPE` record from an otherwise
+/// valid CSV/TSV payload, returning the preserved header (including its
+/// record terminator and any leading BOM) and the remaining table text.
+///
+/// PowerShell's `ConvertTo-Csv` emits `#TYPE <type name>` as the first
+/// record; the type name is what `ConvertFrom-Csv` uses to restore the
+/// object type, so it must survive compaction verbatim. Anything that is
+/// not exactly one such line at the very start returns `None`, and the
+/// input keeps its existing fail-open handling.
+fn split_type_header(input: &str) -> Option<(&str, &str)> {
+    // A UTF-8 BOM is cell data elsewhere in this module; keep it with the
+    // preserved header so the emitted payload stays byte-identical there.
+    let body = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let newline = body.find('\n')?;
+    let (header, remainder) = body.split_at(newline + 1);
+    let first = header.trim_end_matches(['\r', '\n']);
+    let after = first.strip_prefix("#TYPE")?;
+    let name = after.trim_start_matches([' ', '\t']);
+    if name.len() == after.len() || name.is_empty() {
+        return None;
+    }
+    if name.bytes().any(|b| matches!(b, b',' | b'\t' | b'"')) {
+        return None;
+    }
+    let offset = input.len() - body.len();
+    Some((&input[..offset + header.len()], remainder))
 }
 
 fn detect_delimiter(input: &str) -> Option<u8> {
