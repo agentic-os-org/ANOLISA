@@ -3,6 +3,7 @@
 //! Preserve diagnostics and unknown content while compacting recognized layout and retrievable progress.
 
 mod build_steps;
+mod buildkit;
 mod classify;
 mod ctest;
 mod gradle;
@@ -20,7 +21,7 @@ use std::ops::Range;
 use tokenless_ccr::{RecoveryMethod, StashStore, StashWrite, compute_key, recovery_instruction};
 use tokenless_protocol::estimate_tokens;
 
-use crate::terminal_cleanup::clean_terminal;
+use crate::terminal_cleanup;
 use classify::{
     BuildLogFormat, Evidence, LineRole, RoutineFamily, classify, format_evidence,
     is_failure_mode_anchor,
@@ -263,6 +264,15 @@ impl BuildLogCompressor {
     }
 }
 
+// Detect BuildKit on normalized samples, but expand its templates back to the
+// original bytes, including color in interleaved diagnostics.
+fn clean_terminal(input: &str) -> String {
+    if input.contains('\x1b') && buildkit::detect(&sample_lines(input)) {
+        return input.to_owned();
+    }
+    terminal_cleanup::clean_terminal(input)
+}
+
 struct OmissionPlan {
     start: usize,
     end: usize,
@@ -414,6 +424,7 @@ fn render_marker(
 
 #[derive(Debug, Clone, Copy)]
 enum Stage1Selection {
+    Buildkit,
     Pnpm,
     Maven,
     Gradle,
@@ -457,6 +468,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
     scope::is_any_compacted(
         lines,
         &[
+            buildkit::HEADER,
             gradle::HEADER,
             ctest::HEADER,
             build_steps::CMAKE_HEADER,
@@ -476,6 +488,10 @@ fn plan_stage1(
     mode: BuildLogMode,
 ) -> Stage1Plan {
     match route {
+        DetectedRoute::Stage1(Stage1Selection::Buildkit) => Stage1Plan {
+            layouts: buildkit::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
             let plan = pnpm::plan(lines);
             let mut layouts = plan.layouts;
@@ -701,6 +717,12 @@ fn detect_log(input: &str) -> DetectedLog {
 
 fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     let mut sample = sample_lines(input);
+    if buildkit::detect(&sample) {
+        return DetectedLog {
+            route: Some(DetectedRoute::Stage1(Stage1Selection::Buildkit)),
+            sample,
+        };
+    }
     let maven = maven::detect(&sample);
     let gradle = gradle::detect(&sample);
     let ctest = ctest::detect(&sample);
@@ -829,7 +851,7 @@ fn sample_lines(input: &str) -> Vec<String> {
         head_bytes += line.len();
         head_end = line.as_ptr() as usize - input.as_ptr() as usize + line.len();
         seen.insert((line.as_ptr() as usize, line.len()));
-        sampled.push(clean_terminal(line));
+        sampled.push(terminal_cleanup::clean_terminal(line));
     }
 
     let mut tail = Vec::new();
@@ -846,7 +868,7 @@ fn sample_lines(input: &str) -> Vec<String> {
         tail_bytes += line.len();
         if !seen.contains(&(line.as_ptr() as usize, line.len())) {
             tail_start = Some(line.as_ptr() as usize - input.as_ptr() as usize);
-            tail.push(clean_terminal(line));
+            tail.push(terminal_cleanup::clean_terminal(line));
         }
     }
     tail.reverse();
