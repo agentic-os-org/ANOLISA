@@ -229,9 +229,13 @@ python3.11 -m venv .venv
 ```
 
 The OS Skills suite covers skill scripts and installation/package layout.
-Its PDF regression uses the pinned PyMuPDF dependency. The SkillFS command
-above only checks the Python log-usage scripts; it does not replace the Linux
-Rust or FUSE checks. Both suites run in their component's prebuilt CI workflow.
+The test requirements file lists no mandatory Python packages. The
+crawler's CommonMark test skips unless `markdownify`, `requests`,
+`beautifulsoup4`, and `markdown-it-py` are installed.
+
+The SkillFS command above only checks the Python log-usage scripts. It
+does not replace the Linux Rust or FUSE checks. Both suites run in their
+component's prebuilt CI workflow.
 
 For maintainers changing component ownership, `.github/components.json`
 keeps source roots in `path_prefixes` and component-specific files outside
