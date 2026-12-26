@@ -45,6 +45,8 @@ def load_run(directory: Path) -> dict[str, Any]:
     report = load_json(directory / "report.json")
     worker = load_json(directory / "worker-result.json")
     metrics_path = directory / "metrics.csv"
+    if not metrics_path.is_file():
+        metrics_path = directory / "metrics.csv.gz"
     metrics: dict[str, Any] = {}
     if metrics_path.is_file():
         rows, times, columns = read_metrics(metrics_path)
