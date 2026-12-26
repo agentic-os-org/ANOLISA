@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -2631,26 +2632,28 @@ impl SystemInfo {
 }
 
 fn has_tcp_listen_sockets() -> bool {
-    [" /proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .map(|p| p.trim())
-        .any(|path| {
-            fs::read_to_string(path)
-                .map(|content| has_listen_socket(&content))
-                .unwrap_or(false)
-        })
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|path| {
+        fs::File::open(path)
+            .map(|file| has_listen_socket(BufReader::new(file)))
+            .unwrap_or(false)
+    })
 }
 
-/// Pure /proc/net/tcp (or tcp6) table parse: true when any row is in LISTEN
-/// (state "0A", 4th whitespace field). The header line is skipped; any other
-/// state (01 established, 06 time-wait, ...) is not a listener. This gates
-/// the somaxconn and syn-backlog rules, so a misparse either recommends a
-/// needless change or skips a needed one.
-fn has_listen_socket(content: &str) -> bool {
-    content
-        .lines()
-        .skip(1)
-        .any(|line| line.split_whitespace().nth(3) == Some("0A"))
+/// Skip the header and stop at the first LISTEN row in either TCP table.
+/// Reuse the same allocation for long tables with no listeners.
+fn has_listen_socket(mut table: impl BufRead) -> bool {
+    let mut line = String::new();
+    if table.read_line(&mut line).is_err() {
+        return false;
+    }
+    loop {
+        line.clear();
+        match table.read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) if line.split_whitespace().nth(3) == Some("0A") => return true,
+            Ok(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3501,24 +3504,35 @@ mod tests {
     }
 
     #[test]
+    fn listen_scan_leaves_the_rest_of_the_table_unread() {
+        let mut table = &b"header\na b c 01\na b c 0A\nrest\n"[..];
+        assert!(has_listen_socket(&mut table));
+        assert_eq!(table, b"rest\n");
+    }
+
+    fn table_has_listener(text: &str) -> bool {
+        has_listen_socket(text.as_bytes())
+    }
+
+    #[test]
     fn has_listen_socket_detects_only_listen_state() {
         let header = "  sl  local_address rem_address        st tx_queue\n";
         // LISTEN (0A) row -> true.
-        assert!(has_listen_socket(&format!(
+        assert!(table_has_listener(&format!(
             "{header}   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000\n"
         )));
         // ESTABLISHED (01) and TIME_WAIT (06) rows are not listeners.
-        assert!(!has_listen_socket(&format!(
+        assert!(!table_has_listener(&format!(
             "{header}   0: 0100007F:1F90 0100007F:E1D8 01 00000000:00000000\n"
         )));
-        assert!(!has_listen_socket(&format!(
+        assert!(!table_has_listener(&format!(
             "{header}   0: 0100007F:1F90 0100007F:E1D8 06 00000000:00000000\n"
         )));
         // Header only -> false.
-        assert!(!has_listen_socket(header));
+        assert!(!table_has_listener(header));
         // Short/malformed row -> false (no panic, no match).
-        assert!(!has_listen_socket(&format!("{header}garbage\n")));
-        assert!(!has_listen_socket(&format!(
+        assert!(!table_has_listener(&format!("{header}garbage\n")));
+        assert!(!table_has_listener(&format!(
             "{header}   0: only two fields\n"
         )));
     }
@@ -3527,10 +3541,10 @@ mod tests {
     fn has_listen_socket_skips_header_line() {
         // The header's 4th field is "st", never "0A", but a malformed header
         // whose 4th field IS 0A-looking must not count as a listener.
-        assert!(!has_listen_socket("a b c 0A\n"));
+        assert!(!table_has_listener("a b c 0A\n"));
         // A LISTEN row in tcp6-shaped content still counts.
         let tcp6 = "  sl  local_address                         remote_address                        st tx_queue\n";
-        assert!(has_listen_socket(
+        assert!(table_has_listener(
             &format!("{tcp6}   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000\n")
         ));
     }

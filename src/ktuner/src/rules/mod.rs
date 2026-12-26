@@ -102,12 +102,37 @@ impl EvalResult {
     }
 }
 
+/// Listener state belongs to one evaluation, not to the lifetime of the
+/// public system snapshot. All listener-dependent rules see the same value.
+struct RuleInputs<'a> {
+    system: &'a SystemInfo,
+    listening: bool,
+}
+
+impl<'a> RuleInputs<'a> {
+    fn new(system: &'a SystemInfo) -> Self {
+        Self {
+            system,
+            listening: system.has_listen_sockets(),
+        }
+    }
+}
+
+impl std::ops::Deref for RuleInputs<'_> {
+    type Target = SystemInfo;
+
+    fn deref(&self) -> &Self::Target {
+        self.system
+    }
+}
+
 pub fn evaluate(info: &SystemInfo) -> Result<EvalResult> {
     let workload = crate::profile::classify(info);
     evaluate_with_workload(info, &workload)
 }
 
 pub fn evaluate_with_workload(info: &SystemInfo, workload: &WorkloadType) -> Result<EvalResult> {
+    let info = &RuleInputs::new(info);
     let mut recs = Vec::new();
     let mut checked: usize = 0;
 
@@ -741,11 +766,11 @@ fn dirty_background_takes_effect(
 }
 
 fn eval_somaxconn(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     workload: &WorkloadType,
     recs: &mut Vec<Recommendation>,
 ) -> usize {
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
 
@@ -775,12 +800,12 @@ fn eval_somaxconn(
     1
 }
 
-fn eval_tcp_fastopen(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_fastopen(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_fastopen_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_fastopen",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -1201,7 +1226,7 @@ fn eval_netdev_max_backlog_at(
     1
 }
 
-fn eval_tcp_max_syn_backlog(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_max_syn_backlog(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_max_syn_backlog_at(
         info,
         recs,
@@ -1232,7 +1257,7 @@ fn eval_tcp_max_syn_backlog(info: &SystemInfo, recs: &mut Vec<Recommendation>) -
 /// has to exclude that sibling, and then the backlog advice is right — the
 /// default plan the report is built from is not that host.
 fn eval_tcp_max_syn_backlog_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
     syncookies_path: &str,
@@ -1241,7 +1266,7 @@ fn eval_tcp_max_syn_backlog_at(
         return 1;
     }
     let syncookies = read_sysctl_i64(syncookies_path);
-    if syncookies == 0 && info.param_exists(syncookies_path) && info.has_listen_sockets() {
+    if syncookies == 0 && info.param_exists(syncookies_path) && info.listening {
         return 1;
     }
     // The rule fires below a floor, and read_sysctl_u64 maps an unreadable or
@@ -1250,7 +1275,7 @@ fn eval_tcp_max_syn_backlog_at(
     let Some(current) = read_switch(path) else {
         return 1;
     };
-    if let Some(rec) = syn_backlog_recommendation(current, syncookies, info.has_listen_sockets()) {
+    if let Some(rec) = syn_backlog_recommendation(current, syncookies, info.listening) {
         recs.push(rec);
     }
     1
@@ -1513,7 +1538,7 @@ fn eval_tcp_wmem_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &st
     1
 }
 
-fn eval_tcp_slow_start_after_idle(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_slow_start_after_idle(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_slow_start_after_idle_at(
         info,
         recs,
@@ -1538,7 +1563,7 @@ fn eval_tcp_slow_start_after_idle(info: &SystemInfo, recs: &mut Vec<Recommendati
 /// hardlockup_panic, min_slab_ratio, qdisc and bpf-harden gates were fixed to
 /// refuse.
 fn eval_tcp_slow_start_after_idle_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
     congestion_control_path: &str,
@@ -1557,7 +1582,7 @@ fn eval_tcp_slow_start_after_idle_at(
     if let Some(rec) = slow_start_after_idle_recommendation(
         read_sysctl_i64(path),
         &congestion_control,
-        info.has_listen_sockets(),
+        info.listening,
     ) {
         recs.push(rec);
     }
@@ -1609,12 +1634,12 @@ fn slow_start_after_idle_recommendation(
     })
 }
 
-fn eval_ip_local_port_range(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_ip_local_port_range(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/ip_local_port_range";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let content = read_sysctl_string(path);
@@ -1819,7 +1844,7 @@ fn qdisc_module_in(sched_dir: &std::path::Path, module: &str) -> bool {
         .any(|suffix| sched_dir.join(format!("{module}{suffix}")).exists())
 }
 
-fn eval_tcp_tw_reuse(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_tw_reuse(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_tw_reuse";
     if !info.param_exists(path) {
         return 1;
@@ -1828,7 +1853,7 @@ fn eval_tcp_tw_reuse(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize
         recs,
         path,
         "/proc/sys/net/ipv4/tcp_timestamps",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -1874,12 +1899,12 @@ fn eval_tcp_tw_reuse_at(
     1
 }
 
-fn eval_tcp_fin_timeout(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_fin_timeout(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_fin_timeout";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -1897,12 +1922,12 @@ fn eval_tcp_fin_timeout(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> us
     1
 }
 
-fn eval_tcp_keepalive_time(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_keepalive_time(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_keepalive_time";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -2049,12 +2074,12 @@ fn eval_nf_conntrack_max_at(
     1
 }
 
-fn eval_tcp_max_tw_buckets(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_max_tw_buckets(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_max_tw_buckets_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_max_tw_buckets",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -2098,12 +2123,12 @@ fn eval_tcp_max_tw_buckets_at(
     1
 }
 
-fn eval_tcp_keepalive_intvl(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_keepalive_intvl(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_keepalive_intvl";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -2121,12 +2146,12 @@ fn eval_tcp_keepalive_intvl(info: &SystemInfo, recs: &mut Vec<Recommendation>) -
     1
 }
 
-fn eval_tcp_keepalive_probes(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_keepalive_probes(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_keepalive_probes";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -2926,12 +2951,12 @@ fn eval_numa_balancing_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, pat
     1
 }
 
-fn eval_sched_autogroup(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_sched_autogroup(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/kernel/sched_autogroup_enabled";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -3080,7 +3105,7 @@ fn sched_migration_cost_recommendation(
 
 // ─── Additional Security Rules ───────────────────────────────────────────────
 
-fn eval_tcp_syncookies(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_syncookies(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_syncookies_at(info, recs, "/proc/sys/net/ipv4/tcp_syncookies")
 }
 
@@ -3099,11 +3124,15 @@ fn eval_tcp_syncookies(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usi
 /// u8 (`proc_dou8vec_minmax`, no extra1/extra2), where negatives are
 /// rejected at write time; the signed reader keeps the truthiness contract
 /// correct on both registrations.
-fn eval_tcp_syncookies_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_tcp_syncookies_at(
+    info: &RuleInputs<'_>,
+    recs: &mut Vec<Recommendation>,
+    path: &str,
+) -> usize {
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     // Any nonzero value arms the cookie path, so -1 must not read as 0. Only a
@@ -4024,12 +4053,12 @@ fn eval_log_martians_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path:
     1
 }
 
-fn eval_tcp_max_orphans(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_max_orphans(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_max_orphans_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_max_orphans",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -4319,7 +4348,7 @@ fn eval_tcp_window_scaling_at(
     1
 }
 
-fn eval_tcp_ecn(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_ecn(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_ecn_at(info, recs, "/proc/sys/net/ipv4/tcp_ecn")
 }
 
@@ -4331,14 +4360,14 @@ fn eval_tcp_ecn(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
 /// evidence that ECN is off, so a masked or garbled proc entry (a container's,
 /// typically) neither reports a `current_value` the host does not have nor
 /// asks for a write it may not need.
-fn eval_tcp_ecn_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_tcp_ecn_at(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>, path: &str) -> usize {
     if !info.param_exists(path) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
         return 1;
     };
-    if current == 0 && info.has_listen_sockets() {
+    if current == 0 && info.listening {
         recs.push(Recommendation {
             param: "net.ipv4.tcp_ecn".to_string(),
             current_value: "0".to_string(),
@@ -4661,12 +4690,12 @@ fn eval_tcp_syn_retries_at(
     1
 }
 
-fn eval_tcp_synack_retries(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_synack_retries(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_synack_retries";
     if !info.param_exists(path) {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -7461,7 +7490,7 @@ fn laptop_mode_recommendation(
     })
 }
 
-fn eval_tcp_adv_win_scale(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_adv_win_scale(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_adv_win_scale_at(info, recs, "/proc/sys/net/ipv4/tcp_adv_win_scale")
 }
 
@@ -7474,14 +7503,14 @@ fn eval_tcp_adv_win_scale(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> 
 /// entry (a container's, typically) neither reports a `current_value` the
 /// host does not have nor asks for a write it may not need.
 fn eval_tcp_adv_win_scale_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
 ) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let Some(current) = read_switch_i64(path) else {
@@ -7650,12 +7679,12 @@ fn eval_oom_dump_tasks_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, pat
     1
 }
 
-fn eval_tcp_moderate_rcvbuf(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_moderate_rcvbuf(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_moderate_rcvbuf_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_moderate_rcvbuf",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -7767,12 +7796,12 @@ fn cpumask_is_empty(mask: &str) -> bool {
     mask.trim().chars().filter(|c| *c != ',').all(|c| c == '0')
 }
 
-fn eval_tcp_l3mdev_accept(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_l3mdev_accept(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_l3mdev_accept";
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -8075,12 +8104,12 @@ fn eval_sched_rt_runtime_at(
     1
 }
 
-fn eval_tcp_thin_linear_timeouts(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_thin_linear_timeouts(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_thin_linear_timeouts_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_thin_linear_timeouts",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -8527,7 +8556,7 @@ fn eval_tcp_tw_recycle(_info: &SystemInfo, recs: &mut Vec<Recommendation>) -> us
     1
 }
 
-fn eval_tcp_orphan_retries(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_orphan_retries(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_orphan_retries_at(info, recs, "/proc/sys/net/ipv4/tcp_orphan_retries")
 }
 
@@ -8540,14 +8569,14 @@ fn eval_tcp_orphan_retries(info: &SystemInfo, recs: &mut Vec<Recommendation>) ->
 /// neither reports a `current_value` the host does not have nor asks for a
 /// write it may not need.
 fn eval_tcp_orphan_retries_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
 ) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -9090,7 +9119,7 @@ fn eval_protected_fifos_at(
     1
 }
 
-fn eval_tcp_fack(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_fack(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_fack_at(info, recs, "/proc/sys/net/ipv4/tcp_fack")
 }
 
@@ -9102,11 +9131,11 @@ fn eval_tcp_fack(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
 /// evidence, so a masked or garbled proc entry (a container's, typically)
 /// neither reports a `current_value` the host does not have nor asks for a
 /// write it may not need.
-fn eval_tcp_fack_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_tcp_fack_at(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>, path: &str) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -9144,12 +9173,12 @@ fn tcp_fack_recommendation(current: u64, kernel_version: &str) -> Option<Recomme
     })
 }
 
-fn eval_tcp_reordering(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_reordering(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_reordering_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_reordering",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -9430,7 +9459,7 @@ fn interfaces_accepting_ra(conf_root: &std::path::Path) -> Vec<String> {
     names
 }
 
-fn eval_tcp_recovery(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_recovery(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_recovery_at(info, recs, "/proc/sys/net/ipv4/tcp_recovery")
 }
 
@@ -9442,11 +9471,15 @@ fn eval_tcp_recovery(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize
 /// evidence, so a masked or garbled proc entry (a container's, typically)
 /// neither reports a `current_value` the host does not have nor asks for a
 /// write it may not need.
-fn eval_tcp_recovery_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_tcp_recovery_at(
+    info: &RuleInputs<'_>,
+    recs: &mut Vec<Recommendation>,
+    path: &str,
+) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -9502,14 +9535,14 @@ fn tcp_recovery_recommendation(current: u64, kernel_version: &str) -> Option<Rec
     })
 }
 
-fn eval_tcp_comp_sack_delay(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_comp_sack_delay(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_comp_sack_delay_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_comp_sack_delay_ns",
         "/proc/sys/net/ipv4/tcp_sack",
         "/proc/sys/net/ipv4/tcp_comp_sack_nr",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -9772,12 +9805,12 @@ fn proxy_delay_is_ever_read(ipv4_conf: &std::path::Path, ipv6_conf: &std::path::
         || any_device_proxies(ipv6_conf, &["proxy_ndp"])
 }
 
-fn eval_tcp_pacing_ca_ratio(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_pacing_ca_ratio(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_pacing_ca_ratio_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_pacing_ca_ratio",
-        info.has_listen_sockets(),
+        info.listening,
         pacing_ratios_are_in_force(info),
     )
 }
@@ -9841,12 +9874,12 @@ fn eval_tcp_pacing_ca_ratio_at(
     1
 }
 
-fn eval_tcp_pacing_ss_ratio(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_pacing_ss_ratio(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_pacing_ss_ratio_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_pacing_ss_ratio",
-        info.has_listen_sockets(),
+        info.listening,
         pacing_ratios_are_in_force(info),
     )
 }
@@ -9895,12 +9928,12 @@ fn eval_tcp_pacing_ss_ratio_at(
     1
 }
 
-fn eval_tcp_comp_sack_nr(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_comp_sack_nr(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_comp_sack_nr";
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -9920,12 +9953,8 @@ fn eval_tcp_comp_sack_nr(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> u
     1
 }
 
-fn eval_tcp_thin_dupack(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
-    eval_tcp_thin_dupack_at(
-        recs,
-        "/proc/sys/net/ipv4/tcp_thin_dupack",
-        info.has_listen_sockets(),
-    )
+fn eval_tcp_thin_dupack(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
+    eval_tcp_thin_dupack_at(recs, "/proc/sys/net/ipv4/tcp_thin_dupack", info.listening)
 }
 
 /// Path-injectable form of [`eval_tcp_thin_dupack`] (the `eval_*_at` idiom)
@@ -10004,7 +10033,7 @@ fn eval_tcp_invalid_ratelimit_at(
     1
 }
 
-fn eval_tcp_init_cwnd(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_init_cwnd(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_init_cwnd_at(info, recs, "/proc/sys/net/ipv4/tcp_init_cwnd")
 }
 
@@ -10016,11 +10045,15 @@ fn eval_tcp_init_cwnd(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usiz
 /// produce is evidence, so a masked or garbled proc entry (a container's,
 /// typically) neither reports a `current_value` the host does not have nor
 /// asks for a write it may not need.
-fn eval_tcp_init_cwnd_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_tcp_init_cwnd_at(
+    info: &RuleInputs<'_>,
+    recs: &mut Vec<Recommendation>,
+    path: &str,
+) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -10042,12 +10075,12 @@ fn eval_tcp_init_cwnd_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path
     1
 }
 
-fn eval_tcp_tso_win_divisor(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_tso_win_divisor(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_tso_win_divisor";
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -10128,12 +10161,12 @@ fn eval_inotify_max_queued_events_at(
     1
 }
 
-fn eval_tcp_max_reordering(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_max_reordering(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_max_reordering_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_max_reordering",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -10175,12 +10208,12 @@ fn eval_tcp_max_reordering_at(
     1
 }
 
-fn eval_tcp_retrans_collapse(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_retrans_collapse(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_retrans_collapse_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_retrans_collapse",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -10225,7 +10258,7 @@ fn eval_tcp_retrans_collapse_at(
     1
 }
 
-fn eval_tcp_app_win(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_app_win(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_app_win_at(info, recs, "/proc/sys/net/ipv4/tcp_app_win")
 }
 
@@ -10235,11 +10268,11 @@ fn eval_tcp_app_win(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize 
 /// The rule fires above 31, and `read_sysctl_u64` maps an unreadable or
 /// unparseable file to 0, which is below every ceiling. Only a value the
 /// reader could produce is evidence of a too-large reserve.
-fn eval_tcp_app_win_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_tcp_app_win_at(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>, path: &str) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     if let Some(rec) = tcp_app_win_recommendation(read_sysctl_u64(path), &info.kernel_version) {
@@ -10324,13 +10357,8 @@ fn eval_ip_default_ttl_at(_info: &SystemInfo, recs: &mut Vec<Recommendation>, pa
     1
 }
 
-fn eval_tcp_frto(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
-    eval_tcp_frto_at(
-        info,
-        recs,
-        "/proc/sys/net/ipv4/tcp_frto",
-        info.has_listen_sockets(),
-    )
+fn eval_tcp_frto(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
+    eval_tcp_frto_at(info, recs, "/proc/sys/net/ipv4/tcp_frto", info.listening)
 }
 
 /// Path-injectable form of [`eval_tcp_frto`] (the `eval_*_at` idiom).
@@ -10606,7 +10634,7 @@ fn eval_numa_stat(info: &SystemInfo, _recs: &mut Vec<Recommendation>) -> usize {
 // precision. Two rules pulling the same knob in opposite directions is
 // incoherent; keep only the precision-oriented one.
 
-fn eval_tcp_base_mss(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_base_mss(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_base_mss_at(
         info,
         recs,
@@ -10638,7 +10666,7 @@ fn eval_tcp_base_mss(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize
 /// way the TFO blackhole rule waits for its client bit. A switch that cannot
 /// be read keeps the advice: it is not evidence that probing is off.
 fn eval_tcp_base_mss_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
     mtu_probing_path: &str,
@@ -10646,7 +10674,7 @@ fn eval_tcp_base_mss_at(
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     if read_switch_i64(mtu_probing_path) == Some(0) {
@@ -10669,12 +10697,12 @@ fn eval_tcp_base_mss_at(
     1
 }
 
-fn eval_tcp_min_tso_segs(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_min_tso_segs(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_tcp_min_tso_segs_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_min_tso_segs",
-        info.has_listen_sockets(),
+        info.listening,
         min_tso_segs_reach_the_kernel(info),
     )
 }
@@ -10829,7 +10857,10 @@ fn eval_neigh_default_gc_stale_time_at(
 /// fast open (v6.6 include/net/tcp.h:235).
 const TFO_CLIENT_ENABLE: i64 = 0x1;
 
-fn eval_tcp_fastopen_blackhole_timeout(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_fastopen_blackhole_timeout(
+    info: &RuleInputs<'_>,
+    recs: &mut Vec<Recommendation>,
+) -> usize {
     eval_tcp_fastopen_blackhole_timeout_at(
         info,
         recs,
@@ -10841,7 +10872,7 @@ fn eval_tcp_fastopen_blackhole_timeout(info: &SystemInfo, recs: &mut Vec<Recomme
 /// Path-injectable form (the `eval_*_at` idiom) so the timeout and the flag
 /// word are assertable against fixtures instead of the live /proc.
 fn eval_tcp_fastopen_blackhole_timeout_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
     fastopen_path: &str,
@@ -10855,11 +10886,9 @@ fn eval_tcp_fastopen_blackhole_timeout_at(
     let tcp_fastopen = std::fs::read_to_string(fastopen_path)
         .ok()
         .and_then(|raw| raw.trim().parse::<i64>().ok());
-    if let Some(rec) = blackhole_timeout_recommendation(
-        read_sysctl_u64(path),
-        info.has_listen_sockets(),
-        tcp_fastopen,
-    ) {
+    if let Some(rec) =
+        blackhole_timeout_recommendation(read_sysctl_u64(path), info.listening, tcp_fastopen)
+    {
         recs.push(rec);
     }
     1
@@ -10948,12 +10977,12 @@ fn eval_max_queued_signals_at(
 }
 
 #[allow(clippy::ptr_arg)]
-fn eval_tcp_available_ulp(info: &SystemInfo, _recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_available_ulp(info: &RuleInputs<'_>, _recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/ipv4/tcp_available_ulp";
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     if let Ok(content) = std::fs::read_to_string(path) {
@@ -11216,12 +11245,8 @@ fn eval_min_slab_ratio_at(
     1
 }
 
-fn eval_tcp_autocorking(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
-    eval_tcp_autocorking_at(
-        recs,
-        "/proc/sys/net/ipv4/tcp_autocorking",
-        info.has_listen_sockets(),
-    )
+fn eval_tcp_autocorking(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
+    eval_tcp_autocorking_at(recs, "/proc/sys/net/ipv4/tcp_autocorking", info.listening)
 }
 
 /// Path-injectable form of [`eval_tcp_autocorking`] (the `eval_*_at` idiom)
@@ -11261,12 +11286,15 @@ fn eval_tcp_autocorking_at(
     1
 }
 
-fn eval_tcp_workaround_signed_windows(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_tcp_workaround_signed_windows(
+    info: &RuleInputs<'_>,
+    recs: &mut Vec<Recommendation>,
+) -> usize {
     eval_tcp_workaround_signed_windows_at(
         info,
         recs,
         "/proc/sys/net/ipv4/tcp_workaround_signed_windows",
-        info.has_listen_sockets(),
+        info.listening,
     )
 }
 
@@ -11341,7 +11369,7 @@ fn eval_protected_regular_at(
     1
 }
 
-fn eval_bpf_jit_enable(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_bpf_jit_enable(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_bpf_jit_enable_at(info, recs, "/proc/sys/net/core/bpf_jit_enable")
 }
 
@@ -11353,11 +11381,15 @@ fn eval_bpf_jit_enable(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usi
 /// evidence, so a masked or garbled proc entry (a container's, typically)
 /// neither reports a `current_value` the host does not have nor asks for a
 /// write it may not need.
-fn eval_bpf_jit_enable_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str) -> usize {
+fn eval_bpf_jit_enable_at(
+    info: &RuleInputs<'_>,
+    recs: &mut Vec<Recommendation>,
+    path: &str,
+) -> usize {
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -11378,7 +11410,7 @@ fn eval_bpf_jit_enable_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, pat
     1
 }
 
-fn eval_bpf_jit_harden(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_bpf_jit_harden(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     eval_bpf_jit_harden_at(
         info,
         recs,
@@ -11428,7 +11460,7 @@ fn eval_bpf_jit_harden(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usi
 /// program, the no-op the sibling gates already refuse, and the judgement the
 /// hardlockup_panic and min_slab_ratio gates made when they were fixed.
 fn eval_bpf_jit_harden_at(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
     path: &str,
     jit_enable_path: &str,
@@ -11440,7 +11472,7 @@ fn eval_bpf_jit_harden_at(
     if current != 0 {
         return 1;
     }
-    if !jit_in_force(read_switch(jit_enable_path), info.has_listen_sockets()) {
+    if !jit_in_force(read_switch(jit_enable_path), info.listening) {
         return 1;
     }
     if level_one_blinding_has_no_loader(read_switch(unprivileged_path), &info.kernel_version) {
@@ -11516,12 +11548,12 @@ fn eval_tcp_available_congestion(_info: &SystemInfo, _recs: &mut Vec<Recommendat
     1
 }
 
-fn eval_somaxconn_large(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
+fn eval_somaxconn_large(info: &RuleInputs<'_>, recs: &mut Vec<Recommendation>) -> usize {
     let path = "/proc/sys/net/core/somaxconn";
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -11695,14 +11727,14 @@ fn eval_ip_nonlocal_bind_at(
 }
 
 fn eval_conntrack_tcp_timeout_established(
-    info: &SystemInfo,
+    info: &RuleInputs<'_>,
     recs: &mut Vec<Recommendation>,
 ) -> usize {
     let path = "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established";
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if !info.has_listen_sockets() {
+    if !info.listening {
         return 1;
     }
     conntrack_timeout_recommendation(read_sysctl_u64(path), recs);
@@ -15612,16 +15644,22 @@ mod tests {
     }
 
     #[test]
-    fn test_somaxconn_not_triggered_without_listen() {
-        let mut info = make_test_info();
-        info.sysctl.somaxconn = Some(128);
-        info.processes = vec![];
-        // has_listen_sockets() reads live /proc, so on this machine it may or may not trigger
-        // We just verify the rule exists and has the right recommended value when triggered
-        let recs = evaluate(&info).unwrap().recommendations;
-        if let Some(rec) = recs.iter().find(|r| r.param == "net.core.somaxconn") {
-            assert_eq!(rec.recommended_value, "65535");
-        }
+    fn somaxconn_uses_the_listener_snapshot() {
+        let mut system = make_test_info();
+        system.sysctl.somaxconn = Some(128);
+        let mut inputs = RuleInputs {
+            system: &system,
+            listening: false,
+        };
+        let mut recs = Vec::new();
+        eval_somaxconn(&inputs, &WorkloadType::Mixed, &mut recs);
+        assert!(recs.is_empty());
+
+        inputs.listening = true;
+        eval_somaxconn(&inputs, &WorkloadType::Mixed, &mut recs);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].param, "net.core.somaxconn");
+        assert_eq!(recs[0].recommended_value, "65535");
     }
 
     #[test]
@@ -15637,7 +15675,7 @@ mod tests {
         let mut advice = |path: &std::path::Path| {
             info.sysctl.somaxconn = read_somaxconn_from(path);
             let mut recs = Vec::new();
-            eval_somaxconn(&info, &WorkloadType::Mixed, &mut recs);
+            eval_somaxconn(&RuleInputs::new(&info), &WorkloadType::Mixed, &mut recs);
             recs
         };
 
@@ -16520,7 +16558,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_ecn_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_ecn_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -16809,7 +16847,7 @@ mod tests {
     fn test_tcp_synack_retries() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_synack_retries(&info, &mut recs);
+        eval_tcp_synack_retries(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs
             .iter()
             .find(|r| r.param == "net.ipv4.tcp_synack_retries")
@@ -16962,7 +17000,8 @@ mod tests {
             ));
             std::fs::write(&path, format!("{value}\n")).unwrap();
             let mut recs = Vec::new();
-            let checked = eval_tcp_syncookies_at(&info, &mut recs, path.to_str().unwrap());
+            let checked =
+                eval_tcp_syncookies_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             std::fs::remove_file(&path).ok();
             assert_eq!(checked, 1);
             assert_eq!(
@@ -16991,7 +17030,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_syncookies_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_syncookies_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -17037,7 +17076,7 @@ mod tests {
             std::fs::write(&syncookies, format!("{value}\n")).unwrap();
             let mut recs = Vec::new();
             eval_tcp_max_syn_backlog_at(
-                &info,
+                &RuleInputs::new(&info),
                 &mut recs,
                 backlog.to_str().unwrap(),
                 syncookies.to_str().unwrap(),
@@ -17051,7 +17090,7 @@ mod tests {
         std::fs::remove_file(&syncookies).unwrap();
         let mut recs = Vec::new();
         eval_tcp_max_syn_backlog_at(
-            &info,
+            &RuleInputs::new(&info),
             &mut recs,
             backlog.to_str().unwrap(),
             syncookies.to_str().unwrap(),
@@ -17085,7 +17124,7 @@ mod tests {
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
             eval_tcp_max_syn_backlog_at(
-                &info,
+                &RuleInputs::new(&info),
                 &mut recs,
                 path.to_str().unwrap(),
                 syncookies.to_str().unwrap(),
@@ -17197,7 +17236,7 @@ mod tests {
             std::fs::write(&value, format!("{raw}\n")).unwrap();
             let mut recs = Vec::new();
             eval_tcp_slow_start_after_idle_at(
-                &info,
+                &RuleInputs::new(&info),
                 &mut recs,
                 value.to_str().unwrap(),
                 cc.to_str().unwrap(),
@@ -17246,7 +17285,7 @@ mod tests {
         std::fs::write(&avail, "reno cubic bbr\n").unwrap();
         let mut recs = Vec::new();
         eval_tcp_slow_start_after_idle_at(
-            &info,
+            &RuleInputs::new(&info),
             &mut recs,
             value.to_str().unwrap(),
             cc.to_str().unwrap(),
@@ -17266,7 +17305,7 @@ mod tests {
         std::fs::write(&avail, "reno cubic\n").unwrap();
         let mut recs = Vec::new();
         eval_tcp_slow_start_after_idle_at(
-            &info,
+            &RuleInputs::new(&info),
             &mut recs,
             value.to_str().unwrap(),
             cc.to_str().unwrap(),
@@ -17281,7 +17320,7 @@ mod tests {
         // No bbr anywhere: the live cubic stays in force and the advice stands.
         let mut recs = Vec::new();
         eval_tcp_slow_start_after_idle_at(
-            &info,
+            &RuleInputs::new(&info),
             &mut recs,
             value.to_str().unwrap(),
             cc.to_str().unwrap(),
@@ -22503,7 +22542,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_orphan_retries_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_orphan_retries_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -22634,7 +22673,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_fack_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_fack_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -22683,7 +22722,7 @@ mod tests {
             return; // the rule requires listening sockets to fire
         }
         let mut recs = Vec::new();
-        eval_tcp_fack(&info, &mut recs);
+        eval_tcp_fack(&RuleInputs::new(&info), &mut recs);
         assert!(
             recs.iter().all(|r| r.param != "net.ipv4.tcp_fack"),
             "tcp_fack advice must not be issued for kernel {}: FACK was removed in Linux 4.15",
@@ -22705,7 +22744,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_adv_win_scale_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_adv_win_scale_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -22850,7 +22889,7 @@ mod tests {
     fn test_tcp_reordering() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_reordering(&info, &mut recs);
+        eval_tcp_reordering(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_reordering") {
             assert_eq!(rec.recommended_value, "3");
         }
@@ -23248,7 +23287,7 @@ mod tests {
     fn test_tcp_autocorking() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_autocorking(&info, &mut recs);
+        eval_tcp_autocorking(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_autocorking") {
             assert_eq!(rec.recommended_value, "1");
             assert_eq!(rec.category, Category::Performance);
@@ -23284,7 +23323,7 @@ mod tests {
     fn test_tcp_workaround_signed_windows() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_workaround_signed_windows(&info, &mut recs);
+        eval_tcp_workaround_signed_windows(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs
             .iter()
             .find(|r| r.param == "net.ipv4.tcp_workaround_signed_windows")
@@ -23690,7 +23729,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_bpf_jit_enable_at(&info, &mut recs, path.to_str().unwrap());
+            eval_bpf_jit_enable_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -23723,7 +23762,7 @@ mod tests {
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
             eval_tcp_base_mss_at(
-                &info,
+                &RuleInputs::new(&info),
                 &mut recs,
                 path.to_str().unwrap(),
                 probing_on.to_str().unwrap(),
@@ -23766,7 +23805,7 @@ mod tests {
         let advice = |base: &std::path::Path, probing: &std::path::Path| {
             let mut recs = Vec::new();
             eval_tcp_base_mss_at(
-                &info,
+                &RuleInputs::new(&info),
                 &mut recs,
                 base.to_str().unwrap(),
                 probing.to_str().unwrap(),
@@ -23806,7 +23845,7 @@ mod tests {
     fn test_tcp_base_mss() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_base_mss(&info, &mut recs);
+        eval_tcp_base_mss(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_base_mss") {
             assert_eq!(rec.recommended_value, "1024");
         }
@@ -24053,7 +24092,7 @@ mod tests {
     fn test_tcp_frto() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_frto(&info, &mut recs);
+        eval_tcp_frto(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_frto") {
             assert_eq!(rec.recommended_value, "2");
         }
@@ -24300,7 +24339,7 @@ mod tests {
         // the host it would have advised before.
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_recovery(&info, &mut recs);
+        eval_tcp_recovery(&RuleInputs::new(&info), &mut recs);
         if kernel_at_least(&info.kernel_version, 6, 17) {
             assert!(
                 recs.iter().all(|r| r.param != "net.ipv4.tcp_recovery"),
@@ -24323,7 +24362,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_recovery_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_recovery_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -24398,7 +24437,7 @@ mod tests {
     fn test_tcp_pacing_ca_ratio() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_pacing_ca_ratio(&info, &mut recs);
+        eval_tcp_pacing_ca_ratio(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs
             .iter()
             .find(|r| r.param == "net.ipv4.tcp_pacing_ca_ratio")
@@ -24538,7 +24577,7 @@ mod tests {
     fn test_tcp_pacing_ss_ratio() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_pacing_ss_ratio(&info, &mut recs);
+        eval_tcp_pacing_ss_ratio(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs
             .iter()
             .find(|r| r.param == "net.ipv4.tcp_pacing_ss_ratio")
@@ -24551,7 +24590,7 @@ mod tests {
     fn test_tcp_comp_sack_nr() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_comp_sack_nr(&info, &mut recs);
+        eval_tcp_comp_sack_nr(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_comp_sack_nr") {
             assert_eq!(rec.recommended_value, "44");
         }
@@ -24635,7 +24674,7 @@ mod tests {
     fn test_tcp_thin_dupack() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_thin_dupack(&info, &mut recs);
+        eval_tcp_thin_dupack(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_thin_dupack") {
             assert_eq!(rec.recommended_value, "1");
         }
@@ -24800,7 +24839,7 @@ mod tests {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let advice = |path: &std::path::Path| {
             let mut recs = Vec::new();
-            eval_tcp_init_cwnd_at(&info, &mut recs, path.to_str().unwrap());
+            eval_tcp_init_cwnd_at(&RuleInputs::new(&info), &mut recs, path.to_str().unwrap());
             recs
         };
 
@@ -24850,7 +24889,7 @@ mod tests {
     fn test_tcp_init_cwnd() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_init_cwnd(&info, &mut recs);
+        eval_tcp_init_cwnd(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs.iter().find(|r| r.param == "net.ipv4.tcp_init_cwnd") {
             assert_eq!(rec.recommended_value, "10");
             assert_eq!(rec.confidence, Confidence::High);
@@ -24913,7 +24952,7 @@ mod tests {
     fn test_tcp_retrans_collapse() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_retrans_collapse(&info, &mut recs);
+        eval_tcp_retrans_collapse(&RuleInputs::new(&info), &mut recs);
         if let Some(rec) = recs
             .iter()
             .find(|r| r.param == "net.ipv4.tcp_retrans_collapse")
@@ -24955,7 +24994,7 @@ mod tests {
     fn test_tcp_max_reordering() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        eval_tcp_max_reordering(&info, &mut recs);
+        eval_tcp_max_reordering(&RuleInputs::new(&info), &mut recs);
         let triggered = recs
             .iter()
             .any(|r| r.param == "net.ipv4.tcp_max_reordering");
@@ -25293,7 +25332,7 @@ mod tests {
     fn test_bpf_jit_enable() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        let checked = eval_bpf_jit_enable(&info, &mut recs);
+        let checked = eval_bpf_jit_enable(&RuleInputs::new(&info), &mut recs);
         if std::path::Path::new("/proc/sys/net/core/bpf_jit_enable").exists() {
             assert!(checked >= 1);
         }
@@ -25416,7 +25455,7 @@ mod tests {
     fn test_bpf_jit_harden() {
         let info = make_test_info();
         let mut recs = Vec::new();
-        let checked = eval_bpf_jit_harden(&info, &mut recs);
+        let checked = eval_bpf_jit_harden(&RuleInputs::new(&info), &mut recs);
         assert_eq!(checked, 1);
         let triggered = recs.iter().any(|r| r.param == "net.core.bpf_jit_harden");
         // The sysctl is 0600 root-owned and its handler needs CAP_SYS_ADMIN,
@@ -25456,7 +25495,10 @@ mod tests {
         // read" (EISDIR), which works for root and unprivileged runs alike.
         let info = make_test_info();
         let mut recs = Vec::new();
-        assert_eq!(eval_bpf_jit_harden_at(&info, &mut recs, "/", "/", "/"), 1);
+        assert_eq!(
+            eval_bpf_jit_harden_at(&RuleInputs::new(&info), &mut recs, "/", "/", "/"),
+            1
+        );
         assert!(
             recs.is_empty(),
             "a failed read must not report a hardening gap: {recs:?}"
@@ -25479,7 +25521,7 @@ mod tests {
 
         std::fs::write(path, "0\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, path, jit, unprivileged);
+        eval_bpf_jit_harden_at(&RuleInputs::new(&info), &mut recs, path, jit, unprivileged);
         assert_eq!(recs.len(), 1, "a readable 0 is still a finding");
         assert_eq!(recs[0].param, "net.core.bpf_jit_harden");
         assert_eq!(recs[0].current_value, "0");
@@ -25487,13 +25529,13 @@ mod tests {
 
         std::fs::write(path, "1\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, path, jit, unprivileged);
+        eval_bpf_jit_harden_at(&RuleInputs::new(&info), &mut recs, path, jit, unprivileged);
         assert!(recs.is_empty(), "a hardened host has no finding");
 
         // Garbage is a failed parse, not a value either.
         std::fs::write(path, "not-a-number\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, path, jit, unprivileged);
+        eval_bpf_jit_harden_at(&RuleInputs::new(&info), &mut recs, path, jit, unprivileged);
         assert!(recs.is_empty(), "unparseable content is not the value 0");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -25520,7 +25562,13 @@ mod tests {
         std::fs::write(jit, "1\n").expect("write fixture");
         std::fs::write(unprivileged, "0\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, jit, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            jit,
+            unprivileged,
+        );
         assert_eq!(recs.len(), 1, "a consumer exists: the gap is a finding");
 
         // JIT off on disk: not the state this run's plan leaves behind. The
@@ -25544,7 +25592,13 @@ mod tests {
         );
         std::fs::write(jit, "0\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, jit, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            jit,
+            unprivileged,
+        );
         if info.has_listen_sockets() {
             assert_eq!(
                 recs.len(),
@@ -25564,28 +25618,52 @@ mod tests {
         std::fs::write(jit, "1\n").expect("write fixture");
         std::fs::write(unprivileged, "1\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, jit, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            jit,
+            unprivileged,
+        );
         assert!(recs.is_empty(), "no unprivileged loader to blind");
         std::fs::write(unprivileged, "2\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, jit, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            jit,
+            unprivileged,
+        );
         assert!(recs.is_empty(), "level 2 denies unprivileged loads too");
 
         // Fail open: a switch that cannot be read, or is not there, is not
         // evidence that it is off.
         std::fs::write(unprivileged, "0\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, "/", unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            "/",
+            unprivileged,
+        );
         assert_eq!(recs.len(), 1, "an unreadable jit switch keeps the advice");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, jit, "/");
+        eval_bpf_jit_harden_at(&RuleInputs::new(&info), &mut recs, harden, jit, "/");
         assert_eq!(
             recs.len(),
             1,
             "an unreadable unprivileged switch keeps the advice"
         );
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, absent, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            absent,
+            unprivileged,
+        );
         assert_eq!(recs.len(), 1, "a missing switch is not the value 0");
 
         // A readable 0 on 5.13+ is denied by this run's own plan: the sibling
@@ -25596,7 +25674,13 @@ mod tests {
         modern.kernel_version = "6.6.0".to_string();
         std::fs::write(unprivileged, "0\n").expect("write fixture");
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&modern, &mut recs, harden, jit, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&modern),
+            &mut recs,
+            harden,
+            jit,
+            unprivileged,
+        );
         assert!(
             recs.is_empty(),
             "the plan's own unprivileged_bpf_disabled = 2 removes the loader"
@@ -25604,7 +25688,13 @@ mod tests {
         // Below 5.13 the value 2 does not exist, so the plan writes nothing
         // and the advice keeps the loader it has.
         let mut recs = Vec::new();
-        eval_bpf_jit_harden_at(&info, &mut recs, harden, jit, unprivileged);
+        eval_bpf_jit_harden_at(
+            &RuleInputs::new(&info),
+            &mut recs,
+            harden,
+            jit,
+            unprivileged,
+        );
         assert_eq!(
             recs.len(),
             1,
@@ -26048,7 +26138,7 @@ mod tests {
         // value-driven core.
         let info = make_test_info();
         let mut recs = Vec::new();
-        let checked = eval_conntrack_tcp_timeout_established(&info, &mut recs);
+        let checked = eval_conntrack_tcp_timeout_established(&RuleInputs::new(&info), &mut recs);
         if std::path::Path::new("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established")
             .exists()
         {
