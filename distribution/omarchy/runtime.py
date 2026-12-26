@@ -44,8 +44,8 @@ def locations() -> dict[str, Path]:
     home = Path.home()
     return {
         "prefix": Path(__file__).absolute().parent,
-        "config": Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "anolisa-omarchy",
-        "state": Path(os.environ.get("XDG_STATE_HOME", home / ".local/state")) / "anolisa-omarchy",
+        "config": setup.xdg_directory("XDG_CONFIG_HOME", home / ".config") / "anolisa-omarchy",
+        "state": setup.xdg_directory("XDG_STATE_HOME", home / ".local/state") / "anolisa-omarchy",
         "run": Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
         / "anolisa-omarchy",
     }

@@ -77,6 +77,31 @@ def test_custom_xdg_keeps_host_plugin_under_home(
     assert (config / "anolisa-omarchy/aw.json").is_file()
 
 
+@pytest.mark.parametrize("value", ["", "relative"])
+def test_invalid_xdg_bases_fall_back_to_home(
+    bundle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    cwd = tmp_path / "checkout"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    installer = load("install")
+    installer.install(bundle, enable=False)
+    current = home / ".local/share/anolisa-omarchy/current"
+    assert current.is_symlink()
+    assert str(current / "runtime.py") in (home / ".local/bin/anolisa-omarchy").read_text()
+    assert (home / ".config/anolisa-omarchy/aw.json").is_file()
+    assert load("agent_installation").data_directory() == current.parent / "qoder"
+    assert load("runtime").locations()["state"] == home / ".local/state/anolisa-omarchy"
+    assert load("i18n").preference_path() == home / ".config/anolisa-omarchy/ui.json"
+    assert not list(cwd.iterdir())
+
+
 def test_managed_tokenless_ignores_both_database_overrides(
     paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
