@@ -184,8 +184,10 @@ ip route show
 ### 3. 测试网关可达性
 
 ```bash
-ping -c 4 $(ip route | awk '/default/ {print $3}')
+bash scripts/network_gateway.sh
 ```
+
+> 脚本只选取第一条使用 `via` 形式的 IPv4 默认网关再执行 `ping`，避免多默认路由时把多个网关地址展开成额外参数；找不到有效 IPv4 默认网关时以状态 1 退出。详见 `references/network-gateway-check.md`。
 
 ### 4. 测试 DNS 解析
 

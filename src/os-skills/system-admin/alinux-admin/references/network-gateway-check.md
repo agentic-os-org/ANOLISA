@@ -1,0 +1,18 @@
+# 默认网关检查脚本
+
+`scripts/network_gateway.sh` 从 `ip route show default` 中取第一条使用 `via` 形式的默认路由的网关，校验其为合法 IPv4 地址后再执行 `ping`，避免主机存在多个默认路由时把多个地址展开成 `ping` 的额外参数。
+
+## 用法
+
+```bash
+bash scripts/network_gateway.sh
+PING_COUNT=2 bash scripts/network_gateway.sh
+```
+
+## 行为
+
+- 只匹配以 `default via ` 开头的第一条默认路由，并读取其第三列（网关地址）；`default dev <接口>`、`blackhole`、`unreachable` 或 `nexthop` 等非 `via` 形式不会被当作网关。
+- 校验提取结果必须是合法 IPv4 地址（四段十进制 0–255，无前导零或多余字符）后才调用 `ping`。
+- 没有 `default via` 路由或提取结果不是合法 IPv4 地址时，向 stderr 输出 `Error: no IPv4 default gateway found` 并以状态 1 退出，不调用 `ping`。
+- `ping` 失败时保留 `ping` 的退出状态。
+- `-h`/`--help` 输出用法并以状态 0 退出；未知参数以状态 2 退出。

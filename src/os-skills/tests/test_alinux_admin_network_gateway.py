@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for the alinux-admin default gateway helper."""
+
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+SKILL_DIR = Path(__file__).resolve().parents[1] / "system-admin/alinux-admin"
+SCRIPT = SKILL_DIR / "scripts/network_gateway.sh"
+NETWORKING_DOC = SKILL_DIR / "references/networking.md"
+BASH = shutil.which("bash")
+
+PING_STUB = (
+    'printf "ping %s\\n" "$*" >> "$LOG_FILE"\n'
+    'exit "${PING_RC:-0}"\n'
+)
+
+STRICT_PING_STUB = (
+    'printf "ping %s\\n" "$*" >> "$LOG_FILE"\n'
+    'shift 2 2>/dev/null || true\n'
+    'if [ "$#" -gt 1 ]; then\n'
+    '    exit 2\n'
+    'fi\n'
+    'exit "${PING_RC:-0}"\n'
+)
+
+
+def _write_stub(bin_dir: Path, name: str, body: str) -> None:
+    path = bin_dir / name
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _ip_stub_body(routes: list[str]) -> str:
+    if not routes:
+        return "exit 0\n"
+    quoted = " ".join(shlex.quote(route) for route in routes)
+    return f"printf '%s\\n' {quoted}\n"
+
+
+def _section_bash_block(markdown: str, heading: str) -> str:
+    start = markdown.index(heading)
+    match = re.search(r"```bash\n(.*?)```", markdown[start:], re.DOTALL)
+    if not match:
+        raise AssertionError(f"no bash block found after {heading!r}")
+    return match.group(1)
+
+
+@unittest.skipUnless(BASH, "requires Bash")
+class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
+    """Verify multiple default routes do not expand into extra ping arguments."""
+
+    def _prepare(
+        self,
+        tmpdir: str,
+        routes: list[str],
+        ping_stub: str = PING_STUB,
+        ping_rc: str = "0",
+        ping_count: str = "4",
+    ) -> tuple[Path, Path, Path, dict[str, str]]:
+        root = Path(tmpdir)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        log_file = root / "commands.log"
+        _write_stub(bin_dir, "ip", _ip_stub_body(routes))
+        _write_stub(bin_dir, "ping", ping_stub)
+        env = {
+            "HOME": tmpdir,
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "LOG_FILE": str(log_file),
+            "PING_RC": ping_rc,
+            "PING_COUNT": ping_count,
+        }
+        return root, bin_dir, log_file, env
+
+    @staticmethod
+    def _log_lines(log_file: Path) -> list[str]:
+        return log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+
+    def _run_script(
+        self,
+        tmpdir: str,
+        routes: list[str],
+        args: tuple[str, ...] = (),
+        ping_rc: str = "0",
+        ping_count: str = "4",
+        ping_stub: str = PING_STUB,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
+        root, bin_dir, log_file, env = self._prepare(tmpdir, routes, ping_stub, ping_rc, ping_count)
+        result = subprocess.run(
+            [BASH, str(SCRIPT), *args],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        ip_output = subprocess.run(
+            [BASH, str(bin_dir / "ip")],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        ).stdout
+        return result, self._log_lines(log_file), ip_output
+
+    def test_multiple_default_routes_use_first_gateway_only(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0", "default via 10.0.0.1 dev eth1"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, ip_output = self._run_script(tmpdir, routes)
+            self.assertEqual(ip_output.splitlines(), routes)
+            self.assertEqual(len(ip_output.splitlines()), 2, ip_output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Default gateway: 192.168.1.1", result.stdout)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_previous_documented_command_expands_all_gateways(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0", "default via 10.0.0.1 dev eth1"]
+        old_command = "ping -c 4 $(ip route | awk '/default/ {print $3}')"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, log_file, env = self._prepare(tmpdir, routes, ping_stub=STRICT_PING_STUB)
+            result = subprocess.run(
+                [BASH, "-c", old_command],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(self._log_lines(log_file), ["ping -c 4 192.168.1.1 10.0.0.1"])
+
+    def test_networking_doc_block_pings_only_first_gateway(self) -> None:
+        block = _section_bash_block(NETWORKING_DOC.read_text(encoding="utf-8"), "### 3. 测试网关可达性")
+        self.assertIn("scripts/network_gateway.sh", block)
+        command = block.replace("scripts/network_gateway.sh", shlex.quote(SCRIPT.as_posix()))
+        routes = ["default via 192.168.1.1 dev eth0", "default via 10.0.0.1 dev eth1"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, log_file, env = self._prepare(tmpdir, routes)
+            result = subprocess.run(
+                [BASH, "-c", command],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self._log_lines(log_file), ["ping -c 4 192.168.1.1"])
+
+    def test_ping_count_override_is_forwarded(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ping_count="2")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 2 192.168.1.1"])
+
+    def test_missing_default_route_fails_without_ping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, [])
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("no IPv4 default gateway found", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_non_via_default_routes_fail_without_ping(self) -> None:
+        for route in ("default dev eth0", "blackhole default", "unreachable default"):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, [route])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no IPv4 default gateway found", result.stderr)
+                self.assertEqual(lines, [])
+
+    def test_non_via_route_is_skipped_for_first_via_route(self) -> None:
+        routes = ["default dev eth0", "default via 192.168.1.1 dev eth1"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_invalid_ipv4_gateway_fails_without_ping(self) -> None:
+        for route in (
+            "default via not-an-ip dev eth0",
+            "default via 192.168.1.256 dev eth0",
+            "default via 192.168.01.1 dev eth0",
+            "default via 192.168.1.1extra dev eth0",
+            "default via 192.168.1 dev eth0",
+        ):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, [route])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no IPv4 default gateway found", result.stderr)
+                self.assertEqual(lines, [])
+
+    def test_ping_failure_status_is_preserved(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ping_rc="2")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_help_and_invalid_arguments_do_not_run_commands(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("--help",))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Usage:", result.stdout)
+            self.assertEqual(lines, [])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("unexpected",))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument", result.stderr)
+            self.assertEqual(lines, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
