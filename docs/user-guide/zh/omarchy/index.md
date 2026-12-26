@@ -9,11 +9,11 @@
 进入这两个文件所在目录：
 
 ```bash
-sha256sum -c anolisa-omarchy-0.1.3-linux-x86_64.tar.gz.sha256
-tar -xzf anolisa-omarchy-0.1.3-linux-x86_64.tar.gz
-cd anolisa-omarchy-0.1.3
-bash ./install
-~/.local/bin/anolisa-omarchy status
+sha256sum -c anolisa-omarchy-0.1.3-linux-x86_64.tar.gz.sha256 &&
+  tar -xzf anolisa-omarchy-0.1.3-linux-x86_64.tar.gz &&
+  cd anolisa-omarchy-0.1.3 &&
+  bash ./install &&
+  ~/.local/bin/anolisa-omarchy status
 ```
 
 在图形桌面的终端中，以当前用户运行，不要用 root 运行整个安装器。
