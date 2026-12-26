@@ -1221,5 +1221,125 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                     self.assertEqual(list(workdir.iterdir()), [], "invalid --output-dir must not create entries in cwd")
 
 
+class CrawlDocsNestedListTailTests(unittest.TestCase):
+    """Regression tests for content after a nested list inside a list item."""
+
+    def _crawler(self):
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        return crawler
+
+    def _content(self, crawler, fragment: str) -> str:
+        html = f'<div class="markdown-body">{fragment}</div>'
+        return crawler.extract_markdown(html, "/guide")["content"]
+
+    def test_next_visible_sibling_skips_empty_inline_nodes(self) -> None:
+        crawler = _load_crawl_docs()
+        root = _simple_soup("<li>a<ul><li>b</li></ul><span></span>   <div>block</div></li>")
+        nested = root.find("li").find("ul")
+        sibling = crawler._next_visible_sibling(nested)
+        self.assertEqual(sibling.name, "div")
+        self.assertFalse(crawler._is_inline_node(sibling))
+
+        root = _simple_soup("<li>a<ul><li>b</li></ul><span></span>tail</li>")
+        nested = root.find("li").find("ul")
+        sibling = crawler._next_visible_sibling(nested)
+        self.assertEqual(sibling, "tail")
+        self.assertTrue(crawler._is_inline_node(sibling))
+
+        self.assertTrue(crawler._renders_nothing(_simple_soup("<video></video>").find("video")))
+        self.assertFalse(
+            crawler._renders_nothing(_simple_soup('<video><source src="/v.mp4"></video>').find("video"))
+        )
+        self.assertFalse(
+            crawler._renders_nothing(_simple_soup('<video poster="/p.png"></video>').find("video"))
+        )
+        self.assertFalse(crawler._renders_nothing(_simple_soup("<video>T</video>").find("video")))
+        self.assertFalse(
+            crawler._renders_nothing(_simple_soup('<span><video poster="/p.png"></video></span>').find("span"))
+        )
+        self.assertFalse(crawler._renders_nothing(_simple_soup("<img>").find("img")))
+        self.assertFalse(crawler._renders_nothing(_simple_soup("<q></q>").find("q")))
+        self.assertTrue(crawler._renders_nothing(_simple_soup("<sub></sub>").find("sub")))
+        self.assertFalse(crawler._renders_nothing(_simple_soup("<sub> </sub>").find("sub")))
+
+    def test_inline_text_after_nested_list_stays_in_parent_item(self) -> None:
+        crawler = self._crawler()
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        content = self._content(crawler, "<ul><li>a<ul><li>b</li></ul>tail</li></ul>")
+        self.assertEqual(content, "- a\n  - b\n\n  tail")
+        rendered = _simple_soup(MarkdownIt().render(content))
+        outer = rendered.find("ul").find("li")
+        paragraphs = [
+            child.get_text()
+            for child in outer.children
+            if isinstance(child, _SimpleTag) and child.name == "p"
+        ]
+        self.assertEqual(paragraphs, ["a", "tail"])
+        nested = outer.find("ul").find("li")
+        self.assertEqual(nested.get_text(), "b")
+
+    def test_inline_siblings_after_nested_list_are_separated(self) -> None:
+        crawler = self._crawler()
+        for sibling, expected in (
+            ("<code>x</code>", "`x`"),
+            ("<strong>bold</strong>", "**bold**"),
+            ('<a href="/x">link</a>', "[link](https://help.aliyun.com/x)"),
+            ('<img src="/a.png" alt="pic">', "![pic](https://help.aliyun.com/a.png)"),
+            ('<img src="" alt="x">', "![x]()"),
+            ('<video poster="/p.png"></video>', "![](/p.png)"),
+            ("<video>T</video>", "T"),
+            ('<video src="/v.mp4"></video>', "[](/v.mp4)"),
+            ('<span><video poster="/p.png"></video></span>', "![](/p.png)"),
+            ("<video></video>tail", "tail"),
+            ("<q></q>", '""'),
+            ("<sub> </sub>", "<sub> </sub>"),
+            ("<span>s</span>", "s"),
+            ("<span></span>tail", "tail"),
+            ("<!-- c -->tail", "tail"),
+            ("   tail", "tail"),
+        ):
+            with self.subTest(sibling=sibling):
+                content = self._content(
+                    crawler, f"<ul><li>a<ul><li>b</li></ul>{sibling}</li></ul>"
+                )
+                self.assertEqual(content, f"- a\n  - b\n\n  {expected}")
+
+    def test_ordered_and_deeply_nested_list_tails_are_separated(self) -> None:
+        crawler = self._crawler()
+        self.assertEqual(
+            self._content(crawler, "<ul><li>a<ol><li>b</li></ol>tail</li></ul>"),
+            "- a\n  1. b\n\n  tail",
+        )
+        self.assertEqual(
+            self._content(
+                crawler,
+                "<ul><li>a<ul><li>b<ul><li>c</li></ul>tail2</li></ul>tail1</li></ul>",
+            ),
+            "- a\n  - b\n    - c\n\n    tail2\n\n  tail1",
+        )
+
+    def test_list_layout_without_inline_tail_is_unchanged(self) -> None:
+        crawler = self._crawler()
+        for fragment, expected in (
+            ("<ul><li>a</li><li>b</li></ul>", "- a\n- b"),
+            ("<ol><li>a</li><li>b</li></ol>", "1. a\n2. b"),
+            ("<ul><li>a<ul><li>b</li></ul></li></ul>", "- a\n  - b"),
+            ("<ul><li>a<ul></ul>tail</li></ul>", "- a\n\n  tail"),
+            ("<ul><li>a<ul><li>b</li></ul><ul><li>c</li></ul></li></ul>", "- a\n  - b\n  - c"),
+            ("<ul><li>a</li></ul>tail", "- a\n\ntail"),
+            ("<ul><li>a<ul><li>b</li></ul><div>tail</div></li></ul>", "- a\n  - b\n\n  tail"),
+            ("<ul><li>a<ul><li>b</li></ul><p>tail</p></li></ul>", "- a\n  - b\n\n  tail"),
+            ("<ul><li>a<ul><li>b</li></ul><blockquote>q</blockquote></li></ul>", "- a\n  - b\n  > q"),
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertEqual(self._content(crawler, fragment), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

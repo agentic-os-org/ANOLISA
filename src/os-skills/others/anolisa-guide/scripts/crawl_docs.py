@@ -114,6 +114,85 @@ def _separate_bold_labels(body: Any) -> None:
         label.insert_after(" ")
 
 
+# Tags that markdownify renders as block-level elements.
+_BLOCK_TAGS = frozenset((
+    "article", "blockquote", "caption", "dd", "div", "dl", "dt",
+    "figcaption", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li",
+    "ol", "p", "pre", "section", "table", "ul",
+))
+
+
+_NON_TEXT_STRINGS = frozenset((
+    "CData", "Comment", "Declaration", "Doctype", "ProcessingInstruction",
+    "Script", "Stylesheet", "TemplateString",
+))
+
+
+def _is_text_node(node: Any) -> bool:
+    """Return True for real text, excluding comments and doctypes."""
+    return isinstance(node, str) and type(node).__name__ not in _NON_TEXT_STRINGS
+
+
+def _video_renders_content(video: Any) -> bool:
+    """Return True when markdownify renders a video tag as visible content."""
+    if video.get("src") or video.get("poster"):
+        return True
+    for source in video.find_all("source"):
+        if source.get("src") is not None:
+            if source.get("src"):
+                return True
+            break
+    return bool(video.get_text(strip=True) or video.find_all("img"))
+
+
+def _renders_nothing(node: Any) -> bool:
+    """Return True when a node produces no visible Markdown content."""
+    if _is_text_node(node):
+        return not node.strip()
+    name = getattr(node, "name", None)
+    if name is None:
+        return True
+    if name == "br":
+        return True
+    if name == "img":
+        return False
+    if name == "q":
+        return False
+    if name == "video":
+        return not _video_renders_content(node)
+    if name in ("sub", "sup") and node.get_text():
+        return False
+    if node.get_text(strip=True):
+        return False
+    return all(_renders_nothing(child) for child in node.children)
+
+
+def _next_visible_sibling(tag: Any) -> Any:
+    """Return the first sibling after tag that renders visible content."""
+    parent = getattr(tag, "parent", None)
+    if parent is None:
+        return None
+    siblings = list(parent.children)
+    for index, child in enumerate(siblings):
+        if child is not tag:
+            continue
+        for sibling in siblings[index + 1:]:
+            if _renders_nothing(sibling):
+                continue
+            return sibling
+        return None
+    return None
+
+
+def _is_inline_node(node: Any) -> bool:
+    """Return True when node is inline text or an inline element."""
+    if node is None:
+        return False
+    if _is_text_node(node):
+        return True
+    return getattr(node, "name", None) not in _BLOCK_TAGS
+
+
 def _separate_cell_paragraphs(body):
     """Keep adjacent paragraphs distinct without splitting a Markdown row."""
     for cell in body.find_all(["td", "th"]):
@@ -615,6 +694,7 @@ def _convert_guide(html: str) -> str:
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     has_emphasis_in_alt = "<img" in html and re.search(r'<img\b[^>]*\balt="[^"]*[*_]', html)
     has_scripts = "<sup" in html or "<sub" in html
+    has_lists = "<ul" in html or "<ol" in html
     # The fast path sees HTML entities, while escape() sees decoded text.
     # In <your region>, CommonMark treats the second word as an HTML attribute.
     word = r"[A-Za-z][A-Za-z0-9-]*"
@@ -623,7 +703,7 @@ def _convert_guide(html: str) -> str:
     if (
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
-        and not ordered_markup and not has_placeholders
+        and not has_lists and not ordered_markup and not has_placeholders
         and "`" not in html and not has_emphasis_in_alt
     ):
         return markdownify.markdownify(html, **options)
@@ -759,6 +839,17 @@ def _convert_guide(html: str) -> str:
                 # A pipe in the newly retained URL or title must not split the row.
                 return image.replace("|", r"\|")
             return super().convert_img(el, text, parent_tags)
+
+        def convert_list(self, el: Any, text: str, parent_tags: Any) -> str:
+            # A nested list ends with a bare newline, so inline siblings after
+            # it would otherwise continue the last nested item.
+            result = super().convert_list(el, text, parent_tags)
+            if "li" in parent_tags and _is_inline_node(_next_visible_sibling(el)):
+                return result + "\n\n" if result.strip() else "\n\n"
+            return result
+
+        convert_ul = convert_list
+        convert_ol = convert_list
 
         def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             return super().convert_td(el, _escape_cell_pipes(text), *args, **kwargs)
