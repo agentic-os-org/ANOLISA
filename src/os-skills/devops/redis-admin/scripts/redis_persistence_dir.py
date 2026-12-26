@@ -163,7 +163,9 @@ def _classify_error(text):
 
 
 def _parse_reply(stdout, stderr, returncode):
-    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    # redis-cli --raw separates fields with LF. str.splitlines() would also
+    # split valid filename characters such as U+2028 and rewrite them as LF.
+    lines = [line.rstrip("\r") for line in stdout.split("\n")]
     while lines and not lines[-1]:
         lines.pop()
     if lines and lines[0].lower() == "dir":
@@ -175,9 +177,11 @@ def _parse_reply(stdout, stderr, returncode):
                 return classified[0], "", classified[1]
             reason = stderr.strip() or "exit status %d" % returncode
             return EXIT_CLI, "", "redis-cli failed: %s" % reason
-        value = "\n".join(lines[1:])
-        if not value:
+        if len(lines) == 1:
             return EXIT_CLI, "", "CONFIG GET dir returned an empty dir value"
+        if len(lines) != 2:
+            return EXIT_CLI, "", "expected a single directory from CONFIG GET dir"
+        value = lines[1]
         if not value.startswith("/"):
             return EXIT_RELATIVE, "", (
                 "persistence dir is relative to the server working directory: "
