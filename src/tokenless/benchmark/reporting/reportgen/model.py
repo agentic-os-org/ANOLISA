@@ -26,7 +26,11 @@ def read_json(path):
 def number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        # isfinite 会先将整数转成浮点数，过大的 JSON 整数会在转换时溢出。
+        return None
 
 
 def count(value):
