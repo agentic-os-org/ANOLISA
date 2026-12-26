@@ -99,11 +99,9 @@ def _decode_limited_input(data: bytes, max_bytes: int | None) -> tuple[str, bool
     truncated = len(data) > max_bytes
     if truncated:
         data = data[:max_bytes]
-    return (
-        _decode_utf8_input(data, allow_partial_tail=truncated),
-        truncated,
-        len(data),
-    )
+    decoded = _decode_utf8_input(data, allow_partial_tail=truncated)
+    scanned_bytes = len(decoded.encode("utf-8")) if truncated else len(data)
+    return decoded, truncated, scanned_bytes
 
 
 def _read_limited_input(path: Path, max_bytes: int | None) -> tuple[str, bool, int]:
@@ -135,17 +133,22 @@ def _read_limited_stdin(max_bytes: int | None) -> tuple[str, bool, int]:
     return _decode_limited_input(data, max_bytes)
 
 
-def _format_text_output(data: dict[str, Any]) -> str:
+def _format_text_output(data: dict[str, Any] | None) -> str:
     """Render a scan result as human-readable text without raw evidence."""
+    if not isinstance(data, dict):
+        data = {}
+    summary = data.get("summary")
+    summary_dict = summary if isinstance(summary, dict) else {}
+    total = summary_dict.get("total", 0)
+    if total is None:
+        total = 0
     lines = [
-        f"Verdict: {data.get('verdict', 'unknown')}",
-        f"Findings: {data.get('summary', {}).get('total', 0)}",
+        f"Verdict: {data.get('verdict') or 'unknown'}",
+        f"Findings: {total}",
     ]
-    summary = data.get("summary", {})
-    if isinstance(summary, dict):
-        source = summary.get("source")
-        if source:
-            lines.append(f"Source: {source}")
+    source = summary_dict.get("source")
+    if source:
+        lines.append(f"Source: {source}")
 
     findings = data.get("findings", [])
     if isinstance(findings, list) and findings:
@@ -169,8 +172,10 @@ def _format_text_output(data: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _emit_custom_rules_warning(data: dict[str, Any]) -> None:
+def _emit_custom_rules_warning(data: dict[str, Any] | None) -> None:
     """Write a sanitized warning when the custom rules file is invalid."""
+    if not isinstance(data, dict):
+        return
     summary = data.get("summary", {})
     if not isinstance(summary, dict):
         return
