@@ -544,6 +544,13 @@ host audit or `fix_disclosure.shard_coverage_by_host` in the campaign's prompt
 guidance to find the missing IDs. The all-corpus summary still describes the
 prompts with available gold patches.
 
+When comparing host audits, the report checks the shared prompt rows,
+`summary.all_corpus` and `summary.named_definition`. Conflicting values or a
+shared summary present on only some hosts set `consistent_across_hosts` to
+`false` and suppress the campaign summary and file histogram. Per-host
+shard measurements and coverage remain available. Check that the hosts
+synced audits for the same corpus before regenerating the report.
+
 The per-instance prompt corpus lives in a separate internal `swe-runner` clone,
 not here, and `swe-runner`'s own default prompt directory
 (`src/swe_runner/prompts/`) does not exist in this monorepo. The guided arms

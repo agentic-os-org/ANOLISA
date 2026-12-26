@@ -468,8 +468,16 @@ def prompt_guidance(runs, hosts_map):
             rows = []
             for row in doc.get("instances", []):
                 rows.append({k: v for k, v in row.items() if k != "in_shard"})
+            # These shared summaries also come from the first audit. Shard
+            # measurements and coverage belong to each host separately.
+            summary = doc.get("summary", {})
             canonical[host] = json.dumps(
-                sorted(rows, key=lambda r: r.get("instance_id", "")), sort_keys=True
+                {
+                    "instances": sorted(rows, key=lambda r: r.get("instance_id", "")),
+                    "all_corpus": summary.get("all_corpus"),
+                    "named_definition": summary.get("named_definition"),
+                },
+                sort_keys=True,
             )
         # Cross-host consistency is undefined with a single audit: a one-element
         # set is vacuously "equal", so only claim agreement once at least two
