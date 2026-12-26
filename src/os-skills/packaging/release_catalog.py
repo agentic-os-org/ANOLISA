@@ -68,6 +68,7 @@ def release_manifest(text: str, released: List[Path]) -> str:
     if SKILLS_KEY.search(output[0]):
         raise ValueError("unsupported top-level OS Skills adapter declaration")
     seen = set()
+    seen_frameworks = set()
     framework = None
     for start, end in zip(starts, starts[1:] + [len(text)]):
         section = text[start:end]
@@ -95,6 +96,11 @@ def release_manifest(text: str, released: List[Path]) -> str:
                 raise ValueError(
                     f"unsupported OS Skills adapter framework: {framework}"
                 )
+            if framework in seen_frameworks:
+                raise ValueError(
+                    f"duplicate OS Skills adapter framework: {framework}"
+                )
+            seen_frameworks.add(framework)
         elif skill_table:
             entry_names = NAME.findall(contents)
             sources = SOURCE.findall(contents)
