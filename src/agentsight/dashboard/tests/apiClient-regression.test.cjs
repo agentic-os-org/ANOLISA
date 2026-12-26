@@ -11,6 +11,8 @@ const {
   enforcementViolationTotal,
   fetchAgentHealth,
   fetchAgentProcessHealth,
+  fetchEnforcementBindings,
+  fetchSecurityCases,
   fetchAgentProtectionPreview,
   fetchContainmentPlan,
   fetchInterruptions,
@@ -573,8 +575,18 @@ test('agent-health and latency fetch helpers forward AbortSignal when provided',
   });
   await fetchAgentProcessHealth({ includeClients: true, signal });
   await fetchAgentHealth({ signal });
+  await fetchEnforcementBindings(signal);
+  await fetchSecurityCases({ limit: 500 }, signal);
 
-  assert.equal(captured.length, 4);
+  assert.equal(captured.length, 6);
+  assert.equal(new URL(captured[4].url).pathname, '/api/enforcement/bindings');
+  const cases = new URL(captured[5].url);
+  assert.equal(cases.pathname, '/api/audit/cases');
+  assert.equal(cases.search, '?limit=500');
+  for (const call of captured.slice(4)) {
+    assert.equal(call.init.signal, signal);
+    assert.equal(call.init.credentials, 'same-origin');
+  }
 
   const latencyUrl = new URL(captured[0].url);
   assert.equal(latencyUrl.pathname, '/api/metrics/latency');
@@ -625,8 +637,10 @@ test('agent-health and latency fetch helpers preserve default init when signal i
   await fetchInterruptions();
   await fetchAgentProcessHealth();
   await fetchAgentHealth();
+  await fetchEnforcementBindings();
+  await fetchSecurityCases();
 
-  assert.equal(captured.length, 4);
+  assert.equal(captured.length, 6);
   for (const call of captured) {
     assert.equal('signal' in call.init, false, `unexpected signal property on ${call.url}`);
     assert.equal(call.init.credentials, 'same-origin');
