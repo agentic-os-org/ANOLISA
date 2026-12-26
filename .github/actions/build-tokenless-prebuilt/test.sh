@@ -482,6 +482,7 @@ fi
 python3 "$ACTION_DIR/test_verify_wheels.py"
 python3 "$ACTION_DIR/test_windows_package.py"
 python3 "$ACTION_DIR/test_windows_entrypoint.py"
+python3 "$ACTION_DIR/test_rewrite_cross_cargo_output.py"
 
 for project in tokenless-fixture rtk-fixture; do
     install -d -m 0755 "$TEMPORARY/$project/src"
