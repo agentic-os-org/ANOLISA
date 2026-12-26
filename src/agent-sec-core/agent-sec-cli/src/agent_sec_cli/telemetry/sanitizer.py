@@ -118,6 +118,9 @@ def nonnegative_number_value(value: Any) -> int | float | None:
     """Return a finite non-negative number while rejecting booleans."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if value < 0 or not math.isfinite(value):
+    try:
+        if value < 0 or not math.isfinite(value):
+            return None
+    except OverflowError:
         return None
     return value
