@@ -12,9 +12,14 @@ on:
     types: [opened, synchronize, reopened, edited]
     branches: [main, "feature/**", "release/**"]
 
-# Only superseded PR runs share a group; pushes and manual runs stay independent.
+# A new push supersedes the previous revision. Edits, reopens and reruns
+# can target the same commit, so keep those runs in separate groups.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: >-
+    ${{ github.workflow }}-${{
+      github.run_attempt == '1' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      github.event.pull_request.number || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
