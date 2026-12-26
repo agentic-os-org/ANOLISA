@@ -33,6 +33,23 @@ const snapshot = (id, createdAt, workspace = 'ws-1') => ({
 const atif = { schema_version: 'ATIF-v1.7', steps: [{ step_id: 1, message: 'one' }] };
 const scope = { ws_id: 'ws-1', path: '/workspace', snapshot_count: 2 };
 
+test('snapshot listing distinguishes missing scope, no associations, and a failed request', async () => {
+  for (const fields of [
+    { scope: null, reason: 'workspace_unresolved' },
+    { scope: null, reason: 'ws_ckpt_incompatible' },
+    { scope, completeness: { complete: true, next_cursor: null } },
+  ]) {
+    const api = loadWsCkpt(async () => ({ trajectory: atif, ...fields, step_snapshots: {} }));
+    assert.deepEqual(await api.fetchWorkspaceSnapshots('conversation', 'c1'), {
+      trajectory: atif, ...fields, step_snapshots: {},
+    });
+  }
+
+  const failure = new ApiClientError('http://api.test/snapshots', 502, 'list failed', null);
+  const api = loadWsCkpt(async () => { throw failure; });
+  await assert.rejects(api.fetchWorkspaceSnapshots('conversation', 'c1'), (error) => error === failure);
+});
+
 test('snapshot pages share a cancellation signal and merge before attachment', async () => {
   const calls = [];
   const pages = [
@@ -62,6 +79,31 @@ test('snapshot pages share a cancellation signal and merge before attachment', a
   assert.deepEqual(result.step_snapshots['1'].map((row) => row.id), ['earlier', 'later']);
   assert.equal(result.completeness.complete, true);
 });
+
+for (const reason of ['workspace_unresolved', 'ws_ckpt_incompatible']) {
+  test(`snapshot pagination drops prior rows when the server returns ${reason}`, async () => {
+    const changed = { ...atif, steps: [{ step_id: 1, message: 'changed' }] };
+    const last = { trajectory: changed, scope: null, reason, step_snapshots: {} };
+    if (reason === 'ws_ckpt_incompatible') last.restore_enabled = false;
+    const first = {
+      trajectory: atif, scope, association: { revision: 'r1', as_of: 't1' },
+      step_snapshots: { '1': [snapshot('old', '2026-01-01')] },
+      completeness: { complete: false, next_cursor: 'next' }, restore_enabled: true,
+    };
+    const pages = [first, last];
+    const api = loadWsCkpt(async () => pages.shift());
+
+    const result = await api.fetchWorkspaceSnapshots('session', 'one');
+
+    assert.deepEqual(result.step_snapshots, {});
+    assert.equal(result.association, undefined);
+    assert.equal(result.restore_enabled, last.restore_enabled);
+    assert.equal(result.scope, null);
+    assert.equal(result.reason, reason);
+    assert.equal(api.snapshotsMatchDocument(result, atif), false);
+    assert.equal(api.snapshotsMatchDocument(result, changed), true);
+  });
+}
 
 test('snapshot page merge rejects a changed association revision or timestamp', async () => {
   for (const association of [{ revision: 'r2', as_of: 't1' }, { revision: 'r1', as_of: 't2' }]) {
