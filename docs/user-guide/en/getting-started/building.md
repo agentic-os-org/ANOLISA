@@ -120,10 +120,10 @@ Each selected backend also includes its matching AW Provider, when one exists
 under `providers/<canonical-backend>/` with a `Makefile` and a `Cargo.toml`
 whose `[package].name` starts with `aw-provider-`. The Provider name comes from
 the manifest rather than the backend name: `agent-sec-core` includes
-`aw-provider-sec-core`, and `tokenless` includes `aw-provider-tokenless`.
-The checkout currently has nine default targets in total. New matching
-Providers join their backends automatically; unselected backends and their
-Providers are not added.
+`aw-provider-sec-core`, `tokenless` includes `aw-provider-tokenless`, and
+`ws-ckpt` includes `aw-provider-ws-ckpt`. The checkout currently has ten
+default targets in total. New matching Providers join their backends
+automatically; unselected backends and their Providers are not added.
 
 When `aw` is selected, including in `--all`, the script builds and stages the
 selected components' core files, bundled skills, and matching AW Providers.
