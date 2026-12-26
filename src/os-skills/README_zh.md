@@ -35,7 +35,7 @@
 
 ### 开发运维
 - **docker-admin** — 单机 Docker/Podman 容器运行时管理（诊断、日志、安全清理、compose 生命周期）
-- **kernel-dev** — ALinux 4 内核研发自动化（SRPM 和 Upstream 方式）
+- **kernel-dev** — ALinux 4 内核研发自动化（SRPM 和 Upstream 方式）；安装依赖前校验构建参数，查看帮助或状态不要求构建环境
 - **mysql-admin** — MySQL/MariaDB 实例管理（processlist 与锁诊断、慢查询与索引审计、备份治理、复制健康检查）
 - **redis-admin** — Redis/Valkey 实例管理（诊断、内存与淘汰、持久化与 fork 健康、只读复制）
 - **sysom-agentsight** — 系统诊断工具
