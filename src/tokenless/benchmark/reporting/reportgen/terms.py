@@ -22,6 +22,8 @@ MODES = {
     "arm-e": "显式代码处理组",
     "arm-f": "显式缓存处理组",
 }
+L2_ALIAS_NOTE = "同一输入有多种类别拼写，统计时按同一类别分组"
+# Equal labels define category aliases for fingerprinted L2 measurements.
 CATEGORIES = {
     "json": "结构化文本",
     "schema": "工具参数说明",
@@ -34,6 +36,7 @@ CATEGORIES = {
     "tabular": "表格数据",
     "buildlog": "构建日志",
     "build-log": "构建日志",
+    "build_log": "构建日志",
     "html": "网页正文",
     "command": "命令执行结果",
     "grep": "文本搜索命中",
