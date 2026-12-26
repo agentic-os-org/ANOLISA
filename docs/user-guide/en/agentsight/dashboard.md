@@ -28,6 +28,8 @@ Token authentication is on by default.
 | `http://127.0.0.1:7396` (or `localhost`) from the same host | Read-only page requests normally skip authentication; API exceptions apply |
 | `http://<host>:7396` from elsewhere | The Dashboard token, as `?token=<TOKEN>` in the URL, as `Authorization: Bearer <TOKEN>`, or typed into the login form |
 
+Security observability reads under `/api/security/` require an enabled Dashboard credential, including on loopback. If Dashboard authentication is disabled, these requests return `401` and the Security Observability page cannot load its data. Enable authentication and sign in to use the page. Each endpoint accepts its own query filters and returns `400` for unsupported keys. The Dashboard query token is consumed locally.
+
 Saved Tokenless record lists require the Dashboard credential even on loopback. This changes
 metadata access control; the existing page, login flow and statistics calculation remain unchanged.
 

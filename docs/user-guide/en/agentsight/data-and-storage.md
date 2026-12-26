@@ -216,7 +216,7 @@ The server publishes its own route inventory, so you never have to guess:
 curl -s http://127.0.0.1:7396/api/docs | python3 -m json.tool
 ```
 
-Requests from anywhere other than loopback need the token:
+Use the Dashboard token for remote requests. Some routes, including `GET /api/security/*`, also require credentials on loopback. This example lists sessions on a remote host.
 
 ```bash
 TOKEN=$(sudo cat /var/log/sysak/.agentsight/.dashboard_token)
@@ -244,7 +244,7 @@ Endpoint groups in 0.11:
 | Skill metrics | `GET /api/skill-metrics`, `/downloads`, `/loads`, `/usage-ratio`, `/distribution`, `/hotness` | Skill adoption |
 | Optimization | `POST /api/optimize/sessions/{id}/{dimension}`, `GET /api/optimize/results`, `GET` and `POST /api/optimize/config` | LLM-assisted analysis |
 | Quality and attribution | `POST /api/grader/evaluate`, `GET /api/grader/latest`, `POST /api/causal-attribution` | Session quality scoring, root-cause attribution |
-| Security and audit | `GET /api/security/*`, `GET /api/audit/*`, `POST /api/audit/cases/{id}/review` | Present when agent-sec-core is installed |
+| Security and audit | `GET /api/security/*`, `GET /api/audit/*`, `POST /api/audit/cases/{id}/review` | Present when agent-sec-core is installed. Reads under `/api/security/` require Dashboard credentials even on loopback. |
 | Enforcement | `GET /api/enforcement/health`, `POST /api/enforcement/bindings`, `GET /api/enforcement/violations` | Present when the enforcer is installed; mutations always require the token |
 
 Time ranges are nanosecond epochs (`start_ns`, `end_ns`), matching the CLI's `--last` window.

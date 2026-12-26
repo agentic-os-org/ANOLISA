@@ -1736,7 +1736,7 @@ export interface SecurityEventListParams extends SecurityTimeRangeParams {
 }
 
 export interface SecuritySessionListParams extends SecurityTimeRangeParams {
-  workspace_id?: string;
+  session_id?: string;
   limit?: number;
   offset?: number;
 }
