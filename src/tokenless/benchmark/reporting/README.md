@@ -27,6 +27,11 @@ python3 -m reportgen --l2 <round-one.json> --l2 <round-two.json> --out <report-d
 python3 -m reportgen --l3 <scenario-report.json> --llm l3=<model-results-directory> --out <report-directory>
 ```
 
+The CLI uses English for help and completion messages that the selected stdout
+encoding cannot represent in Chinese. Diagnostics on stderr remain in Chinese
+and may appear as escape sequences on limited encodings. Both Markdown reports
+remain in UTF-8.
+
 Outputs are `tokenless-report_zh.md` (Tokenless and its necessary baseline) and
 `comparison-report_zh.md` (both products when measured). Each includes measured
 rows, strengths/limitations supported by those rows, plain-language definitions
