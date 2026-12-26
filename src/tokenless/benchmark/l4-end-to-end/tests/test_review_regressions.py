@@ -192,9 +192,31 @@ def test_empty_repeat_explains_zero_comparisons(
     repro.main()
     report = json.loads(output.read_text())
     assert report["repeats_present_by_arm_host"]["b"]["host1"] == [1, 2, 3]
-    assert report["by_arm"]["b"]["instances_compared"] == 0
+    assert report["by_arm"]["b"]["instances_compared"] == 1
+    assert report["by_arm"]["b"]["instances_by_repeat_count"] == {"2": 1}
     assert report["by_arm"]["a"]["instances_compared"] == 2
     assert report["excluded_cells"] == [
+        {
+            "host": "host1",
+            "arm": "b",
+            "repeat": 3,
+            "reason": "all instances excluded or no results",
+        }
+    ]
+
+    # When only one non-empty repeat remains, the empty repeat still explains
+    # why no two-repeat series can be formed.
+    two_out = tmp_path / "repro-two.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["repro", "--runs", str(tmp_path), "--repeats", "1,3", "-o", str(two_out)],
+    )
+    repro.main()
+    two_report = json.loads(two_out.read_text())
+    assert two_report["repeats_present_by_arm_host"]["b"]["host1"] == [1, 3]
+    assert two_report["by_arm"]["b"]["instances_compared"] == 0
+    assert two_report["excluded_cells"] == [
         {
             "host": "host1",
             "arm": "b",
