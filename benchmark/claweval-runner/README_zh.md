@@ -908,6 +908,8 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
+如果归档中出现第二个会话头，即使两者的 ID 相同，脚本也会将该 trial 标为
+`insufficient_evidence`。CSV 仍保留当前分支的计数，供排查使用。
 如果会话或轨迹中的 JSON 对象超出 Python 的嵌套深度或整数位数限制，
 脚本会报告文件名和行号，并将该 trial 标为 `insufficient_evidence`。
 CSV 仍保留可读记录的计数。

@@ -121,11 +121,18 @@ def session_totals(path: Path) -> dict:
 
     def records() -> Iterator[dict]:
         nonlocal readable
+        headers = 0
         for rec in _iter_jsonl_records(path):
             if rec is None:
                 readable = False
-            else:
-                yield rec
+                continue
+            # A second session can look like a branch rewrite after projection.
+            if rec.get("type") == "session":
+                headers += 1
+                if headers == 2:
+                    print(f"{path}: second session header", file=sys.stderr)
+                    readable = False
+            yield rec
 
     def usage(rec: dict) -> dict | None:
         msg = rec.get("message")
