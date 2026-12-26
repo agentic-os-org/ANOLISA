@@ -703,6 +703,114 @@ class InstallLayoutTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.stage.exists())
 
+    def test_install_rejects_a_symlinked_manifest(self) -> None:
+        manifest = self.manifest()
+        manifest.parent.mkdir(parents=True)
+        target = self.root / "external-receipt"
+        recorded = "# skills_dir=/usr/local/share/anolisa/skills\n"
+        target.write_text(recorded)
+        manifest.symlink_to(target)
+        result = self.make()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(manifest.is_symlink())
+        self.assertEqual(target.read_text(), recorded)
+        self.assertFalse(
+            (self.installed("/usr/local/share/anolisa/skills") / "example").exists()
+        )
+
+    def test_uninstall_rejects_a_symlinked_manifest(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        manifest = self.manifest()
+        recorded = manifest.read_text()
+        target = self.root / "external-receipt"
+        target.write_text(recorded)
+        manifest.unlink()
+        manifest.symlink_to(target)
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(manifest.is_symlink())
+        self.assertEqual(target.read_text(), recorded)
+
+    def test_uninstall_removes_an_unterminated_final_receipt_entry(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        manifest = self.manifest()
+        recorded = manifest.read_text()
+        self.assertTrue(recorded.endswith("\n"))
+        manifest.write_text(recorded.rstrip("\n"))
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(skill.exists())
+        self.assertFalse(manifest.exists())
+
+    def test_uninstall_validates_an_unterminated_final_receipt_entry(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        manifest = self.manifest()
+        manifest.write_text(f"# skills_dir={directory}\n../escape")
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unreadable receipt entry", result.stderr)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(manifest.is_file())
+
+    def test_install_rejects_a_dangling_symlinked_manifest(self) -> None:
+        manifest = self.manifest()
+        manifest.parent.mkdir(parents=True)
+        target = self.root / "missing-receipt"
+        manifest.symlink_to(target)
+        result = self.make()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(manifest.is_symlink())
+        self.assertFalse(target.exists())
+        self.assertFalse(
+            (self.installed("/usr/local/share/anolisa/skills") / "example").exists()
+        )
+
+    def test_uninstall_rejects_a_dangling_symlinked_manifest(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        manifest = self.manifest()
+        target = self.root / "missing-receipt"
+        manifest.unlink()
+        manifest.symlink_to(target)
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(manifest.is_symlink())
+        self.assertFalse(target.exists())
+
+    def test_uninstall_removes_an_unterminated_final_entry_after_other_entries(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        second = skill.parent / "second"
+        second.mkdir()
+        (second / "SKILL.md").write_text("---\nname: second\n---\n")
+        manifest = self.manifest()
+        manifest.write_text(manifest.read_text() + "second")
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(skill.exists())
+        self.assertFalse(second.exists())
+        self.assertFalse(manifest.exists())
+
+    def test_uninstall_validates_an_unterminated_final_entry_after_other_entries(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        manifest = self.manifest()
+        manifest.write_text(manifest.read_text() + "../escape")
+        result = self.make("uninstall", SKILLS_DIR=directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unreadable receipt entry", result.stderr)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(manifest.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
