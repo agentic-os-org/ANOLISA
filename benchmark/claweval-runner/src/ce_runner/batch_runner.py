@@ -270,10 +270,13 @@ def _collect_task_inputs(
         seen_ids[task_id] = task_yaml
         task_yamls.append(task_yaml)
         directory_map[task_yaml] = directory
+        # YAML can resolve display text to dates. Keep the full task for resume.
+        task_name = task.get("task_name")
+        difficulty = task.get("difficulty")
         metadata[task_id] = {
             "task_yaml_sha256": _task_digest(task),
-            "task_name": task.get("task_name", "") or "",
-            "difficulty": task.get("difficulty", "") or "",
+            "task_name": task_name if isinstance(task_name, str) else "",
+            "difficulty": difficulty if isinstance(difficulty, str) else "",
         }
         dialogue = task.get("user_agent")
         if isinstance(dialogue, dict) and dialogue.get("enabled"):
