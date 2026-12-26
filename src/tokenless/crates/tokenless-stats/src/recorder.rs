@@ -474,9 +474,9 @@ impl StatsRecorder {
     /// Create a recorder with database at `db_path` and an automatic sampled
     /// retention policy applied periodically on [`Self::record`].
     ///
-    /// Unlike [`Self::new`], this defers missing `timestamp_ns` backfill on
-    /// open so hook and runtime constructors stay bounded; missing instant keys
-    /// are backfilled in bounded batches during sampled cleanup.
+    /// Unlike [`Self::new`], this skips building the optional diff indexes and
+    /// defers missing `timestamp_ns` backfill to bounded batches during sampled
+    /// cleanup. Hook startup should not have to scan the entire history.
     pub fn with_retention<P: AsRef<Path>>(
         db_path: P,
         retention: RetentionPolicy,
@@ -492,7 +492,7 @@ impl StatsRecorder {
     fn open_with_options(
         db_path: &Path,
         retention: RetentionPolicy,
-        backfill_on_open: bool,
+        prepare_for_queries: bool,
         busy_timeout: Duration,
     ) -> StatsResult<Self> {
         let fs_path = match resolve_sqlite_target(db_path) {
@@ -745,13 +745,8 @@ impl StatsRecorder {
             [],
         )?;
 
-        if backfill_on_open {
-            // Backfill the instant key for rows written before `timestamp_ns`
-            // existed (or written by external writers without `timestamp_ns`).
-            let backfill_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            Self::backfill_missing_instant_ns(&backfill_tx, InstantTable::Stats, None)?;
-            Self::backfill_missing_instant_ns(&backfill_tx, InstantTable::RetrieveEvents, None)?;
-            backfill_tx.commit()?;
+        if prepare_for_queries {
+            Self::prepare_queries(&mut conn)?;
         }
 
         Ok(Self {
@@ -760,6 +755,33 @@ impl StatsRecorder {
             busy_timeout,
             retention,
         })
+    }
+
+    fn prepare_queries(conn: &mut Connection) -> StatsResult<()> {
+        // Backfill the instant key for rows written before `timestamp_ns`
+        // existed (or written by external writers without `timestamp_ns`).
+        let backfill_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::backfill_missing_instant_ns(&backfill_tx, InstantTable::Stats, None)?;
+        Self::backfill_missing_instant_ns(&backfill_tx, InstantTable::RetrieveEvents, None)?;
+        backfill_tx.commit()?;
+
+        // These indexes only accelerate the two LIMITs. If building one
+        // fails (e.g. a full disk), keep the instant keys and let SQLite sort.
+        // An eager open will retry. The existing ID indexes serve pagination.
+        // SQLite implicitly appends the rowid (stats.id) for breaking ties.
+        if let Err(error) = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_stats_session_instant
+                ON stats(session_id, timestamp_ns)
+                WHERE session_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_stats_tool_instant
+                ON stats(session_id, tool_use_id, timestamp_ns)
+                WHERE session_id IS NOT NULL AND tool_use_id IS NOT NULL;",
+        ) {
+            warn_stats(&format!(
+                "[tokenless-stats] WARNING: could not create diff indexes: {error}"
+            ));
+        }
+        Ok(())
     }
 
     fn backfill_missing_instant_ns(
@@ -1317,6 +1339,12 @@ impl StatsRecorder {
     /// linking without materializing every payload in the Rust process.
     /// Explicit tool-use queries retain content for their detailed diff.
     ///
+    /// Prefer [`Self::new`] for queries. It backfills legacy timestamps and
+    /// tries to build both window indexes. A recorder opened with
+    /// [`Self::with_retention`] can skip both steps. If a matching row lacks
+    /// its key, SQLite sorts by the stored instants and parses missing keys
+    /// from the original timestamps without writing to the database.
+    ///
     /// # Errors
     ///
     /// Returns an error when SQLite cannot prepare or execute the query, or a
@@ -1326,25 +1354,81 @@ impl StatsRecorder {
         session_id: &str,
         tool_use_id: Option<&str>,
     ) -> StatsResult<DiffRecords> {
-        match tool_use_id {
-            Some(tool_use_id) => self.records_for_tool_diff(session_id, tool_use_id),
-            None => self.records_for_session_diff(session_id),
+        // Use one read snapshot: a legacy writer could otherwise insert
+        // an unkeyed row between the probe and the limited query.
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let records = match tool_use_id {
+            Some(tool) => Self::records_for_tool_diff(&tx, session_id, tool),
+            None => Self::records_for_session_diff(&tx, session_id),
+        }?;
+        tx.commit()?;
+        Ok(records)
+    }
+
+    fn diff_instant_sql(
+        conn: &Connection,
+        session_id: &str,
+        tool_use_id: Option<&str>,
+    ) -> rusqlite::Result<&'static str> {
+        use rusqlite::functions::FunctionFlags;
+
+        // Keep the indexed ORDER BY for fully keyed windows. An expression
+        // here would force a sort even if COALESCE never took its fallback.
+        // Keep both equality predicates visible to the tool index even
+        // when other calls in this session have many missing keys.
+        let missing: bool = match tool_use_id {
+            Some(tool) => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stats
+                    WHERE session_id = ? AND tool_use_id = ? AND timestamp_ns IS NULL)",
+                [session_id, tool],
+                |row| row.get(0),
+            ),
+            None => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stats
+                    WHERE session_id = ? AND timestamp_ns IS NULL)",
+                [session_id],
+                |row| row.get(0),
+            ),
+        }?;
+        if !missing {
+            return Ok("timestamp_ns");
         }
+
+        // Reuse the backfill parser, including offsets, nanoseconds and the
+        // invalid-time sentinel. Deferred readers must not repair the table.
+        conn.create_scalar_function(
+            "tokenless_instant_ns",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| Ok(Self::instant_key(&ctx.get::<String>(0)?)),
+        )?;
+        Ok("COALESCE(timestamp_ns, tokenless_instant_ns(timestamp))")
+    }
+
+    fn tool_diff_sql(conn: &Connection, session_id: &str, tool: &str) -> rusqlite::Result<String> {
+        let instant = Self::diff_instant_sql(conn, session_id, Some(tool))?;
+        // A missing instant or index can force a temporary sort. Keep
+        // full text and command output out of it, even for discarded rows.
+        Ok(format!(
+            "SELECT {} FROM (
+                SELECT id AS newest_id FROM stats
+                WHERE session_id = ? AND tool_use_id = ?
+                ORDER BY {instant} DESC, id DESC LIMIT ?
+             ) AS newest
+             JOIN stats ON stats.id = newest.newest_id",
+            Self::SELECT_COLS
+        ))
     }
 
     fn records_for_tool_diff(
-        &self,
+        conn: &Connection,
         session_id: &str,
         tool_use_id: &str,
     ) -> StatsResult<DiffRecords> {
-        let conn = self.lock_conn();
-        let newest_first = format!(
-            "SELECT {} FROM stats
-             WHERE session_id = ? AND tool_use_id = ?
-             ORDER BY id DESC LIMIT ?",
-            Self::SELECT_COLS
-        );
-        let mut stmt = conn.prepare(&newest_first)?;
+        let mut stmt = conn.prepare(&Self::tool_diff_sql(conn, session_id, tool_use_id)?)?;
         let rows = stmt.query_map(
             rusqlite::params![session_id, tool_use_id, Self::DEFAULT_LIMIT as i64],
             Self::row_to_record,
@@ -1356,34 +1440,23 @@ impl StatsRecorder {
         Ok(DiffRecords::from_records(records))
     }
 
-    fn records_for_session_diff(&self, session_id: &str) -> StatsResult<DiffRecords> {
-        let conn = self.lock_conn();
-        // Order by the instant a timestamp denotes, not by its text: an
-        // rfc3339 string carries a UTC offset, so a session that spans an
-        // offset change (DST fall-back, travel, a moved machine) persists
-        // text that no longer sorts in chronological order. The link flags
-        // this query computes describe adjacent rows under this ordering,
-        // and `build_chains` re-sorts the same rows by their parsed instant
-        // before consuming the flags — the two orderings must agree or real
-        // compression chains split apart. `timestamp_ns` is that instant in
-        // nanoseconds (derived at write time, or by the open-time backfill
-        // for rows written before the column existed), so the window's
-        // `(timestamp_ns, id)` order matches the Rust comparator exactly —
-        // including sub-millisecond records that SQLite's date functions
-        // would collapse to whole milliseconds. Unparseable timestamps keep
-        // the unparseable sentinel and sort last, preserving the direction
-        // of `row_to_record`'s now() substitution.
-        let query = "
+    fn session_diff_sql(conn: &Connection, session_id: &str) -> rusqlite::Result<String> {
+        let instant = Self::diff_instant_sql(conn, session_id, None)?;
+        // Apply the same instant and ID ordering to the cutoff and LAG.
+        // Comparing RFC3339 text fails across UTC offsets, and SQLite date
+        // functions lose submillisecond differences that build_chains keeps.
+        Ok(format!(
+            "
             WITH newest AS (
-                SELECT id
+                SELECT id, {instant} AS sort_ns
                 FROM stats
                 WHERE session_id = ?
-                ORDER BY id DESC
+                ORDER BY sort_ns DESC, id DESC
                 LIMIT ?
             ),
             ordered AS (
                 SELECT
-                    stats.id, stats.timestamp, stats.timestamp_ns,
+                    stats.id, stats.timestamp, newest.sort_ns,
                     stats.operation, stats.agent_id,
                     stats.source_pid, stats.session_id, stats.tool_use_id,
                     stats.before_chars, stats.before_tokens, stats.after_chars,
@@ -1391,7 +1464,7 @@ impl StatsRecorder {
                     stats.stash_errors, stats.stash_size,
                     LAG(stats.id) OVER (
                         PARTITION BY stats.tool_use_id
-                        ORDER BY stats.timestamp_ns, stats.id
+                        ORDER BY newest.sort_ns, stats.id
                     ) AS previous_id
                 FROM stats
                 INNER JOIN newest ON newest.id = stats.id
@@ -1441,9 +1514,13 @@ impl StatsRecorder {
             FROM ordered
             INNER JOIN stats AS current ON current.id = ordered.id
             LEFT JOIN stats AS previous ON previous.id = ordered.previous_id
-            ORDER BY ordered.timestamp_ns, ordered.id
-        ";
-        let mut stmt = conn.prepare(query)?;
+            ORDER BY ordered.sort_ns, ordered.id
+            "
+        ))
+    }
+
+    fn records_for_session_diff(conn: &Connection, session_id: &str) -> StatsResult<DiffRecords> {
+        let mut stmt = conn.prepare(&Self::session_diff_sql(conn, session_id)?)?;
         let rows = stmt.query_map(
             rusqlite::params![session_id, Self::DEFAULT_LIMIT as i64],
             |row| {
