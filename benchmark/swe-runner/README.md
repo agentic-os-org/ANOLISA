@@ -633,6 +633,11 @@ For linked logs the reader indexes IDs and reads the file a second time.
 If links are ambiguous or the file changes during analysis, retry with a
 complete, stable copy.
 
+Keep each OpenClaw session in its own JSONL file. If a selected file
+contains messages or usage after a second, different session ID, collection
+reports the path and stops before writing traces or CSVs. Split the file at
+the session headers and retry. A repeated header with the same ID is valid.
+
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
 to zero if none is usable. An explicit zero still takes precedence.

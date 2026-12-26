@@ -152,6 +152,56 @@ def _artifacts(output: Path) -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in output.rglob("*") if p.suffix in {".csv", ".json"}}
 
 
+@pytest.mark.parametrize("selected", ["case-a", "other"])
+def test_joined_sessions_cannot_replace_the_selected_report(tmp_path: Path, selected: str) -> None:
+    profiles = tmp_path / "openclaw-profiles"
+    source = _jsonl_profile(profiles, "case-a") / "agents/case-a/sessions/session.jsonl"
+    sibling = source.with_name("other.jsonl")
+    sibling.write_text('{"type":"session","id":"other"}\n{"usage":{"input":90}}\n', encoding="utf-8")
+    metadata = tmp_path / "run_metadata.json"
+    run = {"started_at_ns": 0, "ended_at_ns": 2, "session_ids": {"demo": selected}}
+    metadata.write_text(json.dumps(run), encoding="utf-8")
+    output = tmp_path / "output"
+    args = ["analyze-traces", "--run-metadata", str(metadata), "--output", str(output)]
+    runner = CliRunner()
+    first = runner.invoke(app, args)
+    assert first.exit_code == 0, first.output
+    saved = _artifacts(output)
+    assert any(p.name == "demo.csv" for p in saved)
+
+    source.write_bytes(source.read_bytes() + sibling.read_bytes())
+    sibling.unlink()
+    rerun = runner.invoke(app, args)
+    assert rerun.exit_code == 1, rerun.output
+    assert "multiple OpenClaw sessions" in rerun.output
+    assert source.name in rerun.output
+    assert _artifacts(output) == saved
+
+
+def test_repeated_id_does_not_split_a_session(tmp_path: Path) -> None:
+    source = _jsonl_profile(tmp_path, "same") / "agents/same/sessions/session.jsonl"
+    with source.open("a", encoding="utf-8") as handle:
+        handle.write('{"type":"session","id":"same"}\n{"usage":{"input":7}}\n')
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={"same"})
+    assert [t["total_input_tokens"] for t in traces] == [17]
+
+
+def test_joined_sessions_respect_explicit_selection(tmp_path: Path) -> None:
+    _jsonl_profile(tmp_path, "valid")
+    path = _jsonl_profile(tmp_path, "old") / "agents/old/sessions/session.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"type":"session","id":"other"}\n{"message":{"role":"toolResult","content":"done"}}\n')
+
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, session_ids={"valid"})
+    assert [t["session_id"] for t in traces] == ["valid"]
+    with pytest.raises(ExtractionError, match="multiple OpenClaw sessions"):
+        iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2)
+
+    selected = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=0, end_ns=2, instance_ids={"valid"})
+    assert [t["session_id"] for t in selected] == ["valid"]
+    assert not iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=3, end_ns=4)
+
+
 def test_trajectory_does_not_hide_sqlite_or_replace_previous_export(tmp_path: Path) -> None:
     profiles = tmp_path / "profiles"
     output = tmp_path / "output"

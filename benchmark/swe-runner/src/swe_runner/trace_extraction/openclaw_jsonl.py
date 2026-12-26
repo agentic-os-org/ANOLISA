@@ -529,9 +529,18 @@ def _is_search_command(command: str) -> bool:
     return _matches_command(command, r"(^|[\s;&|])(?:rg|grep)(\s|$)")
 
 
-def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
-    """Reconstruct one OpenClaw transcript JSONL file into the runner trace schema."""
+def reconstruct_openclaw_jsonl_session(
+    path: Path,
+    *,
+    session_ids: set[str] | None = None,
+    instance_ids: set[str] | None = None,
+    window: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    """Reconstruct one transcript, checking session boundaries only for selected traces."""
     session_id: str | None = None
+    selected_header = False
+    conflicting_header = False
+    mixed_sessions = False
     first_user_msg: str | None = None
     steps: list[dict[str, Any]] = []
     models: set[str] = set()
@@ -567,10 +576,14 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
 
     with closing(_iter_jsonl(path)) as entries:
         for entry in entries:
-            if session_id is None and entry.get("type") == "session":
+            if entry.get("type") == "session":
                 raw_id = entry.get("id")
                 if isinstance(raw_id, str) and raw_id:
-                    session_id = raw_id
+                    session_id = session_id or raw_id
+                    if session_ids is not None and raw_id in session_ids:
+                        selected_header = True
+                    if raw_id != session_id:
+                        conflicting_header = True
             timestamp_ns = _timestamp_ns(entry)
             if timestamp_ns is not None:
                 first_ts = timestamp_ns if first_ts is None else min(first_ts, timestamp_ns)
@@ -578,6 +591,10 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
 
             parts = _entry_parts(entry)
             role = _entry_role(entry)
+            # Legacy transcripts can end with extra headers. Only a subsequent
+            # message risks associating a prompt, tool result or usage with the wrong run.
+            if conflicting_header and (role is not None or _entry_usage(entry)):
+                mixed_sessions = True
             if role == "user" and first_user_msg is None:
                 first_user_msg = _text_from_parts(parts)
             if role == "toolResult":
@@ -690,6 +707,20 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
 
     issue_id = extract_issue_id(first_user_msg) or _local_agent_id_from_session_file(path)
     session_id = session_id or path.stem
+    if session_ids is not None:
+        # A requested session can be hidden behind the first ID in a joined file.
+        if session_id not in session_ids and not (mixed_sessions and selected_header):
+            return None
+    elif window is not None:
+        if not issue_id:
+            logger.warning("Skipping OpenClaw session without issue_id: %s", session_id)
+            return None
+        if instance_ids is not None and issue_id not in instance_ids:
+            return None
+        if not _trace_started_in_window(steps, *window):
+            return None
+    if mixed_sessions:
+        raise ExtractionError(f"Found multiple OpenClaw sessions in {path}. Split the file and retry.")
     # A valid session header may appear after the steps that reference it.
     for step in steps:
         step["trace_id"] = session_id
@@ -838,9 +869,9 @@ def _iter_session_files(
     return sorted(session_files)
 
 
-def _trace_started_in_window(trace_data: dict[str, Any], start_ns: int, end_ns: int) -> bool:
+def _trace_started_in_window(steps: list[dict[str, Any]], start_ns: int, end_ns: int) -> bool:
     first_step_ts: int | None = None
-    for step in trace_data.get("steps", []):
+    for step in steps:
         if not isinstance(step, dict):
             continue
         timestamp_ns = step.get("timestamp_ns")
@@ -877,22 +908,11 @@ def iter_openclaw_jsonl_traces(
         key = (session_file.parents[3], info.st_dev, info.st_ino) if info.st_ino else session_file
         if key in seen:
             continue
-        trace_data = reconstruct_openclaw_jsonl_session(session_file)
+        trace_data = reconstruct_openclaw_jsonl_session(
+            session_file, session_ids=session_ids, instance_ids=instance_ids, window=(start_ns, end_ns)
+        )
         if trace_data is None:
             continue
-        if session_ids is not None:
-            session_id = trace_data.get("session_id")
-            if not isinstance(session_id, str) or session_id not in session_ids:
-                continue
-        else:
-            issue_id = trace_data.get("issue_id")
-            if not isinstance(issue_id, str) or not issue_id:
-                logger.warning("Skipping OpenClaw session without issue_id: %s", trace_data.get("session_id"))
-                continue
-            if instance_ids is not None and issue_id not in instance_ids:
-                continue
-            if not _trace_started_in_window(trace_data, start_ns, end_ns):
-                continue
         seen.add(key)
         traces.append(trace_data)
     traces.sort(key=lambda item: item.get("first_event_at") or "")
