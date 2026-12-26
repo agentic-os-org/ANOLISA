@@ -419,6 +419,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+In `batch_results.json`, `task_name` and `difficulty` preserve strings and
+use `""` for missing or non-string values. Quote dates such as `"2026-12-20"`
+in `task.yaml` to keep them as text. Resume checks still use the full parsed
+task definition.
+
 The grading CLI and batch workers load task graders with a fresh Python
 bytecode cache. A same-size edit within one second can otherwise leave
 a passing grade from the old source. Existing caches are left intact.

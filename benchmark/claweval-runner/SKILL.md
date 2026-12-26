@@ -51,9 +51,10 @@ number, a boolean, a list, or a mapping is treated as absent text (`""`)
 instead of leaking into per-trial reports or crashing `analyze.py` when it
 slices `judge_rubric`.
 
-`analyze.py` summary output built from `batch_results.json`
-(`report.json`, `summary.txt`, `summary.csv`) is outside this change and
-still passes `task_name`/`difficulty` through unchanged.
+New and resumed batches write `task_name` and `difficulty` as strings in
+`batch_results.json`. Missing or non-string values, including YAML dates,
+become `""`. The `analyze.py` summaries (`report.json`, `summary.txt`,
+`summary.csv`) pass through the values already stored in that file.
 
 List metadata keeps its existing rules: `scoring_components` is preserved when
 it is a list, and `primary_dimensions` keeps only non-blank string entries.
