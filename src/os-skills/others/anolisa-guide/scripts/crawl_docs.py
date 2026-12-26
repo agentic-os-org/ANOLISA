@@ -4,6 +4,7 @@ ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
 import copy
+import errno
 import json
 import os
 import re
@@ -1254,11 +1255,14 @@ def _write_text_atomic(output_path, content):
     output_path = Path(output_path)
     try:
         lstat_res = output_path.lstat()
-    except OSError:
+    except FileNotFoundError:
         mode = 0o644
     else:
         if stat.S_ISLNK(lstat_res.st_mode):
             raise OSError(f"Refusing to write through symlink: {output_path}")
+        # os.replace can silently unlink a FIFO or socket without opening it.
+        if not stat.S_ISREG(lstat_res.st_mode):
+            raise OSError(errno.EINVAL, "output is not a regular file", str(output_path))
         mode = stat.S_IMODE(lstat_res.st_mode)
 
     fd, tmp_name = tempfile.mkstemp(
