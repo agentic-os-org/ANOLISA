@@ -268,6 +268,37 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
                     self.assertIn("control characters", proc.stderr)
                     self.assertIsNone(captured)
 
+    def test_provider_rejects_c0_c1_and_del_control_chars(self) -> None:
+        for value in ("coding\x01", "coding\x1b", "coding\x7f", "coding\x80", "coding\x9f", "coding\x85"):
+            for argv in (["--provider", value], [f"--provider={value}"]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv, locale="C")
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("control characters", proc.stderr)
+                    self.assertIsNone(captured)
+
+    def test_apikey_rejects_embedded_c0_c1_and_del_control_chars(self) -> None:
+        for value in ("sk-\x01", "sk-\x1b", "sk-\x7f", "sk-\x80", "sk-\x9f", "sk\x85key"):
+            for argv in (["--apikey", value], [f"--apikey={value}"]):
+                with self.subTest(argv=argv):
+                    proc, captured = self._run_with_stub_python(argv, locale="C")
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("control characters", proc.stderr)
+                    self.assertIsNone(captured)
+
+    def test_c1_whitespace_only_values_still_report_missing_value(self) -> None:
+        for argv in (["--provider", "\x85"], ["--provider=\x85"], ["--apikey", "\x85"], ["--apikey=\x85"]):
+            with self.subTest(argv=argv):
+                proc, captured = self._run_with_stub_python(argv, locale="C")
+                self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                self.assertIn("missing value", proc.stderr)
+                self.assertIsNone(captured)
+
+    def test_apikey_leading_and_trailing_whitespace_is_still_forwarded(self) -> None:
+        proc, captured = self._run_with_stub_python(["--apikey", "\tsk-padded "], locale="C")
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(captured[1:], ["--api-key", "\tsk-padded "])
+
     def test_unicode_space_padded_alias_keeps_its_plan_endpoint_in_the_c_locale(self) -> None:
         config = self._run_real_wrapper("\u00a0coding-plan", "sk-sp-{{SECRET_9uap2tx6}}", locale="C")
         providers = config["models"]["providers"]

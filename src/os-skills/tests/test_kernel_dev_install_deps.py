@@ -21,7 +21,13 @@ KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
 REAL_TOOLS = ("grep", "dirname")
 
 
-def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subprocess.CompletedProcess[str]:
+def run_install_deps(
+    root: Path,
+    bash: str,
+    *,
+    build_dir_mode: str,
+    os_release_env: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     bindir = root / "bin"
     bindir.mkdir()
 
@@ -89,6 +95,8 @@ def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subproces
         "LC_ALL": "C",
         "TERM": "dumb",
     }
+    if os_release_env is not None:
+        env["OS_RELEASE_FILE"] = str(os_release_env)
     return subprocess.run(
         [bash, str(script)],
         cwd=str(root),
@@ -141,6 +149,20 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertIn("missing Kbuild Makefile", proc.stdout)
         self.assertIn("Installation Incomplete", proc.stdout)
 
+    def test_os_release_env_override_controls_alinux_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            other = root / "other-os-release"
+            other.write_text('NAME="Ubuntu"\nID=ubuntu\n', encoding="utf-8")
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                os_release_env=other,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Not an Alinux4 system", proc.stdout)
+
     def test_missing_build_dir_fails_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_install_deps(Path(tmp).resolve(), self.bash, build_dir_mode="missing")
@@ -148,6 +170,8 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertNotIn("Kernel build directory verified", proc.stdout)
         self.assertIn("Kernel build directory not found", proc.stdout)
         self.assertIn("Installation Incomplete", proc.stdout)
+        self.assertIn(f"kernel-devel-{KERNEL_VER}", proc.stdout)
+        self.assertIn(f"kernel-headers-{KERNEL_VER}", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,13 @@ append_option() {
   esac
 }
 
+has_control_chars() {
+  local value="$1"
+  local LC_ALL=C
+  [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
+  [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]]
+}
+
 append_provider() {
   local provider="$1"
   local normalized
@@ -67,12 +74,10 @@ append_provider() {
     echo "missing value for --provider" >&2
     exit 1
   }
-  case "$provider" in
-    *$'\n'*|*$'\r'*|*$'\v'*|*$'\f'*|*$'\x1c'*|*$'\x1d'*|*$'\x1e'*|*$'\x1f'*)
-      echo "invalid value for --provider: must not contain control characters" >&2
-      exit 1
-      ;;
-  esac
+  if has_control_chars "$provider"; then
+    echo "invalid value for --provider: must not contain control characters" >&2
+    exit 1
+  fi
   case "$normalized" in
     aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
@@ -95,6 +100,10 @@ require_nonblank_apikey() {
   trimmed="$(trim_provider_value "$value")"
   if [ -z "$trimmed" ]; then
     echo "missing value for --apikey" >&2
+    exit 1
+  fi
+  if has_control_chars "$trimmed"; then
+    echo "invalid value for --apikey: must not contain control characters" >&2
     exit 1
   fi
 }

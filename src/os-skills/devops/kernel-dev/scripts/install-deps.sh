@@ -8,7 +8,7 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-OS_RELEASE_FILE="/etc/os-release"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 usage() {
     printf '%s\n' \
@@ -150,7 +150,7 @@ if [ "$build_dir_ready" -ne 1 ]; then
     echo "${build_dir_issue}:"
     echo "  $BUILD_DIR"
     echo ""
-    echo "Install the ${KERNEL_PACKAGES[0]} package that matches the running kernel,"
+    echo "Install the matching kernel packages (${KERNEL_PACKAGES[*]}),"
     echo "then run './check-env.sh' to verify the environment."
     exit 1
 fi

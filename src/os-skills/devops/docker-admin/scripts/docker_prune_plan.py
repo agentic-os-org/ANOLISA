@@ -42,6 +42,26 @@ INVENTORY_COMMANDS = [
 VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}' | grep -E '^[0-9a-f]{64}$'"
 
 
+def _go_fractional_ns(frac_str, unit_ns):
+    """Match Go time.ParseDuration's float64 fractional-nanosecond truncation."""
+    x = 0
+    scale = 1.0
+    overflow = False
+    for digit in frac_str:
+        if overflow:
+            continue
+        if x > ((1 << 63) - 1) // 10:
+            overflow = True
+            continue
+        y = x * 10 + (ord(digit) - 48)
+        if y > 1 << 63:
+            overflow = True
+            continue
+        x = y
+        scale *= 10.0
+    return int(float(x) * (float(unit_ns) / scale))
+
+
 def _duration_fits_go_int64(value):
     """Return True when a Go duration string fits within signed int64 nanoseconds."""
     total_ns = 0
@@ -54,10 +74,7 @@ def _duration_fits_go_int64(value):
         if total_ns > _MAX_INT64:
             return False
         if frac_str:
-            # Largest unit is 3.6e12 ns, so 14 fractional digits suffice for exact
-            # integer-nanosecond truncation without unbounded int() conversion.
-            frac_prefix = frac_str[:14]
-            total_ns += (int(frac_prefix) * unit_ns) // (10 ** len(frac_prefix))
+            total_ns += _go_fractional_ns(frac_str, unit_ns)
             if total_ns > _MAX_INT64:
                 return False
     return True
