@@ -1026,6 +1026,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn payload_redaction_removes_quoted_secrets_with_delimiters() -> Result<()> {
+        let judge = judge(Duration::from_secs(1))?;
+        let marker = "[REDACTED]__ASC_OPAQUE_00000000_00000001__";
+        let mut payload = json!({
+            "debug": "token = \"secret,with,commas\"",
+            "catalog": {
+                "source:scripts/redact.py:1": format!("password = \"{marker}\""),
+                "event:1": "password = 'abc;def}'",
+            },
+        });
+        redact_payload(&mut payload, &judge.model)?;
+        assert_eq!(payload["debug"], "token = \"[REDACTED]\"");
+        assert_eq!(payload["catalog"]["event:1"], "password = '[REDACTED]'");
+        assert_eq!(
+            payload["catalog"]["source:scripts/redact.py:1"],
+            format!("password = \"{marker}\"")
+        );
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("secret,with,commas"));
+        assert!(!serialized.contains("abc;def}"));
+        Ok(())
+    }
+
     fn response(
         value: std::result::Result<Value, RemoteError>,
     ) -> mpsc::Receiver<std::result::Result<Value, RemoteError>> {

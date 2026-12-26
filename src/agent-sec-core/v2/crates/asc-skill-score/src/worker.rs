@@ -1536,6 +1536,43 @@ mod tests {
     }
 
     #[test]
+    fn worker_logs_redact_quoted_secrets_through_the_closing_quote() -> Result<()> {
+        let model = model()?;
+        let raw = concat!(
+            "diagnostic: token = \"secret,with,commas\"\n",
+            "password = 'abc;def}'  # keep\n",
+            "token = \"[REDACTED]\"\n",
+        );
+        let output = redact_evidence(
+            Path::new("worker-output.log"),
+            raw.as_bytes().to_vec(),
+            &model,
+            &mut EvidenceBudget::default(),
+        )?;
+        let log = std::str::from_utf8(&output).expect("UTF-8 log");
+        assert_eq!(
+            log,
+            concat!(
+                "diagnostic: token = \"[REDACTED]\"\n",
+                "password = '[REDACTED]'  # keep\n",
+                "token = \"[REDACTED]\"\n",
+            )
+        );
+        assert!(!log.contains("secret,with,commas") && !log.contains("abc;def}"));
+
+        let record = br#"{"message":"token = \"secret,with,commas\""}"#;
+        let output = redact_evidence(
+            Path::new("events.jsonl"),
+            record.to_vec(),
+            &model,
+            &mut EvidenceBudget::default(),
+        )?;
+        let record: Value = serde_json::from_slice(&output)?;
+        assert_eq!(record["message"], "token = \"[REDACTED]\"");
+        Ok(())
+    }
+
+    #[test]
     fn invalid_lines_and_oversized_top_or_nested_json_discard_the_request() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let model = model()?;
