@@ -206,8 +206,9 @@ impl PostToolPipeline {
             && !command_document
             && !vcs_status_candidate
             && !vcs_log_candidate
-            && !html_candidate
-            && !browser_snapshot_candidate
+            // File reads and disabled domains must keep the whole document.
+            // Use the original detection before the snapshot label is hidden.
+            && !matches!(detected, ContentType::Html | ContentType::BrowserSnapshot)
             && !json_candidate
             && !tabular_candidate
             && request.capabilities.replace_with_text;
