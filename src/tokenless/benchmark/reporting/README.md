@@ -133,8 +133,10 @@ names or identifiers to the output denylist; these values are not logged.
 Pattern checks cannot recognize every possible person's name: the conservative
 field selection and anonymized labels are required, not replaced by regexes.
 Raw input files stay private and retain their original bytes for reproducibility.
-`--verbose` sends tracebacks to private stderr for debugging; they may contain
-input paths and must not be shared publicly. Normal validation errors identify
+If a write fails before publication, the generator tries to remove both staged
+files and keeps the previous reports. A cleanup warning gives the number of
+files left behind. Only `--verbose` includes their paths. Keep verbose stderr
+private because tracebacks may also contain input paths. Normal validation errors identify
 the layer and offending row/field without exposing source content. Unknown
 restriction notes are visibly marked as an unregistered note, not silently lost.
 L4 usage sums only selected instances and displays excluded-instance counts,
