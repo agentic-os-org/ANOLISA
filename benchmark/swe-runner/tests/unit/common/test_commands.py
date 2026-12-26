@@ -21,6 +21,7 @@ import logging
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -30,6 +31,31 @@ from swe_runner.common.commands import run_command
 from swe_runner.common.models import AgentConfig, AgentResult, OutputConfig, Settings, SWEInstance
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
 from swe_runner.run.workspace.docker import DockerManager
+
+
+@pytest.mark.parametrize("args", ["echo hello", b"echo", bytearray(b"echo"), memoryview(b"echo")])
+def test_run_command_rejects_scalar_arguments_before_launch(args: Any) -> None:
+    with patch("swe_runner.common.commands.subprocess.run") as launch:
+        with pytest.raises(TypeError, match="sequence of arguments"):
+            run_command(args)
+        launch.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [[], (), iter(())])
+def test_run_command_rejects_empty_arguments_before_launch(args: Any) -> None:
+    with patch("swe_runner.common.commands.subprocess.run") as launch:
+        with pytest.raises(ValueError, match="must not be empty"):
+            run_command(args)
+        launch.assert_not_called()
+
+
+def test_run_command_keeps_iterable_and_path_arguments(tmp_path: Path) -> None:
+    args: Any = (arg for arg in ("echo", tmp_path))
+    with patch("swe_runner.common.commands.subprocess.run") as launch:
+        launch.return_value = MagicMock(stdout="", stderr="", returncode=0)
+        result = run_command(args)
+        assert result.args == ("echo", tmp_path)
+        assert launch.call_args.args[0] == ["echo", tmp_path]
 
 
 def test_run_command_normalizes_text_output() -> None:

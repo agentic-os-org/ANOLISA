@@ -84,6 +84,9 @@ def run_command(
 ) -> CommandResult:
     """Run a text command and return a normalized result.
 
+    Pass a nonempty sequence of arguments. Bare strings and byte buffers
+    are rejected before launching the subprocess.
+
     ``subprocess`` exceptions are intentionally preserved so callers can map
     them to their own domain errors; nonzero checked exits raise
     :class:`CommandExecutionError` (a ``subprocess.CalledProcessError``
@@ -93,8 +96,12 @@ def run_command(
     translation and decodes it with surrogateescape. Stderr and failed
     commands still use the configured diagnostic error policy.
     """
-    resolved_cwd = resolve_directory_path(cwd, label="cwd") if cwd is not None else None
+    if isinstance(args, (str, bytes, bytearray, memoryview)):
+        raise TypeError("run_command expects a sequence of arguments, not a string or byte buffer")
     normalized_args = tuple(args)
+    if not normalized_args:
+        raise ValueError("Command arguments must not be empty")
+    resolved_cwd = resolve_directory_path(cwd, label="cwd") if cwd is not None else None
     if preserve_newlines or preserve_stdout_bytes:
         # Text mode translates CRLF and bare CR even on Linux. For data
         # such as a diff, those bytes can be part of a hunk's context.
