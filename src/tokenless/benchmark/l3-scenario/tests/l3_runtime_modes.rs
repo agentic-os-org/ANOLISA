@@ -4,14 +4,49 @@
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[test]
-fn independent_runtime_modes_keep_comparison_and_semantic_unmeasured() {
+fn test_directory(label: &str) -> TestDirectory {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("l3-runtime-{}-{stamp}", std::process::id()));
-    let _cleanup = TestDirectory(root.clone());
+    let root = std::env::temp_dir().join(format!("l3-{label}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    TestDirectory(root)
+}
+
+#[test]
+fn empty_report_dirs_do_not_overwrite_existing_report() {
+    let directory = test_directory("empty-report");
+    let prior = directory.0.join("report.json");
+    let original = "prior scenario report";
+    std::fs::write(&prior, original).unwrap();
+
+    for (args, setting) in [
+        (&["--report-dir", ""][..], "--report-dir"),
+        (&[][..], "L3_REPORT_DIR"),
+    ] {
+        let outcome = Command::new(env!("CARGO_BIN_EXE_l3_compare"))
+            .args(["--tokenless-only", "--no-probe"])
+            .args(args)
+            .env("L3_REPORT_DIR", "")
+            .current_dir(&directory.0)
+            .output()
+            .unwrap();
+        assert!(!outcome.status.success());
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        assert!(
+            stderr.contains(&format!("{setting} must not be empty")),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(&prior).unwrap(), original);
+    }
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+#[test]
+fn independent_runtime_modes_keep_comparison_and_semantic_unmeasured() {
+    let directory = test_directory("runtime");
+    let root = &directory.0;
     let assets = tokenless_l3_bench::l3::asset::load_all(
         &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"),
     )
@@ -23,6 +58,7 @@ fn independent_runtime_modes_keep_comparison_and_semantic_unmeasured() {
             .args(["--tokenless-only", "--no-probe", "--report-dir"])
             .arg(&output)
             .env("HEADROOM_PYTHON", "/fixture/comparator-must-not-be-started")
+            .env("L3_REPORT_DIR", "")
             .env_remove("DASHSCOPE_API_KEY");
         if recovery {
             command.arg("--recovery");
