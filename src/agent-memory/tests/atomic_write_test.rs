@@ -236,6 +236,86 @@ fn atomic_write_preserves_metadata_and_replaces_only_named_link() {
 }
 
 #[test]
+fn restore_lock_blocks_revert_even_when_staged_in_git() {
+    let (_tmp, svc) = setup_with_git(true);
+    svc.write("doc.md", "committed", false).unwrap();
+    let path = svc.mount.root.join("doc.md");
+    std::fs::write(&path, "local").unwrap();
+    let lock = exclusive_restore_lock(&svc);
+    let err = safe_fs::write_atomic(
+        svc.mount.root_fd.as_fd(),
+        Path::new(".git"),
+        Path::new("doc.md"),
+        b"replacement",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("retry"), "{err}");
+    let err = svc.mem_revert("doc.md").unwrap_err();
+    assert!(err.to_string().contains("retry"), "{err}");
+    assert_eq!(svc.read("doc.md").unwrap(), "local");
+    std::fs::remove_file(&path).unwrap();
+    assert!(svc.mem_revert("doc.md").is_err());
+    assert!(!path.exists());
+    drop(lock);
+    svc.mem_revert("doc.md").unwrap();
+    assert_eq!(svc.read("doc.md").unwrap(), "committed");
+}
+
+#[test]
+fn restore_lock_allows_consent_revocation() {
+    use agent_memory::tools::memory_sovereignty::memory_consent;
+    let (_tmp, svc) = setup();
+    memory_consent(&svc, Some("allow"), None).unwrap();
+    let _lock = exclusive_restore_lock(&svc);
+    memory_consent(&svc, Some("deny"), None).unwrap();
+    let consent = memory_consent(&svc, None, None).unwrap();
+    assert!(
+        consent.contains("deny") && !consent.contains("allow"),
+        "{consent}"
+    );
+}
+
+#[test]
+fn restore_lock_blocks_import_before_wipe() {
+    use agent_memory::tools::memory_export::{ExportFilter, memory_export};
+    let (_tmp, svc) = setup();
+    svc.write("doc.md", "original", false).unwrap();
+    let archive = memory_export(&svc, &ExportFilter::default()).unwrap();
+    svc.write("later.md", "saved", false).unwrap();
+    let _lock = exclusive_restore_lock(&svc);
+    memory_import(&svc, &archive, ImportStrategy::Overwrite, true).unwrap();
+    let err = memory_import(&svc, &archive, ImportStrategy::Overwrite, false).unwrap_err();
+    assert!(err.to_string().contains("retry"), "{err}");
+    assert_eq!(svc.read("later.md").unwrap(), "saved");
+}
+
+fn exclusive_restore_lock(svc: &MemoryService) -> nix::fcntl::Flock<std::fs::File> {
+    use nix::fcntl::{Flock, FlockArg};
+    let file = std::fs::File::open(svc.mount.meta_dir.join(".restore.lock")).unwrap();
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap()
+}
+
+#[test]
+fn atomic_write_respects_the_restore_lock() {
+    let (_tmp, svc) = setup();
+    svc.write("target.md", "old", false).unwrap();
+    let replace = || {
+        safe_fs::write_atomic(
+            svc.mount.root_fd.as_fd(),
+            Path::new(svc.mount.meta_dir_name()),
+            Path::new("target.md"),
+            b"new",
+        )
+    };
+    let lock = exclusive_restore_lock(&svc);
+    assert!(replace().unwrap_err().to_string().contains("retry"));
+    assert_eq!(svc.read("target.md").unwrap(), "old");
+    drop(lock);
+    replace().unwrap();
+    assert_eq!(svc.read("target.md").unwrap(), "new");
+}
+
+#[test]
 fn atomic_write_rejects_symlinks_and_directories() {
     let tmp = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

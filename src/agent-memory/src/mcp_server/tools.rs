@@ -55,7 +55,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Write a UTF-8 text file. Creates parent directories. Set overwrite=true to replace existing."
+        description = "Write a UTF-8 text file. Creates parent directories. Set overwrite=true to replace existing. Retry after any active snapshot restore or reclaim finishes."
     )]
     async fn mem_write(
         &self,
@@ -69,7 +69,9 @@ impl MemoryMcpServer {
             .map_err(|e| fmt_err("write failed", e))
     }
 
-    #[tool(description = "Append UTF-8 text to a file (creates if missing).")]
+    #[tool(
+        description = "Append UTF-8 text to a file (creates if missing). Retry after any active snapshot restore or reclaim finishes."
+    )]
     async fn mem_append(
         &self,
         #[tool(param)] path: String,
@@ -82,7 +84,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Replace exactly one occurrence of old_str with new_str in a file. Errors if old_str matches zero or multiple times, including overlapping matches."
+        description = "Replace exactly one occurrence of old_str with new_str in a file. Errors if old_str matches zero or multiple times, including overlapping matches. Retry after any active snapshot restore or reclaim finishes."
     )]
     async fn mem_edit(
         &self,
@@ -375,7 +377,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Restore a snapshot by id. All current files (except .anolisa/) are replaced by the archive contents. Fails before changing files if another snapshot restore or reclaim holds this mount's lock, including in another process; retry after it finishes. Each top-level entry is swapped via a single rename(2): a crash mid-restore leaves the prior state intact with hidden `.<id>.rollback.*` entries under .anolisa/. Concurrent reads of an individual path see either old or new content (or briefly ENOENT during that path's rename window), never a half-written file."
+        description = "Restore a snapshot by id. All current files (except .anolisa/) are replaced by the archive contents. Fails before changing files if another restore, reclaim, mem_write, mem_edit, mem_append, mem_revert or mem_import holds the mount lock, including in another process. Retry after it finishes. Pause heavy writes if necessary. Each top-level entry is swapped via a single rename(2): a crash mid-restore leaves the prior state intact with hidden `.<id>.rollback.*` entries under .anolisa/. Concurrent reads of an individual path see either old or new content (or briefly ENOENT during that path's rename window), never a half-written file."
     )]
     async fn mem_snapshot_restore(&self, #[tool(param)] id: String) -> ToolResult {
         self.svc
@@ -403,7 +405,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Restore a single file's working-tree content from HEAD without changing the Git index or committing other files. Returns the source commit hash. Useful for undoing an uncommitted edit. Errors when git versioning isn't enabled."
+        description = "Restore a single file's working-tree content from HEAD without changing the Git index or committing other files. Returns the source commit hash. Useful for undoing an uncommitted edit. Errors when git versioning isn't enabled. Retry after any active snapshot restore or reclaim finishes."
     )]
     async fn mem_revert(&self, #[tool(param)] path: String) -> ToolResult {
         self.svc
@@ -513,7 +515,7 @@ impl MemoryMcpServer {
     }
 
     #[tool(
-        description = "Import memories from AMA JSON. Strategy: 'skip-existing' (default) or 'overwrite'. Set dry_run=true for preview."
+        description = "Import memories from AMA JSON. Strategy: 'skip-existing' (default) or 'overwrite'. Set dry_run=true for preview. For a busy mount, retry after restore or reclaim finishes."
     )]
     async fn mem_import(
         &self,

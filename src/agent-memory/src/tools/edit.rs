@@ -16,6 +16,7 @@ const TOOL: &str = "mem_edit";
 ///   → ambiguity error.
 /// - `new_str` may be empty (deletion).
 pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Result<()> {
+    let _restore_guard = super::guard_file_write(svc, TOOL, path)?;
     let resolved = match resolve_path(&svc.mount, path) {
         Ok(p) => p,
         Err(e) => {

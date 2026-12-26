@@ -30,6 +30,7 @@ pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
         return Err(err);
     }
 
+    let _restore_guard = super::guard_file_write(svc, TOOL, path)?;
     let resolved = match resolve_for_create(&svc.mount, path) {
         Ok(p) => p,
         Err(e) => {

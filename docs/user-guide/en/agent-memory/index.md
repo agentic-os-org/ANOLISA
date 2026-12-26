@@ -433,15 +433,19 @@ and do not block new restores. Restore does not automatically delete retained
 trash or rollback data. Manual purging of read-only directories may require
 restoring owner write permission first.
 
-Restores and snapshot reclamation share a per-mount lock across `serve` processes.
-If that lock is busy, restore fails before changing files with
-`another snapshot restore or reclaim is in progress`; retry after the operation
-finishes. Reclamation skips that mount-open sweep if it cannot acquire the lock.
+Restores and snapshot reclamation take an exclusive lock across `serve` processes
+on the same mount. `mem_write`, `mem_edit`, `mem_append`, `mem_revert` and
+non-preview `mem_import` calls take shared locks. Import holds the lock from
+before backup and clearing through the last entry. A conflicting operation
+fails before changing files. Retry after the holder finishes. Continuous
+writes can cause repeated failures, so pause them before retrying a restore.
+Reclamation skips a busy mount. Consent updates remain available.
 The lock is released when its holder exits, but `.anolisa/.restore.lock` remains:
 do not delete this file while any process is using the mount. Restart all `serve`
 processes sharing the mount after upgrading, since older versions ignore the lock.
-This coordination covers restores and reclamation; pause other file writers when
-you need the restored tree to remain unchanged.
+Pause uncoordinated writers such as `mem_remove`, `mem_promote`, background
+consolidation and external programs during restore. A later restore can still
+replace a completed write.
 
 ### Sovereignty & import/export (13)
 

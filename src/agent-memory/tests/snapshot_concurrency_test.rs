@@ -139,6 +139,48 @@ async fn two_servers_restore_different_snapshots() {
 }
 
 #[tokio::test]
+async fn file_writes_respect_a_restore_lock_held_by_another_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut agent = McpAgent::spawn(tmp.path(), ENV).await;
+    let root = tmp.path().join("user-tester");
+    std::fs::write(root.join("doc.md"), "live").unwrap();
+    let snapshot = agent.call_json("mem_snapshot", json!({})).await;
+    let file = File::open(root.join(".anolisa/.restore.lock")).unwrap();
+    let lock = Flock::lock(file, FlockArg::LockExclusiveNonblock).unwrap();
+    for (tool, args) in [
+        ("mem_write", json!({"path":"new/a.md","content":"new"})),
+        (
+            "mem_write",
+            json!({"path":"doc.md","content":"new","overwrite":true}),
+        ),
+        (
+            "mem_edit",
+            json!({"path":"doc.md","old_str":"live","new_str":"new"}),
+        ),
+        ("mem_append", json!({"path":"doc.md","content":"!"})),
+    ] {
+        let result = agent.call(tool, args).await;
+        assert!(result.contains("retry"), "{tool}: {result}");
+    }
+    assert!(!root.join("new").exists());
+    let doc = root.join("doc.md");
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "live");
+
+    let file = Flock::unlock(lock).unwrap();
+    let writer = Flock::lock(file, FlockArg::LockSharedNonblock).unwrap();
+    agent
+        .call("mem_append", json!({"path":"doc.md","content":"!"}))
+        .await;
+    let result = agent
+        .call("mem_snapshot_restore", json!({"id": snapshot["id"]}))
+        .await;
+    assert!(result.contains("retry"), "{result}");
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "live!");
+    drop(writer);
+    agent.cleanup().await;
+}
+
+#[tokio::test]
 async fn busy_restore_preserves_live_and_staging_files_then_retries() {
     let tmp = tempfile::tempdir().unwrap();
     let mut agent = McpAgent::spawn(tmp.path(), ENV).await;
