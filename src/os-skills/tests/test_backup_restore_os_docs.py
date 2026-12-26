@@ -12,10 +12,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-DOC = (
-    Path(__file__).resolve().parents[1]
-    / "system-admin/backup-restore/references/os.md"
-)
+SKILL_DIR = Path(__file__).resolve().parents[1] / "system-admin/backup-restore"
+DOC = SKILL_DIR / "references/os.md"
+SCRIPT = SKILL_DIR / "scripts/lvm_snapshot_backup.sh"
 VIRTUAL = ("proc", "sys", "dev", "run", "tmp", "mnt", "media")
 
 
@@ -43,6 +42,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         self.stubs.mkdir()
         self.log = self.root / "log"
         self.log.touch()
+        self.mount_point = self.root / "snap"
         self._stub("sudo", '"$@"')
         self._stub("mount", 'echo "mount $*" >> "$LOG"; [ -d "${!#}" ]')
 
@@ -51,10 +51,12 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         path.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
         path.chmod(0o755)
 
-    def _run(self, script: str) -> subprocess.CompletedProcess:
+    def _run(self, script: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = {"PATH": f"{self.stubs}:{os.environ['PATH']}", "LOG": str(self.log)}
+        env.update(extra_env or {})
         return subprocess.run(
             ["bash", "-c", script],
-            env={"PATH": f"{self.stubs}:{os.environ['PATH']}", "LOG": str(self.log)},
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -121,26 +123,78 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
                     self.assertIn(f"'/{name}/*'", excludes)
                     self.assertNotIn(f"/{name}", excludes)
 
-    def _snapshot_backup(self, fs_type: str, mount_status: int = 0) -> list[str]:
+    def _snapshot_backup(
+        self,
+        fs_type: str,
+        mount_status: int = 0,
+        *,
+        tar_status: int = 0,
+        umount_status: int = 0,
+        lvremove_status: int = 0,
+    ) -> tuple[subprocess.CompletedProcess, list[str]]:
         self.log.write_text("", encoding="utf-8")
-        for name in ("lvs", "vgs", "lvcreate", "umount", "lvremove", "mkdir"):
+        for name in ("lvs", "vgs", "lvcreate"):
             self._stub(name, "exit 0")
         self._stub("blkid", f"echo {fs_type}")
         self._stub("mount", f'echo "mount $*" >> "$LOG"; exit {mount_status}')
-        self._stub("tar", 'echo "tar" >> "$LOG"')
-        self._run(_block("方法四：LVM 快照（适用于 LVM 环境）"))
-        return self.log.read_text(encoding="utf-8").splitlines()
+        self._stub("umount", f'echo "umount $*" >> "$LOG"; exit {umount_status}')
+        self._stub("lvremove", f'echo "lvremove $*" >> "$LOG"; exit {lvremove_status}')
+        self._stub("tar", f'echo "tar" >> "$LOG"; exit {tar_status}')
+        script = _block("方法四：LVM 快照（适用于 LVM 环境）").replace(
+            "scripts/lvm_snapshot_backup.sh", SCRIPT.as_posix()
+        )
+        proc = self._run(
+            script,
+            {
+                "BACKUP_DIR": str(self.root / "backups/system"),
+                "MOUNT_POINT": str(self.mount_point),
+                "SNAPSHOT_NAME": "root_snap",
+                "SNAPSHOT_SIZE": "5G",
+                "SOURCE_LV": "/dev/aliyun_vg/root",
+                "SNAPSHOT_LV": "/dev/aliyun_vg/root_snap",
+            },
+        )
+        return proc, self.log.read_text(encoding="utf-8").splitlines()
 
     def test_snapshot_uses_nouuid_only_for_xfs(self) -> None:
         for fs_type, options in (("xfs", "ro,nouuid"), ("ext4", "ro")):
             with self.subTest(fs_type=fs_type):
+                proc, lines = self._snapshot_backup(fs_type)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(
-                    self._snapshot_backup(fs_type),
-                    [f"mount -o {options} /dev/aliyun_vg/root_snap /mnt/snap", "tar"],
+                    lines,
+                    [
+                        f"mount -o {options} /dev/aliyun_vg/root_snap {self.mount_point}",
+                        "tar",
+                        f"umount {self.mount_point}",
+                        "lvremove -f /dev/aliyun_vg/root_snap",
+                    ],
                 )
 
     def test_failed_snapshot_mount_does_not_create_an_empty_backup(self) -> None:
-        self.assertNotIn("tar", self._snapshot_backup("xfs", mount_status=32))
+        proc, lines = self._snapshot_backup("xfs", mount_status=32)
+        self.assertEqual(proc.returncode, 32, proc.stderr)
+        self.assertNotIn("tar", lines)
+        self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
+
+    def test_snapshot_tar_failure_keeps_exit_code_and_cleans_up(self) -> None:
+        proc, lines = self._snapshot_backup("ext4", tar_status=7)
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        self.assertIn(f"umount {self.mount_point}", lines)
+        self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
+
+    def test_snapshot_umount_failure_keeps_snapshot_and_reports_path(self) -> None:
+        proc, lines = self._snapshot_backup("ext4", umount_status=32)
+        self.assertEqual(proc.returncode, 32, proc.stderr)
+        self.assertIn(f"umount {self.mount_point}", lines)
+        self.assertNotIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
+        self.assertIn("/dev/aliyun_vg/root_snap", proc.stdout + proc.stderr)
+
+    def test_snapshot_lvremove_failure_reports_snapshot_path(self) -> None:
+        proc, lines = self._snapshot_backup("ext4", lvremove_status=5)
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        self.assertIn("lvremove -f /dev/aliyun_vg/root_snap", lines)
+        self.assertIn("/dev/aliyun_vg/root_snap", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
