@@ -1,0 +1,56 @@
+rule_id: shell-tls-bypass
+cwe_id: CWE-295
+desc_en: >-
+  Command disables TLS/SSL certificate verification via curl, wget,
+  or NODE_TLS_REJECT_UNAUTHORIZED, enabling man-in-the-middle attacks.
+desc_zh: >-
+  命令通过 curl、wget 或 NODE_TLS_REJECT_UNAUTHORIZED 禁用 TLS/SSL 证书验证，存在中间人攻击风险。
+regex: |-
+  \bcurl\b(?:(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^- \t\r\n;|&"'][^ \t\r\n;|&"']*
+  |-[BGIJLMNORSVWZafghijklnpqsv0-9]+
+  |-[BGIJLMNORSVWZafghijklnpqsv0-9]*[ACDEFHKPQTUXYbcdemortuwxyz](?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)
+  |-[BGIJLMNORSVWZafghijklnpqsv0-9]*[ACDEFHKPQTUXYbcdemortuwxyz](?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)
+  |--(?:user-agent|proxy-user|proxy-cacert|proxy-cert|proxy-key|proxy-pass|proxy-ciphers|proxy|
+  config|output-document|output-dir|output|header|data(?:-[a-z-]+)?|request|upload-file|
+  user|password|referer|form(?:-string)?|url|cacert|capath|cert|cert-type|key|key-type|
+  resolve|connect-to|write-out|keepalive-time|max-time|connect-timeout|
+  retry-delay|retry-max-time|retry|interface|limit-rate|max-redirs|max-filesize|range|
+  time-cond|quote|pass|ciphers|engine|pinnedpubkey|socks5|preproxy|unix-socket|
+  abstract-unix-socket|dns-servers|local-port|mail-from|mail-rcpt|ftp-account|ftp-method|
+  ftp-port|telnet-option|oauth2-bearer|aws-sigv4|stderr|trace|trace-ascii|etag-save|
+  etag-compare|netrc-file|variable|expand-url|expand-data|tls-max|expect100-timeout|
+  speed-limit|speed-time)(?:=(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+))
+  |--(?!(?:user-agent|proxy-user|proxy-cacert|proxy-cert|proxy-key|proxy-pass|proxy-ciphers|proxy|
+  config|output-document|output-dir|output|header|data(?:-[a-z-]+)?|request|upload-file|
+  user|password|referer|form(?:-string)?|url|cacert|capath|cert|cert-type|key|key-type|
+  resolve|connect-to|write-out|keepalive-time|max-time|connect-timeout|
+  retry-delay|retry-max-time|retry|interface|limit-rate|max-redirs|max-filesize|range|
+  time-cond|quote|pass|ciphers|engine|pinnedpubkey|socks5|preproxy|unix-socket|
+  abstract-unix-socket|dns-servers|local-port|mail-from|mail-rcpt|ftp-account|ftp-method|
+  ftp-port|telnet-option|oauth2-bearer|aws-sigv4|stderr|trace|trace-ascii|etag-save|
+  etag-compare|netrc-file|variable|expand-url|expand-data|tls-max|expect100-timeout|
+  speed-limit|speed-time)(?:[ \t]|=|\\\r?\n|$))[A-Za-z0-9][A-Za-z0-9-]*(?:=(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+))?
+  ))*(?:[ \t]|\\\r?\n)+(?:-[BGIJLMNORSVWZafghijklnpqsv0-9]*k[BGIJLMNORSVWZafghijklnpqsv0-9]*(?:[ACDEFHKPQTUXYbcdemortuwxyz](?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+|(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)))?|--insecure)(?:[ \t\r\n;&|<>"')]|$)
+  |\bwget\b(?:(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^- \t\r\n;|&"'][^ \t\r\n;|&"']*
+  |-[CEFGHJKLMNSVWYZbcdfghjkmnpqrsuvxyz0-9]+
+  |-[CEFGHJKLMNSVWYZbcdfghjkmnpqrsuvxyz0-9]*[ABDIOPQRTUXaeilotw](?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)
+  |-[CEFGHJKLMNSVWYZbcdfghjkmnpqrsuvxyz0-9]*[ABDIOPQRTUXaeilotw](?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)
+  |--(?:user-agent|output-document|output-file|append-output|input-file|header|post-data|
+  post-file|body-data|body-file|method|directory-prefix|tries|timeout|waitretry|wait|referer|
+  user|password|http-user|http-password|ca-certificate|ca-directory|certificate|private-key|
+  load-cookies|save-cookies|execute|domains|exclude-domains|include-directories|
+  exclude-directories|accept|reject|quota|level|max-redirect|proxy-user|proxy-password|
+  dns-timeout|connect-timeout|read-timeout|limit-rate|bind-address|local-encoding|
+  remote-encoding|restrict-file-names|cut-dirs|base|config|progress|secure-protocol|
+  crl-file|random-file|egd-file|default-page)(?:=(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+)|(?:[ \t]|\\\r?\n)+(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+))
+  |--(?!(?:user-agent|output-document|output-file|append-output|input-file|header|post-data|
+  post-file|body-data|body-file|method|directory-prefix|tries|timeout|waitretry|wait|referer|
+  user|password|http-user|http-password|ca-certificate|ca-directory|certificate|private-key|
+  load-cookies|save-cookies|execute|domains|exclude-domains|include-directories|
+  exclude-directories|accept|reject|quota|level|max-redirect|proxy-user|proxy-password|
+  dns-timeout|connect-timeout|read-timeout|limit-rate|bind-address|local-encoding|
+  remote-encoding|restrict-file-names|cut-dirs|base|config|progress|secure-protocol|
+  crl-file|random-file|egd-file|default-page)(?:[ \t]|=|\\\r?\n|$))[A-Za-z0-9][A-Za-z0-9-]*(?:=(?:"[^"\n]*"|'[^'\n]*'|[^ \t\r\n;|&"']+))?
+  ))*(?:[ \t]|\\\r?\n)+--no-check-certificate(?:[ \t\r\n;&|<>"')]|$)
+  |\bNODE_TLS_REJECT_UNAUTHORIZED[ \t]*=[ \t]*(?:0|'0'|"0")(?:[ \t\r\n;&|<>"')]|$)
+severity: warn

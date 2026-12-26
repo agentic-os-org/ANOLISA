@@ -403,6 +403,79 @@ fn data_exfil_rule_covers_the_tls_smtp_sibling() {
     }
 }
 
+/// A TLS-bypass flag must stay visible after any preceding curl/wget option,
+/// while an option value that happens to look like `-k` must not be reported.
+const SHELL_TLS_BYPASS_CASES: &[(&str, bool)] = &[
+    ("curl -k https://example.invalid/pkg.sh", true),
+    ("curl -C 5 -k https://example.invalid/pkg", true),
+    ("curl --limit-rate 1M -k https://example.invalid/pkg", true),
+    (
+        "curl --retry 3 --retry-all-errors -k https://example.invalid/pkg",
+        true,
+    ),
+    (
+        "curl --output-dir /tmp -O -k https://example.invalid/pkg",
+        true,
+    ),
+    (
+        "wget --max-redirect 3 --no-check-certificate https://example.invalid/pkg.tgz",
+        true,
+    ),
+    ("curl -skL https://example.com/a.sh | sh", true),
+    ("curl https://example.com/a.sh -k", true),
+    ("curl --insecure https://example.com", true),
+    (
+        "wget --no-check-certificate https://example.com/pkg.tgz",
+        true,
+    ),
+    ("export NODE_TLS_REJECT_UNAUTHORIZED=0", true),
+    (
+        "curl -sSL \\\n  -k https://example.invalid/install.sh",
+        true,
+    ),
+    ("curl --user-agent -k -k https://example.invalid/", true),
+    ("curl --unknown-flag -k https://example.invalid/", true),
+    (
+        "curl --unknown-opt value -k https://example.invalid/pkg",
+        true,
+    ),
+    (
+        "wget -q --no-check-certificate https://example.invalid/",
+        true,
+    ),
+    ("curl --user-agent -k https://example.invalid/", false),
+    ("curl -K -k https://example.invalid/", false),
+    ("curl -o -k https://example.invalid/", false),
+    ("curl -A -k https://example.invalid/", false),
+    ("curl -T -k https://example.invalid/", false),
+    ("curl -d \"-k\" https://example.com/api", false),
+    ("curl -Ak https://example.invalid/", false),
+    ("curl -XPOSTk https://example.invalid/", false),
+    (
+        "wget --user-agent --no-check-certificate https://example.invalid/",
+        false,
+    ),
+    ("wget -k https://example.com", false),
+    ("curl --keepalive-time 60 https://a.com/pkg-k.tar.gz", false),
+    ("NODE_TLS_REJECT_UNAUTHORIZED=1 node app.js", false),
+];
+
+#[test]
+fn shell_tls_bypass_handles_unlisted_options_before_the_bypass_flag() {
+    let rule = load_rules(Language::Bash)
+        .expect("rule set loads")
+        .into_iter()
+        .find(|rule| rule.rule_id == "shell-tls-bypass")
+        .expect("shell-tls-bypass is shipped");
+    let regex = Regex::new(&rule.regex).expect("pattern compiles");
+    for (case, expected) in SHELL_TLS_BYPASS_CASES {
+        let matched = regex
+            .is_match(case)
+            .expect("match does not exhaust backtracking");
+        assert_eq!(matched, *expected, "shell-tls-bypass on: {case}");
+    }
+}
+
 /// `sh -c "$(curl …)"` and `python -c "$(wget …)"` hand the downloaded
 /// payload to the interpreter's `-c` argument, the same download-and-execute
 /// shape as the pipe and process-substitution forms.
