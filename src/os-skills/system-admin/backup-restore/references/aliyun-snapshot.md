@@ -19,11 +19,11 @@
 aliyun-cli 返回 JSON，用 python3 解析比 grep 更可靠：
 
 ```bash
-# 用法：echo "$JSON" | json_get '.SnapshotId'
-json_get() {
-    python3 -c "import sys,json; d=json.load(sys.stdin); print(eval('d' + sys.argv[1].replace('.','[\"') .replace('[\"','[\"',1) + '\"]' if '.' in sys.argv[1] else 'd[\"' + sys.argv[1].lstrip('.') + '\"]'))" "$1" 2>/dev/null
-}
+# 用法：echo "$JSON" | python3 scripts/json_get.py '.SnapshotId'
+python3 scripts/json_get.py '.SnapshotId' <<< "$JSON"
 ```
+
+`json_get.py` 只按点号路径读取对象字段，不使用 `eval`；缺少字段、路径为空或中间值不是对象时会输出错误并以非零状态退出。详细说明见 `references/json-get-helper.md`。
 
 如果系统有 `jq`（`sudo yum install -y jq`），可以直接用 `jq -r '.SnapshotId'`，更简洁。下面的示例同时提供两种写法。
 
