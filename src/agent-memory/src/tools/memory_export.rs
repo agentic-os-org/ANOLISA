@@ -16,6 +16,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::os::fd::AsFd;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -183,14 +184,35 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             continue;
         }
 
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
+        let rel = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        let rel_path = rel.to_string_lossy().to_string();
 
-        let mut content = std::fs::read_to_string(path)
-            .map_err(|e| export_io_error(svc, &rel_path, "cannot read", e))?;
+        // Read via the mount root fd with openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
+        // so a file or ancestor swapped for a symlink after WalkDir discovery cannot
+        // exfiltrate files outside the mount. Pass the raw `rel` bytes rather than
+        // lossy `rel_path` so non-UTF-8 filenames still resolve.
+        let mut content = match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel) {
+            Ok(c) => c,
+            Err(MemoryError::Io(e)) => {
+                return Err(export_io_error(svc, &rel_path, "cannot read", e));
+            }
+            Err(MemoryError::NotFound(_)) => {
+                return Err(export_io_error(
+                    svc,
+                    &rel_path,
+                    "cannot read",
+                    std::io::Error::from_raw_os_error(nix::errno::Errno::ENOENT as i32),
+                ));
+            }
+            Err(e) => {
+                svc.audit_log(
+                    AuditEntry::new("mem_export")
+                        .path(&rel_path)
+                        .error(e.to_string()),
+                );
+                return Err(e);
+            }
+        };
 
         let is_task = rel_path.starts_with("tasks/");
         let (frontmatter, body) = if is_task {
@@ -427,5 +449,60 @@ mod tests {
         assert_eq!(fm.get("title").unwrap(), "Test");
         assert!(fm.contains_key("next_steps"));
         assert_eq!(body, Some("Body"));
+    }
+
+    #[test]
+    fn export_skips_symlink_entries_during_walk() {
+        // WalkDir with follow_links(false) skips symlink entries before read;
+        // safe_fs::read_to_string closes the post-walk TOCTOU window (covered
+        // directly by tests/safe_fs_tests.rs).
+        let (tmp, svc) = setup();
+        svc.write("notes/real.md", "real content", false).unwrap();
+
+        let outside_dir = tmp.path().join("outside-secret-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.md");
+        std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE").unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, svc.mount.root.join("notes/link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, svc.mount.root.join("linked-dir")).unwrap();
+
+        let exported = memory_export(&svc, &ExportFilter::default()).unwrap();
+        assert!(exported.contains("real content"));
+        assert!(
+            !exported.contains("TOP_SECRET_OUTSIDE"),
+            "symlink targets outside the mount must never be exported: {exported}"
+        );
+    }
+
+    #[test]
+    fn export_reports_io_error_for_non_utf8_markdown() {
+        let (_tmp, svc) = setup();
+        std::fs::create_dir_all(svc.mount.root.join("notes")).unwrap();
+        std::fs::write(svc.mount.root.join("notes/bad.md"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let err = memory_export(&svc, &ExportFilter::default()).unwrap_err();
+        assert!(
+            matches!(err, MemoryError::Io(ref io_err) if io_err.to_string().contains("mem_export: cannot read 'notes/bad.md'")),
+            "expected wrapped mem_export I/O error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn export_handles_non_utf8_markdown_filename() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (_tmp, svc) = setup();
+        let notes_dir = svc.mount.root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let raw_name = OsStr::from_bytes(&[b'n', b'o', b't', b'e', 0xff, b'.', b'm', b'd']);
+        std::fs::write(notes_dir.join(raw_name), "non-utf8 name content").unwrap();
+
+        let exported = memory_export(&svc, &ExportFilter::default()).unwrap();
+        assert!(
+            exported.contains("non-utf8 name content"),
+            "non-UTF-8 filename must still export: {exported}"
+        );
     }
 }
