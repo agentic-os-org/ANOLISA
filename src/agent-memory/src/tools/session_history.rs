@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -116,6 +116,7 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
     }
 
     let mut sessions = BinaryHeap::<RankedSession>::new();
+    let mut content = Vec::with_capacity(SUMMARY_PREFIX_BYTES);
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
@@ -125,41 +126,21 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Ok(file) = File::open(&path) else {
+            continue;
         };
-
-        let (session_id, created_at) = session_fields(&content);
-        let session_id = session_id
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy());
-        let time = parse_created_at(created_at);
-
-        // Keep at most limit summaries. Skip body parsing for entries outside the cutoff.
-        if sessions.len() == limit {
-            if sessions.peek().is_some_and(|last| {
-                last.compare_key(&time, created_at, &session_id, &path)
-                    .is_le()
-            }) {
-                continue;
-            }
+        let cutoff = if sessions.len() == limit {
+            sessions.peek()
+        } else {
+            None
+        };
+        let Ok(Some(session)) = read_session(file, path, cutoff, &mut content) else {
+            continue;
+        };
+        if cutoff.is_some() {
             sessions.pop();
         }
-
-        let body = extract_body(&content);
-        sessions.push(RankedSession {
-            time,
-            summary: SessionSummary {
-                session_id: session_id.into_owned(),
-                created_at: created_at.to_owned(),
-                tool_calls: parse_count_from_body(body),
-                tools_used: parse_list_from_body(body, "tools:"),
-                files_modified: parse_list_from_body(body, "files:"),
-                description: body.chars().take(200).collect(),
-            },
-            path,
-        });
+        sessions.push(session);
     }
 
     if sessions.is_empty() {
@@ -260,14 +241,80 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
 
 // ── Helpers ─────────────────────────────────────────────────────
 
-// Keep the flat reader's fence and last-value rules, but borrow only the ranking keys.
-fn session_fields(content: &str) -> (Option<&str>, &str) {
-    let Some((header, _)) = content
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---"))
-    else {
-        return (None, "");
+// Enough for a typical generated summary header. Longer headers fall back
+// to the full reader so the buffer size never limits the metadata.
+const SUMMARY_PREFIX_BYTES: usize = 256;
+
+fn read_session(
+    mut reader: impl Read,
+    path: PathBuf,
+    cutoff: Option<&RankedSession>,
+    content: &mut Vec<u8>,
+) -> std::io::Result<Option<RankedSession>> {
+    content.clear();
+    let prefix = if cutoff.is_some() {
+        reader
+            .by_ref()
+            .take(SUMMARY_PREFIX_BYTES as u64)
+            .read_to_end(content)?;
+        buffered_session_fields(content)
+    } else {
+        None
     };
+    let needs_body = prefix.is_some();
+    let (session_id, created_at) = match prefix {
+        Some(fields) => fields,
+        None => {
+            // A later duplicate key can change the rank.
+            reader.read_to_end(content)?;
+            buffered_session_fields(content).unwrap_or_default()
+        }
+    };
+    let session_id = session_id
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy());
+    let time = parse_created_at(created_at);
+    if cutoff.is_some_and(|last| {
+        last.compare_key(&time, created_at, &session_id, &path)
+            .is_le()
+    }) {
+        return Ok(None);
+    }
+
+    let session_id = session_id.into_owned();
+    let created_at = created_at.to_owned();
+    if needs_body {
+        reader.read_to_end(content)?;
+    }
+    // A corrupt tail must not displace a valid session in the heap.
+    let content = std::str::from_utf8(content)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let body = extract_body(content);
+    Ok(Some(RankedSession {
+        time,
+        summary: SessionSummary {
+            session_id,
+            created_at,
+            tool_calls: parse_count_from_body(body),
+            tools_used: parse_list_from_body(body, "tools:"),
+            files_modified: parse_list_from_body(body, "files:"),
+            description: body.chars().take(200).collect(),
+        },
+        path,
+    }))
+}
+
+// A buffered read may stop in the middle of a UTF-8 body character.
+fn buffered_session_fields(bytes: &[u8]) -> Option<(Option<&str>, &str)> {
+    let prefix = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?,
+    };
+    session_fields(prefix)
+}
+
+fn session_fields(content: &str) -> Option<(Option<&str>, &str)> {
+    let (header, _) = content.strip_prefix("---\n")?.split_once("\n---")?;
     let mut session_id = None;
     let mut created_at = "";
     for line in header.lines() {
@@ -281,7 +328,7 @@ fn session_fields(content: &str) -> (Option<&str>, &str) {
             _ => {}
         }
     }
-    (session_id, created_at)
+    Some((session_id, created_at))
 }
 
 fn extract_body(content: &str) -> &str {
@@ -1136,9 +1183,32 @@ mod tests {
     }
 
     #[test]
+    fn losing_summary_does_not_read_past_a_complete_buffered_header() {
+        use std::io::Cursor;
+
+        let mut content = Vec::new();
+        let newest = read_session(
+            Cursor::new("---\ncreated_at: 2026-02-01T00:00:00Z\n---\nnew"),
+            "new.md".into(),
+            None,
+            &mut content,
+        )
+        .unwrap()
+        .unwrap();
+        let header = "---\ncreated_at: 2026-01-01T00:00:00Z\n---\n";
+        // End the first read inside a multi-byte body character.
+        let padding = "x".repeat(SUMMARY_PREFIX_BYTES - header.len() - 1);
+        let mut reader = Cursor::new(format!("{header}{padding}{}", "正文".repeat(4096)));
+        let skipped =
+            read_session(&mut reader, "old.md".into(), Some(&newest), &mut content).unwrap();
+        assert!(skipped.is_none());
+        assert_eq!(reader.position(), SUMMARY_PREFIX_BYTES as u64);
+    }
+
+    #[test]
     fn parse_frontmatter_basic() {
         let content = "---\nsession_id: ses_abc\ncreated_at: 2026-06-11T10:00:00Z\n---\nBody";
-        let (session_id, created_at) = session_fields(content);
+        let (session_id, created_at) = session_fields(content).unwrap();
         assert_eq!(session_id, Some("ses_abc"));
         assert_eq!(created_at, "2026-06-11T10:00:00Z");
     }
