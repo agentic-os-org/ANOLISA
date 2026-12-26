@@ -717,9 +717,10 @@ def _convert_guide(html: str) -> str:
         heading_style="ATX", bullets="-", strip=["script", "style"],
         table_infer_header=True, code_language_callback=_fence_language,
     )
-    # Headings use inline mode. Dropping an image with empty alt text
-    # can also discard the enclosing link when it has no other content.
+    # markdownify checks only the immediate parent for inline images.
+    # Use the ancestor-aware converter for headings with wrapped diagrams.
     options["keep_inline_images_in"] = ["a"]
+    heading_images = "<img" in html and re.search(r"<h[1-6]\b", html)
     table_markup = "<table" in html and ("<img" in html or "<br" in html or "|" in html)
     ordered_markup = (
         re.search(
@@ -739,7 +740,7 @@ def _convert_guide(html: str) -> str:
     placeholder = rf"(?!br(?:&gt;|>))/?{word}(?:[ \t\r\n]+{word})*"
     has_placeholders = re.search(rf"&lt;{placeholder}&gt;", html)
     if (
-        "<pre" not in html and "<code" not in html
+        "<pre" not in html and "<code" not in html and not heading_images
         and not has_labels and not table_markup and not has_scripts
         and not has_lists and not ordered_markup and not has_placeholders
         and "`" not in html and not has_emphasis_in_alt
@@ -876,6 +877,8 @@ def _convert_guide(html: str) -> str:
                 image = super().convert_img(el, text, set())
                 # A pipe in the newly retained URL or title must not split the row.
                 return image.replace("|", r"\|")
+            if el.get("src") and parent_tags.intersection({"h1", "h2", "h3", "h4", "h5", "h6"}):
+                return super().convert_img(el, text, set())
             return super().convert_img(el, text, parent_tags)
 
         def convert_list(self, el: Any, text: str, parent_tags: Any) -> str:
