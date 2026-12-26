@@ -516,17 +516,22 @@ preparation failures, timeouts and patch-extraction failures remain unresolved.
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
 When both files exist, the selection manifest describes the current attempt.
-A completed attempt with no predictions contributes zero resolved tasks; an
-unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Within a current evaluation report, submitted
-patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
-and `empty_patch_ids` also remain `unscored` (marking the cell
-`evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and
-`instances_failing_most_often`, and suppressing the affected repeat and pooled
-solve rates) until a clean re-grading supplies verdicts. Every retry archives
-the old run tree before
-creating new predictions, results and profiles. A newly started but unfinished
-sweep invalidates its prior clean verdict, report and scoring marker.
+An unreadable or invalid document stops the reader that consults it, without
+falling back to the other: the collector reads `run/run_metadata.json` only
+when no selection manifest exists, while the report generator reads it in both
+cases for duration and run identity. `--allow-legacy` does not waive this check.
+Whichever source is used must list unique, non-empty string IDs in a non-empty
+`instance_ids` array, including on metadata-only runs. A completed attempt with
+no predictions contributes zero resolved tasks; an unfinished attempt or patches
+lacking a current evaluation remain `unscored` and suppress the pooled rate.
+Within a current evaluation report, submitted patches listed in `error_ids` or
+omitted from `resolved_ids`, `unresolved_ids`, and `empty_patch_ids` also remain
+`unscored` (marking the cell `evaluation_status` as `incomplete`, excluding
+them from `unresolved_ids` and `instances_failing_most_often`, and suppressing
+the affected repeat and pooled solve rates) until a clean re-grading supplies
+verdicts. Every retry archives the old run tree before creating new
+predictions, results and profiles. A newly started but unfinished sweep
+invalidates its prior clean verdict, report and scoring marker.
 
 Without a selection manifest, the collector uses `run/run_metadata.json`
 to check completion. The runner records `ended_at` as an extended timestamp
