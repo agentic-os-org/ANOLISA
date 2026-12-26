@@ -1074,15 +1074,17 @@ class OpenClawExternalAgent(BaseAgent):
                 returncode = 1
                 stderr_text += f"\n{_LOG_PREFIX}: missing OpenClaw JSON reply\n"
 
-            # Even an unsuccessful response can identify the trial transcript.
-            if not oc_session_id and isinstance(parsed, dict):
+            # Every nonblank reported ID becomes the continuation target and
+            # the transcript used for usage. A reply without an ID keeps the
+            # current selection rather than resurrecting the first session.
+            if isinstance(parsed, dict):
                 meta = parsed.get("meta")
                 agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
                 session_id = _session_id(agent_meta)
-                if session_id:
+                if session_id and session_id != oc_session_id:
                     oc_session_id = session_id
                     self.logger.info(
-                        "%s: session established (%s...)",
+                        "%s: session selected (%s...)",
                         _LOG_PREFIX,
                         oc_session_id[:12],
                     )

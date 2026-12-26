@@ -427,6 +427,70 @@ def test_completed_trial_attributes_tokens_to_its_session(
         assert result["session_tokens"]["total_tokens"] == expected_tokens
 
 
+def _session_reply(session_id: str | None, text: str) -> tuple[int, str, str]:
+    response: dict[str, Any] = {"payloads": [{"text": text}]}
+    if session_id is not None:
+        response["meta"] = {"agentMeta": {"sessionId": session_id}}
+    return 0, json.dumps(response), ""
+
+
+def test_latest_reported_session_drives_continuation_and_usage(runner: Any) -> None:
+    result, commands = _run_loop(
+        runner,
+        [
+            _session_reply("start", "```bash\nprintf first\n```"),
+            _session_reply("next", "```bash\nprintf second\n```"),
+            _session_reply("next", "TASK_COMPLETE"),
+        ],
+        session_files={"start.jsonl": 6, "next.jsonl": 30},
+    )
+
+    assert result["returncode"] == 0
+    assert commands[1][commands[1].index("--session-id") + 1] == "start"
+    assert commands[2][commands[2].index("--session-id") + 1] == "next"
+    assert result["session_tokens"]["session_file"] == "next.jsonl"
+    assert result["session_tokens"]["total_tokens"] == 30
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert context.metadata["openclaw"]["session_id"] == "next"
+
+
+def test_missing_latest_session_transcript_omits_usage(runner: Any) -> None:
+    result, commands = _run_loop(
+        runner,
+        [
+            _session_reply("start", "```bash\nprintf first\n```"),
+            _session_reply("next", "```bash\nprintf second\n```"),
+            _session_reply("next", "TASK_COMPLETE"),
+        ],
+        session_files={"start.jsonl": 6},
+    )
+
+    assert result["returncode"] == 0
+    assert commands[2][commands[2].index("--session-id") + 1] == "next"
+    assert "session_tokens" not in result
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert context.metadata["openclaw"]["session_id"] == "next"
+
+
+def test_reply_without_session_id_keeps_current_selection(runner: Any) -> None:
+    result, commands = _run_loop(
+        runner,
+        [
+            _session_reply("start", "```bash\nprintf first\n```"),
+            _session_reply(" \t ", "```bash\nprintf second\n```"),
+            _session_reply(" \t ", "TASK_COMPLETE"),
+        ],
+        session_files={"start.jsonl": 6, "next.jsonl": 30},
+    )
+
+    assert result["returncode"] == 0
+    assert commands[2][commands[2].index("--session-id") + 1] == "start"
+    assert result["session_tokens"]["session_file"] == "start.jsonl"
+    assert result["session_tokens"]["total_tokens"] == 6
+
+
 @pytest.mark.parametrize("session_id", ["fixture-session", None])
 def test_session_tokens_stay_in_the_literal_trial_directory(
     runner: Any, tmp_path: Path, session_id: str | None
