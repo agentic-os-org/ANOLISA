@@ -362,7 +362,7 @@ Compress a JSON response:
 tokenless compress-response -f response.json
 ```
 
-JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. A JSON response with repeated member names in any object passes through byte for byte. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
+JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. If any object contains repeated member names, `compress-response` and PostTool can remove formatting whitespace outside strings when both the character count and estimated token count decrease. This preserves every occurrence, its original order and spelling, and value literals. PostTool also retains a leading UTF-8 BOM. Supply BOM-free JSON to the standalone command. With no savings, the response passes through byte for byte. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
 
 | Option | Default | Description |
 |--------|---------|-------------|

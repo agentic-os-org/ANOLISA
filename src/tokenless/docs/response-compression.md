@@ -2,7 +2,7 @@
 
 ## 一、功能概述
 
-PostTool 压缩由 Runtime 内部的 `PostToolPipeline` 编排，并按内容类型与内容来源静态派发给七个领域之一：JSON、Build Log、Tabular、Search Results 路径共享、HTML 页面转写与 Browser Snapshot 重编码默认启用；Diff 上下文裁剪也默认启用，可通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。JSON 压缩器只解析一次输入，先生成保留全部字段、空值和数组元素的 Compact JSON/TOON 候选。HTML 转写开启、来源不是 `file_read` 且 Stash 与恢复路径可用时，再生成把字符串值中的 HTML 就地转写为 Markdown 的嵌入内容候选（见下文“JSON 值中的嵌入内容”），整体更小时取代前者。两者中较优的无损候选同时减少字符与估算 Token 且 Token 节省率达到 15% 时直接采用。否则再生成包含 Record Reduction 或既有截断规则的 Bounded 候选，并选择更小的合法表示。Build Log 压缩器处理成功及带 `exit_code` 的失败 `command_output` 或 `file_read`（失败路径启用 `BuildLogMode::DiagnosticFailure`），沿用 SGR 颜色清理，对已识别 pnpm 日志进行无需恢复的布局压紧，并对构建、测试和包安装日志中的常规进度进行可恢复缩减。Tabular 压缩器生成保留单元格或可恢复选取整行的 CSV/TSV 视图；Search Results 压缩器在连续行之间共享重复路径，不丢弃任何命中；Diff 压缩器（`DiffCompressor` / `vcs::diff`）处理完整 Git Diff（含 `git show`、`git log -p`、内联 `git format-patch` 与 `GIT binary patch`）与裸 unified `diff -u`/`diff -ru`，先按 diff 语法边界无损剥离展示用 ANSI SGR 序列（`terminal_cleanup`，保留代码行内的字面转义字节与合法二进制补丁），在 Stash 与恢复路径可用时再按代价删减非折叠文件的未修改上下文行，并对符合条件的 Tier-1 锁文件/生成代码/压缩资产、`GIT binary patch` base85 流、顶部生成注释头声明文件及超大整文件删除按单文件独立 Stash 折叠（`diff_reduction`），原样保留提交头、元信息、合并段（`diff --cc`/`--combined`，含 `--combined-all-paths`）、子模块与全部非折叠改动行；错误路径若可恢复压缩被 `FactInvariantGuard` 拒绝，则回滚全部 Stage 2 Stash 写入并回退至 Stage 1 无损候选；HTML 转写选取 `<main>`、`role=main` 或唯一的最外层 `<article>` 作为主内容根（都不存在时为 `<body>`），只渲染该根并移除其中可枚举的非内容元素，根外节点计数后省略；Browser Snapshot 重编码把 Playwright MCP 的无障碍快照无损重写为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀，解析失败时整体透传；chrome-devtools-mcp 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）。HTML 与 Browser Snapshot 以及 Diff 的上下文裁剪阶段会把原文写入 Stash，只有恢复路径可用时才会执行，结果可通过 Retrieve 找回。Tool Error 按 `exit_code` 分级处理：未携带 `exit_code` 或属于硬执行失败/短错误（Level E1）时保留原始输出；携带正常退出码且长度达到门槛的失败进入 Level E2 安全压缩并由 `FactInvariantGuard` 守卫事实（环境错误归因已下线，`additional_context` 恒为 `None`）；`file_content` 来源与其他内容类型透传。此外还有一个默认关闭的 Mixed Content 领域：整内容
+PostTool 压缩由 Runtime 内部的 `PostToolPipeline` 编排，并按内容类型与内容来源静态派发给七个领域之一：JSON、Build Log、Tabular、Search Results 路径共享、HTML 页面转写与 Browser Snapshot 重编码默认启用；Diff 上下文裁剪也默认启用，可通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。JSON 压缩器只解析一次输入，先生成保留全部字段、空值和数组元素的 Compact JSON/TOON 候选。HTML 转写开启、来源不是 `file_read` 且 Stash 与恢复路径可用时，再生成把字符串值中的 HTML 就地转写为 Markdown 的嵌入内容候选（见下文“JSON 值中的嵌入内容”），整体更小时取代前者。两者中较优的无损候选同时减少字符与估算 Token 且 Token 节省率达到 15% 时直接采用。否则再生成包含 Record Reduction 或既有截断规则的 Bounded 候选，并选择更小的合法表示。 如果任意对象内有解码后同名的成员，压缩器先验证整份 JSON，再只移除字符串外的语法空白。该路径保留每个成员及原顺序、字符串转义、数值字面量和已有的 UTF-8 BOM。仅当字符与估算 Token 都减少时采用，无需达到 15%，也不运行 TOON、Record Reduction 或截断。Build Log 压缩器处理成功及带 `exit_code` 的失败 `command_output` 或 `file_read`（失败路径启用 `BuildLogMode::DiagnosticFailure`），沿用 SGR 颜色清理，对已识别 pnpm 日志进行无需恢复的布局压紧，并对构建、测试和包安装日志中的常规进度进行可恢复缩减。Tabular 压缩器生成保留单元格或可恢复选取整行的 CSV/TSV 视图；Search Results 压缩器在连续行之间共享重复路径，不丢弃任何命中；Diff 压缩器（`DiffCompressor` / `vcs::diff`）处理完整 Git Diff（含 `git show`、`git log -p`、内联 `git format-patch` 与 `GIT binary patch`）与裸 unified `diff -u`/`diff -ru`，先按 diff 语法边界无损剥离展示用 ANSI SGR 序列（`terminal_cleanup`，保留代码行内的字面转义字节与合法二进制补丁），在 Stash 与恢复路径可用时再按代价删减非折叠文件的未修改上下文行，并对符合条件的 Tier-1 锁文件/生成代码/压缩资产、`GIT binary patch` base85 流、顶部生成注释头声明文件及超大整文件删除按单文件独立 Stash 折叠（`diff_reduction`），原样保留提交头、元信息、合并段（`diff --cc`/`--combined`，含 `--combined-all-paths`）、子模块与全部非折叠改动行；错误路径若可恢复压缩被 `FactInvariantGuard` 拒绝，则回滚全部 Stage 2 Stash 写入并回退至 Stage 1 无损候选；HTML 转写选取 `<main>`、`role=main` 或唯一的最外层 `<article>` 作为主内容根（都不存在时为 `<body>`），只渲染该根并移除其中可枚举的非内容元素，根外节点计数后省略；Browser Snapshot 重编码把 Playwright MCP 的无障碍快照无损重写为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀，解析失败时整体透传；chrome-devtools-mcp 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）。HTML 与 Browser Snapshot 以及 Diff 的上下文裁剪阶段会把原文写入 Stash，只有恢复路径可用时才会执行，结果可通过 Retrieve 找回。Tool Error 按 `exit_code` 分级处理：未携带 `exit_code` 或属于硬执行失败/短错误（Level E1）时保留原始输出；携带正常退出码且长度达到门槛的失败进入 Level E2 安全压缩并由 `FactInvariantGuard` 守卫事实（环境错误归因已下线，`additional_context` 恒为 `None`）；`file_content` 来源与其他内容类型透传。此外还有一个默认关闭的 Mixed Content 领域：整内容
 候选全部未命中时，按显式定界的 typed region 逐段压缩混合输出（见「三、递归处理顺序」
 之后的「Mixed Content 领域」一节）。
 
@@ -641,8 +641,9 @@ Schema、字符串、深度、普通数组和 BuildLog 的省略提示使用同�
 Rust 调用方应移除 `JsonCompressionConfig.drop_nulls`、`drop_empty_fields` 和
 `JsonCompressionContext.preserve_top_level_shape` 的初始化项；这些字段已删除。
 字段与空值保留适用于所有输出槽位，不再需要顶层恢复步骤。`json_cleanup` 操作标识继续保留，
-表示紧凑序列化，也包括对封装对象或数组的 JSON 字符串信封解包一次。解包会改变顶层
-类型，但保留内部 Payload 的值；该操作不代表删除字段。
+表示压紧 JSON 空白，包括紧凑序列化和只清理重复成员原文中的语法空白。该标识也包括
+对封装对象或数组的 JSON 字符串信封解包一次。解包会改变顶层类型，但保留内部 Payload
+的值。该操作不会删除字段。
 
 ## 七、Fail-Open 设计
 
@@ -806,7 +807,9 @@ TOON 取代 JSON，但证明方式不同：PostTool JSON 域按 R8 全程携带�
 | PostTool JSON 域（`compress-response` / 各 Adapter hook） | R8 的 `ExactValue` 携带源字面量，`toon_candidate()` 要求解码结果在结构、字符串、数值类型与精确十进制值上都与原文档一致 | 保留已压缩的精确 JSON 候选，数字按原拼写输出 |
 | 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 复用 JSON 域解析器确认每个对象内的成员名唯一、数字能精确保留，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this JSON payload exactly` |
 
-两个入口都会原样返回对象内含同名成员的 JSON，保留每次出现的值。
+对象内有同名成员时，PostTool JSON 域可以清理字符串外的格式空白，并保留已有的
+UTF-8 BOM。独立 `compress-response` 在进入 JSON 域之前验证输入，需要不含 BOM 的 JSON。
+直接 `compress-toon` 对可解析的同名成员输入逐字节输出原文。
 
 直接入口的闸门是本次升级补上的：0.5.0 下按 ID 建键与嵌套两种形状编不出比 JSON 更短的文本，
 带这类数值的载荷根本进不了 TOON；0.7.0 让它们跨过尺寸门槛后，缺闸门就等于把 `1e-400` 静默
