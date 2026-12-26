@@ -465,7 +465,8 @@ def run_ce_runner_batch(task_ids: list[str], config: str | None = None,
     # --tag/--range and we explicitly do not pursue exact task selection
     # for integration testing.
     if tasks_file:
-        cmd.extend(["--tasks-file", tasks_file])
+        # The child changes to REPO_ROOT. Keep the caller's path and symlinks.
+        cmd.extend(["--tasks-file", str(Path(tasks_file).absolute())])
     elif range_str:
         cmd.extend(["--range", range_str])
         if prefix:
