@@ -31,7 +31,7 @@ python3 <skill-dir>/scripts/check_docs.py
 
 当需要爬取更新文档时，脚本会自动处理虚拟环境：
 
-- **虚拟环境位置**: `~/.cache/anolisa/.venv/`
+- **虚拟环境**保存在当前用户的缓存目录中。POSIX 系统使用 `~/.cache/anolisa/.venv`，Windows 通常使用 `%USERPROFILE%\.cache\anolisa\.venv`。
 - **自动安装依赖**: 首次运行时自动创建虚拟环境并安装 `requests`, `beautifulsoup4`, `markdownify`
 - **后续直接复用**: 虚拟环境创建后，后续运行直接复用，无需重复安装
 - **Python 环境隔离**: `check_docs.py` 与 `setup_env.py` 在检查依赖、创建虚拟环境、安装依赖或爬取文档时，不向子进程传递 `PYTHONWARNINGS` 和 `PYTHONINSPECT`。即使调用方设置了 `PYTHONWARNINGS=error`，导入依赖时的普通告警也不会触发虚拟环境重建。
@@ -59,8 +59,8 @@ python3 <skill-dir>/scripts/check_docs.py
 ```
 ~/.cache/anolisa/
 ├── .venv/                              # Python 虚拟环境（自动创建，可复用）
-│   ├── bin/python                      # Python 可执行文件
-│   └── lib/python3.x/site-packages/    # 依赖包
+│   ├── bin/python                      # POSIX 解释器，Windows 使用 Scripts/python.exe
+│   └── lib/python3.x/site-packages/    # POSIX 依赖目录，Windows 使用 Lib/site-packages/
 │
 └── skills/
     └── anolisa-guide/
