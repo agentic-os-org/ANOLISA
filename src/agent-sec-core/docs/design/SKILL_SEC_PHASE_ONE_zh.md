@@ -297,7 +297,8 @@ SkillFS 使用公共 V2 socket，权限检查适配系统 socket 布局，同时
 `ScannerRegistry` 依次在进程内执行 `code-scanner` 和 `static-scanner`。Code Scan 复用 V2
 能力，扫描 Python、Shell 和带受支持 shebang 的无扩展名文件。Static Scan 内嵌原有十条规则，
 并检查元数据、链接、隐藏文件及疑似凭证文件、二进制资源和未声明联网行为。符号链接会产生
-finding，但不读取目标内容。与 V1 相同，自定义扫描器仍通过外部 findings 导入；`cli`/`api`
+finding，但不读取目标内容。纳入文本扫描的文件（含无扩展名文件）若含 NUL 字节，账本扫描会记录
+`file-decode-error` 拒绝发现项，`analyze` 会报告覆盖不完整。与 V1 相同，自定义扫描器仍通过外部 findings 导入；`cli`/`api`
 注册信息不会让 root daemon 执行调用者提供的命令。findings-array 保留额外证据字段，并返回
 可见的规范化警告。新输入拒绝已废弃的扫描器名称。
 
