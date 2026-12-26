@@ -245,6 +245,11 @@ jobs:
               repo,
               pull_number: prNumber,
             });
+            if (pr.draft) {
+              core.notice('Formal review requires a Ready PR.');
+              core.setOutput('skip', 'true');
+              return;
+            }
 
             let prComments = [];
             let reviewNodes = [];

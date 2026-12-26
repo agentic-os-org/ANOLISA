@@ -3,14 +3,14 @@
 # 1. Automatically labels the PR based on changed file paths.
 #    Label rules are read dynamically from .github/CODEOWNERS (# auto-label: annotations).
 #    Adding a new component to CODEOWNERS is sufficient — no workflow changes needed.
-# 2. Sends a DingTalk notification.
+# 2. Sends a DingTalk notification on first entry into Ready.
 #    Requires secrets: DINGTALK_WEBHOOK, DINGTALK_SECRET
 
 name: Automation / PR Opened
 
 on:
   pull_request_target:
-    types: [opened]
+    types: [opened, ready_for_review]
     branches: [main]
 
 permissions:
@@ -105,6 +105,7 @@ jobs:
             }
 
   notify:
+    if: github.event.pull_request.draft == false
     name: DingTalk Notification
     runs-on: anolisa-k8s-general-ci-x64
     env:
@@ -112,8 +113,33 @@ jobs:
       DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
 
     steps:
+      - name: Check first Ready transition
+        if: github.event.action == 'ready_for_review' && env.DINGTALK_WEBHOOK != ''
+        id: promotion
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { repository } = await github.graphql(`
+              query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    state isDraft
+                    timelineItems(first: 2, itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+                      nodes { __typename }
+                    }
+                  }
+                }
+              }`, { ...context.repo, number: context.payload.pull_request.number });
+            const pr = repository.pullRequest;
+            const events = pr.timelineItems.nodes;
+            const first = pr.state === 'OPEN' && !pr.isDraft &&
+              events.length === 1 && events[0].__typename === 'ReadyForReviewEvent';
+            core.setOutput('first', String(first));
+
       - name: 📣 Send DingTalk message
-        if: env.DINGTALK_WEBHOOK != ''
+        if: >-
+          env.DINGTALK_WEBHOOK != '' &&
+          (github.event.action == 'opened' || steps.promotion.outputs.first == 'true')
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE:  ${{ github.event.pull_request.title }}
