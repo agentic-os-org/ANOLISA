@@ -410,6 +410,7 @@ describe("tool-registry — runtime parameter validation guards", () => {
       createCheckpoint: vi.fn().mockResolvedValue({ success: true, message: "Checkpoint created: s1", snapshot: "s1" }),
       rollback: vi.fn().mockResolvedValue({ success: true, target: "s1", message: "Rolled back" }),
       getWorkspacePath: vi.fn().mockReturnValue("/ws"),
+      getWorkspaceGeneration: vi.fn().mockReturnValue(0),
       listCheckpoints: vi.fn().mockResolvedValue([]),
       execDiffRaw: vi.fn().mockResolvedValue({ success: true, text: "diff" }),
       getStatus: vi.fn().mockResolvedValue({ success: true, daemonRunning: true, message: "status ok" }),

@@ -140,6 +140,7 @@ describe("handlers — validation", () => {
       createCheckpoint: vi.fn(),
       rollback: vi.fn(),
       getWorkspacePath: vi.fn().mockReturnValue("/ws"),
+      getWorkspaceGeneration: vi.fn().mockReturnValue(0),
       listCheckpoints: vi.fn(),
       execDiffRaw: vi.fn(),
       getStatus: vi.fn(),
@@ -379,6 +380,121 @@ describe("handlers — validation", () => {
     expect(statusRes.isError).toBe(true);
     expect(statusRes.text).toContain("Default workspace /ws-new is not ready");
     expect(mockManager.getStatus).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Read handlers — stale binding completion check
+// ---------------------------------------------------------------------------
+
+describe("read handlers — stale binding completion check", () => {
+  let origManager: typeof pluginState.manager;
+  let origReady: typeof pluginState.environmentReady;
+  let origConfig: typeof pluginState.resolvedConfig;
+  let origSetup: typeof pluginState.workspaceSetup;
+  let mockManager: any;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    origManager = pluginState.manager;
+    origReady = pluginState.environmentReady;
+    origConfig = pluginState.resolvedConfig;
+    origSetup = pluginState.workspaceSetup;
+    mockManager = {
+      getWorkspacePath: vi.fn().mockReturnValue("/ws-a"),
+      getWorkspaceGeneration: vi.fn().mockReturnValue(0),
+      listCheckpoints: vi.fn(),
+      execDiffRaw: vi.fn(),
+      getStatus: vi.fn(),
+      getStore: vi.fn().mockReturnValue({ deletionCount: 0 }),
+    };
+    pluginState.manager = mockManager as unknown as BtrfsManager;
+    pluginState.environmentReady = true;
+    pluginState.resolvedConfig = { workspace: "/ws-a", autoCheckpoint: false };
+    pluginState.workspaceSetup = null;
+  });
+
+  afterEach(() => {
+    pluginState.manager = origManager;
+    pluginState.environmentReady = origReady;
+    pluginState.resolvedConfig = origConfig;
+    pluginState.workspaceSetup = origSetup;
+  });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, resolve };
+  }
+
+  const reads = [
+    {
+      name: "diff", action: "running diff", staleText: "stale diff from a",
+      invoke: () => handleDiff("base", "tip"),
+      start: (p: Promise<any>) => mockManager.execDiffRaw.mockReturnValue(p),
+      finish: (d: any) => d.resolve({ success: true, text: "stale diff from a" }),
+    },
+    {
+      name: "status", action: "checking status", staleText: "stale status from a",
+      invoke: () => handleStatus(),
+      start: (p: Promise<any>) => mockManager.getStatus.mockReturnValue(p),
+      finish: (d: any) => d.resolve({ success: true, daemonRunning: true, message: "stale status from a" }),
+    },
+    {
+      name: "list", action: "listing checkpoints", staleText: "stale-snapshot-a",
+      invoke: () => handleListCheckpoints(),
+      start: (p: Promise<any>) => mockManager.listCheckpoints.mockReturnValue(p),
+      finish: (d: any) => d.resolve([{ snapshot: "stale-snapshot-a", createdAt: "2024-01-01T00:00:00Z" }]),
+    },
+  ];
+
+  async function runRead(read: (typeof reads)[number], change: () => void) {
+    const pending = deferred<any>();
+    read.start(pending.promise);
+    const result = read.invoke();
+    change();
+    read.finish(pending);
+    return result;
+  }
+
+  it.each(reads)("keeps a valid $name reply when the binding is unchanged", async (read) => {
+    const reply = await runRead(read, () => {});
+    expect(reply.isError).toBe(false);
+    expect(reply.text).toContain(read.staleText);
+  });
+
+  it.each(reads)("discards a stale $name reply after switching workspaces", async (read) => {
+    const reply = await runRead(read, () => {
+      pluginState.resolvedConfig = { workspace: "/ws-b", autoCheckpoint: false };
+      mockManager.getWorkspacePath.mockReturnValue("/ws-b");
+      mockManager.getWorkspaceGeneration.mockReturnValue(1);
+    });
+    expect(reply).toEqual({ text: `Workspace changed while ${read.action}. Retry with the intended workspace.`, isError: true });
+  });
+
+  it.each(reads)("discards a stale $name reply after switching away and back", async (read) => {
+    const reply = await runRead(read, () => mockManager.getWorkspaceGeneration.mockReturnValue(2));
+    expect(reply).toEqual({ text: `Workspace changed while ${read.action}. Retry with the intended workspace.`, isError: true });
+  });
+
+  it.each(reads)("discards a stale $name reply when a new manager replaces the original", async (read) => {
+    const reply = await runRead(read, () => {
+      pluginState.manager = {
+        getWorkspacePath: vi.fn().mockReturnValue("/ws-a"),
+        getWorkspaceGeneration: vi.fn().mockReturnValue(0),
+      } as unknown as BtrfsManager;
+    });
+    expect(reply).toEqual({ text: `Workspace changed while ${read.action}. Retry with the intended workspace.`, isError: true });
+  });
+
+  it.each(reads)("discards a stale $name reply while the new workspace setup is pending", async (read) => {
+    const reply = await runRead(read, () => {
+      pluginState.resolvedConfig = { workspace: "/ws-b", autoCheckpoint: false };
+      pluginState.workspaceSetup = { source: "config", done: Promise.resolve() };
+    });
+    expect(reply.isError).toBe(true);
+    expect(reply.text).toContain("Default workspace /ws-b is not ready");
+    expect(reply.text).not.toContain(read.staleText);
   });
 });
 
