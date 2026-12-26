@@ -24,10 +24,12 @@ assert.ok(alias, 'Pinned native hook runner must expose its export');
 const createHookRunner = (await import(pathToFileURL(resolve(dist, source[0]))))[alias];
 test.after(() => rmSync(root, { recursive: true }));
 
-async function fixture(t, before, after, existing = []) {
+async function fixture(t, before, after, existing = [], toolSelectors = {}) {
   const directory = mkdtempSync(join(root, 'case-'));
   const entry = join(directory, 'plugin');
   mkdirSync(entry, { mode: 0o700 });
+  copyFileSync(fileURLToPath(new URL('../../aw-adapter/native/shared/tool-hooks.mjs', import.meta.url)),
+    join(entry, 'tool-hooks.mjs'));
   for (const name of ['index.mjs', 'hooks.mjs', 'reload.mjs', 'package.json', 'openclaw.plugin.json']) {
     copyFileSync(fileURLToPath(new URL(`../../aw-adapter/native/openclaw/${name}`, import.meta.url)), join(entry, name));
     chmodSync(join(entry, name), 0o600);
@@ -39,7 +41,7 @@ async function fixture(t, before, after, existing = []) {
     enabled: true, allow: ['aw-native-hooks'], load: { paths: [entry] }, entries: { 'aw-native-hooks': {
       enabled: true, config: {
         binary: fileURLToPath(new URL('./fixtures/openclaw/client.mjs', import.meta.url)),
-        binding: directory, ready: { path: join(directory, 'ready.json'), token: 'test' },
+        binding: directory, ready: { path: join(directory, 'ready.json'), token: 'test' }, toolSelectors,
         hooks: {
           before: before.map(step => ({ step, onError: 'block', budgetMs: 1000 })),
           after: after.map(step => typeof step === 'string' ? ({ step, onError: 'report', budgetMs: 1000 }) : step),
@@ -205,14 +207,44 @@ test('native completion keeps failures and redacts the original observation snap
 });
 
 test('official before runner allows the tool when policy does not block', { timeout: 10000 }, async t => {
-  const f = await fixture(t, ['first'], []);
+  const f = await fixture(t, ['first'], [], [], {
+    before: [{ event_tools: ['*'], step_tools: ['native:openclaw:custom/tool'] }],
+  });
+  const miss = await f.runner.runBeforeToolCall({ ...event, toolName: 'read' }, context);
+  assert.equal(miss?.block, undefined);
+  assert.equal(miss?.params, undefined);
   const result = await f.runner.runBeforeToolCall(event, context);
   assert.notEqual(result?.block, true);
   assert.deepEqual(result.params, { command: "native output", unicode: "你好" });
   assert.deepEqual(f.records().filter(row => row.phase === 'start').map(row => row.step), ['first']);
 });
 
+async function checkSelectorSchema() {
+  const { validateJsonSchemaValue } = await import(pathToFileURL(join(dist, 'plugin-sdk/json-schema-runtime.js')));
+  const manifest = new URL('../../aw-adapter/native/openclaw/openclaw.plugin.json', import.meta.url);
+  const { configSchema: schema } = JSON.parse(readFileSync(manifest));
+  const config = { binary: 'aw', binding: 'fixture', ready: { path: 'ready', token: 'test' }, hooks: { before: [], after: [] } };
+  assert.ok(validateJsonSchemaValue({ schema, value: config }).ok);
+  const route = { event_tools: ['*'], step_tools: ['read'], onError: 'report' };
+  const tools = Array.from({ length: 128 }, (_, i) => String(i).padStart(256, 'x'));
+  for (const group of ['before', 'after']) {
+    const accepts = routes => validateJsonSchemaValue({ schema, value: {
+      ...config, toolSelectors: { [group]: routes },
+    } }).ok;
+    assert.ok(accepts(Array(128).fill(route)));
+    assert.equal(accepts([]), false);
+    assert.equal(accepts(Array(129).fill(route)), false);
+    for (const field of ['event_tools', 'step_tools']) {
+      assert.ok(accepts([{ ...route, [field]: tools }]));
+      for (const invalid of [[], [''], ['x'.repeat(257)], [...tools, 'extra'], ['read', 'read']]) {
+        assert.equal(accepts([{ ...route, [field]: invalid }]), false, `${group} ${field} ${invalid.length}`);
+      }
+    }
+  }
+}
+
 test('official plugin loader accepts the entrypoint, SDK import and middleware manifest contract', { timeout: 30000 }, async t => {
+  await checkSelectorSchema();
   const f = await fixture(t, ['first'], ['first', { step: 'replace', onError: 'report', budgetMs: 1000, replaceResult: true }]);
   const registrations = f.registry.agentToolResultMiddlewares;
   assert.equal(registrations.length, 1);

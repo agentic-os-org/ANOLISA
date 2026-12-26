@@ -122,6 +122,95 @@ fn zero_provider_gateway_is_ready_and_keeps_native_tools() {
 }
 
 #[test]
+fn offline_callbacks_only_block_tools_with_matching_required_checks() {
+    for optional_first in [false, true] {
+        mixed_callbacks(optional_first);
+    }
+}
+
+fn mixed_callbacks(optional_first: bool) {
+    let fixture = Fixture::new();
+    let mut config = document(&fixture);
+    for (event, label, tool, action, assurance) in [
+        ("tool.before", "check", "exec", "block", "enforce"),
+        ("tool.before", "observe", "read", "report", "best_effort"),
+        ("tool.before", "shadow", "write", "block", "enforce"),
+        ("tool.after", "record", "read", "report", "best_effort"),
+    ] {
+        let shadow = label == "shadow";
+        let behavior = if tool == "exec" { "block" } else { "observe" };
+        step(&fixture, &mut config, event, label, behavior, shadow);
+        let step = config["spec"]["events"][event]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        step["match"] = json!({"tools":[format!("native:openclaw:{tool}")]});
+        step["on_error"] = json!(action);
+        step["assurance"] = json!(assurance);
+        if shadow {
+            step["mode"] = json!("shadow");
+        }
+    }
+    if optional_first {
+        config["spec"]["events"]["tool.before"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+    }
+    let service = Service::start(&fixture, &config);
+    let unavailable = Some("AW tool policy could not be evaluated");
+    let until_block = 1 + usize::from(optional_first);
+    for (offline, name, reason, before, after) in [
+        ("service", "read", None, 2, 0),
+        ("service", "write", None, 2, 0),
+        ("service", "exec", unavailable, until_block, 0),
+        ("service", "custom/tool", None, 0, 0),
+        ("binary", "read", None, 2, 1),
+        ("binary", "write", None, 2, 0),
+        ("binary", "exec", unavailable, until_block, 0),
+        ("binary", "custom/tool", None, 0, 0),
+        ("", "read", None, 0, 0),
+        ("", "exec", Some("native policy"), 0, 0),
+    ] {
+        let mut launch = command(&fixture);
+        launch.env("FAKE_OFFLINE", offline).env("FAKE_TOOL", name);
+        let output = fixture.run(launch);
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["blocked"], reason.is_some(), "{output:?}");
+        assert_eq!(report["reason"].as_str(), reason, "{output:?}");
+        let calls = fixture.root.join("tool-ran");
+        if reason.is_some() {
+            assert!(!calls.exists());
+        } else {
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap(),
+                format!("{name} native rewrite\n")
+            );
+            fs::remove_file(calls).unwrap();
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("service_unavailable"),
+            offline == "service" && before > 0,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("AW before hook failed").count(),
+            before,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("AW after hook failed").count(),
+            after,
+            "{stderr}"
+        );
+        service.released(&fixture);
+    }
+}
+
+#[test]
 fn gateway_versions_preserve_native_readiness_and_policy() {
     for version in ["2026.9.5", "2026.10.1", "2027.1.1-preview.1"] {
         let fixture = Fixture::new();

@@ -5,6 +5,22 @@
   "activation": { "onStartup": true },
   "configSchema": {
     "$defs": {
+      "toolList": {
+        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+      },
+      "selectors": {
+        "type": "array", "minItems": 1, "maxItems": 128,
+        "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["event_tools", "step_tools"],
+          "properties": {
+            "event_tools": { "$ref": "#/$defs/toolList" },
+            "step_tools": { "$ref": "#/$defs/toolList" },
+            "onError": { "enum": ["block", "report"] }
+          }
+        }
+      },
       "lifecycle": {
         "type": "array",
         "items": {
@@ -24,6 +40,13 @@
     "required": ["binary", "binding", "ready", "hooks"],
     "properties": {
       "reloadable": { "type": "boolean" },
+      "toolSelectors": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "before": { "$ref": "#/$defs/selectors" },
+          "after": { "$ref": "#/$defs/selectors" }
+        }
+      },
       "binary": { "type": "string", "minLength": 1 },
       "binding": { "type": "string", "minLength": 1 },
       "ready": {

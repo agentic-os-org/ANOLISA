@@ -1,12 +1,26 @@
 import { registerReload } from './reload.mjs';
+import { opensToolEvent } from './tool-hooks.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { renameSync, rmSync, writeFileSync } from 'node:fs';
+import { renameSync, rmSync, write, writeFileSync } from 'node:fs';
 
 const MAX_OUTPUT_BYTES = 1024 * 1024 + 64 * 1024;
 
-function failure(api, handler, phase, error) {
+function subscribed(config, group, name, mandatoryOnly = false) {
+  const routes = config.toolSelectors?.[group];
+  if (config.reloadable || !routes?.length || typeof name !== 'string' ||
+      !name.trim() || Buffer.byteLength(name) > 512) return true;
+  // Completion aliases need the adapter's policy_name normalization.
+  if (group === 'after' && (name !== name.trim().toLowerCase() ||
+      ['bash', 'apply-patch', 'cron'].includes(name))) return true;
+  // Keep unknown actions fail-closed. Only an explicit report route is optional.
+  const selected = mandatoryOnly ? routes.filter(route => route.onError !== 'report') : routes;
+  return opensToolEvent(selected, name, 'openclaw');
+}
+
+function failure(api, handler, phase, error, toolName) {
   api.logger?.warn?.(`AW ${phase} hook failed: ${error.message}`);
+  if (phase === 'before' && !subscribed(api.pluginConfig, 'before', toolName, true)) return;
   return phase !== 'after' && handler.onError === 'block'
     ? { block: true, blockReason: 'AW tool policy could not be evaluated' }
     : undefined;
@@ -23,6 +37,7 @@ function invokeEvent(api, handler, phase, event, context, completion, signal, cl
   const envelopeHook = phase === 'compact.before' ? 'session_before_compact'
     : phase === 'input.submit' ? 'before_agent_run' : lifecycleHooks[phase];
   const awEvent = envelopeHook ? phase : phase === 'final' ? 'security.violation' : `tool.${phase}`;
+  const failed = error => failure(api, handler, phase, error, event.toolName);
   let input;
   try {
     input = JSON.stringify(envelopeHook ? { hook: envelopeHook, ...event } : {
@@ -31,7 +46,7 @@ function invokeEvent(api, handler, phase, event, context, completion, signal, cl
     });
     if (completion) input = JSON.stringify({ native_input: input, aw_openclaw_completion: completion });
   } catch (error) {
-    return Promise.resolve(failure(api, handler, phase, error));
+    return Promise.resolve(failed(error));
   }
   return new Promise((resolve) => {
     let inputError;
@@ -49,9 +64,10 @@ function invokeEvent(api, handler, phase, event, context, completion, signal, cl
       // Providers still use the separate launch-time context pinned in AW.
       env: process.env,
     }, (error, stdout, stderr) => {
-      if (stderr) process.stderr.write(stderr);
+      // A broken diagnostic pipe must not emit an unhandled stream error.
+      if (stderr) write(2, stderr, () => {});
       if (error || inputError) {
-        reply = failure(api, handler, phase, inputError ?? error);
+        reply = failed(inputError ?? error);
         return;
       }
       try {
@@ -61,7 +77,7 @@ function invokeEvent(api, handler, phase, event, context, completion, signal, cl
         }
         reply = value;
       } catch (error) {
-        reply = failure(api, handler, phase, error);
+        reply = failed(error);
       }
     });
     child.once('close', () => resolve(reply));
@@ -70,7 +86,7 @@ function invokeEvent(api, handler, phase, event, context, completion, signal, cl
       child.kill('SIGKILL');
     });
     child.stdin.end(input);
-  });
+  }).catch(failed);
 }
 
 function invoke(api, handler, before, event, context, completion) {
@@ -312,6 +328,7 @@ function prepareBeforeGuard(api, handlers, getRunner) {
       ? JSON.stringify(values) : undefined;
   };
   const checked = (event, context, reply) => {
+    if (!subscribed(api.pluginConfig, 'before', event.toolName, true)) return;
     const key = identity(event, context);
     if (!key) throw Error('AW cannot bind the checked OpenClaw tool input');
     if (!checks.has(key) && checks.size >= 1024) throw Error('AW OpenClaw tool guard capacity exceeded');
@@ -325,6 +342,8 @@ function prepareBeforeGuard(api, handlers, getRunner) {
     if (installations.has(runner)) return;
     const original = runner.runBeforeToolCall;
     const wrapped = async function(event, context, ...rest) {
+      if (!subscribed(api.pluginConfig, 'before', event.toolName, true))
+        return Reflect.apply(original, this, [event, context, ...rest]);
       const key = identity(event, context);
       try {
         const result = await Reflect.apply(original, this, [event, context, ...rest]);
@@ -457,6 +476,7 @@ export function register(api, sanitizeToolResult, getRunner) {
       // Before hooks also retain native terminal block short-circuiting.
       if (handler.replaceResult) throw new Error('AW result replacement requires an after hook');
       api.on(hook, async (event, context) => {
+        if (!subscribed(config, group, event.toolName)) return;
         const reply = await invoke(api, handler, group === 'before', event, context);
         if (group === 'before') beforeGuard.checked?.(event, context, reply);
         return reply;

@@ -26,7 +26,8 @@ mod tool_scope;
 fn blocked(adapter: &str, output: &std::process::Output) -> bool {
     // These fixtures select every security check with on_error=block. The
     // bridge applies that action to command errors as well as explicit vetoes.
-    if matches!(adapter, "pi" | "deepseek-harness") && output.status.code() == Some(1) {
+    if matches!(adapter, "pi" | "deepseek-harness" | "openclaw") && output.status.code() == Some(1)
+    {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("aw hook failed"));
         return true;
