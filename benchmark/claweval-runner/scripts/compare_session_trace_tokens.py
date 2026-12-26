@@ -305,6 +305,10 @@ def _join_worker_copies(run_dir: Path, pairs: list[tuple]) -> list[tuple]:
         source, target = item.get("session_file"), item.get("trace_file")
         if not isinstance(source, str) or not isinstance(target, str):
             continue
+        # The checkpoint writer uses os.path.relpath on the producing host.
+        # Normalize the directory separator before counting ambiguous mappings.
+        if source.startswith("sessions\\"):
+            source = "sessions/" + source[len("sessions\\"):]
         by_session[source] += 1
         by_trace[target] += 1
         if source not in sessions or target not in traces:
