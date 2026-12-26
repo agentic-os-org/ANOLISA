@@ -80,6 +80,11 @@ Reporting either variant alone misrepresents the reference, so both run:
 | `pure_stage` | CacheAligner + SmartCrusher | how the reference's published benchmark is configured, comparable to its 5/30/50 ms targets |
 | `router` | the above + ContentRouter | what the reference can actually do |
 
+The `latency_target` check uses `headroom_pure_ms` in `report.json`. If the
+worker skips or fails the pure stage, the field is absent and the target
+stays unevaluated. The `headroom_ms` field and summary percentiles continue
+to describe the router.
+
 The difference is not cosmetic. Measured on `scenario/text/documentation_5000`,
 `pure_stage` compresses **0.0%** and `router` compresses **70.6%**. Publishing
 only `pure_stage` would have supported the false conclusion that the reference cannot
