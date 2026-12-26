@@ -1015,6 +1015,13 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 `--output-dir`。分析命令会在写入任何报告前停止，避免把其他批次的统计数据
 和本次结果放在一起。
 
+两个导出命令写出结果前，都会要求 `batch_results.json` 中的归档测量值是有限
+的 JSON 数字或 `null`。这包括任务级的 `avg_score`，以及试次级的
+`task_score`、`wall_time_s` 等字段。布尔值、对象、数组、`NaN`、无穷值和
+超出运行时数字类型范围的指数值都会被拒绝，并指出具体字段。修正归档 JSON
+后再运行 `scripts/analyze.py` 和 `scripts/summarize_results.py`，两个命令都
+不会发布不完整的报告。
+
 仍可将报告导出到原批次目录。已有的 `summary.txt`、`summary.csv` 和
 `report.json` 必须是没有其他硬链接的普通文件。如果其中任何一个路径是
 符号链接或目录，分析命令也会在写入报告前停止。请改用新的

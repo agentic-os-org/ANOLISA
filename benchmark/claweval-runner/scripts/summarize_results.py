@@ -55,6 +55,7 @@ from report_formatting import (
     render_csv as render_csv,
     render_table as render_table,
     unique_batch_fields,
+    validate_measurements,
     validate_pass_flags,
 )
 
@@ -291,6 +292,7 @@ def main():
     try:
         data = load_data(input_file)
         validate_pass_flags(data)
+        validate_measurements(data)
     except ValueError as error:
         sys.exit(f"Error: batch_results.json: {error}")
     rows = build_table(data, reports)

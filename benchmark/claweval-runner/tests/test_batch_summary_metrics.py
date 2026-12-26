@@ -14,6 +14,8 @@
 
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,10 +23,67 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
+@pytest.mark.parametrize("command", ["summarize_results.py", "analyze.py"])
+@pytest.mark.parametrize(
+    ("name", "payload", "diagnostic"),
+    [
+        (
+            "task-avg-score-overflow",
+            b'[{"task_id":"overflow","avg_score":1e309,"trials":[{"task_score":0.5}]}]',
+            "task[0].avg_score",
+        ),
+        (
+            "nested-trial-measurement",
+            b'[{"task_id":"nested","trials":[{"task_score":{"value":0.5}}]}]',
+            "task[0].trials[0].task_score",
+        ),
+    ],
+)
+def test_cli_rejects_invalid_archived_measurements_before_export(
+    tmp_path: Path, command: str, name: str, payload: bytes, diagnostic: str
+) -> None:
+    """Both exporters must validate the archive they actually read.
+
+    Calling ``validate_measurements`` directly would miss a regression where a
+    CLI stops invoking it, so run each command against a real archived JSON
+    file and assert the field-specific diagnostic and no output publication.
+    """
+    trace_dir = tmp_path / name
+    trace_dir.mkdir()
+    (trace_dir / "batch_results.json").write_bytes(payload)
+    if command == "analyze.py":
+        args = [
+            sys.executable,
+            str(SCRIPTS / command),
+            "--trace-dir",
+            str(trace_dir),
+            "--output-dir",
+            str(tmp_path / "results"),
+        ]
+    else:
+        args = [sys.executable, str(SCRIPTS / command), "--input", str(trace_dir / "batch_results.json")]
+
+    result = subprocess.run(args, cwd=SCRIPTS.parent, capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert diagnostic in result.stderr
+    assert not (tmp_path / "results" / name).exists()
+
+
 def _analyze(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.syspath_prepend(str(SCRIPTS))
     spec = importlib.util.spec_from_file_location(
         "batch_summary_analyze", SCRIPTS / "analyze.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _formatting(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(
+        "batch_report_formatting", SCRIPTS / "report_formatting.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -148,3 +207,36 @@ def test_rejects_counts_incompatible_with_observed_trials(tmp_path, monkeypatch)
     summary = {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1}
     with pytest.raises(ValueError, match="pass_hat_2"):
         _check(tmp_path, module, data, summary)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("completion", True), ("task_score", float("inf")), ("wall_time_s", float("nan"))],
+)
+def test_validate_measurements_rejects_non_numeric_or_non_finite_values(
+    monkeypatch, field, value
+):
+    module = _formatting(monkeypatch)
+    data = [{"task_id": "T001", "trials": [{field: value}]}]
+    with pytest.raises(ValueError, match=field):
+        module.validate_measurements(data)
+
+
+def test_validate_measurements_accepts_zero_finite_and_missing_values(monkeypatch):
+    module = _formatting(monkeypatch)
+    data = [
+        {
+            "task_id": "T001",
+            "avg_score": 0,
+            "pass_at_1": 0.0,
+            "trials": [
+                {
+                    "input_tokens": 0,
+                    "output_tokens": 12,
+                    "wall_time_s": 0.0,
+                    "task_score": None,
+                }
+            ],
+        }
+    ]
+    module.validate_measurements(data)
