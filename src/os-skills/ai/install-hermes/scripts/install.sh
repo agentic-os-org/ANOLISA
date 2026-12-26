@@ -1507,20 +1507,37 @@ setup_path() {
         SHELL_CONFIGS=()
         IS_FISH=false
         local bash_login_extra=""
+        local home_dir="$HOME"
+        while [ "$home_dir" != "/" ] && [ "${home_dir%/}" != "$home_dir" ]; do
+            home_dir="${home_dir%/}"
+        done
+        local zsh_dir="$home_dir"
+        if [ -n "${ZDOTDIR:-}" ] && [ "${ZDOTDIR#/}" != "$ZDOTDIR" ]; then
+            zsh_dir="$ZDOTDIR"
+            while [ "$zsh_dir" != "/" ] && [ "${zsh_dir%/}" != "$zsh_dir" ]; do
+                zsh_dir="${zsh_dir%/}"
+            done
+        fi
+        local zshrc_file="${zsh_dir%/}/.zshrc"
+        local zprofile_file="${zsh_dir%/}/.zprofile"
         LOGIN_SHELL="$(basename "${SHELL:-/bin/bash}")"
         case "$LOGIN_SHELL" in
             zsh)
-                if [ -f "$HOME/.zshrc" ]; then
-                    SHELL_CONFIGS+=("$HOME/.zshrc")
-                elif [ -e "$HOME/.zshrc" ] || [ -L "$HOME/.zshrc" ]; then
-                    log_warn "Skipping $HOME/.zshrc: not a regular file"
-                elif touch "$HOME/.zshrc" 2>/dev/null; then
-                    # Interactive Zsh reads ~/.zshrc, not ~/.zprofile.
-                    SHELL_CONFIGS+=("$HOME/.zshrc")
-                else
-                    log_warn "Could not create ~/.zshrc; add ~/.local/bin to PATH there if needed."
+                local zsh_rc_display="~/.zshrc"
+                if [ "$zsh_dir" != "$home_dir" ]; then
+                    zsh_rc_display="$zshrc_file"
                 fi
-                [ -f "$HOME/.zprofile" ] && SHELL_CONFIGS+=("$HOME/.zprofile")
+                if [ -f "$zshrc_file" ]; then
+                    SHELL_CONFIGS+=("$zshrc_file")
+                elif [ -e "$zshrc_file" ] || [ -L "$zshrc_file" ]; then
+                    log_warn "Skipping $zshrc_file: not a regular file"
+                elif { [ -d "$zsh_dir" ] || mkdir -p "$zsh_dir" 2>/dev/null; } && touch "$zshrc_file" 2>/dev/null; then
+                    # Interactive Zsh reads $ZDOTDIR/.zshrc (or ~/.zshrc), not .zprofile.
+                    SHELL_CONFIGS+=("$zshrc_file")
+                else
+                    log_warn "Could not create $zsh_rc_display; add ~/.local/bin to PATH there if needed."
+                fi
+                [ -f "$zprofile_file" ] && SHELL_CONFIGS+=("$zprofile_file")
                 ;;
             bash)
                 if [ -f "$HOME/.bashrc" ]; then
@@ -1566,7 +1583,7 @@ setup_path() {
                 ;;
             *)
                 [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
-                [ -f "$HOME/.zshrc" ] && SHELL_CONFIGS+=("$HOME/.zshrc")
+                [ -f "$zshrc_file" ] && SHELL_CONFIGS+=("$zshrc_file")
                 ;;
         esac
         # Also ensure ~/.profile has it (sourced by login shells on
@@ -2357,13 +2374,35 @@ print_success() {
     elif [ "${#HERMES_PATH_CONFIGS[@]}" -gt 0 ]; then
         printf '%s\n' "${YELLOW}⚡ Reload your shell to use 'hermes' command:${NC}"
         echo ""
-        local reload_config reload_display
+        local reload_config reload_home="$HOME" reload_prefix reload_value reload_rest reload_quoted reload_display
+        while [ "$reload_home" != "/" ] && [ "${reload_home%/}" != "$reload_home" ]; do
+            reload_home="${reload_home%/}"
+        done
+        [ "$reload_home" = "/" ] && reload_home=""
         for reload_config in "${HERMES_PATH_CONFIGS[@]}"; do
-            case "$reload_config" in
-                "$HOME"/*) reload_display="~/${reload_config#"$HOME"/}" ;;
-                *) reload_display="$reload_config" ;;
+            if [ -n "$reload_home" ] && [ "${reload_config#"$reload_home"/}" != "$reload_config" ]; then
+                reload_prefix="~/"
+                reload_value="${reload_config#"$reload_home"/}"
+            else
+                reload_prefix=""
+                reload_value="$reload_config"
+            fi
+            case "$reload_value" in
+                ""|*[!A-Za-z0-9_./+-]*)
+                    reload_rest="$reload_value"
+                    reload_quoted=""
+                    while [[ "$reload_rest" == *"'"* ]]; do
+                        reload_quoted+="${reload_rest%%"'"*}'\\''"
+                        reload_rest="${reload_rest#*"'"}"
+                    done
+                    reload_quoted+="$reload_rest"
+                    reload_display="${reload_prefix}'$reload_quoted'"
+                    ;;
+                *)
+                    reload_display="${reload_prefix}${reload_value}"
+                    ;;
             esac
-            echo "   source $reload_display"
+            printf '   source %s\n' "$reload_display"
         done
         echo ""
     elif [ "$HERMES_PATH_ON_PATH" = true ]; then

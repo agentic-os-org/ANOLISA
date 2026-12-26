@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
 BASH = shutil.which("bash")
+ZSH = shutil.which("zsh")
 PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
 
 
@@ -287,6 +288,236 @@ class HermesReloadHintTests(unittest.TestCase):
         self._assert_path_line(profile)
         self.assertIn("source ~/.profile", result.stdout)
         self.assertNotIn("source ~/.bashrc", result.stdout)
+
+    def _extract_source_hints(self, output):
+        return [
+            line.strip()
+            for line in output.splitlines()
+            if line.strip().startswith("source ")
+        ]
+
+    def _run_shell_cmd(self, shell_bin, args, extra_env=None):
+        env = {
+            "HOME": _posix_path(self.home),
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [shell_bin, *args],
+            cwd=str(self.home),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+
+    def test_zsh_custom_zdotdir_updates_active_configs_and_hint(self):
+        external_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(external_tmp.cleanup)
+        external_zdot = Path(external_tmp.name).resolve() / "ext-zsh"
+
+        cases = (
+            ("inside_home", True, ""),
+            ("outside_home_trailing_slash", False, "/"),
+        )
+        for label, inside_home, suffix in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                if inside_home:
+                    zdot_dir = self.home / ".config" / "zsh"
+                else:
+                    zdot_dir = external_zdot
+                    if zdot_dir.exists():
+                        shutil.rmtree(zdot_dir)
+                zdot_dir.mkdir(parents=True, exist_ok=True)
+                if inside_home:
+                    expected_hints = (
+                        "source ~/.config/zsh/.zshrc",
+                        "source ~/.config/zsh/.zprofile",
+                    )
+                else:
+                    expected_hints = (
+                        f"source {_posix_path(zdot_dir)}/.zshrc",
+                        f"source {_posix_path(zdot_dir)}/.zprofile",
+                    )
+                custom_zshrc = zdot_dir / ".zshrc"
+                custom_zprofile = zdot_dir / ".zprofile"
+                custom_zshrc.write_text("export CUSTOM_ZSHRC_MARKER=loaded\n", encoding="utf-8")
+                custom_zprofile.write_text("export CUSTOM_ZPROFILE_MARKER=loaded\n", encoding="utf-8")
+
+                home_zshrc = self.home / ".zshrc"
+                home_zprofile = self.home / ".zprofile"
+                home_zshrc.write_text("# untouched home zshrc\n", encoding="utf-8")
+                home_zprofile.write_text("# untouched home zprofile\n", encoding="utf-8")
+
+                zdot_env = _posix_path(zdot_dir) + suffix
+                result = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": zdot_env})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+                self._assert_path_line(custom_zshrc, custom_zprofile)
+                self.assertTrue(
+                    custom_zshrc.read_text(encoding="utf-8").startswith("export CUSTOM_ZSHRC_MARKER=loaded\n")
+                )
+                self.assertTrue(
+                    custom_zprofile.read_text(encoding="utf-8").startswith("export CUSTOM_ZPROFILE_MARKER=loaded\n")
+                )
+                self.assertEqual(home_zshrc.read_text(encoding="utf-8"), "# untouched home zshrc\n")
+                self.assertEqual(home_zprofile.read_text(encoding="utf-8"), "# untouched home zprofile\n")
+                self._assert_hint(result.stdout, expected_hints)
+                self.assertNotIn("source ~/.zshrc", result.stdout)
+                self.assertNotIn("source ~/.zprofile", result.stdout)
+
+                # Second run (with trailing slash) must stay byte-for-byte idempotent.
+                before = {p: p.read_bytes() for p in (custom_zshrc, custom_zprofile)}
+                second = self._run_driver(
+                    "/bin/zsh",
+                    extra_env={"ZDOTDIR": _posix_path(zdot_dir) + "/"},
+                )
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                for path, content in before.items():
+                    self.assertEqual(path.read_bytes(), content)
+                    self.assertEqual(path.read_text(encoding="utf-8").count(PATH_LINE), 1)
+
+                if ZSH:
+                    interactive = self._run_shell_cmd(
+                        ZSH,
+                        ["-dic", 'printf "%s|%s\\n" "${CUSTOM_ZSHRC_MARKER:-}" "$(command -v hermes || true)"'],
+                        extra_env={"ZDOTDIR": _posix_path(zdot_dir)},
+                    )
+                    self.assertEqual(interactive.returncode, 0, interactive.stdout + interactive.stderr)
+                    self.assertRegex(
+                        interactive.stdout.strip(),
+                        r"^loaded\|.*/\.local/bin/hermes$",
+                    )
+                    login = self._run_shell_cmd(
+                        ZSH,
+                        ["-dl", "-c", 'printf "%s|%s\\n" "${CUSTOM_ZPROFILE_MARKER:-}" "$(command -v hermes || true)"'],
+                        extra_env={"ZDOTDIR": _posix_path(zdot_dir)},
+                    )
+                    self.assertEqual(login.returncode, 0, login.stdout + login.stderr)
+                    self.assertRegex(
+                        login.stdout.strip(),
+                        r"^loaded\|.*/\.local/bin/hermes$",
+                    )
+
+    def test_zsh_missing_custom_zdotdir_is_created_with_zshrc(self):
+        home_zshrc = self.home / ".zshrc"
+        home_zshrc.write_text("# untouched home zshrc\n", encoding="utf-8")
+        zdot_dir = self.home / ".config" / "zsh-fresh"
+        zdot_env = f"{_posix_path(self.home)}/.config/zsh-fresh"
+
+        result = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": zdot_env})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        custom_zshrc = zdot_dir / ".zshrc"
+        self._assert_path_line(custom_zshrc)
+        self.assertEqual(home_zshrc.read_text(encoding="utf-8"), "# untouched home zshrc\n")
+        self.assertIn("source ~/.config/zsh-fresh/.zshrc", result.stdout)
+        self.assertNotIn("source ~/.zshrc", result.stdout)
+
+        if ZSH:
+            probe = self._run_shell_cmd(
+                ZSH,
+                ["-dic", "command -v hermes || true"],
+                extra_env={"ZDOTDIR": zdot_env},
+            )
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+            self.assertTrue(probe.stdout.strip().endswith("/.local/bin/hermes"))
+
+    def test_zsh_zdotdir_with_spaces_and_quotes_prints_runnable_reload_hint(self):
+        external_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(external_tmp.cleanup)
+        external_root = Path(external_tmp.name).resolve()
+
+        cases = (
+            ("inside_home_spaces_and_quote", True, "my zsh's dir"),
+            ("outside_home_spaces", False, "ext zsh dir"),
+        )
+        for label, inside_home, dirname in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                base = self.home if inside_home else external_root
+                zdot_dir = base / dirname
+                if zdot_dir.exists():
+                    shutil.rmtree(zdot_dir)
+                zdot_dir.mkdir(parents=True)
+                custom_zshrc = zdot_dir / ".zshrc"
+                custom_zshrc.write_text("export SPACE_MARKER=ok\n", encoding="utf-8")
+
+                zdot_env = _posix_path(zdot_dir)
+                result = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": zdot_env})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self._assert_path_line(custom_zshrc)
+                self.assertFalse((self.home / ".zshrc").exists())
+
+                hints = self._extract_source_hints(result.stdout)
+                self.assertEqual(len(hints), 1, result.stdout)
+                hint = hints[0]
+
+                # The printed source command must execute cleanly in Bash and Zsh.
+                shells = [(BASH, ["--noprofile", "--norc", "-c"])]
+                if ZSH:
+                    shells.append((ZSH, ["-df", "-c"]))
+                for shell_bin, prefix_args in shells:
+                    run = self._run_shell_cmd(
+                        shell_bin,
+                        [*prefix_args, f'{hint} && printf "%s|%s\\n" "$SPACE_MARKER" "$(command -v hermes || true)"'],
+                    )
+                    self.assertEqual(run.returncode, 0, f"{shell_bin} failed for `{hint}`: {run.stderr}")
+                    self.assertRegex(run.stdout.strip(), r"^ok\|.*/\.local/bin/hermes$")
+
+                if ZSH:
+                    interactive = self._run_shell_cmd(
+                        ZSH,
+                        ["-dic", 'printf "%s|%s\\n" "$SPACE_MARKER" "$(command -v hermes || true)"'],
+                        extra_env={"ZDOTDIR": zdot_env},
+                    )
+                    self.assertEqual(interactive.returncode, 0, interactive.stdout + interactive.stderr)
+                    self.assertRegex(interactive.stdout.strip(), r"^ok\|.*/\.local/bin/hermes$")
+
+                # Rerun stays idempotent.
+                before = custom_zshrc.read_bytes()
+                second = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": zdot_env})
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertEqual(custom_zshrc.read_bytes(), before)
+
+    def test_zsh_relative_or_empty_zdotdir_falls_back_to_home(self):
+        for label, value in (("empty", ""), ("relative", "relative-zsh")):
+            with self.subTest(case=label):
+                self.setUp()
+                result = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": value})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self._assert_path_line(self.home / ".zshrc")
+                self.assertIn("source ~/.zshrc", result.stdout)
+                self.assertFalse((self.home / "relative-zsh").exists())
+
+    def test_zsh_unwritable_or_non_regular_zdotdir_warns_without_aborting(self):
+        # Hostile ZDOTDIR under a regular file blocker.
+        blocker = self.home / "blocker"
+        blocker.write_text("not a dir\n", encoding="utf-8")
+        hostile_zdot = f"{_posix_path(self.home)}/blocker/zdot"
+        result = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": hostile_zdot})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Could not create {hostile_zdot}/.zshrc", result.stdout)
+        self.assertFalse((self.home / ".zshrc").exists())
+
+        # Non-regular .zshrc (directory) inside a custom ZDOTDIR with regular .zprofile.
+        self.setUp()
+        zdot_dir = self.home / ".config" / "zsh"
+        (zdot_dir / ".zshrc").mkdir(parents=True)
+        zprofile = zdot_dir / ".zprofile"
+        zprofile.write_text("# custom zprofile\n", encoding="utf-8")
+        zdot_env = _posix_path(zdot_dir)
+        result = self._run_driver("/bin/zsh", extra_env={"ZDOTDIR": zdot_env})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("not a regular file", result.stdout)
+        self._assert_path_line(zprofile)
+        self.assertIn("source ~/.config/zsh/.zprofile", result.stdout)
+        self.assertNotIn("source ~/.config/zsh/.zshrc", result.stdout)
+        self.assertFalse((self.home / ".zshrc").exists())
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ hermes doctor      # 验证
 > - **安装完成后会自动安装 tokenless 插件**（token 用量追踪和响应压缩），无需额外操作
 > - Linux 发行版检测以逐行只读方式安全解析 `/etc/os-release` 中的 `ID=`（不通过 dot-source 执行文件）；当文件缺失、不可读或缺少有效 `ID=` 时自动回退为 `unknown`
 > - 初始化 `~/.hermes/.env`、`config.yaml` 与 `SOUL.md` 时均校验目标为普通文件：悬空软链或指向目录的软链会以 `0600` 原子替换而不写入链接目标；若目标为实际目录或 FIFO 等非普通文件则报错中止并保留原路径不变
-> - 安装脚本会把 `~/.local/bin` 写入实际使用的 shell 配置：Bash 缺少 `~/.bashrc` 时会自动创建（交互式终端可直接找到 `hermes`），并同步更新登录配置（`~/.bash_profile`/`~/.bash_login`/`~/.profile`）；Zsh 缺少 `~/.zshrc` 时同样会创建；目标路径不是普通文件（目录、FIFO 等）时跳过并告警。安装结束提示的 `source ...` 命令指向实际更新的配置文件；若 `~/.local/bin` 已在 `PATH` 中则直接提示可用
+> - 安装脚本会把 `~/.local/bin` 写入实际使用的 shell 配置：Bash 缺少 `~/.bashrc` 时会自动创建（交互式终端可直接找到 `hermes`），并同步更新登录配置（`~/.bash_profile`/`~/.bash_login`/`~/.profile`）；Zsh 在 `ZDOTDIR` 为绝对路径时更新 `$ZDOTDIR/.zshrc`（目录或文件缺失时自动创建）与 `$ZDOTDIR/.zprofile`，否则使用 `~/.zshrc` 与 `~/.zprofile`；目标路径不是普通文件（目录、FIFO 等）时跳过并告警。安装结束提示的 `source ...` 命令指向实际更新的配置文件（含空格或特殊字符的路径会自动加引号以便直接执行）；若 `~/.local/bin` 已在 `PATH` 中则直接提示可用
 > - 执行安装前会先校验 `HOME`（当 `HOME` 未设置、为空、非绝对路径或不是目录时直接报错退出，不产生副作用；`-h`/`--help` 仍可正常输出帮助）
 > - Linux 包管理器按发行版家族识别：Ubuntu/Debian 衍生版（Linux Mint、Pop!_OS、Kali、Raspbian 等）使用 apt，Fedora/RHEL 衍生版（Rocky Linux、AlmaLinux、CentOS 等）使用 dnf，Arch 衍生版（Manjaro、EndeavourOS 等）使用 pacman；ripgrep/ffmpeg 自动安装、构建工具检查、Playwright 依赖指引与手动安装提示均按对应家族输出
 
