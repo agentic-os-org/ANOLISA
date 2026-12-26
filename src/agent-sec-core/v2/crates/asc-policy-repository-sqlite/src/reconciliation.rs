@@ -10,6 +10,49 @@ use asc_policy_repository::{
 };
 use rusqlite::{OptionalExtension, params};
 
+impl SqlitePolicyRepository {
+    /// Select process Bindings in a single read transaction. The caller verifies
+    /// the live ancestor identities and the enforcer's deployed target IDs.
+    ///
+    /// # Errors
+    /// Returns storage or validation failures without partial results.
+    pub fn process_diagnostic_candidates(
+        &self,
+        lineage: &[asc_policy_types::process_discovery::ProcessIdentity],
+    ) -> Result<Vec<BindingStateSnapshot>, StoreError> {
+        self.access(false, |tx| {
+            // A pending or failed withdrawal can still be enforced. Keep live
+            // Scope candidates with recorded targets in either storage format.
+            let mut query = tx.prepare(
+                "SELECT binding_id FROM bindings JOIN scopes USING (scope_id)
+                 WHERE (boot_id,pid_namespace,pid,start_time) IN (
+                    SELECT json_extract(value,'$.bootId'),json_extract(value,'$.pidNamespace'),
+                           json_extract(value,'$.pid'),CAST(json_extract(value,'$.startTime') AS TEXT)
+                    FROM json_each(?1))
+                   AND scopes.phase='ACTIVE'
+                   AND coalesce(json_array_length(deployments_json,'$.targets'),
+                                json_array_length(deployments_json)) > 0
+                 ORDER BY binding_id LIMIT 17",
+            )?;
+            let mut candidates = vec![];
+            for row in query.query_map([encode(&lineage)?], |row| row.get::<_, String>(0))? {
+                if candidates.len() == 16 {
+                    // An incomplete set cannot establish a unique match.
+                    return Ok(vec![]);
+                }
+                let snapshot = read_binding(tx, &id(row?)?)?.ok_or(StoreError::Corrupt)?;
+                if read_scope(tx, &snapshot.binding.spec.scope.scope_id)?
+                    .is_some_and(|s| s.scope.status == asc_policy_types::scope::ScopeStatus::Active)
+                {
+                    candidates.push(snapshot);
+                }
+            }
+            Ok(candidates)
+        })
+        .map_err(RepositoryError::store)
+    }
+}
+
 impl BindingStateRepository for SqlitePolicyRepository {
     fn check_writable(&self) -> Result<(), StoreError> {
         self.check_storage().map_err(RepositoryError::store)

@@ -1,9 +1,8 @@
 //! Private enforcer v5 cgroup commands. The standalone `SecCore`
 //! source package is built independently of the Sight workspace.
 
-use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use crate::client::enforcer::{MAX_FRAME, PROTOCOL, exchange};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,13 +10,10 @@ use asc_agentsight_protocol::FileProtectionPolicy;
 use asc_policy_types::binding::CgroupHierarchy;
 use asc_policy_types::target::Failure;
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, SockAddr, Socket, Type};
 use uuid::Uuid;
 
 use super::{reject, retry};
 
-const PROTOCOL: u16 = 5;
-const MAX_FRAME: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,11 +226,12 @@ pub(super) fn call(path: &Path, operation: &Operation<'_>) -> Result<Reply, Fail
         return Err(reject("AGENTSIGHT_REQUEST_TOO_LARGE"));
     }
     frame.push(b'\n');
-    let bytes = exchange(path, &frame).map_err(|error| match error.kind() {
-        io::ErrorKind::PermissionDenied => reject("AGENTSIGHT_CGROUP_UNAUTHORIZED"),
-        io::ErrorKind::InvalidData => retry("AGENTSIGHT_INVALID_CGROUP_RESPONSE"),
-        _ => retry("AGENTSIGHT_CGROUP_TRANSPORT_UNAVAILABLE"),
-    })?;
+    let bytes =
+        exchange(path, &frame, Instant::now() + TIMEOUT).map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => reject("AGENTSIGHT_CGROUP_UNAUTHORIZED"),
+            io::ErrorKind::InvalidData => retry("AGENTSIGHT_INVALID_CGROUP_RESPONSE"),
+            _ => retry("AGENTSIGHT_CGROUP_TRANSPORT_UNAVAILABLE"),
+        })?;
     let reply: Response =
         serde_json::from_slice(&bytes).map_err(|_| retry("AGENTSIGHT_INVALID_CGROUP_RESPONSE"))?;
     if reply.protocol_version != PROTOCOL {
@@ -300,62 +297,4 @@ fn remote_error(operation: &Operation<'_>, code: &str) -> Failure {
         _ => return reject("AGENTSIGHT_UNKNOWN_CGROUP_ERROR"),
     };
     failure(&format!("AGENTSIGHT_{}", code.to_ascii_uppercase()))
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-    Ok(getsockopt(stream, PeerCredentials)?.uid())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "enforcer peer identity verification requires Linux",
-    ))
-}
-
-fn exchange(path: &Path, mut bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + TIMEOUT;
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
-    };
-    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    socket.connect_timeout(&SockAddr::unix(path)?, remaining()?)?;
-    socket.peer_addr()?;
-    let mut stream = UnixStream::from(OwnedFd::from(socket));
-    let uid = peer_uid(&stream)?;
-    if uid != 0 && uid != nix::unistd::geteuid().as_raw() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    while !bytes.is_empty() {
-        stream.set_write_timeout(Some(remaining()?))?;
-        let written = stream.write(bytes)?;
-        if written == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        bytes = &bytes[written..];
-    }
-    let mut reply = Vec::new();
-    let mut chunk = [0; 8192];
-    loop {
-        stream.set_read_timeout(Some(remaining()?))?;
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let end = chunk[..n].iter().position(|&byte| byte == b'\n');
-        let len = end.unwrap_or(n);
-        if reply.len() + len > MAX_FRAME || end.is_some_and(|i| i + 1 != n) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        reply.extend_from_slice(&chunk[..len]);
-        if end.is_some() {
-            return Ok(reply);
-        }
-    }
 }
