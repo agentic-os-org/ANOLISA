@@ -323,6 +323,32 @@ def load_reports(report_dir: str) -> dict:
     return reports
 
 
+def _check_task_grades(data: list) -> None:
+    """A correct batch mean can conceal grades attached to the wrong tasks."""
+    for task in data:
+        scores = [
+            trial.get("task_score")
+            for trial in task.get("trials", [])
+            if not trial.get("error")
+        ]
+        if not scores or any(type(score) not in (int, float) for score in scores):
+            continue  # Other tasks may still have complete evidence.
+        # Match aggregate_trials: compare the rounded mean, not the raw
+        # value or the number of successful trials, with the pass threshold.
+        try:
+            expected = round(math.fsum(scores) / len(scores), 4)
+        except OverflowError as exc:
+            raise ValueError(f"invalid task scores for {task['task_id']!r}") from exc
+        average = task.get("avg_score")
+        if average is not None and (
+            type(average) not in (int, float) or average != expected
+        ):
+            raise ValueError(f"avg_score disagrees with trials for task {task['task_id']!r}")
+        passed = task.get("avg_passed")
+        if passed is not None and passed != (expected >= 0.75):
+            raise ValueError(f"avg_passed disagrees with trials for task {task['task_id']!r}")
+
+
 def _check_runner_means(
     summary: dict, groups: list, min_passes: int, max_passes: int, attempts: int,
     *, implied_min: int | None = None, implied_max: int | None = None,
@@ -448,6 +474,8 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             raise ValueError("trials_per_task must be a positive integer")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
+        if summary.get("trial_score_sum") == "fsum":
+            _check_task_grades(data)
         # One known pass proves pass_at_k, and one failure rules out pass_hat_k.
         # Only trials without an error can still turn an unknown into a pass.
         minimum = [count_passed_trials(group) for group in groups]
