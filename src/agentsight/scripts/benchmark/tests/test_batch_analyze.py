@@ -9,8 +9,10 @@ decode error.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).parents[2] / "batch-analyze.py"
@@ -56,13 +58,6 @@ def test_document_with_only_scalars_is_rejected():
         session = Path(tmp) / "session.jsonl"
         session.write_text("42\nnull\n", encoding="utf-8")
         assert batch_analyze.jsonl_to_atif(session) is None
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok {name}")
 
 
 def test_parallel_tool_results_in_separate_records_are_all_kept():
@@ -254,3 +249,68 @@ def test_usage_on_only_one_split_record_is_not_dropped():
             "prompt_tokens": 1000,
             "completion_tokens": 50,
         }
+
+
+def call_id_records(call_id: object) -> list[dict]:
+    return [
+        {"type": "user", "message": {"role": "user", "content": "start"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "checking"},
+            {"type": "tool_use", "id": call_id, "name": "read", "input": {}},
+            {"type": "tool_use", "id": "7", "name": "list", "input": {}},
+        ]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": "first"},
+            {"type": "tool_result", "tool_use_id": "7", "content": "second"},
+            {"type": "text", "text": "continue"},
+        ]}},
+    ]
+
+
+def test_invalid_call_ids_keep_turns_and_never_claim_string_ids() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        session = Path(tmp) / "session.jsonl"
+        for bad_id in (None, 7, [], {}):
+            lines = [json.dumps(record) for record in call_id_records(bad_id)]
+            session.write_text("\n".join(lines), encoding="utf-8")
+            steps = batch_analyze.jsonl_to_atif(session)["steps"]
+            assert [step["message"] for step in steps] == ["start", "checking", "continue"]
+            call, valid = steps[1]["tool_calls"]
+            assert call["tool_call_id"] == ""
+            assert call["extra"]["invalid_call_id"] is True
+            assert valid["tool_call_id"] == "7"
+            assert [r["content"] for r in steps[1]["observation"]["results"]] == ["second"]
+            unmatched, = steps[2]["observation"]["results"]
+            assert unmatched["content"] == "first"
+            assert unmatched["source_call_id"] is None
+            assert unmatched["extra"]["invalid_call_id"] is True
+
+
+def test_non_string_tool_names_keep_valid_call_ids():
+    for name in (None, 7, [], {}):
+        calls = batch_analyze.extract_tool_calls([
+            {"type": "tool_use", "id": "7", "name": name},
+            {"type": "tool_use", "id": "8", "name": "read"},
+        ])
+        assert [(c["tool_call_id"], c["function_name"]) for c in calls] == [
+            ("7", ""), ("8", "read")
+        ]
+
+
+def load_tests(
+    loader: unittest.TestLoader,
+    tests: unittest.TestSuite,
+    pattern: str | None,
+) -> unittest.TestSuite:
+    del loader, pattern
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            tests.addTest(unittest.FunctionTestCase(fn))
+    return tests
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"ok {name}")

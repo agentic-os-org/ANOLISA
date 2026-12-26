@@ -175,6 +175,46 @@ test('omitted default tool arguments render through the real step and tool compo
   assert.doesNotThrow(() => page.renderStep(value));
 });
 
+test('invalid_call_id extra shows a localized badge only when flagged on empty or null IDs', () => {
+  for (const locale of ['en-US', 'zh-CN']) {
+    const page = viewer(locale);
+    const label = page.t('atif.invalidCallId');
+
+    const flaggedCall = step({
+      tool_calls: [{ tool_call_id: '', function_name: 'read', arguments: {}, extra: { invalid_call_id: true } }],
+    });
+    assert.equal(page.parts.isAtifDocument(document({ steps: [flaggedCall] })), true);
+    assert.ok(JSON.stringify(page.renderStep(flaggedCall)).includes(label),
+      `flagged empty tool_call_id must show ${label}`);
+
+    const flaggedResult = step({
+      source: 'user',
+      observation: { results: [{ source_call_id: null, content: 'first', extra: { invalid_call_id: true } }] },
+    });
+    assert.equal(page.parts.isAtifDocument(document({ steps: [flaggedResult] })), true);
+    assert.ok(JSON.stringify(page.renderStep(flaggedResult)).includes(label),
+      `flagged null source_call_id must show ${label}`);
+
+    for (const extra of [undefined, null, [], {}, { invalid_call_id: false }, { invalid_call_id: 'yes' }]) {
+      const unmarked = step({
+        tool_calls: [{ tool_call_id: '', function_name: 'read', arguments: {}, extra }],
+        observation: { results: [{ source_call_id: null, content: 'orphan', extra }] },
+      });
+      assert.ok(!JSON.stringify(page.renderStep(unmarked)).includes(label),
+        `unflagged extra=${JSON.stringify(extra)} must not show ${label}`);
+    }
+
+    const valid = step({
+      tool_calls: [{ tool_call_id: 'call-7', function_name: 'read', arguments: {}, extra: { invalid_call_id: true } }],
+      observation: { results: [{ source_call_id: 'call-7', content: 'ok', extra: { invalid_call_id: true } }] },
+    });
+    const renderedValid = JSON.stringify(page.renderStep(valid));
+    assert.ok(renderedValid.includes('call-7'));
+    assert.ok(renderedValid.includes(page.t('atif.callLabel', { id: 'call-7' })));
+    assert.ok(!renderedValid.includes(label), 'non-empty IDs must not be replaced by the invalid badge');
+  }
+});
+
 test('an imported user observation remains searchable and expands through the real section control', () => {
   const page = viewer();
   const content = { output: 'user-observation-needle' };
