@@ -16,6 +16,7 @@ export interface SnapshotScope {
 export interface SnapshotBatch {
   trajectory: AtifDocument;
   scope: SnapshotScope | null;
+  reason?: 'workspace_unresolved' | 'ws_ckpt_incompatible';
   association?: { revision: string; as_of: string };
   step_snapshots: Record<string, WorkspaceSnapshot[]>;
   completeness?: { complete: boolean; next_cursor: string | null };
@@ -99,6 +100,12 @@ async function readSnapshotPages(
         return readSnapshotPages(url, signal, false);
       }
       throw error;
+    }
+    // The server rechecks workspace availability before validating the cursor.
+    // A terminal response replaces the entire batch, including its trajectory.
+    if (page.scope === null
+      && (page.reason === 'workspace_unresolved' || page.reason === 'ws_ckpt_incompatible')) {
+      return page;
     }
     if (page.association?.revision !== batch.association?.revision
       || page.association?.as_of !== batch.association?.as_of) {

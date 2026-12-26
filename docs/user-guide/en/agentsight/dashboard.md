@@ -163,8 +163,16 @@ timestamp. This includes snapshots created by other sessions or CLI users; a Ste
 does not identify the snapshot's creator. Within each Step, snapshots appear oldest first;
 equal creation times are ordered by snapshot ID. The server provides the association, and the viewer
 checks that it describes the displayed trajectory. Local JSON imports and embedded child
-trajectories do not inherit the root's snapshot buttons. Unresolved workspaces or unavailable
-snapshot queries leave the existing trajectory view unchanged.
+trajectories do not inherit the root's snapshot buttons or status.
+
+If no snapshot buttons appear, look below **Interaction trajectory**. The trajectory stays
+readable in each case.
+
+- If the workspace cannot be identified, check the recorded workspace binding.
+- If snapshots are unavailable, check that ws-ckpt is installed and compatible.
+- If no snapshots are linked, the heading shows the verified workspace path. Other
+  trajectories in the same workspace may still have snapshots.
+- If loading failed, check ws-ckpt and reload the trajectory.
 If a registered workspace is available and the snapshot API requires a token, the viewer
 opens the Dashboard login form and returns to the same trajectory after sign-in.
 
