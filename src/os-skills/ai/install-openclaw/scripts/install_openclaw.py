@@ -8,6 +8,7 @@ and starts the local gateway service.
 """
 
 import argparse
+import errno
 import http.client
 import ipaddress
 import json
@@ -1115,8 +1116,13 @@ def _write_private_file(target_path, mode, writer, *, before_replace=None):
     fd = None
     staging = None
     try:
+        stage_dir = (
+            os.path.realpath(os.fspath(target.parent))
+            if os.pardir in target.parent.parts
+            else str(target.parent)
+        )
         fd, staging = tempfile.mkstemp(
-            dir=str(target.parent),
+            dir=stage_dir,
             prefix=f".{target.name}.",
             suffix=".tmp",
         )
@@ -1221,19 +1227,25 @@ def _finite_float(token: str) -> float:
     return value
 
 
-def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]":
+def _merge_config_locked(
+    config: dict, config_path: Path, write_target: Path = None
+) -> "tuple[dict, dict]":
     """Read only after acquiring the lock and publish before releasing it."""
+    target_path = config_path if write_target is None else write_target
     existing = {}
     raw_existing = None
     try:
-        config_stat = config_path.stat()
+        config_stat = target_path.stat()
     except FileNotFoundError:
         config_stat = None
     except OSError as exc:
-        raise SystemExit(
-            f"Cannot read OpenClaw config {config_path}: {exc}. "
-            "Fix the path or permissions, then rerun the installer."
-        ) from exc
+        if target_path.is_symlink() and exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            config_stat = None
+        else:
+            raise SystemExit(
+                f"Cannot read OpenClaw config {config_path}: {exc}. "
+                "Fix the path or permissions, then rerun the installer."
+            ) from exc
     if config_stat is not None and not stat.S_ISREG(config_stat.st_mode):
         raise SystemExit(
             f"Cannot read OpenClaw config {config_path}: not a regular file. "
@@ -1241,7 +1253,7 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
         )
     if config_stat is not None:
         try:
-            raw_existing = config_path.read_bytes()
+            raw_existing = target_path.read_bytes()
         except FileNotFoundError:
             raw_existing = None
         except OSError as exc:
@@ -1315,7 +1327,7 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
 
     try:
         write_private_json(
-            config_path, merged, before_replace=backup_existing, allow_nan=False
+            target_path, merged, before_replace=backup_existing, allow_nan=False
         )
     except UnicodeEncodeError:
         raise SystemExit(
@@ -1333,7 +1345,10 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
 
 
 def apply_config(config, config_path, *, dry_run=False):
-    config_path = Path(validate_config_path(config_path))
+    config_text = validate_config_path(config_path)
+    _reject_unfollowable_dots(config_text)
+    config_path = Path(config_text)
+    write_target = _resolve_config_write_target(config_path)
     print("\n--- Writing OpenClaw config ---\n")
     if dry_run:
         print(f"  # dry-run: would write OpenClaw config to {config_path}")
@@ -1341,9 +1356,9 @@ def apply_config(config, config_path, *, dry_run=False):
             print(f"  [OK] {key}")
         return
 
-    lock = _lock_config(config_path)
+    lock = _lock_config(write_target)
     try:
-        existing, merged = _merge_config_locked(config, config_path)
+        existing, merged = _merge_config_locked(config, config_path, write_target)
     finally:
         os.close(lock)
 
@@ -1395,26 +1410,87 @@ def validate_config_path(value):
     return text
 
 
+def _reject_unfollowable_dots(path_text: str) -> None:
+    """Reject intermediate '.' or '..' segments whose prefix cannot be searched."""
+    separators = os.sep + (os.altsep or "")
+    parts = re.split(f"[{re.escape(separators)}]", path_text)
+    for index, part in enumerate(parts):
+        if part not in (".", "..") or index == 0:
+            continue
+        prefix = os.sep.join(parts[:index]) or os.sep
+        if os.name == "nt" and prefix.endswith(":"):
+            prefix += os.sep
+        try:
+            os.stat(os.path.join(prefix, os.curdir))
+        except OSError as exc:
+            raise SystemExit(
+                f"Invalid --config path {path_text!r}: path traverses a missing, "
+                f"non-directory, or unsearchable component ({exc})."
+            ) from exc
+
+
+def _resolve_config_write_target(config_path: Path) -> Path:
+    """Resolve the lock/write target for ``config_path`` and reject unusable paths."""
+    try:
+        lstat_info = os.lstat(config_path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return config_path
+        raise SystemExit(
+            f"Cannot read OpenClaw config {config_path}: {exc}. "
+            "Fix the path or permissions, then rerun the installer."
+        ) from exc
+
+    if stat.S_ISLNK(lstat_info.st_mode):
+        try:
+            target_stat = os.stat(config_path)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                return config_path
+            raise SystemExit(
+                f"Cannot read OpenClaw config {config_path}: {exc}. "
+                "Fix the path or permissions, then rerun the installer."
+            ) from exc
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise SystemExit(
+                f"Cannot read OpenClaw config {config_path}: not a regular file. "
+                "Fix the path or permissions, then rerun the installer."
+            )
+        return Path(os.path.realpath(os.fspath(config_path)))
+
+    if not stat.S_ISREG(lstat_info.st_mode):
+        raise SystemExit(
+            f"Cannot read OpenClaw config {config_path}: not a regular file. "
+            "Fix the path or permissions, then rerun the installer."
+        )
+    return config_path
+
+
 def resolved_config_path(args):
     """Return the validated config path selected by --config.
 
     ``~`` is expanded but the spelling is otherwise kept as given, so a symlinked
     config path stays the path the user selected and matches what apply_config writes.
     """
-    expanded = expand_config_path(validate_config_path(args.config))
-    if "\x00" in os.fspath(expanded):
+    expanded_text = _expand_config_path_text(validate_config_path(args.config))
+    if "\x00" in expanded_text:
         raise SystemExit("Invalid --config path: expanded path must not contain NUL bytes.")
-    try:
-        config_stat = expanded.stat()
-    except OSError:
-        pass
-    else:
-        if not stat.S_ISREG(config_stat.st_mode):
-            raise SystemExit(
-                f"Cannot read OpenClaw config {expanded}: not a regular file. "
-                "Fix the path or permissions, then rerun the installer."
-            )
+    _reject_unfollowable_dots(expanded_text)
+    expanded = Path(expanded_text)
+    _resolve_config_write_target(expanded)
     return expanded
+
+
+def _expand_config_path_text(value) -> str:
+    text = os.fspath(value)
+    home = os.environ.get("HOME", "")
+    home_path = Path(home)
+    if home and home_path.is_absolute() and _is_current_user_tilde(text):
+        relative = text[2:].replace("\\", "/").lstrip("/")
+        if not relative:
+            return os.fspath(home_path)
+        return os.path.join(os.fspath(home_path), *relative.split("/"))
+    return os.path.expanduser(text)
 
 
 def expand_config_path(value):
@@ -1427,15 +1503,7 @@ def expand_config_path(value):
     A missing or relative ``HOME``, and any ``~other`` path, keep that
     platform result.
     """
-    text = os.fspath(value)
-    home = os.environ.get("HOME", "")
-    home_path = Path(home)
-    if home and home_path.is_absolute() and _is_current_user_tilde(text):
-        relative = text[2:].replace("\\", "/").lstrip("/")
-        if not relative:
-            return home_path
-        return home_path.joinpath(*relative.split("/"))
-    return Path(os.path.expanduser(text))
+    return Path(_expand_config_path_text(value))
 
 
 def _is_current_user_tilde(text):
