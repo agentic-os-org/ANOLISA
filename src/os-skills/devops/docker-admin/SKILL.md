@@ -205,6 +205,18 @@ invent filters that will be silently ignored. Execute one category at a time
 (containers, then images, then builder cache) and re-check `docker system df`
 in between. `scripts/docker_prune_plan.py --until 24h --volumes` prints the
 ordered inventory and prune commands without executing them.
+
+For microseconds, `500us`, `500µs` and `500μs` mean the same duration.
+The planner keeps the input spelling on UTF-8 output. On other or unknown
+output encodings it prints `us` for both Unicode spellings so a console
+cannot drop the prefix and turn `500µs` into `500s`.
+
+To preview the plan with ASCII units, run
+`scripts/docker_prune_plan.py --until 500us --volumes --build-cache`.
+The system and builder steps both show `--filter until=500us`. The volume
+step between them has no time filter. Choose a retention period appropriate
+for the host before running any printed commands.
+
 For a Unix cutoff, pass at least nine ASCII digits of epoch seconds with
 an optional fraction of up to nine digits, such as
 `--until 1700000000.000000001`. The planner preserves the fraction and

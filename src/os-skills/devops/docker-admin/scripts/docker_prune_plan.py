@@ -9,8 +9,10 @@ prune in separate steps and never executes docker.
 
 import argparse
 import calendar
+import codecs
 import re
 import sys
+from typing import List, TextIO
 
 _MAX_INT64 = 2**63 - 1
 _DURATION_UNIT_NS = {
@@ -108,6 +110,15 @@ def validate_until(value):
     )
 
 
+def _until_filter(until: str, *, ascii_units: bool = False) -> str:
+    """Format a validated cutoff without rounding or reformatting its digits."""
+    if ascii_units:
+        # Only durations admit non-ASCII characters. Both the micro sign
+        # (U+00B5) and Greek mu (U+03BC) denote the same unit as ASCII us.
+        until = until.replace("µs", "us").replace("μs", "us")
+    return "--filter until=" + until
+
+
 def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     until = validate_until(until)
     inventory = list(INVENTORY_COMMANDS)
@@ -117,22 +128,17 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     system = ["docker system prune"]
     if all_images:
         system.append("-a")
-    if until and volumes:
-        system.extend(["--filter", "until=" + until])
-        steps.append(" ".join(system))
-        steps.append("docker volume prune")
-    elif until:
-        system.extend(["--filter", "until=" + until])
-        steps.append(" ".join(system))
+    if until:
+        system.append(_until_filter(until))
     elif volumes:
         system.append("--volumes")
-        steps.append(" ".join(system))
-    else:
-        steps.append(" ".join(system))
+    steps.append(" ".join(system))
+    if until and volumes:
+        steps.append("docker volume prune")
     if build_cache:
         builder = ["docker builder prune"]
         if until:
-            builder.extend(["--filter", "until=" + until])
+            builder.append(_until_filter(until))
         steps.append(" ".join(builder))
     return {
         "inventory": inventory,
@@ -143,12 +149,36 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     }
 
 
-def render_plan(plan):
+def _needs_ascii_units(stream: TextIO) -> bool:
+    """Choose portable units before a lossy encoder can turn 500µs into 500s."""
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return True
+    try:
+        return codecs.lookup(encoding).name != "utf-8"
+    except LookupError:
+        return True
+
+
+def _render_steps(plan: dict, *, ascii_units: bool) -> List[str]:
+    """Keep the original commands available for later UTF-8 rendering."""
+    steps = plan["steps"]
+    until = plan.get("until")
+    if not ascii_units or not until or all(ord(ch) < 128 for ch in until):
+        return steps
+
+    original = _until_filter(until)
+    portable = _until_filter(until, ascii_units=True)
+    return [step.replace(original, portable) for step in steps]
+
+
+def render_plan(plan: dict, *, ascii_units: bool = False) -> str:
     lines = ["# 1. Read-only inventory (show to the user before pruning)"]
     lines.extend(plan["inventory"])
     lines.append("")
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
-    for index, command in enumerate(plan["steps"], 1):
+    steps = _render_steps(plan, ascii_units=ascii_units)
+    for index, command in enumerate(steps, 1):
         lines.append("# step %d" % index)
         lines.append(command)
         lines.append("docker system df")
@@ -204,7 +234,7 @@ def main(argv=None):
     except ValueError as error:
         sys.stderr.write("error: %s\n" % error)
         return 2
-    print(render_plan(plan))
+    print(render_plan(plan, ascii_units=_needs_ascii_units(sys.stdout)))
     return 0
 
 
