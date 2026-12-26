@@ -11,6 +11,7 @@ execFileSync('node', [
   'tests/stale-load-deferred.test.cjs',
   'tests/atif-import-deferred.test.cjs',
   'tests/conversation-list-resource-regression.test.cjs',
+  'tests/security-observability-deferred.test.cjs',
 ], {
   stdio: 'inherit',
 });

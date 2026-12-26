@@ -118,6 +118,60 @@ export const SecurityObservabilityPage: React.FC = () => {
   // touches the spinner, so a superseded loadSessions must still clear its own
   // flag or the timeline session <select> stays disabled forever.
   const sessionsLoadingRequestIdRef = useRef(0);
+  const statusAbortRef = useRef<AbortController | null>(null);
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const eventsAbortRef = useRef<AbortController | null>(null);
+  const sessionsAbortRef = useRef<AbortController | null>(null);
+  const eventDetailAbortRef = useRef<AbortController | null>(null);
+
+  const retireDependentRequests = () => {
+    ++overviewRequestIdRef.current;
+    ++eventsRequestIdRef.current;
+    ++sessionsRequestIdRef.current;
+    ++sessionsLoadingRequestIdRef.current;
+    ++eventDetailRequestIdRef.current;
+    overviewAbortRef.current?.abort();
+    overviewAbortRef.current = null;
+    eventsAbortRef.current?.abort();
+    eventsAbortRef.current = null;
+    sessionsAbortRef.current?.abort();
+    sessionsAbortRef.current = null;
+    eventDetailAbortRef.current?.abort();
+    eventDetailAbortRef.current = null;
+  };
+
+  const clearDependentTelemetry = () => {
+    retireDependentRequests();
+    setSummary(null);
+    setCategoryCounts(null);
+    setEventTypeCounts(null);
+    setResultCounts(null);
+    setVerdictCounts(null);
+    setRecentEvents(null);
+    setOverviewLoading(false);
+    setOverviewError(null);
+    setEvents(null);
+    setEventsLoading(false);
+    setEventsError(null);
+    setSecuritySessions(null);
+    setSessionsLoading(false);
+    setSessionsError(null);
+    setSelectedSessionId(null);
+    setSelectedRunSelection(null);
+    setSecurityRuns(null);
+    setRunsLoading(false);
+    setRunsError(null);
+    setTimeline(null);
+    setTimelineLoading(false);
+    setTimelineError(null);
+    setSessionEvents(null);
+    setSessionEventsLoading(false);
+    setSessionEventsError(null);
+    setSelectedEventId(null);
+    setEventDetail(null);
+    setEventDetailLoading(false);
+    setEventDetailError(null);
+  };
 
   const isAvailable = isSecurityAvailableState(status?.state);
   const selectedRunId = selectedRunSelection?.sessionId === selectedSessionId
@@ -134,19 +188,29 @@ export const SecurityObservabilityPage: React.FC = () => {
 
   const loadStatus = useCallback(async () => {
     const requestId = ++statusRequestIdRef.current;
+    statusAbortRef.current?.abort();
+    const controller = new AbortController();
+    statusAbortRef.current = controller;
     setStatusLoading(true);
     setStatusError(null);
     try {
-      const nextStatus = await fetchSecurityStatus();
+      const nextStatus = await fetchSecurityStatus(controller.signal);
       if (requestId !== statusRequestIdRef.current) return null;
       setStatus(nextStatus);
+      if (!isSecurityAvailableState(nextStatus?.state)) {
+        clearDependentTelemetry();
+      }
       return nextStatus;
     } catch (error) {
       if (requestId !== statusRequestIdRef.current) return null;
       setStatus(null);
       setStatusError(errorMessage(error, t));
+      clearDependentTelemetry();
       return null;
     } finally {
+      if (statusAbortRef.current === controller) {
+        statusAbortRef.current = null;
+      }
       if (requestId === statusRequestIdRef.current) setStatusLoading(false);
     }
   }, [t]);
@@ -157,17 +221,26 @@ export const SecurityObservabilityPage: React.FC = () => {
     // it takes the shared sessions token as well: an in-flight loadSessions
     // from before the range change must not survive this newer request.
     const sessionsRequestId = ++sessionsRequestIdRef.current;
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
     setOverviewLoading(true);
     setOverviewError(null);
     const results = await Promise.allSettled([
-      fetchSecuritySummary({ ...rangeParams, latest_limit: 5 }),
-      fetchSecurityCountBy('category', rangeParams),
-      fetchSecurityCountBy('event_type', rangeParams),
-      fetchSecurityCountBy('result', rangeParams),
-      fetchSecurityCountBy('verdict', rangeParams),
-      fetchSecurityEvents({ ...rangeParams, limit: OVERVIEW_EVENT_SAMPLE_LIMIT, offset: 0, include_details: true }),
-      fetchSecuritySessions({ ...rangeParams, limit: 100, offset: 0 }),
+      fetchSecuritySummary({ ...rangeParams, latest_limit: 5 }, controller.signal),
+      fetchSecurityCountBy('category', rangeParams, controller.signal),
+      fetchSecurityCountBy('event_type', rangeParams, controller.signal),
+      fetchSecurityCountBy('result', rangeParams, controller.signal),
+      fetchSecurityCountBy('verdict', rangeParams, controller.signal),
+      fetchSecurityEvents(
+        { ...rangeParams, limit: OVERVIEW_EVENT_SAMPLE_LIMIT, offset: 0, include_details: true },
+        controller.signal,
+      ),
+      fetchSecuritySessions({ ...rangeParams, limit: 100, offset: 0 }, controller.signal),
     ]);
+    if (overviewAbortRef.current === controller) {
+      overviewAbortRef.current = null;
+    }
     if (requestId !== overviewRequestIdRef.current) return;
 
     const errors: string[] = [];
@@ -207,6 +280,7 @@ export const SecurityObservabilityPage: React.FC = () => {
       () => {
         if (sessionsRequestId === sessionsRequestIdRef.current) {
           setSecuritySessions(null);
+          setSelectedSessionId(null);
         }
       },
     );
@@ -225,6 +299,9 @@ export const SecurityObservabilityPage: React.FC = () => {
   const loadEvents = useCallback(async (offset: number, filters = appliedEventFilters) => {
     if (!isAvailable) return;
     const requestId = ++eventsRequestIdRef.current;
+    eventsAbortRef.current?.abort();
+    const controller = new AbortController();
+    eventsAbortRef.current = controller;
     setEventsLoading(true);
     setEventsError(null);
     try {
@@ -234,14 +311,18 @@ export const SecurityObservabilityPage: React.FC = () => {
         limit: EVENT_PAGE_SIZE,
         offset,
         include_details: true,
-      });
+      }, controller.signal);
       if (requestId !== eventsRequestIdRef.current) return;
       setEvents(response);
     } catch (error) {
       if (requestId === eventsRequestIdRef.current) {
+        setEvents(null);
         setEventsError(errorMessage(error, t));
       }
     } finally {
+      if (eventsAbortRef.current === controller) {
+        eventsAbortRef.current = null;
+      }
       if (requestId === eventsRequestIdRef.current) {
         setEventsLoading(false);
       }
@@ -252,10 +333,13 @@ export const SecurityObservabilityPage: React.FC = () => {
     if (!isAvailable) return;
     const requestId = ++sessionsRequestIdRef.current;
     sessionsLoadingRequestIdRef.current = requestId;
+    sessionsAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionsAbortRef.current = controller;
     setSessionsLoading(true);
     setSessionsError(null);
     try {
-      const response = await fetchSecuritySessions({ ...rangeParams, limit: 100, offset: 0 });
+      const response = await fetchSecuritySessions({ ...rangeParams, limit: 100, offset: 0 }, controller.signal);
       if (requestId !== sessionsRequestIdRef.current) return;
       setSecuritySessions(response);
       const ids = new Set(response.data.items.map((session) => session.session_id));
@@ -264,9 +348,14 @@ export const SecurityObservabilityPage: React.FC = () => {
         : response.data.items[0]?.session_id ?? null);
     } catch (error) {
       if (requestId === sessionsRequestIdRef.current) {
+        setSecuritySessions(null);
+        setSelectedSessionId(null);
         setSessionsError(errorMessage(error, t));
       }
     } finally {
+      if (sessionsAbortRef.current === controller) {
+        sessionsAbortRef.current = null;
+      }
       if (sessionsLoadingRequestIdRef.current === requestId) {
         setSessionsLoading(false);
       }
@@ -275,18 +364,25 @@ export const SecurityObservabilityPage: React.FC = () => {
 
   const loadEventDetail = useCallback(async (eventId: string) => {
     const requestId = ++eventDetailRequestIdRef.current;
+    eventDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    eventDetailAbortRef.current = controller;
     setEventDetailLoading(true);
     setEventDetailError(null);
     setEventDetail(null);
     try {
-      const response = await fetchSecurityEvent(eventId);
+      const response = await fetchSecurityEvent(eventId, controller.signal);
       if (requestId !== eventDetailRequestIdRef.current) return;
       setEventDetail(response);
     } catch (error) {
       if (requestId === eventDetailRequestIdRef.current) {
+        setEventDetail(null);
         setEventDetailError(errorMessage(error, t));
       }
     } finally {
+      if (eventDetailAbortRef.current === controller) {
+        eventDetailAbortRef.current = null;
+      }
       if (requestId === eventDetailRequestIdRef.current) {
         setEventDetailLoading(false);
       }
@@ -315,6 +411,8 @@ export const SecurityObservabilityPage: React.FC = () => {
     loadStatus();
     return () => {
       ++statusRequestIdRef.current;
+      statusAbortRef.current?.abort();
+      statusAbortRef.current = null;
     };
   }, [loadStatus]);
 
@@ -337,8 +435,21 @@ export const SecurityObservabilityPage: React.FC = () => {
   }, [activeTab, isAvailable, loadSessions, securitySessions]);
 
   useEffect(() => {
-    if (!selectedEventId) return;
+    if (!selectedEventId) {
+      ++eventDetailRequestIdRef.current;
+      eventDetailAbortRef.current?.abort();
+      eventDetailAbortRef.current = null;
+      setEventDetail(null);
+      setEventDetailError(null);
+      setEventDetailLoading(false);
+      return;
+    }
     loadEventDetail(selectedEventId);
+    return () => {
+      ++eventDetailRequestIdRef.current;
+      eventDetailAbortRef.current?.abort();
+      eventDetailAbortRef.current = null;
+    };
   }, [loadEventDetail, selectedEventId]);
 
   useEffect(() => {
@@ -350,6 +461,7 @@ export const SecurityObservabilityPage: React.FC = () => {
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setSessionEventsLoading(true);
     setSessionEventsError(null);
     setSessionEvents(null);
@@ -359,7 +471,7 @@ export const SecurityObservabilityPage: React.FC = () => {
       limit: 500,
       offset: 0,
       include_details: true,
-    })
+    }, controller.signal)
       .then((response) => {
         if (!cancelled) setSessionEvents(response);
       })
@@ -372,6 +484,7 @@ export const SecurityObservabilityPage: React.FC = () => {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeTab, isAvailable, rangeParams, selectedSessionId, timelineRefreshNonce, t]);
 
@@ -388,12 +501,13 @@ export const SecurityObservabilityPage: React.FC = () => {
       current?.sessionId === selectedSessionId ? current : null
     ));
     let cancelled = false;
+    const controller = new AbortController();
     setRunsLoading(true);
     setRunsError(null);
     setSecurityRuns(null);
     setTimeline(null);
     setTimelineError(null);
-    fetchSecurityRuns(selectedSessionId, { ...rangeParams, limit: 100, offset: 0 })
+    fetchSecurityRuns(selectedSessionId, { ...rangeParams, limit: 100, offset: 0 }, controller.signal)
       .then((response) => {
         if (!cancelled) {
           setSecurityRuns(response);
@@ -419,6 +533,7 @@ export const SecurityObservabilityPage: React.FC = () => {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeTab, isAvailable, rangeParams, selectedSessionId, timelineRefreshNonce, t]);
 
@@ -431,6 +546,7 @@ export const SecurityObservabilityPage: React.FC = () => {
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setTimelineLoading(true);
     setTimelineError(null);
     setTimeline(null);
@@ -440,7 +556,7 @@ export const SecurityObservabilityPage: React.FC = () => {
       run_id: selectedRunId,
       limit: 500,
       include_security: true,
-    })
+    }, controller.signal)
       .then((response) => {
         if (!cancelled) setTimeline(response);
       })
@@ -453,8 +569,13 @@ export const SecurityObservabilityPage: React.FC = () => {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeTab, isAvailable, rangeParams, selectedRunId, selectedSessionId, timelineRefreshNonce, t]);
+
+  useEffect(() => () => {
+    retireDependentRequests();
+  }, []);
 
   const handleRefresh = useCallback(async () => {
     const nextStatus = await loadStatus();
