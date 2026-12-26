@@ -793,6 +793,118 @@ mod tests {
         assert_outcome("find . -type f", Outcome::Allow);
     }
 
+    #[test]
+    fn balanced_and_strict_block_quoted_and_escaped_policy_bypasses() {
+        let balanced = balanced();
+        let strict = builtin::strict();
+
+        for (cmd, expected_rule) in [
+            (r#"cat "/etc/passwd""#, "shell-sensitive-system-files"),
+            ("cat '/etc/passwd'", "shell-sensitive-system-files"),
+            (r#"cat /etc/\passwd"#, "shell-sensitive-system-files"),
+            (r#"cat /etc/""passwd"#, "shell-sensitive-system-files"),
+            ("cat /etc/''passwd", "shell-sensitive-system-files"),
+            (r#""cat" /etc/passwd"#, "shell-sensitive-system-files"),
+            (r#"\cat "/etc/./passwd""#, "shell-sensitive-system-files"),
+            (
+                r#"cat "/etc/sudoers.d/my user""#,
+                "shell-sensitive-sudoersd",
+            ),
+            (
+                r#"cat "/home/my user/.ssh/id_rsa""#,
+                "shell-sensitive-ssh-home",
+            ),
+        ] {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            let d_bal = evaluate(&action, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "balanced for {cmd:?}: got {:?} (matched={:?})",
+                d_bal.outcome,
+                d_bal.matched_rule
+            );
+            assert_eq!(
+                d_bal.matched_rule.as_deref(),
+                Some(expected_rule),
+                "balanced matched_rule for {cmd:?}"
+            );
+
+            let d_strict = evaluate(&action, &strict);
+            assert_eq!(
+                d_strict.outcome,
+                Outcome::Deny,
+                "strict for {cmd:?}: got {:?} (matched={:?})",
+                d_strict.outcome,
+                d_strict.matched_rule
+            );
+            assert_eq!(
+                d_strict.matched_rule.as_deref(),
+                Some(expected_rule),
+                "strict matched_rule for {cmd:?}"
+            );
+        }
+
+        for cmd in [
+            r#"find . "-delete""#,
+            "find . '-delete'",
+            r#"find . \-delete"#,
+            r#"find . -de""lete"#,
+            r#"""find . -delete"#,
+            r#"\find "/tmp/my dir" "-fprint" /tmp/out"#,
+        ] {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            for (label, policy) in [("balanced", &balanced), ("strict", &strict)] {
+                let d = evaluate(&action, policy);
+                assert_eq!(
+                    d.outcome,
+                    Outcome::Deny,
+                    "{label} for {cmd:?}: got {:?} (matched={:?})",
+                    d.outcome,
+                    d.matched_rule
+                );
+                assert_eq!(
+                    d.matched_rule.as_deref(),
+                    Some("shell-deny-find-destructive"),
+                    "{label} matched_rule for {cmd:?}"
+                );
+            }
+        }
+
+        for cmd in [
+            r#""rm" -rf /"#,
+            r#"\rm -rf /"#,
+            r#"sed "-i" s/a/b/ file"#,
+            r#"git "-c" core.pager=evil status"#,
+        ] {
+            assert_outcome(cmd, Outcome::Deny);
+        }
+
+        // Benign quoted/escaped controls must remain allowed under balanced.
+        for cmd in [
+            r#"cat "/etc/hosts""#,
+            r#"cat "/tmp/my file.txt""#,
+            r#"cat /tmp/my\ file.txt"#,
+            r#"find . -name "*.rs""#,
+            r#"find "/tmp/my dir" -type f"#,
+            r#"echo "hello world""#,
+        ] {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            let d = evaluate(&action, &balanced);
+            assert_eq!(
+                d.outcome,
+                Outcome::Allow,
+                "balanced benign control {cmd:?}: got {:?} (matched={:?})",
+                d.outcome,
+                d.matched_rule
+            );
+            assert_eq!(
+                d.matched_rule.as_deref(),
+                Some("shell-allow-readonly-singletons")
+            );
+        }
+    }
+
     // ---- Sensitive-path guard -----------------------------------------
 
     #[test]

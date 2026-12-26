@@ -800,6 +800,111 @@ fn test_audit_check_structured_shell_target_combined_with_arg_key() {
 }
 
 #[test]
+fn test_audit_check_quotes_and_escapes_do_not_bypass_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    for action_string in [
+        r#"cat "/etc/passwd""#,
+        "cat '/etc/passwd'",
+        r#"cat /etc/\passwd"#,
+        r#"cat /etc/""passwd"#,
+        r#""cat" /etc/passwd"#,
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "check", "--action-string", action_string])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "RequireApproval",
+            "action_string={action_string:?}"
+        );
+        assert_eq!(
+            json["data"]["matched_rule"], "shell-sensitive-system-files",
+            "action_string={action_string:?}"
+        );
+    }
+
+    for action_string in [
+        r#"find . "-delete""#,
+        "find . '-delete'",
+        r#"find . \-delete"#,
+        r#"find . -de""lete"#,
+        r#"""find . -delete"#,
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "check", "--action-string", action_string])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "Deny",
+            "action_string={action_string:?}"
+        );
+        assert_eq!(
+            json["data"]["matched_rule"], "shell-deny-find-destructive",
+            "action_string={action_string:?}"
+        );
+    }
+
+    // Malformed / unclosed quoting and dangling escapes must fail closed (Deny).
+    for action_string in [
+        r#"cat "/etc/passwd"#,
+        "cat '/etc/passwd",
+        r#"cat /etc/passwd\"#,
+        r#""""#,
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "check", "--action-string", action_string])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "Deny",
+            "malformed action_string={action_string:?}"
+        );
+        assert!(
+            json["data"]["matched_rule"].is_null(),
+            "malformed action_string={action_string:?}"
+        );
+    }
+
+    // Benign quoted arguments with spaces remain allowed.
+    for action_string in [r#"cat "/tmp/my file.txt""#, r#"find . -name "*.rs""#] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "check", "--action-string", action_string])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "Allow",
+            "benign action_string={action_string:?}"
+        );
+        assert_eq!(
+            json["data"]["matched_rule"], "shell-allow-readonly-singletons",
+            "benign action_string={action_string:?}"
+        );
+    }
+
+    // `audit policy explain` shares the same parser and exposes canonicalized tokens.
+    let explain = cosh_bin_with_audit_sandbox(&log)
+        .args(["audit", "policy", "explain", r#"cat "/etc/passwd""#])
+        .output()
+        .unwrap();
+    let explain_json = assert_audit_success(&explain);
+    assert_eq!(explain_json["data"]["action"]["target"], "/etc/passwd");
+    assert_eq!(
+        explain_json["data"]["decision"]["outcome"],
+        "RequireApproval"
+    );
+    assert_eq!(
+        explain_json["data"]["decision"]["matched_rule"],
+        "shell-sensitive-system-files"
+    );
+}
+
+#[test]
 fn test_audit_check_allows_allow_when_v1_storage_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("audit.log");
