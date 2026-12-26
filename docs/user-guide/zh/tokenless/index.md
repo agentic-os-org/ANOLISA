@@ -602,6 +602,26 @@ SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符
 若没有可应用的 CTest 布局编辑，带命令或退出码锚点的日志在 Stash 与恢复通道可用时仍可使用既有的
 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
+### BuildKit 纯文本进度
+
+当宿主支持替换工具输出，且构建测试域使用 PostTool 时，Tokenless 会保留显式指定
+`--progress=plain` 的 `docker buildx build` 和 `docker build` 原生命令。
+Tokenless 会在去除 ANSI 颜色的样本上识别 BuildKit，并保留原始记录中的颜色序列。
+
+在完整的纯文本进度日志中，Tokenless 可以压缩编号指令行及其相邻且编号匹配的
+`DONE` 或 `CACHED` 行。多个阶段交错输出时，紧随指令且编号相同的 `...` 行表示暂停。
+只有每个暂停步骤都在同一记录段内以相同的编号和指令原文结束，Tokenless 才会压缩
+这段记录。暂停标记按原顺序保留。
+
+模板和制表符分隔的字段可还原步骤编号、阶段、指令、状态和耗时。
+模板中的 `{{` 和 `}}` 分别表示字面字符 `{` 和 `}`，字段值按原文插入。
+导出进度、失败诊断和无法识别的记录保留原文。只有字符数和估算 token 数都能
+减少的 LF 记录段才会应用这项 `build_log_reduction`，无需 Stash。
+失败报告给出执行 `RUN` 或 `COPY` 的命名阶段和可核验的 Dockerfile 行号时，第一个
+压缩块也会给出阶段和位置，并可附上一小段原始诊断输出。
+如果某行以 BuildKit 压缩块头开头，即使该行位于代码围栏内，Tokenless 也会跳过
+本次压缩，避免还原时改写引用的原文。
+
 ### CMake 与 Ninja 构建输出
 
 已识别的成功 Ninja（`[k/N] <action>`）与非冗长 CMake Unix Makefiles（`[PPP%] <action>`）构建进度输出会通过现有 PostTool 内容路由压紧连续的编译、链接、符号链接、目标完成、代码生成及 Qt AutoMOC/UIC/RCC 进度行，沿用 `build_log_reduction` 操作并报告 `lossless`，无需恢复能力且不写入 Stash。压缩块以 `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` 与包含模板字面量及行数的 JSON 头部开始；将后续每行的步数/百分比字段及目标短名按模板编号与字面量交错拼接，即可在既有 SGR 颜色清理后按原顺序逐字还原每条步数、动态 `/total`、空格对齐百分比、目标路径与扩展名后缀。

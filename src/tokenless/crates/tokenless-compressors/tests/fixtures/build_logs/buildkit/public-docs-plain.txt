@@ -1,0 +1,108 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 30B 0.0s
+#1 transferring dockerfile: 3.58kB 0.1s done
+#1 DONE 0.2s
+
+#2 [internal] load .dockerignore
+#2 transferring context: 2B done
+#2 DONE 0.1s
+
+#3 [internal] load build context
+#3 transferring context: 735.58kB 0.3s done
+#3 DONE 0.4s
+
+#4 [ 1/29] COPY [docs/user-guide/en/tokenless/cli-reference.md, /documentation/docs/user-guide/en/tokenless/cli-reference.md]
+#4 DONE 0.1s
+
+#5 [ 2/29] COPY [docs/user-guide/en/tokenless/configuration-and-privacy.md, /documentation/docs/user-guide/en/tokenless/configuration-and-privacy.md]
+#5 DONE 0.2s
+
+#6 [ 3/29] COPY [docs/user-guide/en/tokenless/framework-integration.md, /documentation/docs/user-guide/en/tokenless/framework-integration.md]
+#6 DONE 0.2s
+
+#7 [ 4/29] COPY [docs/user-guide/en/tokenless/index.md, /documentation/docs/user-guide/en/tokenless/index.md]
+#7 DONE 0.2s
+
+#8 [ 5/29] COPY [docs/user-guide/en/tokenless/measuring-savings.md, /documentation/docs/user-guide/en/tokenless/measuring-savings.md]
+#8 DONE 0.2s
+
+#9 [ 6/29] COPY [docs/user-guide/en/tokenless/troubleshooting.md, /documentation/docs/user-guide/en/tokenless/troubleshooting.md]
+#9 DONE 0.2s
+
+#10 [ 7/29] COPY [docs/user-guide/zh/tokenless/cli-reference.md, /documentation/docs/user-guide/zh/tokenless/cli-reference.md]
+#10 DONE 0.2s
+
+#11 [ 8/29] COPY [docs/user-guide/zh/tokenless/configuration-and-privacy.md, /documentation/docs/user-guide/zh/tokenless/configuration-and-privacy.md]
+#11 DONE 0.2s
+
+#12 [ 9/29] COPY [docs/user-guide/zh/tokenless/framework-integration.md, /documentation/docs/user-guide/zh/tokenless/framework-integration.md]
+#12 DONE 0.2s
+
+#13 [10/29] COPY [docs/user-guide/zh/tokenless/index.md, /documentation/docs/user-guide/zh/tokenless/index.md]
+#13 DONE 0.2s
+
+#14 [11/29] COPY [docs/user-guide/zh/tokenless/measuring-savings.md, /documentation/docs/user-guide/zh/tokenless/measuring-savings.md]
+#14 DONE 0.2s
+
+#15 [12/29] COPY [docs/user-guide/zh/tokenless/troubleshooting.md, /documentation/docs/user-guide/zh/tokenless/troubleshooting.md]
+#15 DONE 0.2s
+
+#16 [13/29] COPY [src/tokenless/benchmark/README.md, /documentation/src/tokenless/benchmark/README.md]
+#16 DONE 0.2s
+
+#17 [14/29] COPY [src/tokenless/benchmark/l1-compressor/README.md, /documentation/src/tokenless/benchmark/l1-compressor/README.md]
+#17 DONE 0.2s
+
+#18 [15/29] COPY [src/tokenless/benchmark/l2-module/README.md, /documentation/src/tokenless/benchmark/l2-module/README.md]
+#18 DONE 0.2s
+
+#19 [16/29] COPY [src/tokenless/benchmark/l3-scenario/README.md, /documentation/src/tokenless/benchmark/l3-scenario/README.md]
+#19 DONE 0.2s
+
+#20 [17/29] COPY [src/tokenless/benchmark/l4-end-to-end/README.md, /documentation/src/tokenless/benchmark/l4-end-to-end/README.md]
+#20 DONE 0.2s
+
+#21 [18/29] COPY [src/tokenless/benchmark/reporting/README.md, /documentation/src/tokenless/benchmark/reporting/README.md]
+#21 DONE 0.2s
+
+#22 [19/29] COPY [src/tokenless/benchmark/reporting/README_zh.md, /documentation/src/tokenless/benchmark/reporting/README_zh.md]
+#22 DONE 0.2s
+
+#23 [20/29] COPY [src/tokenless/benchmark/rewrite-latency/README.md, /documentation/src/tokenless/benchmark/rewrite-latency/README.md]
+#23 DONE 0.2s
+
+#24 [21/29] COPY [src/tokenless/benchmark/rewrite-latency/README_zh.md, /documentation/src/tokenless/benchmark/rewrite-latency/README_zh.md]
+#24 DONE 0.3s
+
+#25 [22/29] COPY [src/tokenless/docs/design/runtime-library.md, /documentation/src/tokenless/docs/design/runtime-library.md]
+#25 DONE 0.3s
+
+#26 [23/29] COPY [src/tokenless/docs/design/runtime-library_zh.md, /documentation/src/tokenless/docs/design/runtime-library_zh.md]
+#26 DONE 0.2s
+
+#27 [24/29] COPY [src/tokenless/docs/design/stats-query.md, /documentation/src/tokenless/docs/design/stats-query.md]
+#27 DONE 0.2s
+
+#28 [25/29] COPY [src/tokenless/docs/design/stats-query_zh.md, /documentation/src/tokenless/docs/design/stats-query_zh.md]
+#28 DONE 0.2s
+
+#29 [26/29] COPY [src/tokenless/docs/design/tabular-compression.md, /documentation/src/tokenless/docs/design/tabular-compression.md]
+#29 DONE 0.2s
+
+#30 [27/29] COPY [src/tokenless/docs/design/tabular-compression_zh.md, /documentation/src/tokenless/docs/design/tabular-compression_zh.md]
+#30 DONE 0.2s
+
+#31 [28/29] COPY [src/tokenless/docs/response-compression.md, /documentation/src/tokenless/docs/response-compression.md]
+#31 DONE 0.2s
+
+#32 [29/29] COPY [src/tokenless/docs/stash-reversible-compression.md, /documentation/src/tokenless/docs/stash-reversible-compression.md]
+#32 DONE 0.2s
+
+#33 exporting to client directory
+#33 copying files 286.52kB 0.1s
+#33 copying files 736.14kB 0.4s done
+#33 DONE 0.4s
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/sample-build

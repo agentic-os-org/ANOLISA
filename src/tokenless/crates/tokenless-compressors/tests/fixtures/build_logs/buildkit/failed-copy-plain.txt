@@ -1,0 +1,29 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 93B 0.0s done
+#1 DONE 0.1s
+
+#2 [internal] load .dockerignore
+#2 transferring context:
+#2 transferring context: 2B done
+#2 DONE 0.1s
+
+#3 [internal] load build context
+#3 transferring context: 2B done
+#3 DONE 0.1s
+
+#4 [1/1] COPY deliberately-missing.txt /missing.txt
+#4 ERROR: failed to calculate checksum of ref sample-ref::sample-cache: "/deliberately-missing.txt": not found
+------
+ > [1/1] COPY deliberately-missing.txt /missing.txt:
+------
+Dockerfile:2
+--------------------
+   1 |     FROM scratch
+   2 | >>> COPY deliberately-missing.txt /missing.txt
+   3 |     
+--------------------
+ERROR: failed to build: failed to solve: failed to compute cache key: failed to calculate checksum of ref sample-ref::sample-cache: "/deliberately-missing.txt": not found
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/sample-build

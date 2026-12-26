@@ -1,0 +1,92 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 940B 0.0s done
+#1 DONE 0.1s
+
+#2 [internal] load .dockerignore
+#2 transferring context: 2B done
+#2 DONE 0.0s
+
+#3 [internal] load build context
+#3 transferring context: 746B done
+#3 DONE 0.0s
+
+#4 [13/24] COPY chunk-13.txt /logs/chunk-13.txt
+#4 CACHED
+
+#5 [19/24] COPY chunk-19.txt /logs/chunk-19.txt
+#5 CACHED
+
+#6 [ 6/24] COPY chunk-06.txt /logs/chunk-06.txt
+#6 CACHED
+
+#7 [ 3/24] COPY chunk-03.txt /logs/chunk-03.txt
+#7 CACHED
+
+#8 [17/24] COPY chunk-17.txt /logs/chunk-17.txt
+#8 CACHED
+
+#9 [ 2/24] COPY chunk-02.txt /logs/chunk-02.txt
+#9 CACHED
+
+#10 [23/24] COPY chunk-23.txt /logs/chunk-23.txt
+#10 CACHED
+
+#11 [21/24] COPY chunk-21.txt /logs/chunk-21.txt
+#11 CACHED
+
+#12 [ 8/24] COPY chunk-08.txt /logs/chunk-08.txt
+#12 CACHED
+
+#13 [10/24] COPY chunk-10.txt /logs/chunk-10.txt
+#13 CACHED
+
+#14 [ 5/24] COPY chunk-05.txt /logs/chunk-05.txt
+#14 CACHED
+
+#15 [22/24] COPY chunk-22.txt /logs/chunk-22.txt
+#15 CACHED
+
+#16 [ 7/24] COPY chunk-07.txt /logs/chunk-07.txt
+#16 CACHED
+
+#17 [ 4/24] COPY chunk-04.txt /logs/chunk-04.txt
+#17 CACHED
+
+#18 [ 1/24] COPY chunk-01.txt /logs/chunk-01.txt
+#18 CACHED
+
+#19 [18/24] COPY chunk-18.txt /logs/chunk-18.txt
+#19 CACHED
+
+#20 [11/24] COPY chunk-11.txt /logs/chunk-11.txt
+#20 CACHED
+
+#21 [ 9/24] COPY chunk-09.txt /logs/chunk-09.txt
+#21 CACHED
+
+#22 [16/24] COPY chunk-16.txt /logs/chunk-16.txt
+#22 CACHED
+
+#23 [20/24] COPY chunk-20.txt /logs/chunk-20.txt
+#23 CACHED
+
+#24 [12/24] COPY chunk-12.txt /logs/chunk-12.txt
+#24 CACHED
+
+#25 [14/24] COPY chunk-14.txt /logs/chunk-14.txt
+#25 CACHED
+
+#26 [15/24] COPY chunk-15.txt /logs/chunk-15.txt
+#26 CACHED
+
+#27 [24/24] COPY chunk-24.txt /logs/chunk-24.txt
+#27 CACHED
+
+#28 exporting to client directory
+#28 copying files 1.19kB 0.1s
+#28 copying files 1.30kB 0.2s done
+#28 DONE 0.2s
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/sample-build

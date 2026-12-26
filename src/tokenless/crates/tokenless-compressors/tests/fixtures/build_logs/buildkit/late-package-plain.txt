@@ -1,0 +1,110 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 1.36kB 0.0s done
+#1 DONE 0.1s
+
+#2 [internal] load .dockerignore
+#2 transferring context: 2B 0.0s done
+#2 DONE 0.1s
+
+#3 [internal] load build context
+#3 transferring context: 1.84MB 0.2s done
+#3 DONE 0.3s
+
+#4 [package  1/27] COPY --chmod=755 failure-probe /check
+#4 DONE 0.1s
+
+#5 [package  2/27] COPY progress-01.txt /progress/progress-01.txt
+#5 DONE 0.2s
+
+#6 [package  3/27] COPY progress-02.txt /progress/progress-02.txt
+#6 DONE 0.1s
+
+#7 [package  4/27] COPY progress-03.txt /progress/progress-03.txt
+#7 DONE 0.1s
+
+#8 [package  5/27] COPY progress-04.txt /progress/progress-04.txt
+#8 DONE 0.1s
+
+#9 [package  6/27] COPY progress-05.txt /progress/progress-05.txt
+#9 DONE 0.1s
+
+#10 [package  7/27] COPY progress-06.txt /progress/progress-06.txt
+#10 DONE 0.2s
+
+#11 [package  8/27] COPY progress-07.txt /progress/progress-07.txt
+#11 DONE 0.1s
+
+#12 [package  9/27] COPY progress-08.txt /progress/progress-08.txt
+#12 DONE 0.2s
+
+#13 [package 10/27] COPY progress-09.txt /progress/progress-09.txt
+#13 DONE 0.2s
+
+#14 [package 11/27] COPY progress-10.txt /progress/progress-10.txt
+#14 DONE 0.1s
+
+#15 [package 12/27] COPY progress-11.txt /progress/progress-11.txt
+#15 DONE 0.1s
+
+#16 [package 13/27] COPY progress-12.txt /progress/progress-12.txt
+#16 DONE 0.2s
+
+#17 [package 14/27] COPY progress-13.txt /progress/progress-13.txt
+#17 DONE 0.2s
+
+#18 [package 15/27] COPY progress-14.txt /progress/progress-14.txt
+#18 DONE 0.1s
+
+#19 [package 16/27] COPY progress-15.txt /progress/progress-15.txt
+#19 DONE 0.1s
+
+#20 [package 17/27] COPY progress-16.txt /progress/progress-16.txt
+#20 DONE 0.1s
+
+#21 [package 18/27] COPY progress-17.txt /progress/progress-17.txt
+#21 DONE 0.1s
+
+#22 [package 19/27] COPY progress-18.txt /progress/progress-18.txt
+#22 DONE 0.1s
+
+#23 [package 20/27] COPY progress-19.txt /progress/progress-19.txt
+#23 DONE 0.2s
+
+#24 [package 21/27] COPY progress-20.txt /progress/progress-20.txt
+#24 DONE 0.1s
+
+#25 [package 22/27] COPY progress-21.txt /progress/progress-21.txt
+#25 DONE 0.1s
+
+#26 [package 23/27] COPY progress-22.txt /progress/progress-22.txt
+#26 DONE 0.1s
+
+#27 [package 24/27] COPY progress-23.txt /progress/progress-23.txt
+#27 DONE 0.1s
+
+#28 [package 25/27] COPY progress-24.txt /progress/progress-24.txt
+#28 DONE 0.1s
+
+#29 [package 26/27] COPY payload.txt /input/payload.txt
+#29 DONE 0.2s
+
+#30 [package 27/27] RUN ["/check", "package"]
+#30 0.223 validation failed: /input/payload.txt is empty
+#30 ERROR: process "/check package" did not complete successfully: exit code: 24
+------
+ > [package 27/27] RUN ["/check", "package"]:
+0.223 validation failed: /input/payload.txt is empty
+------
+Dockerfile:28
+--------------------
+  26 |     COPY progress-24.txt /progress/progress-24.txt
+  27 |     COPY payload.txt /input/payload.txt
+  28 | >>> RUN ["/check", "package"]
+  29 |     FROM scratch AS exported
+  30 |     COPY --from=package /progress /progress
+--------------------
+ERROR: failed to build: failed to solve: process "/check package" did not complete successfully: exit code: 24
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/sample-late-failure
