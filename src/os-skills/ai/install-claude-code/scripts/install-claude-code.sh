@@ -384,7 +384,11 @@ try_npm_install() {
   # install succeeds; persisting a custom prefix too early breaks nvm fallback (exit 11).
   local npm_prefix custom_prefix="$HOME/.npm-global"
   local use_custom_prefix=false custom_prefix_existed=false npm_install_ok=false
-  npm_prefix=$(npm config get prefix 2>/dev/null || true)
+  if ! npm_prefix=$(npm config get prefix 2>/dev/null); then
+    # A failed wrapper can still print a stale prefix before exiting.
+    npm_prefix=""
+    warn "npm config get prefix failed. Ignoring its output and trying npm install."
+  fi
   if [[ "$npm_prefix" == "/usr" || "$npm_prefix" == "/usr/local" ]]; then
     info "Using user-local npm prefix ($custom_prefix) to avoid permission issues..."
     [[ -d "$custom_prefix" ]] && custom_prefix_existed=true
