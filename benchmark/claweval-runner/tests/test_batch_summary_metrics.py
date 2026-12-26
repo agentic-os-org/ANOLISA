@@ -31,6 +31,16 @@ def _analyze(monkeypatch: pytest.MonkeyPatch):
     return module
 
 
+def _formatting(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(
+        "batch_report_formatting", SCRIPTS / "report_formatting.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _check(tmp_path: Path, module, data: list, summary: dict):
     path = tmp_path / "batch_summary.json"
     path.write_text(json.dumps(summary), encoding="utf-8")
@@ -148,3 +158,36 @@ def test_rejects_counts_incompatible_with_observed_trials(tmp_path, monkeypatch)
     summary = {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1}
     with pytest.raises(ValueError, match="pass_hat_2"):
         _check(tmp_path, module, data, summary)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("completion", True), ("task_score", float("inf")), ("wall_time_s", float("nan"))],
+)
+def test_validate_measurements_rejects_non_numeric_or_non_finite_values(
+    monkeypatch, field, value
+):
+    module = _formatting(monkeypatch)
+    data = [{"task_id": "T001", "trials": [{field: value}]}]
+    with pytest.raises(ValueError, match=field):
+        module.validate_measurements(data)
+
+
+def test_validate_measurements_accepts_zero_finite_and_missing_values(monkeypatch):
+    module = _formatting(monkeypatch)
+    data = [
+        {
+            "task_id": "T001",
+            "avg_score": 0,
+            "pass_at_1": 0.0,
+            "trials": [
+                {
+                    "input_tokens": 0,
+                    "output_tokens": 12,
+                    "wall_time_s": 0.0,
+                    "task_score": None,
+                }
+            ],
+        }
+    ]
+    module.validate_measurements(data)

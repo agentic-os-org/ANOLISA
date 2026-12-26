@@ -65,6 +65,7 @@ from report_formatting import (
     reported_trial_pass,
     trace_filename as archived_trace_filename,
     unique_batch_fields,
+    validate_measurements,
     validate_pass_flags,
 )
 
@@ -786,6 +787,7 @@ Examples:
         with open(batch_results_path, encoding="utf-8-sig") as f:
             data = json.load(f, object_pairs_hook=unique_batch_fields)
         validate_pass_flags(data)
+        validate_measurements(data)
         totals = _trial_totals(data)
     except ValueError as error:
         sys.exit(f"Error: batch_results.json: {error}")
