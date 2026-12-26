@@ -64,6 +64,17 @@ hermes doctor      # 验证
 
 更新已有仓库时，安装脚本会尝试恢复暂存区和工作区各自的修改。如果恢复失败，脚本会停止并保留自动创建的 Git stash。请先用 `git status` 检查冲突，再按提示处理。若选择稍后恢复，请使用脚本输出的 `git stash apply --index` 命令和对应的提交哈希。
 
+### Tokenless 适配器位置
+
+安装脚本依次检查以下目录，使用第一个包含 `manifest.json` 的目录：
+
+1. 环境变量 `ANOLISA_TOKENLESS_ADAPTER_DIR`。可以是相对路径，以启动脚本时的目录为准
+2. `/usr/share/anolisa/adapters/tokenless`
+3. `~/.local/share/anolisa/adapters/tokenless`
+4. 脚本所在源码树的 `src/tokenless/adapters/tokenless`。通过管道运行脚本时不检查这一项
+
+都找不到时，脚本提示 `tokenless adapter not found` 并跳过插件，不影响 Hermes 安装。
+
 ### 首次配置
 
 ```bash

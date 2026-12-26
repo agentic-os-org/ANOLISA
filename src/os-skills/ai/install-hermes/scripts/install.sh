@@ -148,6 +148,17 @@ if [[ "$HERMES_HOME" != /* ]]; then
     HERMES_HOME="$PWD/$HERMES_HOME"
 fi
 
+# The tokenless plugin step also runs after entering the checkout, so anchor
+# the paths it searches here.
+if [[ -n "${ANOLISA_TOKENLESS_ADAPTER_DIR:-}" && "$ANOLISA_TOKENLESS_ADAPTER_DIR" != /* ]]; then
+    ANOLISA_TOKENLESS_ADAPTER_DIR="$PWD/$ANOLISA_TOKENLESS_ADAPTER_DIR"
+fi
+# Empty when the script is piped into bash and has no location of its own.
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [[ -n "$SCRIPT_PATH" && "$SCRIPT_PATH" != /* ]]; then
+    SCRIPT_PATH="$PWD/$SCRIPT_PATH"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
@@ -2273,9 +2284,9 @@ find_tokenless_adapter_dir() {
         "$HOME/.local/share/anolisa/adapters/tokenless"
     )
     # Source tree layout relative to this script
-    local script_dir
-    script_dir="$(cd "$(dirname "$0")" && pwd)"
-    candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
+    if [ -n "$SCRIPT_PATH" ]; then
+        candidates+=("${SCRIPT_PATH%/*}/../../../../tokenless/adapters/tokenless")
+    fi
 
     for candidate in "${candidates[@]}"; do
         [ -n "$candidate" ] || continue
