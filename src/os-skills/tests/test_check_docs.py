@@ -28,16 +28,15 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_docs
-
-PAGE_COUNT = 13
+from doc_manifest import DOC_URLS
 
 
 def write_cache(directory, stamp):
     directory.mkdir(parents=True, exist_ok=True)
-    for index in range(PAGE_COUNT):
-        page = directory / f"page{index}.md"
+    for name, _ in DOC_URLS:
+        page = directory / f"{name}.md"
         page.write_text(
-            f"# Page {index}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
+            f"# {name}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
             encoding="utf-8",
         )
 
@@ -101,7 +100,7 @@ class TestRunCrawlVerdict(unittest.TestCase):
 
 class TestCrawlTimeoutBudget(unittest.TestCase):
     def test_timeout_covers_the_crawler_worst_case(self):
-        worst_case = PAGE_COUNT * (30 + 0.5)
+        worst_case = len(DOC_URLS) * (30 + 0.5)
 
         self.assertGreater(check_docs.TIMEOUT, worst_case)
 
@@ -114,6 +113,26 @@ class TestMainFallbackBehavior(unittest.TestCase):
         self.static_dir = self.root / "static"
         self.cache_dir = self.root / "cache" / "reference"
         write_cache(self.static_dir, datetime.now() - timedelta(days=30))
+
+    def test_partial_refresh_falls_back_to_static_docs(self) -> None:
+        def partial_refresh(*args, **kwargs):
+            write_cache(self.cache_dir, datetime.now())
+            (self.cache_dir / f"{DOC_URLS[-1][0]}.md").unlink()
+            (self.cache_dir / "unrelated.md").write_text("# Extra", encoding="utf-8")
+            return subprocess.CompletedProcess(args=[], returncode=0)
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(check_docs, "STATIC_DIR", self.static_dir),
+            mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(check_docs, "ensure_venv", return_value=Path(sys.executable)),
+            mock.patch.object(check_docs.subprocess, "run", side_effect=partial_refresh) as crawl,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(check_docs.main(), 0)
+        crawl.assert_called_once()
+        self.assertIn(f"{DOC_URLS[-1][0]}.md", output.getvalue())
+        self.assertEqual(output.getvalue().strip().splitlines()[-1], str(self.static_dir))
 
     def test_stale_cache_crawl_failure_is_not_retried_twice(self):
         write_cache(self.cache_dir, datetime.now() - timedelta(days=30))

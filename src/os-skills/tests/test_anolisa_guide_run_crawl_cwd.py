@@ -66,11 +66,11 @@ class AnolisaGuideRunCrawlCwdTests(unittest.TestCase):
             "def fake_crawl(ref_dir):\n"
             "    ref_dir = Path(ref_dir)\n"
             "    stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')\n"
-            "    for idx in range(13):\n"
-            "        (ref_dir / f'doc{idx}.md').write_text(f'# D{idx}\\n**爬取时间**: {stamp}\\n', encoding='utf-8')\n"
+            "    for name, _ in cd.DOC_URLS:\n"
+            "        (ref_dir / f'{name}.md').write_text(f'# {name}\\n**爬取时间**: {stamp}\\n', encoding='utf-8')\n"
             "    captured.update(ref_dir=str(ref_dir), cwd=os.getcwd(), cli_args=cli_args,\n"
             "        lock_env=os.environ.get('ANOLISA_GUIDE_LOCK_FD', ''), inherited_match=se.inherited_dir_lock_matches(ref_dir))\n"
-            "    return {'failed_count': 0, 'total_docs': 13}\n"
+            "    return {'failed_count': 0, 'total_docs': len(cd.DOC_URLS)}\n"
             "cd.crawl_all_docs = fake_crawl\n"
             "rc = cd.main(cli_args)\n"
             f"Path({str(record_path)!r}).write_text(json.dumps(captured), encoding='utf-8')\n"
@@ -91,7 +91,10 @@ class AnolisaGuideRunCrawlCwdTests(unittest.TestCase):
         with mock.patch.object(check_docs, "ensure_venv", return_value=launcher), contextlib.redirect_stdout(io.StringIO()) as out:
             ok = check_docs.run_crawl(Path("rel/reference"))
         self.assertTrue(ok, out.getvalue())
-        self.assertEqual(len(list(expected_dir.glob("*.md"))), 13)
+        self.assertEqual(
+            {page.stem for page in expected_dir.glob("*.md")},
+            set(check_docs.REQUIRED_DOC_NAMES),
+        )
         self.assertFalse((self.scripts_copy / "rel").exists())
         self.assertNotIn("ANOLISA_GUIDE_LOCK_FD", os.environ)
         record = json.loads(record_path.read_text(encoding="utf-8"))

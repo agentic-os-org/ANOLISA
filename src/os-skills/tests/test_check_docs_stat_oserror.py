@@ -26,12 +26,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 import check_docs
 
 
-def _write_stale_static_docs(directory: Path, count: int = 13) -> None:
+def _write_stale_static_docs(directory: Path) -> None:
     """Create a complete but stale static reference directory so main() reaches cache checks."""
     directory.mkdir(parents=True, exist_ok=True)
     stale = datetime.now() - timedelta(days=30)
-    for idx in range(count):
-        (directory / f"page{idx}.md").write_text(f"# Page {idx}\n\n**爬取时间**: {stale:%Y-%m-%d %H:%M:%S}\n", encoding="utf-8")
+    for name in check_docs.REQUIRED_DOC_NAMES:
+        (directory / f"{name}.md").write_text(f"# {name}\n\n**爬取时间**: {stale:%Y-%m-%d %H:%M:%S}\n", encoding="utf-8")
 
 
 def _deny_matching(method: Callable[[Path], bool], predicate: Callable[[Path], bool]) -> Callable[[Path], bool]:
@@ -160,8 +160,8 @@ class TestCheckDocsStatOSError(unittest.TestCase):
         oversized_static = self.root / ("s" * 300)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for idx in range(13):
-            (self.cache_dir / f"page{idx}.md").write_text(
+        for idx, name in enumerate(check_docs.REQUIRED_DOC_NAMES):
+            (self.cache_dir / f"{name}.md").write_text(
                 f"# Page {idx}\n\n**爬取时间**: {now_text}\n",
                 encoding="utf-8",
             )
