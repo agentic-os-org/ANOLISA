@@ -223,27 +223,42 @@ rm -f gpg_private.asc
 ```bash
 #!/bin/bash
 set -euo pipefail
-trap 'echo "[FAIL] 用户备份在第 $LINENO 行失败"; exit 1' ERR
+
+fail() {
+    printf '[FAIL] %s\n' "$2" >&2
+    exit "$1"
+}
+trap 'fail "$?" "用户备份在第 $LINENO 行失败"' ERR
+
+verify_archive() {
+    # Some tar implementations accept a zero-byte file as an empty archive.
+    [[ -f "$1" && -s "$1" ]] || return 1
+    tar -tzf "$1" > /dev/null
+}
+
+rotate_backups() {
+    verify_archive "$BACKUP_FILE" \
+        || fail "$?" "归档校验失败，已保留旧备份（$BACKUP_FILE）"
+    find "$DEST" -name "home_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete \
+        || fail "$?" "清理旧备份失败（$DEST）"
+}
 
 DEST="/backups/user"
 KEEP_DAYS=30
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+BACKUP_FILE="${DEST}/home_${USER}_${TIMESTAMP}.tar.gz"
 
 mkdir -p "$DEST"
 
-tar -czf "${DEST}/home_${USER}_${TIMESTAMP}.tar.gz" \
+tar -czf "$BACKUP_FILE" \
     --exclude="$HOME/.cache" \
     --exclude="$HOME/.local/share/Trash" \
     --exclude="$HOME/Downloads" \
-    "$HOME"
+    "$HOME" \
+    || fail "$?" "创建归档失败（$BACKUP_FILE）"
 
-# 验证备份
-tar -tzf "${DEST}/home_${USER}_${TIMESTAMP}.tar.gz" > /dev/null \
-    && echo "[OK] 用户备份成功：$(du -sh "${DEST}/home_${USER}_${TIMESTAMP}.tar.gz" | cut -f1)" \
-    || echo "[FAIL] 备份失败"
-
-# 清理过期备份
-find "$DEST" -name "home_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
+rotate_backups
+echo "[OK] 用户备份成功：$(du -sh "$BACKUP_FILE" | cut -f1)"
 echo "已清理 ${KEEP_DAYS} 天前的旧备份"
 ```
 

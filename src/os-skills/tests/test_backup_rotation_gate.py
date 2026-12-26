@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise both documented backup jobs without running a real deletion."""
+
+from __future__ import annotations
+
+import io
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+REFERENCES = Path(__file__).resolve().parents[1] / "system-admin/backup-restore/references"
+JOBS = {
+    "workspace": ("自动化备份脚本", "workspace_", "workspace_*.tar.gz", 14),
+    "user": ("自动化用户备份脚本", "home_demo_", "home_*.tar.gz", 30),
+}
+STUBS = r"""
+mkdir() { :; }
+date() { echo 20260101_120000; }
+df() { echo 1000; }
+du() { echo 1; }
+record() { local IFS=$'\t'; printf '%s\n' "$*" >> calls; }
+tar() {
+    record "$1" "$2"
+    [[ "$2" == "$EXPECTED" ]] || return 98
+    case "$1" in
+        -czf)
+            if (( CREATE_RC )); then return "$CREATE_RC"; fi
+            if [[ -f payload ]]; then cp payload "$2"; fi ;;
+        -tzf)
+            if (( VERIFY_RC )); then echo partial-listing; return "$VERIFY_RC"; fi
+            command tar "$@" ;;
+        *) return 99 ;;
+    esac
+}
+find() { record find "$@"; return "$CLEAN_RC"; }
+"""
+
+
+def backup_script(name: str) -> str:
+    text = (REFERENCES / f"{name}.md").read_text(encoding="utf-8")
+    section = text.split(f"## {JOBS[name][0]}\n", 1)[1].split("\n## ", 1)[0]
+    script = section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    return script.replace(f'DEST="/backups/{name}"', 'DEST="$TARGET"')
+
+
+def archive_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo("hello.txt")
+        info.size = 5
+        archive.addfile(info, io.BytesIO(b"hello"))
+    return buffer.getvalue()
+
+
+class BackupRotationTests(unittest.TestCase):
+    def run_job(self, name, payload, *, create=0, verify=0, clean=0):
+        _, prefix, _, _ = JOBS[name]
+        with tempfile.TemporaryDirectory(prefix="backup rotation ") as directory:
+            root = Path(directory)
+            old = root / f"{prefix}20200101_120000.tar.gz"
+            original = archive_bytes()
+            old.write_bytes(original)
+            if payload is not None:
+                (root / "payload").write_bytes(payload)
+            expected = str(root / f"{prefix}20260101_120000.tar.gz")
+            result = subprocess.run(
+                ["bash", "-c", STUBS + backup_script(name)],
+                cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+                env={"PATH": "/usr/bin:/bin", "HOME": str(root / "demo"), "USER": "demo",
+                     "TARGET": directory, "EXPECTED": expected, "CREATE_RC": str(create),
+                     "VERIFY_RC": str(verify), "CLEAN_RC": str(clean)},
+            )
+            self.assertEqual(old.read_bytes(), original)
+            log = (root / "calls").read_text(encoding="utf-8").splitlines()
+            calls = [line.split("\t") for line in log]
+            self.assertEqual(calls[0], ["-czf", expected])
+            self.assertNotIn("[FAIL]", result.stdout)
+            if result.returncode:
+                self.assertIn("[FAIL]", result.stderr)
+                self.assertNotIn("[OK]", result.stdout)
+                self.assertNotIn("已清理", result.stdout)
+            return result, calls
+
+    def test_success_prunes_only_after_verifying_the_new_archive(self) -> None:
+        for name, (_, _, pattern, days) in JOBS.items():
+            with self.subTest(job=name):
+                result, calls = self.run_job(name, archive_bytes())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                path = calls[0][1]
+                dest = str(Path(path).parent)
+                self.assertEqual(calls[1], ["-tzf", path])
+                self.assertEqual(calls[2:], [["find", dest, "-name", pattern, "-mtime", f"+{days}", "-delete"]])
+                self.assertIn("[OK]", result.stdout)
+                self.assertIn(f"已清理 {days}", result.stdout)
+
+    def test_create_failure_stops_before_verification(self) -> None:
+        for name in JOBS:
+            with self.subTest(job=name):
+                result, calls = self.run_job(name, None, create=3)
+                self.assertEqual(result.returncode, 3)
+                self.assertEqual(len(calls), 1)
+
+    def test_verification_status_reaches_the_scheduler_without_cleanup(self) -> None:
+        for name in JOBS:
+            for status in (1, 2):
+                with self.subTest(job=name, status=status):
+                    result, calls = self.run_job(name, archive_bytes(), verify=status)
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(calls[1:], [["-tzf", calls[0][1]]])
+                    self.assertIn("校验", result.stderr)
+
+    def test_unusable_archive_preserves_old_backups(self) -> None:
+        for name in JOBS:
+            for data in (None, b"", b"not-an-archive", archive_bytes()[:32]):
+                with self.subTest(job=name, data=data):
+                    result, calls = self.run_job(name, data)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(calls[1:], [["-tzf", calls[0][1]]] if data else [])
+
+    def test_cleanup_failure_reaches_the_scheduler(self) -> None:
+        for name in JOBS:
+            with self.subTest(job=name):
+                result, calls = self.run_job(name, archive_bytes(), clean=7)
+                self.assertEqual(result.returncode, 7)
+                self.assertEqual([call[0] for call in calls], ["-czf", "-tzf", "find"])
+                self.assertIn("清理", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

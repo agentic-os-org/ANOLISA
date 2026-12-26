@@ -211,7 +211,25 @@ du -sh /backups/workspace_*.tar.gz | sort -h
 ```bash
 #!/bin/bash
 set -euo pipefail
-trap 'echo "[FAIL] 备份在第 $LINENO 行失败"; exit 1' ERR
+
+fail() {
+    printf '[FAIL] %s\n' "$2" >&2
+    exit "$1"
+}
+trap 'fail "$?" "备份在第 $LINENO 行失败"' ERR
+
+verify_archive() {
+    # Some tar implementations accept a zero-byte file as an empty archive.
+    [[ -f "$1" && -s "$1" ]] || return 1
+    tar -tzf "$1" > /dev/null
+}
+
+rotate_backups() {
+    verify_archive "$BACKUP_FILE" \
+        || fail "$?" "归档校验失败，已保留旧备份（$BACKUP_FILE）"
+    find "$DEST" -name "workspace_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete \
+        || fail "$?" "清理旧备份失败（$DEST）"
+}
 
 SOURCE="/path/to/project"
 DEST="/backups/workspace"
@@ -233,15 +251,11 @@ tar -czf "$BACKUP_FILE" \
     --exclude='node_modules' \
     --exclude='__pycache__' \
     --exclude='*.log' \
-    -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")"
+    -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")" \
+    || fail "$?" "创建归档失败（$BACKUP_FILE）"
 
-# 验证备份文件
-tar -tzf "$BACKUP_FILE" > /dev/null \
-    && echo "[OK] 备份成功：$BACKUP_FILE ($(du -sh "$BACKUP_FILE" | cut -f1))" \
-    || echo "[FAIL] 备份失败，请检查日志"
-
-# 清理超过保留期的旧备份
-find "$DEST" -name "workspace_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
+rotate_backups
+echo "[OK] 备份成功：$BACKUP_FILE ($(du -sh "$BACKUP_FILE" | cut -f1))"
 echo "已清理 ${KEEP_DAYS} 天前的旧备份"
 ```
 
