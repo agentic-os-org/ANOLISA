@@ -274,7 +274,7 @@ ws-ckpt rollback -w <workspace> -s <snapshot> --preview # 仅预览文件变更
 2. `btrfs subvolume snapshot <snap> <ws_path>` — 从目标只读快照创建可写子卷，直接放到原 ws_path 位置
 3. `delete_subvolume(.rollback-tmp)` — 删除旧子卷（non-fatal）
 
-锁策略：read lock 取 workspace path → 释放 → `guard_cwd_occupants`（慢 /proc 扫描在锁外）→ write lock 执行 rollback。慢 IO 不在 RwLock 内跑，避免阻塞其他工作区的并发请求。
+锁策略：read lock 取 workspace path → 释放 → `guard_cwd_occupants`（慢 /proc 扫描在锁外）→ write lock 内先 `check_workspace_quiescent`（同 `checkpoint`，有活跃写则返回 `WriteLockConflict`）→ 执行 rollback。慢 IO 不在 RwLock 内跑，避免阻塞其他工作区的并发请求。
 
 设计取舍：
 
