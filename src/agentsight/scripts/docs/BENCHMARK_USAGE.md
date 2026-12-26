@@ -229,7 +229,9 @@ For existing binaries, use `--ab --baseline-bin PATH --candidate-bin PATH`.
 The terminal and `resource-report.txt` show average/peak RSS, their percentages of
 host RAM, average/P95/peak CPU, Load/Capture PASS or FAIL, and run status.
 The resource gate checks average CPU (25%) and average/peak RSS (265/300 MiB)
-only; P95 and peak CPU are diagnostic and do not affect the gate result.
+only. It rejects average RSS above peak RSS as inconsistent evidence, allowing
+a relative tolerance of `1e-12` for rounding. P95 and peak CPU are diagnostic
+and do not affect the gate result.
 CPU includes all threads of the standalone AgentSight process: 100% means one
 logical CPU, and values can exceed 100%. The report records the host logical CPU
 count; mock-server and client processes are outside this scope.
