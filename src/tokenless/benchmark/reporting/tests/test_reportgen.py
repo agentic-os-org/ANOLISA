@@ -561,6 +561,57 @@ def test_duplicate_retention(tmp_path, layer, loader, scores, capsys):
             assert ("| 1/1 |" in text) == ((1, 1) in scores)
 
 
+def test_l1_worker_timing_samples_supply_percentiles_without_inflating_n(tmp_path):
+    worker = {
+        "sample_id": "fixture",
+        "input": "a b",
+        "output": "a",
+        "tokens_before": 2,
+        "tokens_after": 1,
+        "latency_ms": {"p50": 5.5, "p95": 9.55},
+        "timing_samples": list(range(1, 11)),
+    }
+    path = save(tmp_path / "worker.json", {"rows": [worker]})
+
+    def check_report(paths, p95, count):
+        out = tmp_path / "reports"
+        args = [arg for source in paths for arg in ("--l1", str(source))]
+        assert main([*args, "--out", str(out)]) == 0
+        text = (out / "comparison-report_zh.md").read_text(encoding="utf-8")
+        row = next(line for line in text.splitlines() if "2→1" in line)
+        assert f"5.500 ms | {p95} ms | 未测/不适用 | {count} |" in row
+        assert "1 个结果行中有 1 个可用于节省率汇总" in text
+
+    check_report([path], "9.550", 10)
+    check_report([path, path], "9.550", 10)
+    alias = tmp_path / "alias.json"
+    alias.symlink_to(path)
+    check_report([path, alias], "9.550", 10)
+    copy = tmp_path / "copy.json"
+    copy.write_bytes(path.read_bytes())
+    check_report([path, copy], "10.000", 20)
+
+    worker["timing_samples"] = [0, 11]
+    second = save(tmp_path / "more.json", {"rows": [worker]})
+    merged = combine(l1(path) + l1(second))
+    assert len(merged) == 1 and merged[0].observations == 12
+    assert sorted(merged[0].latency_ms) == list(range(12))
+    assert summary(merged)["measured"] == 1
+
+
+@pytest.mark.parametrize("samples", [None, [], "12", [1, False], [1, -1], [1, None], [1, 2, "3"]])
+def test_l1_worker_timing_samples_fall_back_as_a_unit(tmp_path, samples):
+    worker = {"sample_id": "x", "timing_samples": samples, "latency_ms": {"p50": 7}}
+    (row,) = l1(save(tmp_path / "worker.json", {"rows": [worker]}))
+    assert row.latency_ms == [7] and row.observations == 1
+
+
+def test_l1_worker_timing_samples_use_raw_milliseconds_without_a_summary(tmp_path):
+    worker = {"sample_id": "x", "timing_samples": [0, 0.75, 1]}
+    (row,) = l1(save(tmp_path / "worker.json", {"rows": [worker]}))
+    assert row.latency_ms == [0, 0.75, 1] and row.observations == 3
+
+
 def test_l2_same_payload_with_distinct_commands_does_not_combine_latencies(tmp_path):
     path = data(tmp_path)["l2"]
     doc = json.loads(path.read_text())
