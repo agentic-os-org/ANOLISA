@@ -701,7 +701,9 @@ anolisa adapter enable tokenless opencode
 
 两条命令都应保持原配置目录设置。如果使用 Bundle 中的 `scripts/uninstall.sh`，请运行
 原 adapter Bundle 内的脚本；若设置了 `ANOLISA_ADAPTER_DIR`，它也必须与原目录匹配。
-从其他前缀卸载会保留链接，输出 warning 并以 0 退出；启用前请确认链接已移除。如果原 Bundle
+从其他前缀卸载通常会保留链接，输出警告并以 0 退出。如果 `ANOLISA_ADAPTER_DIR` 是相对路径，
+脚本从当前目录找不到插件，因而无法确认链接归属，就会保留链接，报错并以 1 退出。
+请回到原工作目录重试，或改用绝对路径。启用前请确认链接已移除。如果原 Bundle
 已不可用，请用 `readlink` 检查 `plugins/tokenless.js`，仅手动移除确认过的旧符号链接，
 保留无关文件和目录。
 
