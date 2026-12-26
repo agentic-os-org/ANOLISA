@@ -620,6 +620,45 @@ def test_trace_totals_rejects_conflicting_trace_ids_without_dropping_counts(
         assert f"{path}: conflicting trace_id" in stderr
 
 
+def test_cli_rejects_joined_sessions_even_when_active_usage_matches(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    sessions = run / "sessions"
+    sessions.mkdir(parents=True)
+    header = {"type": "session", "id": "A", "version": 3}
+    turn = dict(_record("session_totals"), type="message", id="answer", parentId=None)
+    turn["message"]["usage"] = {"input": 3, "output": 2, "totalTokens": 5}
+    old = dict(turn, id="old")
+    for stem, records in (
+        ("joined", [header, old, dict(header, id="B"), turn]),
+        ("repeated", [header, header, turn]),
+        ("single", [header, old, turn]),
+        ("legacy", [turn]),
+    ):
+        (sessions / f"{stem}.session.jsonl").write_text(
+            "\n".join(map(json.dumps, records)), encoding="utf-8"
+        )
+        (run / f"{stem}.jsonl").write_text(json.dumps(_record("trace_totals")), encoding="utf-8")
+
+    output = tmp_path / "audit.csv"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(tmp_path), "--csv", str(output)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=True,
+    )
+    assert "  matched: 2\n" in result.stdout
+    assert "  insufficient_evidence: 2\n" in result.stdout
+    assert "joined.session.jsonl: second session header" in result.stderr
+    with output.open(encoding="utf-8", newline="") as source:
+        rows = {row["trial"]: row for row in csv.DictReader(source)}
+    for stem in ("joined", "repeated"):
+        assert rows[stem]["status"] == "insufficient_evidence"
+        assert (rows[stem]["session_input"], rows[stem]["session_output"]) == ("3", "2")
+    assert rows["single"]["status"] == rows["legacy"]["status"] == "ok"
+
+
 def test_cli_marks_spliced_trace_pair_as_insufficient_evidence(tmp_path: Path) -> None:
     run = tmp_path / "run-one"
     sessions = run / "sessions"

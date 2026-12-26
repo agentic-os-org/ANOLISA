@@ -1105,6 +1105,8 @@ supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
 Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
+A second session header also yields `insufficient_evidence`, even if the IDs
+match. The CSV keeps the active branch counts for inspection.
 If a session or trace object exceeds Python's JSON nesting or integer digit
 limit, the audit reports the file and line and marks the trial
 `insufficient_evidence`. Counts from readable records remain in the CSV.
