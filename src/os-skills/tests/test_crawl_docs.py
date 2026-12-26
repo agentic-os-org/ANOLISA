@@ -566,6 +566,32 @@ class CrawlDocsDestinationTests(unittest.TestCase):
                 self.assertEqual(link.find("img").get("src"), crawler.BASE_URL + "/guide.png")
                 self.assertEqual(link.find("img").get("alt"), alt)
 
+    def test_heading_keeps_direct_and_wrapped_diagrams(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for alt, wrapped, extra in (("", False, ""), ("Layout", True, "<pre>demo</pre>")):
+            with self.subTest(alt=alt, wrapped=wrapped):
+                diagram = f'<img src="/diagram.svg" alt="{alt}">'
+                if wrapped:
+                    diagram = f'<a href="/manual"><span>{diagram}</span></a>'
+                html = f'<div class="markdown-body"><h2>{diagram}</h2>{extra}</div>'
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                heading = _simple_soup(MarkdownIt().render(content)).find("h2")
+                if wrapped:
+                    heading = heading.find("a")
+                    self.assertIsNotNone(heading)
+                    self.assertEqual(heading.get("href"), crawler.BASE_URL + "/manual")
+                image = heading.find("img")
+                self.assertIsNotNone(image)
+                self.assertEqual(image.get("src"), crawler.BASE_URL + "/diagram.svg")
+                self.assertEqual(image.get("alt"), alt)
+
     def test_checklist_dom_without_optional_packages(self) -> None:
         crawler = _load_crawl_docs()
         body = _simple_soup(
