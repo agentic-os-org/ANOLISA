@@ -240,8 +240,11 @@ impl BuiltinDetector {
                         // greedy tail would re-scan the remaining word once
                         // per embedded prefix (quadratic work); the bound caps
                         // each attempt while the extension still covers the
-                        // full accepted token.
-                        r"(?:sk|pk|rk|gh[pousr]|xox[baprs]|glpat|npm|pypi)[-_][A-Za-z0-9_=-]{16}|github_pat_[A-Za-z0-9_]{16,64}|AKIA[0-9A-Z]{16}"
+                        // full accepted token. Keep the `_API_KEY_RE` entry
+                        // in builtin_patterns.json identical to this pattern:
+                        // the JSON feeds the ruleset identity digest even
+                        // though this override is what actually compiles.
+                        r"(?:sk|pk|rk|gh[pousr]|xox[baprse]|glpat|npm|pypi)[-_][A-Za-z0-9_=-]{16}|github_pat_[A-Za-z0-9_]{16,64}|AKIA[0-9A-Z]{16}"
                             .into()
                     }
                     "_EMAIL_RE" => r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}".into(),

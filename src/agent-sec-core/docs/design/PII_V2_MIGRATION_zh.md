@@ -56,7 +56,7 @@ JWT 扩展与反例。差分只排除耗时、V2 新增元数据及明确升级�
 内置 word 和 decimal 字符表固定为 Python 3.11 / Unicode 14；全量 Unicode scalar
 分类检查和大小写匹配用例保护 V1 的字符边界语义。
 
-检测语义版本为 `summary.scanner_version=2.2.3`，纳入 `ruleset_id`，并在成功/失败扫描及
+检测语义版本为 `summary.scanner_version=2.2.4`，纳入 `ruleset_id`，并在成功/失败扫描及
 审计结果中记录。内置 engine 为 `regex_v2`，自定义 engine 为 `fancy_regex`。该版本独立于包版本。
 检测器 2.2.3 将 `Cookie`、`Set-Cookie` 与 `set_cookie` 字段按密钥字段识别。
 2.0.0 修复空 claims JWT 漏报，保留大整数/深层 JSON 的非递归结构检查；身份证日期和校验位
@@ -97,7 +97,7 @@ Han/Hiragana/Katakana/Hangul Script_Extensions 表的交集。通用字段、上
 Rust V2 检测器 2.2.2 从每个字段边界起最多检查五个完整的空格分组，对原文执行既有的分组、
 网络和 Luhn 校验，选择最长的有效卡号。相邻字段保留独立边界，检测器不会从格式错误的片段内部重试。
 `tests/fixtures/credit_cards.json` 中的 `cases` 仍由两个版本共用，`v2_cases` 覆盖分组卡号
-邻接其他数字的场景。历史 V1 oracle 不变。
+邻接其他数字的场景。历史 V1 oracle 不变。检测器 2.2.4 还将 Slack `xoxe-` 令牌分类为 `api_key` 发现。
 
 远程身份分类要求 URI 前缀之后紧接邮箱地址。V1 oracle 的 `_REMOTE_EMAIL_URI_RE` 以 `$` 锚定，
 而 Python 的 `$` 还匹配末尾单个换行之前的位置：`scheme://\nuser@host` 因此被归为远程身份，
@@ -200,7 +200,7 @@ opaque 兼容 trace 标签，并为遥测提供白名单 Agent product。PII Han
 | 身份 | UID/GID/PID 来自 UDS peer；trace 和 `agent_name` 不授予权限 |
 | Trace | CLI 顶层 `--trace-context`；V1 别名、去空白和 256 字符限制；复用公共 Context/顶层 carrier，opaque 标签不是 OTel ID |
 | 规则 | 从 V1 用户级、下次扫描加载，显式迁移为中央配置、启动加载 |
-| 检测版本 | `scanner_version=2.2.3`，内置质量改进与原生自定义方言有独立用例 |
+| 检测版本 | `scanner_version=2.2.4`，内置质量改进与原生自定义方言有独立用例 |
 | 正则 | 原生 fancy-regex；实际无效语法、YAML 别名/多文档拒绝，以及执行预算/引擎限制 |
 | Runtime | 检测器、client、daemon 均为 Rust；保留 V1 作为独立回滚及 oracle |
 
