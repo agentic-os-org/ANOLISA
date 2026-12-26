@@ -264,7 +264,12 @@ fn resolve_audit_path(audit_log: &Path) -> std::io::Result<PathBuf> {
     if audit_log.exists() {
         return audit_log.canonicalize();
     }
-    let parent = audit_log.parent().unwrap_or_else(|| Path::new("."));
+    // `Path::parent()` returns `Some("")` for bare filenames like "audit.jsonl",
+    // whose canonicalize() fails with ENOENT and would bypass containment checks.
+    let parent = audit_log
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let parent_canonical = parent.canonicalize()?;
     let file_name = audit_log.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -991,5 +996,27 @@ mod tests {
             msg.contains(&inside.display().to_string()),
             "missing audit log in: {msg}"
         );
+    }
+
+    #[test]
+    fn validate_audit_path_outside_source_rejects_bare_relative_filename_in_source() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let rel = Path::new("nonexistent-skillfs-relative-audit.jsonl");
+        let resolved =
+            resolve_audit_path(rel).expect("bare relative filename must resolve against cwd");
+        assert_eq!(resolved, cwd.join(rel));
+
+        let cfg = AuditRuntimeConfig::enabled(rel);
+        let err = cfg
+            .validate_audit_path_outside_source(&cwd)
+            .expect_err("bare relative audit path inside source root must be rejected");
+        assert!(
+            matches!(err, AuditPathError::InsideSource { .. }),
+            "expected InsideSource for bare relative path, got {err:?}"
+        );
+
+        let empty_err =
+            resolve_audit_path(Path::new("")).expect_err("empty audit path must remain an error");
+        assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

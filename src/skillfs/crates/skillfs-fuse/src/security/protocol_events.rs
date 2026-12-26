@@ -268,7 +268,12 @@ pub fn resolve_protocol_events_path(path: &Path) -> std::io::Result<PathBuf> {
     if path.exists() {
         return path.canonicalize();
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    // `Path::parent()` returns `Some("")` for bare filenames like "events.jsonl",
+    // whose canonicalize() fails with ENOENT and would bypass containment checks.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let parent_canonical = parent.canonicalize()?;
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -637,5 +642,25 @@ mod tests {
             validate_protocol_events_path_outside_source(&log_path, &source_canonical).is_ok(),
             "unresolvable paths should defer to file-open step"
         );
+    }
+
+    #[test]
+    fn validate_path_outside_source_rejects_bare_relative_filename_in_source() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let rel = Path::new("nonexistent-skillfs-relative-protocol-events.jsonl");
+        let resolved = resolve_protocol_events_path(rel)
+            .expect("bare relative filename must resolve against cwd");
+        assert_eq!(resolved, cwd.join(rel));
+
+        let err = validate_protocol_events_path_outside_source(rel, &cwd)
+            .expect_err("bare relative protocol events path inside source root must be rejected");
+        assert!(
+            matches!(err, ProtocolEventsPathError::InsideSource { .. }),
+            "expected InsideSource for bare relative path, got {err:?}"
+        );
+
+        let empty_err = resolve_protocol_events_path(Path::new(""))
+            .expect_err("empty protocol events path must remain an error");
+        assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
