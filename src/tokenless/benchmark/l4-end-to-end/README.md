@@ -554,12 +554,23 @@ if any resolved task is absent from the predictions matching the marker.
 
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
-When both files exist, the selection manifest describes the current attempt;
-if it is unreadable or not a JSON object, the collector warns on stderr and
-falls back to the run metadata. A completed attempt with no predictions
-contributes zero resolved tasks; an
-unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Within a current evaluation report, submitted
+When both files exist, the selection manifest describes the current attempt.
+If the manifest is unreadable or is not a JSON object, the solve-rate
+analyzer warns on stderr and falls back to the run metadata.
+With no predictions, a selection contributes zero resolved tasks only when
+`attempt_complete` is true and `attempt_exit` is the integer zero. Older
+selections without `attempt_exit` still use the completion flag alone.
+A failed or unfinished attempt, an invalid exit status, or predictions
+without a current evaluation leave the tasks `unscored` and suppress the
+pooled rate. A verified evaluation takes precedence over the exit status.
+
+The analyzer can exit successfully with incomplete scoring. Check
+`evaluation_complete` and `solve_rate_pct` in the JSON report. An unscored
+cell has `false` and `null` respectively. If any host or repeat has unscored
+tasks, the console shows `unscored` and the pooled selection count for
+that arm. It omits the partial fraction and percentage.
+
+Within a current evaluation report, submitted
 patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
 and `empty_patch_ids` also remain `unscored` (marking the cell
 `evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and

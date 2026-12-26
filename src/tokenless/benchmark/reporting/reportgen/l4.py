@@ -41,11 +41,15 @@ def selected_ids(arm):
                 or len(set(ids)) != len(ids)
             ):
                 raise ReportError("L4 选定任务集缺失、重复或格式错误")
-            return set(ids), (
-                doc.get("attempt_complete") is True
-                if path.name == "selection.json"
-                else valid_end_time(doc.get("ended_at"))
-            )
+            # Keep completion in sync with analyze_solve_rate.py.
+            if path.name == "selection.json":
+                # Default only for legacy selections. count rejects booleans,
+                # non-integers and negative values.
+                exit_status = count(doc.get("attempt_exit", 0))
+                finished = doc.get("attempt_complete") is True and exit_status == 0
+            else:
+                finished = valid_end_time(doc.get("ended_at"))
+            return set(ids), finished
     return None, False
 
 
