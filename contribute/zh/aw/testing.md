@@ -86,6 +86,39 @@ python3 crates/aw-cli/tests/fixtures/sec_core/tool_pii.py \
 
 Qoder SDK 改用 `--agent qoder-sdk --npm /absolute/path/to/private-sdk-install`，运行时通过 `QODER_PERSONAL_ACCESS_TOKEN` 提供 PAT。另加 `--fault backend-error`、`--fault timeout-block` 或 `--fault cancel` 可独立验证输出故障。每次使用新输出目录。保留 `results.json`、`cleanup.json`、后端/进程记录与原生消息/模型请求；运行目录与自建 daemon 容器在结束后移除。多文本块、媒体、托管 MCP 和后台 PII 结果交付需另做原生验收。
 
+## 验证原生子 Agent 身份
+
+使用[探针](../../../src/aw/tests/subagent_probe.py)验证两个同类型的并发子 Agent
+各自对应哪次父工具调用。回环地址上的本地模型在同一轮发出两次 `Agent` 调用，
+等两个子请求都到达后再返回两个不同的结果。探针使用临时主目录和工作目录，
+无需模型凭据或 AW Service。
+
+在 Linux 上安装 Python 3.11 或更高版本。将待测 CLI 加入 `PATH`。
+从仓库根目录执行对应命令。
+
+```bash
+python3 -B src/aw/tests/subagent_probe.py claude
+python3 -B src/aw/tests/subagent_probe.py kimi
+```
+
+确认 JSON 摘要中的 `parent_calls` 和 `child_results` 均为 2。
+探针在同一个原生会话内核对全部回调。
+
+| 已验证的 CLI | `child_identity` | 原生依据 |
+| --- | --- | --- |
+| Claude Code 2.1.228 | `linked` | 每个 `tool_use_id` 对应唯一的 `PostToolUse.tool_response.agentId`。`SubagentStart` 和 `SubagentStop` 中的 `agent_id` 均与其一致。 |
+| Kimi Code CLI 2.10.0 | `unknown` | 父调用各有 `tool_call_id`。两个同名子 Agent 的生命周期回调缺少稳定 ID。 |
+
+两者的 `terminal_status` 均为 `unknown`。启动确认或返回消息不足以确认成功、失败或取消。
+禁止根据名称、时间、回调顺序或文本推断归属。
+
+若两个请求没有重叠或回调数量异常，探针以非零状态退出。
+ID 冲突、同类回调中稳定 ID 重复或子结果重复也会导致验证失败。
+Kimi 等 CLI 缺少稳定的子 Agent ID。若一条启动回调丢失，另一条重放一次，
+探针看到的记录与两次不同的启动相同，仍报告 `child_identity=unknown`。
+使用映射前，核对 CLI 版本和原生字段。
+探针仅验证原生回调，AW Hook 注册表保持不变。
+
 ## 原生单目标
 
 在干净、已提交的 checkout 中准备清单要求的 Python、Node 24.16.0、uv 0.11.13 和 SDK 依赖。
