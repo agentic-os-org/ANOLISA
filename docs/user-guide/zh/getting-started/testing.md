@@ -16,7 +16,7 @@
 | [os-skills](../../../../src/os-skills/README_zh.md) | 没有编译目标。检查变更过的 `SKILL.md`，并按文件说明的解释器运行变更脚本。 |
 | [agent-sec-core](../../../../src/agent-sec-core/README_zh.md) | `cd src/agent-sec-core && make test` 会运行 Python、Rust sandbox 和 OpenClaw plugin 测试。Python 使用 uv 与 Python 3.11.6。 |
 | [agentsight](../../../../src/agentsight/README_zh.md) | Linux 使用 `cd src/agentsight && make lint && make test`；macOS 运行 local viewer 和 trajectory collector 相关测试。 |
-| [tokenless](../../../../src/tokenless/README_zh.md) | `cd src/tokenless && make lint && make test` |
+| [tokenless](../../../../src/tokenless/README_zh.md) | Linux：`cd src/tokenless && make lint && make test`；Windows x64 见 [Windows 集成](../../../developer-guide/zh/tokenless/windows.md#在-windows-上构建和测试)。 |
 | [agent-memory](../../../../src/agent-memory/README_zh.md) | `cd src/agent-memory && make fmt-check && make lint && make test`；`cd src/agent-memory && make smoke` 覆盖 MCP stdio 路径。仅 Linux。 |
 | [ws-ckpt](../../../../src/ws-ckpt/README_zh.md) | `cd src/ws-ckpt && make test`；安装和 service 检查需要 Linux system mode。 |
 | [cosh-ng](../../../../src/cosh-ng/README_zh.md) | `cd src/cosh-ng && cargo fmt --all -- --check`，随后按[贡献指南](../../../../src/cosh-ng/CONTRIBUTING_zh.md)选择最接近改动的测试。只有明确要求对大型或跨模块改动执行完整验证时，才运行全量本地门禁。 |
