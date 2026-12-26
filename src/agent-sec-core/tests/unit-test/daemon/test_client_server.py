@@ -427,6 +427,121 @@ def test_daemon_write_response_closes_writer_when_drain_is_cancelled(
     assert writer.wait_closed_called is True
 
 
+def test_daemon_write_response_aborts_when_peer_stops_reading(tmp_path: Path):
+    class StalledTransport:
+        def __init__(self) -> None:
+            self.aborted = asyncio.Event()
+
+        def abort(self) -> None:
+            self.aborted.set()
+
+    class StalledPeerWriter:
+        """A writer whose peer never reads: drain and flush never finish."""
+
+        def __init__(self) -> None:
+            self.transport = StalledTransport()
+            self.closed = False
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            await asyncio.Event().wait()
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            # close() keeps flushing to a peer that does not read; only
+            # abort() drops the buffer and lets the connection finish.
+            await self.transport.aborted.wait()
+
+    async def scenario():
+        writer = StalledPeerWriter()
+        server = DaemonServer(socket_path=tmp_path / "runtime" / "daemon.sock")
+        server._response_write_timeout_seconds = 0.05
+        write_task = asyncio.create_task(
+            server._write_response(writer, success_response("req-stalled-peer"))
+        )
+        # asyncio.wait does not cancel the task, so a hung write is observed
+        # here instead of hanging the test inside its own cleanup.
+        done, _pending = await asyncio.wait({write_task}, timeout=2.0)
+        finished = write_task in done
+        if not finished:
+            writer.transport.abort()
+            write_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await write_task
+        return writer, finished, write_task
+
+    writer, finished, write_task = asyncio.run(scenario())
+
+    assert finished, "_write_response kept waiting on a peer that never reads"
+    bytes_out, _response = write_task.result()
+    assert bytes_out > 0
+    assert writer.transport.aborted.is_set()
+    assert writer.closed is True
+
+
+def test_peer_that_stops_reading_releases_connection_slot(tmp_path: Path):
+    """A client that never reads its response must not hold a slot forever."""
+
+    async def scenario():
+        socket_path = tmp_path / "runtime" / "daemon.sock"
+
+        async def large_handler(
+            _request: DaemonRequest, _runtime: DaemonRuntime
+        ) -> HandlerResult:
+            # Larger than the socket buffers, so the write blocks on a
+            # peer that does not read.
+            return HandlerResult(data={"blob": "x" * (2 * 1024 * 1024)})
+
+        registry = MethodRegistry()
+        registry.register(
+            MethodSpec(method="large", handler=large_handler, lifecycle="test")
+        )
+        registry.register(
+            MethodSpec(
+                method="daemon.health",
+                handler=lambda _request, _runtime: HandlerResult(data={}),
+                lifecycle="admin",
+            )
+        )
+        server = DaemonServer(
+            socket_path=socket_path, registry=registry, max_connections=1
+        )
+        server._response_write_timeout_seconds = 0.2
+        server._drain_timeout_seconds = 0.0
+        await server.start()
+        stalled_writer = None
+        try:
+            _stalled_reader, stalled_writer = await asyncio.open_unix_connection(
+                str(socket_path)
+            )
+            stalled_writer.write(serialize_request(DaemonRequest(method="large")))
+            await stalled_writer.drain()
+
+            deadline = time.monotonic() + 3.0
+            while True:
+                response = await asyncio.wait_for(
+                    _send_daemon_request(
+                        socket_path, DaemonRequest(method="daemon.health")
+                    ),
+                    timeout=1.0,
+                )
+                if response.ok or time.monotonic() >= deadline:
+                    return response
+                await asyncio.sleep(0.05)
+        finally:
+            if stalled_writer is not None:
+                stalled_writer.transport.abort()
+            await server.stop()
+
+    response = asyncio.run(scenario())
+
+    assert response.ok is True, response.error
+
+
 def test_daemon_server_uses_default_job_registration(monkeypatch, tmp_path: Path):
     registered_managers = []
 
