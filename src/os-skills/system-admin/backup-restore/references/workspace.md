@@ -235,15 +235,19 @@ tar -czf "$BACKUP_FILE" \
     --exclude='*.log' \
     -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")"
 
-# 验证备份文件
-tar -tzf "$BACKUP_FILE" > /dev/null \
-    && echo "[OK] 备份成功：$BACKUP_FILE ($(du -sh "$BACKUP_FILE" | cut -f1))" \
-    || echo "[FAIL] 备份失败，请检查日志"
+# 验证备份文件；失败时直接退出，不能继续清理旧备份
+if [ ! -s "$BACKUP_FILE" ] || ! tar -tzf "$BACKUP_FILE" > /dev/null; then
+    echo "[FAIL] 备份失败，请检查日志" >&2
+    exit 1
+fi
+echo "[OK] 备份成功：$BACKUP_FILE ($(du -sh "$BACKUP_FILE" | cut -f1))"
 
 # 清理超过保留期的旧备份
 find "$DEST" -name "workspace_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
 echo "已清理 ${KEEP_DAYS} 天前的旧备份"
 ```
+
+> 自动化场景可直接使用 `scripts/workspace_backup.sh`：它执行同样的归档、校验和清理流程，并在归档不存在、为空或 `tar -tzf` 失败时以非零状态退出，不会删除旧备份。详见 `references/workspace-backup-script.md`。
 
 加入定时任务：
 
