@@ -27,7 +27,7 @@ from swe_runner.common.models import Settings, SWEInstance
 from swe_runner.run.dataset import filter_instances
 
 
-def _settings(tmp_path: Path, selection: Path, **overrides: Any) -> Settings:
+def _settings(tmp_path: Path, selection: Path | None, **overrides: Any) -> Settings:
     kwargs = dict(
         agent="cosh",
         subset="lite",
@@ -125,3 +125,22 @@ def test_cli_invalid_file_stops_before_a_run(tmp_path: Path, monkeypatch: pytest
     assert result.exit_code == 1
     assert "Cannot read --instances-file" in result.output
     session.assert_not_called()
+
+
+def test_inline_instance_id_deduplicates_preserving_order(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, None, instance_id="beta, alpha, beta")
+    assert settings.dataset.instance_ids == ["beta", "alpha"]
+
+
+@pytest.mark.parametrize("bad_id", ["case\x00one", "case\x1bone", "case\x7fone", "case\u0085one", "case\none", "case\tone"])
+def test_inline_instance_id_rejects_control_characters(tmp_path: Path, bad_id: str) -> None:
+    with pytest.raises(CommandUsageError, match="Invalid --instance-id:.*control characters"):
+        _settings(tmp_path, None, instance_id=f"alpha,{bad_id}")
+
+
+@pytest.mark.parametrize("bad_id", ["case\x00one", "case\x1bone", "case\x7fone", "case\tone"])
+def test_instances_file_rejects_control_characters(tmp_path: Path, bad_id: str) -> None:
+    selection = tmp_path / "ids.txt"
+    selection.write_text(f"alpha\n{bad_id}\n", encoding="utf-8")
+    with pytest.raises(CommandUsageError, match="Invalid --instances-file:.*control characters"):
+        _settings(tmp_path, selection)

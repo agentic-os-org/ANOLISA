@@ -107,6 +107,10 @@ def _read_instance_list(path: str | Path) -> list[str]:
     )
     if not instance_ids:
         raise CommandUsageError(f"--instances-file {expanded_path} contains no instance IDs")
+    if any(_contains_control_chars(value) for value in instance_ids):
+        raise CommandUsageError(
+            f"Invalid --instances-file: instance IDs in {expanded_path} must not contain control characters"
+        )
     return instance_ids
 
 
@@ -232,9 +236,12 @@ def build_run_settings(
     if instances_file is not None:
         instance_ids = _read_instance_list(instances_file)
     elif instance_id is not None:
-        instance_ids = [item.strip() for item in instance_id.split(",")]
-        if not all(instance_ids):
+        raw_ids = [item.strip() for item in instance_id.split(",")]
+        if not all(raw_ids):
             raise CommandUsageError("--instance-id cannot contain an empty ID")
+        if _contains_control_chars(instance_id):
+            raise CommandUsageError("Invalid --instance-id: instance IDs must not contain control characters")
+        instance_ids = list(dict.fromkeys(raw_ids))
     try:
         return Settings(
             agent=AgentConfig(
@@ -590,13 +597,33 @@ def validate_token_report_inputs(
 
     expanded_profiles_dir = _resolve_cli_path(profiles_dir, option="--profiles-dir")
     expanded_output = _resolve_cli_path(output, option="--output")
+    _validate_directory_target(expanded_profiles_dir, option="--profiles-dir")
     if _is_directory_syntax(os.fspath(output), expanded_output):
         raise CommandUsageError(f"Invalid --output: {expanded_output} must be a file path, not a directory")
-    destination = expanded_output.resolve()
+    try:
+        lstat_info = os.lstat(expanded_output)
+    except NotADirectoryError as exc:
+        raise CommandUsageError(f"Invalid --output: parent of {expanded_output} is not a directory") from exc
+    except OSError:
+        lstat_info = None
+    if lstat_info is not None and stat.S_ISLNK(lstat_info.st_mode):
+        try:
+            os.stat(expanded_output)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise CommandUsageError(f"Invalid --output: cannot resolve {expanded_output}: {exc}") from exc
+    try:
+        destination = expanded_output.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise CommandUsageError(f"Invalid --output: cannot resolve {expanded_output}: {exc}") from exc
     if destination.exists() and not destination.is_file():
         raise OSError(f"report output is not a regular file: {expanded_output}")
-    if not destination.exists() and expanded_output.parent != expanded_output:
-        _validate_directory_target(expanded_output.parent, option="--output")
+    if not destination.exists():
+        if expanded_output.parent != expanded_output:
+            _validate_directory_target(expanded_output.parent, option="--output")
+        if destination.parent != destination and destination.parent != expanded_output.parent:
+            _validate_directory_target(destination.parent, option="--output")
     return expanded_profiles_dir, validated_arm, expanded_output
 
 
