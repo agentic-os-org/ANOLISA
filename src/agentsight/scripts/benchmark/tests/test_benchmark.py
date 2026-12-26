@@ -514,6 +514,155 @@ def test_validation_retries_busy_reads_without_extending_its_deadline(
     assert "Capture database busy" in caplog.text
 
 
+def test_streaming_final_busy_read_cannot_pass_on_cached_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db_path = tmp_path / "capture.db"
+    writer = sqlite3.connect(db_path)
+    writer.executescript(
+        "CREATE TABLE genai_events (id INTEGER PRIMARY KEY, call_id TEXT, "
+        "status TEXT, total_tokens INTEGER);"
+        "INSERT INTO genai_events VALUES (1, 'bench-1', 'complete', 20);"
+    )
+    ledger = tmp_path / "requests.jsonl"
+    ledger.write_text('{"request_id":"bench-1","http_status":200}\n')
+    marker = tmp_path / "complete"
+    polls = 0
+
+    def lock_before_final_poll(_: float) -> None:
+        nonlocal polls
+        polls += 1
+        assert not marker.exists()
+        writer.execute("BEGIN EXCLUSIVE")
+        marker.touch()
+
+    monkeypatch.setattr(validate_results.time, "sleep", lock_before_final_poll)
+    try:
+        report = validate_results.wait_for_streaming_report(
+            db_path,
+            ledger,
+            marker,
+            "bench-",
+            20,
+            1.0,
+            0,
+            0.001,
+            request_log=ledger,
+        )
+    finally:
+        writer.rollback()
+        writer.close()
+    assert polls == 1
+    assert report["complete"] == 1
+    assert report["token_correct"] == 1
+    assert report["missing_ids"] == []
+    assert report["capture_busy"] is True
+    assert validate_results._validation_passed(report, 1.0) is False
+    assert "Capture database busy" in caplog.text
+
+
+def test_streaming_final_busy_read_retries_within_wait_and_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "capture.db"
+    writer = sqlite3.connect(db_path)
+    writer.executescript(
+        "CREATE TABLE genai_events (id INTEGER PRIMARY KEY, call_id TEXT, "
+        "status TEXT, total_tokens INTEGER);"
+        "INSERT INTO genai_events VALUES (1, 'bench-1', 'complete', 20);"
+    )
+    ledger = tmp_path / "requests.jsonl"
+    ledger.write_text('{"request_id":"bench-1","http_status":200}\n')
+    marker = tmp_path / "complete"
+    polls = 0
+
+    def lock_then_release(_: float) -> None:
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            assert not marker.exists()
+            writer.execute("BEGIN EXCLUSIVE")
+            marker.touch()
+        elif polls == 2:
+            writer.commit()
+        else:
+            pytest.fail("retry loop did not stop after the final read succeeded")
+
+    monkeypatch.setattr(validate_results.time, "sleep", lock_then_release)
+    try:
+        report = validate_results.wait_for_streaming_report(
+            db_path,
+            ledger,
+            marker,
+            "bench-",
+            20,
+            1.0,
+            2,
+            0.001,
+            request_log=ledger,
+        )
+    finally:
+        writer.rollback()
+        writer.close()
+    assert polls == 2
+    assert report["complete"] == 1
+    assert report["token_correct"] == 1
+    assert report["missing_ids"] == []
+    assert report.get("capture_busy", False) is False
+    assert validate_results._validation_passed(report, 1.0) is True
+
+
+def test_non_streaming_final_busy_read_is_flagged_on_cached_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db_path = tmp_path / "capture.db"
+    writer = sqlite3.connect(db_path)
+    writer.executescript(
+        "CREATE TABLE genai_events (id INTEGER PRIMARY KEY, call_id TEXT, "
+        "status TEXT, total_tokens INTEGER);"
+        "INSERT INTO genai_events VALUES (1, 'bench-1', 'complete', 20);"
+        "INSERT INTO genai_events VALUES (2, 'bench-1', 'interrupted', NULL);"
+    )
+    expected = {"bench-1"}
+    waits = iter([0.0, 0.1, 2.0])
+    monkeypatch.setattr(
+        validate_results.time, "monotonic", lambda: next(waits, 2.0)
+    )
+    polls = 0
+
+    def lock_after_first_poll(_: float) -> None:
+        nonlocal polls
+        polls += 1
+        writer.execute("BEGIN EXCLUSIVE")
+
+    monkeypatch.setattr(validate_results.time, "sleep", lock_after_first_poll)
+    try:
+        report = validate_results.wait_for_report(
+            db_path,
+            "bench-",
+            expected,
+            expected,
+            20,
+            1.0,
+            1.0,
+            0.001,
+        )
+    finally:
+        writer.rollback()
+        writer.close()
+    assert polls == 1
+    assert report["complete"] == 1
+    assert report["token_correct"] == 1
+    assert report["conflicts"] == 1
+    assert report["capture_busy"] is True
+    assert validate_results._validation_passed(report, 1.0) is False
+    passing_counts = {key: value for key, value in report.items() if key != "conflicts"}
+    assert validate_results._validation_passed(passing_counts, 1.0) is False
+    passing_counts.pop("capture_busy")
+    assert validate_results._validation_passed(passing_counts, 1.0) is True
+    assert "Capture database busy" in caplog.text
+
+
 def test_streaming_validation_keeps_cursors_and_evidence_after_a_busy_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2856,6 +3005,60 @@ def test_validate_results_cli_writes_report(
     terminal_output = capsys.readouterr().out
     assert '"missing_count": 0' in terminal_output
     assert '"missing_ids"' not in terminal_output
+
+
+def test_validate_results_cli_summary_reports_capture_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    load = tmp_path / "load.jsonl"
+    load.write_text(
+        json.dumps(
+            {
+                "metric": "benchmark_requests",
+                "data": {"value": 1, "tags": {}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    request_log = tmp_path / "requests.jsonl"
+    request_log.write_text(
+        json.dumps({"request_id": "bench-cli", "http_status": 200}) + "\n",
+        encoding="utf-8",
+    )
+    database = tmp_path / "events.db"
+    writer = sqlite3.connect(database)
+    writer.executescript(
+        "CREATE TABLE token_records (request_id TEXT, "
+        "input_tokens INTEGER, output_tokens INTEGER);"
+        "INSERT INTO token_records VALUES ('bench-cli', 12, 8);"
+    )
+    writer.execute("BEGIN EXCLUSIVE")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "validate_results.py",
+            "--load-results",
+            str(load),
+            "--request-log",
+            str(request_log),
+            "--db",
+            str(database),
+            "--wait-seconds",
+            "0",
+        ],
+    )
+    try:
+        assert validate_results.main() == 1
+    finally:
+        writer.rollback()
+        writer.close()
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["capture_busy"] is True
+    assert summary["missing_count"] == 1
 
 
 def test_campaign_runs_every_non_capacity_scenario(
