@@ -72,6 +72,11 @@ Custom `hooks.transparent_prefixes` are not inspected, so calls behind those pre
 be rewritten. The rule is independent of search path sharing and retains the existing PostTool
 file-read policy.
 
+PreTool and PostTool recognize the same PowerShell searches. They accept ASCII case
+variants of `rg.exe` and `grep.exe` and quoted executable paths after the call operator `&`.
+For example, `try { rg.exe match src } finally {}` keeps unnumbered matches intact even
+when they look like a table or path sharing is disabled.
+
 The same native-command recognition covers every `grep` and `rg` mode. `git grep`,
 `xargs grep`, and custom wrapper prefixes are outside this recognition. PostTool reuses
 that parser for `command_output` searches and routes them, like the native `Grep` tool, only to
@@ -222,8 +227,9 @@ PostTool routes native `Grep` and recognized shell `grep`/`rg` output directly t
 Other tools retain content-based routing: numbered records require `api_response` origin,
 and plain path lists also accept command output. Successful `path:line:text` listings with at least three records can share full
 paths across consecutive rows. Line numbers, row text, order and line endings remain byte-reversible.
-The input contract excludes colons in paths and context listings. Unsupported rows reject the whole
-candidate; byte length and estimated tokens must both decrease before normal Runtime arbitration.
+An ordinary numbered match allows a colon in a Windows drive prefix such as
+`C:\` or `C:/`. Other colons in the path are unsupported. Every row must parse.
+Both the byte count and estimated tokens must decrease before Runtime arbitration.
 The applied operation is `search_path_sharing` (`AppliedOperation.SEARCH_PATH_SHARING` in the
 Python SDK), with `lossless` recoverability and no Stash writes.
 

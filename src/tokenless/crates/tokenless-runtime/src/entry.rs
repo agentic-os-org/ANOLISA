@@ -594,8 +594,11 @@ pub fn post_tool_command_is_excluded(
 }
 
 /// Uses the same shell segments and transparent wrappers as PreTool ownership.
-pub(crate) fn is_search_command(command: &str) -> bool {
-    command_has_segment(command, native_output::is_search)
+pub(crate) fn is_search_command(command: &str, tool_name: &str) -> bool {
+    let syntax = shell_syntax_for_tool(tool_name);
+    command_has_segment_with_syntax(command, syntax, |words| {
+        native_output::is_search(words, syntax)
+    })
 }
 
 fn is_tokenless_retrieve_command(command: &str) -> bool {
@@ -641,6 +644,9 @@ fn command_has_segment_with_syntax(
     let mut quote = None;
     let mut escaped = false;
     let mut expecting_redir_target = false;
+    // Only braces that opened a statement block end a command. Braces
+    // in variable names and script-block arguments can be part of a word.
+    let mut powershell_blocks = Vec::new();
     let mut chars = command.chars().peekable();
 
     let finish_word = |words: &mut Vec<String>,
@@ -733,6 +739,46 @@ fn command_has_segment_with_syntax(
             }
             continue;
         }
+        // PowerShell comments can contain unpaired quotes or command separators.
+        // Keep the newline after a line comment as a statement boundary, and
+        // leave literal hashes in arguments such as name#part alone.
+        if syntax == ShellSyntax::PowerShell && !word_started {
+            if character == '#' {
+                while chars.next_if(|c| !matches!(c, '\r' | '\n')).is_some() {}
+                continue;
+            }
+            if character == '<' && chars.next_if_eq(&'#').is_some() {
+                while let Some(c) = chars.next() {
+                    if c == '#' && chars.next_if_eq(&'>').is_some() {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        // A keyword introduces a block only at command position. Quoted
+        // names and arguments such as "Write-Output try { rg ... }" do not.
+        if syntax == ShellSyntax::PowerShell
+            && words.is_empty()
+            && !expecting_redir_target
+            && !word_quoted_or_escaped
+            && word_started
+            && (character == '{' || character.is_whitespace())
+            && ["try", "catch", "finally", "else"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+            && (character == '{' || chars.clone().find(|c| !c.is_whitespace()) == Some('{'))
+        {
+            word.clear();
+            word_started = false;
+        }
+        if syntax == ShellSyntax::PowerShell && character == '{' {
+            let block = words.is_empty() && !word_started && !expecting_redir_target;
+            powershell_blocks.push(block);
+            if block {
+                continue;
+            }
+        }
         if matches!(character, '\'' | '"') {
             word_started = true;
             word_quoted_or_escaped = true;
@@ -745,7 +791,7 @@ fn command_has_segment_with_syntax(
                 &mut word_quoted_or_escaped,
                 &mut expecting_redir_target,
             );
-            if character == '\n' {
+            if character == '\n' || (syntax == ShellSyntax::PowerShell && character == '\r') {
                 expecting_redir_target = false;
                 if matches_segment(&words) {
                     return true;
@@ -800,7 +846,9 @@ fn command_has_segment_with_syntax(
                 chars.next();
             }
             expecting_redir_target = true;
-        } else if matches!(character, '&' | '|' | ';' | '(' | ')') {
+        } else if matches!(character, '&' | '|' | ';' | '(' | ')')
+            || (character == '}' && powershell_blocks.pop() == Some(true))
+        {
             finish_word(
                 &mut words,
                 &mut word,
@@ -980,17 +1028,8 @@ fn segment_keeps_native_for(
     let Some(unwrapped) = native_output::unwrap_transparent_prefix(words) else {
         return false;
     };
-    let raw_executable = unwrapped.raw_executable();
-    let normalized_exe = normalized_exclude_executable(raw_executable);
-    let domain = if syntax == ShellSyntax::PowerShell
-        || raw_executable.contains('\\')
-        || normalized_exe.len() != unwrapped.executable().len()
-    {
-        let normalized = normalized_exe.to_ascii_lowercase();
-        classify_command_domain(&normalized, unwrapped.args())
-    } else {
-        classify_command_domain(unwrapped.executable(), unwrapped.args())
-    };
+    let executable = unwrapped.normalized_executable(syntax);
+    let domain = classify_command_domain(&executable, unwrapped.args());
     match capability {
         PostToolReplacementCapability::None => false,
         PostToolReplacementCapability::LosslessOnly => match domain {

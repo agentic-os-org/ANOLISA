@@ -123,10 +123,9 @@ impl PostToolPipeline {
         // complete result when any segment searches, even a quiet condition.
         let protect_search_output = request.tool_name == "Grep"
             || (request.content_origin == ContentOrigin::CommandOutput
-                && request
-                    .command
-                    .as_deref()
-                    .is_some_and(crate::entry::is_search_command));
+                && request.command.as_deref().is_some_and(|command| {
+                    crate::entry::is_search_command(command, &request.tool_name)
+                }));
         // Data printed by a shell file read (`cat build.log`) compresses like
         // command output; a page printed that way is source the agent may edit,
         // so only HTML keeps it verbatim. Read tool results were excluded above.
