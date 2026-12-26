@@ -71,6 +71,12 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
                 '<p><strong>Note:</strong><em><img src="/a.png" alt="x"></em></p>',
                 "**Note:** *![x](https://help.aliyun.com/a.png)*",
             ),
+            ("<p><strong>Note:</strong><em> Restart.</em></p>", "**Note:** *Restart.*"),
+            ("<p><strong>Note:</strong><b> Restart.</b></p>", "**Note:** **Restart.**"),
+            (
+                "<p><strong>Note:</strong><span><em> Restart.</em></span></p>",
+                "**Note:** *Restart.*",
+            ),
         ))
 
     def test_punctuation_leading_inline_elements_keep_tight_spacing(self) -> None:
@@ -135,6 +141,10 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
                 '<p><strong>Note:</strong><a name="x"><code>foo</code></a></p>',
                 "**Note:**`foo`",
             ),
+            ('<p><strong>Note:</strong><a name="x"> Restart.</a></p>', "**Note:** Restart."),
+            ('<p><strong>Note:</strong><a name="x">\nRestart.</a></p>', "**Note:** Restart."),
+            ('<p><strong>Note:</strong><a name="x"> </a>Restart.</p>', "**Note:** Restart."),
+            ('<p><a name="x"><strong>Note:</strong> </a>Restart.</p>', "**Note:** Restart."),
         ))
 
     def test_processing_instructions_stay_visible_text(self) -> None:
@@ -171,10 +181,17 @@ class BoldLabelInlineMarkdownTests(unittest.TestCase):
             "<p><strong>Note:</strong><b>Restart.</b></p>"
             "<p><span><strong>Note:</strong></span>Restart.</p>"
             '<p><strong>Note:</strong><a name="x">Restart.</a></p>'
+            "<p><strong>Note:</strong><em> Restart.</em></p>"
+            "<p><strong>Note:</strong><b> Restart.</b></p>"
+            "<p><strong>Note:</strong><span><em> Restart.</em></span></p>"
+            '<p><strong>Note:</strong><a name="x"> Restart.</a></p>'
+            '<p><strong>Note:</strong><a name="x">\nRestart.</a></p>'
+            '<p><strong>Note:</strong><a name="x"> </a>Restart.</p>'
+            '<p><a name="x"><strong>Note:</strong> </a>Restart.</p>'
         )
         rendered = MarkdownIt("commonmark").render(content)
         self.assertNotIn("**Note:**", rendered)
-        self.assertEqual(rendered.count("<strong>Note:</strong>"), 5)
+        self.assertEqual(rendered.count("<strong>Note:</strong>"), 12)
         self.assertIn("<em>Restart.</em>", rendered)
         self.assertIn("<strong>Restart.</strong>", rendered)
 
