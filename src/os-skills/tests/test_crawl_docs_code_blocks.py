@@ -66,8 +66,14 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         markdown = MarkdownIt().enable('table')
         plain = '&lt;instance-id&gt;'
         literal = '`&lt;ID&gt;`'
+        multi = '&lt;your region&gt;'
         for body, expected_code in (
             (f'<p>Replace &lt;region&gt; and {plain}.</p>', None),
+            (f'<p>Set {multi} first.</p>', None),
+            (f'<p><a href="/help">Set {multi}</a></p>', None),
+            (f'<p>Use <code>&lt;home dir&gt;</code> in {multi}.</p>', '&lt;home dir&gt;'),
+            (f'<p>Use `&lt;home dir&gt;` in {multi}.</p>', '&lt;home dir&gt;'),
+            (f'<table><tr><th>Option</th></tr><tr><td>{multi}</td></tr></table>', None),
             (f'<p>Pass <code>&lt;region&gt;</code> as {plain}.</p>',
              '&lt;region&gt;'),
             (f'<p><a href="/help">Set {plain}</a></p>', None),
@@ -82,7 +88,7 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
                 html = f'<div class="markdown-body">{body}</div>'
                 content = crawler.extract_markdown(html, '/guide')['content']
                 rendered = markdown.render(content)
-                self.assertIn(plain, rendered)
+                self.assertIn(multi if multi in body else plain, rendered)
                 if expected_code is not None:
                     self.assertIn(f'<code>{expected_code}</code>', rendered)
 
