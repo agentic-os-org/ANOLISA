@@ -408,7 +408,7 @@ procfs 和容纳完整新内容的空闲空间。暂存在 `.anolisa/` 下的临
 | `memory_task_resume` | `id` | — | 恢复任务上下文（格式化为新会话续作用） |
 | `memory_task_close` | `id` | `reason` | 关闭任务（标记 done） |
 | `memory_summary` | — | `recent_limit`（默认 10） | 记忆仓统计概览 JSON |
-| `memory_session_context` | — | `limit` | 会话启动上下文注入 |
+| `memory_session_context` | — | `limit` | 会话启动上下文含标题最多 8 KiB，每组最多保留 `limit` 条能完整放入的记录。摘要按实际创建时间从新到旧排列，无法解析的日期排在最后。同一时刻按原始时间文本降序、会话 ID 和路径升序排列。其他事实优先按置信度降序排列。置信度相同时沿用摘要的日期排序规则，再按路径升序排列 |
 | `mem_dream` | — | — | 用户画像合成 JSON |
 
 在外部编辑器中修改 `tasks/<id>.md` 时，请让文件头两端的 `---` 各占一行。

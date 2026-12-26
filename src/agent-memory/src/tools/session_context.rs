@@ -7,12 +7,15 @@
 //! Designed to be called at session start (e.g. by copilot-shell's
 //! `autoRecallHook`) so the agent begins with awareness of past work.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::os::fd::AsFd;
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use walkdir::WalkDir;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::Result;
 use crate::safe_fs;
@@ -26,15 +29,17 @@ const MAX_CONTEXT_BYTES: usize = 8192;
 
 /// Build a session-start context string from recent session summaries and
 /// high-confidence facts. Returns a markdown-formatted context suitable for
-/// injection into the agent's system prompt.
+/// injection into the agent's system prompt. Both groups, including
+/// headings, share 8 KiB. Each group keeps up to `limit` complete entries
+/// in rank order, skipping entries that do not fit.
 ///
 /// - `limit`: max number of recent session summaries to include (default 5)
 pub fn memory_session_context(svc: &MemoryService, limit: Option<usize>) -> Result<String> {
     let limit = limit.unwrap_or(DEFAULT_LIMIT).max(1);
 
     // Collect all fact files with their frontmatter metadata.
-    let mut summaries: Vec<FactEntry> = Vec::new();
-    let mut high_confidence: Vec<FactEntry> = Vec::new();
+    let mut summaries = ContextGroup::new("# Recent Sessions\n\n", limit);
+    let mut high_confidence = ContextGroup::new("# Key Memories\n\n", limit);
 
     let facts_dir = svc.mount.root.join("facts");
     for entry in WalkDir::new(&facts_dir).follow_links(false).into_iter() {
@@ -66,91 +71,54 @@ pub fn memory_session_context(svc: &MemoryService, limit: Option<usize>) -> Resu
         let (fm, _body) = parse_frontmatter(&content);
         let category = fm.get("category").cloned().unwrap_or_default();
         let created_at = fm.get("created_at").cloned().unwrap_or_default();
-        let title = fm
-            .get("title")
-            .cloned()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| rel.clone());
+        let title = fm.get("title").filter(|t| !t.is_empty()).unwrap_or(&rel);
         let confidence: f64 = fm
             .get("confidence")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.0);
-        let session_id = fm.get("session_id").cloned().unwrap_or_default();
-
-        let fact = FactEntry {
-            category,
-            title,
-            created_at,
-            confidence,
-            session_id,
-            body: _body,
+        let is_summary = category == "summary";
+        let group = if is_summary {
+            &mut summaries
+        } else if confidence >= HIGH_CONFIDENCE_THRESHOLD {
+            &mut high_confidence
+        } else {
+            continue;
+        };
+        let session_id = if is_summary {
+            fm.get("session_id").cloned().unwrap_or_default()
+        } else {
+            String::new()
         };
 
-        if fact.category == "summary" {
-            summaries.push(fact);
-        } else if fact.confidence >= HIGH_CONFIDENCE_THRESHOLD {
-            high_confidence.push(fact);
+        // Discard metadata that cannot fit even before formatting. A summary
+        // shows its session ID, while an ordinary fact shows its category.
+        let label = if is_summary { &session_id } else { &category };
+        if title.len() + created_at.len() + label.len() > MAX_CONTEXT_BYTES {
+            continue;
         }
+
+        let preview = take_preview(_body);
+        let section = if is_summary {
+            format!("## {title}\n_session: {session_id} | created: {created_at}_\n\n{preview}\n\n")
+        } else {
+            format!(
+                "## [{category}] {title}\n_confidence: {confidence:.2} | created: {created_at}_\n\n{preview}\n\n"
+            )
+        };
+        group.insert(FactEntry {
+            section: section.into_boxed_str(),
+            instant: parse_created_at(&created_at),
+            created_at,
+            path: rel,
+            // Summary rank depends only on chronology and tie breakers.
+            confidence: if is_summary { 0.0 } else { confidence },
+            session_id,
+        });
     }
 
-    // Sort summaries by created_at descending (most recent first).
-    summaries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    summaries.truncate(limit);
-
-    // Sort high-confidence facts by confidence descending.
-    high_confidence.sort_by(|a, b| {
-        b.confidence
-            .partial_cmp(&a.confidence)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    high_confidence.truncate(limit);
-
-    // Assemble context string.
     let mut out = String::new();
-    let mut bytes_used = 0;
-
-    if !summaries.is_empty() {
-        out.push_str("# Recent Sessions\n\n");
-        for s in &summaries {
-            if bytes_used >= MAX_CONTEXT_BYTES {
-                break;
-            }
-            let section = format!(
-                "## {}\n_session: {} | created: {}_\n\n{}\n\n",
-                s.title,
-                s.session_id,
-                s.created_at,
-                take_preview(&s.body)
-            );
-            if bytes_used + section.len() > MAX_CONTEXT_BYTES {
-                break;
-            }
-            out.push_str(&section);
-            bytes_used += section.len();
-        }
-    }
-
-    if !high_confidence.is_empty() {
-        out.push_str("# Key Memories\n\n");
-        for f in &high_confidence {
-            if bytes_used >= MAX_CONTEXT_BYTES {
-                break;
-            }
-            let section = format!(
-                "## [{}] {}\n_confidence: {:.2} | created: {}_\n\n{}\n\n",
-                f.category,
-                f.title,
-                f.confidence,
-                f.created_at,
-                take_preview(&f.body)
-            );
-            if bytes_used + section.len() > MAX_CONTEXT_BYTES {
-                break;
-            }
-            out.push_str(&section);
-            bytes_used += section.len();
-        }
-    }
+    summaries.append_to(&mut out);
+    high_confidence.append_to(&mut out);
 
     if out.is_empty() {
         out.push_str("(no historical context available yet)");
@@ -160,23 +128,91 @@ pub fn memory_session_context(svc: &MemoryService, limit: Option<usize>) -> Resu
     Ok(out)
 }
 
+struct ContextGroup {
+    heading: &'static str,
+    limit: usize,
+    by_size: HashMap<usize, Vec<FactEntry>>,
+}
+
+impl ContextGroup {
+    fn new(heading: &'static str, limit: usize) -> Self {
+        Self {
+            heading,
+            limit,
+            by_size: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, entry: FactEntry) {
+        // An entry can only fit if every higher-ranked entry of the same
+        // size also fit. Bound each size separately: a shorter, lower-ranked
+        // entry can still fit after the larger candidates stop fitting.
+        let size = entry.section.len();
+        let keep = self
+            .limit
+            .min((MAX_CONTEXT_BYTES - self.heading.len()) / size);
+        if keep == 0 {
+            return;
+        }
+        let entries = self.by_size.entry(size).or_default();
+        let pos = entries.partition_point(|e| e.rank(&entry).is_lt());
+        if pos < keep {
+            if entries.len() == keep {
+                entries.pop();
+            }
+            entries.insert(pos, entry);
+        }
+    }
+
+    fn append_to(self, out: &mut String) {
+        let mut entries: Vec<_> = self.by_size.into_values().flatten().collect();
+        entries.sort_unstable_by(FactEntry::rank);
+        let mut heading = self.heading;
+        let mut written = 0;
+        for entry in entries {
+            if out.len() + heading.len() + entry.section.len() > MAX_CONTEXT_BYTES {
+                continue;
+            }
+            out.push_str(heading);
+            out.push_str(&entry.section);
+            heading = "";
+            written += 1;
+            if written == self.limit || out.len() == MAX_CONTEXT_BYTES {
+                break;
+            }
+        }
+    }
+}
+
 struct FactEntry {
-    category: String,
-    title: String,
+    section: Box<str>,
+    instant: Option<DateTime<Utc>>,
     created_at: String,
+    path: String,
     confidence: f64,
     session_id: String,
-    body: String,
+}
+
+impl FactEntry {
+    fn rank(&self, other: &Self) -> Ordering {
+        other.confidence.total_cmp(&self.confidence).then_with(|| {
+            compare_created_at_descending(
+                (&self.instant, &self.created_at, &self.session_id),
+                (&other.instant, &other.created_at, &other.session_id),
+            )
+            .then_with(|| self.path.cmp(&other.path))
+        })
+    }
 }
 
 /// Parse YAML-like frontmatter from a markdown string.
 /// Returns (frontmatter_map, body).
-fn parse_frontmatter(content: &str) -> (HashMap<String, String>, String) {
+fn parse_frontmatter(content: &str) -> (HashMap<String, String>, &str) {
     let mut fm = HashMap::new();
     if let Some(rest) = content.strip_prefix("---\n") {
         if let Some(end) = rest.find("\n---\n") {
             let fm_str = &rest[..end];
-            let body = rest[end + 5..].to_string();
+            let body = &rest[end + 5..];
             for line in fm_str.lines() {
                 if let Some(item) = line.strip_prefix("  - ") {
                     // List item — skip for flat parsing
@@ -193,7 +229,7 @@ fn parse_frontmatter(content: &str) -> (HashMap<String, String>, String) {
             return (fm, body);
         }
     }
-    (fm, content.to_string())
+    (fm, content)
 }
 
 /// Strip YAML double-quotes from a frontmatter value.
@@ -207,16 +243,18 @@ fn unquote_yaml(s: &str) -> String {
     }
 }
 
-/// Take a preview of the body, capped at PREVIEW_BYTES (char-boundary safe).
+/// Take up to PREVIEW_BYTES of body text, then mark any truncation.
 fn take_preview(s: &str) -> String {
+    // The blank line after the frontmatter must not displace visible text.
+    let s = s.trim();
     if s.len() <= PREVIEW_BYTES {
-        return s.trim().to_string();
+        return s.to_string();
     }
     let mut idx = PREVIEW_BYTES;
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
     }
-    let mut out = s[..idx].trim().to_string();
+    let mut out = s[..idx].trim_end().to_string();
     out.push('…');
     out
 }
@@ -247,13 +285,54 @@ mod tests {
     fn take_preview_truncates_safely() {
         let long = "a".repeat(1000);
         let preview = take_preview(&long);
-        assert!(preview.len() <= PREVIEW_BYTES + 10); // +10 for ellipsis
-        assert!(preview.ends_with('…'));
+        assert_eq!(preview, format!("{}…", "a".repeat(PREVIEW_BYTES)));
+    }
+
+    #[test]
+    fn take_preview_counts_visible_text_before_truncating() {
+        let prefix = "a".repeat(PREVIEW_BYTES - "数".len());
+        assert_eq!(
+            take_preview(&format!("\n{prefix}数\n")),
+            format!("{prefix}数")
+        );
+        assert_eq!(
+            take_preview(&format!("\n{prefix}🧩\n")),
+            format!("{prefix}…")
+        );
+        assert_eq!(take_preview(&" ".repeat(PREVIEW_BYTES + 1)), "");
     }
 
     #[test]
     fn take_preview_short_unchanged() {
         let short = "short text";
         assert_eq!(take_preview(short), short);
+    }
+
+    #[test]
+    fn selection_bounds_each_rendered_size_without_losing_shorter_fallbacks() {
+        for limit in [2, usize::MAX] {
+            let mut group = ContextGroup::new("H", limit);
+            for id in (0..100).rev() {
+                let section = match id {
+                    0 => "a".repeat(MAX_CONTEXT_BYTES - 3),
+                    1..=49 => "b".repeat(4096),
+                    _ => format!("{id}"),
+                };
+                group.insert(FactEntry {
+                    section: section.into_boxed_str(),
+                    instant: None,
+                    created_at: String::new(),
+                    path: format!("{id:02}"),
+                    confidence: 1.0,
+                    session_id: String::new(),
+                });
+            }
+            assert_eq!(group.by_size[&4096].len(), 1);
+            assert_eq!(group.by_size[&2].len(), limit.min(50));
+
+            let mut out = String::new();
+            group.append_to(&mut out);
+            assert_eq!(out, format!("H{}50", "a".repeat(MAX_CONTEXT_BYTES - 3)));
+        }
     }
 }
