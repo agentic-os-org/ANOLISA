@@ -2543,3 +2543,212 @@ def test_solve_rate_marks_submitted_patch_missing_from_verdicts_as_unscored(
     assert doc["instances_failing_most_often"] == [
         {"instance_id": "timeout", "failed_cells": 1}
     ]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("2026-12-02T00:01:00+09:00", "2026-12-01T17:10:00Z", "2026-12-01"),
+        ("2027-01-01T01:00:00+02:00", "2026-12-31T23:00:00Z", "2026-12-31"),
+        ("2026-12-31T21:00:00-05:00", "2026-12-31T23:00:00Z", "2027-01-01"),
+        ("2026-12-31T23:59:59", "2027-01-01T02:00:00+03:00", "2026-12-31"),
+        ("2027-01-01T00:30:00", "2026-12-31T12:00:00Z", "2027-01-01"),
+        ("invalid", "2026-12-31T23:59:59", "2026-12-31"),
+    ],
+)
+def test_report_date_utc(
+    tmp_path: Path, first: str, second: str, expected: str
+) -> None:
+    analysis = load_analysis()
+    for host, ended in zip(("host1", "host2"), (first, second)):
+        path = tmp_path / host / "out/repeat-1/arm-a/run"
+        path.mkdir(parents=True)
+        (path / "run_metadata.json").write_text(json.dumps({"ended_at": ended}))
+    for order in (["host1", "host2"], ["host2", "host1"]):
+        assert analysis.report_date(str(tmp_path), {h: h for h in order}) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="tzset requires POSIX")
+def test_report_date_naive_utc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("TZ", "Asia/Shanghai")
+            time.tzset()
+            test_report_date_utc(tmp_path, "2027-01-01T00:30:00", "invalid", "2027-01-01")
+    finally:
+        time.tzset()
+
+
+@pytest.mark.parametrize("body", [None, '{"ended_at":123}', "[1,2,3]", "{"])
+def test_report_date_without_metadata(tmp_path: Path, body: str | None) -> None:
+    from datetime import timezone
+
+    if body is not None:
+        path = tmp_path / "host1/out/repeat-1/arm-a/run"
+        path.mkdir(parents=True)
+        (path / "run_metadata.json").write_text(body)
+
+    analysis = load_analysis()
+    before = datetime.now(timezone.utc).date().isoformat()
+    actual = analysis.report_date(str(tmp_path), {"host1": "host1"})
+    assert actual in (before, datetime.now(timezone.utc).date().isoformat())
+
+
+def analysis_with_nested_metadata(tmp_path: Path, suffix: str) -> list[str]:
+    """Build the run tree and return CLI args.
+
+    An empty suffix puts nested metadata in an arm- tree ignored by arm discovery.
+    A letter puts it in a defined arm alongside the healthy arm-a.
+    """
+    if suffix:
+        assert suffix != "a", "arm-a is the fixture's healthy arm; pick another letter"
+        assert suffix in load_analysis().DESIGN["arm_definitions"], (
+            f"suffix={suffix!r} is not a defined arm; main() would exit at the "
+            "unknown-arms guard before run_integrity opened the nested file"
+        )
+    root = tmp_path / "host1/out/repeat-1"
+    (root / "arm-a/run").mkdir(parents=True)
+    (root / "arm-a/report.json").write_text('{"instances":{}}')
+    (root / "arm-a/run/run_metadata.json").write_text(json.dumps({
+        "started_at": "2026-12-02T08:00:00Z",
+        "ended_at": "2026-12-02T09:00:00Z",
+    }))
+    arm = root / f"arm-{suffix}"
+    (arm / "run").mkdir(parents=True)
+    (arm / "report.json").write_text('{"instances":{}}')
+    depth = 100_000
+    (arm / "run/run_metadata.json").write_text("[" * depth + "]" * depth)
+    # List only the arms that discover_arms will find.
+    arms = f"a,{suffix}" if suffix else "a"
+    (root / "sweep-summary.txt").write_text(
+        f"[sweep] sweep repeat=1 arms={arms} instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n"
+    )
+
+    return [
+        sys.executable, str(SCRIPTS / "analyze_runs.py"), "--runs", str(tmp_path),
+        "--out", str(tmp_path / "report.json"),
+    ]
+
+
+def test_report_date_skips_deeply_nested_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    analysis_with_nested_metadata(tmp_path, suffix="e")
+    analysis = load_analysis()
+    enumerated: list[str] = []
+    real_glob_under = analysis.glob_under
+
+    def spy(directory: str, pattern: str) -> list[str]:
+        found = real_glob_under(directory, pattern)
+        enumerated.extend(found)
+        return found
+
+    monkeypatch.setattr(analysis, "glob_under", spy)
+    assert analysis.report_date(str(tmp_path), {"host1": "host1"}) == "2026-12-02"
+    assert sum(p.endswith("run_metadata.json") for p in enumerated) == 2, (
+        "the date reader never enumerated the unreadable arm, so this test no "
+        "longer covers the skip path it is named for"
+    )
+
+
+def test_cli_reports_healthy_arm_with_empty_suffix_tree(tmp_path: Path) -> None:
+    cmd = analysis_with_nested_metadata(tmp_path, suffix="")
+    subprocess.run(cmd, check=True, timeout=15)
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["date"] == "2026-12-02"
+    assert report["arms_analysed"] == ["a"]
+
+
+def test_run_integrity_rejects_deeply_nested_metadata(tmp_path: Path) -> None:
+    cmd = analysis_with_nested_metadata(tmp_path, suffix="e")
+    assert subprocess.run(cmd, timeout=15).returncode != 0
+    # The date reader tolerates a real arm's unreadable metadata; the CLI still refuses.
+    analysis = load_analysis()
+    assert analysis.report_date(str(tmp_path), {"host1": "host1"}) == "2026-12-02"
+
+
+@pytest.mark.parametrize("offset", ["", "+08:00"])
+def test_run_integrity_mixed_offsets(tmp_path: Path, offset: str) -> None:
+    expected_gap = 600
+    expected_duration = 480
+    if sys.platform == "win32" and not offset:
+        # Windows ignores the subprocess TZ override. The local arm may
+        # even start after the UTC arm in zones west of Greenwich.
+        from datetime import timezone
+
+        a_start = datetime(2026, 12, 2, 8).timestamp()
+        a_end = datetime(2026, 12, 2, 16).timestamp()
+        b_start = datetime(2026, 12, 2, 8, 10, tzinfo=timezone.utc).timestamp()
+        b_end = b_start + 3600
+        expected_gap = b_start - a_end if a_start <= b_start else a_start - b_end
+        expected_duration = (a_end - a_start) / 60
+    root = tmp_path / "host1/out/repeat-1"
+    for arm, start, end in [
+        ("a", "08:00:00" + offset, "16:00:00" + offset),
+        ("b", "08:10:00Z", "09:10:00Z"),
+    ]:
+        path = root / f"arm-{arm}"
+        (path / "run").mkdir(parents=True)
+        (path / "report.json").write_text('{"instances":{}}')
+        (path / "run/run_metadata.json").write_text(json.dumps({
+            "started_at": "2026-12-02T" + start,
+            "ended_at": "2026-12-02T" + end,
+        }))
+    (root / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n"
+    )
+    report = tmp_path / "report.json"
+    subprocess.run(
+        [sys.executable, str(SCRIPTS / "analyze_runs.py"), "--runs", str(tmp_path),
+         "--out", str(report)],
+        env={**os.environ, "TZ": "Asia/Shanghai"} if sys.platform != "win32" else None,
+        check=True, timeout=15,
+    )
+    host = json.loads(report.read_text(encoding="utf-8"))["run_integrity"]["by_host"]["host1"]
+    assert host["inter_arm_gap_seconds"] == [expected_gap]
+    assert host["contiguous"] is (0 <= expected_gap <= 1800)
+    assert host["arms"]["a"]["duration_minutes"] == expected_duration
+
+
+def test_report_date_does_not_convert_naive_local_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import timezone
+
+    seen = []
+
+    class CheckedDatetime(datetime):
+        def astimezone(self, tz=None):
+            seen.append(self.tzinfo)
+            assert self.tzinfo is not None, "naive conversion would consult the host zone"
+            return super().astimezone(tz)
+
+    analysis = load_analysis()
+    monkeypatch.setattr(analysis, "datetime", CheckedDatetime)
+    instant = analysis.parse_report_instant("2027-01-01T00:30:00")
+    assert seen, "the datetime double was never consulted; this guard is vacuous"
+    assert instant == datetime(2027, 1, 1, 0, 30, tzinfo=timezone.utc)
+
+
+def test_report_date_lowercase_z(tmp_path: Path) -> None:
+    analysis = load_analysis()
+    upper = tmp_path / "upper"
+    lower = tmp_path / "lower"
+    for root, second in (
+        (upper, "2026-12-02T00:05:00Z"),
+        (lower, "2026-12-02T00:05:00z"),
+    ):
+        for host, ended in (("host1", "2026-12-01T23:00:00+00:00"), ("host2", second)):
+            path = root / host / "out/repeat-1/arm-a/run"
+            path.mkdir(parents=True)
+            (path / "run_metadata.json").write_text(json.dumps({"ended_at": ended}))
+
+    upper_date = analysis.report_date(str(upper), {"host1": "host1", "host2": "host2"})
+    lower_date = analysis.report_date(str(lower), {"host1": "host1", "host2": "host2"})
+    assert upper_date == "2026-12-02"
+    assert lower_date == upper_date
+    assert analysis.parse_report_instant("2026-12-02T00:05:00z") == (
+        analysis.parse_report_instant("2026-12-02T00:05:00Z")
+    )
