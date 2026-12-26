@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use tokenless_l2_bench::l2::L2Error;
-use tokenless_l2_bench::l2::headroom_side::HeadroomWorker;
+use tokenless_l2_bench::l2::headroom_side::{HeadroomWorker, WorkerResponse};
 use tokenless_l2_bench::l2::rtk_side::{merge_streams, run_paired};
 
 /// Writes a fake worker script into a per-test temp dir; `/bin/sh` plays the
@@ -57,6 +57,47 @@ fn handshake_and_round_trips_succeed() {
         assert!(resp.wall_time_s.unwrap_or(-1.0) > 0.0);
     }
     // Drop closes stdin (EOF) and reaps the child without hanging.
+}
+
+#[test]
+fn non_numeric_timing_does_not_discard_the_payload() {
+    let script = write_script("text_timing", &GOOD_WORKER.replace("0.0015", r#""0.0015""#));
+    let mut worker = HeadroomWorker::spawn("/bin/sh", &script).expect("handshake");
+    let resp = worker.compress("payload", "").expect("compressed response");
+    assert_eq!(resp.compressed.as_deref(), Some("squeezed"));
+    assert_eq!(resp.wall_time_s, None);
+}
+
+#[test]
+fn out_of_range_timing_does_not_discard_the_payload() {
+    for timing in ["1e400", "-1e400", r#"{"nested":1e400}"#] {
+        let row = format!(r#"{{"id":"s1","wall_time_s":{timing},"compressed":"kept"}}"#);
+        let response: WorkerResponse = serde_json::from_str(&row).expect("valid worker JSON");
+        assert_eq!(response.compressed.as_deref(), Some("kept"));
+        assert_eq!(response.wall_time_s, None, "{timing}");
+    }
+    assert!(
+        serde_json::from_str::<WorkerResponse>(
+            r#"{"id":"s1","compressed":"kept","wall_time_s":1e}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn underflow_is_not_a_measured_zero() {
+    for (timing, expected) in [
+        ("1e-400", None),
+        ("-1e-400", None),
+        ("0e-400", Some(0.0)),
+        ("-0.0E+12", Some(0.0)),
+        ("6e-3", Some(0.006)),
+    ] {
+        let row = format!(r#"{{"id":"s1","compressed":"ok","wall_time_s":{timing}}}"#);
+        let response: WorkerResponse =
+            serde_json::from_reader(row.as_bytes()).expect("worker JSON");
+        assert_eq!(response.wall_time_s, expected, "{timing}");
+    }
 }
 
 #[test]
@@ -180,4 +221,89 @@ fn rtk_paired_run_fails_on_raw_command_failure() {
     let err = run_paired(Path::new("/bin/echo"), &argv, &argv, &std::env::temp_dir())
         .expect_err("raw failure must surface");
     assert!(matches!(err, L2Error::Command(_)), "got {err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_headroom_timing_is_reported_as_a_degradation() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let worker = write_script(
+        "missing_timing",
+        r#"#!/bin/sh
+echo '{"ready":true}'
+n=0
+while IFS= read -r line; do
+  n=$((n+1))
+  if [ "$n" -eq 1 ]; then
+    printf '{"id":"s%s","compressed":"{}","wall_time_s":0.0}\n' "$n"
+  elif [ "$n" -eq 2 ]; then
+    printf '{"id":"s%s","compressed":"{}","wall_time_s":"N/A"}\n' "$n"
+  else
+    printf '{"id":"s%s","compressed":"{}"}\n' "$n"
+  fi
+done
+"#,
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).expect("executable worker");
+    let report_dir = worker.parent().expect("fixture directory").join("report");
+    let output = Command::new(env!("CARGO_BIN_EXE_l2_compare"))
+        .args([
+            "--categories",
+            "json",
+            "--n",
+            "1",
+            "--no-probe",
+            "--report-dir",
+        ])
+        .arg(&report_dir)
+        .env("HEADROOM_PYTHON", &worker)
+        .output()
+        .expect("run l2_compare");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json = fs::read(report_dir.join("report.json")).expect("read JSON report");
+    let report: serde_json::Value = serde_json::from_slice(&json).expect("parse JSON report");
+    let side = &report["categories"][0]["headroom"];
+    let untimed = side["latency_missing"].as_u64().expect("untimed count");
+    // Timing metadata must not change which payloads participate in the comparison.
+    let category = &report["categories"][0];
+    let samples = category["tokenless"]["n"].as_u64().expect("JSON samples");
+    assert!(samples >= 2);
+    assert_eq!(side["n"], samples);
+    assert_eq!(untimed, samples - 1);
+    assert_eq!(side["latency_samples"], 1);
+    assert_eq!(side["latency_ms"]["p99"], 0.0);
+
+    let warning = format!(
+        "headroom json: {untimed} of {} observations had no usable timing",
+        untimed + 1
+    );
+    let degradations = report["summary"]["degradations"]
+        .as_array()
+        .expect("degradations list");
+    assert!(
+        degradations
+            .iter()
+            .any(|entry| entry.as_str().is_some_and(|s| s.starts_with(&warning))),
+        "missing timing degradation: {degradations:?}"
+    );
+
+    let markdown = fs::read_to_string(report_dir.join("L2_MODULE_COMPARISON_REPORT.md"))
+        .expect("read Markdown report");
+    let (_, summary) = markdown
+        .split_once("## Degradations\n")
+        .expect("degradation section");
+    assert!(
+        summary
+            .split("\n## ")
+            .next()
+            .unwrap_or("")
+            .contains(&warning)
+    );
 }
