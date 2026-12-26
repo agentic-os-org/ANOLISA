@@ -171,6 +171,42 @@ def _validate_optional_cli_value(flag: str, value: str | None) -> str | None:
     return cleaned
 
 
+def _load_unique_yaml(stream, yaml_mod):
+    """Load YAML via a SafeLoader that rejects repeated keys within a mapping."""
+
+    class _DuplicateKeyError(yaml_mod.YAMLError):
+        """A YAML mapping that lists the same key more than once."""
+
+    class _UniqueKeyLoader(yaml_mod.SafeLoader):
+        def compose_mapping_node(self, anchor: str | None):
+            # Check here, before merge keys are expanded: a key that overrides
+            # one inherited through "<<" is not a duplicate.
+            node = super().compose_mapping_node(anchor)
+            first_lines: dict[object, int] = {}
+            for key_node, _ in node.value:
+                # PyYAML applies every "<<", and rejects keys that are not scalars.
+                if key_node.tag == "tag:yaml.org,2002:merge" or not isinstance(
+                    key_node, yaml_mod.ScalarNode
+                ):
+                    continue
+                if key_node.tag == "tag:yaml.org,2002:value":
+                    key = key_node.value  # a plain "=", which PyYAML reads as a string
+                else:
+                    # Compare values, because "1" and "0x1" are the same key.
+                    key = self.construct_object(key_node)
+                line, column = key_node.start_mark.line + 1, key_node.start_mark.column + 1
+                if key in first_lines:
+                    # Leave the key out of the message: it may hold private data.
+                    raise _DuplicateKeyError(
+                        f"duplicate key at line {line}, column {column} "
+                        f"(first used at line {first_lines[key]})"
+                    )
+                first_lines[key] = line
+            return node
+
+    return yaml_mod.load(stream, Loader=_UniqueKeyLoader)
+
+
 def _load_config_yaml(config_path: str | Path) -> dict:
     """Load judge config from a claw-eval config YAML file."""
     try:
@@ -186,7 +222,7 @@ def _load_config_yaml(config_path: str | Path) -> dict:
         sys.exit(1)
     try:
         with open(resolved, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = _load_unique_yaml(f, yaml)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         print(f"[ERROR] Failed to load config {resolved}: {exc}")
         sys.exit(1)
