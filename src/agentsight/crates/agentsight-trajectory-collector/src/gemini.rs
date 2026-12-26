@@ -26,8 +26,8 @@ use agentsight_atif::{
 /// existing negative-fingerprint namespace to invalidate pre-fix byte sizes.
 pub(crate) fn scan_fingerprint(project: &str, file_size: i64, mtime_ns: i64) -> i64 {
     let mut digest = Sha256::new();
-    // Retry cached notice-only rewinds that previously retained withdrawn turns.
-    digest.update(b"agentsight-gemini-project-v3\0");
+    // Re-read sessions whose attachment-only prompts were previously omitted.
+    digest.update(b"agentsight-gemini-project-v4\0");
     digest.update(file_size.to_le_bytes());
     digest.update(mtime_ns.to_le_bytes());
     digest.update(project.as_bytes());
@@ -94,10 +94,9 @@ pub fn convert_gemini_events(
         let ts = msg.get("timestamp").and_then(|v| v.as_str());
         match msg.get("type").and_then(|v| v.as_str()) {
             Some("user") => {
-                let text = joined_text(msg.get("content"));
-                if is_injected_user_content(&text) {
+                let Some(text) = user_message_text(msg) else {
                     continue;
-                }
+                };
                 step_id += 1;
                 steps.push(user_step(step_id, ts, text));
             }
@@ -165,8 +164,7 @@ pub fn extract_private_metadata(
     for msg in &replay.messages {
         match msg.get("type").and_then(|v| v.as_str()) {
             Some("user") => {
-                let text = joined_text(msg.get("content"));
-                if !is_injected_user_content(&text) {
+                if user_message_text(msg).is_some() {
                     user_count += 1;
                 }
             }
@@ -591,6 +589,42 @@ fn is_injected_user_content(text: &str) -> bool {
     text.is_empty() || text.starts_with("<session_context>") || text.starts_with("<hook_context>")
 }
 
+/// Gemini records uploaded media in the user's parts, with an optional
+/// human-readable displayContent. Never copy the inline bytes or a file URI
+/// into the transcript preview.
+fn user_message_text(msg: &serde_json::Value) -> Option<String> {
+    let content = msg.get("content")?;
+    let text = joined_text(Some(content));
+    if !text.is_empty() {
+        return (!is_injected_user_content(&text)).then_some(text);
+    }
+    let parts = content
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(content));
+    let media = parts.iter().any(|part| {
+        ["/inlineData/data", "/fileData/fileUri"]
+            .iter()
+            .any(|pointer| {
+                part.pointer(pointer)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|value| !value.is_empty())
+            })
+    });
+    if !media
+        || parts
+            .iter()
+            .any(|part| part.get("functionResponse").is_some())
+    {
+        return None;
+    }
+    let display = joined_text(msg.get("displayContent"));
+    if display.is_empty() {
+        return Some("[attachment]".into());
+    }
+    (!is_injected_user_content(&display)).then_some(display)
+}
+
 /// Sum per-step usage into final totals (Gemini reports per-message only).
 fn sum_step_usage(steps: &[Step]) -> Option<(u64, u64, u64)> {
     let mut totals = (0u64, 0u64, 0u64);
@@ -652,6 +686,67 @@ mod tests {
             "{\"timestamp\":\"2026-08-03T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"session_id\":\"s-1\"}}\n",
         );
         assert!(!is_gemini_chat(&codex));
+    }
+
+    #[test]
+    fn media_only_legacy_chat_uses_the_same_visible_turns_and_counts() {
+        let chat = serde_json::json!({
+            "sessionId":"legacy","projectHash":"p","messages":[
+                {"id":"u1","type":"user","content":{"fileData":{"fileUri":"gs://private/file"}}},
+                {"id":"a1","type":"gemini","content":"First answer"},
+                {"id":"u2","type":"user","content":[{"text":"Describe it"},
+                    {"inlineData":{"mimeType":"image/png","data":"secret-bytes"}}]},
+                {"id":"a2","type":"gemini","content":"Second answer"}
+            ]
+        });
+        let events = [chat];
+        let doc = convert_gemini_events(&events, "gemini-cli").unwrap();
+        let visible: Vec<_> = doc
+            .steps
+            .iter()
+            .map(|step| (step.step_id, step.message.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (1, "[attachment]"),
+                (2, "First answer"),
+                (3, "Describe it"),
+                (4, "Second answer")
+            ]
+        );
+        assert_eq!(
+            extract_private_metadata(&events, "p")["user_message_count"],
+            2
+        );
+        let encoded = serde_json::to_string(&doc).unwrap();
+        assert!(!encoded.contains("gs://"));
+        assert!(!encoded.contains("secret-bytes"));
+    }
+
+    #[test]
+    fn empty_or_injected_media_records_do_not_create_a_prompt() {
+        let media = serde_json::json!({"inlineData":{"mimeType":"image/png","data":"private"}});
+        for content in [
+            serde_json::json!([]),
+            serde_json::json!([{"fileData":{"fileUri":""}}, {"inlineData":{"data":null}}]),
+            serde_json::json!([{"functionResponse":{"response":{"output":"ok"}}},media]),
+            serde_json::json!([{"text":"<session_context>generated</session_context>"},media]),
+        ] {
+            let events = [
+                serde_json::json!({"sessionId":"s","projectHash":"p"}),
+                serde_json::json!({"id":"u","type":"user","content":content,
+                    "displayContent":"must not become a question"}),
+                serde_json::json!({"id":"real","type":"user","content":"real text"}),
+            ];
+            let doc = convert_gemini_events(&events, "gemini-cli").unwrap();
+            assert_eq!(doc.steps.len(), 1);
+            assert_eq!(doc.steps[0].message, "real text");
+            assert_eq!(
+                extract_private_metadata(&events, "p")["user_message_count"],
+                1
+            );
+        }
     }
 
     #[test]

@@ -71,7 +71,8 @@ JSON 时间线包含公共执行对象、可用的原生关联和各审计链的
 - **Gemini CLI** 轨迹直接从 `~/.gemini/tmp/<project>/chats/session-*.jsonl` 会话文件采集，无需配置。
   项目名取自各项目目录下的 `.project_root` 标记文件。采集器在转换前会重放 CLI 的修正记录
   （`$rewindTo`、`$patch`、`$set`），因此采集到的轨迹与 CLI 恢复会话时看到的对话一致；嵌套在父
-  会话 ID 下的子 Agent 转录会作为子 Agent 轨迹采集。
+  会话 ID 下的子 Agent 转录会作为子 Agent 轨迹采集。仅上传图片或文件的提问也会保留在会话中。
+  预览优先显示 CLI 记录的展示文字，缺失时显示 `[attachment]`。预览不会复制附件字节或文件 URI。
 - **Hermes** 无需 eBPF 也能采集轨迹。轨迹采集器以只读方式打开 `$HERMES_HOME/state.db`，把有效消息、
   推理内容、工具调用、工具结果和会话 Token 汇总转换为 ATIF v1.7，并持续读取 SQLite WAL 中已提交的
   更新。设置 `scan_dirs` 后，需显式包含 Hermes home 目录或 `state.db` 路径。
