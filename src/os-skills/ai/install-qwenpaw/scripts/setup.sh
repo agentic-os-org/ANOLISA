@@ -24,26 +24,62 @@ usage() {
     '  -h, --help         显示本帮助信息并退出'
 }
 
-_trim_ascii_ws() {
+_has_forbidden_control() {
+  # HT, LF and CR may pad a field. C1 needs its UTF-8 lead byte so that
+  # continuation bytes in ordinary multilingual names never match alone.
+  case "$1" in
+    *[$'\x01'-$'\x08']*|*[$'\x0e'-$'\x1f']*|*[$'\v\f\x7f']*) return 0 ;;
+    *$'\xc2'[$'\x80'-$'\x9f']*) return 0 ;;
+  esac
+  return 1
+}
+
+_has_unicode_space() {
+  # Unicode White_Space outside ASCII and C1, plus zero-width space.
+  case "$1" in
+    # U+00A0, U+1680, U+3000
+    *$'\xc2\xa0'*|*$'\xe1\x9a\x80'*|*$'\xe3\x80\x80'*) return 0 ;;
+    # U+2000..U+200B
+    *$'\xe2\x80'[$'\x80'-$'\x8b']*) return 0 ;;
+    # U+2028, U+2029, U+202F, U+205F
+    *$'\xe2\x80'[$'\xa8\xa9\xaf']*|*$'\xe2\x81\x9f'*) return 0 ;;
+  esac
+  return 1
+}
+
+_validate_and_trim() {
+  # Match complete UTF-8 sequences bytewise, even on Bash 3.2. Check the
+  # original argument before stripping the four allowed padding characters.
+  local LC_ALL=C
   local _var="$1"
   local _val="$2"
   local _ws=$' \t\r\n'
+  if _has_forbidden_control "$_val" || _has_unicode_space "$_val"; then
+    return 1
+  fi
   while [[ -n "$_val" && "$_ws" == *"${_val:0:1}"* ]]; do
     _val="${_val:1}"
   done
   while [[ -n "$_val" && "$_ws" == *"${_val: -1}"* ]]; do
     _val="${_val:0:${#_val}-1}"
   done
+  [[ "$_val" != *["$_ws"]* ]] || return 1
   printf -v "$_var" '%s' "$_val"
 }
 
-_has_ws_or_ctrl() {
-  case "$1" in
-    *[$' \t\r\n\v\f\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f']*)
-      return 0
-      ;;
-  esac
-  return 1
+_reject_field() {
+  echo "错误: $1 不能包含空白或控制字符，请检查" >&2
+  exit 1
+}
+
+_set_model_name() {
+  local raw="${1-}"
+  _validate_and_trim MODEL_NAME "$raw" || _reject_field "模型名称"
+  if [[ -n "$raw" && -z "$MODEL_NAME" ]]; then
+    echo "错误: 模型名称不能为空白字符，请检查" >&2
+    exit 1
+  fi
+  MODEL_NAME="${MODEL_NAME:-qwen3-max}"
 }
 
 if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
@@ -56,11 +92,9 @@ if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
   exit 1
 fi
 
-RAW_MODEL_NAME="${4:-}"
-_trim_ascii_ws DASHSCOPE_API_KEY "$1"
-_trim_ascii_ws DINGTALK_CLIENT_ID "$2"
-_trim_ascii_ws DINGTALK_CLIENT_SECRET "$3"
-_trim_ascii_ws MODEL_NAME "$RAW_MODEL_NAME"
+_validate_and_trim DASHSCOPE_API_KEY "$1" || _reject_field "百炼 API Key"
+_validate_and_trim DINGTALK_CLIENT_ID "$2" || _reject_field "钉钉 Client ID"
+_validate_and_trim DINGTALK_CLIENT_SECRET "$3" || _reject_field "钉钉 Client Secret"
 
 if [ -z "$DASHSCOPE_API_KEY" ] ||
    [ -z "$DINGTALK_CLIENT_ID" ] ||
@@ -69,27 +103,12 @@ if [ -z "$DASHSCOPE_API_KEY" ] ||
   exit 1
 fi
 
-if [ "$#" -eq 4 ] && [ -n "$RAW_MODEL_NAME" ] && [ -z "$MODEL_NAME" ]; then
-  echo "错误: 模型名称不能为空白字符，请检查" >&2
-  exit 1
-fi
-MODEL_NAME="${MODEL_NAME:-qwen3-max}"
+_set_model_name "${4-}"
 
 if [[ "$DASHSCOPE_API_KEY" != sk-* ]] || [ "${#DASHSCOPE_API_KEY}" -le 3 ]; then
   echo "错误: 百炼 API Key 应以 sk- 开头且包含有效密钥内容，请检查" >&2
   exit 1
 fi
-
-for _field_entry in \
-  "百炼 API Key:$DASHSCOPE_API_KEY" \
-  "钉钉 Client ID:$DINGTALK_CLIENT_ID" \
-  "钉钉 Client Secret:$DINGTALK_CLIENT_SECRET" \
-  "模型名称:$MODEL_NAME"; do
-  if _has_ws_or_ctrl "${_field_entry#*:}"; then
-    echo "错误: ${_field_entry%%:*} 不能包含空白或控制字符，请检查" >&2
-    exit 1
-  fi
-done
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
