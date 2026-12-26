@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import sys
@@ -797,6 +798,8 @@ def write_final(
     recovery: dict[tuple[str, int], dict[str, Any]],
     faults: dict[str, dict[str, Any]],
     regression: dict[str, Any],
+    *,
+    campaign_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Write the campaign-level final verdict and reproducibility pointers."""
     issues = campaign_evidence.audit_campaign(
@@ -805,9 +808,11 @@ def write_final(
     manifest = read_json(results / "manifest.json")
     if manifest.get("_artifact_error"):
         issues.append("manifest could not be read; frozen inputs are unverified")
-    complete = not issues
     host = manifest.get("host", {})
     frozen = manifest.get("frozen", {})
+    if "campaign_sha256" in frozen and frozen["campaign_sha256"] != campaign_sha256:
+        issues.append("campaign SHA-256 does not match the frozen manifest")
+    complete = not issues
     frozen_versions = frozen.get("versions", {})
     comparison_mode = frozen.get("comparison_mode", "ab_comparison")
     aa_calibration = comparison_mode == "aa_calibration"
@@ -990,7 +995,11 @@ def main() -> int:
     parser.add_argument("--campaign", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
     args = parser.parse_args()
-    campaign_data = campaign.read_json(args.campaign)
+    # Score and hash the same bytes, even if the file changes during aggregation.
+    campaign_bytes = args.campaign.read_bytes()
+    campaign_data = json.loads(campaign_bytes.decode("utf-8"))
+    if not isinstance(campaign_data, dict):
+        raise TypeError(f"expected a JSON object: {args.campaign}")
     campaign.validate_campaign(campaign_data)
     items = discover(args.results)
     write_run_inventory(args.results, items)
@@ -1020,6 +1029,7 @@ def main() -> int:
         recovery,
         faults,
         regression,
+        campaign_sha256=hashlib.sha256(campaign_bytes).hexdigest(),
     )
     print(f"final report: {args.results / 'final-report.md'}")
     return 0

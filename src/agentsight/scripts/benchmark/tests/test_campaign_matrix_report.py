@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import subprocess
 import sys
@@ -14,24 +15,7 @@ from test_campaign_matrix_evidence import complete_formal_evidence
 BENCHMARK = Path(__file__).parents[1]
 
 
-@pytest.mark.parametrize(
-    "qps_shape",
-    [
-        "valid",
-        "missing",
-        "null",
-        "text",
-        "object",
-        "infinite",
-        "fractional",
-        "boolean",
-        "zero",
-        "negative",
-    ],
-)
-def test_matrix_report_cli_preserves_incomplete_evidence(
-    tmp_path: Path, qps_shape: str
-) -> None:
+def _prepare_matrix_report(tmp_path: Path, qps_shape: str) -> Path:
     settings, items, capacities, _, _, regression = complete_formal_evidence(1)
     config = json.loads((BENCHMARK / "campaign/campaign.example.json").read_text())
     for section, values in settings.items():
@@ -86,6 +70,10 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
                     "negative": -100,
                 }[qps_shape]
         path.write_text(json.dumps(run))
+    return config_path
+
+
+def _run_matrix_report(tmp_path: Path, config_path: Path) -> dict:
     result = subprocess.run(
         [
             sys.executable,
@@ -100,7 +88,55 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    final = json.loads((tmp_path / "final-summary.json").read_text())
+    return json.loads((tmp_path / "final-summary.json").read_text())
+
+
+@pytest.mark.parametrize("frozen_window", [2, 5])
+def test_matrix_report_checks_frozen_campaign(
+    tmp_path: Path, frozen_window: int
+) -> None:
+    config_path = _prepare_matrix_report(tmp_path, "valid")
+    config = json.loads(config_path.read_text())
+    config_path.write_text(json.dumps(config, indent=2))
+    config["recovery"]["recovery_window_seconds"] = frozen_window
+    frozen_path = tmp_path / "frozen.json"
+    frozen_path.write_text(json.dumps(config, indent=2))
+    digest = hashlib.sha256(frozen_path.read_bytes()).hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"frozen": {"campaign_sha256": digest}}))
+
+    final = _run_matrix_report(tmp_path, config_path)
+    if frozen_window == 2:
+        assert final["verdict"] == "PASS"
+        assert final["optimization_claim_allowed"] is True
+    else:
+        assert final["verdict"] == "INCONCLUSIVE"
+        assert final["optimization_claim_allowed"] is False
+        issue = "campaign SHA-256 does not match the frozen manifest"
+        assert issue in final["issues"]
+        assert issue in (tmp_path / "final-report.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "qps_shape",
+    [
+        "valid",
+        "missing",
+        "null",
+        "text",
+        "object",
+        "infinite",
+        "fractional",
+        "boolean",
+        "zero",
+        "negative",
+    ],
+)
+def test_matrix_report_cli_preserves_incomplete_evidence(
+    tmp_path: Path, qps_shape: str
+) -> None:
+    config_path = _prepare_matrix_report(tmp_path, qps_shape)
+    final = _run_matrix_report(tmp_path, config_path)
     verdict = "PASS" if qps_shape == "valid" else "INCONCLUSIVE"
     assert final["verdict"] == verdict
     assert f"**总判定：{verdict}**" in (tmp_path / "final-report.md").read_text()
