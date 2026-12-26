@@ -1518,8 +1518,12 @@ def run_check_mode(config_path: str | Path | None = None):
     else:
         try:
             import yaml as _yaml
+            _scripts_dir = str(Path(__file__).resolve().parent)
+            if _scripts_dir not in sys.path:
+                sys.path.insert(0, _scripts_dir)
+            from yaml_safety import UniqueKeyLoader as _UniqueKeyLoader
             with open(cfg_path, encoding="utf-8") as f:
-                loaded_yaml = _yaml.safe_load(f)
+                loaded_yaml = _yaml.load(f, Loader=_UniqueKeyLoader)
             if loaded_yaml is None:
                 data = {}
             elif not isinstance(loaded_yaml, dict):
