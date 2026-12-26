@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -548,8 +549,12 @@ def _is_invalid_ipv4_host(host):
     """Tell whether Node's URL parser would reject a decoded host as a bad IPv4 address.
 
     A host whose last label is a number is always read as IPv4 there. Short,
-    octal and hexadecimal forms such as 127.1 are valid.
+    octal and hexadecimal forms such as 127.1 are valid. Non-ASCII hosts are
+    IDNA-mapped first, as the URL parser does.
     """
+    if not host.isascii():
+        host = unicodedata.normalize("NFKC", host).lower()
+        host = host.replace("\u3002", ".")
     labels = host.lower().split(".")
     if len(labels) > 1 and not labels[-1]:
         labels.pop()

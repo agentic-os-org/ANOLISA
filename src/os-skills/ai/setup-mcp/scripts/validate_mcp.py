@@ -19,6 +19,7 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from urllib.parse import unquote, urlsplit
 
@@ -720,8 +721,9 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     """Tell whether Node's URL parser would reject the host as a bad IPv4 address.
 
     A host whose last label is a number is always read as IPv4 there. Short,
-    octal and hexadecimal forms such as 127.1 are valid. Hosts with runtime
-    variables or non-ASCII characters are left to the runtime.
+    octal and hexadecimal forms such as 127.1 are valid. Non-ASCII hosts are
+    IDNA-mapped first, as the URL parser does; hosts with runtime variables
+    are left to the runtime.
     """
     text = value.strip()
     leading = re.match(_RUNTIME_VARIABLE, text)
@@ -738,7 +740,10 @@ def _has_invalid_ipv4_host(value: str) -> bool:
     # _valid_remote_host has already checked the percent escapes.
     host = unquote(host).lower()
     if not _is_ascii(host):
-        return False
+        # Node's URL parser IDNA-maps the host before IPv4 parsing, so
+        # fullwidth or circled digits can still form an IPv4 address.
+        host = unicodedata.normalize("NFKC", str(host)).lower()
+        host = host.replace("\u3002", ".")
 
     labels = host.split(".")
     if len(labels) > 1 and not labels[-1]:

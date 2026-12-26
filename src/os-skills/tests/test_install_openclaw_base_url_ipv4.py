@@ -39,6 +39,18 @@ INVALID_HOSTS = (
     "localhost.8080",
     "192.168.1.300.",
     "192.168.1.%3300",
+    "１９２.１６８.１.３００",
+    "192.168.1.３００",
+    "１２７.０.０.２５６",
+    "１.２.３.４.５",
+    "０x１００００００００",
+    "𝟏𝟐𝟕.𝟎.𝟎.𝟐𝟓𝟔",
+    "¹²⁷.⁰.⁰.²⁵⁶",
+    "₁₂₇.₀.₀.₂₅₆",
+    "127.0.0.256。",
+    ".１２７.０.０.２５６",
+    "127..０.２５６",
+    "１" * 64,
 )
 VALID_HOSTS = (
     "192.168.1.10",
@@ -58,6 +70,12 @@ VALID_HOSTS = (
     "192.168.1.%31",
     "[::1]",
     "[::ffff:192.168.1.10]",
+    "１９２.１６８.１.１０",
+    "１２７.１",
+    "①②③④",
+    "example。com",
+    "１２７.０.０.１。",
+    "１" * 64 + ".com",
 )
 
 
@@ -106,6 +124,8 @@ class OpenClawBaseUrlIpv4Tests(unittest.TestCase):
                 ("192.168.1.10.8080", False),
                 ("192.168.1.008", False),
                 ("127.1", True),
+                ("１２７.０.０.２５６", False),
+                ("１２７.０.０.１", True),
             ):
                 with self.subTest(provider_api=provider_api, host=host), \
                         tempfile.TemporaryDirectory(prefix="openclaw-url-ipv4-") as td:
