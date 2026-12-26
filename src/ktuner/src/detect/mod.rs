@@ -1848,13 +1848,17 @@ fn read_cmdline_from(path: &str) -> Option<String> {
 }
 
 fn read_processes() -> Result<Vec<ProcessInfo>> {
+    read_processes_matching(|_| true)
+}
+
+fn read_processes_matching(include_pid: impl Fn(&str) -> bool) -> Result<Vec<ProcessInfo>> {
     let mut procs = Vec::new();
     let proc_dir = "/proc";
 
     if let Ok(entries) = fs::read_dir(proc_dir) {
         for entry in entries.filter_map(|e| e.ok()) {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.parse::<u32>().is_ok() {
+            if fname.parse::<u32>().is_ok() && include_pid(&fname) {
                 let comm_path = format!("/proc/{fname}/comm");
                 if let Some(comm) = read_comm_from(&comm_path) {
                     // A metrics exporter shares its target's name prefix
@@ -4836,16 +4840,16 @@ mod tests {
             .to_string();
         assert_eq!(comm, "clickhouse-clie");
         // The process list must decide from the program, not that prefix.
-        let info = gather_system_info().expect("gather system info");
-        let listed_as_clickhouse = info.has_process("clickhouse");
+        // A real server elsewhere on the host must still be detected.
+        let listed = read_processes_matching(|entry| entry == pid).expect("scan client PID");
 
         client.kill().ok();
         client.wait().ok();
         fs::remove_dir_all(&root).ok();
 
         assert!(
-            !listed_as_clickhouse,
-            "a host running only the ClickHouse client must not look like a database host"
+            listed.is_empty(),
+            "the ClickHouse client should be filtered out, got {listed:?}"
         );
     }
 
@@ -4965,8 +4969,7 @@ mod tests {
             .expect("tool comm")
             .trim()
             .to_string();
-        let info = gather_system_info().expect("gather system info");
-        let listed_as_kafka = info.has_process("kafka");
+        let listed = read_processes_matching(|entry| entry == pid).expect("scan script PID");
 
         tool.kill().ok();
         tool.wait().ok();
@@ -4974,8 +4977,8 @@ mod tests {
 
         assert_eq!(comm, "kafka-topics.sh");
         assert!(
-            !listed_as_kafka,
-            "kafka-topics.sh is a client tool, not the broker"
+            listed.is_empty(),
+            "kafka-topics.sh should be filtered out, got {listed:?}"
         );
     }
 
