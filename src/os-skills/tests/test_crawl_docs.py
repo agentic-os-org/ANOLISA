@@ -335,6 +335,43 @@ class CrawlDocsDestinationTests(unittest.TestCase):
         self.assertEqual(cell.get_text(), "Press ` and run ls")
         self.assertEqual(cell.find("code").get_text(), "ls")
 
+    def test_image_description_normalization(self) -> None:
+        crawler = _load_crawl_docs()
+        self.assertEqual(
+            crawler._normalize_image_alt("CLI\r\n  \noptions: <PATH> &copy;"),
+            "CLI options: &lt;PATH&gt; &amp;copy;",
+        )
+        self.assertEqual(crawler._normalize_image_alt("A  B"), "A  B")
+
+    def test_image_only_link_survives_multiline_and_literal_alt(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for raw, expected in (
+            ("cli&#10;&#10;options", "cli options"),
+            ("&lt;PATH&gt; &amp;copy; &amp;#65;", "<PATH> &copy; &#65;"),
+            ("[ID]&#13;&#10;*name* &amp; mode", "[ID] *name* & mode"),
+        ):
+            with self.subTest(raw=raw):
+                html = (
+                    '<div class="markdown-body"><a href="/manual">'
+                    f'<img src="/map.png" alt="{raw}"></a></div>'
+                )
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                body = _simple_soup(MarkdownIt().render(content))
+                link = body.find("a")
+                self.assertIsNotNone(link, content)
+                self.assertEqual(link.get("href"), crawler.BASE_URL + "/manual")
+                image = link.find("img")
+                self.assertIsNotNone(image, content)
+                self.assertEqual(image.get("src"), crawler.BASE_URL + "/map.png")
+                self.assertEqual(image.get("alt"), expected)
+
     def test_inline_image_descriptions_remain_literal(self) -> None:
         crawler = _load_crawl_docs()
         if not hasattr(crawler.markdownify, "MarkdownConverter"):

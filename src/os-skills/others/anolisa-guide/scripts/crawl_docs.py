@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from html import escape as escape_html
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
@@ -450,6 +451,10 @@ def extract_markdown(html, url, final_url=None):
     link_base = _link_base(soup, final_url or BASE_URL + url)
     for element, attribute in (("a", "href"), ("img", "src")):
         for tag in markdown_body.find_all(element):
+            alt = tag.get("alt") if element == "img" else None
+            if isinstance(alt, str):
+                # Normalize before either markdownify conversion path.
+                tag["alt"] = _normalize_image_alt(alt)
             target = tag.get(attribute)
             if not isinstance(target, str):
                 continue
@@ -507,6 +512,14 @@ def extract_markdown(html, url, final_url=None):
         "last_modified": last_mod,
         "content": content,
     }
+
+
+def _normalize_image_alt(text: str) -> str:
+    """Keep a decoded HTML attribute literal inside a Markdown image label."""
+    # Blank lines split the image (and any enclosing link) into paragraphs.
+    # A Markdown renderer would also parse <PATH> and decode &copy; again.
+    single_line = re.sub(r"[\r\n][ \r\n\t]*", " ", text)
+    return escape_html(single_line, quote=False)
 
 
 def _escape_label(text: str) -> str:
