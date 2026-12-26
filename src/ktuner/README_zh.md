@@ -17,8 +17,11 @@ ktuner check --conservative    # 仅高置信度
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
+# 预览改动但不应用（无需 root）
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
+
 # 应用建议（需要 root 权限）
-sudo ktuner tune --dry-run     # 预览，不做实际变更
 sudo ktuner tune               # 全部应用
 sudo ktuner tune --conservative
 sudo ktuner tune --category net --category mem   # 只应用这些分类
@@ -27,7 +30,6 @@ sudo ktuner tune --only vm.swappiness   # 只应用点名的参数
 
 # 修正单个参数（需要 root 权限）
 sudo ktuner fix <param>        # 例如 sudo ktuner fix vm.swappiness
-sudo ktuner fix <param> --dry-run   # 预览单个参数，不做实际变更
 
 # 解释一个或多个参数为何需要修改（一次运行共用一份诊断）
 ktuner why <param> [<param>…]  # 例如 ktuner why net.core.somaxconn vm.swappiness
@@ -611,7 +613,7 @@ THP 参数、但 `systemctl enable ktuner-nonsysctl.service` 未成功，该键�
 - **运行时危险参数**：在运行主机上改动不安全的参数（`vm.nr_hugepages`）在同一写入咽喉点被所有调用方拒绝——tune 不将其纳入计划（在 `would_skip` 中标记 `runtime_dangerous`），fix 拒绝并建议持久化，库导入同样无法实时应用。同一参数的 slash/dot 拼写均会被拦截。
 - **并发操作**：tune、fix、库导入和 rollback 从原值读取、写入、记账到持久化共用一把锁。原值在持锁后读取；无法读取账本时阻止新写入。此保护协调 KTuner 操作，不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：部分失败时保留回滚账本；原始值不会丢失。
-- **无自主 root 执行**：ktuner 检查 `euid == 0`，若非 root 则报错退出。cosh 的 sandbox-guard 加上权限提示确保人类在任何 `sudo ktuner tune` 执行前批准操作。
+- **无自主 root 执行**：应用或回滚变更需要 root。cosh 的 sandbox-guard 加上权限提示确保人类在任何 `sudo ktuner tune` 执行前批准操作。
 
 ## 安装
 
