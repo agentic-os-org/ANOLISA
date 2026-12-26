@@ -754,29 +754,27 @@ fn non_empty_or(value: String, fallback: &str) -> String {
     }
 }
 
-/// Per-skill latest status counts for posture and suggestions.
+/// Per-skill latest status counts and V2 check verdicts for posture and suggestions.
 fn skill_ledger_latest_statuses(events: &[Value]) -> std::collections::BTreeMap<String, u64> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for event in events {
-        if str_of(event, "result") != "succeeded" {
-            continue;
-        }
         if skill_ledger_command(event) != "check" {
             continue;
         }
         let skill_dir = request_str(event, "skill_dir");
-        if skill_dir.is_empty() || !seen.insert(skill_dir) {
+        if skill_dir.is_empty() {
+            let verdict = result_str(event, "verdict");
+            if verdict.is_empty() || verdict == "error" {
+                continue;
+            }
+            *counts.entry(verdict).or_insert(0) += 1;
             continue;
         }
-        let status = {
-            let status = result_str(event, "status");
-            if status.is_empty() {
-                "unknown".to_owned()
-            } else {
-                status
-            }
-        };
+        if str_of(event, "result") != "succeeded" || !seen.insert(skill_dir) {
+            continue;
+        }
+        let status = non_empty_or(result_str(event, "status"), "unknown");
         *counts.entry(status).or_insert(0) += 1;
     }
     counts
@@ -1237,5 +1235,248 @@ mod tests {
         let text = format_summary(&events, "last 24 hours");
         assert!(text.contains("  Finding types: email: 1"), "{text}");
         assert!(!text.contains("bytes_scanned"), "{text}");
+    }
+
+    #[test]
+    fn v2_failed_check_with_deny_or_tampered_verdict_needs_attention() {
+        let denied = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "deny", "verdict": "deny"},
+            }),
+        );
+        let deny_counts = skill_ledger_latest_statuses(std::slice::from_ref(&denied));
+        assert_eq!(deny_counts.get("deny"), Some(&1));
+        let deny_text = format_summary(&[denied], "last 24 hours");
+        assert!(
+            deny_text.contains("System Status: Needs attention \u{26a0}"),
+            "{deny_text}"
+        );
+        assert!(!deny_text.contains("Skills tracked"), "{deny_text}");
+
+        let tampered = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "tampered", "verdict": "tampered"},
+            }),
+        );
+        let tampered_counts = skill_ledger_latest_statuses(std::slice::from_ref(&tampered));
+        assert_eq!(tampered_counts.get("tampered"), Some(&1));
+        let tampered_text = format_summary(&[tampered], "last 24 hours");
+        assert!(
+            tampered_text.contains("System Status: Needs attention \u{26a0}"),
+            "{tampered_text}"
+        );
+        assert!(
+            tampered_text.contains("Investigate tampered skills"),
+            "{tampered_text}"
+        );
+        assert!(!tampered_text.contains("Skills tracked"), "{tampered_text}");
+    }
+
+    #[test]
+    fn v2_drifted_and_none_checks_suggest_rescan_and_combine_with_deny() {
+        let mut drifted = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "drifted", "verdict": "drifted"},
+            }),
+        );
+        drifted["timestamp"] = json!("2026-01-02T01:00:00+00:00");
+        let mut denied = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "deny", "verdict": "deny"},
+            }),
+        );
+        denied["timestamp"] = json!("2026-01-02T02:00:00+00:00");
+
+        let combined = format_summary(&[denied, drifted], "last 24 hours");
+        assert!(
+            combined.contains("System Status: Needs attention \u{26a0}"),
+            "{combined}"
+        );
+        assert!(
+            combined.contains("Checks performed: 2 (succeeded: 1, failed: 1)"),
+            "{combined}"
+        );
+        assert!(combined.contains("Re-scan drifted skills"), "{combined}");
+        assert!(!combined.contains("Skills tracked"), "{combined}");
+
+        let unchecked = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "none", "verdict": "none"},
+            }),
+        );
+        let unchecked_text = format_summary(&[unchecked], "last 24 hours");
+        assert!(
+            unchecked_text.contains("System Status: Good \u{2713}"),
+            "{unchecked_text}"
+        );
+        assert!(
+            unchecked_text.contains("Scan unchecked skills"),
+            "{unchecked_text}"
+        );
+    }
+
+    #[test]
+    fn v2_multi_skill_check_uses_verdict_without_status() {
+        let multi_deny = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 2},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny", "resultCount": 2},
+            }),
+        );
+        assert_eq!(
+            skill_ledger_latest_statuses(std::slice::from_ref(&multi_deny)).get("deny"),
+            Some(&1)
+        );
+        let deny_text = format_summary(&[multi_deny], "last 24 hours");
+        assert!(
+            deny_text.contains("System Status: Needs attention \u{26a0}"),
+            "{deny_text}"
+        );
+
+        let multi_tampered = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 2},
+                "result": {"success": false, "exitCode": 1, "verdict": "tampered", "resultCount": 2},
+            }),
+        );
+        assert_eq!(
+            skill_ledger_latest_statuses(std::slice::from_ref(&multi_tampered)).get("tampered"),
+            Some(&1)
+        );
+        let tampered_text = format_summary(&[multi_tampered], "last 24 hours");
+        assert!(
+            tampered_text.contains("System Status: Needs attention \u{26a0}"),
+            "{tampered_text}"
+        );
+        assert!(
+            tampered_text.contains("Investigate tampered skills"),
+            "{tampered_text}"
+        );
+    }
+
+    #[test]
+    fn v2_failed_check_with_error_or_missing_verdict_is_ignored() {
+        let error_verdict = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "error"},
+            }),
+        );
+        let missing_verdict = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1},
+            }),
+        );
+        let empty_verdict = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": ""},
+            }),
+        );
+        let events = vec![error_verdict, missing_verdict, empty_verdict];
+        assert!(skill_ledger_latest_statuses(&events).is_empty());
+        let text = format_summary(&events, "last 24 hours");
+        assert!(text.contains("System Status: Good \u{2713}"), "{text}");
+    }
+
+    #[test]
+    fn v2_non_check_commands_are_ignored_for_latest_statuses() {
+        let scan = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "scan", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        );
+        let certify = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "certify", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        );
+        let events = vec![scan, certify];
+        assert!(skill_ledger_latest_statuses(&events).is_empty());
+        let text = format_summary(&events, "last 24 hours");
+        assert!(text.contains("System Status: Good \u{2713}"), "{text}");
+    }
+
+    #[test]
+    fn legacy_skill_dir_rules_and_mixed_v2_window_work_together() {
+        let failed_legacy = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"skill_dir": "/opt/skills/broken"},
+                "result": {"command": "check", "status": "tampered", "verdict": "tampered"},
+            }),
+        );
+        assert!(skill_ledger_latest_statuses(&[failed_legacy]).is_empty());
+
+        let mut newer_pass = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"skill_dir": "/opt/skills/demo"},
+                "result": {"command": "check", "status": "pass"},
+            }),
+        );
+        newer_pass["timestamp"] = json!("2026-01-02T03:00:00+00:00");
+        let mut older_tampered = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"skill_dir": "/opt/skills/demo"},
+                "result": {"command": "check", "status": "tampered"},
+            }),
+        );
+        older_tampered["timestamp"] = json!("2026-01-02T01:00:00+00:00");
+        let dedup_counts =
+            skill_ledger_latest_statuses(&[newer_pass.clone(), older_tampered.clone()]);
+        assert_eq!(dedup_counts.get("pass"), Some(&1));
+        assert_eq!(dedup_counts.get("tampered"), None);
+
+        let mut v2_deny = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        );
+        v2_deny["timestamp"] = json!("2026-01-02T02:00:00+00:00");
+
+        let mixed_counts = skill_ledger_latest_statuses(&[newer_pass, v2_deny, older_tampered]);
+        assert_eq!(mixed_counts.get("pass"), Some(&1));
+        assert_eq!(mixed_counts.get("deny"), Some(&1));
+        assert_eq!(mixed_counts.get("tampered"), None);
     }
 }

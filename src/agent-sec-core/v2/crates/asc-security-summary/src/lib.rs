@@ -265,4 +265,95 @@ mod tests {
         assert!(rendered.contains("  Tampered (1):"));
         assert!(rendered.contains("Investigate tampered skills"));
     }
+
+    #[test]
+    fn v2_skill_checks_drive_posture_and_suggestions_without_skills_tracked() {
+        let mut denied = event(
+            "skill_ledger",
+            "2026-01-02T11:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "deny", "verdict": "deny"},
+            }),
+        );
+        denied.result = asc_security_events::EventResult::Failed;
+        let drifted = event(
+            "skill_ledger",
+            "2026-01-02T10:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "drifted", "verdict": "drifted"},
+            }),
+        );
+
+        let rendered = format_summary_at(&[denied, drifted], "last 24 hours", now());
+        assert!(rendered.contains("System Status: Needs attention \u{26a0}"));
+        assert!(rendered.contains("  Checks performed: 2 (succeeded: 1, failed: 1)"));
+        assert!(rendered.contains("Re-scan drifted skills"));
+        assert!(!rendered.contains("Skills tracked"));
+    }
+
+    #[test]
+    fn v2_tampered_and_multi_skill_checks_and_none_verdict_render_expected_posture() {
+        let mut tampered = event(
+            "skill_ledger",
+            "2026-01-02T11:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 2},
+                "result": {"success": false, "exitCode": 1, "verdict": "tampered", "resultCount": 2},
+            }),
+        );
+        tampered.result = asc_security_events::EventResult::Failed;
+        let tampered_rendered = format_summary_at(&[tampered], "last 24 hours", now());
+        assert!(tampered_rendered.contains("System Status: Needs attention \u{26a0}"));
+        assert!(tampered_rendered.contains("Investigate tampered skills"));
+        assert!(!tampered_rendered.contains("Skills tracked"));
+
+        let unchecked = event(
+            "skill_ledger",
+            "2026-01-02T10:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "none", "verdict": "none"},
+            }),
+        );
+        let unchecked_rendered = format_summary_at(&[unchecked], "last 24 hours", now());
+        assert!(unchecked_rendered.contains("System Status: Good \u{2713}"));
+        assert!(unchecked_rendered.contains("Scan unchecked skills"));
+    }
+
+    #[test]
+    fn v2_error_verdict_and_non_check_deny_keep_posture_good() {
+        let mut errored = event(
+            "skill_ledger",
+            "2026-01-02T11:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "error"},
+            }),
+        );
+        errored.result = asc_security_events::EventResult::Failed;
+        let mut missing = event(
+            "skill_ledger",
+            "2026-01-02T10:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1},
+            }),
+        );
+        missing.result = asc_security_events::EventResult::Failed;
+        let mut scan_deny = event(
+            "skill_ledger",
+            "2026-01-02T09:00:00+00:00",
+            json!({
+                "request": {"command": "scan", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "verdict": "deny"},
+            }),
+        );
+        scan_deny.result = asc_security_events::EventResult::Failed;
+
+        let rendered = format_summary_at(&[errored, missing, scan_deny], "last 24 hours", now());
+        assert!(rendered.contains("System Status: Good \u{2713}"));
+        assert!(!rendered.contains("Suggested actions:"));
+    }
 }
