@@ -216,13 +216,26 @@ BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
 fi
+ABS_BUILD_DIR="$BUILD_DIR"
+BUILD_DIR_VALID=1
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     check_fail "Build directory unavailable (running kernel version invalid)"
+elif [[ "$BUILD_DIR" == *$'\n'* ]]; then
+    BUILD_DIR_VALID=0
+    check_fail "Build directory path must not contain newlines"
 elif [ -d "$BUILD_DIR" ]; then
-    REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
+    REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
     if [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
         check_fail "Build directory is not accessible: $REAL_PATH"
     else
+        cd_target="$BUILD_DIR"
+        case "$cd_target" in
+            /*) ;;
+            *) cd_target="./$cd_target" ;;
+        esac
+        if resolved_build_dir=$(CDPATH= cd -- "$cd_target" 2>/dev/null && pwd); then
+            ABS_BUILD_DIR="$resolved_build_dir"
+        fi
         check_pass "Build directory exists: $REAL_PATH"
         
         # Check Makefile
@@ -251,6 +264,12 @@ elif [ -e "$BUILD_DIR" ]; then
     check_fail "Build directory is not a directory: $BUILD_DIR"
 else
     check_fail "Build directory not found: $BUILD_DIR"
+fi
+if [ "$KERNEL_VER_VALID" -eq 1 ] && [ "$BUILD_DIR_VALID" -eq 1 ]; then
+    case "$ABS_BUILD_DIR" in
+        /*) ;;
+        *) ABS_BUILD_DIR="${PWD%/}/$ABS_BUILD_DIR" ;;
+    esac
 fi
 echo ""
 
@@ -383,6 +402,8 @@ echo ""
 echo -e "${BLUE}Step 8: Test Compilation${NC}"
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     check_fail "Skipping test compilation (running kernel version unavailable)"
+elif [ "$BUILD_DIR_VALID" -ne 1 ]; then
+    check_fail "Skipping test compilation (build directory path invalid)"
 elif ! TEST_DIR=$(mktemp -d 2>/dev/null) || [ -z "$TEST_DIR" ] || [ ! -d "$TEST_DIR" ]; then
     TEST_DIR=""
     check_fail "Cannot create temporary compilation directory"
@@ -409,16 +430,17 @@ module_init(test_init);
 module_exit(test_exit);
 EOF
 
-        {
-            printf 'obj-m += test_module.o\n'
-            printf 'KERNEL_DIR := %s\n' "$BUILD_DIR"
-            cat << 'EOF'
+        # Pass build and module paths via environment rather than interpolating
+        # into Makefile syntax; escape '$' in M= so sub-make keeps it literal.
+        export KERNEL_DIR="$ABS_BUILD_DIR"
+        export MODULE_DIR="${PWD//\$/\$\$}"
+        cat > Makefile << 'EOF' || exit 1
+obj-m += test_module.o
 all:
-	$(MAKE) -C "$(KERNEL_DIR)" M="$(CURDIR)" modules 2>&1
+	$(MAKE) -C "$$KERNEL_DIR" M="$$MODULE_DIR" modules 2>&1
 clean:
-	$(MAKE) -C "$(KERNEL_DIR)" M="$(CURDIR)" clean
+	$(MAKE) -C "$$KERNEL_DIR" M="$$MODULE_DIR" clean
 EOF
-        } > Makefile || exit 1
 
         make -s > "build.log" 2>&1 &
         make_pid=$!

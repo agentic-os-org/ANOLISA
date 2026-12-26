@@ -29,6 +29,7 @@ lifecycle: production
 - `setup.sh` / `check-env.sh` / `install-deps.sh` / `verify-env.sh` 共用 `is_alinux_os_release()`（`scripts/packages.sh`），只按精确大写身份字段（`ID`/`ID_LIKE`/`NAME`/`PRETTY_NAME`/`VARIANT`/`VARIANT_ID`/`CPE_NAME`）的最终赋值判断发行版：非身份字段（如 `VERSION`、`HOME_URL`）、小写键或被后续赋值覆盖的旧值不再把非 Alinux 主机误判为 Alinux4
 - `setup.sh` 的 build 目录校验与 `check-env.sh`/`install-deps.sh` 对齐：目录不可搜索（缺 `-r`/`-x`）、Kbuild `Makefile` 不可读或软链断裂时输出明确诊断并以非 0 退出，不再打印 `Setup Complete`；与 `73c0ffaaf`（只修了 check-env.sh）的判定一致。`build-kernel.sh` 复用的内核源缓存同样要求目录可读可搜索、`Makefile` 可读，否则从已缓存 tarball 重新解压
 - 刷新上游内核源码时，脚本先在临时目录解压并检查 `Makefile`，再替换不完整的旧目录。解压失败时旧目录保持原样。如果替换失败且无法自动恢复，请按错误信息给出的路径找回旧目录中的 `.config` 等文件。替换成功后旧目录会被清理，请事先备份本地修改。
+- `verify-env.sh` 在 Step 4 拒绝含换行符的 `KERNEL_BUILD_DIR` 并跳过 Step 8 编译，在切换至临时目录前将相对 `KERNEL_BUILD_DIR` 解析为绝对路径；Step 8 通过环境变量向静态 `Makefile` 传入 `KERNEL_DIR` 与 `M`（并对 `M` 中的 `$` 转义），避免路径中的 Make/Shell 元字符被求值或截断
 - ⚠️ 内核编译会消耗大量系统资源（建议至少 4GB 内存）
 - ⏱️ 编译时间：SRPM 方法 1-3 小时，Upstream 方法 30-60 分钟
 
