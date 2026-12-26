@@ -558,3 +558,49 @@ def test_scan_pii_model_input_source(mode: str, tmp_path: Path) -> None:
     assert data["verdict"] == "deny"
     assert "redacted_text" not in data
     assert secret not in result.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_scan_pii_compound_secret_fields_and_negative_controls(
+    mode: str, tmp_path: Path
+) -> None:
+    positive = _run_cli(
+        mode,
+        "scan-pii",
+        "--text",
+        "db_password=abcdefghijklmnop1234 secret_key=zyxwvutsrqponm9876",
+        "--source",
+        "manual",
+        "--format",
+        "json",
+        "--redact-output",
+        data_dir=tmp_path / mode / "compound-secret-positive",
+    )
+    positive_data = _load_json(positive)
+
+    assert positive_data["verdict"] == "deny"
+    assert positive_data["summary"]["by_type"] == {"generic_secret_field": 2}
+    assert [finding["metadata"]["field"] for finding in positive_data["findings"]] == [
+        "..._password",
+        "secret_key",
+    ]
+    assert "db_password=" in positive_data["redacted_text"]
+    assert "secret_key=" in positive_data["redacted_text"]
+    assert "abcdefghijklmnop1234" not in positive_data["redacted_text"]
+    assert "zyxwvutsrqponm9876" not in positive_data["redacted_text"]
+
+    negative = _run_cli(
+        mode,
+        "scan-pii",
+        "--text",
+        "TOKEN_LIFETIME=abcdefghijklmnop1234 FOREIGN_KEY=customers_order_id",
+        "--source",
+        "manual",
+        "--format",
+        "json",
+        data_dir=tmp_path / mode / "compound-secret-negative",
+    )
+    negative_data = _load_json(negative)
+
+    assert negative_data["verdict"] == "pass"
+    assert negative_data["findings"] == []
