@@ -185,6 +185,10 @@ harbor run \
 状态字段为 `TASK_COMPLETE: 0`、`TASK_COMPLETE: null` 或 `TASK_COMPLETE = no` 时，试验会继续。
 零值后跟英文句号时，试验也会继续，例如 `TASK_COMPLETE: 0. Still testing.`。
 
+外部 Agent 会忽略 HTML 注释中的 `TASK_COMPLETE`。如果只想展示 shell 示例，
+请在整个代码块前后各用一行写上 `<!--` 和 `-->`，示例命令就不会执行。
+写在 shell 代码块内的注释标记会作为命令内容保留，包括 here-document 中的标记。
+
 如果 CLI 正常退出，但标准输出和标准错误都没有返回 JSON 回复，试验会报错并停止。
 触发无输出超时时，只有两个输出流均未收到代理回复才允许重试一次。
 若标准错误流已收到回复后再超时，试验会失败并保留回复供排查。

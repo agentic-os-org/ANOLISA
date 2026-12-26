@@ -163,6 +163,58 @@ def test_task_complete_ignores_nested_tilde_and_unclosed_fences(
     assert runner._has_affirmative_task_complete(text) is expected
 
 
+@pytest.mark.parametrize(
+    "intermediate",
+    [
+        "<!-- TASK_COMPLETE -->\nStill checking.",
+        "Still checking. <!-- TASK_COMPLETE -->",
+        "Checking the next case.\n  <!--\nTASK_COMPLETE\n  -->",
+        "<!-- Example only\n```bash\nprintf example\n```\n-->\nStill checking.",
+        "<!-- Unfinished example\n~~~sh\nprintf example\n~~~\nTASK_COMPLETE",
+    ],
+)
+def test_trial_ignores_examples_inside_comment_blocks(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, intermediate: str
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "4")
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "comment-block"
+    agent._harbor_container_id = "trial"
+    replies = iter(
+        [
+            _reply("```bash\nprintf first\n```"),
+            _reply(intermediate),
+            _reply("```bash\nprintf second\n```"),
+            _reply("TASK_COMPLETE"),
+        ]
+    )
+    agent._sync_run_openclaw = lambda *args, **kwargs: next(replies)
+    agent._env_exec = AsyncMock(
+        return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
+    )
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    assert result["returncode"] == 0
+    assert [e["command"] for e in result["harbor_executions"]] == [
+        "printf first",
+        "printf second",
+    ]
+    assert result["iterations"] == 4
+
+
+def test_comment_examples_do_not_hide_real_commands_or_completion(runner: Any) -> None:
+    command = "cat <<'EOF'\n<!-- TASK_COMPLETE -->\nEOF"
+    text = f"<!-- example -->\n~~~bash\n{command}\n~~~\nTASK_COMPLETE"
+    assert runner.OpenClawExternalAgent._extract_commands_from_text(text) == [command]
+    assert runner._has_affirmative_task_complete(text)
+    assert runner._has_affirmative_task_complete(
+        "The delimiter is `<!--`. TASK_COMPLETE"
+    )
+    assert runner._has_affirmative_task_complete("<!-- ignore --> TASK_COMPLETE")
+    assert not runner._has_affirmative_task_complete(
+        "<!-- note --> <!-- TASK_COMPLETE -->"
+    )
+
+
 def test_agent_loop_executes_four_backtick_heredoc_containing_task_complete(
     runner: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
