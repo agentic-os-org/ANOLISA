@@ -3812,6 +3812,230 @@ function mountAgentHealthSection(sectionName, deferredApiNames) {
   return { calls, driver, intervals, render, peek, unmount };
 }
 
+function mountProcessCards(t) {
+  const ctx = mountAgentHealthSection('AgentStatusSection', [
+    'fetchAgentProcessHealth', 'fetchEnforcementBindings', 'fetchSecurityCases',
+  ]);
+  t.after(ctx.unmount);
+  ctx.render();
+  const { fetchAgentProcessHealth: scans, fetchEnforcementBindings: bindings,
+    fetchSecurityCases: cases } = ctx.calls;
+  const flush = () => new Promise(setImmediate);
+  const scan = async (pid = 42, others = []) => {
+    scans.at(-1).resolve({ agents: [{
+      pid, role: 'gateway', agent_name: 'claude', status: 'healthy', ports: [],
+      last_check_time: scans.length, latency_ms: 5,
+    }, ...others] });
+    await flush();
+  };
+  const card = (name = 'claude') => findElement(ctx.render(),
+    el => el.type?.name === 'AgentCard' && el.props.agent.agent_name === name).props;
+  const binding = id => ({ bindings: [{
+    state: 'enforced', request: { policy_id: 'policy', root_pid: 42, binding_id: id },
+  }] });
+  const openCase = { data: { items: [{ agent_id: 'claude', status: 'open' }] } };
+  return { scan, scans, card, binding, openCase, bindings, cases, flush, poll: ctx.intervals.at(-1) };
+}
+
+test('process cards: unrelated gateway churn does not starve slow badge reads', async (t) => {
+  const h = mountProcessCards(t);
+  const other = { pid: 99, agent_name: 'other', role: 'gateway', status: 'healthy', ports: [] };
+  await h.scan(42, [other]);
+  h.poll();
+  await h.scan();
+  h.poll();
+  await h.scan(42, [other]);
+  const extra = h.binding('gone').bindings[0];
+  extra.request.root_pid = other.pid;
+  h.bindings[0].resolve({ bindings: [...h.binding('steady').bindings, extra] });
+  h.cases[0].resolve({ data: { items: [...h.openCase.data.items, { agent_id: 'other', status: 'open' }] } });
+  await h.flush();
+
+  assert.equal(h.card().bindingId, 'steady');
+  assert.equal(h.card().pendingCaseCount, 1);
+  assert.equal(h.card('other').bindingId, undefined);
+  assert.equal(h.card('other').pendingCaseCount, 0);
+  assert.equal(h.bindings.length, 1);
+  assert.equal(h.cases.length, 1);
+});
+
+test('process cards: a replacement starts without the previous snapshot', async (t) => {
+  const h = mountProcessCards(t);
+  await h.scan();
+  h.bindings[0].resolve(h.binding('old'));
+  h.cases[0].resolve(h.openCase);
+  await h.flush();
+  assert.equal(h.card().pendingCaseCount, 1);
+  h.poll();
+  await h.scan(43);
+  assert.equal(h.card().pendingCaseCount, 0);
+  h.poll();
+  await h.scan();
+  assert.equal(h.card().bindingId, undefined);
+});
+
+test('process cards: slow badge reads finish across scans without holding up the process list', async (t) => {
+  const h = mountProcessCards(t);
+  await h.scan();
+  h.poll();
+  await h.scan();
+  assert.equal(h.card().agent.last_check_time, 2);
+  h.bindings[0].resolve(h.binding('slow'));
+  await h.flush();
+  assert.equal(h.card().bindingId, 'slow');
+  h.poll();
+  await h.scan();
+  assert.equal(h.bindings.length, 2, 'completed feed can poll while cases are pending');
+  h.cases[0].resolve(h.openCase);
+  await h.flush();
+  assert.equal(h.card().pendingCaseCount, 1);
+  assert.equal(h.cases.length, 1, 'do not overlap case requests');
+});
+
+test('process cards: stalled badges expire and cannot replace a successful retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = mountProcessCards(t);
+  await h.scan();
+  t.mock.timers.tick(60_000);
+  await h.flush();
+  h.poll();
+  await h.scan();
+  h.bindings[1].resolve(h.binding('retry'));
+  h.cases[1].resolve(h.openCase);
+  await h.flush();
+  h.bindings[0].resolve(h.binding('expired'));
+  h.cases[0].resolve({ data: { items: [] } });
+  await h.flush();
+  assert.equal(h.card().bindingId, 'retry');
+  assert.equal(h.card().pendingCaseCount, 1);
+  assert.equal(h.bindings[0].args[0].aborted, true);
+  assert.equal(h.cases[0].args[1].aborted, true);
+});
+
+test('process cards: an explicit change retires both older reads immediately', async (t) => {
+  const h = mountProcessCards(t);
+  await h.scan();
+  h.card().onProtected(42, 'new');
+  await h.scan();
+  h.bindings[0].resolve(h.binding('old'));
+  h.cases[0].resolve(h.openCase);
+  await h.flush();
+  assert.equal(h.card().bindingId, 'new');
+  assert.equal(h.card().pendingCaseCount, 0);
+  assert.equal(h.bindings.length, 2);
+  assert.equal(h.cases.length, 2);
+  assert.equal(h.bindings[0].args[0].aborted, true);
+  assert.equal(h.cases[0].args[1].aborted, true);
+});
+
+test('process cards: a replacement gateway does not inherit a late badge response', async (t) => {
+  const h = mountProcessCards(t);
+  await h.scan();
+  h.poll();
+  await h.scan(43);
+  h.cases[0].resolve(h.openCase);
+  await h.flush();
+  assert.equal(h.card().agent.pid, 43);
+  assert.equal(h.card().pendingCaseCount, 0);
+  assert.equal(h.cases.length, 2);
+  assert.equal(h.cases[0].args[1].aborted, true);
+  h.cases[1].resolve(h.openCase);
+  await h.flush();
+  assert.equal(h.card().pendingCaseCount, 1);
+});
+
+for (const [section, api] of [
+  ['AgentStatusSection', 'fetchAgentProcessHealth'],
+  ['AgentActivitySection', 'fetchAgentHealth'],
+]) {
+  test(`${section}: slow health reads survive polling ticks`, async (t) => {
+    const ctx = mountAgentHealthSection(section, [api]);
+    t.after(ctx.unmount);
+    ctx.render();
+    const reads = ctx.calls[api];
+    const poll = ctx.intervals.at(-1);
+    poll();
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0].args[0].signal.aborted, false);
+    reads[0].resolve({ agents: [] });
+    await settle();
+    assert.ok(elementText(ctx.render()).includes('ah.noAgents'));
+
+    poll();
+    assert.equal(reads.length, 2, 'polling resumes after a slow response');
+    reads[1].reject(new Error('temporary failure'));
+    await settle();
+    assert.ok(elementText(ctx.render()).includes('ah.noAgents'), 'keep the last snapshot');
+  });
+
+  test(`${section}: stalled health reads expire and late results cannot replace a retry`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const ctx = mountAgentHealthSection(section, [api]);
+    t.after(ctx.unmount);
+    ctx.render();
+    const reads = ctx.calls[api];
+    // Deliberately ignore the abort signal in the transport.
+    t.mock.timers.tick(60_000);
+    await new Promise(setImmediate);
+    assert.equal(reads[0].args[0].signal.aborted, true);
+    assert.ok(elementText(ctx.render()).includes('ah.requestFailed'));
+
+    ctx.intervals.at(-1)();
+    assert.equal(reads.length, 2);
+    reads[1].resolve({ agents: [] });
+    await new Promise(setImmediate);
+    assert.ok(elementText(ctx.render()).includes('ah.noAgents'));
+    reads[0].resolve({
+      agents: [{ agent_name: 'stale', role: 'gateway', status: 'healthy', pid: 1, source: 'genai_events' }],
+    });
+    await new Promise(setImmediate);
+    assert.ok(elementText(ctx.peek()).includes('ah.noAgents'));
+  });
+}
+
+test('health interruptions: slow initial and background reads survive polling ticks', async (t) => {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  ctx.render();
+  const reads = ctx.calls.fetchInterruptions;
+  const poll = ctx.intervals.at(-1);
+  poll();
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].args[0].signal.aborted, false);
+  reads[0].resolve([]);
+  await settle();
+  assert.ok(elementText(ctx.render()).includes('ah.noInterruptionEvents'));
+
+  poll();
+  poll();
+  assert.equal(reads.length, 2);
+  assert.equal(reads[1].args[0].signal.aborted, false);
+  reads[1].resolve([{ interruption_id: 'new', resolved: false }]);
+  await settle();
+  assert.ok(elementText(ctx.render()).includes('ah.unresolvedCount:{"n":1}'));
+});
+
+test('health interruptions: a stalled read expires and cannot overwrite the retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  ctx.render();
+  const reads = ctx.calls.fetchInterruptions;
+  t.mock.timers.tick(60_000);
+  await new Promise(setImmediate);
+  assert.equal(reads[0].args[0].signal.aborted, true);
+  assert.ok(elementText(ctx.render()).includes('ah.failedToLoad'));
+
+  ctx.intervals.at(-1)();
+  assert.equal(reads.length, 2);
+  reads[1].resolve([]);
+  await new Promise(setImmediate);
+  assert.ok(elementText(ctx.render()).includes('ah.noInterruptionEvents'));
+  reads[0].resolve([{ interruption_id: 'stale', resolved: false }]);
+  await new Promise(setImmediate);
+  assert.ok(elementText(ctx.peek()).includes('ah.noInterruptionEvents'));
+});
+
 test('health interruptions: filter-change error clears stale rows while background poll error preserves them', async () => {
   const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
   const event = (id) => ({
