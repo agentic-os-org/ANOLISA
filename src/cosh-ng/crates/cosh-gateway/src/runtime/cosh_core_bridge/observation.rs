@@ -33,8 +33,13 @@ impl CoshCoreBridge {
                         .ok_or(AgentRuntimePortError::Terminal)
                         .and_then(|event| self.deliver(event));
                 }
-                Err(_) => {
-                    self.fail_transport("core_transport_failed");
+                Err(error) => {
+                    // A decode failure is a protocol defect of the peer, not a
+                    // broken pipe, so it must not be reported as a transport loss.
+                    self.fail_transport(match error {
+                        AgentRuntimePortError::Protocol => "core_protocol_failed",
+                        _ => "core_transport_failed",
+                    });
                     return self
                         .pending_events
                         .pop_front()
