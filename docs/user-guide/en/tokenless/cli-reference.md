@@ -606,7 +606,7 @@ Dual-run comparison:
 tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
-A missing session ID fails with a non-zero exit instead of a 0% comparison, matching `stats diff --session`. `stats summary --limit` must be a positive integer; `--limit 0` is rejected at parse time, matching `stats diff --limit`.
+A missing session ID fails with a non-zero exit instead of a 0% comparison, matching `stats diff --session`. `stats summary --limit`, `stats list --limit` and `stats diff --limit` must be positive integers; `--limit 0` is rejected at parse time.
 
 If either session contains an unreadable record within the selected window, the command exits with a query error and prints no comparison. `--limit` selects the newest records in each session before decoding. Older records outside that window do not affect the comparison.
 
