@@ -417,6 +417,7 @@ pub fn local_trajectory_scan_dirs() -> Option<Vec<std::path::PathBuf>> {
         home.join(".codex/sessions"),
         home.join(".codex/archived_sessions"),
         home.join(".cursor/projects"),
+        agentsight_trajectory_collector::discovery::local_qwen_projects(&home),
     ];
     dirs.extend(
         agentsight_trajectory_collector::cline::TASKS_ROOTS
@@ -745,11 +746,12 @@ mod tests {
     }
 
     #[test]
-    fn test_local_trajectory_scan_dirs_returns_some() {
-        let dirs = local_trajectory_scan_dirs();
-        assert!(dirs.is_some());
-        let dirs = dirs.unwrap();
-        assert_eq!(dirs.len(), 8);
+    fn test_local_trajectory_scan_dirs_include_the_viewers_qwen_root() {
+        let home = dirs::home_dir().unwrap();
+        let dirs = local_trajectory_scan_dirs().unwrap();
+        let qwen = agentsight_trajectory_collector::discovery::local_qwen_projects(&home);
+        assert!(dirs.contains(&qwen));
+        assert_eq!(dirs.len(), 9);
     }
 
     #[test]
