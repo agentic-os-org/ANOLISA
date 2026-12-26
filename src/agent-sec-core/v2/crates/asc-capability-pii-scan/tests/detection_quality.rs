@@ -679,6 +679,85 @@ fn token_prefixes_respect_word_boundaries_and_minima() {
 }
 
 #[test]
+fn quoted_secret_fields_keep_keys_and_redact_only_values() {
+    let scanner = PiiScanner::new().unwrap();
+    let options = PiiScanOptions {
+        redact_output: true,
+        ..Default::default()
+    };
+    let value = "syntheticValue42";
+    for (prefix, suffix, label, kind) in [
+        (
+            r#"{"password": ""#,
+            r#""}"#,
+            "password",
+            "generic_secret_field",
+        ),
+        (
+            "'SESSION_TOKEN': '",
+            "'",
+            "..._TOKEN",
+            "generic_secret_field",
+        ),
+        ("字段 \"密码\"：", "", "密码", "generic_secret_field"),
+        (r#""api_key" = ""#, "\"", "api_key", "api_key"),
+        (
+            r#"{"Set-Cookie": ""#,
+            r#""}"#,
+            "Set-Cookie",
+            "generic_secret_field",
+        ),
+    ] {
+        let input = format!("{prefix}{value}{suffix}");
+        let report = scanner.scan(&input, &options).unwrap();
+        assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+        assert_eq!(report.verdict, Verdict::Deny, "{prefix}");
+        assert_eq!(report.findings.len(), 1);
+        let finding = &report.findings[0];
+        assert_eq!(finding.pii_type, kind);
+        assert_eq!(finding.metadata["field"], label);
+        assert_eq!(finding.span.start, prefix.chars().count());
+        assert_eq!(finding.span.end, prefix.chars().count() + value.len());
+        assert_eq!(
+            report.redacted_text.as_ref().unwrap(),
+            &format!("{prefix}{}{suffix}", finding.evidence_redacted)
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains(value));
+    }
+}
+
+#[test]
+fn quoted_secret_fields_require_matching_quotes_and_eligible_values() {
+    let scanner = PiiScanner::new().unwrap();
+    for input in [
+        r#"{"title":"syntheticValue42"}"#,
+        r#"{"password":"short"}"#,
+        r#"{"password":""}"#,
+        r#""password': 'syntheticValue42'"#,
+        r#""not a password": "syntheticValue42""#,
+        r#"{"feature-cookie":"syntheticValue42"}"#,
+        r#"{"SESSION_COOKIE":"syntheticValue42"}"#,
+    ] {
+        let report = scanner.scan(input, &PiiScanOptions::default()).unwrap();
+        assert_eq!(report.verdict, Verdict::Pass, "{input}");
+    }
+}
+
+#[test]
+fn rejected_quoted_key_does_not_hide_an_assignment_in_its_value() {
+    let scanner = PiiScanner::new().unwrap();
+    let report = scanner
+        .scan(
+            r#"{"not a password": "token=syntheticValue42"}"#,
+            &PiiScanOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.verdict, Verdict::Deny);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].metadata["field"], "token");
+}
+
+#[test]
 fn compound_secret_field_names_are_detected() {
     let scanner = PiiScanner::new().unwrap();
     // Qualified names carrying the same secret semantics as the bare names:

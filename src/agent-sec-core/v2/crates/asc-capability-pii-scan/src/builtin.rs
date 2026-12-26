@@ -422,6 +422,13 @@ impl<'a> Cursor<'a> {
                     self.position = whole.start() + first.len_utf8();
                     continue;
                 }
+                if let Some(quote) = captures.name("key_quote")
+                    && !text.input[..whole.start()].ends_with(quote.as_str())
+                {
+                    // A rejected key can still have a value containing an assignment.
+                    self.position = quote.end();
+                    continue;
+                }
                 self.position = whole.end();
                 let found = if id == "_SECRET_FIELD_RE" {
                     secret(text, &captures, deadline)?
@@ -825,7 +832,12 @@ fn secret<'a>(
     if value.as_str().chars().count() < 12 && !name.to_lowercase().starts_with("accesskey") {
         return Ok(None);
     }
-    let matched = captures.name("quoted_value").ok_or(ScanError::Matching)?;
+    // Preserve string delimiters for quoted keys and legacy spans for bare keys.
+    let matched = if captures.name("key_quote").is_some() {
+        value
+    } else {
+        captures.name("quoted_value").ok_or(ScanError::Matching)?
+    };
     // The dedicated cursor owns this assignment, including filtered values.
     // Use the actual key and content span; the legacy capture can include quotes.
     if aliyun::role(name).is_some()
