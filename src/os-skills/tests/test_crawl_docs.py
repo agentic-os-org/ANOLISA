@@ -335,6 +335,32 @@ class CrawlDocsDestinationTests(unittest.TestCase):
         self.assertEqual(cell.get_text(), "Press ` and run ls")
         self.assertEqual(cell.find("code").get_text(), "ls")
 
+    def test_prose_and_link_labels_keep_literal_character_references(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        for extra in ("", "<code>&amp;copy;</code><pre>&amp;#65;</pre>"):
+            with self.subTest(extra=extra):
+                html = (
+                    '<div class="markdown-body">'
+                    '<p>Enter &amp;#x2F; &amp;lt;file&amp;gt; &amp;#65; and A &amp; B.</p>'
+                    f'<a href="/overview">&amp;copy;</a>{extra}</div>'
+                )
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                body = _simple_soup(MarkdownIt().render(content))
+                self.assertEqual(body.find("p").get_text(), "Enter &#x2F; &lt;file&gt; &#65; and A & B.")
+                link = body.find("a")
+                self.assertEqual(link.get_text(), "&copy;")
+                self.assertEqual(link.get("href"), crawler.BASE_URL + "/overview")
+                if extra:
+                    self.assertEqual(body.find("code").get_text(), "&copy;")
+                    self.assertEqual(body.find("pre").get_text().strip(), "&#65;")
+
     def test_image_description_normalization(self) -> None:
         crawler = _load_crawl_docs()
         self.assertEqual(
