@@ -696,9 +696,11 @@ impl DaemonState {
             );
         }
 
-        crate::lineage::reconcile(&state).await?;
+        let (restored_forks, unresolved_forks) =
+            crate::fork_recovery::restore_pending(&state).await?;
+        crate::lineage::reconcile_with_unresolved(&state, &unresolved_forks).await?;
         crate::workspace_actions::resume(&state).await?;
-        crate::fork_recovery::reconcile(&state).await?;
+        crate::fork_recovery::commit_restored(&state, restored_forks).await;
 
         // Reconcile both sides of a crash between backend mutation and index save.
         for ws_id in state.workspace_ids() {
@@ -827,6 +829,7 @@ impl DaemonState {
     pub(crate) async fn persist_unregister_workspace(&self, ws_id: &str) -> anyhow::Result<()> {
         let _save_guard = self.manifest_save_lock.lock().await;
         self.write_manifest(Some(ws_id)).await?;
+        crate::fork_recovery::complete(&self.index_dir(ws_id)).await;
         self.unregister_workspace(ws_id).await;
         Ok(())
     }
@@ -1152,7 +1155,7 @@ impl DaemonState {
         self.register_workspace_with_policy(ws_id, path, index, WorkspacePolicy::default(), false)
     }
 
-    fn start_watcher_if_unredirected(&self, ws_id: &str, workspace_path: &Path) -> bool {
+    pub(crate) fn start_watcher_if_unredirected(&self, ws_id: &str, workspace_path: &Path) -> bool {
         if !anchor_parent_is_nofollow_dir(workspace_path) {
             warn!(
                 "Skipping file watcher for workspace {}: saved parent of {:?} is missing or redirected through a symlink",
@@ -1863,17 +1866,24 @@ impl DaemonState {
         .await?;
         collect_workspace_dir_ids(&snapshots_dir, "snapshots", None, &mut ws_ids).await?;
 
+        let journaled = crate::workspace_actions::journaled_reserved_paths(&state).await?;
         for ws_id in ws_ids {
-            Self::rebuild_single_workspace(&state, &ws_id).await?;
+            Self::rebuild_single_workspace(&state, &ws_id, &journaled).await?;
         }
 
-        crate::lineage::reconcile(&state).await?;
+        let (restored_forks, unresolved_forks) =
+            crate::fork_recovery::restore_pending(&state).await?;
+        crate::lineage::reconcile_with_unresolved(&state, &unresolved_forks).await?;
         crate::workspace_actions::resume(&state).await?;
-        crate::fork_recovery::reconcile(&state).await?;
+        crate::fork_recovery::commit_restored(&state, restored_forks).await;
         Ok(state)
     }
 
-    async fn rebuild_single_workspace(state: &Self, ws_id: &str) -> anyhow::Result<()> {
+    async fn rebuild_single_workspace(
+        state: &Self,
+        ws_id: &str,
+        journaled: &[(String, PathBuf)],
+    ) -> anyhow::Result<()> {
         let index_dir = state.index_dir(ws_id);
         let snap_dir = state.backend.snapshots_root().join(ws_id);
 
@@ -1920,6 +1930,24 @@ impl DaemonState {
                 return Ok(());
             }
         };
+
+        if crate::fork_recovery::has_pending_marker(&index_dir).with_context(|| {
+            format!("Failed to inspect pending fork marker in {index_dir:?} for workspace {ws_id}")
+        })? {
+            if let Err(error) = crate::fork_recovery::verify_pending_for_rebuild(
+                state,
+                ws_id,
+                &index.workspace_path,
+                journaled,
+            )
+            .await
+            {
+                warn!(
+                    "Pending fork {ws_id} left untouched, inspect {index_dir:?} before restarting: {error:#}"
+                );
+                return Ok(());
+            }
+        }
 
         let workspace_path = match state.resolve_persisted_registration_path(
             ws_id,
@@ -2484,7 +2512,7 @@ mod tests {
         std::fs::create_dir_all(snap_dir.join("orphan-snapshot")).unwrap();
 
         let state = DaemonState::new(test_config(), backend, state_dir);
-        DaemonState::rebuild_single_workspace(&state, "ws-abcdef")
+        DaemonState::rebuild_single_workspace(&state, "ws-abcdef", &[])
             .await
             .unwrap();
 
