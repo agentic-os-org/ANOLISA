@@ -85,5 +85,11 @@ pid_t fork(void) {
         errno = EAGAIN;
         return -1;
     }
+#ifdef SYS_fork
     return (pid_t)syscall(SYS_fork);
+#else
+    /* AArch64 has no fork syscall. SIGCHLD alone gives fork semantics
+       with a private copy of the calling thread's stack. */
+    return (pid_t)syscall(SYS_clone, SIGCHLD, NULL, NULL, NULL, 0UL);
+#endif
 }
