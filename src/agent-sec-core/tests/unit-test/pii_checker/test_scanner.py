@@ -690,3 +690,108 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+@pytest.mark.parametrize(
+    "token",
+    (
+        "glpat-AbCdEfGhIjKlMnOpQrSt",
+        "glpat_A1b2C3d4E5f6G7h8I9j0K1l2",
+        "npm_A1b2C3d4E5f6G7h8I9j0K1l2",
+        "npm-A1b2C3d4E5f6G7h8I9j0K1l2",
+        "pypi-AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU",
+        "pypi_A1b2C3d4E5f6G7h8I9j0K1l2",
+        "glpat-1234567890123456",
+        "npm_1234567890123456",
+        "pypi-1234567890123456",
+        "pypi-AgEIcHlwcm90ZWN0aW9u_1234-5678=9a",
+    ),
+)
+def test_gitlab_npm_pypi_tokens_are_detected_and_redacted(token: str) -> None:
+    result = _scan(token, raw_evidence=True, redact_output=True)
+
+    assert result["verdict"] == "deny"
+    assert result["summary"]["by_type"] == {"api_key": 1}
+    assert len(result["findings"]) == 1
+    finding = result["findings"][0]
+    assert finding["type"] == "api_key"
+    assert finding["category"] == "credential"
+    assert finding["severity"] == "deny"
+    assert finding["confidence"] == 0.86
+    assert finding["span"] == {"start": 0, "end": len(token)}
+    assert finding["raw_evidence"] == token
+    assert finding["metadata"]["pattern"] == "token_prefix"
+    expected_mask = f"{token[:4]}...[REDACTED]...{token[-4:]}"
+    assert finding["evidence_redacted"] == expected_mask
+    assert result["redacted_text"] == expected_mask
+
+
+@pytest.mark.parametrize(
+    "token",
+    (
+        "glpat-AbCdEfGhIjKlMnOpQrSt",
+        "npm_A1b2C3d4E5f6G7h8I9j0K1l2",
+        "pypi-AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU",
+    ),
+)
+def test_gitlab_npm_pypi_tokens_keep_exact_span_in_prose(token: str) -> None:
+    prefix = "Upload failed for credential "
+    suffix = " (check rotation)."
+    text = prefix + token + suffix
+    result = _scan(text, raw_evidence=True, redact_output=True)
+
+    assert result["verdict"] == "deny"
+    assert [f["type"] for f in result["findings"]] == ["api_key"]
+    finding = result["findings"][0]
+    assert finding["raw_evidence"] == token
+    assert finding["span"] == {"start": len(prefix), "end": len(prefix + token)}
+    assert token not in result["redacted_text"]
+    assert result["redacted_text"].startswith(prefix)
+    assert result["redacted_text"].endswith(suffix)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "glpat-short",
+        "glpat-abc",
+        "glpat-123456789012345",
+        "npm_short",
+        "npm_123456789012345",
+        "pypi-index",
+        "pypi-simple",
+        "pypi-123456789012345",
+        "wordglpat-AbCdEfGhIjKlMnOpQrSt",
+        "prefix_glpat-AbCdEfGhIjKlMnOpQrSt",
+        "xnpm_A1b2C3d4E5f6G7h8I9j0K1l2",
+        "mypypi-AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU",
+        "glpatAbCdEfGhIjKlMnOpQrSt",
+        "npm.A1b2C3d4E5f6G7h8I9j0K1l2",
+        "pypi/AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU",
+        "https://pypi.org/simple/some-very-long-package-name/",
+        "GLPAT-AbCdEfGhIjKlMnOpQrSt",
+        "NPM_A1b2C3d4E5f6G7h8I9j0K1l2",
+        "PYPI-AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU",
+        "glpat-short123.restoftoken1234567",
+    ),
+)
+def test_gitlab_npm_pypi_prefix_negative_controls_pass(text: str) -> None:
+    result = _scan(text)
+
+    assert result["verdict"] == "pass"
+    assert "api_key" not in _types(result)
+
+
+def test_repeated_embedded_gitlab_prefixes_reach_trailing_token() -> None:
+    token = "glpat-AbCdEfGhIjKlMnOpQrSt"
+    text = "x" + ("glpat_" * 32_000) + f" {token}"
+    result = _scan(text, raw_evidence=True)
+
+    assert result["verdict"] == "deny"
+    api_keys = [f for f in result["findings"] if f["type"] == "api_key"]
+    assert len(api_keys) == 1
+    assert api_keys[0]["raw_evidence"] == token
+    assert api_keys[0]["span"] == {
+        "start": text.index(token),
+        "end": text.index(token) + len(token),
+    }
