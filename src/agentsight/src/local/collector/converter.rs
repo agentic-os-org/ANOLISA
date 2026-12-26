@@ -15,6 +15,7 @@ use agentsight_atif::{
     ATIF_SCHEMA_VERSION, Agent, AtifTrajectory, FinalMetrics, Metrics, Observation,
     ObservationResult, Step, StepSource, ToolCall, declared_tool_failure, is_error_extra,
 };
+use agentsight_trajectory_collector::atif::superseded_claude_usage;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -122,7 +123,7 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
         .and_then(|event| event.get("entrypoint").and_then(Value::as_str))
         .map(|entrypoint| entrypoint == "claude-code")
         .unwrap_or(claude_path);
-    let mut usage_owners: HashMap<String, usize> = HashMap::new();
+    let mut usage_owners: HashMap<(String, Option<String>), usize> = HashMap::new();
 
     for event in first_event.into_iter().chain(events) {
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -343,15 +344,9 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
                     prompt_token_ids: None,
                     extra: None,
                 });
-                // Split assistant blocks repeat cumulative usage for one API
-                // message. Only a valid later snapshot supersedes its owner.
                 if claude_snapshots
-                    && metrics.is_some()
-                    && let Some(id) = event
-                        .pointer("/message/id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty())
-                    && let Some(previous) = usage_owners.insert(id.to_string(), steps.len())
+                    && let Some(previous) =
+                        superseded_claude_usage(&mut usage_owners, &event, steps.len())
                 {
                     steps[previous].metrics = None;
                 }
