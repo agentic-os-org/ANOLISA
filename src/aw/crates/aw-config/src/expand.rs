@@ -34,6 +34,20 @@ pub struct AdapterPolicy {
     pub allow_target_tools: bool,
 }
 
+/// Parse a standalone JSON manifest with the same schema used by [`Deployment`].
+///
+/// The returned document includes private configuration. Callers must select
+/// the public fields before displaying it.
+///
+/// # Errors
+/// Rejects invalid JSON, duplicate or merge keys, unsupported numbers, documents
+/// over the size or depth limits and declarations that violate the schema.
+pub fn parse_capability_manifest(bytes: &[u8]) -> Result<Value, Error> {
+    let manifest = crate::parsing::checked_json(bytes)?;
+    composition::validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
 /// A validated deployment binding for short-policy expansion.
 pub struct Deployment {
     document: Value,

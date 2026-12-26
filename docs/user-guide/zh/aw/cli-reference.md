@@ -48,7 +48,7 @@ aw config init --help
 | `aw inspect` | 查询服务状态与可选 Provider 摘要 |
 | `aw install` | 安装本地 Provider 扩展 |
 | `aw uninstall` | 卸载本地管理的 Provider 扩展 |
-| `aw list` | 列出已登记的本地 Provider 扩展 |
+| `aw list` | 列出已登记的 Provider 扩展或其声明的能力 |
 | `aw doctor` | 校验已安装本地 Provider 文件完整性 |
 | `aw recover` | 恢复中断的本地包事务 |
 | `aw commands` | 枚举公开命令及可选机器可读元数据 |
@@ -344,6 +344,30 @@ AW 会在创建 socket 前检查 `--state-dir` 下的[保留路径](#aw-run)。�
 | `aw recover` | 可选 `--scope user\|system`、共用输出选项 | 恢复中断的包事务（`system` 需 root） |
 
 root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Provider bundle](../../../developer-guide/zh/aw/reference/packages.md)。
+
+### `aw list --installed --capabilities`
+
+编写 `aw/v1alpha2` 策略时，用已安装清单中的声明选择 Provider 能力。
+命令默认读取用户数据库。使用 `--scope system` 查询系统记录，或用
+`--prefix ABS_DIR` 选择一个已登记的安装目录。加上 `--provider NAME`
+可精确匹配短策略中的 Provider 名。命令支持[共用输出选项](#输出选项)。
+
+```bash
+aw list --installed --capabilities
+aw list --installed --capabilities --provider tokenless --json
+```
+
+`result.providers` 的每项列出 Provider 名、清单版本、能力名、模式、工具类别
+及 Hook 绑定（ID、事件、操作和效果）。查询只读取 `aw install` 登记的清单。
+空数组表示没有匹配的声明。选中的清单缺失、内容改变或校验失败时，查询失败。
+运行 `aw doctor` 检查已安装文件。单份清单上限为 4 MiB。若选中的清单总大小
+超过 16 MiB，请用 `--prefix` 或 `--provider` 缩小查询范围。
+查询返回 `needs_recovery` 时会省略恢复路径。请暂停包写入操作，
+在相同的作用域运行 `aw recover`。
+
+查询省略私有模板，不启动 Provider，也不连接服务。
+使用 `aw config show --config ABS_FILE --binding FILE` 查看私有部署配置，
+使用 `aw plan` 检查目标的静态覆盖范围，使用 `aw service status` 查看服务运行状态。
 
 ## 发现、补全与集成
 

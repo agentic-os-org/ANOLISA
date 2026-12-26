@@ -156,6 +156,30 @@ aw run --config /absolute/path/to/aw.yaml --agent qoder
 
 Distribute your executable through your own release channel and reference its absolute path in `transport.argv` (no AW package record required), or optionally package a local `aw install --bundle` archive ([Packages](../reference/packages.md)). Document backend credentials, sockets, and data directories with your Provider.
 
+### Check a standalone Provider with one short policy
+
+Use the [stdio conformance fixture](../../../../../src/aw/crates/aw-cli/tests/short_policy/provider_conformance.rs)
+as a working example. It uses the Python SDK, the AW Pi Adapter with a simulated
+Pi host, and a local tool. It needs no model or first-party Provider backend.
+On Linux, install Rust, Python 3.11+ and Node.js 22+. From the repository root, run the fixture.
+
+```bash
+cargo test --manifest-path src/aw/Cargo.toml -p aw-cli --locked --test short_policy provider_conformance::
+```
+
+1. Include `share/aw/providers/NAME/capabilities.json` in the local bundle.
+   Use the [manifest schema](../../../../../src/aw/crates/aw-config/schemas/provider-capabilities-v1alpha1.schema.json).
+   After installation, run `aw list --installed --capabilities --provider NAME --json`.
+   Check the public bindings and verify that `config` and `mode_config` are absent.
+2. Bind the installed Provider and its manifest to both targets. Select a
+   `tool.before` guard and a `tool.after` result replacement with `enforce`
+   in one `aw/v1alpha2` policy. Keep the policy and Provider unchanged.
+3. Count calls inside the tool for each target. Verify one execution and the
+   transformed result on allow. Verify zero executions on denial.
+4. Check the same policy with `aw config descriptor` on an entrypoint that
+   lacks `withhold_result`. Verify that admission rejects the failure action
+   before any tool runs.
+
 ### Common Provider patterns
 
 | Pattern | Events & effects | Reference |

@@ -48,7 +48,7 @@ aw config init --help
 | `aw inspect` | Query service status and optional Provider summaries |
 | `aw install` | Install local Provider extensions |
 | `aw uninstall` | Remove locally managed Provider extensions |
-| `aw list` | List recorded local Provider installations |
+| `aw list` | List registered Provider extensions or their declared capabilities |
 | `aw doctor` | Verify installed local Provider files |
 | `aw recover` | Recover interrupted local package operations |
 | `aw commands` | Enumerate public commands and optional machine-readable metadata |
@@ -344,6 +344,34 @@ External configuration and state remain intact. Blocked human plans print proble
 | `aw recover` | Optional `--scope user\|system`, shared output options | Recover interrupted package transactions (`system` requires root) |
 
 Being root never switches `--scope` automatically. See [Provider bundles](../../../developer-guide/en/aw/reference/packages.md) for database locations and recovery.
+
+### `aw list --installed --capabilities`
+
+Use the installed manifest declarations to select Provider capabilities for an
+`aw/v1alpha2` policy. The command reads the user database by default. Use
+`--scope system` for system records or `--prefix ABS_DIR` for one registered
+installation. Add `--provider NAME` to match the exact short-policy Provider name.
+The [shared output options](#output-options) apply.
+
+```bash
+aw list --installed --capabilities
+aw list --installed --capabilities --provider tokenless --json
+```
+
+Each entry in `result.providers` gives the Provider name, manifest version,
+capability names, modes, tool classes and Hook bindings (ID, event, operation
+and effects). Only manifests recorded by `aw install` are eligible. An empty
+array means no declarations matched. A missing, changed or invalid selected
+manifest fails the query. Run `aw doctor` to check the installed files.
+Each manifest can be up to 4 MiB. If the selected manifests exceed 16 MiB
+in total, narrow the query with `--prefix` or `--provider`.
+For `needs_recovery`, pause package writes and run `aw recover` with the same
+scope. This query omits the recovery path.
+
+Discovery omits private templates, starts no Provider and makes no service
+connection. Use `aw config show --config ABS_FILE --binding FILE` to inspect
+the private deployment, `aw plan` for static target coverage and
+`aw service status` for live status.
 
 ## Discovery, completion, and integration
 

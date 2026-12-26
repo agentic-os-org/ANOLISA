@@ -12,6 +12,9 @@ mod common;
 #[path = "short_policy/config_init_state_reserved.rs"]
 mod config_init_state_reserved;
 #[cfg(target_os = "linux")]
+#[path = "short_policy/provider_conformance.rs"]
+mod provider_conformance;
+#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;

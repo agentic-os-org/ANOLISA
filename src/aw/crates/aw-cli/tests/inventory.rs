@@ -287,6 +287,19 @@ fn unfinished_transactions_explain_the_recovery_location_without_repairing_it() 
             database.join("transactions").to_str().unwrap()
         );
     }
+    let output = fixture.run(&["list", "--installed", "--capabilities", "--json"], false);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "needs_recovery");
+    assert!(value["error"].get("recovery_path").is_none());
+    assert!(!value.to_string().contains(fixture.root.to_str().unwrap()));
+    let output = fixture.run(&["list", "--installed", "--capabilities"], false);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("aw recover"));
+    assert!(!message.contains(fixture.root.to_str().unwrap()));
     assert_eq!(snapshot(&fixture.root), before);
 }
 
