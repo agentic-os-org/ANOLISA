@@ -1,0 +1,132 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 1.06kB 0.1s done
+#1 DONE 0.2s
+
+#2 [internal] load .dockerignore
+#2 transferring context:
+#2 transferring context: 2B 0.0s done
+#2 DONE 0.1s
+
+#3 [internal] load build context
+#3 transferring context: 1.25kB 0.1s done
+#3 DONE 0.2s
+
+#4 [docs  1/12] COPY chunk-13.txt /logs/chunk-13.txt
+#4 DONE 0.1s
+
+#5 [compile  1/12] COPY chunk-01.txt /logs/chunk-01.txt
+#5 DONE 0.1s
+
+#6 [compile  2/12] COPY chunk-02.txt /logs/chunk-02.txt
+#6 ...
+
+#7 [docs  2/12] COPY chunk-14.txt /logs/chunk-14.txt
+#7 DONE 0.3s
+
+#6 [compile  2/12] COPY chunk-02.txt /logs/chunk-02.txt
+#6 DONE 0.3s
+
+#8 [compile  3/12] COPY chunk-03.txt /logs/chunk-03.txt
+#8 ...
+
+#9 [docs  3/12] COPY chunk-15.txt /logs/chunk-15.txt
+#9 DONE 0.2s
+
+#8 [compile  3/12] COPY chunk-03.txt /logs/chunk-03.txt
+#8 DONE 0.3s
+
+#10 [compile  4/12] COPY chunk-04.txt /logs/chunk-04.txt
+#10 ...
+
+#11 [docs  4/12] COPY chunk-16.txt /logs/chunk-16.txt
+#11 DONE 0.3s
+
+#10 [compile  4/12] COPY chunk-04.txt /logs/chunk-04.txt
+#10 DONE 0.3s
+
+#12 [compile  5/12] COPY chunk-05.txt /logs/chunk-05.txt
+#12 ...
+
+#13 [docs  5/12] COPY chunk-17.txt /logs/chunk-17.txt
+#13 DONE 0.2s
+
+#12 [compile  5/12] COPY chunk-05.txt /logs/chunk-05.txt
+#12 DONE 0.3s
+
+#14 [compile  6/12] COPY chunk-06.txt /logs/chunk-06.txt
+#14 ...
+
+#15 [docs  6/12] COPY chunk-18.txt /logs/chunk-18.txt
+#15 DONE 0.3s
+
+#14 [compile  6/12] COPY chunk-06.txt /logs/chunk-06.txt
+#14 DONE 0.2s
+
+#16 [compile  7/12] COPY chunk-07.txt /logs/chunk-07.txt
+#16 ...
+
+#17 [docs  7/12] COPY chunk-19.txt /logs/chunk-19.txt
+#17 DONE 0.3s
+
+#16 [compile  7/12] COPY chunk-07.txt /logs/chunk-07.txt
+#16 DONE 0.3s
+
+#18 [compile  8/12] COPY chunk-08.txt /logs/chunk-08.txt
+#18 ...
+
+#19 [docs  8/12] COPY chunk-20.txt /logs/chunk-20.txt
+#19 DONE 0.3s
+
+#18 [compile  8/12] COPY chunk-08.txt /logs/chunk-08.txt
+#18 DONE 0.3s
+
+#20 [compile  9/12] COPY chunk-09.txt /logs/chunk-09.txt
+#20 ...
+
+#21 [docs  9/12] COPY chunk-21.txt /logs/chunk-21.txt
+#21 DONE 0.2s
+
+#20 [compile  9/12] COPY chunk-09.txt /logs/chunk-09.txt
+#20 DONE 0.3s
+
+#22 [compile 10/12] COPY chunk-10.txt /logs/chunk-10.txt
+#22 ...
+
+#23 [docs 10/12] COPY chunk-22.txt /logs/chunk-22.txt
+#23 DONE 0.2s
+
+#22 [compile 10/12] COPY chunk-10.txt /logs/chunk-10.txt
+#22 DONE 0.2s
+
+#24 [compile 11/12] COPY chunk-11.txt /logs/chunk-11.txt
+#24 ...
+
+#25 [docs 11/12] COPY chunk-23.txt /logs/chunk-23.txt
+#25 DONE 0.2s
+
+#24 [compile 11/12] COPY chunk-11.txt /logs/chunk-11.txt
+#24 DONE 0.2s
+
+#26 [compile 12/12] COPY chunk-12.txt /logs/chunk-12.txt
+#26 ...
+
+#27 [docs 12/12] COPY chunk-24.txt /logs/chunk-24.txt
+#27 DONE 0.2s
+
+#26 [compile 12/12] COPY chunk-12.txt /logs/chunk-12.txt
+#26 DONE 0.2s
+
+#28 [release 1/2] COPY --from=compile /logs /compile
+#28 DONE 0.1s
+
+#29 [release 2/2] COPY --from=docs /logs /docs
+#29 DONE 0.2s
+
+#30 exporting to client directory
+#30 copying files 1.24kB 0.1s
+#30 copying files 1.36kB 0.2s done
+#30 DONE 0.2s
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/sample-build
