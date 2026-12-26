@@ -17,66 +17,23 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
 
-def _has_available_home(raw: str) -> bool:
-    """Return True if the home directory referenced by a leading '~' is available."""
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
-    is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
-    if os.name == "nt":
-        if "USERPROFILE" in os.environ:
-            return bool(os.environ["USERPROFILE"].strip())
-        if "HOMEPATH" in os.environ:
-            return bool(os.environ["HOMEPATH"].strip())
-        return is_current_user and bool(os.environ.get("HOME", "").strip())
-    if is_current_user:
-        if "HOME" in os.environ:
-            return bool(os.environ["HOME"].strip())
-        try:
-            import pwd
-
-            return bool(pwd.getpwuid(os.getuid()).pw_dir.strip())
-        except (ImportError, KeyError, AttributeError):
-            return False
-    sep_index = raw.find("/")
-    username = raw[1:] if sep_index < 0 else raw[1:sep_index]
-    try:
-        import pwd
-
-        return bool(pwd.getpwnam(username).pw_dir.strip())
-    except (ImportError, KeyError, AttributeError):
-        return False
+from task_paths import expand_script_path, validate_file_target  # noqa: E402
 
 
 def _expand_user_path(raw: str, label: str) -> str:
-    """Validate against NUL bytes and expand a leading ``~`` user prefix."""
-    if "\x00" in raw:
-        raise ValueError(f"{label} must not contain NUL bytes")
-    if not raw.startswith("~"):
-        return raw
-    if not _has_available_home(raw):
-        raise ValueError(
-            f"{label} cannot expand '~' in {raw!r}: home directory is unavailable"
-        )
-    expanded = os.path.expanduser(raw)
-    if expanded.startswith("~"):
-        home_env = os.environ.get("HOME", "")
-        seps = ("/", "\\") if os.name == "nt" else ("/",)
-        if (
-            os.name == "nt"
-            and home_env.strip()
-            and (raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps))
-        ):
-            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-            return str(Path(home_env) / suffix if suffix else Path(home_env))
-        raise ValueError(
-            f"{label} cannot expand '~' in {raw!r}: home directory is unavailable"
-        )
-    return str(Path(expanded))
+    """Validate control characters and expand a leading ``~`` user prefix."""
+    expanded = expand_script_path(raw, label=label, anchor_relative_tilde=False)
+    return str(expanded) if raw.startswith("~") else raw
 
 
 def _resolve_config_file(config_path: str | os.PathLike[str]) -> Path:
@@ -91,16 +48,15 @@ def _resolve_config_file(config_path: str | os.PathLike[str]) -> Path:
         raise TypeError(
             f"Report configuration path must be a string path, got {type(raw).__name__}"
         )
-    if "\x00" in raw:
-        raise ValueError("Report configuration path must not contain NUL bytes")
-    if not raw.strip():
-        raise ValueError("Report configuration path must not be empty")
-    config_file = Path(_expand_user_path(raw, "Report configuration path"))
-    if config_file.is_dir():
-        raise ValueError(
-            f"Report configuration {config_file} is a directory, expected a YAML file"
+    config_file = expand_script_path(
+        raw, label="Report configuration path", anchor_relative_tilde=True
+    )
+    try:
+        return validate_file_target(
+            config_file, label=f"Report configuration {config_file}", raw=raw, must_exist=False
         )
-    return config_file
+    except (IsADirectoryError, NotADirectoryError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _mapping_section(
@@ -172,7 +128,9 @@ def resolve_report_configuration(
                     f"Report configuration {config_file}: defaults.{key} must be a "
                     f"string or null, got {type(value).__name__}"
                 )
-            if isinstance(value, str) and value.strip():
+            if isinstance(value, str) and (
+                value.strip() or any(ch not in " \t\r\n" for ch in value)
+            ):
                 expanded = Path(
                     _expand_user_path(
                         value, f"Report configuration {config_file}: defaults.{key}"
@@ -206,7 +164,7 @@ def resolve_report_configuration(
                 value = value.strip()
                 if not value:
                     continue
-            elif not value.strip():
+            elif not value.strip() and not any(ch not in " \t\r\n" for ch in value):
                 continue
             elif key in path_override_keys:
                 value = _expand_user_path(value, f"--{key.replace('_', '-')}")
