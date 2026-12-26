@@ -262,8 +262,9 @@ uv run --project agent-sec-cli pytest tests/unit-test/hermes-plugin/ -v
 
 deploy.sh 会自动推导 `src/` 路径并复制到 `~/.hermes/plugins/agent-sec-core-hermes-plugin/`。
 
-再次部署会保留目标目录中已有的 `config.toml`，只追加其中未提到的能力配置段；随包默认值写到
-`config.toml.dist`，已有配置段中默认值的变化不会自动应用。
+再次部署（`deploy.sh` 或 `anolisa adapter enable sec-core hermes`）会保留目标目录中已有的
+`config.toml`，只追加其中未定义的能力配置段；随包默认值写到 `config.toml.dist`，已有配置段中
+默认值的变化不会自动应用。`adapter enable` 不改动符号链接形式的 `config.toml`。
 
 ## 注意事项
 
