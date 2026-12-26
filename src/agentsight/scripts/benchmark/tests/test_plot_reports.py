@@ -354,3 +354,20 @@ def test_duplicate_times_use_one_reading_for_both_adjacent_segments():
     assert grid == [0, 0.5, 1, 1.5, 2]
     assert base == [0, 10, 20, 30, 40]
     assert opt == [None, 10, 20, 30, None]
+
+
+@pytest.mark.parametrize(
+    ("order", "expected"),
+    [(["other", "before"], "invalid"), (["after", "before"], "valid"), (["old", "new"], "valid")],
+)
+def test_ab_requires_distinct_summary_runs(tmp_path, monkeypatch, order, expected):
+    summary = {
+        "valid": True,
+        "comparison_order": order,
+        "runs": {order[0]: {"rss_peak_mib": 100.0}, order[1]: {"rss_peak_mib": 40.0}},
+    }
+    html = render_ab(tmp_path, monkeypatch, summary)
+    assert f'data-validity="{expected}"' in html
+    if expected == "invalid":
+        assert ">改善<" not in html
+        assert 'class="delta-good"' not in html
