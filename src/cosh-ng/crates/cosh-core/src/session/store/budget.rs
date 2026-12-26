@@ -220,7 +220,7 @@ impl BudgetNamespace {
         for root in roots {
             match open_directory_path_no_follow(&root) {
                 Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if directory_is_gone(&error) => continue,
                 Err(error) => return Err(io_error("open budget root", &root, error)),
             }
             let directories = match fs::read_dir(&root) {
@@ -263,7 +263,7 @@ impl BudgetNamespace {
             }
             let workspace = match open_directory_path_no_follow(&location.workspace) {
                 Ok(workspace) => workspace,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if directory_is_gone(&error) => continue,
                 Err(error) => {
                     return Err(io_error(
                         "open budget workspace",
@@ -275,7 +275,7 @@ impl BudgetNamespace {
             for path in &location.legacy {
                 let canonical = match fs::canonicalize(path) {
                     Ok(canonical) => canonical,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) if directory_is_gone(&error) => continue,
                     Err(error) => {
                         return Err(io_error("inspect legacy budget directory", path, error))
                     }
@@ -358,6 +358,15 @@ impl BudgetNamespace {
             .filter(|scope| !scope.entries.is_empty())
             .collect())
     }
+}
+
+/// A registered location that was removed, or replaced by a symlink or a file,
+/// holds nothing that may be accounted or evicted. It must not block commits.
+fn directory_is_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
