@@ -151,6 +151,59 @@ fn enforce_requires_correlated_snapshot_before_returning_allow() {
 }
 
 #[test]
+fn optional_observer_reserves_both_routes_to_the_same_executor() {
+    let fixture = Fixture::new();
+    let mut document = workflow(&fixture, "enforce");
+    let spec = &mut document["spec"];
+    spec["providers"]["observer"] = fixture.document()["spec"]["providers"]["policy"].clone();
+    spec["providers"]["semantic"]["timeout_ms"] = json!(1000);
+    spec["providers"]["snapshots"]["timeout_ms"] = json!(1000);
+    spec["events"]["tool.before"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            0,
+            json!({
+                "id":"optional", "provider":"observer", "operation":"record",
+                "assurance":"best_effort", "effects":["observe"], "on_error":"report"
+            }),
+        );
+    let host = fixture.prepare(&document);
+    let cancelled = AtomicBool::new(false);
+    // The caller allows exactly one decision, two actions and optional cleanup.
+    let limit = Duration::from_secs(3) + aw_exec::COOPERATIVE_CHILD_CLEANUP_GRACE;
+    let opened = host
+        .event(
+            callback("snapshot-completed"),
+            Instant::now() + limit,
+            &cancelled,
+        )
+        .unwrap()
+        .with_binding(context(), &|| true)
+        .unwrap()
+        .with_obligation_audit(&|_| true);
+    let observer = opened.invoke("optional").unwrap();
+    assert!(matches!(
+        observer.result,
+        Err(Failure::Transport(aw_exec::Error::DeadlineExceeded))
+    ));
+    assert_eq!(observer.failure_action, Some(FailureAction::Report));
+    assert!(observer.record.process.is_none());
+
+    let decision = opened.invoke("semantic").unwrap();
+    assert!(matches!(decision.result, Ok(StepOutput::Provider(_))));
+    let trace = decision.trace.unwrap();
+    assert_eq!(trace.decision, Some("allow"));
+    assert_eq!(trace.actions.len(), 2);
+    for (action, kind) in trace.actions.iter().zip(["snapshot", "audit"]) {
+        assert_eq!(action.kind, kind);
+        assert_eq!(action.status, "completed");
+        assert!(fixture.0.join(format!("confirmed-{kind}")).exists());
+    }
+    assert!(Instant::now() < opened.deadline());
+}
+
+#[test]
 fn admitted_interactive_decision_preserves_the_requested_scope() {
     let fixture = Fixture::new();
     let mut document = workflow(&fixture, "enforce");

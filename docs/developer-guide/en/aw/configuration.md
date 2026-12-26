@@ -119,6 +119,25 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 
 Limits: numeric fields accept `1..4294967295`; at most 128 Agents, Providers, steps per event, or argv items; NUL bytes are rejected; public objects reject unknown fields (only `providers.<id>.config` accepts private fields); references and duplicate step IDs are checked even on disabled steps.
 
+## Event budgets
+
+All steps in an event share one budget. The caller can impose an earlier deadline.
+
+- For an `aw/v1alpha2` short policy, set `configuration.spec.execution.default_event_budget_ms` in the deployment binding. AW adds the timeouts of the steps in each event and caps the sum at 55000 ms. It uses the larger of this sum and the deployment default. The sum excludes process cleanup.
+- For an `aw/v1alpha1` configuration, set `spec.execution.default_event_budget_ms`. Use `spec.events.<name>.budget_ms` to override it for one event.
+
+Before a `best_effort` step starts, AW reserves the timeout of each pending mandatory callback that matches the current tool and event. For a mandatory decision, AW also reserves the executor timeout for each active route in `obligations`. If any mandatory callback remains, AW reserves another 1250 ms to stop the optional process.
+
+The optional step can use only the remaining time, up to its own timeout. If no time remains, AW reports a timeout without starting the process.
+
+In this example, an optional `tool.after` command observes the result before a mandatory replacement. The command has the default timeout of 1000 ms. The caller allows 10000 ms.
+
+| Deployment default | Replacement timeout | Event budget | Time available to the command |
+| ---: | ---: | ---: | --- |
+| 5000 ms | 4000 ms | 5000 ms | None. The command cannot start. |
+| 5000 ms | 5000 ms | 6000 ms | None. The command cannot start. |
+| 7000 ms | 5000 ms | 7000 ms | Up to 750 ms |
+
 ## Claude SDK model gateway
 
 `agents.<id>.claude_sdk.model_transport` defaults to `relay` (verifying tool identity and result ordering on model connections); set `direct` to let a trusted Claude CLI connect to its configured gateway directly. Both modes enforce HTTP host grants and retain AW Hook and managed MCP admission.
