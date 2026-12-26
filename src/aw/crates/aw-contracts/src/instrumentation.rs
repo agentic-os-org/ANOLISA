@@ -486,6 +486,23 @@ impl InstrumentationProfile {
         &self.0.targets
     }
 
+    /// Isolate each function for offline plans that dispatch by exact tool name.
+    /// A shared SDK binding must still project the complete profile.
+    pub fn per_target(&self) -> impl Iterator<Item = (&InstrumentationTarget, Self)> {
+        let fields = &self.0;
+        fields.targets.iter().map(|target| {
+            let profile = Self(Fields {
+                version: fields.version.clone(),
+                id: fields.id.clone(),
+                origin: fields.origin,
+                runtime: fields.runtime,
+                package: fields.package.clone(),
+                targets: vec![target.clone()],
+            });
+            (target, profile)
+        })
+    }
+
     /// Re-verifies all semantic invariants on this profile.
     ///
     /// # Errors

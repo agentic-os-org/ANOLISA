@@ -248,9 +248,12 @@ a deployment for a short policy.
 aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
 ```
 
-By default, a resolved plan exits with status 0. With `--require-complete`, AW
-writes the same JSON and exits with status 1 if `hook_plan.coverage.gaps`
-has entries or any satisfied Hook lists `unavailable_optional_steps`.
+By default, AW writes the plan as JSON and exits with status 0.
+With `--require-complete`, AW writes the same JSON and exits with status 1
+if `hook_plan.coverage.gaps` has entries or a satisfied Hook lists
+`unavailable_optional_steps` or `unavailable_application_tools`.
+An entry in `unavailable_application_tools` alone causes status 1, even
+when `gaps` and `unavailable_optional_steps` are empty.
 Missing required Hooks remain errors in both modes. Planning starts no agent
 or Provider and leaves `source_readiness` set to `unknown`.
 

@@ -28,6 +28,7 @@ fn custom_profile_files_are_bounded_declarations_for_application_owned_tools() {
         json!({"profile_files":many, "profiles":["mcp.client.python"]});
     assert!(parse(&doc).is_err());
     doc["spec"]["agents"]["app"]["sdk"] = json!({"profile_files":[file]});
+    // Only admission opens the file and verifies the concrete cutpoints.
     doc["spec"]["agents"]["app"]["adapter"] = json!("qwenpaw");
-    assert!(parse(&doc).is_err());
+    assert!(parse(&doc).is_ok());
 }

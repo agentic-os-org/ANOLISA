@@ -21,6 +21,18 @@
     "adapter": {
       "$ref": "#/$defs/identifier"
     },
+    "application_tools": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "enum": ["tool.before", "tool.after"] },
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 512,
+        "propertyNames": { "$ref": "#/$defs/identifier" },
+        "additionalProperties": { "$ref": "#/$defs/selectedSource" }
+      }
+    },
     "hooks": {
       "type": "object",
       "maxProperties": 16,
@@ -197,6 +209,13 @@
         "on_error": {
           "$ref": "#/$defs/failureAction"
         },
+        "exclude_tools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 127,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/toolSelector", "maxLength": 255 }
+        },
         "step_tools": {
           "type": "array",
           "minItems": 1,
@@ -332,6 +351,13 @@
           "items": {
             "$ref": "#/$defs/failureAction"
           }
+        },
+        "unavailable_application_tools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 512,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
         },
         "unavailable_optional_steps": {
           "type": "array",

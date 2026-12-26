@@ -36,8 +36,7 @@ pub fn resolve_configuration(
     }
     let configured =
         crate::instrumentation::Profiles::load(config, target).map_err(ResolveError::Profile)?;
-    let configured = configured.source();
-    validate_candidates(adapter, sources, configured)?;
+    validate_candidates(adapter, sources, configured.source())?;
     let boundary = aw_config::instrumentation::ToolBoundary::for_adapter(adapter)?;
     let candidates: Vec<_> = sources
         .iter()
@@ -46,9 +45,29 @@ pub fn resolve_configuration(
                 || !boundary.owns_client(source.source_id())
         })
         .cloned()
-        .chain(configured.cloned())
+        .chain(
+            configured
+                .source()
+                .filter(|_| !configured.is_hybrid())
+                .cloned(),
+        )
         .collect();
-    resolve_candidates(target, adapter, &reqs, &candidates)
+    if configured.is_hybrid()
+        && candidates
+            .iter()
+            .any(|candidate| configured.documents().contains_key(candidate.source_id()))
+    {
+        return Err(BadSrc(
+            "application source conflicts with another candidate",
+        ));
+    }
+    resolve_candidates(
+        target,
+        adapter,
+        &reqs,
+        &candidates,
+        configured.application_tools(),
+    )
 }
 
 pub(super) fn validate_candidates(
@@ -132,13 +151,7 @@ pub(super) fn select_optional(
         let mut selected = Vec::new();
         let mut covers_required = true;
         for (i, step) in steps.iter().enumerate() {
-            if (!step.native || source.kind() == SourceKind::Native)
-                && hook.supports_failure_action(step.on_error)
-                && step
-                    .effects
-                    .iter()
-                    .all(|effect| hook.supports_effect(*effect))
-            {
+            if step.supported_by(source.kind(), hook) {
                 selected.push(i);
             } else if req.steps[i].configuration()["assurance"] != "best_effort" {
                 covers_required = false;
@@ -170,7 +183,7 @@ pub(super) fn gap_reason_to_preflight(reason: CoverageGapReason) -> &'static str
     }
 }
 
-pub(super) fn to_selected(
+pub(crate) fn to_selected(
     src: &SourceCapability,
     cap: &HookPointCapability,
     dispatches_steps: bool,
@@ -186,4 +199,78 @@ pub(super) fn to_selected(
         failure_actions: cap.failure_actions.clone(),
         dispatches_steps,
     }
+}
+
+/// Resolve each step against its matching application owners before dropping
+/// unused phases. A missing phase must never fall back to native dispatch.
+pub(super) fn select_application_phases(
+    adapter: &str,
+    req: &aw_config::requirements::HookRequirement<'_>,
+    steps: &mut Vec<super::ResolvedStepPlan>,
+    tools: &super::ApplicationTools,
+) -> Result<Vec<String>, ResolveError> {
+    use aw_contracts::hook_plan::native_selector;
+    if tools.is_empty() || !matches!(req.event, "tool.before" | "tool.after") {
+        return Ok(Vec::new());
+    }
+    let names: BTreeSet<_> = tools
+        .values()
+        .flat_map(|owners| owners.keys().map(String::as_str))
+        .collect();
+    let owner = |name: &str| tools.get(req.event).and_then(|owners| owners.get(name));
+    let mut unavailable = BTreeSet::new();
+    let mut omitted = BTreeSet::new();
+    for step in steps.iter() {
+        let missing: BTreeSet<_> = names
+            .iter()
+            .copied()
+            .filter(|name| {
+                step.matches_application_tool(&req.event_tools, adapter, name)
+                    && !owner(name).is_some_and(|source| source.supports_step(step))
+            })
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        if !req
+            .steps
+            .iter()
+            .any(|s| s.step_id == step.step_id && s.configuration()["assurance"] == "best_effort")
+        {
+            let reason = if missing.iter().any(|name| owner(name).is_none()) {
+                "missing application tool phase for a mandatory step"
+            } else {
+                "application tool owner cannot support a mandatory step"
+            };
+            return Err(ResolveError::Requirement(reason));
+        }
+        let remaining = |selectors: &[String]| {
+            selectors
+                .iter()
+                .filter(|s| {
+                    !native_selector(s)
+                        .is_some_and(|(owner, name)| owner == adapter && missing.contains(name))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let retained = aw_config::requirements::selectors_overlap(
+            &remaining(&req.event_tools),
+            &remaining(&step.step_tools),
+            adapter,
+        );
+        if !retained {
+            omitted.insert(step.step_id.clone());
+        }
+        // An omitted step is reported by ID. Keep missing phases marked even
+        // then, since filtering the opposite phase can erase the only binding.
+        unavailable.extend(
+            missing
+                .into_iter()
+                .filter(|name| retained || owner(name).is_none())
+                .map(str::to_owned),
+        );
+    }
+    steps.retain(|step| !omitted.contains(&step.step_id));
+    Ok(unavailable.into_iter().collect())
 }

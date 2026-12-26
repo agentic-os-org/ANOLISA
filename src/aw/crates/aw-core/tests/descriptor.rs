@@ -397,3 +397,44 @@ fn plaintext_http_grants_bind_both_the_hint_and_configuration_bytes() {
         Err(DescriptorError::Mismatch)
     ));
 }
+
+#[test]
+fn startup_policy_rejects_shared_and_distinct_exclusions_across_steps() {
+    use aw_config::requirements::{project, startup_tool_policy};
+    let mut doc = document();
+    doc["spec"]["execution"]["explicit_hooks"] = json!(true);
+    doc["spec"]["providers"]["check"] = json!({
+        "transport":{"type":"stdio","location":"agent","argv":["/bin/true"]},
+        "timeout_ms":1000,"max_output_bytes":32
+    });
+    let enforce = |id: &str, name: &str| {
+        json!({"id":id,"provider":"check","effects":["block"],
+        "assurance":"enforce","on_error":"block","match":{"exclude_tools":[name]}})
+    };
+    for second in ["bash", "file_read"] {
+        let mut steps = vec![enforce("first", "bash"), enforce("second", second)];
+        for sibling in [false, true] {
+            if sibling {
+                steps.push(
+                    json!({"id":"audit","provider":"check","effects":["observe"],
+                    "assurance":"best_effort","on_error":"report"}),
+                );
+            }
+            doc["spec"]["events"]["tool.before"] =
+                json!({"enabled":true,"required":true,"steps":steps});
+            let input = bytes(&doc);
+            let config = aw_config::Validator::new().unwrap().parse(&input).unwrap();
+            aw_core::admission::validate_target(&config, "qoder").unwrap();
+            let requirements = project(&config, "qoder").unwrap();
+            assert!(requirements
+                .iter()
+                .flat_map(|r| &r.steps)
+                .all(|s| s.step_tools == ["*"]));
+            assert!(startup_tool_policy(&doc, &requirements).is_none());
+            assert!(
+                matches!(compile(&input,"qoder",capabilities(),Availability::Required),
+                Err(DescriptorError::Admission(AdmissionError::Rejected(reason))) if reason.contains("exclude_tools"))
+            );
+        }
+    }
+}

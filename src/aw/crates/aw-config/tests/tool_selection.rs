@@ -207,3 +207,53 @@ fn native_wildcard_retains_its_owner_and_intersects_exact_native_names() {
         None
     ));
 }
+
+#[test]
+fn only_exact_step_exceptions_are_admitted_in_either_policy_format() {
+    let validator = Validator::new().unwrap();
+    let mut full = document();
+    for (list, valid) in [
+        (json!(["native:qoder:mcp_download", "file_write"]), true),
+        (json!(["native:qoder:read:one"]), true),
+        (json!([]), false),
+        (json!([""]), false),
+        (json!(["bash", "bash"]), false),
+        (json!(["*"]), false),
+        (json!(["native:qoder:*"]), false),
+        (json!(["native:qoder:"]), false),
+        (json!(["native:qoder: "]), false),
+        (json!(["native:qoder:read*"]), false),
+        (json!(["!bash"]), false),
+        (json!(["mcp_download"]), false),
+        (json!(["native:qoder:name\n"]), false),
+    ] {
+        let short = json!({"apiVersion":"aw/v1alpha2","providers":{
+            "test":{"inspect":{"mode":"enforce","exclude_tools":list}}
+        }});
+        assert_eq!(
+            aw_config::ShortPolicy::parse(&serde_json::to_vec(&short).unwrap()).is_ok(),
+            valid,
+            "{list}"
+        );
+        full["spec"]["events"]["tool.before"]["steps"][0]["match"] = json!({"exclude_tools":list});
+        assert_eq!(
+            validator.parse(&serde_json::to_vec(&full).unwrap()).is_ok(),
+            valid,
+            "{list}"
+        );
+    }
+    for selectors in [
+        json!({"exclude_tools":["native:pi:read"]}),
+        json!({"tools":["bash"],"exclude_tools":["bash"]}),
+    ] {
+        full["spec"]["events"]["tool.before"]["steps"][0]["match"] = selectors;
+        assert!(validator
+            .parse(&serde_json::to_vec(&full).unwrap())
+            .is_err());
+    }
+    full["spec"]["events"]["tool.before"]["steps"][0]["match"] = json!({"exclude_tools":["bash"]});
+    full["spec"]["events"]["tool.before"]["match"] = json!({"tools":["bash"]});
+    assert!(validator
+        .parse(&serde_json::to_vec(&full).unwrap())
+        .is_err());
+}

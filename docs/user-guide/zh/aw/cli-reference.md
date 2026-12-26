@@ -248,9 +248,10 @@ AW 创建权限为 `0600` 的文件，记录包版本和函数指纹。
 aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
 ```
 
-默认生成计划后退出码为 0。加上 `--require-complete` 后，若
-`hook_plan.coverage.gaps` 非空，或任一已覆盖的 Hook 存在跳过的可选步骤
-`unavailable_optional_steps`，AW 仍输出原有 JSON，退出码为 1。
+默认情况下，AW 输出 JSON 计划，退出码为 0。
+添加 `--require-complete` 后，如果 `hook_plan.coverage.gaps` 非空，或任一已覆盖的 Hook
+列出 `unavailable_optional_steps` 或 `unavailable_application_tools`，AW 输出相同的 JSON，退出码为 1。
+即使 `gaps` 和 `unavailable_optional_steps` 都为空，只要 `unavailable_application_tools` 非空，退出码仍为 1。
 两种模式下，缺少必需 Hook 均报错。规划过程不会启动 Agent 或 Provider，
 `source_readiness` 保持为 `unknown`。
 

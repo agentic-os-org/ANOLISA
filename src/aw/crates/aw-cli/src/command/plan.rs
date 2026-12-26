@@ -20,7 +20,7 @@ pub(super) struct Options {
     /// SourceCapability JSON document (repeat for each candidate)
     #[arg(long, value_name = "FILE")]
     source: Vec<PathBuf>,
-    /// Exit with status 1 for coverage gaps or skipped optional steps
+    /// Exit with status 1 for gaps, skipped optional steps or incomplete application tool coverage
     #[arg(long)]
     require_complete: bool,
 }

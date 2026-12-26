@@ -243,6 +243,16 @@ pub(super) fn show_target(
     let view = match (matches.next(), matches.next()) {
         (Some((name, agent)), None) => {
             let requirements = aw_config::requirements::project(&config, name)?;
+            // A missing startup policy means unknown coverage to the SDK. Reject
+            // unsupported targets before it can load a worker with those settings.
+            if aw_config::requirements::has_tool_exclusions(&requirements) {
+                return Err("SDK startup does not support exclude_tools".into());
+            }
+            if agent["sdk"].get("profile_files").is_some()
+                && aw_config::instrumentation::ToolBoundary::for_adapter(adapter)?.is_native()
+            {
+                return Err("SDK startup does not support hybrid instrumentation".into());
+            }
             let daemon = &spec["daemon"];
             let path = |key: &str| {
                 daemon[key]

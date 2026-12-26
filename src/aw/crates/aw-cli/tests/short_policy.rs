@@ -1,3 +1,5 @@
+#[path = "short_policy/application_tools.rs"]
+mod application_tools;
 #[path = "support/cli.rs"]
 mod cli;
 #[cfg(target_os = "linux")]
