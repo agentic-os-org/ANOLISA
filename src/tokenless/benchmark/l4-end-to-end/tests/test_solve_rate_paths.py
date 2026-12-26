@@ -258,6 +258,8 @@ def test_backup_cannot_complete_pending_evaluation(tmp_path: Path, suffix: str) 
         "2026-12-01",
         "2026-02-30T00:00:00Z",
         "2026-12-01T01:45:00+00:60",
+        "2026-12-01T24:00:00Z",
+        "2026-12-01T24:00:00.500Z",
     ],
 )
 def test_invalid_end_time_keeps_metadata_only_shard_pending(
