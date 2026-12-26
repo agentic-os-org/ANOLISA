@@ -33,7 +33,7 @@ def test_read_error_preserves_existing_predictions_and_allows_retry(tmp_path: Pa
     original = store.predictions_path.read_bytes()
 
     with (
-        patch.object(Path, "read_text", side_effect=PermissionError("transient read failure")),
+        patch.object(Path, "open", side_effect=PermissionError("transient read failure")),
         pytest.raises(PermissionError, match="transient read failure"),
     ):
         store.write_prediction(new)
@@ -51,7 +51,7 @@ def test_inaccurate_existence_probe_does_not_hide_read_errors(tmp_path: Path) ->
 
     with (
         patch.object(Path, "exists", return_value=False),
-        patch.object(Path, "read_text", side_effect=PermissionError("cannot read predictions")),
+        patch.object(Path, "open", side_effect=PermissionError("cannot read predictions")),
         pytest.raises(PermissionError, match="cannot read predictions"),
     ):
         store.write_prediction(prediction)
@@ -63,8 +63,13 @@ def test_failed_prediction_write_does_not_mark_new_instance_as_attempted(tmp_pat
     store = RunOutputStore(tmp_path)
     store.predictions_path.write_text('{"old": {}}', encoding="utf-8")
     instance = SWEInstance(
-        instance_id="new", repo="example/repo", version="1", base_commit="abc",
-        problem_statement="test", patch="", test_patch="",
+        instance_id="new",
+        repo="example/repo",
+        version="1",
+        base_commit="abc",
+        problem_statement="test",
+        patch="",
+        test_patch="",
     )
     result = InstanceResult(
         instance=instance,
@@ -74,7 +79,7 @@ def test_failed_prediction_write_does_not_mark_new_instance_as_attempted(tmp_pat
     )
 
     with (
-        patch.object(Path, "read_text", side_effect=PermissionError("cannot read predictions")),
+        patch.object(Path, "open", side_effect=PermissionError("cannot read predictions")),
         pytest.raises(PermissionError),
     ):
         store.save_instance_result(result)

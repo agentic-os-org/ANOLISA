@@ -25,7 +25,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from swe_runner.common.models import InstanceResult, Prediction
 from swe_runner.common.path_validation import resolve_directory_path, resolve_file_path
@@ -53,9 +53,74 @@ def _check_agent(saved: object, requested: str, path: Path) -> None:
         )
 
 
-def _write_json_atomic(path: Path, payload: Any) -> None:
+def _read_predictions(source: TextIO) -> Any:
+    """Keep the decoded map, buffering only a window of the escaped JSON."""
+    decoder = json.JSONDecoder()
+    chunk_size = 64 * 1024
+    buffer = ""
+    pos = 0
+
+    def peek() -> str:
+        """Look past JSON whitespace, including across chunk boundaries."""
+        nonlocal buffer, pos
+        while True:
+            while pos < len(buffer) and buffer[pos] in " \t\r\n":
+                pos += 1
+            if pos < len(buffer):
+                return buffer[pos]
+            buffer, pos = source.read(chunk_size), 0
+            if not buffer:
+                return ""
+
+    def value() -> Any:
+        nonlocal buffer, pos
+        peek()
+        while True:
+            try:
+                item, end = decoder.raw_decode(buffer, pos)
+            except json.JSONDecodeError:
+                pass  # A key, escape or nested value may span chunks.
+            else:
+                # A number at the edge can still acquire a fraction or exponent.
+                if end < len(buffer) and buffer[end] in " \t\r\n:,}":
+                    pos = end
+                    return item
+            # Grow geometrically for a single large patch rather than decoding
+            # it from the beginning after every fixed-size read.
+            more = source.read(max(chunk_size, len(buffer) - pos))
+            if not more:
+                item, pos = decoder.raw_decode(buffer, pos)
+                return item
+            buffer, pos = buffer[pos:] + more, 0
+
+    if peek() != "{":
+        result = value()
+    else:
+        pos += 1
+        result = {}
+        if peek() != "}":
+            while True:
+                if peek() != '"':
+                    raise ValueError("Expected a prediction key")
+                key = value()
+                if peek() != ":":
+                    raise ValueError("Expected ':' after prediction key")
+                pos += 1
+                result[key] = value()
+                if peek() != ",":
+                    break
+                pos += 1
+        if peek() != "}":
+            raise ValueError("Expected end of predictions object")
+        pos += 1
+    if peek():
+        raise ValueError("Trailing data after predictions")
+    return result
+
+
+def _write_json_atomic(path: Path, payload: Any, *, stream: bool = False) -> None:
     """Replace *path* with *payload* without leaving a truncated or temp file behind."""
-    serialized = json.dumps(payload, indent=2)
+    serialized = None if stream else json.dumps(payload, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_mode: int | None = None
     with suppress(OSError):
@@ -70,8 +135,11 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
         tmp_path = Path(raw_tmp)
         os.close(fd)
         fd_closed = True
-        # Keep Path.write_text() so tests patching Path.write_text still intercept staging writes.
-        tmp_path.write_text(serialized, encoding="utf-8")
+        if serialized is None:
+            with tmp_path.open("w", encoding="utf-8") as output:
+                json.dump(payload, output, indent=2)
+        else:
+            tmp_path.write_text(serialized, encoding="utf-8")
         if previous_mode is not None:
             os.chmod(tmp_path, previous_mode)
         os.replace(tmp_path, path)
@@ -133,7 +201,7 @@ class RunOutputStore:
         with _predictions_lock:
             predictions = self._load_predictions()
             predictions[prediction.instance_id] = prediction.model_dump()
-            _write_json_atomic(self.predictions_path, predictions)
+            _write_json_atomic(self.predictions_path, predictions, stream=True)
 
         logger.info(
             "OUTPUT_WRITE_PREDICTION_END instance=%s total_predictions=%s",
@@ -144,7 +212,8 @@ class RunOutputStore:
     def _load_predictions(self) -> dict[str, Any]:
         """Load ``preds.json``, ignoring a file a previous run left incomplete."""
         try:
-            loaded = json.loads(self.predictions_path.read_text(encoding="utf-8-sig"))
+            with self.predictions_path.open(encoding="utf-8-sig") as source:
+                loaded = _read_predictions(source)
         except FileNotFoundError:
             return {}
         except ValueError as exc:
@@ -275,7 +344,7 @@ class RunOutputStore:
             if instance_id not in predictions:
                 return
             del predictions[instance_id]
-            _write_json_atomic(self.predictions_path, predictions)
+            _write_json_atomic(self.predictions_path, predictions, stream=True)
         logger.info("OUTPUT_REMOVE_PREDICTION instance=%s preds_file=%s", instance_id, self.predictions_path)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
