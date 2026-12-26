@@ -1471,6 +1471,16 @@ impl SkillFs {
                             max_skill_size: self.max_skill_size,
                         });
                     }
+                    // Inbox candidate manifests share the physical
+                    // SKILL.md path, so truncating one through the inbox
+                    // needs the same re-parse a flat manifest gets.
+                    if let Some(skill_name) = path_type.inbox_manifest_skill() {
+                        self.send_sync(SyncEvent::Reparse {
+                            skill_name: skill_name.to_string(),
+                            source_path: physical.clone(),
+                            max_skill_size: self.max_skill_size,
+                        });
+                    }
                     // Hermes nested SKILL.md truncate re-parses too (the
                     // store keys the leaf entry), hidden working copies
                     // excepted like discovery.

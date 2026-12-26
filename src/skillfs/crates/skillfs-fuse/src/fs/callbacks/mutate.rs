@@ -516,6 +516,25 @@ impl SkillFs {
                         );
                     }
                 }
+                // Inbox candidate manifests share the physical
+                // `source/<skill>/SKILL.md` path with flat skills, so
+                // deleting one through `/.skillfs-inbox/<skill>/SKILL.md`
+                // must withdraw the entry it backs — the deletion-side
+                // twin of the write/create re-parse. The ownership gate
+                // keeps a losing same-leaf candidate's unlink from
+                // dropping the retained owner.
+                if let Some(skill_name) = path_type.inbox_manifest_skill() {
+                    if self.store_entry_backs_manifest(skill_name, &physical) {
+                        self.store.write().remove(skill_name);
+                        info!(name = %skill_name, "sync: removed inbox skill (SKILL.md deleted)");
+                    } else {
+                        info!(
+                            name = %skill_name,
+                            "sync: deleted inbox manifest does not back the store entry — \
+                             kept the retained owner"
+                        );
+                    }
+                }
                 // D1.3-demo: enqueue a refresh against the owning
                 // skill so the controller can either install a fresh
                 // decision (if any state remains) or hide the entry.
@@ -1663,6 +1682,35 @@ impl SkillFs {
                                 self.store.write().remove(skill_name);
                             }
                         }
+                        // Inbox candidate manifests share the physical
+                        // `source/<skill>/SKILL.md` path with flat skills.
+                        // Renaming onto a regular inbox manifest re-parses
+                        // it; replacing a backed manifest with a non-regular
+                        // entry (for example a symlink) withdraws the stale
+                        // entry; renaming the manifest away drops the entry
+                        // it backs.
+                        if let Some(skill_name) = new_type.inbox_manifest_skill() {
+                            let regular = inbox_manifest_is_regular(self, &new_physical);
+                            if regular {
+                                self.send_sync(SyncEvent::Reparse {
+                                    skill_name: skill_name.to_string(),
+                                    source_path: new_physical.clone(),
+                                    max_skill_size: self.max_skill_size,
+                                });
+                            } else if self.store_entry_backs_manifest(skill_name, &new_physical) {
+                                self.store.write().remove(skill_name);
+                                info!(
+                                    name = %skill_name,
+                                    "sync: non-regular inbox manifest replaced the manifest — \
+                                     withdrew the store entry"
+                                );
+                            }
+                        }
+                        if let Some(skill_name) = old_type.inbox_manifest_skill() {
+                            if self.store_entry_backs_manifest(skill_name, &old_physical) {
+                                self.store.write().remove(skill_name);
+                            }
+                        }
                     }
                 }
 
@@ -2123,6 +2171,16 @@ impl SkillFs {
 /// *distinct* FUSE inodes CAN reach this daemon with a single backing
 /// object — the caller must recognize it by identity, and the old path is
 /// gone after the rename, so the probe runs before it.
+/// Whether the inbox manifest at `physical` is a regular file (not a symlink
+/// or special file), with the `ENAMETOOLONG` dirfd fallback.
+fn inbox_manifest_is_regular(fs: &SkillFs, physical: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(physical) {
+        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => fs.backing_metadata(physical),
+        result => result,
+    };
+    meta.is_ok_and(|m| m.file_type().is_file())
+}
+
 fn backing_object_identity(fs: &SkillFs, physical: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 

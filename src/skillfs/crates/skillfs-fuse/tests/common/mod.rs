@@ -135,6 +135,7 @@ pub struct MountFixture {
     source: tempfile::TempDir,
     /// `Some` only in normal mode.
     mountpoint: Option<tempfile::TempDir>,
+    store: SharedSkillStore,
     handle: Option<MountHandle>,
 }
 
@@ -356,7 +357,7 @@ impl MountFixture {
         let handle = mount_background_configured(
             &mp_path,
             source.path(),
-            shared,
+            shared.clone(),
             MountOptions::default(),
             in_place,
             config,
@@ -370,12 +371,18 @@ impl MountFixture {
             mode,
             source,
             mountpoint,
+            store: shared,
             handle: Some(handle),
         }
     }
 
     pub fn mode(&self) -> MountMode {
         self.mode
+    }
+
+    /// The live store shared with the mounted filesystem.
+    pub fn store(&self) -> &SharedSkillStore {
+        &self.store
     }
 
     /// The physical source directory backing the mount.
