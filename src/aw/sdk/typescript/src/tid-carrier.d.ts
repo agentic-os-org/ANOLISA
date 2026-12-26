@@ -37,13 +37,18 @@ export interface SessionIdentity {
 /** A trusted Task and session key for repeated or concurrent tool calls. */
 export interface SessionBinding {
   run<T>(operation: () => T): Promise<Awaited<T>>;
-  /** Reject new calls. Existing calls still depend on the original Task. */
+  /** Reject new calls. With revokeOnClose, expire callbacks and pending publication too. */
   close(): void;
 }
 
 /** Publish while the operation runs and while its Promise callbacks resume. */
 export class AsyncSessionCarrier {
-  constructor(publish: (identity: { readonly instanceId: string; readonly sessionKey: string } | null) => boolean);
+  constructor(
+    publish: (identity: SessionKeyIdentity | null) => boolean,
+    options?: { revokeOnClose?: boolean },
+  );
+  /** True while an accepted operation is still pending or executing. */
+  readonly busy: boolean;
   bindSession(task: Task, sessionKey: string): SessionBinding;
   /** Call inside runTool or a binding's run. Each callback belongs to one call. */
   bindCallback<This, Args extends unknown[], Result>(
@@ -93,3 +98,27 @@ export function connectSightSessionWriterSync(options: {
   /** Receive timeout in milliseconds, from 1 to 60000. Default 1000. */
   timeoutMs?: number;
 }): ReturnType<typeof createSightSessionWriter>;
+
+/** Trusted settings override AW_SIGHT_CARRIER_* environment values. */
+export interface SightDeployment {
+  /** With no explicit carrier options, only ENABLED=1 opts in. */
+  enabled?: boolean;
+  /** Use the admitted root or compare it with AW_INSTANCE_ID. */
+  task?: Task;
+  awInstanceId?: string;
+  /** Socket delivery uses SOCKET and requires PEER_UID. */
+  socketPath?: string;
+  peerUid?: number;
+  timeoutMs?: number;
+  /** Independent REGISTRATION_ID and INSTANCE_KEY UUIDs. */
+  registrationId?: string;
+  instanceKey?: string;
+  /** An inherited FD requires the trusted handoff and registration ID. */
+  fd?: number;
+  handoff?: unknown;
+}
+
+/** Each binding revokes future publication and callback entry on close. */
+export function openOptionalSightSessionWriterSync(options?: SightDeployment):
+  (ReturnType<typeof createSightSessionWriter> &
+    Pick<AsyncSessionCarrier, "bindSession" | "bindCallback">) | null;
