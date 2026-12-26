@@ -86,6 +86,52 @@ def test_pass_counts_cannot_restore_an_archived_task_mean(
         _check(tmp_path, module, data, dict(summary, mean_pass_at_1=0.75))
 
 
+@pytest.mark.parametrize("rate", [0.25, 0.5, 0.0])
+def test_partial_mean_requires_whole_passes(tmp_path, monkeypatch, rate):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{"passed": False}, {}]}]
+    summary = {"trials_per_task": 2, "mean_pass_at_1": rate}
+    if rate == 0.25:
+        with pytest.raises(ValueError, match="mean_pass_at_1"):
+            _check(tmp_path, module, data, summary)
+    else:
+        _check(tmp_path, module, data, summary)
+
+
+def test_partial_mean_uses_all_tasks_and_allows_roundoff(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}, {}]}, {"task_id": "B"}]
+    summary = {"trials_per_task": 3, "mean_pass_at_1": (1 - 2 / 3) / 2}
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, {**summary, "mean_pass_at_1": 0.25})
+
+
+def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 10**310, "mean_pass_at_1": 0.5}
+    _check(tmp_path, module, [{"task_id": "A"}], summary)
+
+
+@pytest.mark.parametrize("tasks", [1, 2])
+def test_task_only_mean_can_round_past_a_pass_bound(tmp_path, monkeypatch, tasks):
+    module = _analyze(monkeypatch)
+    k = 10**20
+    data = [{"task_id": str(i)} for i in range(tasks)]
+    # One task has both passes and failures. A second task, if present,
+    # passes every trial. The upper and lower bounds round to 1 and 0.5.
+    passes = k - 1 if tasks == 1 else k + 1
+    summary = {
+        "trials_per_task": k,
+        f"pass_at_{k}": tasks,
+        f"pass_hat_{k}": tasks - 1,
+        "mean_pass_at_1": passes / (tasks * k),
+    }
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, dict(summary, mean_pass_at_1=0.0))
+
+
 def test_rejects_all_pass_count_above_any_pass_count(tmp_path, monkeypatch):
     module = _analyze(monkeypatch)
     data = [{"task_id": "A", "trials": [{}, {}]}]

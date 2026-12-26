@@ -336,13 +336,16 @@ def _check_runner_means(
     if implied_max is not None:
         max_passes = min(max_passes, implied_max)
     rate = summary["mean_pass_at_1"]
-    low, high = min_passes / attempts, max_passes / attempts
-    if (
-        type(rate) not in (int, float)
-        or not 0 <= rate <= 1
-        or (rate < low and not math.isclose(rate, low))
-        or (rate > high and not math.isclose(rate, high))
-    ):
+    if type(rate) not in (int, float) or not 0 <= rate <= 1:
+        raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
+    # With equal trial counts, each pass contributes exactly 1 / attempts.
+    # Keep attempts in integer arithmetic for large task-only archives.
+    numerator, denominator = rate.as_integer_ratio()
+    nearest = (numerator * attempts + denominator // 2) // denominator
+    # A valid mean can round past a bound. Compare with the closest
+    # permitted count, allowing for roundoff in the per-task estimates.
+    passes = min(max_passes, max(min_passes, nearest))
+    if not math.isclose(rate, passes / attempts):
         raise ValueError("mean_pass_at_1 disagrees with batch_results.json")
 
     if min_passes != max_passes or "avg_score" not in summary:
