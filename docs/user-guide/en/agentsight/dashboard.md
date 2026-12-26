@@ -35,6 +35,10 @@ metadata access control; the existing page, login flow and statistics calculatio
 the server-saved LLM credential. Rule-only preference queries, `/api/preferences/export`, and
 `/api/preferences/turns` keep their existing access behavior.
 
+`GET /api/enforcement/agent-protection/{pid}` also requires the Dashboard credential on loopback
+because it enumerates sensitive-file paths using the server's privileges; scan directories must
+belong to the target agent process's UID.
+
 Loopback access is only a location shortcut for local, non-browser callers and the dashboard's own
 same-origin calls. A browser page loaded from a *different* origin inherits neither this shortcut
 nor the auth-disabled pass-through: protected Linux API endpoints return `401` without a valid
