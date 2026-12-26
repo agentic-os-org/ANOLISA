@@ -710,6 +710,11 @@ the exporter tries to restore the previous CSVs. If a file cannot be restored,
 look in `.trace-csv-backup-*` under the analysis output directory. Do not run
 concurrent exports into the same directory.
 
+For each recorded `exec` call, the test, diff and search counters inspect the
+script in commands such as `bash -lc 'pytest -q'`. A quoted search term such as
+`grep "run pytest here" notes.md` counts as a search. These are command
+heuristics and do not establish that a test passed.
+
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
