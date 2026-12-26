@@ -163,6 +163,8 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if _TIMEOUT_ERROR_RE.search(lowered):
         return f"Command timed out.{ctx_str}"
 
+    if not diagnostic.strip():
+        return f"ws-ckpt command failed.{ctx_str}"
     return f"{diagnostic.strip()}{ctx_str}"
 
 
@@ -270,7 +272,12 @@ class CheckpointManager:
             if self._checkpoint_cli_supported is None:
                 version = self._run(["--version"])
                 if version.exit_code != 0:
-                    return map_error_to_message(version.stderr)
+                    detail = (
+                        version.stderr.strip()
+                        or version.stdout.strip()
+                        or f"ws-ckpt --version exited with code {version.exit_code}"
+                    )
+                    return map_error_to_message(detail)
                 match = re.fullmatch(
                     r"ws-ckpt ([0-9]+)\.([0-9]+)\.[0-9]+", version.stdout.strip()
                 )
@@ -413,7 +420,12 @@ def resolve_workspace_path(
             ["status", *cli_option_args("--workspace", workspace), "--format", "json"]
         )
         if output.exit_code:
-            raise ValueError(output.stderr or output.stdout)
+            detail = (
+                output.stderr.strip()
+                or output.stdout.strip()
+                or f"ws-ckpt status exited with code {output.exit_code}"
+            )
+            raise ValueError(detail)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
         entry = (

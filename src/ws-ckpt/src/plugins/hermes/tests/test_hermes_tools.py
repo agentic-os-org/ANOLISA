@@ -194,6 +194,49 @@ class TestRunWsCkptCmd:
         assert output == "err msg"
 
     @patch("hermes.tools.subprocess.run")
+    def test_failure_prefers_stderr_over_partial_stdout(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="partial table",
+            stderr="Error [WorkspaceNotFound]: workspace not found: /ws",
+        )
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "list"])
+        assert ok is False
+        assert output == "Error [WorkspaceNotFound]: workspace not found: /ws"
+
+    @patch("hermes.tools.subprocess.run")
+    def test_failure_falls_back_to_stdout_when_stderr_blank(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="Error [SnapshotNotFound]: snapshot not found: snap1",
+            stderr="  ",
+        )
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "rollback"])
+        assert ok is False
+        assert output == "Error [SnapshotNotFound]: snapshot not found: snap1"
+
+    @patch("hermes.tools.subprocess.run")
+    def test_failure_without_output_reports_exit_code(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=2, stdout="", stderr="")
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "status"])
+        assert ok is False
+        assert output == "ws-ckpt exited with code 2"
+
+    @patch("hermes.tools.subprocess.run")
+    def test_signal_termination_reports_signal(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=-9, stdout="", stderr="")
+        ok, output = _run_ws_ckpt_cmd(["ws-ckpt", "checkpoint"])
+        assert ok is False
+        assert output == "ws-ckpt terminated by signal 9"
+
+    @patch("hermes.tools.subprocess.run")
+    def test_success_keeps_stdout_and_falls_back_to_stderr(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok\n", stderr="warning")
+        assert _run_ws_ckpt_cmd(["ws-ckpt", "status"]) == (True, "ok")
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="warning")
+        assert _run_ws_ckpt_cmd(["ws-ckpt", "status"]) == (True, "warning")
+
+    @patch("hermes.tools.subprocess.run")
     def test_timeout(self, mock_run):
         import subprocess
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="ws-ckpt", timeout=240)
@@ -1324,6 +1367,24 @@ class TestHandlerFailurePaths:
     def test_status_cmd_failure(self, _ws, _cmd):
         result = json.loads(handle_ws_ckpt_status({}))
         assert result["success"] is False
+
+    @patch("hermes.tools.subprocess.run")
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_silent_cli_failure_returns_non_empty_error(self, _ws, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="")
+        result = json.loads(handle_ws_ckpt_status({}))
+        assert result == {"success": False, "error": "ws-ckpt exited with code 1"}
+
+    @patch("hermes.tools.subprocess.run")
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_cli_failure_maps_stderr_when_stdout_has_partial_output(self, _ws, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="partial table",
+            stderr="Error [WorkspaceNotFound]: workspace not found: /ws",
+        )
+        result = json.loads(handle_ws_ckpt_status({}))
+        assert result == {"success": False, "error": "Workspace not found."}
 
     # cwd rejection paths
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value='{"success":false,"error":"cwd inside"}')
