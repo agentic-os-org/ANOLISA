@@ -43,6 +43,10 @@ def _collect(runner: Any, root: Path, *rows: bytes) -> dict[str, Any] | None:
         _message(input=1, output=1, totalTokens=True),
         _message(input=1.5, output=1, totalTokens=10),
         _message(input=float("nan"), output=1, totalTokens=10),
+        b'{"type":"message","message":{"usage":{"input":1.0000000000000001,"totalTokens":2}}}',
+        b'{"type":"message","message":{"usage":{"output":1e-400,"totalTokens":2}}}',
+        b'{"type":"message","message":{"usage":{"input":9,"totalTokens":2.0000000000000001}}}',
+        b'{"type":"message","message":{"usage":{"input":1e999999,"totalTokens":1}}}',
         b"[]",
         b'{"type":"message","message":["invalid"]}',
         b'{"type":"message","message":{"usage":"invalid"}}',
@@ -180,3 +184,13 @@ def test_keep_existing_counter_defaults_and_total_gate(
 
 def test_no_usable_round_omits_report(runner: Any, tmp_path: Path) -> None:
     assert _collect(runner, tmp_path, _message(input=True, totalTokens=1)) is None
+
+
+def test_decimal_session_counts_are_exact(runner: Any, tmp_path: Path) -> None:
+    row = (
+        b'{"type":"message","message":{"usage":'
+        b'{"input":9007199254740993.0,"output":2e1,"totalTokens":9007199254741013}}}'
+    )
+    report = _collect(runner, tmp_path, row)
+    assert report is not None
+    assert report["total_tokens"] == 9007199254741013
