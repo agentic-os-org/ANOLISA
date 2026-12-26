@@ -473,7 +473,13 @@ impl ToolRegistry {
         let Some(mgr) = &self.skill_manager else {
             return Vec::new();
         };
-        let disabled = crate::state::load_disabled(crate::state::SKILLS_STATE);
+        let disabled = match crate::state::load_disabled_checked(crate::state::SKILLS_STATE) {
+            Ok(disabled) => disabled,
+            Err(error) => {
+                tracing::warn!(?error, "cannot load skill state; listing no skills");
+                return Vec::new();
+            }
+        };
         mgr.list()
             .await
             .into_iter()

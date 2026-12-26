@@ -61,7 +61,11 @@ impl Tool for SkillTool {
 
         match action {
             "list" => {
-                let disabled = crate::state::load_disabled(crate::state::SKILLS_STATE);
+                let disabled = match crate::state::load_disabled_checked(crate::state::SKILLS_STATE)
+                {
+                    Ok(disabled) => disabled,
+                    Err(error) => return Ok(ToolResult::error(error.to_string())),
+                };
                 let skills = self.manager.list().await;
                 let active_skills: Vec<_> = skills
                     .iter()
@@ -96,7 +100,11 @@ impl Tool for SkillTool {
                     .ok_or("missing 'name' parameter for 'invoke' action")?;
 
                 // Check if skill is disabled
-                let disabled = crate::state::load_disabled(crate::state::SKILLS_STATE);
+                let disabled = match crate::state::load_disabled_checked(crate::state::SKILLS_STATE)
+                {
+                    Ok(disabled) => disabled,
+                    Err(error) => return Ok(ToolResult::error(error.to_string())),
+                };
                 if disabled.contains(name) {
                     return Ok(ToolResult::error(format!(
                         "Skill '{}' is disabled. Use /skills enable {} to re-enable it.",
@@ -331,6 +339,43 @@ mod tests {
         assert!(result
             .output
             .contains("ALWAYS resolve absolute paths from this base directory"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_skill_state_keeps_disabled_skill_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join(".copilot-shell/skills/demo");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n\nYou are demo.\n",
+        )
+        .unwrap();
+        let mgr = make_manager_with_dir(dir.path());
+        mgr.refresh().await;
+        let _trust = trust_skill(&mgr, "demo").await;
+        crate::state::add_disabled(crate::state::SKILLS_STATE, "demo").unwrap();
+        let state = std::path::PathBuf::from(std::env::var_os("COSH_STATES_DIR").unwrap())
+            .join(crate::state::SKILLS_STATE);
+        std::fs::write(&state, r#"{"disabled":["de"#).unwrap();
+
+        let registry = crate::tool::ToolRegistry::with_defaults(mgr.clone());
+        assert!(registry.skill_summaries().await.is_empty());
+
+        let tool = SkillTool::new(mgr);
+        let ctx = ToolContext::new(
+            dir.path().to_path_buf(),
+            "test".to_string(),
+            dir.path().to_path_buf(),
+        );
+        for params in [
+            serde_json::json!({"action": "invoke", "name": "demo"}),
+            serde_json::json!({"action": "list"}),
+        ] {
+            let result = tool.invoke(params, &ctx).await.unwrap();
+            assert!(result.is_error, "{}", result.output);
+            assert!(!result.output.contains("demo"), "{}", result.output);
+        }
     }
 
     #[tokio::test]
