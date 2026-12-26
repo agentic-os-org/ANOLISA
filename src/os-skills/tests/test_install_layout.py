@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -542,6 +543,51 @@ class InstallLayoutTests(unittest.TestCase):
             (skill / "SKILL.md").read_text(), "---\nname: example\n---\nExample\n"
         )
         self.assertEqual(self.manifest().read_text(), recorded)
+        self.assert_no_staging_leftovers(directory)
+
+    def test_install_does_not_commit_when_previous_receipt_read_fails(self) -> None:
+        directory = self.root / "custom skills"
+        skill = self.assert_install(directory, SKILLS_DIR=directory)
+        recorded = self.manifest().read_text()
+        second = self.source / "category/second"
+        second.mkdir()
+        (second / "SKILL.md").write_text("---\nname: second\n---\n")
+        self.catalog.write_text("category/second\n")
+        cat = shutil.which("cat")
+        sort = shutil.which("sort")
+        self.assertIsNotNone(cat, "requires cat")
+        self.assertIsNotNone(sort, "requires sort")
+        (self.tools / "cat").write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            "  case \"$arg\" in\n"
+            "    *install-manifest.new) ;;\n"
+            "    *install-manifest) echo 'cat: simulated read failure' >&2; exit 1 ;;\n"
+            "  esac\n"
+            "done\n"
+            f"exec {shlex.quote(cat)} \"$@\"\n"
+        )
+        (self.tools / "cat").chmod(0o755)
+        (self.tools / "sort").write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            "  case \"$arg\" in\n"
+            "    */install-manifest) echo 'sort: simulated read failure' >&2; exit 2 ;;\n"
+            "  esac\n"
+            "done\n"
+            f"exec {shlex.quote(sort)} \"$@\"\n"
+        )
+        (self.tools / "sort").chmod(0o755)
+
+        result = self.make(SKILLS_DIR=directory)
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("simulated read failure", result.stderr)
+        self.assertEqual(self.manifest().read_text(), recorded)
+        self.assertEqual(
+            (skill / "SKILL.md").read_text(), "---\nname: example\n---\nExample\n"
+        )
+        self.assertFalse((self.installed(directory) / "second").exists())
         self.assert_no_staging_leftovers(directory)
 
     def test_install_interrupted_after_the_receipt_is_published_stays_committed(
