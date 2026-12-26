@@ -85,6 +85,19 @@ pub fn relative_to_mount(mount: &MountPoint, target: &Path) -> String {
         .unwrap_or_else(|_| target.to_string_lossy().into_owned())
 }
 
+/// Returns true when `target` is, or lies inside, a reserved top-level segment
+/// under `mount.root` (`.anolisa`, `.git`, `.gitignore`, `.gitattributes`,
+/// etc.). `.github` and ordinary user content return false, matching
+/// [`resolve_path`].
+pub(crate) fn is_reserved_mount_path(mount: &MountPoint, target: &Path) -> bool {
+    target
+        .strip_prefix(&mount.root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(is_reserved_first_segment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +167,26 @@ mod tests {
         assert!(is_reserved_first_segment(".gitmodules"));
         assert!(!is_reserved_first_segment("notes"));
         assert!(!is_reserved_first_segment(".github"));
+    }
+
+    #[test]
+    fn is_reserved_mount_path_matches_reserved_roots_only() {
+        let (_t, mp) = setup();
+        assert!(!is_reserved_mount_path(&mp, &mp.root));
+        assert!(is_reserved_mount_path(&mp, &mp.root.join(".anolisa")));
+        assert!(is_reserved_mount_path(
+            &mp,
+            &mp.root.join(".anolisa/audit.log")
+        ));
+        assert!(is_reserved_mount_path(&mp, &mp.root.join(".git")));
+        assert!(is_reserved_mount_path(&mp, &mp.root.join(".git/HEAD")));
+        assert!(is_reserved_mount_path(&mp, &mp.root.join(".gitignore")));
+        assert!(is_reserved_mount_path(&mp, &mp.root.join(".gitattributes")));
+        assert!(!is_reserved_mount_path(
+            &mp,
+            &mp.root.join(".github/ci.yml")
+        ));
+        assert!(!is_reserved_mount_path(&mp, &mp.root.join("notes/a.md")));
     }
 
     #[test]
