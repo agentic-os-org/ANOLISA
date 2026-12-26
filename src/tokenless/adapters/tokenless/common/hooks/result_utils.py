@@ -72,6 +72,20 @@ def process_result(value: object) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
+
+
+def _has_error_value(value: object) -> bool:
+    """Return True for non-empty error values.
+
+    Treats ``None``, ``False``, ``0``, empty/whitespace strings, ``[]``, and
+    ``{}`` as benign rather than active error signals.
+    """
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
+
+
 def result_status(status: str, is_error: bool, process: dict | None) -> str:
     status = str(status).lower()
     if status in {"error", "interrupted", "denied"}:
@@ -79,7 +93,7 @@ def result_status(status: str, is_error: bool, process: dict | None) -> str:
     if is_error or (
         process is not None
         and (
-            process.get("error") is not None
+            _has_error_value(process.get("error"))
             or process.get("exit_code") not in (None, 0)
             or process.get("exitCode") not in (None, 0)
             or extract_exit_code(process) not in (None, 0)
@@ -98,7 +112,7 @@ def extract_exit_code(envelope: object, data: dict | None = None) -> int | None:
     for source in sources:
         if not isinstance(source, dict):
             continue
-        for key in ("exit_code", "exitCode", "returncode", "return_code"):
+        for key in _EXIT_CODE_KEYS:
             value = source.get(key)
             if isinstance(value, int) and not isinstance(value, bool):
                 return value
@@ -147,11 +161,14 @@ def post_tool_payload_fields(
     """Return ``(content, exit_code, replace_output)`` keeping stream slots aligned."""
     process = _envelope_behind(result)
     host_envelope = process if is_process_envelope(process) else None
-    exit_code = result.exit_code
-    if exit_code is None:
-        exit_code = extract_exit_code(
-            host_envelope if host_envelope is not None else result.envelope, data
-        )
+    if result.origin == "command_output":
+        exit_code = result.exit_code
+        if exit_code is None:
+            exit_code = extract_exit_code(
+                host_envelope if host_envelope is not None else result.envelope, data
+            )
+    else:
+        exit_code = None
 
     if result.field is not None and (
         result.replace_output or result.status != "error"

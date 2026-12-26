@@ -113,7 +113,7 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         field is not None or not isinstance(raw, (dict, list)),
-        exit_code=raw_exit if has_host_exit else None,
+        exit_code=raw_exit if has_host_exit and tool in SHELL_TOOLS else None,
         text_slot=is_text_slot,
     )
 
