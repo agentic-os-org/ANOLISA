@@ -98,6 +98,40 @@ def test_conflicting_batch_selectors_launch_neither_backend(
 
 
 @pytest.mark.parametrize(
+    "selection",
+    [
+        ["--batch", "--tag", "general"],
+        ["--tasks", "T002"],
+        ["--tasks-file", "selected.txt"],
+        ["--range", "1-2"],
+        ["--prefix", "T"],
+        ["--tag", "general"],
+        ["--filter", "mail"],
+    ],
+)
+def test_single_task_cannot_be_ignored_or_override_a_batch_selector(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selection: list[str],
+) -> None:
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "task.yaml").write_text("task_id: T001\n", encoding="utf-8")
+    monkeypatch.setattr(run_task_compare, "TASKS_DIR", tmp_path)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(sys, "argv", ["run_task_compare.py", "T001", *selection])
+
+    with pytest.raises(SystemExit) as exc:
+        run_task_compare.main()
+
+    run.assert_not_called()
+    assert exc.value.code == 2
+    assert "--batch" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
     ("flag", "value"),
     [
         ("--parallel", "0"),

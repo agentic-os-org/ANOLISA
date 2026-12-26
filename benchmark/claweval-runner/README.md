@@ -1059,6 +1059,11 @@ and preserves its metadata/grouping/order.
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
 
+For `scripts/run_task_compare.py`, pass a single task as a positional
+argument. For a batch, use `--batch` with a selector such as `--tasks T001 T002`.
+The script rejects a positional task with `--batch` or a batch selector
+without `--batch` before starting either backend.
+
 In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
 `--model-id` enters direct-credential mode and requires all three to be
 non-blank (exiting with status 2 instead of falling back to

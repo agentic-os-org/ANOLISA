@@ -872,6 +872,11 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
 
+使用 `scripts/run_task_compare.py` 时，单个任务名作为位置参数传入。
+批量运行时，使用 `--batch` 并指定筛选条件，例如 `--tasks T001 T002`。
+如果同时传入位置参数和 `--batch`，或指定批量筛选条件却未传入 `--batch`，
+脚本会在启动任一后端前报错。
+
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
 不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空

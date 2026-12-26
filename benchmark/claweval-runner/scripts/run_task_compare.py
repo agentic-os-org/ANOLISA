@@ -512,7 +512,6 @@ Single-task mode (default):
   %(prog)s T009zh_contact_lookup --mode native
 
 Batch mode:
-  %(prog)s --batch
   %(prog)s --batch --tasks T001zh_email_triage T002zh_invoice --parallel 4
   %(prog)s --batch --range 1-10 --prefix T
   %(prog)s --batch --tag general
@@ -550,6 +549,14 @@ Batch mode:
                         help="Path to config.yaml")
 
     args = parser.parse_args()
+
+    if args.batch and args.task is not None:
+        parser.error("use --tasks instead of a positional task with --batch")
+    selectors = (
+        args.tasks, args.tasks_file, args.range_str, args.prefix, args.tag, args.filter_str
+    )
+    if not args.batch and any(value is not None for value in selectors):
+        parser.error("batch task selectors require --batch")
 
     if args.parallel <= 0:
         print(f"--parallel must be a positive integer, got {args.parallel}", file=sys.stderr)
