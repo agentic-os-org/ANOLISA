@@ -45,7 +45,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -156,7 +156,7 @@ def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
     # An ID can identify several tools. Count requests and replies separately
     # so a repeated name or a duplicate result cannot displace a later match.
     calls: dict[str, dict[str, int | None]] = defaultdict(dict)
-    replies: dict[str, Counter[str]] = defaultdict(Counter)
+    replies: dict[str, dict[str, int | None]] = defaultdict(dict)
     # Looking backwards lets us spot a reply that follows a request in
     # recorded time even though the request appears later in the file.
     future: dict[str, tuple[datetime, Decimal]] = {}
@@ -169,7 +169,9 @@ def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
         if message.get("role") == "toolResult":
             name = message.get("toolName")
             key = message.get("toolCallId")
-            replies[key][name if isinstance(name, str) else ""] += 1
+            label = name if isinstance(name, str) else ""
+            results = replies[key]
+            results[label] = index if label not in results else None
             if key in future:
                 end = _event_time(_session_timestamp(event))
                 if end is not None and future[key] < end:
@@ -198,17 +200,27 @@ def _pairing_order(events: list[dict]) -> Iterator[tuple[dict, bool]]:
         ):
             key = message.get("toolCallId")
             tools = calls.get(key, {})
-            counts = replies[key]
+            results = replies[key]
             name = message.get("toolName")
             call = None
-            if len(tools) == 1 and len(counts) == 1 and counts.total() == 1:
-                # Keep ID-only matching for a single request.
-                call = next(iter(tools.values()))
+            if len(tools) == 1:
+                tool, request = next(iter(tools.items()))
+                if len(results) == 1 and next(iter(results.values())) is not None:
+                    # A lone legacy reply can still match by ID.
+                    call = request
+                elif request is not None and tool:
+                    # A stray reply must not consume the only request before
+                    # its exact match. Earlier rows still need timestamp proof.
+                    match = results.get(tool)
+                    if match is not None:
+                        require_name = match > request
+                        if index == match:
+                            call = request
             elif len(tools) > 1 and isinstance(name, str) and name and name in tools:
                 # Even if we cannot move this row, it must not answer
                 # a different tool that happens to be pending now.
                 require_name = True
-                if counts[name] == 1:
+                if results[name] is not None:
                     call = tools[name]
             if index in early and call is None:
                 # ID-only fallback could credit the pending sibling.

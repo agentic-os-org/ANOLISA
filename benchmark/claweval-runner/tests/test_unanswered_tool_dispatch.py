@@ -208,6 +208,62 @@ def test_reordered_parallel_results_remain_bound_to_their_calls(tmp_path: Path) 
     } == {"first": (500, "first"), "second": (200, "second"), "missing": (500, "")}
 
 
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("other", ["list", None])
+def test_single_call_prefers_its_named_reply(
+    tmp_path: Path, early: bool, failed: bool, other: str | None
+) -> None:
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    request = _message("assistant", [call], 1)
+    orphan = _message("toolResult", [{"type": "text", "text": "inbox"}], 2)
+    orphan["message"].update(toolCallId="x", isError=not failed)
+    if other:
+        orphan["message"]["toolName"] = other
+    actual = _message("toolResult", [{"type": "text", "text": "read"}], 3)
+    actual["message"].update(toolCallId="x", toolName="lookup", isError=failed)
+    rows = [actual, request, orphan] if early else [request, orphan, actual]
+
+    events, meta = _convert(tmp_path, rows)
+    assert meta["tool_dispatches"] == 1
+    assert len([e for e in events if e["type"] == "message"]) == 3
+    (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
+    assert dispatch["response_status"] == (500 if failed else 200)
+    assert dispatch["response_body"] == "read"
+
+
+def test_older_named_result_does_not_block_a_legacy_reply(tmp_path: Path) -> None:
+    old = _message("toolResult", [{"type": "text", "text": "old"}], 0)
+    old["message"].update(toolCallId="x", toolName="lookup", isError=True)
+    call = {"type": "toolCall", "id": "x", "name": "lookup", "arguments": {}}
+    reply = _message("toolResult", [{"type": "text", "text": "current"}], 2)
+    reply["message"]["toolCallId"] = "x"
+
+    events, _ = _convert(tmp_path, [old, _message("assistant", [call], 1), reply])
+    (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
+    assert dispatch["response_status"] == 200
+    assert dispatch["response_body"] == "current"
+
+
+def test_unrelated_success_cannot_credit_a_failed_mcporter_call(tmp_path: Path) -> None:
+    call = {
+        "type": "toolCall",
+        "id": "x",
+        "name": "exec",
+        "arguments": {"command": "mcporter call lookup account:42"},
+    }
+    other = _message("toolResult", [{"type": "text", "text": "ok"}], 1)
+    other["message"].update(toolCallId="x", toolName="list")
+    reply = _message("toolResult", [{"type": "text", "text": "offline"}], 2)
+    reply["message"].update(toolCallId="x", toolName="exec", isError=True)
+
+    events, _ = _convert(tmp_path, [_message("assistant", [call], 0), other, reply])
+    assert [
+        (e["tool_name"], e["response_status"], e["response_body"])
+        for e in events if e["type"] == "tool_dispatch"
+    ] == [("exec", 500, "offline"), ("lookup", 500, "offline")]
+
+
 def test_orphan_cannot_displace_an_existing_match(tmp_path: Path) -> None:
     orphan = _message("toolResult", [{"type": "text", "text": "old"}], 3)
     result = _message("toolResult", [{"type": "text", "text": "actual"}], 2)
