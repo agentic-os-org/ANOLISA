@@ -8,6 +8,7 @@ vi.mock("fs", async (importOriginal) => {
     rmdirSync: vi.fn(),
     accessSync: vi.fn(),
     statSync: vi.fn(),
+    lstatSync: vi.fn(),
   };
 });
 
@@ -25,7 +26,7 @@ vi.mock("../persist.js", () => ({
   loadPersistedConfig: vi.fn(() => ({})),
 }));
 
-import { accessSync, mkdirSync, rmdirSync, statSync } from "fs";
+import { accessSync, lstatSync, mkdirSync, rmdirSync, statSync } from "fs";
 import { runCrontab } from "../commands.js";
 import { LOCK_DIR } from "../cron.js";
 import { handleConfig } from "../handlers.js";
@@ -38,6 +39,7 @@ const mockMkdirSync = vi.mocked(mkdirSync);
 const mockRmdirSync = vi.mocked(rmdirSync);
 const mockAccessSync = vi.mocked(accessSync);
 const mockStatSync = vi.mocked(statSync);
+const mockLstatSync = vi.mocked(lstatSync);
 const mockRunCrontab = vi.mocked(runCrontab);
 
 describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", () => {
@@ -53,6 +55,9 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
     mockMkdirSync.mockImplementation(() => undefined);
     mockAccessSync.mockImplementation(() => undefined);
     mockStatSync.mockReturnValue({ isFile: () => true } as ReturnType<typeof statSync>);
+    mockLstatSync.mockImplementation(() => {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
 
     origManager = pluginState.manager;
@@ -129,6 +134,20 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
       expect(mockMkdirSync).toHaveBeenCalledTimes(1);
       expect(mockRunCrontab).not.toHaveBeenCalled();
       warnSpy.mockRestore();
+    });
+
+    it("keeps the lock diagnostic and warns that removal will not be retried", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("read-only file system"), { code: "EROFS" });
+      });
+
+      const r = await handleConfig("update", "cronSchedules", "set []");
+
+      expect(r.text).toContain("EROFS: read-only file system");
+      expect(r.text).toContain("cron jobs may still be active");
+      expect(r.text).toContain("does not retry removal");
+      expect(mockRunCrontab).not.toHaveBeenCalled();
     });
 
     it("keeps crontab-command failure warning distinct from lock failure on cronSchedules update", async () => {

@@ -806,7 +806,11 @@ assert subprocess.run([shell, script]).returncode == 37
             .output()
             .unwrap();
         assert!(!direct.status.success());
-        assert!(String::from_utf8_lossy(&direct.stderr).contains("Permission denied"));
+        let stderr = String::from_utf8_lossy(&direct.stderr);
+        assert!(stderr.contains("Permission denied"));
+        assert!(stderr.contains("[Landlock] Cannot execute"));
+        assert!(stderr.contains(blocked.to_str().unwrap()));
+        assert!(stderr.contains("No effective file.exec grant"));
         let output = launch(&fixture.policy)
             .args(*mode)
             .args(["--", PYTHON, "-c", script_source])
@@ -821,7 +825,10 @@ assert subprocess.run([shell, script]).returncode == 37
 
         fs::write(
             &fixture.policy,
-            statement("forbid", EXEC, "when", &file(&blocked)),
+            format!(
+                "@message(\"Use the installed program.\")\n{}",
+                statement("forbid", EXEC, "when", &file(&blocked))
+            ),
         )
         .unwrap();
         let denied = launch(&fixture.policy)
@@ -831,7 +838,9 @@ assert subprocess.run([shell, script]).returncode == 37
             .output()
             .unwrap();
         assert!(!denied.status.success());
-        assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(stderr.contains("Permission denied"));
+        assert!(stderr.contains("Cedar explicitly forbids file.exec. Use the installed program."));
         fs::write(&fixture.policy, &policy).unwrap();
     }
 }

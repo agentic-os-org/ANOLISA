@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { enforcesTool, eventHooks, protectsResult, requiresBefore, selectsTool } from "./source-helpers.mjs";
+import { acceptsToolReply, enforcesTool, eventHooks, protectsResult, requiresBefore, selectsTool } from "./source-helpers.mjs";
 import { Admission, degradesAttachment, Instance } from "./client.mjs";
 import { AwError } from "./transport.mjs";
 import { loadDescriptor } from "./deployment.mjs";
@@ -194,7 +194,7 @@ export async function startCodexWorker({
       }
       const { code, stdout, stderr } = response;
       if (code !== 2 && stderr.length) process.stderr.write(stderr);
-      if (tool && !enforcesTool(hook, name, "codex")) continue;
+      if (tool && !acceptsToolReply(hook, name, "codex")) continue;
       if (code === 2) return { code, data: stderr };
       const reply = JSON.parse(stdout);
       if (reply.continue === false && (protects(hook) || hook.step === replacementStep && hook.replace_result) && typeof reply.reason === "string") {

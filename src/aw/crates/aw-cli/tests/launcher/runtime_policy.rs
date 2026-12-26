@@ -46,13 +46,8 @@ fn update(fixture: &Fixture, candidate: &Value, extra: &[&str]) -> Output {
     let path = fixture.root.join("candidate.json");
     let bytes = serde_json::to_vec(candidate).unwrap();
     fs::write(&path, &bytes).unwrap();
-    let mut command = fixture.command();
-    command
-        .args(["update", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder", "--policy"])
-        .arg(&path)
-        .args(extra);
+    let mut command = fixture.agent_command("update", "qoder");
+    command.arg("--policy").arg(&path).args(extra);
     let output = fixture.run(command);
     assert_eq!(fs::read(path).unwrap(), bytes);
     output
@@ -415,13 +410,7 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
         if adapter == "qwenpaw" {
             assert!(!fixture.root.join("home/plugins/aw-native").exists());
         }
-        assert_eq!(
-            service
-                .client
-                .call(Operation::Status, Instant::now() + TIMEOUT)
-                .unwrap()["bindings"],
-            0
-        );
+        assert_eq!(service.status()["bindings"], 0);
     }
 }
 
@@ -431,12 +420,8 @@ fn reload_optin_rejects_unverified_native_modes_before_starting_a_service() {
         let fixture = Fixture::new();
         let document = fixture.document();
         fixture.save(&document);
-        let mut command = fixture.command();
-        command
-            .args(["run", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder", "--reloadable"]);
-        command.args(["--", option]);
+        let mut command = fixture.agent_command("run", "qoder");
+        command.args(["--reloadable", "--", option]);
         let output = fixture.run(command);
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr)
@@ -446,28 +431,22 @@ fn reload_optin_rejects_unverified_native_modes_before_starting_a_service() {
     }
 }
 
+fn start_qoder(fixture: &Fixture) -> (Value, Service, Process) {
+    let baseline = reloadable_document(fixture, "qoder");
+    let service = Service::start(fixture, &baseline);
+    let mut launch = fixture.agent_command("run", "qoder");
+    launch
+        .arg("--reloadable")
+        .env("FAKE_RELOAD_ADAPTER", "qoder");
+    let process = Process::spawn(fixture, launch);
+    wait(&fixture.root.join("native-ready"));
+    (baseline, service, process)
+}
+
 #[test]
 fn qoder_dynamic_hooks_preserve_permission_and_additional_context() {
     let fixture = Fixture::new();
-    let host = fixture.root.join("reusable host");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/reload_host.py"),
-        &host,
-    )
-    .unwrap();
-    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut baseline = fixture.document();
-    baseline["spec"]["agents"]["qoder"] =
-        json!({"adapter":"qoder", "argv":[host], "qoder":{"sequential":true}});
-    let service = Service::start(&fixture, &baseline);
-    let mut launch = fixture.command();
-    launch
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder", "--reloadable"])
-        .env("FAKE_RELOAD_ADAPTER", "qoder");
-    let process = Process::spawn(&fixture, launch);
-    wait(&fixture.root.join("native-ready"));
+    let (baseline, service, process) = start_qoder(&fixture);
     let identity = active(&service)["process"].clone();
     for (index, decisions) in [
         [
@@ -551,25 +530,7 @@ fn qoder_dynamic_hooks_preserve_permission_and_additional_context() {
 #[test]
 fn qoder_failure_dispatch_releases_tools_even_without_policy_or_valid_result() {
     let fixture = Fixture::new();
-    let host = fixture.root.join("reusable host");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/reload_host.py"),
-        &host,
-    )
-    .unwrap();
-    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut baseline = fixture.document();
-    baseline["spec"]["agents"]["qoder"] =
-        json!({"adapter":"qoder","argv":[host],"qoder":{"sequential":true}});
-    let service = Service::start(&fixture, &baseline);
-    let mut launch = fixture.command();
-    launch
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "qoder", "--reloadable"])
-        .env("FAKE_RELOAD_ADAPTER", "qoder");
-    let process = Process::spawn(&fixture, launch);
-    wait(&fixture.root.join("native-ready"));
+    let (baseline, service, process) = start_qoder(&fixture);
     for (index, failure) in ["failure", "failure", "malformed"].into_iter().enumerate() {
         if index == 1 {
             let mut candidate = baseline.clone();

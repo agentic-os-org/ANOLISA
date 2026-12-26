@@ -10,6 +10,30 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+KERNEL_HEADERS_DIR="${KERNEL_HEADERS_DIR:-/usr/include/linux}"
+
+usage() {
+    printf '%s\n' \
+        'Usage: ./verify-env.sh [-h|--help]' \
+        '' \
+        'Verify Alinux4, Debian, or Ubuntu kernel development prerequisites, headers,' \
+        'tool versions, and compile a temporary test kernel module.'
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --) shift; [ $# -eq 0 ] && break
+            echo "Error: unexpected argument: $1" >&2; usage >&2; exit 2 ;;
+        -*) echo "Error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *)  echo "Error: unexpected argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+
 PASS=0
 FAIL=0
 WARN=0
@@ -29,6 +53,48 @@ check_warn() {
     ((WARN++))
 }
 
+query_rpm_version() {
+    local output first_line
+    output=$(LC_ALL=C rpm -q --qf '%{VERSION}\n' "$1" 2>/dev/null) || return 1
+    first_line="${output%%$'\n'*}"
+    first_line="${first_line%$'\r'}"
+    [[ "$first_line" =~ [^[:space:]] ]] || return 2
+    printf '%s\n' "$first_line"
+}
+
+print_log_excerpt() {
+    local log_file="$1" max_lines="${2:-5}" lines=() line start=0 i
+    [ -r "$log_file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ [^[:space:]] ]] && lines+=("$line")
+    done < "$log_file"
+    [ "${#lines[@]}" -gt 0 ] || return 0
+    [ "${#lines[@]}" -gt "$max_lines" ] && start=$(( ${#lines[@]} - max_lines ))
+    echo "    Compilation log (last $(( ${#lines[@]} - start )) lines):"
+    for (( i = start; i < ${#lines[@]}; i++ )); do
+        echo "      ${lines[$i]}"
+    done
+}
+
+TEST_DIR=""
+COMPILE_PID=""
+cleanup_test_dir() {
+    if [ -n "$COMPILE_PID" ]; then
+        kill "$COMPILE_PID" 2>/dev/null || true
+        wait "$COMPILE_PID" 2>/dev/null || true
+        COMPILE_PID=""
+    fi
+    if [ -n "$TEST_DIR" ] && [ -d "$TEST_DIR" ]; then
+        rm -rf -- "$TEST_DIR"
+        TEST_DIR=""
+    fi
+}
+trap cleanup_test_dir EXIT
+trap 'cleanup_test_dir; exit 130' INT
+trap 'cleanup_test_dir; exit 143' TERM
+trap 'cleanup_test_dir; exit 129' HUP
+
 echo "========================================"
 echo "  Kernel Development Environment Verification"
 echo "========================================"
@@ -36,75 +102,148 @@ echo ""
 
 # Step 1: System Information
 echo -e "${BLUE}Step 1: System Information${NC}"
-ARCH=$(uname -m)
-KERNEL_VER=$(uname -r)
-echo "  Architecture: $ARCH"
-echo "  Kernel:       $KERNEL_VER"
+ARCH=""
+ARCH_OK=0
+if ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
+    ARCH="${ARCH%%$'\n'*}"
+    ARCH="${ARCH%$'\r'}"
+    [[ "$ARCH" =~ [^[:space:]] ]] && ARCH_OK=1
+fi
+KERNEL_VER=""
+KERNEL_VER_VALID=0
+if KERNEL_VER=$(LC_ALL=C uname -r 2>/dev/null); then
+    KERNEL_VER="${KERNEL_VER%%$'\n'*}"
+    KERNEL_VER="${KERNEL_VER%$'\r'}"
+    is_valid_kernel_ver "$KERNEL_VER" && KERNEL_VER_VALID=1
+fi
+echo "  Architecture: ${ARCH:-unknown}"
+echo "  Kernel:       ${KERNEL_VER:-unknown}"
 
-case "$ARCH" in
-    x86_64|aarch64) check_pass "Architecture supported ($ARCH)" ;;
-    *) check_fail "Unsupported architecture ($ARCH)" ;;
-esac
+if [ "$ARCH_OK" -ne 1 ]; then
+    check_fail "Failed to detect host architecture (uname -m failed)"
+else
+    case "$ARCH" in
+        x86_64|aarch64) check_pass "Architecture supported ($ARCH)" ;;
+        *) check_fail "Unsupported architecture ($ARCH)" ;;
+    esac
+fi
 
-if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
+if [ "$KERNEL_VER_VALID" -ne 1 ]; then
+    check_fail "Failed to detect valid running kernel version (uname -r)"
+fi
+
+if is_alinux_os_release "$OS_RELEASE_FILE"; then
+    OS_NAME=$(read_alinux_os_name "$OS_RELEASE_FILE")
     check_pass "OS: $OS_NAME"
 else
     check_warn "Not Alinux4 system (may still work)"
 fi
 echo ""
 
+PKG_MGR=""
+DEB_ARCH=""
+if PKG_MGR=$(detect_package_query_manager); then
+    if [ "$PKG_MGR" = apt-get ]; then
+        DEB_ARCH=$(detect_debian_architecture) || DEB_ARCH=""
+    fi
+    set_package_lists
+fi
+
 # Step 2: Required Packages
 echo -e "${BLUE}Step 2: Required Packages${NC}"
-PACKAGES=("gcc" "gcc-c++" "make" "binutils" "flex" "bison" "libelf-devel" "openssl-devel" "ncurses-devel" "pahole" "perl" "python3" "kmod")
-
-for pkg in "${PACKAGES[@]}"; do
-    if rpm -q "$pkg" &>/dev/null; then
-        VERSION=$(rpm -q "$pkg" --qf '%{VERSION}\n' 2>/dev/null | head -1)
-        check_pass "$pkg ($VERSION)"
-    else
-        check_fail "$pkg (missing)"
-    fi
-done
+if [ -z "$PKG_MGR" ]; then
+    check_fail "rpm command not found (cannot verify installed packages; install dpkg-query or rpm)"
+elif [ "$PKG_MGR" = apt-get ] && [ -z "$DEB_ARCH" ]; then
+    check_fail "cannot determine native Debian package architecture (dpkg --print-architecture failed)"
+elif [ "$PKG_MGR" = apt-get ]; then
+    for pkg in "${PACKAGES[@]}"; do
+        if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
+            check_pass "$pkg"
+        else
+            check_fail "$pkg (missing)"
+        fi
+    done
+else
+    for pkg in "${PACKAGES[@]}"; do
+        rc=0
+        VERSION=$(query_rpm_version "$pkg") || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            check_pass "$pkg ($VERSION)"
+        elif [ "$rc" -eq 2 ]; then
+            check_fail "$pkg (rpm query returned empty version)"
+        else
+            check_fail "$pkg (missing)"
+        fi
+    done
+fi
 echo ""
 
 # Step 3: Kernel Development Packages
 echo -e "${BLUE}Step 3: Kernel Development Packages${NC}"
-DEVEL_PKG="kernel-devel-$KERNEL_VER"
-HEADERS_PKG="kernel-headers-$KERNEL_VER"
-
-if rpm -q "$DEVEL_PKG" &>/dev/null; then
-    check_pass "$DEVEL_PKG"
+if [ "$KERNEL_VER_VALID" -ne 1 ]; then
+    if [ "$PKG_MGR" = apt-get ]; then
+        check_fail "linux-headers (running kernel version unavailable)"
+    else
+        check_fail "kernel-devel (running kernel version unavailable)"
+        check_fail "kernel-headers (running kernel version unavailable)"
+    fi
+elif [ -z "$PKG_MGR" ]; then
+    check_fail "rpm command not found (cannot verify kernel development packages for $KERNEL_VER)"
+elif [ "$PKG_MGR" = apt-get ] && [ -z "$DEB_ARCH" ]; then
+    check_fail "cannot determine native Debian package architecture (cannot verify ${KERNEL_PACKAGES[*]})"
+elif [ "$PKG_MGR" = apt-get ]; then
+    for pkg in "${KERNEL_PACKAGES[@]}"; do
+        if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
+            check_pass "$pkg"
+        else
+            check_fail "$pkg (missing)"
+        fi
+    done
 else
-    check_fail "$DEVEL_PKG"
-fi
-
-if rpm -q "$HEADERS_PKG" &>/dev/null; then
-    check_pass "$HEADERS_PKG"
-else
-    check_fail "$HEADERS_PKG"
+    for pkg in "${KERNEL_PACKAGES[@]}"; do
+        if rpm -q "$pkg" &>/dev/null; then
+            check_pass "$pkg"
+        else
+            check_fail "$pkg"
+        fi
+    done
 fi
 echo ""
 
 # Step 4: Kernel Build Directory
 echo -e "${BLUE}Step 4: Kernel Build Directory${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -d "$BUILD_DIR" ]; then
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    BUILD_DIR="$KERNEL_BUILD_DIR"
+fi
+if [ "$KERNEL_VER_VALID" -ne 1 ]; then
+    check_fail "Build directory unavailable (running kernel version invalid)"
+elif [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
-    check_pass "Build directory exists: $REAL_PATH"
-    
-    # Check Makefile
-    if [ -f "$BUILD_DIR/Makefile" ]; then
-        check_pass "Kbuild Makefile exists"
+    if [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
+        check_fail "Build directory is not accessible: $REAL_PATH"
     else
-        check_fail "Kbuild Makefile missing"
-    fi
-    
-    # Check Module.symvers
-    if [ -f "$BUILD_DIR/Module.symvers" ]; then
-        check_pass "Module.symvers exists"
-    else
-        check_warn "Module.symvers missing (may affect some modules)"
+        check_pass "Build directory exists: $REAL_PATH"
+        
+        # Check Makefile
+        if [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
+            check_pass "Kbuild Makefile exists"
+        elif [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+            check_fail "Kbuild Makefile symlink is broken"
+        elif [ -f "$BUILD_DIR/Makefile" ]; then
+            check_fail "Kbuild Makefile is not readable"
+        else
+            check_fail "Kbuild Makefile missing"
+        fi
+        
+        # Check Module.symvers
+        if [ -f "$BUILD_DIR/Module.symvers" ] && [ -r "$BUILD_DIR/Module.symvers" ]; then
+            check_pass "Module.symvers exists"
+        elif [ -f "$BUILD_DIR/Module.symvers" ]; then
+            check_warn "Module.symvers is not readable (may affect some modules)"
+        else
+            check_warn "Module.symvers missing (may affect some modules)"
+        fi
     fi
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
     check_fail "Build directory symlink is broken: $BUILD_DIR"
@@ -117,9 +256,16 @@ echo ""
 
 # Keep the probe's exit status; piping through head would mask failures.
 version_line() {
-    local output
-    output=$(LC_ALL=C "$1" --version) || return 1
-    printf '%s\n' "${output%%$'\n'*}"
+    local output first_line
+    if [ "${2:-}" = "--combined" ]; then
+        output=$(LC_ALL=C "$1" --version 2>&1) || return 1
+    else
+        output=$(LC_ALL=C "$1" --version 2>/dev/null) || return 1
+    fi
+    first_line="${output%%$'\n'*}"
+    first_line="${first_line%$'\r'}"
+    [[ "$first_line" =~ [^[:space:]] ]] || return 1
+    printf '%s\n' "$first_line"
 }
 
 # Step 5: Compiler
@@ -135,18 +281,28 @@ if command -v gcc &>/dev/null; then
         check_fail "GCC >= 10.0 required: $GCC_VERSION"
     fi
     
-    # Check GCC plugin support (optional)
-    if [ -d "$(gcc -print-file-name=plugin)" ]; then
-        check_pass "GCC plugins available"
+    # Check GCC plugin support (optional); gcc prints literal "plugin" when absent.
+    if PLUGIN_DIR=$(LC_ALL=C gcc -print-file-name=plugin 2>/dev/null); then
+        PLUGIN_DIR="${PLUGIN_DIR%%$'\n'*}"
+        PLUGIN_DIR="${PLUGIN_DIR%$'\r'}"
+        if [ -n "$PLUGIN_DIR" ] && [ "$PLUGIN_DIR" != "plugin" ] && [[ "$PLUGIN_DIR" = /* ]] && [ -d "$PLUGIN_DIR" ]; then
+            check_pass "GCC plugins available"
+        else
+            check_warn "GCC plugins not found (optional)"
+        fi
     else
-        check_warn "GCC plugins not found (optional)"
+        check_warn "GCC plugins probe failed (optional)"
     fi
 else
     check_fail "GCC not found"
 fi
 
 if command -v cc &>/dev/null; then
-    check_pass "CC linker available"
+    if LC_ALL=C cc --version &>/dev/null; then
+        check_pass "CC linker available"
+    else
+        check_warn "CC linker probe failed"
+    fi
 else
     check_warn "CC linker not found"
 fi
@@ -168,8 +324,8 @@ else
 fi
 
 if command -v kmod &>/dev/null; then
-    if KMOD_VERSION=$(LC_ALL=C kmod --version 2>&1) && [[ -n $KMOD_VERSION ]]; then
-        check_pass "Kmod: ${KMOD_VERSION%%$'\n'*}"
+    if KMOD_VERSION=$(version_line kmod --combined); then
+        check_pass "Kmod: $KMOD_VERSION"
     else
         check_fail "kmod --version failed"
     fi
@@ -178,7 +334,7 @@ else
 fi
 
 if command -v git &>/dev/null; then
-    if GIT_VERSION=$(version_line git) && [[ -n $GIT_VERSION ]]; then
+    if GIT_VERSION=$(version_line git); then
         check_pass "$GIT_VERSION"
     else
         check_warn "git --version failed (optional)"
@@ -188,7 +344,7 @@ else
 fi
 
 if command -v ccache &>/dev/null; then
-    if CCACHE_VERSION=$(version_line ccache) && [[ -n $CCACHE_VERSION ]]; then
+    if CCACHE_VERSION=$(version_line ccache); then
         check_pass "$CCACHE_VERSION"
     else
         check_warn "ccache --version failed (optional)"
@@ -200,15 +356,24 @@ echo ""
 
 # Step 7: Kernel Headers
 echo -e "${BLUE}Step 7: Kernel Headers${NC}"
-HEADER_COUNT=$(ls /usr/include/linux/*.h 2>/dev/null | wc -l)
+HEADER_COUNT=0
+if [ -d "$KERNEL_HEADERS_DIR" ] && [ -r "$KERNEL_HEADERS_DIR" ] && [ -x "$KERNEL_HEADERS_DIR" ]; then
+    shopt -s nullglob
+    for hdr in "$KERNEL_HEADERS_DIR"/*.h; do
+        [ -f "$hdr" ] && [ -r "$hdr" ] && ((HEADER_COUNT++))
+    done
+    shopt -u nullglob
+fi
 if [ "$HEADER_COUNT" -gt 0 ]; then
     check_pass "Kernel headers installed ($HEADER_COUNT files)"
 else
     check_fail "Kernel headers not found"
 fi
 
-if [ -f "/usr/include/linux/version.h" ]; then
+if [ -f "$KERNEL_HEADERS_DIR/version.h" ] && [ -r "$KERNEL_HEADERS_DIR/version.h" ]; then
     check_pass "version.h exists"
+elif [ -f "$KERNEL_HEADERS_DIR/version.h" ]; then
+    check_warn "version.h is not readable"
 else
     check_warn "version.h missing"
 fi
@@ -216,12 +381,24 @@ echo ""
 
 # Step 8: Test Compilation
 echo -e "${BLUE}Step 8: Test Compilation${NC}"
-if ! TEST_DIR=$(mktemp -d) || [ -z "$TEST_DIR" ] || [ ! -d "$TEST_DIR" ]; then
+if [ "$KERNEL_VER_VALID" -ne 1 ]; then
+    check_fail "Skipping test compilation (running kernel version unavailable)"
+elif ! TEST_DIR=$(mktemp -d 2>/dev/null) || [ -z "$TEST_DIR" ] || [ ! -d "$TEST_DIR" ]; then
+    TEST_DIR=""
     check_fail "Cannot create temporary compilation directory"
 else
+    if ABS_TEST_DIR=$(CDPATH= cd -- "$TEST_DIR" 2>/dev/null && pwd); then
+        TEST_DIR="$ABS_TEST_DIR"
+    fi
+    BUILD_LOG="$TEST_DIR/build.log"
     # Keep the caller's directory intact, including when cd or fixture writes fail.
-    if (
-        cd "$TEST_DIR" || exit 1
+    (
+        make_pid=""
+        trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 143' TERM
+        trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 130' INT
+        trap '[ -n "$make_pid" ] && kill "$make_pid" 2>/dev/null || true; exit 129' HUP
+        export TMPDIR="$TEST_DIR"
+        CDPATH= cd -- "$TEST_DIR" || exit 1
         cat > test_module.c << 'EOF' || exit 1
 #include <linux/init.h>
 #include <linux/module.h>
@@ -232,28 +409,43 @@ module_init(test_init);
 module_exit(test_exit);
 EOF
 
-        cat > Makefile << 'EOF' || exit 1
-obj-m += test_module.o
-KERNEL_DIR := /lib/modules/$(shell uname -r)/build
-PWD := $(shell pwd)
+        {
+            printf 'obj-m += test_module.o\n'
+            printf 'KERNEL_DIR := %s\n' "$BUILD_DIR"
+            cat << 'EOF'
 all:
-	make -C $(KERNEL_DIR) M=$(PWD) modules 2>&1
+	$(MAKE) -C "$(KERNEL_DIR)" M="$(CURDIR)" modules 2>&1
 clean:
-	make -C $(KERNEL_DIR) M=$(PWD) clean
+	$(MAKE) -C "$(KERNEL_DIR)" M="$(CURDIR)" clean
 EOF
+        } > Makefile || exit 1
 
-        make -s > /dev/null 2>&1 || exit 2
+        make -s > "build.log" 2>&1 &
+        make_pid=$!
+        wait "$make_pid" || exit 2
+        make_pid=""
         [ -f "test_module.ko" ] || exit 3
-    ); then
+        [ -s "test_module.ko" ] || exit 3
+        [ -r "test_module.ko" ] || exit 4
+    ) &
+    COMPILE_PID=$!
+    wait "$COMPILE_PID"
+    compile_rc=$?
+    COMPILE_PID=""
+    if [ "$compile_rc" -eq 0 ]; then
         check_pass "Test module compiled successfully"
     else
-        case $? in
-            2) check_fail "Test module compilation failed" ;;
+        case "$compile_rc" in
+            2)
+                check_fail "Test module compilation failed"
+                [ -s "$BUILD_LOG" ] && print_log_excerpt "$BUILD_LOG" 5
+                ;;
             3) check_fail "Test module compilation produced no output" ;;
+            4) check_fail "Test module compilation produced unreadable output" ;;
             *) check_fail "Cannot prepare temporary compilation directory" ;;
         esac
     fi
-    rm -rf -- "$TEST_DIR"
+    cleanup_test_dir
 fi
 echo ""
 

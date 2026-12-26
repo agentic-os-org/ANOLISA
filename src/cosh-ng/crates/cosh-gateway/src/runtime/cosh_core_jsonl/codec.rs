@@ -19,6 +19,9 @@ pub struct CoshCoreJsonlCodec {
 impl CoshCoreJsonlCodec {
     /// Creates a codec for one correlated initialization exchange.
     ///
+    /// `max_frame_bytes` bounds each encoded frame including its trailing
+    /// newline, and each decoded frame passed with its line delimiter.
+    ///
     /// # Errors
     ///
     /// Returns `InvalidLimit` when `max_frame_bytes` is zero.
@@ -621,7 +624,9 @@ fn encode_frame<T: Serialize>(
     max_frame_bytes: usize,
 ) -> Result<String, CoshCoreCodecError> {
     let mut frame = serde_json::to_string(value)?;
-    if frame.len() > max_frame_bytes {
+    // The limit covers the bytes written to the wire, delimiter included, so an
+    // encoded frame can never exceed what `decode_frame` accepts.
+    if frame.len().saturating_add(1) > max_frame_bytes {
         return Err(CoshCoreCodecError::FrameTooLarge {
             limit: max_frame_bytes,
         });

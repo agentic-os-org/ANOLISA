@@ -67,6 +67,48 @@ fn parse_deployment(value: Value) -> Deployment {
 }
 
 #[test]
+fn default_binding_uses_the_policy_stem() {
+    use std::path::Path;
+    for (policy, binding) in [
+        ("aw.yaml", "aw.deployment.json"),
+        ("combined.yaml", "combined.deployment.json"),
+        ("aw.yml", "aw.deployment.json"),
+        ("aw.json", "aw.deployment.json"),
+        ("aw", "aw.deployment.json"),
+        (".yaml", ".yaml.deployment.json"),
+        ("aw.local.yaml", "aw.local.deployment.json"),
+        ("aw.", "aw.deployment.json"),
+    ] {
+        let parent = Path::new("policies");
+        assert_eq!(
+            aw_config::default_binding(&parent.join(policy)),
+            parent.join(binding)
+        );
+    }
+}
+
+#[test]
+fn deployment_accepts_an_optional_policy_filename_only() {
+    let mut value = deployment(base("qoder"));
+    assert_eq!(parse_deployment(value.clone()).policy_file(), None);
+    value["policy_file"] = json!("aw.yaml");
+    assert_eq!(
+        parse_deployment(value.clone()).policy_file(),
+        Some("aw.yaml")
+    );
+    for invalid in [
+        json!(""),
+        json!("a/b"),
+        json!("a\0b"),
+        json!("a".repeat(256)),
+        Value::Null,
+    ] {
+        value["policy_file"] = invalid;
+        assert!(Deployment::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn independent_provider_manifests_compile_without_core_knowledge() {
     let policy = ShortPolicy::parse(POLICY).unwrap();
     let expanded = policy
@@ -336,6 +378,56 @@ fn capabilities_bind_only_their_declared_events_and_modes() {
 }
 
 #[test]
+fn only_command_hooks_accept_a_bounded_timeout_and_decision_replies() -> Result<(), aw_config::Error>
+{
+    let deploy = parse_deployment(deployment(base("qoder")));
+    let mut policy = json!({
+        "apiVersion":"aw/v1alpha2", "providers":{},
+        "hooks":{"tool.before":[{"id":"local","command":["/bin/check"],"mode":"enforce"}]}
+    });
+    for timeout in [None, Some(1), Some(55000)] {
+        if let Some(ms) = timeout {
+            policy["hooks"]["tool.before"][0]["timeout_ms"] = json!(ms);
+        }
+        let expanded =
+            ShortPolicy::parse(&serde_json::to_vec(&policy)?)?.expand(&deploy, &[QODER])?;
+        let command =
+            &expanded.configuration().as_value()["spec"]["providers"]["hook-tool.before-0"];
+        assert_eq!(command["timeout_ms"], timeout.unwrap_or(1000));
+        assert_eq!(command["max_output_bytes"], 32);
+        assert!(command.get("reply").is_none());
+    }
+    policy["hooks"]["tool.before"][0]["reply"] = json!("decision");
+    let expanded = ShortPolicy::parse(&serde_json::to_vec(&policy)?)?.expand(&deploy, &[QODER])?;
+    let command = &expanded.configuration().as_value()["spec"]["providers"]["hook-tool.before-0"];
+    assert_eq!(command["reply"], "decision");
+    assert_eq!(command["max_output_bytes"], 65536);
+    let validator = Validator::new()?;
+    for protocol in ["aw-provider/v1alpha2", "native-hook/v1alpha1"] {
+        let mut config = base("qoder");
+        let provider = &mut config["spec"]["providers"]["reviewer"];
+        provider["protocol"] = json!(protocol);
+        provider["reply"] = json!("decision");
+        assert!(validator.parse(&serde_json::to_vec(&config)?).is_err());
+    }
+    for invalid in [json!(0), json!(55001), json!(1.5), json!("1"), Value::Null] {
+        policy["hooks"]["tool.before"][0]["timeout_ms"] = invalid;
+        assert!(ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err());
+    }
+    policy["hooks"]["tool.before"][0]["timeout_ms"] = json!(1000);
+    policy["hooks"]["tool.before"][0]["reply"] = json!("unknown");
+    assert!(ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err());
+    for (key, value) in [("timeout_ms", json!(1000)), ("reply", json!("decision"))] {
+        policy["hooks"]["tool.before"][0] = json!({
+            "id":"bound", "provider":"reviewer", "operation":"inspect_call",
+            "mode":"enforce", (key):value
+        });
+        assert!(ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn command_reason_codes_survive_expansion() -> Result<(), aw_config::Error> {
     let deploy = parse_deployment(deployment(base("qoder")));
     let validator = Validator::new()?;
@@ -400,7 +492,7 @@ fn command_and_provider_hooks_compose_in_delivery_order() {
         spec["providers"][local["provider"].as_str().unwrap()]["transport"]["argv"],
         json!(["/bin/check", "--quiet"])
     );
-    let conflicting = [
+    let chained = [
         POLICY,
         br#"hooks:
   tool.after:
@@ -408,10 +500,13 @@ fn command_and_provider_hooks_compose_in_delivery_order() {
 "#,
     ]
     .concat();
-    assert!(ShortPolicy::parse(&conflicting)
+    let expanded = ShortPolicy::parse(&chained)
         .unwrap()
         .expand(&deploy, &[QODER])
-        .is_err());
+        .unwrap();
+    let steps = &expanded.configuration().as_value()["spec"]["events"]["tool.after"]["steps"];
+    assert_eq!(steps[0]["id"], "summarizer.compact.compact");
+    assert_eq!(steps[1]["id"], "another");
 }
 
 #[test]
@@ -498,5 +593,79 @@ fn inactive_or_overridden_defaults_do_not_require_shell_bindings() {
             expanded.configuration().as_value()["spec"]["providers"]["summarizer"]["config"],
             expected
         );
+    }
+}
+
+#[test]
+fn result_writers_follow_yaml_and_json_order_with_one_shared_budget() {
+    let mut bound = deployment(base("qoder"));
+    let mut cap = bound["capabilities"]["summarizer"]["capabilities"]["compact"].clone();
+    cap["modes"] = json!(["enforce", "best_effort"]);
+    bound["capabilities"]["reviewer"]["capabilities"] = json!({"z": cap, "a": cap});
+    let deploy = parse_deployment(bound.clone());
+    for (source, expected, budget) in [
+        (
+            r#"apiVersion: aw/v1alpha2
+providers:
+  summarizer: {compact: best_effort}
+  reviewer: {z: best_effort, a: enforce}
+hooks:
+  tool.after:
+    - {id: z, provider: reviewer, operation: last, effects: [replace_result], mode: best_effort}
+    - {id: a, provider: reviewer, operation: last, effects: [replace_result], mode: enforce}
+    - {id: observe, command: [/bin/check], timeout_ms: 1250, mode: best_effort}
+"#,
+            vec![
+                "observe",
+                "summarizer.compact.compact",
+                "reviewer.z.compact",
+                "reviewer.a.compact",
+                "z",
+                "a",
+            ],
+            11250,
+        ),
+        (
+            r#"{"apiVersion":"aw/v1alpha2","providers":{"summarizer":{"compact":"best_effort"},"reviewer":{"z":"best_effort","a":"enforce"}}}"#,
+            vec![
+                "summarizer.compact.compact",
+                "reviewer.z.compact",
+                "reviewer.a.compact",
+            ],
+            6000,
+        ),
+        (
+            r#"{"apiVersion":"aw/v1alpha2","providers":{"reviewer":{"a":"enforce","z":"best_effort"},"summarizer":{"compact":"best_effort"}}}"#,
+            vec![
+                "reviewer.a.compact",
+                "reviewer.z.compact",
+                "summarizer.compact.compact",
+            ],
+            6000,
+        ),
+    ] {
+        let policy = ShortPolicy::parse(source.as_bytes()).unwrap();
+        let expanded = policy.expand(&deploy, &[QODER]).unwrap();
+        let after = &expanded.configuration().as_value()["spec"]["events"]["tool.after"];
+        let ids: Vec<_> = after["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(after["budget_ms"], budget);
+    }
+    let policy = ShortPolicy::parse(
+        b"apiVersion: aw/v1alpha2\nproviders: {reviewer: {z: enforce, a: enforce}}",
+    )
+    .unwrap();
+    for (timeout, expected) in [(2500., None), (2501., Some(5002)), (40000., Some(55000))] {
+        bound["configuration"]["spec"]["providers"]["reviewer"]["timeout_ms"] = json!(timeout);
+        let expanded = policy
+            .expand(&parse_deployment(bound.clone()), &[QODER])
+            .unwrap();
+        let after = &expanded.configuration().as_value()["spec"]["events"]["tool.after"];
+        assert_eq!(after.get("budget_ms"), expected.map(|v| json!(v)).as_ref());
     }
 }

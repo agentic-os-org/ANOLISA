@@ -1,5 +1,5 @@
 /** Private, bounded bootstrap for NODE_OPTIONS=--import @anolisa/aw-sdk/profile-preload. */
-import { constants } from "node:fs";
+import { constants, writeSync } from "node:fs";
 import { lstat, open, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -174,14 +174,29 @@ async function bootstrap(path) {
     ) {
       await source.activate(connection, { waitForAttach: false });
       if (ready) await receipt(ready);
-      process.once("beforeExit", async () => {
+      const warning = "AW: source_cleanup_unconfirmed\n";
+      let warned = false;
+      function warnCleanup() {
+        if (warned) return;
+        warned = true;
         try {
-          await source.teardown();
+          writeSync(2, warning);
+        } catch {
+          // A closed stderr must not change the application's exit status.
+        }
+      }
+      process.once("beforeExit", async () => {
+        // An unreferenced close can outlive the host.
+        if (source._hasCleanupFailure) warnCleanup();
+        try {
+          await source.teardown(undefined, { ref: Boolean(ready) });
           if (ready) await receipt(ready, true);
         } catch {
-          process.stderr.write("AW: source_cleanup_unconfirmed\n");
-          process.exitCode = 1;
+          warnCleanup();
         }
+      });
+      process.once("exit", () => {
+        if (source._hasCleanupFailure) warnCleanup();
       });
     }
     return source;

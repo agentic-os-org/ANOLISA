@@ -1,6 +1,7 @@
 """Regression tests for kernel-dev/scripts/build-kernel.sh."""
 
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -52,8 +53,11 @@ class TestBuildKernelScript(unittest.TestCase):
             .replace("/etc/os-release", str(os_release))
             .replace('OUTPUT_DIR="/root/rpmbuild"', f'OUTPUT_DIR="{root}/rpmbuild"')
             .replace('WORK_DIR="/root/upstream-kernel"', f'WORK_DIR="{root}/upstream-kernel"')
-            .replace('LOG_FILE="/tmp/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
+            .replace('LOG_FILE="/root/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
         )
+        shutil.copy(SCRIPT.with_name("packages.sh"), root)
+        for tool in ("bash", "dirname", "cut", "grep", "tr"):
+            (fake_bin / tool).symlink_to(shutil.which(tool))
         _write_exe(patched, text)
         return patched, fake_bin, call_log
 
@@ -106,6 +110,146 @@ class TestBuildKernelScript(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
+
+    def test_install_deps_fails_when_yum_install_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            _write_exe(fake_bin / "yum", "#!/bin/sh\nexit 1\n")
+            env = os.environ.copy()
+            env["PATH"] = str(fake_bin)
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -eo pipefail; source "{patched}"; SUDO_CMD=""; install_deps',
+                ],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Failed to install required build dependencies", proc.stdout + proc.stderr)
+            self.assertNotIn("Dependencies installed", proc.stdout)
+
+    def test_install_deps_succeeds_when_yum_install_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            _write_exe(fake_bin / "yum", "#!/bin/sh\nexit 0\n")
+            env = os.environ.copy()
+            env["PATH"] = str(fake_bin)
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -eo pipefail; source "{patched}"; SUDO_CMD=""; install_deps',
+                ],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Dependencies installed", proc.stdout)
+
+    def test_install_srpm_rejects_symlink_and_non_regular_log_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
+            rpm_dir = root / "rpmbuild" / "RPMS" / "x86_64"
+            rpm_dir.mkdir(parents=True)
+            (rpm_dir / "kernel-6.6.0.x86_64.rpm").write_text("rpm", encoding="utf-8")
+            sentinel = root / "sentinel.txt"
+            sentinel.write_text("untouched", encoding="utf-8")
+            log_path = root / "kernel-build.log"
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            log_path.symlink_to(sentinel)
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "srpm"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("Refusing unsafe log file", proc.stdout + proc.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+            log_path.unlink()
+            log_path.mkdir()
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "srpm"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("Refusing unsafe log file", proc.stdout + proc.stderr)
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+    def test_status_uses_os_release_file_override_and_falls_back_to_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "OS_RELEASE_FILE": str(root / "missing-os-release")}
+            proc = subprocess.run(["bash", str(patched), "status"], capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("System detected: x86_64 (unknown)", proc.stdout)
+
+    def test_upstream_rejects_zero_parallel_jobs_before_installing_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
+            _write_exe(fake_bin / "yum", f'#!/bin/sh\necho "yum $*" >> "{call_log}"\nexit 0\n')
+            env = {**os.environ, "PATH": str(fake_bin)}
+            proc = subprocess.run(["bash", str(patched), "upstream", "6.12.9", "0"], capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("Invalid parallel jobs", proc.stdout + proc.stderr)
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+    def test_invalid_kernel_version_stops_before_installing_dependencies(self) -> None:
+        for method, bad_version in (
+            ("srpm", "../evil"),
+            ("srpm", "6.6.102/../../evil"),
+            ("srpm", ".x86_64"),
+            ("srpm", "-bad"),
+            ("srpm", "6.6.102*"),
+            ("upstream", "../evil"),
+        ):
+            with self.subTest(method=method, version=bad_version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
+                _write_exe(
+                    fake_bin / "yum",
+                    f'#!/bin/sh\necho "yum $*" >> "{call_log}"\nexit 0\n',
+                )
+                env = {**os.environ, "PATH": str(fake_bin)}
+                proc = subprocess.run(
+                    ["bash", str(patched), method, bad_version, "2"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
+                self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+    def test_status_reads_srpm_log_from_configured_log_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            log_path = root / "kernel-build.log"
+            log_path.write_text("srpm build line 1\nsrpm build complete\n", encoding="utf-8")
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(["bash", str(patched), "status"], capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            srpm_section = proc.stdout.split("Upstream Build Log:")[0]
+            self.assertIn("srpm build complete", srpm_section)
+            self.assertNotIn("SRPM build log not found", srpm_section)
 
 
 if __name__ == "__main__":

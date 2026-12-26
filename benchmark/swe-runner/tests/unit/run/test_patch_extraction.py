@@ -17,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from swe_runner.run.workspace.git import get_git_revision
 from swe_runner.run.workspace.patches import extract_patch
 
@@ -93,6 +95,37 @@ class TestExtractPatch:
         assert result is not None
         assert "diff --git a/new_module.py b/new_module.py" in result
         assert "+VALUE = 1" in result
+
+    def test_extract_patch_keeps_parent_edits_around_unborn_repositories(self, tmp_path: Path) -> None:
+        repo = tmp_path / "project"
+        base = _init_repo(repo)
+        _run_git(repo, "init", "work/[a]")
+        (repo / "work/[a]/private.txt").write_text("nested data\n", encoding="utf-8")
+        _run_git(repo, "init", "--separate-git-dir", str(tmp_path / "metadata"), "scratch space")
+        _init_repo(repo / "committed")
+        (repo / "foo.py").write_text("print('outer')\n", encoding="utf-8")
+        (repo / "work/a").write_text("literal sibling\n", encoding="utf-8")
+        (repo / ".git/info/exclude").write_text("ignored.txt\n", encoding="utf-8")
+        (repo / "ignored.txt").touch()
+
+        result = extract_patch(work_dir=repo, base_revision=base)
+
+        assert result is not None
+        assert "+print('outer')" in result
+        assert "+literal sibling" in result
+        assert _run_git(repo, "ls-files", "--stage", "committed").stdout.startswith("160000 ")
+        for excluded in ("work/[a]", "scratch space", "committed", "ignored.txt", "nested data"):
+            assert excluded not in result
+
+    def test_unborn_repository_alone_does_not_produce_a_patch(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        base = _init_repo(tmp_path)
+        _run_git(tmp_path, "init", "scratch")
+        (tmp_path / "scratch/notes").write_text("unfinished\n", encoding="utf-8")
+        assert extract_patch(work_dir=tmp_path, base_revision=base) is None
+        assert "PATCH_EXTRACT_FAILED" not in caplog.text
+        assert _run_git(tmp_path, "ls-files").stdout.splitlines() == ["foo.py"]
 
     def test_extract_patch_returns_none_when_clean(self, tmp_path: Path) -> None:
         base_revision = _init_repo(tmp_path)

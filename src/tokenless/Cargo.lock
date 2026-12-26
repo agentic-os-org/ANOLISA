@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-ccr"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "blake3",
  "libc",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-cli"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "chrono",
  "clap",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-compressors"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "csv",
  "html5ever",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-protocol"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -2051,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-python"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "pyo3",
  "serde",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-runtime"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "libc",
  "rtk",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-schema"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "libc",
  "regex",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "tokenless-stats"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "actix-web",
  "blake3",

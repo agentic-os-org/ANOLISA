@@ -46,6 +46,10 @@ RUN dnf localinstall -y /tmp/rpms/*.rpm && \
     dnf clean all && \
     rm -rf /tmp/rpms /var/cache/dnf/*
 
+# Agent-sec-core container startup wrapper
+COPY src/agent-sec-core/container/agent-sec-core.sh /usr/local/lib/anolisa/agent-sec-core.sh
+RUN chmod +x /usr/local/lib/anolisa/agent-sec-core.sh
+
 # Smart entrypoint script
 COPY distribution/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh

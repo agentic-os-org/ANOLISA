@@ -58,6 +58,16 @@ Core 准入规则拒绝原因，保持 `Core::prepare` 和 `Core::execute` 使�
 未配置时使用 `execution.default_event_budget_ms`。原生步骤保留原始语义，不补造
 Provider 效果。
 
+事件声明 `required: true` 或任一适用步骤声明 `assurance: enforce` 时，
+`project` 将 `HookRequirement.required` 设为 `true`。即使所有适用步骤都使用
+`assurance: best_effort`，事件的显式要求仍然生效。对于必需事件，
+`best_effort_only()` 返回 `false`，Descriptor 禁止 `native_fallback`。
+
+仅当事件含有 `enforce` 步骤，且每个匹配任一步骤的目标都匹配至少一个
+`enforce` 步骤时，`ShortPolicy::expand` 才将共享事件标志设为 `true`。
+例如，若只有 Pi 匹配 `enforce` 步骤，OpenClaw 只匹配可选步骤，共享标志
+就为 `false`。投影后，该事件对 Pi 仍然必需。
+
 投影描述期望策略，不携带能力证明。Source 求解和部署编译可结合现有 Admission API
 消费投影；运行时登记与执行继续使用已准入策略。
 
@@ -110,6 +120,10 @@ Profile 身份、能力声明和更严格的服务要求；CLI 从 Adapter 声�
   `ResolveError::UnsatisfiedRequired` 拒绝；可选能力缺失时在
   `ResolvedHookPlan::coverage` 中生成结构化 `CoverageGap`（`Uncovered` 或
   `Degraded`）记录。
+- 必需事件的全部可选效果都不可用时，计划保留具备派发资格的 Source，并在
+  `unavailable_optional_steps` 中列出跳过的步骤。仅负责观察的 `Sight` Source
+  无法派发配置步骤。即使原生命令步骤声明了 `assurance: best_effort`，也必须
+  由 `Native` Source 派发。Python 和 JS Source 均无法派发原生命令。
 - `aw_contracts::source::project_capability_cells`（以及
   `python3 src/aw/scripts/check_matrix.py --cells-json`）在全部 16 个标准语义 Hook
   事件上投影结构化 `16 × 框架` `CapabilityCell` 网格。

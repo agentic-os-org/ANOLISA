@@ -86,9 +86,41 @@ pub(crate) fn is_sensitive_target(token: &str) -> bool {
         || (normalized != lower && matches_sensitive_spelling(&normalized))
 }
 
+/// `/proc/<pid>/...` entries exposing a process's environment, command line,
+/// memory, descriptors, or root filesystem, mirroring the platform audit
+/// guard's `/proc/*/...` rules. That glob's `*` crosses `/`, so the walk
+/// continues below the pid segment to cover `/proc/<pid>/task/<tid>/environ`.
+/// Relative spellings such as `proc/self/environ` are matched too: the
+/// working directory is unknown at assessment time, and the readonly path
+/// rule already refuses relative `proc` spellings for the same reason.
+fn is_sensitive_proc_path(lower: &str) -> bool {
+    let mut segments = lower
+        .trim_start_matches('/')
+        .split('/')
+        .skip_while(|segment| matches!(*segment, "." | ".."));
+    if segments.next() != Some("proc") {
+        return false;
+    }
+    segments.next();
+    let mut opened_dir = false;
+    for segment in segments {
+        if opened_dir {
+            return true;
+        }
+        match segment {
+            "environ" | "cmdline" | "mem" => return true,
+            "fd" | "root" => opened_dir = true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn matches_sensitive_spelling(lower: &str) -> bool {
     let basename = lower.rsplit('/').next().unwrap_or(lower);
-    basename == ".env"
+    is_sensitive_proc_path(lower)
+        || lower.starts_with("/etc/sudoers.d/")
+        || basename == ".env"
         || basename.starts_with(".env.")
         || basename == "id_rsa"
         || basename == "id_ed25519"

@@ -319,7 +319,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_rows < 1 or args.min_chars < 0:
         parser.error("max-rows must be positive and min-chars must be non-negative")
-    since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+    try:
+        since = datetime.datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+    except ValueError:
+        parser.error(f"invalid --since value: {args.since!r}; expected a UTC ISO-8601 timestamp")
     if since.tzinfo is None:
         since = since.replace(tzinfo=datetime.timezone.utc)
     known = []

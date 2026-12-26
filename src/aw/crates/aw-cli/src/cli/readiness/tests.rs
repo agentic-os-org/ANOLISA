@@ -54,6 +54,18 @@ if mode=='unrelated':time.sleep(1);(root/'continued').write_text('unexpected')
             environment: BTreeMap::new(),
         }
     }
+    fn run(&self, command: &CommandSpec) -> Result<ExitStatus> {
+        run(
+            command,
+            &AtomicI32::new(0),
+            &AtomicBool::new(false),
+            Duration::from_secs(2),
+            false,
+            Some(self.ready()),
+            |_| true,
+        )
+    }
+
     fn reaped(&self) {
         let process: Value =
             serde_json::from_slice(&fs::read(self.0.join("process.json")).unwrap()).unwrap();
@@ -88,15 +100,7 @@ fn startup_receipt_is_bound_to_launch_and_private_file() {
 fn readiness_timeout_cancels_and_reaps_owned_agent() {
     let fixture = Fixture::new();
     let started = Instant::now();
-    let result = run(
-        &fixture.command("missing"),
-        &AtomicI32::new(0),
-        &AtomicBool::new(false),
-        Duration::from_secs(2),
-        false,
-        Some(fixture.ready()),
-        |_| true,
-    );
+    let result = fixture.run(&fixture.command("missing"));
     assert!(result.unwrap_err().to_string().contains("startup deadline"));
     assert!(started.elapsed() < Duration::from_secs(4));
     fixture.reaped();
@@ -105,16 +109,7 @@ fn readiness_timeout_cancels_and_reaps_owned_agent() {
 #[test]
 fn successful_native_startup_preserves_exit_status() {
     let fixture = Fixture::new();
-    let status = run(
-        &fixture.command("ready"),
-        &AtomicI32::new(0),
-        &AtomicBool::new(false),
-        Duration::from_secs(2),
-        false,
-        Some(fixture.ready()),
-        |_| true,
-    )
-    .unwrap();
+    let status = fixture.run(&fixture.command("ready")).unwrap();
     assert!(status.success());
     fixture.reaped();
 }
@@ -142,15 +137,7 @@ fn readiness_failure_retains_short_cleanup_with_long_shutdown_grace() {
 #[test]
 fn process_exit_is_not_hook_readiness() {
     let fixture = Fixture::new();
-    let result = run(
-        &fixture.command("early"),
-        &AtomicI32::new(0),
-        &AtomicBool::new(false),
-        Duration::from_secs(2),
-        false,
-        Some(fixture.ready()),
-        |_| true,
-    );
+    let result = fixture.run(&fixture.command("early"));
     assert!(result
         .unwrap_err()
         .to_string()
@@ -161,15 +148,7 @@ fn process_exit_is_not_hook_readiness() {
 #[test]
 fn unrelated_live_pid_cannot_attest_readiness_and_owned_agent_is_reaped() {
     let fixture = Fixture::new();
-    let result = run(
-        &fixture.command("unrelated"),
-        &AtomicI32::new(0),
-        &AtomicBool::new(false),
-        Duration::from_secs(2),
-        false,
-        Some(fixture.ready()),
-        |_| true,
-    );
+    let result = fixture.run(&fixture.command("unrelated"));
     assert!(result.unwrap_err().to_string().contains("does not match"));
     assert!(!fixture.0.join("continued").exists());
     fixture.reaped();
@@ -180,16 +159,7 @@ fn spawn_failure_returns_without_starting_a_readiness_watcher() {
     let fixture = Fixture::new();
     let mut command = fixture.command("ready");
     command.program = fixture.0.join("missing-agent");
-    assert!(run(
-        &command,
-        &AtomicI32::new(0),
-        &AtomicBool::new(false),
-        Duration::from_secs(2),
-        false,
-        Some(fixture.ready()),
-        |_| true
-    )
-    .is_err());
+    assert!(fixture.run(&command).is_err());
     assert!(!fixture.ready().path.exists());
 }
 

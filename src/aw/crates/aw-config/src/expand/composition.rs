@@ -111,6 +111,33 @@ struct EventStep {
     value: Value,
 }
 
+// The shared flag must never require a target that only has best-effort steps.
+// Projection still enforces each applicable step on mixed targets.
+fn required_for_all_targets(steps: &[EventStep], agents: &Value) -> Result<bool, Error> {
+    if !steps.iter().any(|step| step.order != Order::BestEffort) {
+        return Ok(false);
+    }
+    let event_tools = ["*".to_owned()];
+    'targets: for (target, agent) in agents.as_object().ok_or(Error::InvalidSchema)? {
+        let adapter = agent["adapter"].as_str().ok_or(Error::InvalidSchema)?;
+        let mut applies = false;
+        for step in steps {
+            if crate::requirements::matching_step_tools(&step.value, target, adapter, &event_tools)?
+                .is_some()
+            {
+                if step.order != Order::BestEffort {
+                    continue 'targets;
+                }
+                applies = true;
+            }
+        }
+        if applies {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn insert(
     events: &mut BTreeMap<String, Vec<EventStep>>,
     event: &str,
@@ -210,13 +237,16 @@ fn custom_step(
     if providers.contains_key(&provider) {
         return Err(deployment_error(id, "command Provider ID already exists"));
     }
-    providers.insert(
-        provider.clone(),
-        json!({
-            "transport": {"type":"stdio", "location":"agent", "argv":argv},
-            "timeout_ms":1000, "max_output_bytes":32,
-        }),
-    );
+    let mut command = json!({
+        "transport": {"type":"stdio", "location":"agent", "argv":argv},
+        "timeout_ms":row.get("timeout_ms").cloned().unwrap_or_else(|| json!(1000)),
+        "max_output_bytes":crate::MAX_BOOLEAN_BYTES,
+    });
+    if let Some(reply) = row.get("reply") {
+        command["reply"] = reply.clone();
+        command["max_output_bytes"] = json!(crate::MAX_DECISION_BYTES);
+    }
+    providers.insert(provider.clone(), command);
     let default_effect = if row["mode"] == "enforce" && event == "tool.before" {
         "block"
     } else {
@@ -262,11 +292,10 @@ pub(super) fn compile(
         catalog,
         dialect: None,
     };
-    for (id, selections) in selected {
+    for (id, selections) in &policy.order {
         let manifest = specs.get(id).ok_or_else(|| {
             deployment_error(format!("/providers/{id}"), "missing Provider manifest")
         })?;
-        let selections = selections.as_object().ok_or(Error::InvalidSchema)?;
         if selections.is_empty() {
             continue;
         }
@@ -274,7 +303,8 @@ pub(super) fn compile(
         let version = manifest["version"].as_str().ok_or(Error::InvalidSchema)?;
         versions.insert(id.clone(), version.to_owned());
         let mut overrides = Map::new();
-        for (key, mode) in selections {
+        for key in selections {
+            let mode = &selected[id][key];
             let path = format!("/providers/{id}/{key}");
             let cap = &manifest["capabilities"][key];
             if !cap["modes"].as_array().is_some_and(|a| a.contains(mode)) {
@@ -371,36 +401,33 @@ pub(super) fn compile(
         );
     }
     for (event, mut steps) in events {
-        let replaces = |s: &EventStep| {
-            s.value["effects"]
+        // Stable sorting keeps all result writers in declaration order across modes.
+        steps.sort_by_key(|step| {
+            let replaces = step.value["effects"]
                 .as_array()
-                .is_some_and(|a| a.contains(&json!("replace_result")))
-        };
-        steps.sort_by_key(|s| (replaces(s), s.order));
-        if steps.iter().filter(|s| replaces(s)).count() > 1 {
-            // Shell dialect groups partition targets. Two replacements on one target conflict.
-            let mut owners = BTreeSet::new();
-            for s in steps.iter().filter(|s| replaces(s)) {
-                for target in effective["spec"]["agents"]
-                    .as_object()
-                    .ok_or(Error::InvalidSchema)?
-                    .keys()
-                {
-                    if s.value["match"]["agents"]
-                        .as_array()
-                        .is_none_or(|a| a.contains(&json!(target)))
-                        && !owners.insert(target)
-                    {
-                        return Err(deployment_error(
-                            &event,
-                            "multiple result replacement owners for one target",
-                        ));
-                    }
-                }
+                .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_result"));
+            (replaces, (!replaces).then_some(step.order))
+        });
+        let spec = &effective["spec"];
+        let required = required_for_all_targets(&steps, &spec["agents"])?;
+        let mut budget = 0;
+        for step in &steps {
+            let id = step.value["provider"]
+                .as_str()
+                .ok_or(Error::InvalidSchema)?;
+            if let Some(provider) = spec["providers"].get(id) {
+                budget += crate::requirements::positive(&provider["timeout_ms"])?;
             }
         }
-        let required = steps.iter().any(|s| s.order != Order::BestEffort);
-        effective["spec"]["events"][event] = json!({"enabled":true,"required":required,"steps":steps.into_iter().map(|s|s.value).collect::<Vec<_>>()});
+        let mut binding = json!({
+            "enabled":true, "required":required,
+            "steps":steps.into_iter().map(|s|s.value).collect::<Vec<_>>()
+        });
+        let budget = budget.min(crate::DEFAULT_MAX_BUDGET_MS);
+        if budget > crate::requirements::positive(&spec["execution"]["default_event_budget_ms"])? {
+            binding["budget_ms"] = json!(budget);
+        }
+        effective["spec"]["events"][event] = binding;
     }
     Ok(())
 }

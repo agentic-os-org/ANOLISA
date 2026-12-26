@@ -68,3 +68,17 @@ def test_rich_batch_progress_must_be_started_before_recording() -> None:
 
     with pytest.raises(RuntimeError, match="not been started"):
         reporter.record_completion(_result("inst-1", success=False, duration=0.0), workers=1)
+
+
+def test_rich_batch_progress_sanitizes_control_chars_in_description() -> None:
+    progress = MagicMock()
+    progress.__enter__.return_value = progress
+    progress.add_task.return_value = 123
+
+    with (
+        patch("swe_runner.run.execution.batch_progress.Progress", return_value=progress),
+        RichBatchProgress(total_instances=2) as reporter,
+    ):
+        reporter.record_completion(_result("case\nnext", success=True, duration=1.25), workers=3)
+
+    assert progress.update.call_args.kwargs["description"] == "[1/2] case\\x0anext \u2713 (1.2s)"

@@ -56,6 +56,14 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 
 若授权保存后重启失败，安装器会再次检查 gateway 状态。服务已停止或被移除，且没有 gateway 监听时，安装仍会成功退出并提示下次启动生效。配置非法、健康检查超时或 gateway 状态无法核实仍会导致非零退出；插件保持启用，权限也保留在磁盘上。恢复 gateway 服务后，请在空闲时使用相同的 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH` 设置，重新运行 `ws-ckpt plugin install --runtime openclaw`。重装会读取已保存的权限并重试重启。
 
+配置好工作区后，如果 OpenClaw CLI 支持运行时检查，可在同一配置环境下执行以下命令核对工具注册情况。此操作会加载插件，可能触发工作区初始化。
+
+```bash
+openclaw plugins inspect ws-ckpt --runtime --json
+```
+
+确认 `plugin.toolNames` 列出了全部 7 个 `ws-ckpt-*` 工具，其中应包含 `ws-ckpt-status`。即使工具注册失败，插件状态也可能显示为 `loaded`。若诊断信息提到 `contracts.tools`，请检查已安装的 `openclaw.plugin.json` 是否声明了这些工具。仅修改允许列表无法补齐缺失的声明。
+
 ## 自然语言用法（Agent 驱动）
 
 安装 ws-ckpt skill 后，Agent 可通过自然语言操作检查点：
@@ -66,6 +74,12 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 | 回滚 | "撤销所有修改"、"恢复到上一个好的状态" |
 | 列出检查点 | "显示所有保存的状态"、"列出我的检查点" |
 | 差异对比 | "上次保存后改了什么？" |
+
+OpenClaw 检查点和 Hermes 自动检查点需要 ws-ckpt CLI 0.8.0 或更高版本。
+升级后请重启 Agent，刷新缓存的版本检查结果。工作区为空时，插件会说明跳过
+检查点的原因。若因响应丢失而无法确认结果，快照可能已经创建。
+重试前请用 `ws-ckpt list -w <workspace>` 核对快照 ID。
+OpenClaw 只会将确认创建成功的快照加入工作区缓存。
 
 恢复后若被 OpenClaw 阻断，请按[对应版本的恢复说明](troubleshooting.md#回滚-openclaw-工作区可能触发安全阻断)处理。
 
@@ -81,7 +95,9 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 }
 ```
 
-将 `workspace` 设为工作区路径或已注册的工作区 ID。
+在 OpenClaw 或 Hermes 中使用 `ws-ckpt-config` 设置默认 `workspace` 时，
+请输入绝对路径或与注册记录完全匹配的工作区 ID。输入无效时，工具会报错，
+当前工作区和定时快照任务保持原样。
 使用默认目录 `~/.openclaw/workspace` 前，请查看[OpenClaw 版本限制](#插件安装)。
 
 如果更新保存了新目标并返回初始化警告，配置仍会显示新目标。新工作区就绪前，
@@ -98,9 +114,11 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 
 OpenClaw 和 Hermes 同步 `cronSchedules` 时，会管理使用插件生成的快照 ID、消息和 cron 元数据的条目。给手动设置的夜间任务指定自己的快照 ID 或消息，就可以在同一工作区保留独立的快照计划。
 
-同步定时快照时，两个插件都把以 `ws-` 开头且不含路径分隔符的名称视为工作区 ID。
-要指定同名目录，请写成 `./ws-project`。
-当工作区使用 `project` 或 `./project` 这样的相对路径时，两个插件会以同步时 Agent 的工作目录为基准，
+同步定时快照时，两个插件沿用与 CLI `-w` 相同的选择器规则：只有符合生成 ID 格式
+（`ws-` 后跟六位小写十六进制数字，可带 `-2` 这样的碰撞后缀，如 `ws-abc123`、
+`ws-abc123-2`）的名称才按工作区 ID 原样保留；其余裸名称（包括 `ws-project`）
+都按相对目录路径处理。
+如果已有配置使用 `project` 或 `./project` 这样的相对路径，两个插件会以同步时 Agent 的工作目录为基准，
 将绝对路径写入定时任务。即使 cron 从其他目录运行，任务仍指向原工作区。
 下次同步会替换旧版插件用相同相对路径生成的条目。
 如果解析工作区或启动程序时需要用到工作目录，而目录路径不是有效的 UTF-8，插件会停止同步，保留原有定时任务。
@@ -117,6 +135,10 @@ OpenClaw 和 Hermes 同步 `cronSchedules` 时，会管理使用插件生成的�
 前的反斜杠会显示为两个（`-w '/data/a\\%b'`）。
 
 ### Hermes 插件配置
+
+在同一个 Hermes 进程内，并发的 `ws-ckpt-config` 更新会依次执行。
+同时向 `cronSchedules` 添加两条不同的计划时，两条都会保留。
+会话启动时的同步也按相同顺序执行，避免重新安装已成功删除的任务。
 
 Hermes 同步计划时，从 Agent 的 `PATH` 查找 `ws-ckpt`，并将可执行文件的绝对路径
 写入 crontab。使用自定义安装前缀时，先将其 `bin` 目录加入该 `PATH`。
@@ -181,7 +203,18 @@ Hermes 自 2026.6.19 起向工具 handler 传递 `session_id`；更早的版本�
 小数、字符串和显式 null 均无效。`cursor` 必须是非空字符串，显式 null 无效。
 仅传游标时沿用 CLI 的默认页大小 1000。
 
-两个键都不传时，`{}` 保留完整表格及原有
+添加 `"reverse":true` 可从最新快照开始。每次续页都必须重复相同的值；游标与
+方向绑定，省略或改变方向会返回 CLI 错误，不会静默切换顺序：
+
+```json
+{"limit":2,"reverse":true}
+{"limit":2,"cursor":"<next_cursor>","reverse":true}
+```
+
+`reverse` 必须是布尔值；省略或传 `false` 保持最早的快照优先。未传 `limit` 和
+`cursor` 时仍返回完整表格，包括同时传 `reverse` 的情况。
+
+未传 `limit` 或 `cursor` 时，`{}` 保留完整表格及原有
 `{"success":true,"output":"..."}` 响应。显式分页只执行一次 CLI 调用，
 返回 `snapshots` 和 `next_cursor`，不添加 `output` 包装，也不自动遍历。
 分页需要支持该功能的 CLI 和匹配的 daemon；这里不指定未经验证的最低发行版本。

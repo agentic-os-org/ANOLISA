@@ -71,6 +71,14 @@ impl Fixture {
         fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
         profile
     }
+    #[allow(dead_code)]
+    pub fn node() -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join("node"))
+            .find(|candidate| candidate.is_file())
+            .expect("SDK fixtures require Node.js on PATH")
+    }
+
     pub fn action(&self) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/action.py")
     }
@@ -82,6 +90,12 @@ impl Fixture {
             "agents":{"qoder":{"adapter":"qoder","argv":[self.root.join("fake qoder")]}},
             "providers":{},"events":{}}})
     }
+    pub fn with_provider(&self) -> Value {
+        let mut document = self.document();
+        self.provider(&mut document);
+        document
+    }
+
     pub fn native(&self, document: &mut Value, label: &str, behavior: &str) {
         document["spec"]["providers"][label] = json!({"protocol":"native-hook/v1alpha1",
             "transport":{"type":"stdio","location":"agent","argv":[self.python,self.action(),"--root",self.root,"--protocol","native","--label",label,"--behavior",behavior,"--literal",LITERAL]},
@@ -163,6 +177,15 @@ impl Fixture {
             .collect()
     }
 
+    #[allow(dead_code)]
+    pub fn journals(&self) -> impl Iterator<Item = String> {
+        fs::read_dir(self.root.join("state/journal"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .map(|path| fs::read_to_string(path).unwrap())
+    }
+
     pub fn save(&self, document: &Value) {
         fs::write(
             self.root.join("aw.json"),
@@ -184,12 +207,16 @@ impl Fixture {
             );
         command
     }
-    pub fn launch(&self, native: &[&str], settings: Option<&Path>) -> Command {
+    pub fn agent_command(&self, verb: &str, agent: &str) -> Command {
         let mut command = self.command();
         command
-            .args(["run", "--config"])
+            .args([verb, "--config"])
             .arg(self.root.join("aw.json"))
-            .args(["--agent", "qoder"]);
+            .args(["--agent", agent]);
+        command
+    }
+    pub fn launch(&self, native: &[&str], settings: Option<&Path>) -> Command {
+        let mut command = self.agent_command("run", "qoder");
         if let Some(settings) = settings {
             command.arg("--native-settings").arg(settings);
         }

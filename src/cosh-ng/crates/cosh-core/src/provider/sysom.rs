@@ -303,6 +303,7 @@ impl SysomProvider {
             "version": 2,
             "max_tokens": config.max_tokens,
         });
+        super::strip_reasoning(&mut inner);
 
         if let Some(temp) = config.temperature {
             inner["temperature"] = serde_json::json!(temp);
@@ -1111,6 +1112,13 @@ fn region_id_from_zone_id(zone_id: &str) -> Option<String> {
         let suffix = &zone_id[pos + 1..];
         if suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_lowercase()) {
             return Some(zone_id[..pos].to_string());
+        }
+    }
+    // Numeric regions such as `ap-southeast-1a` append the zone letter to the
+    // region ID without a hyphen.
+    if let [.., digit, letter] = zone_id.as_bytes() {
+        if digit.is_ascii_digit() && letter.is_ascii_lowercase() {
+            return Some(zone_id[..zone_id.len() - 1].to_string());
         }
     }
     Some(zone_id.to_string())

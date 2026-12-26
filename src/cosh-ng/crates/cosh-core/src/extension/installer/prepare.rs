@@ -75,6 +75,10 @@ impl ExtensionInstaller {
                     ));
                 }
             };
+            // Uninstall keeps the persisted disabled intent, so a local
+            // reinstall may legitimately land as disabled.
+            let expected_desired_state =
+                expected_desired_state(self.state_dir_override.as_deref(), &parsed.config.name);
             let preflight = ExtensionPreflight {
                 operation_id: operation_id.clone(),
                 action,
@@ -98,7 +102,7 @@ impl ExtensionInstaller {
                 changed: true,
                 diagnostics: parsed.diagnostics.clone(),
                 risk_summary: capability_risk_summary(&parsed, &payload),
-                expected_desired_state: "enabled".to_string(),
+                expected_desired_state,
                 expected_effective_state: "unchanged".to_string(),
                 expected_activation: "next_session".to_string(),
                 reused_consent_reference: None,
@@ -259,16 +263,8 @@ impl ExtensionInstaller {
                 .as_ref()
                 .filter(|_| !consent_required)
                 .map(|metadata| metadata.consent_reference.clone());
-            let expected_desired_state = state::load(self.state_dir_override.as_deref())
-                .map(|loaded| {
-                    if loaded.state.disabled.contains(&parsed.config.name) {
-                        "disabled"
-                    } else {
-                        "enabled"
-                    }
-                })
-                .unwrap_or("unknown")
-                .to_string();
+            let expected_desired_state =
+                expected_desired_state(self.state_dir_override.as_deref(), &parsed.config.name);
             let preflight = ExtensionPreflight {
                 operation_id: operation_id.clone(),
                 action,

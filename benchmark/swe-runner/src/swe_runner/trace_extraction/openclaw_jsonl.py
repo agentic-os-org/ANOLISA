@@ -19,13 +19,18 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
+import shlex
+import stat
+import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterable
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
+from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_time_value
 from swe_runner.trace_extraction.token_counting import count_tokens
 
@@ -33,15 +38,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
 
-# OpenClaw 2026.8.2 keeps transcripts in SQLite and writes no session JSONL at
-# all. A profile that has the SQLite store but no JSONL is not an empty run --
-# it is a run this extractor cannot read, and reporting zero traces for it was
-# indistinguishable from an agent that did nothing.
-_AGENT_SQLITE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
-
-
 _LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DECODER = json.JSONDecoder()
+_NS_FIELDS = ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs")
+_TIME_FIELDS = (*_NS_FIELDS, "timestamp", "created_at", "createdAt", "time")
 
 
 def _logical_records(physical_line: str) -> Iterable[str]:
@@ -63,7 +63,7 @@ def _logical_records(physical_line: str) -> Iterable[str]:
             pos += 1
         try:
             _, end = _DECODER.raw_decode(text, pos)
-        except ValueError:
+        except (ValueError, RecursionError):
             end = start
         if end > boundary.start():
             boundary = _LEGACY_BREAK.search(text, end)
@@ -74,52 +74,118 @@ def _logical_records(physical_line: str) -> Iterable[str]:
         start = boundary.end()
 
 
-def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
-    """Yield decoded records without retaining the entire raw transcript."""
+def _unique_session_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject a turn before a repeated role or usage field can replace the first."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field in OpenClaw record")
+    return fields
+
+
+def _records(handle: TextIO, path: Path, *, warn: bool = True) -> Generator[dict[str, Any], None, None]:
     line_number = 0
-    with path.open("r", encoding="utf-8", errors="surrogateescape") as handle:
-        for physical_line in handle:
-            for raw_line in _logical_records(physical_line):
-                line_number += 1
-                try:
-                    line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
-                    if not line:
-                        continue
-                    entry = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    for physical_line in handle:
+        for raw_line in _logical_records(physical_line):
+            line_number += 1
+            try:
+                line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
+                if not line:
+                    continue
+                entry = json.loads(line, object_pairs_hook=_unique_session_fields)
+            except (ValueError, RecursionError) as exc:
+                if warn:
                     logger.warning(
                         "Skipping malformed OpenClaw JSONL line file=%s line=%s error=%s", path, line_number, exc
                     )
-                    continue
-                if isinstance(entry, dict):
-                    yield entry
+                continue
+            if isinstance(entry, dict):
+                yield entry
+
+
+def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
+    """Stream flat logs directly. Index links, not message bodies, for branched sessions."""
+    with path.open("r", encoding="utf-8-sig", errors="surrogateescape") as handle:
+        initial = os.fstat(handle.fileno())
+        linked = None
+        parents: dict[str, str | None] = {}
+        leaf: str | None = None
+        for entry in _records(handle, path):
+            if entry.get("type") == "session":
+                yield entry
+                continue
+            if linked is None:
+                linked = "parentId" in entry
+            if linked != ("parentId" in entry):
+                raise ExtractionError(f"Mixed linked and flat OpenClaw entries in {path}")
+            if not linked:
+                yield entry
+                continue
+            key, parent = entry.get("id"), entry["parentId"]
+            if not isinstance(key, str) or not key or key in parents:
+                raise ExtractionError(f"Missing or duplicate OpenClaw entry ID in {path}")
+            # Parents precede children, so the walk below cannot encounter a cycle.
+            if parent is not None and (not isinstance(parent, str) or parent not in parents):
+                raise ExtractionError(f"Invalid OpenClaw parent in {path}")
+            parents[key] = parent
+            leaf = key
+
+        if leaf is None:
+            return
+        active: set[str] = set()
+        while leaf is not None:
+            active.add(leaf)
+            leaf = parents[leaf]
+        del parents
+
+        # Reuse the descriptor so a renamed file cannot supply a different suffix.
+        handle.seek(0)
+        for entry in _records(handle, path, warn=False):
+            key = entry.get("id")
+            if entry.get("type") != "session" and isinstance(key, str) and key in active:
+                yield entry
+        final = os.fstat(handle.fileno())
+        if (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
+            raise ExtractionError(f"OpenClaw session changed during analysis: {path}")
 
 
 def _timestamp_ns(entry: dict[str, Any]) -> int | None:
-    for key in ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs"):
+    for key in _TIME_FIELDS:
         value = entry.get(key)
-        if isinstance(value, int):
-            return value
-    for key in ("timestamp", "created_at", "createdAt", "time"):
-        value = entry.get(key)
-        # JSON numbers and their decimal strings use the same epoch units.
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            value = str(value)
-        if isinstance(value, str) and value.strip():
-            return parse_time_value(value)
+        if value is None:
+            continue
+        try:
+            if isinstance(value, bool):
+                raise ValueError("expected a timestamp, got a boolean")
+            if key in _NS_FIELDS:
+                if not isinstance(value, int):
+                    continue
+                instant = value
+            elif isinstance(value, int) and value >= 0:
+                instant = parse_time_value(str(value))
+            elif isinstance(value, str) and value.strip():
+                instant = parse_time_value(value)
+            else:
+                continue
+            # Even a valid ISO fraction can round past year 9999. Check before
+            # this value can displace a usable fallback or affect the window.
+            ns_to_iso(instant)
+            return instant
+        except (ExtractionError, ValueError, OverflowError) as exc:
+            logger.warning("Skipping malformed OpenClaw timestamp field=%s value=%r error=%s", key, value, exc)
     return None
 
 
 def _entry_role(entry: dict[str, Any]) -> str | None:
     role = entry.get("role")
-    if isinstance(role, str):
+    if isinstance(role, str) and role.strip():
         return role
     message = entry.get("message")
     if isinstance(message, dict):
         message_role = message.get("role")
         if isinstance(message_role, str):
             return message_role
-    return None
+    # Only absent roles qualify for the legacy role-less usage fallback.
+    return role if isinstance(role, str) else None
 
 
 def _normalize_part(part: dict[str, Any]) -> dict[str, Any]:
@@ -162,18 +228,20 @@ def _format_assistant_part(part: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
-    parts = entry.get("parts")
-    if not isinstance(parts, list):
-        message = entry.get("message")
-        if isinstance(message, dict):
-            parts = message.get("parts")
-            if not isinstance(parts, list):
-                parts = message.get("content")
-    if isinstance(parts, list):
-        return [_normalize_part(part) for part in parts if isinstance(part, dict)]
+def _normalize_parts(parts: list[Any]) -> list[dict[str, Any]]:
+    return [_normalize_part(part) for part in parts if isinstance(part, dict)]
 
+
+def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    # Empty placeholders should not mask another representation of the
+    # same message. Stop at the first usable list to avoid repeating calls.
+    message = _entry_message(entry)
     content = entry.get("content")
+    for parts in (entry.get("parts"), message.get("parts"), message.get("content"), content):
+        if isinstance(parts, list):
+            blocks = _normalize_parts(parts)
+            if blocks:
+                return blocks
     if isinstance(content, str) and content:
         return [{"type": "text", "content": content}]
 
@@ -181,14 +249,12 @@ def _entry_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(text, str) and text:
         return [{"type": "text", "content": text}]
 
-    message = entry.get("message")
-    if isinstance(message, dict):
-        content = message.get("content")
-        if isinstance(content, str) and content:
-            return [{"type": "text", "content": content}]
-        text = message.get("text")
-        if isinstance(text, str) and text:
-            return [{"type": "text", "content": text}]
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        return [{"type": "text", "content": content}]
+    text = message.get("text")
+    if isinstance(text, str) and text:
+        return [{"type": "text", "content": text}]
 
     return []
 
@@ -231,7 +297,8 @@ def _tool_response_from_entry(entry: dict[str, Any], parts: list[dict[str, Any]]
 
 def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
     usage = entry.get("usage")
-    if not isinstance(usage, dict):
+    # An empty envelope has no measurements. Explicit zero counters still win.
+    if not isinstance(usage, dict) or not usage:
         message = _entry_message(entry)
         if isinstance(message.get("usage"), dict):
             usage = message["usage"]
@@ -241,9 +308,10 @@ def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
     for key in keys:
         value = usage.get(key)
-        if isinstance(value, int) and not isinstance(value, bool):
+        # A negative fraction would otherwise become zero and hide a usable alias.
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return value
-        if isinstance(value, float) and math.isfinite(value):
+        if isinstance(value, float) and math.isfinite(value) and value >= 0:
             return int(value)
     return 0
 
@@ -296,18 +364,17 @@ def _normalize_usage(usage: dict[str, Any]) -> dict[str, int | float]:
 
 
 def _entry_model(entry: dict[str, Any]) -> str | None:
-    for key in ("model", "modelId", "runtimeModel"):
-        value = entry.get(key)
-        if isinstance(value, str) and value:
+    # Use the same definition of a usable name as the CSV grouping step.
+    for value in (
+        entry.get("model"),
+        entry.get("modelId"),
+        entry.get("runtimeModel"),
+        _entry_message(entry).get("model"),
+        _entry_usage(entry).get("model"),
+    ):
+        if isinstance(value, str) and value.strip():
             return value
-    message = entry.get("message")
-    if isinstance(message, dict):
-        value = message.get("model")
-        if isinstance(value, str) and value:
-            return value
-    usage = _entry_usage(entry)
-    value = usage.get("model")
-    return value if isinstance(value, str) and value else None
+    return None
 
 
 def _entry_provider(entry: dict[str, Any]) -> str | None:
@@ -368,6 +435,9 @@ def _is_failed_tool_response(response: dict[str, Any]) -> bool:
         return True
     details = response.get("details")
     if isinstance(details, dict):
+        # A tool can fail before an exit code exists, even with isError false.
+        if details.get("status") in ("failed", "error"):
+            return True
         exit_code = details.get("exitCode")
         if isinstance(exit_code, int):
             return exit_code != 0
@@ -400,16 +470,63 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     return None
 
 
+def _matches_command(command: str, pattern: str) -> bool:
+    # A process substitution can have no spaces around its command.
+    # In that case the original regex cannot see either word boundary.
+    if "<(" not in command and ">(" not in command:
+        if "echo" not in command and "printf" not in command:
+            return bool(re.search(pattern, command))
+        if not re.search(pattern, command):
+            return False
+    # Retain the previous heuristic for command substitutions.
+    if "$(" in command or "`" in command:
+        return bool(re.search(pattern, command))
+    # Keep quoted arguments intact until we know whether one is a shell
+    # script. For other commands do not turn "git diff" into two words.
+    quoted = r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\."""
+    parents: list[str] = []
+    current = ""
+
+    def matches() -> bool:
+        if re.match(r"\s*(?:echo|printf)(?:\s|$)", current):
+            return False
+        shell = re.match(r"\s*(?:[^\s]*/)?(?:sh|bash|dash|zsh|ksh)\s+(?:-\w+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+", current)
+        if shell:
+            try:
+                args = shlex.split(current[shell.end():])
+            except ValueError:
+                return bool(re.search(pattern, current))
+            # Only the first word after -c is a script. The rest is data.
+            return bool(args) and _matches_command(args[0], pattern)
+        masked = re.sub(quoted, "_", current, flags=re.DOTALL)
+        if "'" in masked or '"' in masked:
+            return bool(re.search(pattern, current))
+        return bool(re.search(pattern, masked))
+
+    for part in re.split(rf"({quoted}|[;&|\n()])", command, flags=re.DOTALL):
+        if not part:
+            continue
+        if part not in (";", "&", "|", "\n", "(", ")"):
+            current += part
+            continue
+        if matches():
+            return True
+        if part == "(":
+            parents.append(current)
+        current = parents.pop() if part == ")" and parents else ""
+    return matches()
+
+
 def _is_pytest_command(command: str) -> bool:
-    return bool(re.search(r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)", command))
+    return _matches_command(command, r"(^|[\s;&|])(?:python\s+-m\s+)?(?:pytest|py\.test)(\s|$)")
 
 
 def _is_git_diff_command(command: str) -> bool:
-    return bool(re.search(r"(^|[\s;&|])git\s+diff(\s|$)", command))
+    return _matches_command(command, r"(^|[\s;&|])git\s+diff(\s|$)")
 
 
 def _is_search_command(command: str) -> bool:
-    return bool(re.search(r"(^|[\s;&|])(?:rg|grep)(\s|$)", command))
+    return _matches_command(command, r"(^|[\s;&|])(?:rg|grep)(\s|$)")
 
 
 def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
@@ -478,6 +595,11 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
                 tool_result_chars += response_text_metrics["tool_response_chars"]
                 tool_result_lines += response_text_metrics["tool_response_lines"]
                 tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]
+
+            # Older usage records may omit the role. Tool results must stay
+            # pending until the next model turn, even if they carry usage.
+            if role is not None and role != "assistant":
+                continue
 
             raw_usage = _entry_usage(entry)
             usage = _normalize_usage(raw_usage)
@@ -612,19 +734,46 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
     }
 
 
+def _profile_path_mode(path: Path) -> int:
+    """Treat absent optional paths as missing, not inaccessible ones."""
+    try:
+        return path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError as exc:
+        raise ExtractionError(f"Cannot inspect OpenClaw path {path}: {exc}") from exc
+
+
+def _profile_entries(directory: Path, *, optional: bool = True) -> list[Path]:
+    # Path.glob suppresses scan errors. Once a directory is present, even
+    # an error midway through enumeration must abort the whole collection.
+    if optional and not stat.S_ISDIR(_profile_path_mode(directory)):
+        return []
+    try:
+        return sorted(directory.iterdir())
+    except OSError as exc:
+        raise ExtractionError(f"Cannot scan OpenClaw directory {directory}: {exc}") from exc
+
+
 def _session_files_in_profile(profile_dir: Path) -> list[Path]:
-    return sorted(profile_dir.glob("agents/*/sessions/*.jsonl"))
+    agents = _profile_entries(profile_dir / "agents")
+    # OpenClaw writes <id>.trajectory.jsonl beside the transcript. Counting
+    # that sidecar as a session also masks the SQLite-only diagnostic.
+    sessions = [
+        path
+        for agent in agents
+        for path in _profile_entries(agent / "sessions")
+        if path.match("*.jsonl") and not path.match("*.trajectory.jsonl")
+    ]
+    if not sessions:
+        _reject_sqlite_only_profile(profile_dir, agents)
+    return sessions
 
 
-def _reject_sqlite_only_profile(profile_dir: Path) -> None:
-    """Fail when a profile stores its transcript somewhere this reader cannot see.
-
-    Raises:
-        ExtractionError: The profile holds an agent SQLite store but no session
-            JSONL, so a silently empty trace set could be mistaken for a run
-            with nothing to record.
-    """
-    stores = sorted(profile_dir.glob(_AGENT_SQLITE_GLOB))
+def _reject_sqlite_only_profile(profile_dir: Path, agents: list[Path]) -> None:
+    """Don't mistake SQLite-only transcripts for an empty run."""
+    candidates = (agent / "agent/openclaw-agent.sqlite" for agent in agents)
+    stores = [store for store in candidates if _profile_path_mode(store)]
     if not stores:
         return
     raise ExtractionError(
@@ -635,36 +784,57 @@ def _reject_sqlite_only_profile(profile_dir: Path) -> None:
     )
 
 
+def resolve_trace_path(value: str | Path, *, label: str) -> Path:
+    """Validate and resolve a trace path without misexpanding ``./~/...`` or blank HOME."""
+    raw = os.fspath(value)
+    if not raw.strip():
+        raise ExtractionError(f"Invalid {label}: path must be non-empty")
+    if any(unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ExtractionError(f"Invalid {label}: path must not contain control characters")
+    if not raw.startswith("~"):
+        path = Path(raw)
+        if str(path).startswith("~"):
+            return Path.cwd() / path
+        return path
+    try:
+        return expand_home_path(raw)
+    except ValueError as exc:
+        raise ExtractionError(f"Invalid {label}: {exc}") from exc
+
+
 def _iter_session_files(
     profiles_root: Path | None,
     profile_dirs: Iterable[str | Path] | None,
 ) -> list[Path]:
+    if profile_dirs is None:
+        if profiles_root is None:
+            return []
+        profiles_root = resolve_trace_path(profiles_root, label="profiles_root")
+        if not _profile_path_mode(profiles_root):
+            logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
+            return []
+        candidates: Iterable[Path] = _profile_entries(profiles_root, optional=False)
+    else:
+        candidates = [resolve_trace_path(path, label="profile_dirs") for path in profile_dirs]
+
     session_files: list[Path] = []
-
-    if profile_dirs is not None:
-        for raw_profile_dir in profile_dirs:
-            profile_dir = Path(raw_profile_dir).expanduser()
-            if not profile_dir.exists():
-                logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
-                continue
-            found = _session_files_in_profile(profile_dir)
-            if not found:
-                _reject_sqlite_only_profile(profile_dir)
-            session_files.extend(found)
-        return sorted(dict.fromkeys(session_files))
-
-    if profiles_root is None:
-        return []
-
-    profiles_root = profiles_root.expanduser()
-    if not profiles_root.exists():
-        logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
-        return []
-    for profile_dir in sorted(path for path in profiles_root.iterdir() if path.is_dir()):
-        found = _session_files_in_profile(profile_dir)
-        if not found:
-            _reject_sqlite_only_profile(profile_dir)
-        session_files.extend(found)
+    seen_profiles: set[Path] = set()
+    for profile_dir in candidates:
+        mode = _profile_path_mode(profile_dir)
+        if not mode:
+            logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
+            continue
+        if not stat.S_ISDIR(mode):
+            continue
+        # Use the resolved path for identity but retain the selected path in each trace.
+        try:
+            resolved = profile_dir.resolve()
+        except OSError as exc:
+            raise ExtractionError(f"Cannot resolve OpenClaw profile {profile_dir}: {exc}") from exc
+        if resolved in seen_profiles:
+            continue
+        seen_profiles.add(resolved)
+        session_files.extend(_session_files_in_profile(profile_dir))
     return sorted(session_files)
 
 
@@ -693,25 +863,37 @@ def iter_openclaw_jsonl_traces(
 ) -> list[dict[str, Any]]:
     """Return OpenClaw JSONL traces matching explicit sessions or a time window."""
     traces: list[dict[str, Any]] = []
-    root = Path(profiles_root).expanduser() if profiles_root is not None else None
-    for session_file in _iter_session_files(root, profile_dirs):
+    root = resolve_trace_path(profiles_root, label="profiles_root") if profiles_root is not None else None
+    # Aliases can supply different fallback session or agent IDs. Only a
+    # matching path may claim the file, preferring direct paths on ties.
+    seen: set[tuple[Path, int, int] | Path] = set()
+    files = _iter_session_files(root, profile_dirs)
+    for session_file in sorted(files, key=Path.is_symlink):
+        try:
+            info = session_file.stat()
+        except OSError as exc:
+            raise ExtractionError(f"Cannot inspect OpenClaw session {session_file}: {exc}") from exc
+        # Scope file identity to <profile>/agents/<agent>/sessions/*.jsonl.
+        key = (session_file.parents[3], info.st_dev, info.st_ino) if info.st_ino else session_file
+        if key in seen:
+            continue
         trace_data = reconstruct_openclaw_jsonl_session(session_file)
         if trace_data is None:
             continue
-        session_id = trace_data.get("session_id")
         if session_ids is not None:
+            session_id = trace_data.get("session_id")
             if not isinstance(session_id, str) or session_id not in session_ids:
                 continue
-            traces.append(trace_data)
-            continue
-        issue_id = trace_data.get("issue_id")
-        if not isinstance(issue_id, str) or not issue_id:
-            logger.warning("Skipping OpenClaw session without issue_id: %s", trace_data.get("session_id"))
-            continue
-        if instance_ids is not None and issue_id not in instance_ids:
-            continue
-        if not _trace_started_in_window(trace_data, start_ns, end_ns):
-            continue
+        else:
+            issue_id = trace_data.get("issue_id")
+            if not isinstance(issue_id, str) or not issue_id:
+                logger.warning("Skipping OpenClaw session without issue_id: %s", trace_data.get("session_id"))
+                continue
+            if instance_ids is not None and issue_id not in instance_ids:
+                continue
+            if not _trace_started_in_window(trace_data, start_ns, end_ns):
+                continue
+        seen.add(key)
         traces.append(trace_data)
     traces.sort(key=lambda item: item.get("first_event_at") or "")
     return traces

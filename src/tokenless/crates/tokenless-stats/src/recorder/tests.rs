@@ -2782,3 +2782,446 @@ fn late_writer_after_clear_does_not_restore_pre_clear_watermark() {
     recorder.clear().unwrap();
     assert_eq!(read_state(&conn), (0, 2));
 }
+
+#[cfg(unix)]
+#[test]
+fn recorder_hardens_preexisting_permissive_db_and_sidecars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("open-dir");
+    std::fs::create_dir(&data_dir).unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let db_path = data_dir.join("stats.db");
+    let first = StatsRecorder::new(&db_path).unwrap();
+    first
+        .record(&sample(
+            OperationType::CompressResponse,
+            CompressionMode::Active,
+            "perm-seed",
+        ))
+        .unwrap();
+
+    // Keep WAL/SHM present while loosening permissions to simulate legacy or
+    // tampered 0644 files.
+    let wal_path = sidecar_path(&db_path, "-wal");
+    let shm_path = sidecar_path(&db_path, "-shm");
+    for path in [&db_path, &wal_path, &shm_path] {
+        assert!(path.is_file(), "expected {} to exist", path.display());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let reopened = StatsRecorder::new(&db_path).unwrap();
+    for path in [&db_path, &wal_path, &shm_path] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "expected {} to be hardened to 0600",
+            path.display()
+        );
+    }
+    drop(reopened);
+    drop(first);
+}
+
+#[cfg(unix)]
+#[test]
+fn recorder_refuses_open_when_existing_sidecar_cannot_be_secured() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("stats.db");
+    let target = dir.path().join("world-readable-wal");
+    std::fs::write(&target, b"wal").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let wal_path = sidecar_path(&db_path, "-wal");
+    std::os::unix::fs::symlink(&target, &wal_path).unwrap();
+
+    let error = match StatsRecorder::new(&db_path) {
+        Ok(_) => panic!("expected StatsRecorder::new to fail closed on symlinked sidecar"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, StatsError::Io(_)), "unexpected: {error:?}");
+    assert!(!db_path.exists());
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn in_memory_recorder_does_not_touch_filesystem_even_in_readonly_cwd() {
+    struct CwdGuard {
+        previous: PathBuf,
+        restore_writable: Option<PathBuf>,
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if let Some(dir) = &self.restore_writable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::env::set_current_dir(&self.previous);
+        }
+    }
+
+    let previous = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let writable_dir = dir.path().join("writable");
+    let readonly_dir = dir.path().join("readonly");
+    std::fs::create_dir(&writable_dir).unwrap();
+    std::fs::create_dir(&readonly_dir).unwrap();
+
+    let mut guard = CwdGuard {
+        previous,
+        restore_writable: None,
+    };
+
+    // 1. In a writable working directory, `:memory:`, anonymous temp `""`, and
+    //    both plain and percent-encoded in-memory SQLite URIs must not leave
+    //    literal files on disk.
+    std::env::set_current_dir(&writable_dir).unwrap();
+    for spec in [
+        ":memory:",
+        "",
+        "file::memory:",
+        "file::memory:?cache=shared",
+        "file:%3Amemory%3A",
+        "file:tokenless_mem_test?mode=memory",
+        "file:temp?mode=%6demory",
+        "file:temp?%6dode=%6demory#ignored",
+        "file:temp?mode=rwc&mode=%6demory",
+        "file:temp?vfs=memdb",
+    ] {
+        let recorder = StatsRecorder::new(spec).unwrap();
+        assert_eq!(recorder.count().unwrap(), 0, "spec={spec}");
+        recorder
+            .record(&sample(
+                OperationType::CompressResponse,
+                CompressionMode::Active,
+                "mem-session",
+            ))
+            .unwrap();
+        assert_eq!(recorder.count().unwrap(), 1, "spec={spec}");
+        recorder.compact().unwrap();
+        recorder.clear().unwrap();
+        assert_eq!(recorder.count().unwrap(), 0, "spec={spec}");
+    }
+    assert!(
+        std::fs::read_dir(&writable_dir).unwrap().next().is_none(),
+        "in-memory recorder must not create literal files in cwd"
+    );
+
+    // 2. In a read-only working directory, `:memory:` and percent-encoded
+    //    in-memory URIs still open and query cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&readonly_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        guard.restore_writable = Some(readonly_dir.clone());
+    }
+    std::env::set_current_dir(&readonly_dir).unwrap();
+    for spec in [
+        ":memory:",
+        "file::memory:?cache=shared",
+        "file:temp?mode=%6demory",
+        "file:temp?%6dode=%6demory",
+    ] {
+        let ro_recorder = StatsRecorder::new(spec).unwrap();
+        assert_eq!(ro_recorder.count().unwrap(), 0, "ro spec={spec}");
+        ro_recorder
+            .record(&sample(
+                OperationType::CompressResponse,
+                CompressionMode::Active,
+                "ro-cwd-mem",
+            ))
+            .unwrap();
+        assert_eq!(ro_recorder.count().unwrap(), 1, "ro spec={spec}");
+    }
+
+    drop(guard);
+}
+
+#[test]
+fn disk_backed_sqlite_uris_resolve_actual_file_and_enforce_owner_only_permissions() {
+    let to_uri_path = |p: &Path| -> String {
+        let s = p.to_str().unwrap().replace('\\', "/").replace(' ', "%20");
+        if s.starts_with('/') {
+            s
+        } else {
+            format!("/{s}")
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri_dir = dir.path().join("dir with space");
+    std::fs::create_dir(&uri_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&uri_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1. Fresh creation via percent-encoded absolute URI with query + fragment
+    //    creates the decoded disk file at 0600 (not a literal `file:...` path).
+    let created_disk_path = uri_dir.join("created.db");
+    let create_uri = format!("file:{}?cache=shared#frag", to_uri_path(&created_disk_path));
+    let created = StatsRecorder::new(&create_uri).unwrap();
+    created
+        .record(&sample(
+            OperationType::CompressResponse,
+            CompressionMode::Active,
+            "uri-create",
+        ))
+        .unwrap();
+    assert_eq!(created.count().unwrap(), 1);
+    assert!(created_disk_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&created_disk_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let compact = created.compact().unwrap();
+    assert!(compact.bytes_before > 0);
+    drop(created);
+
+    // 2. Reopening an existing database (initially 0644) via `file:/...`,
+    //    `file:///...`, and `file://localhost/...` succeeds, preserves rows,
+    //    and tightens the actual disk file to 0600.
+    let existing_disk_path = dir.path().join("existing.db");
+    let seed = StatsRecorder::new(&existing_disk_path).unwrap();
+    seed.record(&sample(
+        OperationType::CompressResponse,
+        CompressionMode::Active,
+        "uri-existing",
+    ))
+    .unwrap();
+    drop(seed);
+
+    let existing_uri_path = to_uri_path(&existing_disk_path);
+    for uri in [
+        format!("file:{existing_uri_path}"),
+        format!("file://{existing_uri_path}"),
+        format!("file://localhost{existing_uri_path}"),
+    ] {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&existing_disk_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        let reopened = StatsRecorder::new(&uri).unwrap();
+        assert_eq!(reopened.count().unwrap(), 1, "uri={uri}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&existing_disk_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "uri={uri}"
+            );
+        }
+        drop(reopened);
+    }
+
+    // 3. `mode=rw` on a nonexistent path must NOT pre-create a file on disk,
+    //    and malformed URIs (invalid authority / mode) must delegate directly
+    //    to SQLite without creating literal files on disk.
+    let missing_disk_path = dir.path().join("missing-rw.db");
+    let missing_uri_path = to_uri_path(&missing_disk_path);
+    let missing_rw_uri = format!("file:{missing_uri_path}?mode=rw");
+    assert!(StatsRecorder::new(&missing_rw_uri).is_err());
+    assert!(!missing_disk_path.exists());
+
+    let bad_auth_uri = format!("file://invalid-host{missing_uri_path}");
+    assert!(matches!(
+        StatsRecorder::new(&bad_auth_uri),
+        Err(StatsError::Database(_))
+    ));
+    assert!(!missing_disk_path.exists());
+
+    let bad_mode_uri = format!("file:{missing_uri_path}?mode=bogus");
+    assert!(matches!(
+        StatsRecorder::new(&bad_mode_uri),
+        Err(StatsError::Database(_))
+    ));
+    assert!(!missing_disk_path.exists());
+
+    // 4. Relative disk URI (`file:rel_stats.db?cache=shared`) creates the
+    //    resolved relative file with 0600 permissions.
+    struct RelCwdGuard(PathBuf);
+    impl Drop for RelCwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let rel_dir = dir.path().join("rel-uri");
+    std::fs::create_dir(&rel_dir).unwrap();
+    let rel_guard = RelCwdGuard(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&rel_dir).unwrap();
+    let rel = StatsRecorder::new("file:rel_stats.db?cache=shared").unwrap();
+    assert_eq!(rel.count().unwrap(), 0);
+    let rel_disk_path = rel_dir.join("rel_stats.db");
+    assert!(rel_disk_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&rel_disk_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    // Maintenance must keep using the opened database and its sidecars
+    // after changing into a directory with the same filenames.
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let files = ["rel_stats.db", "rel_stats.db-wal", "rel_stats.db-shm"].map(|name| {
+        let path = other.join(name);
+        std::fs::write(&path, b"unrelated").unwrap();
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        (path, permissions)
+    });
+    std::env::set_current_dir(&other).unwrap();
+    for vacuum in [false, true] {
+        let before = db_bundle_size(&rel_disk_path);
+        let report = if vacuum {
+            rel.compact().unwrap()
+        } else {
+            rel.checkpoint_wal().unwrap()
+        };
+        assert_eq!(report.bytes_before, before);
+        assert_eq!(report.bytes_after, db_bundle_size(&rel_disk_path));
+        for (path, permissions) in &files {
+            assert_eq!(std::fs::metadata(path).unwrap().permissions(), *permissions);
+        }
+    }
+    drop(rel);
+    drop(rel_guard);
+
+    // 5. Existing insecure (symlinked) sidecar on a disk-backed URI fails closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let blocked_disk_path = dir.path().join("uri-blocked.db");
+        let target = dir.path().join("uri-world-wal");
+        std::fs::write(&target, b"wal").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, sidecar_path(&blocked_disk_path, "-wal")).unwrap();
+        let blocked_uri = format!("file:{}", blocked_disk_path.to_str().unwrap());
+        let error = match StatsRecorder::new(&blocked_uri) {
+            Ok(_) => panic!("expected disk-backed URI with symlinked sidecar to fail closed"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, StatsError::Io(_)), "unexpected: {error:?}");
+        assert!(!blocked_disk_path.exists());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+}
+
+#[test]
+fn unsupported_vfs_uri_leaves_database_path_untouched() {
+    let to_uri_path = |p: &Path| -> String {
+        let s = p.to_str().unwrap().replace('\\', "/").replace(' ', "%20");
+        if s.starts_with('/') {
+            s
+        } else {
+            format!("/{s}")
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let isolated = dir.path().join("unsupported-vfs");
+    std::fs::create_dir(&isolated).unwrap();
+
+    #[cfg(unix)]
+    let unsupported_vfs_cases = [
+        ("unsupported-win32.db", "win32"),
+        ("encoded-win32.db", "%77in32"),
+        ("override-win32.db", "unix&vfs=win32"),
+        ("empty-vfs.db", ""),
+        ("missing-vfs.db", "definitely_missing_vfs"),
+    ];
+    #[cfg(windows)]
+    let unsupported_vfs_cases = [
+        ("unsupported-unix.db", "unix"),
+        ("empty-vfs.db", ""),
+        ("missing-vfs.db", "definitely_missing_vfs"),
+    ];
+
+    for (filename, vfs_query) in unsupported_vfs_cases {
+        let target_path = isolated.join(filename);
+        let uri = format!("file:{}?vfs={vfs_query}", to_uri_path(&target_path));
+        let error = match StatsRecorder::new(&uri) {
+            Ok(_) => panic!("expected unsupported VFS URI '{uri}' to fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, StatsError::Database(_)),
+            "expected SQLite database error for '{uri}', got: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("no such vfs"),
+            "expected 'no such vfs' error for '{uri}', got: {error}"
+        );
+        assert!(
+            !target_path.exists(),
+            "preflight must not create '{}' when SQLite rejects VFS '{vfs_query}'",
+            target_path.display()
+        );
+    }
+    assert!(
+        std::fs::read_dir(&isolated).unwrap().next().is_none(),
+        "isolated directory must remain empty after unsupported VFS rejections"
+    );
+
+    // A VFS registered in the running SQLite library still opens the disk file
+    // and enforces owner-only 0600 permissions on Unix.
+    #[cfg(unix)]
+    let valid_vfs = "unix";
+    #[cfg(windows)]
+    let valid_vfs = "win32";
+
+    let valid_dir = dir.path().join("valid-vfs");
+    std::fs::create_dir(&valid_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&valid_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let valid_path = valid_dir.join("stats.db");
+    let valid_uri = format!("file:{}?vfs={valid_vfs}", to_uri_path(&valid_path));
+    let recorder = StatsRecorder::new(&valid_uri).unwrap();
+    assert_eq!(recorder.count().unwrap(), 0);
+    assert!(valid_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&valid_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    drop(recorder);
+}

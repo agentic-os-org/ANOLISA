@@ -109,13 +109,19 @@ export function resolveAcpPermissionResponse(
   if (
     typeof requestId !== "string" ||
     !/^[!-~]{1,128}$/.test(requestId) ||
-    offeredOptions.length !== 2
+    !Array.isArray(offeredOptions) ||
+    offeredOptions.length !== 2 ||
+    !response ||
+    typeof response !== "object" ||
+    Array.isArray(response)
   )
     throw invalid();
   const options = SingleUseAcpOptions.fromNative(offeredOptions);
-  const body = response?.outcome;
+  const body = response.outcome;
   if (
     !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
     Object.keys(response).some((k) => !["outcome", "_meta"].includes(k))
   )
     throw invalid();

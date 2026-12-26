@@ -16,6 +16,7 @@ import {
   SourceResultWithheld,
   applyStreamResult,
   applyToolResult,
+  isLazyResult,
   isolateStrictValue,
   jsonEncodedBytes,
   streamCollector,
@@ -30,6 +31,96 @@ import {
   validateIdentity,
 } from "./source-helpers.mjs";
 import { AwError } from "./transport.mjs";
+import { iteratorOf, iteratorStep, profileIterator } from "./profile-callable.mjs";
+export { lazyAsyncIterator } from "./profile-callable.mjs";
+
+// A structured clone cannot carry a Task. Only this dispatch can issue a
+// single-use reference to the binding just confirmed by the worker.
+const workerBindings = new WeakMap();
+
+export function takeWorkerBinding(token) {
+  const binding = workerBindings.get(token);
+  workerBindings.delete(token);
+  return binding;
+}
+
+function withNativeCause(restore, native) {
+  const seen = new Set([restore]);
+  let tail = restore;
+  try {
+    while (tail != null && (typeof tail === "object" || typeof tail === "function")) {
+      const next = tail.cause;
+      if (next === undefined || seen.has(next)) break;
+      if (Object.is(next, native)) return restore;
+      seen.add(next);
+      tail = next;
+    }
+    Object.defineProperty(tail, "cause", {
+      value: native, writable: true, enumerable: false, configurable: true,
+    });
+    return restore;
+  } catch {
+    // A frozen or primitive tail cannot carry the original tool failure.
+    const combined = new AggregateError(
+      [restore, native],
+      restore instanceof Error && restore.message ? restore.message : "thread marker restoration failed",
+      { cause: native },
+    );
+    return new AwError("source_result_processing_failed", { cause: combined });
+  }
+}
+
+function runMarkedTool(context, binding, options, invoke) {
+  const { sessionId, identity, signal } = context;
+  const { threadCarrier, sessionEpoch } = options;
+  let task = binding.task;
+  if (!task) {
+    const verified = binding.dispatch(["threadBinding", identity.taskId], { signal, sync: true });
+    if (binding.scope.fallback) return runToolExecution({}, invoke);
+    if (!verified) throw new AwError("tid_carrier_session_unacknowledged");
+    task = {};
+    workerBindings.set(task, verified);
+  }
+  let entered = false;
+  let nativeFailure;
+  let nativeResult;
+  try {
+    const epoch = typeof sessionEpoch === "function"
+      ? sessionEpoch(sessionId)
+      : sessionEpoch;
+    if (types.isPromise(epoch)) {
+      Promise.prototype.then.call(epoch, undefined, () => {});
+      throw new AwError("tid_carrier_binding_mismatch");
+    }
+    signal?.throwIfAborted();
+    return threadCarrier.runToolSync(task, sessionId, epoch, () => {
+      entered = true;
+      try {
+        nativeResult = invoke();
+        return nativeResult;
+      } catch (error) {
+        nativeFailure = { error };
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (!entered || (nativeFailure && Object.is(error, nativeFailure.error))) throw error;
+    if (nativeFailure) throw toolExecuted(withNativeCause(error, nativeFailure.error));
+    try {
+      const close = isLazyResult(nativeResult) && nativeResult.return;
+      if (typeof close === "function") {
+        const step = Reflect.apply(close, nativeResult, []);
+        if (typeof step?.then === "function") context.pendingCleanup = Promise.resolve(step);
+        else if (step?.done === false) context.cleanupError = new AwError("source_cleanup_unconfirmed");
+      }
+    } catch {
+      // Iterator cleanup must not replace the carrier failure.
+    }
+    throw toolExecuted(error);
+  } finally {
+    workerBindings.delete(task);
+  }
+}
 
 function beforeOptions(context) {
   return { sessionId: context.sessionId, callId: context.callId };
@@ -89,11 +180,9 @@ function* before(context) {
           matchesTool(hook.event_tools, context.name) &&
           matchesTool(hook.step_tools, context.name),
       );
-      context.withholdOnError = after.some(
-        (hook) => hook.on_error === "withhold_result",
-      );
-      context.strictAfter =
-        context.withholdOnError || after.some((hook) => hook.replace_result && hook.assurance !== "best_effort");
+      context.withholdOnError = after.some((hook) => hook.on_error === "withhold_result");
+      context.strictAfter = context.withholdOnError ||
+        after.some((hook) => hook.protects_result === true || (hook.replace_result && hook.assurance !== "best_effort"));
     }
     const binding = fields.input;
     const checked = hooks.has("tool.before") || hooks.has("permission.request")
@@ -167,7 +256,8 @@ function* after(context, result, stream) {
       beforeOptions(context),
     ];
     if (Object.hasOwn(decision, "replaced_result")) {
-      const options = {
+      const apply = stream ? applyStreamResult : applyToolResult;
+      delivered = apply(result, decision.replaced_result, {
         applyResult: (original, revision) =>
           replaceField(
             fields.result,
@@ -175,10 +265,7 @@ function* after(context, result, stream) {
             revision,
             "result",
           ),
-      };
-      delivered = stream
-        ? applyStreamResult(result, decision.replaced_result, options)
-        : applyToolResult(result, decision.replaced_result, options);
+      });
     }
   }
   if (hooks.has("turn.stop")) {
@@ -216,75 +303,20 @@ function findSignal(receiver, args, target, resolver) {
   }
 }
 
-function iteratorOf(value, async) {
-  const acquire = async
-    ? (value?.[Symbol.asyncIterator] ?? value?.[Symbol.iterator])
-    : value?.[Symbol.iterator];
-  const iterator = acquire ? acquire.call(value) : value;
-  if (typeof iterator?.next !== "function")
-    throw new AwError("source_callable_required");
-  return iterator;
-}
-
-function iteratorStep(iterator, method, args) {
-  if (typeof iterator[method] === "function")
-    return Reflect.apply(iterator[method], iterator, args);
-  if (method === "return") return { done: true, value: args[0] };
-  throw args[0];
-}
-
-function profileIterator(async, run) {
-  return {
-    [async ? Symbol.asyncIterator : Symbol.iterator]() {
-      return this;
-    },
-    next(...args) {
-      return run("next", args);
-    },
-    return(...args) {
-      return run("return", args);
-    },
-    throw(...args) {
-      return run("throw", args);
-    },
-  };
-}
-
-// Retain call-time context, but admit async iterators only when first read.
-export function lazyAsyncIterator(start) {
-  let iterator;
-  async function step(method, args) {
-    const open = start;
-    start = undefined;
-    if (open && method === "next") iterator = iteratorOf(await open(), true);
-    if (!iterator && method === "next") return { value: undefined, done: true };
-    return iteratorStep(iterator ?? {}, method, args);
-  }
-  let pending;
-  return profileIterator(true, (method, args) => {
-    // The first read must enter admission before a same-turn teardown.
-    const result = pending
-      ? pending.then(() => step(method, args))
-      : step(method, args);
-    pending = result.catch(() => {});
-    return result;
-  });
-}
-
-function invokeStep(steps, dispatch, step) {
+function invokeStep(steps, action) {
   let reply;
   try {
-    reply = dispatch(step.value);
+    reply = action();
   } catch (error) {
     return steps.throw(error);
   }
   return steps.next(reply);
 }
 
-async function awaitStep(steps, dispatch, step) {
+async function awaitStep(steps, action) {
   let reply;
   try {
-    reply = await dispatch(step.value);
+    reply = await action();
   } catch (error) {
     return steps.throw(error);
   }
@@ -323,8 +355,7 @@ export function runProfileFallback(target, invoke) {
 }
 
 function instrumentStream(context, dispatch, open, release, async) {
-  const { signal } = context;
-  const { stream } = context.target;
+  const { signal, target: { stream } } = context;
   const maxStreamItems = stream?.max_items ?? DEFAULT_MAX_STREAM_ITEMS;
   const maxStreamBytes = stream?.max_bytes ?? DEFAULT_MAX_STREAM_BYTES;
   let collector;
@@ -380,7 +411,7 @@ function instrumentStream(context, dispatch, open, release, async) {
           throw new AwError("source_cleanup_unconfirmed");
         while (!nativeDone) {
           signal?.throwIfAborted();
-          collector.collect(item.value);
+          collector.collectStep(item);
           if (!collector.buffered) return item;
           item = yield () => advance("next", []);
           nativeDone = item.done;
@@ -435,13 +466,13 @@ function instrumentStream(context, dispatch, open, release, async) {
     const steps = step(method, args);
     if (!async) {
       let item = steps.next();
-      while (!item.done) item = invokeStep(steps, (action) => action(), item);
+      while (!item.done) item = invokeStep(steps, item.value);
       return item.value;
     }
     const result = pending.then(async () => {
       let item = steps.next();
       while (!item.done)
-        item = await awaitStep(steps, (action) => action(), item);
+        item = await awaitStep(steps, item.value);
       return item.value;
     });
     pending = result.catch(() => {});
@@ -480,8 +511,9 @@ export function runProfileCall({
   release,
   entry,
 }) {
+  const context = { target, receiver, args };
   try {
-    const context = { target, receiver, args, routes: binding.routes };
+    context.routes = binding.routes;
     context.signal = findSignal(receiver, args, target, options.resolveSignal);
     context.signal?.throwIfAborted();
     const { fields } = target;
@@ -504,7 +536,7 @@ export function runProfileCall({
       ? validateIdentity(mappedSession)
       : sessionForCall(mappedSession, context, options, binding);
     context.turnId = validateIdentity(
-      readField(target.fields.turn_id, context) ?? randomUUID(),
+      readField(fields.turn_id, context) ?? randomUUID(),
     );
     context.hooks = new Set(
       binding.routes.hooks
@@ -516,8 +548,8 @@ export function runProfileCall({
         ((options.requireSessionField || context.name !== undefined) &&
           fieldValue(fields.session_id, context) !== mappedSession) ||
         (context.name !== undefined &&
-          (readField(target.fields.tool_name, context) !== context.name ||
-           readField(target.fields.call_id, context) !== context.mappedCallId))
+          (readField(fields.tool_name, context) !== context.name ||
+           readField(fields.call_id, context) !== context.mappedCallId))
       )
         throw new AwError("source_input_mutated");
     }
@@ -527,10 +559,7 @@ export function runProfileCall({
       if (dispatched && (operation[0] === "permissionRequest" || operation[0] === "beforeTool"))
         verifyIdentity();
       dispatched = true;
-      return binding.dispatch(operation, {
-        signal: context.signal,
-        sync,
-      });
+      return binding.dispatch(operation, { signal: context.signal, sync });
     };
     const syncDispatch = (operation) => dispatch(operation, true);
     const open = () => {
@@ -545,11 +574,10 @@ export function runProfileCall({
           ...beforeOptions(context),
         };
       }
-      return nativeStep(
-        context,
-        () => callNative(context.args),
-        target.call === "async" || target.call === "async_iter",
-      );
+      const invoke = () => callNative(context.args);
+      if (options.threadCarrier && target.call === "sync" && context.identity && !binding.scope?.fallback)
+        return nativeStep(context, () => runMarkedTool(context, binding, options, invoke));
+      return nativeStep(context, invoke, target.call === "async" || target.call === "async_iter");
     };
     if (target.call === "async_iter") {
       return instrumentStream(context, dispatch, open, release, true);
@@ -584,7 +612,23 @@ export function runProfileCall({
     }
   } catch (error) {
     if (target.call === "async") return Promise.reject(error).finally(release);
-    release();
+    if (context.pendingCleanup) {
+      // Restore the shared binding before waiting. The call ledger tracks this promise.
+      const previous = binding.release;
+      binding.release = async () => {
+        if (previous) binding.release = previous;
+        else delete binding.release;
+        try {
+          const step = await context.pendingCleanup;
+          if (step?.done === false) throw new AwError("source_cleanup_unconfirmed");
+        } catch (cause) {
+          try { await previous?.(); } catch { /* Keep the first failure. */ }
+          throw cause || new AwError("source_cleanup_unconfirmed", { cause });
+        }
+        await previous?.();
+      };
+    }
+    release(context.cleanupError);
     throw error;
   }
 }

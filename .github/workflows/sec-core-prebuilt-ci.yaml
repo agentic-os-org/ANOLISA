@@ -34,6 +34,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /.github/actions/build-sec-core-prebuilt/
+            /.github/actions/prebuilt-rust-common/
+            /scripts/
+            /LICENSE
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:

@@ -1,6 +1,6 @@
 //! Project admitted Service identity and the action binding into Provider requests.
 
-use super::{policy::Execution, Instance, Runtime};
+use super::{policy::Execution, process::Process, Instance, Runtime};
 use crate::{rejected, Result};
 use aw_host::{BindingContext, Host};
 use aw_provider::{IdentityContext, Provenance};
@@ -35,7 +35,7 @@ impl Runtime {
         &self,
         id: &str,
         instances: &BTreeMap<String, Option<Instance>>,
-    ) -> Result<IdentityContext> {
+    ) -> Result<(IdentityContext, Option<Process>)> {
         let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
         let parent = owners.get(id).and_then(|owner| owner.parent.as_deref());
         let instance_id = parent.unwrap_or(id);
@@ -63,12 +63,13 @@ impl Runtime {
         if let Some(process) = process {
             process.check()?;
         }
-        Ok(IdentityContext {
+        let identity = IdentityContext {
             instance_id: instance_id.to_owned(),
-            startup_generation: process.map(super::process::Process::generation),
+            startup_generation: process.map(Process::generation),
             provenance,
             task_id: parent.map(|_| id.to_owned()),
-        })
+        };
+        Ok((identity, process.cloned()))
     }
 
     pub(super) fn provider_binding(

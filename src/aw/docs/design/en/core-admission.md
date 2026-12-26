@@ -68,6 +68,18 @@ projected out is omitted. Event budgets use `execution.default_event_budget_ms`
 when no event override is present. Native steps retain their raw semantics and
 have no invented Provider effects.
 
+`project` sets `HookRequirement.required` when the event declares
+`required: true` or an applicable step declares `assurance: enforce`.
+An explicit event requirement applies even if every applicable step uses
+`assurance: best_effort`. For a required event, `best_effort_only()` returns
+`false` and the descriptor excludes `native_fallback`.
+
+`ShortPolicy::expand` sets the shared event flag only if the event has an
+`enforce` step and every target that matches a step also matches an `enforce`
+step. If only Pi matches an `enforce` step and OpenClaw matches only an
+optional step, the shared flag is `false`. Projection still requires the
+event for Pi.
+
 The projection describes desired policy and carries no capability proof. Source
 resolution and deployment compilation can consume it alongside the existing
 Admission API; runtime registration and execution still use admitted policy.
@@ -133,6 +145,11 @@ sockets, reading files or invoking `Core::prepare/execute`:
   `ResolveError::UnsatisfiedRequired`; unsatisfied optional requirements are
   recorded as structured `CoverageGap` entries (`Uncovered` or `Degraded`) in
   `ResolvedHookPlan::coverage`.
+- When all optional effects on a required event are unavailable, the plan
+  retains an eligible dispatch Source and lists skipped steps in
+  `unavailable_optional_steps`. An observation-only `Sight` Source cannot
+  dispatch configured steps. A native command step requires a `Native` Source
+  even with `assurance: best_effort`. Python and JS Sources cannot dispatch it.
 - `aw_contracts::source::project_capability_cells` (and
   `python3 src/aw/scripts/check_matrix.py --cells-json`) projects the structured
   `16 × framework` `CapabilityCell` grid across all 16 canonical semantic Hook

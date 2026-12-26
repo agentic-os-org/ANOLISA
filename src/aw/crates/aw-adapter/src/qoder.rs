@@ -58,8 +58,18 @@ impl Adapter for Qoder {
                 input.document["spec"]["agents"][&input.target]["qoder"]["sequential"] == true,
             )?;
         }
-        let version =
-            adapter::Probe(cancelled).version_output(&input.command, &["--version".into()])?;
+        let probe = adapter::Probe(cancelled);
+        let args = ["--version".into()];
+        // A cold CLI can take more than five seconds alongside the starting worker.
+        let version = if self.startup {
+            probe.version_output_with_timeout(
+                &input.command,
+                &args,
+                std::time::Duration::from_secs(10),
+            )?
+        } else {
+            probe.version_output(&input.command, &args)?
+        };
         if version.is_empty() || version.len() > 128 {
             return Err("Qoder CLI version probe output must contain 1..128 bytes".into());
         }
@@ -236,11 +246,20 @@ fn capabilities(args: &[String], version: &str, startup: bool, reloadable: bool)
 }
 
 pub(super) fn check_args(args: &[String]) -> Result<()> {
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         if arg == "--" {
             break;
         }
-        let name = arg.split('=').next().unwrap_or(arg);
+        let mut parts = arg.splitn(2, '=');
+        let name = parts.next().unwrap_or(arg);
+        if name == "--resume" {
+            let id = parts
+                .next()
+                .or_else(|| args.get(index + 1).map(String::as_str));
+            if id.is_none_or(|id| id.trim().is_empty() || id.starts_with('-')) {
+                return Err("Qoder --resume requires an explicit session ID".into());
+            }
+        }
         if matches!(
             name,
             "--settings"
@@ -256,7 +275,6 @@ pub(super) fn check_args(args: &[String]) -> Result<()> {
                 | "--remote-control"
                 | "remote-control"
                 | "--config-dir"
-                | "--resume"
                 | "-r"
                 | "--continue"
                 | "-c"
@@ -435,7 +453,7 @@ pub(super) fn generate(
                 budget_ms: budget,
                 replacement_step: selected
                     .iter()
-                    .find(|step| step.replaces_result)
+                    .rfind(|step| step.replaces_result)
                     .map(|step| step.step_id.clone()),
                 steps: selected
                     .into_iter()

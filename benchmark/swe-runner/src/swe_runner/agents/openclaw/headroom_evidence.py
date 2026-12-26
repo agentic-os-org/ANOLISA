@@ -32,9 +32,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_from_bytes
@@ -47,14 +50,15 @@ from swe_runner.agents.openclaw.evidence_probes import (
     read_json_lines,
     safe_is_file,
     string_bool,
+    write_evidence_json,
 )
-from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
 
 logger = logging.getLogger(__name__)
 
 _UNOBSERVABLE = "unobservable"
+_DECIMAL_EPOCH_RE = re.compile(r"^-?(?:\d+\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)$")
 
 _HEADROOM_PLUGIN_ID = "headroom"
 _CONTEXT_ENGINE_SLOT_VALUE = "headroom"
@@ -86,14 +90,51 @@ def _count_session_items(items: Iterable[dict[str, Any]]) -> tuple[int, int, int
     return line_count, tool_call_count, headroom_tool_call_count
 
 
+def _decimal_to_ns(dec: Decimal, *, assume_ns: bool) -> int | None:
+    if not dec.is_finite():
+        return None
+    if dec.adjusted() > 25:
+        return None
+    if assume_ns:
+        return int(dec)
+    integer_digits = 1 if (dec == 0 or abs(dec) < 1) else dec.adjusted() + 1
+    if integer_digits <= 10:
+        return int(dec * Decimal(1_000_000_000))
+    if integer_digits <= 13:
+        return int(dec * Decimal(1_000_000))
+    if integer_digits <= 16:
+        return int(dec * Decimal(1_000))
+    return int(dec)
+
+
+def _first_present_id(item: dict[str, Any], primary: str, alias: str) -> object:
+    if primary in item and item[primary] is not None:
+        return item[primary]
+    return item.get(alias)
+
+
 def _parse_time_ns(value: object, *, assume_ns: bool = False) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
         if assume_ns:
             return value
         value = str(value)
+    elif isinstance(value, float):
+        if not isfinite(value):
+            return None
+        try:
+            return _decimal_to_ns(Decimal(str(value)), assume_ns=assume_ns)
+        except InvalidOperation:
+            return None
     if not isinstance(value, str) or not value.strip():
         return None
     normalized = value.strip()
+    if _DECIMAL_EPOCH_RE.match(normalized):
+        try:
+            return _decimal_to_ns(Decimal(normalized), assume_ns=assume_ns)
+        except InvalidOperation:
+            return None
     try:
         if assume_ns and normalized.removeprefix("-").isdigit():
             return int(normalized)
@@ -120,10 +161,16 @@ def _extract_event_timestamp_ns(item: dict[str, Any], row_timestamp: object, *, 
 
 
 def _matches_optional_id(actual: object, expected: str | None) -> bool:
-    if not expected or not isinstance(actual, str):
+    if not expected or actual is None:
         return True
+    if not isinstance(actual, str):
+        return False
     normalized = actual.strip()
     return not normalized or normalized == expected
+
+
+def _quote_sqlite_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _read_sqlite_session_events(
@@ -138,19 +185,21 @@ def _read_sqlite_session_events(
     try:
         uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
-            columns = {
-                str(row[1])
+            col_lookup = {
+                str(row[1]).lower(): str(row[1])
                 for row in connection.execute("PRAGMA table_info(transcript_events)").fetchall()
                 if len(row) > 1
             }
-            if "session_id" not in columns or "event_json" not in columns:
+            if "session_id" not in col_lookup or "event_json" not in col_lookup:
                 return None
             select_cols = ["event_json"]
             for opt_col in ("agent_id", "instance_id", "created_at_ns", "timestamp_ns", "created_at", "timestamp"):
-                if opt_col in columns:
+                if opt_col in col_lookup:
                     select_cols.append(opt_col)
-            order_col = "seq" if "seq" in columns else "rowid"
-            query = f"SELECT {', '.join(select_cols)} FROM transcript_events WHERE session_id = ? ORDER BY {order_col}"
+            order_expr = _quote_sqlite_ident(col_lookup["seq"]) if "seq" in col_lookup else "rowid"
+            quoted_select = ", ".join(_quote_sqlite_ident(col_lookup[col]) for col in select_cols)
+            session_col = _quote_sqlite_ident(col_lookup["session_id"])
+            query = f"SELECT {quoted_select} FROM transcript_events WHERE {session_col} = ? ORDER BY {order_expr}"
             records = connection.execute(query, (session_id,)).fetchall()
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
@@ -169,32 +218,40 @@ def _read_sqlite_session_events(
         if not _matches_optional_id(row_agent, agent_id) or not _matches_optional_id(row_instance, instance_id):
             continue
 
+        raw_event = record[0]
         try:
-            item = json.loads(record[0])
-        except (ValueError, TypeError):
+            if isinstance(raw_event, (bytes, bytearray, memoryview)):
+                raw_event = bytes(raw_event).decode("utf-8-sig")
+            elif isinstance(raw_event, str):
+                raw_event = raw_event.removeprefix("\ufeff")
+            item = json.loads(raw_event)
+        except (ValueError, TypeError, RecursionError):
             partial = True
             continue
         if not isinstance(item, dict):
             partial = True
             continue
 
-        ev_session = item.get("session_id") or item.get("sessionId")
+        ev_session = _first_present_id(item, "session_id", "sessionId")
         if not _matches_optional_id(ev_session, session_id):
             continue
-        ev_agent = item.get("agent_id") or item.get("agentId")
-        ev_instance = item.get("instance_id") or item.get("instanceId")
+        ev_agent = _first_present_id(item, "agent_id", "agentId")
+        ev_instance = _first_present_id(item, "instance_id", "instanceId")
         if not _matches_optional_id(ev_agent, agent_id) or not _matches_optional_id(ev_instance, instance_id):
             continue
 
         if has_window:
-            row_ts = None
-            row_is_ns = False
-            for ts_col in ("created_at_ns", "timestamp_ns", "created_at", "timestamp"):
-                if ts_col in col_index and record[col_index[ts_col]] is not None:
-                    row_ts = record[col_index[ts_col]]
-                    row_is_ns = ts_col.endswith("_ns")
-                    break
-            event_ts = _extract_event_timestamp_ns(item, row_ts, row_is_ns=row_is_ns)
+            event_ts = _extract_event_timestamp_ns(item, None)
+            if event_ts is None:
+                for ts_col in ("created_at_ns", "timestamp_ns", "created_at", "timestamp"):
+                    if ts_col in col_index and record[col_index[ts_col]] is not None:
+                        candidate = _parse_time_ns(
+                            record[col_index[ts_col]],
+                            assume_ns=ts_col.endswith("_ns"),
+                        )
+                        if candidate is not None:
+                            event_ts = candidate
+                            break
             if event_ts is None:
                 continue
             if window_start_ns is not None and event_ts < window_start_ns:
@@ -205,7 +262,7 @@ def _read_sqlite_session_events(
         matched_items.append(item)
 
     if not matched_items:
-        return None
+        return ([], True) if partial else None
     return matched_items, partial
 
 
@@ -344,11 +401,12 @@ def write_headroom_evidence(
     else:
         plugin_loaded = bool(trajectory.get("status") == "loaded" or trajectory.get("imported") is True)
 
+    single_worker = isinstance(workers, int) and not isinstance(workers, bool) and workers == 1
     delta = dict(proxy_delta) if isinstance(proxy_delta, dict) else {}
-    delta["attribution_scope"] = "instance" if workers == 1 else "arm"
+    delta["attribution_scope"] = "instance" if single_worker else "arm"
     # 并发运行的全局计数不能证明这个实例发生了压缩。
-    proxy_traffic_observed = workers == 1 and delta.get("traffic_observed") is True
-    proxy_compression_observed = workers == 1 and delta.get("compression_observed") is True
+    proxy_traffic_observed = single_worker and delta.get("traffic_observed") is True
+    proxy_compression_observed = single_worker and delta.get("compression_observed") is True
     configured = bool(config_enabled and context_engine_active and profile_extension_present)
     strong = bool(configured and proxy_compression_observed)
 
@@ -373,10 +431,7 @@ def write_headroom_evidence(
         "proxy": delta or None,
     }
 
-    evidence_dir = output_dir / "openclaw-headroom-evidence"
-    evidence_path = evidence_dir / f"{safe_session_component(instance_id)}.json"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+    evidence_path = write_evidence_json(output_dir, "openclaw-headroom-evidence", instance_id, evidence)
 
     logger.info(
         "OPENCLAW_HEADROOM_EVIDENCE instance=%s strong=%s configured=%s proxy_traffic=%s "
@@ -400,7 +455,7 @@ def write_headroom_evidence(
         )
 
     return {
-        "openclaw_headroom_evidence_path": str(evidence_path),
+        "openclaw_headroom_evidence_path": str(evidence_path) if evidence_path is not None else "",
         "openclaw_headroom_evidence_strong": string_bool(strong),
         "openclaw_headroom_plugin_loaded": _tristate(plugin_loaded),
         "openclaw_headroom_context_engine_active": string_bool(context_engine_active),

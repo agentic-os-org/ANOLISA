@@ -1,13 +1,12 @@
 import {
   appendFileSync,
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { listenRpc } from "./rpc-fixture.mjs";
 import { once } from "node:events";
 import { join } from "node:path";
 import {
@@ -98,7 +97,9 @@ export async function installProfile(t, document, options) {
   return source;
 }
 
-export async function policyFixture(t, root, hooks) {
+export async function policyFixture(t, root, hooks = [
+  { event: "session.start", step: "record", budget_ms: 1000 },
+]) {
   const endpoint = join(root, "sock");
   const log = join(root, "facts.jsonl");
   writeFileSync(log, "");
@@ -109,6 +110,9 @@ export async function policyFixture(t, root, hooks) {
   await once(worker, "message");
   return {
     endpoint,
+    released() {
+      return readFileSync(log + ".releases", "utf8").trim().split("\n").filter(Boolean);
+    },
     capabilities() { return JSON.parse(readFileSync(log + ".registration")); },
     events() {
       return readFileSync(log, "utf8")
@@ -122,13 +126,21 @@ export async function policyFixture(t, root, hooks) {
 
 if (!isMainThread) {
   const { endpoint, log, hooks } = workerData;
+  writeFileSync(log + ".releases", "");
   const routes = { events: {}, hooks };
   const handle = { binding: { instance_id: "parent" } };
-  function dispatch({ method, command, native_input: payload, close }) {
+  function dispatch({ method, command, native_input: payload, close, instance_id }) {
     const clean = { code: 0, stdout: [], stderr: [] };
     switch (method) {
       case "status":
-        return { sdk_protocol: SDK };
+        return { sdk_protocol: SDK, sdk_control_protocol: "aw-sdk-control/v1" };
+      case "sdk_control":
+        return {
+          application_id: "fixture",
+          request: command.action === "poll" && !command.handle
+            ? { state: "pending", intent: "attach", request_id: "attach" }
+            : null,
+        };
       case "registration":
         if (command.action === "register_sdk") {
           writeFileSync(log + ".registration", JSON.stringify(command.capabilities));
@@ -142,7 +154,9 @@ if (!isMainThread) {
       case "scope_policy":
         return routes;
       case "acknowledge_scope":
+        return {};
       case "release_instance":
+        appendFileSync(log + ".releases", instance_id + "\n");
         return {};
       case "sdk_callback":
         if (close) return clean;
@@ -194,33 +208,14 @@ if (!isMainThread) {
   }
 
   const identity = { generation: "profile-test", config_revision: "1" };
-  const server = createServer((socket) => {
-    let frame = Buffer.alloc(0);
-    socket.on("data", (chunk) => {
-      frame = Buffer.concat([frame, chunk]);
-      if (frame.length < 4 || frame.length < frame.readUInt32BE() + 4) return;
-      const operation = JSON.parse(frame.subarray(4)).operation;
-      if (operation.method === "approval_next") {
-        // Teardown can cancel this background poll while the reply is in flight.
-        socket.on("error", (error) => {
-          if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
-        });
-      }
-      const reply = Buffer.from(
-        JSON.stringify({
-          api_version: SERVICE,
-          identity,
-          error: null,
-          result: dispatch(operation),
-        }),
-      );
-      const length = Buffer.alloc(4);
-      length.writeUInt32BE(reply.length);
-      socket.end(Buffer.concat([length, reply]));
-    });
+  await listenRpc(endpoint, ({ operation }, socket, send) => {
+    if (operation.method === "approval_next") {
+      // Teardown can cancel this background poll while the reply is in flight.
+      socket.on("error", (error) => {
+        if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+      });
+    }
+    send({ api_version: SERVICE, identity, error: null, result: dispatch(operation) });
   });
-  server.listen(endpoint, () => {
-    chmodSync(endpoint, 0o600);
-    parentPort.postMessage("ready");
-  });
+  parentPort.postMessage("ready");
 }

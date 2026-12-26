@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -26,6 +27,34 @@ from swe_runner.trace_extraction.openclaw_jsonl import (
 @pytest.mark.parametrize("value", [True, False])
 def test_usage_int_ignores_bool(value: bool) -> None:
     assert _usage_int({"input": value}, "input") == 0
+
+
+@pytest.mark.parametrize("invalid", [-5, -0.5])
+def test_negative_turn_cannot_reduce_session_usage(tmp_path: Path, invalid: float) -> None:
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "session.jsonl"
+    turns = [
+        {"input": 12, "output": 3, "cacheRead": 4, "totalTokens": 19},
+        {
+            "input": invalid,
+            "prompt_tokens": 8,
+            "output": 0,
+            "completion_tokens": 7,
+            "cacheRead": invalid,
+            "totalTokens": invalid,
+            "total": 8,
+        },
+    ]
+    path.write_text("".join(json.dumps({"usage": turn}) + "\n" for turn in turns), encoding="utf-8")
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_input_tokens"] == 20
+    assert trace["total_output_tokens"] == 3
+    assert trace["total_cache_read_tokens"] == 4
+    assert trace["total_reported_tokens"] == 27
+    assert trace["steps"][1]["input_tokens"] == 8
 
 
 def test_usage_int_bool_falls_through_to_next_alias() -> None:
@@ -80,11 +109,27 @@ def test_run_metadata_safe_int_ignores_bool() -> None:
     assert metadata_safe_int(5) == 5
 
 
-def test_merge_run_metadata_does_not_count_bool_as_one() -> None:
+@pytest.mark.parametrize("value", [True, False])
+def test_merge_run_metadata_ignores_boolean_outcomes_but_counts_the_run(value: bool) -> None:
     merged = merge_run_metadata(
-        {"succeeded": True, "failed": True, "run_count": True},
+        {"succeeded": value, "failed": value, "run_count": value},
         {"succeeded": 2, "failed": 0, "run_count": 1},
     )
     assert merged["succeeded"] == 2
     assert merged["failed"] == 0
-    assert merged["run_count"] == 1
+    # A nonempty record without a valid count still represents one prior run.
+    assert merged["run_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected_runs"),
+    [
+        ({}, 1),
+        ({"run_count": 0}, 2),
+        ({"run_count": -1}, 2),
+        ({"run_count": 3}, 4),
+    ],
+)
+def test_merge_run_metadata_run_count_fallback(existing: dict[str, int], expected_runs: int) -> None:
+    merged = merge_run_metadata(existing, {"run_count": 1})
+    assert merged["run_count"] == expected_runs

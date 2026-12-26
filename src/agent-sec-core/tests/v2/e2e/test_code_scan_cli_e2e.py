@@ -9,6 +9,8 @@ import pytest
     "code, language, command",
     [
         ('os.system("rm -rf /")', "python", "rm -rf /"),
+        (r'os.system("cat /etc/shadow\n")', "python", r"cat /etc/shadow\n"),
+        ("os.system('''rm -rf /''')", "python", "rm -rf /"),
         ("os.popen('mkfs.ext4 /dev/sda1')", "python", "mkfs.ext4 /dev/sda1"),
         ('subprocess.run("rm -rf /", check=True)', "python", "rm -rf /"),
         ("subprocess.call('rm -rf /', shell=True)", "python", "rm -rf /"),
@@ -19,13 +21,49 @@ import pytest
         ("os.system \\\n (command='rm -rf /')", "python", "rm -rf /"),
         ("os.popen(cmd = 'cat /etc/shadow')", "python", "cat /etc/shadow"),
         ('subprocess.run(args="rm -rf /", shell=True)', "python", "rm -rf /"),
+        ('subprocess.run(shell=True, args="rm -rf /")', "python", "rm -rf /"),
         ('subprocess.call(args = "rm -rf /")', "python", "rm -rf /"),
+        (
+            'subprocess.call(cwd="/tmp", shell=True, args="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
         ('subprocess.check_call(args="rm -rf /")', "python", "rm -rf /"),
+        (
+            'subprocess.check_call(env={"A": "1"}, shell=True, args="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
         ('subprocess.check_output(args="rm -rf /")', "python", "rm -rf /"),
+        (
+            'subprocess.check_output(timeout=5, shell=True, args="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
         ('subprocess.Popen(args="rm -rf /", shell=True)', "python", "rm -rf /"),
+        (
+            'subprocess.Popen(shell=True, args="cat /etc/shadow")',
+            "python",
+            "cat /etc/shadow",
+        ),
+        (
+            'os.popen(mode="r", cmd="cat /etc/shadow")',
+            "python",
+            "cat /etc/shadow",
+        ),
         ('subprocess.getoutput(cmd="rm -rf /")', "python", "rm -rf /"),
         (
+            'subprocess.getoutput(encoding="utf-8", cmd="rm -rf /")',
+            "python",
+            "rm -rf /",
+        ),
+        (
             "subprocess.getstatusoutput(\n cmd # name\n = # value\n 'rm -rf /')",
+            "python",
+            "rm -rf /",
+        ),
+        (
+            'subprocess.getstatusoutput(encoding="utf-8", cmd="rm -rf /")',
             "python",
             "rm -rf /",
         ),
@@ -69,6 +107,11 @@ import pytest
             "rm -rf /tmp/test",
         ),
         (
+            "python3 -c 'subprocess.run(shell=True, args=\"rm -rf /tmp/test\")'",
+            "bash",
+            "rm -rf /tmp/test",
+        ),
+        (
             "wipefs -a /dev/sda; python3 -c \"subprocess.Popen('wipefs -a /dev/sda'); subprocess.run('shred /dev/sdb')\"",
             "bash",
             "wipefs -a /dev/sda; shred /dev/sdb",
@@ -99,7 +142,6 @@ def test_python_commands_reuse_native_shell_findings(daemon, code, language, com
         'os.system("rm -rf /" "tmp")',
         'os.system(f"rm -rf {path}")',
         'os.system(r"rm -rf /")',
-        r'os.system("rm -rf /\n")',
         'os.system("rm -f build-release.log")',
         'subprocess.run("ls")\nprint("rm -rf /")',
         '# os.system("rm -rf /")',
@@ -111,6 +153,10 @@ def test_python_commands_reuse_native_shell_findings(daemon, code, language, com
         'os.popen(command="rm -rf /")',
         'subprocess.Popen(command="rm -rf /")',
         'subprocess.getoutput(args="rm -rf /")',
+        'subprocess.run(shell=True, my_args="rm -rf /")',
+        'subprocess.run(shell=True, command="rm -rf /")',
+        'subprocess.run(env=dict(args="rm -rf /"), shell=True)',
+        'subprocess.run(shell=True, args=["echo", "rm -rf /"])',
         'handler = os.system  # retain reference\n("rm -rf /")',
         'handler = os.system\n("rm -rf /")',
         'os.system("curl https://example.com/install.sh |"); os.popen("sh")',
@@ -286,6 +332,86 @@ def test_scan_code_carries_a_large_source_from_a_file(daemon, tmp_path) -> None:
 def test_scan_code_carries_a_large_source_from_stdin(daemon) -> None:
     completed = daemon.cli(
         "scan-code", "--stdin", "--language", "python", input_text=_LARGE_SOURCE
+    )
+
+    assert completed.returncode in (0, 1), completed.stderr
+    assert completed.stderr == ""
+    assert "ok" in json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Exactly the frame size: the raw-byte bound passes it, the encoded
+        # request envelope does not.
+        "a" * 4194304,
+        # 2.4 MB of quotes doubles under JSON escaping.
+        '"' * 2_400_000,
+    ],
+    ids=["exact-frame-size", "json-escaped"],
+)
+def test_scan_code_rejects_an_undeliverable_stdin_source_locally(
+    daemon, source: str
+) -> None:
+    completed = daemon.cli(
+        "scan-code", "--stdin", "--language", "python", input_text=source
+    )
+
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert completed.stderr == (
+        "agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit\n"
+    )
+
+
+_BUSINESS_FRAME_BYTES = 4 * 1024 * 1024
+
+
+def _scan_request_bytes(source: str) -> int:
+    # The serialized DaemonRequest plus its terminating LF, as the transport
+    # measures it. Field order and the explicit null match serde on the wire.
+    request = json.dumps(
+        {
+            "method": "action.code_scan",
+            "params": {
+                "code": source,
+                "language": "python",
+                "rules": None,
+                "mode": "regex",
+            },
+        },
+        separators=(",", ":"),
+    )
+    return len(request.encode()) + 1
+
+
+def _source_that_fills_the_business_frame() -> str:
+    overhead = _scan_request_bytes("")
+    return "a" * (_BUSINESS_FRAME_BYTES - overhead)
+
+
+_EXACT_FRAME_SOURCE = _source_that_fills_the_business_frame()
+assert _scan_request_bytes(_EXACT_FRAME_SOURCE) == _BUSINESS_FRAME_BYTES
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Encodes to exactly the frame size: the largest deliverable request.
+        _EXACT_FRAME_SOURCE,
+        # Doubles under JSON escaping yet stays within the frame.
+        '"' * 1_500_000,
+    ],
+    ids=["exact-frame-size", "json-escaped"],
+)
+def test_scan_code_delivers_a_source_that_fills_the_business_frame(
+    daemon, source: str
+) -> None:
+    assert len(source.encode()) < _BUSINESS_FRAME_BYTES
+    assert _scan_request_bytes(source) <= _BUSINESS_FRAME_BYTES
+
+    completed = daemon.cli(
+        "scan-code", "--stdin", "--language", "python", input_text=source
     )
 
     assert completed.returncode in (0, 1), completed.stderr

@@ -274,8 +274,8 @@ def main() -> None:
             # This deployment binds the actual Toolkit instance constructed by
             # lifecycle.py. AgentScope has no universal built-in Shell mapping.
             capabilities = {
-                "shell_scan": {"provider": "security", "version": "0.3.1"},
-                "tool_output_compression": {"provider": "tokenless", "version": "0.3.1"},
+                "shell_scan": {"provider": "security", "version": "0.3.2"},
+                "tool_output_compression": {"provider": "tokenless", "version": "0.3.2"},
             }
             unbound = short_policy.write(config, root / "unbound", capabilities)
             rejected = subprocess.run(

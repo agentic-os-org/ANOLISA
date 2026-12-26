@@ -9,7 +9,7 @@
 //! The synthesized profile is stored as `.anolisa/user-profile.toml` and
 //! can be queried via the `mem_dream` MCP tool.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
@@ -59,16 +59,22 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
         analyze_session_logs(&session_logs_dir, &mut profile)?;
     }
 
+    // Load DB-authoritative supersession marks when the index is enabled.
+    let superseded = match svc.index.as_deref() {
+        Some(idx) => idx.superseded_paths()?,
+        None => HashSet::new(),
+    };
+
     // Phase 2: Analyze consolidated facts
     let facts_dir = svc.mount.root.join("facts");
     if facts_dir.exists() {
-        analyze_facts(&facts_dir, &mut profile)?;
+        analyze_facts(&facts_dir, &svc.mount.root, &superseded, &mut profile)?;
     }
 
     // Phase 3: Analyze observed notes
     let notes_dir = svc.mount.root.join("notes").join("observed");
     if notes_dir.exists() {
-        analyze_notes(&notes_dir, &mut profile)?;
+        analyze_notes(&notes_dir, &svc.mount.root, &superseded, &mut profile)?;
     }
 
     // Sort each dimension by evidence_count descending
@@ -206,7 +212,12 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 }
 
 /// Analyze consolidated facts for profile dimensions.
-fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_facts(
+    dir: &Path,
+    mount_root: &Path,
+    superseded: &HashSet<String>,
+    profile: &mut UserProfile,
+) -> Result<()> {
     for category_entry in std::fs::read_dir(dir)? {
         let category_entry = match category_entry {
             Ok(e) => e,
@@ -234,6 +245,9 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
+            if is_path_superseded(mount_root, &path, superseded) {
+                continue;
+            }
             let content = match std::fs::read_to_string(&path) {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -241,6 +255,9 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 
             // Parse frontmatter for category classification
             let fm = parse_frontmatter_flat(&content);
+            if is_superseded(&fm) {
+                continue;
+            }
             let fact_category = fm.get("category").cloned().unwrap_or(category.clone());
 
             // Route to appropriate profile dimension
@@ -290,7 +307,12 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 }
 
 /// Analyze observed notes for additional context.
-fn analyze_notes(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_notes(
+    dir: &Path,
+    mount_root: &Path,
+    superseded: &HashSet<String>,
+    profile: &mut UserProfile,
+) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
             Ok(e) => e,
@@ -300,12 +322,18 @@ fn analyze_notes(dir: &Path, profile: &mut UserProfile) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
+        if is_path_superseded(mount_root, &path, superseded) {
+            continue;
+        }
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(_) => continue,
         };
 
         let fm = parse_frontmatter_flat(&content);
+        if is_superseded(&fm) {
+            continue;
+        }
         let hint = fm.get("hint").cloned().unwrap_or_default();
 
         // Route by hint
@@ -356,7 +384,12 @@ fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
             for line in rest[..end].lines() {
                 if let Some((key, value)) = line.split_once(": ") {
                     let key = key.trim();
-                    let value = value.trim().trim_matches('"');
+                    let value = value.trim();
+                    let value = value
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                        .unwrap_or(value);
                     if !key.starts_with(' ') && !key.starts_with('-') {
                         fm.insert(key.to_string(), value.to_string());
                     }
@@ -365,6 +398,22 @@ fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
         }
     }
     fm
+}
+
+fn is_path_superseded(mount_root: &Path, path: &Path, superseded: &HashSet<String>) -> bool {
+    if superseded.is_empty() {
+        return false;
+    }
+    path.strip_prefix(mount_root)
+        .ok()
+        .and_then(|rel| rel.to_str())
+        .is_some_and(|rel| superseded.contains(rel))
+}
+
+fn is_superseded(frontmatter: &HashMap<String, String>) -> bool {
+    frontmatter
+        .get("superseded_by")
+        .is_some_and(|replacement| !replacement.trim().is_empty())
 }
 
 fn extract_body(content: &str) -> String {
@@ -387,6 +436,159 @@ mod tests {
         let fm = parse_frontmatter_flat(content);
         assert_eq!(fm.get("category").unwrap(), "lesson");
         assert_eq!(fm.get("hint").unwrap(), "preference");
+    }
+
+    #[test]
+    fn profile_readers_skip_superseded_facts_and_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = dir.path().join("facts");
+        let promoted = facts.join("promoted");
+        std::fs::create_dir_all(&promoted).unwrap();
+        std::fs::write(
+            promoted.join("old.md"),
+            "---\ncategory: promoted\nsuperseded_by: new\n---\nUse release channel alpha.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            promoted.join("new.md"),
+            "---\ncategory: promoted\n---\nUse release channel stable.\n",
+        )
+        .unwrap();
+
+        let notes = dir.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join("past.md"),
+            "---\nhint: decision\nsuperseded_by: new\n---\nSign off on alpha.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            notes.join("now.md"),
+            "---\nhint: decision\n---\nSign off on stable.\n",
+        )
+        .unwrap();
+
+        let mut profile = UserProfile::default();
+        let empty = HashSet::new();
+        analyze_facts(&facts, dir.path(), &empty, &mut profile).unwrap();
+        analyze_notes(&notes, dir.path(), &empty, &mut profile).unwrap();
+        assert_eq!(profile.constraints.len(), 2);
+        assert!(
+            profile
+                .constraints
+                .iter()
+                .any(|e| e.description == "Use release channel stable.")
+        );
+        assert!(
+            profile
+                .constraints
+                .iter()
+                .any(|e| e.description == "Sign off on stable.")
+        );
+        assert!(
+            !profile
+                .constraints
+                .iter()
+                .any(|e| e.description.contains("alpha"))
+        );
+        assert!(promoted.join("old.md").exists());
+        assert!(notes.join("past.md").exists());
+    }
+
+    #[test]
+    fn profile_readers_skip_index_only_superseded_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = dir.path().join("facts");
+        let promoted = facts.join("promoted");
+        let notes = dir.path().join("notes").join("observed");
+        std::fs::create_dir_all(&promoted).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            promoted.join("db-old.md"),
+            "Old fact without frontmatter.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            promoted.join("db-new.md"),
+            "---\ncategory: promoted\n---\nCurrent fact.\n",
+        )
+        .unwrap();
+        std::fs::write(notes.join("db-past.md"), "Old note without frontmatter.\n").unwrap();
+        std::fs::write(
+            notes.join("db-now.md"),
+            "---\nhint: decision\n---\nCurrent note.\n",
+        )
+        .unwrap();
+
+        let superseded: HashSet<String> = [
+            "facts/promoted/db-old.md".to_string(),
+            "notes/observed/db-past.md".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let mut profile = UserProfile::default();
+        analyze_facts(&facts, dir.path(), &superseded, &mut profile).unwrap();
+        analyze_notes(&notes, dir.path(), &superseded, &mut profile).unwrap();
+        assert_eq!(profile.constraints.len(), 2);
+        assert!(profile.context.is_empty());
+        assert!(
+            profile
+                .constraints
+                .iter()
+                .any(|e| e.description == "Current fact.")
+        );
+        assert!(
+            profile
+                .constraints
+                .iter()
+                .any(|e| e.description == "Current note.")
+        );
+        assert!(promoted.join("db-old.md").exists());
+        assert!(notes.join("db-past.md").exists());
+    }
+
+    #[test]
+    fn supersession_requires_nonempty_frontmatter_value() {
+        for value in ["", "   ", "\"\"", "\" \"", "''", "'   '"] {
+            let parsed = parse_frontmatter_flat(&format!("---\nsuperseded_by: {value}\n---\nbody"));
+            assert!(!is_superseded(&parsed), "value {value:?} should be empty");
+        }
+        let body_only =
+            parse_frontmatter_flat("---\ncategory: promoted\n---\ntext superseded_by: new");
+        assert!(!is_superseded(&body_only));
+        let quoted = parse_frontmatter_flat("---\nsuperseded_by: 'replacement'\n---\nbody");
+        assert!(is_superseded(&quoted));
+        let dquoted = parse_frontmatter_flat("---\nsuperseded_by: \"replacement\"\n---\nbody");
+        assert!(is_superseded(&dquoted));
+    }
+
+    #[test]
+    fn superseded_facts_do_not_take_top_twenty_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let promoted = dir.path().join("facts").join("promoted");
+        std::fs::create_dir_all(&promoted).unwrap();
+        for index in 0..23 {
+            let obsolete = if index < 2 {
+                "superseded_by: replacement\n"
+            } else {
+                ""
+            };
+            let content = format!("---\ncategory: promoted\n{obsolete}---\nitem-{index:02}\n");
+            std::fs::write(promoted.join(format!("{index:02}.md")), content).unwrap();
+        }
+        let mut profile = UserProfile::default();
+        let empty = HashSet::new();
+        analyze_facts(&dir.path().join("facts"), dir.path(), &empty, &mut profile).unwrap();
+        assert_eq!(profile.constraints.len(), 21);
+        profile.constraints.truncate(20);
+        assert_eq!(profile.constraints.len(), 20);
+        assert!(
+            profile
+                .constraints
+                .iter()
+                .all(|entry| !entry.description.contains("item-00")
+                    && !entry.description.contains("item-01"))
+        );
     }
 
     #[test]

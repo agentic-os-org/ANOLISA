@@ -51,19 +51,20 @@ impl<'a> OpsLayout<'a> {
         Ok(())
     }
 
-    /// Pre-create empty `.jsonl` files with mode 666 in the ops directory.
+    /// Create missing logs and restore mode 0666 on Linux for all component writers.
     pub fn create_ops_jsonl_files(&self) -> Result<(), TelemetryError> {
-        let ops_dir = &self.config.ops_dir;
         for name in OPS_LOG_FILES {
-            let file_path = ops_dir.join(format!("{name}.jsonl"));
-            if !file_path.exists() {
-                fs::write(&file_path, "")?;
-
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o666))?;
-                }
+            let path = self.config.ops_dir.join(format!("{name}.jsonl"));
+            #[cfg(target_os = "linux")]
+            ensure_shared_log(&path).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("cannot prepare {}: {error}", path.display()),
+                )
+            })?;
+            #[cfg(not(target_os = "linux"))]
+            if !path.exists() {
+                fs::write(path, "")?;
             }
         }
         Ok(())
@@ -104,6 +105,26 @@ impl<'a> OpsLayout<'a> {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_shared_log(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    // Only grant shared access to the inspected inode. A FIFO must not block setup.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::other("expected a single-link regular file"));
+    }
+    if metadata.mode() & 0o7777 != 0o666 {
+        file.set_permissions(fs::Permissions::from_mode(0o666))?;
+    }
+    Ok(())
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────
@@ -153,6 +174,53 @@ mod tests {
         let ops_dir = dir.path().join("ops");
         let instance_file = ops_dir.join("instance.jsonl");
         assert!(instance_file.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ops_setup_restores_shared_mode_without_losing_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir);
+        let ops = OpsLayout::new(&cfg);
+        ops.create_ops_dir().unwrap();
+        let log = cfg.ops_dir.join("skillfs.jsonl");
+        fs::write(&log, "{}\n").unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+
+        ops.create_ops_jsonl_files().unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "{}\n");
+        for name in OPS_LOG_FILES {
+            let path = cfg.ops_dir.join(format!("{name}.jsonl"));
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o666, "{name}.jsonl");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ops_setup_rejects_linked_logs_without_changing_the_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir);
+        let ops = OpsLayout::new(&cfg);
+        ops.create_ops_dir().unwrap();
+        let log = cfg.ops_dir.join("instance.jsonl");
+        let target = dir.path().join("other");
+        fs::write(&target, "private").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        symlink(&target, &log).unwrap();
+        let error = ops.create_ops_jsonl_files().unwrap_err();
+        assert!(error.to_string().contains("instance.jsonl"));
+        fs::remove_file(&log).unwrap();
+
+        fs::hard_link(&target, &log).unwrap();
+        assert!(ops.create_ops_jsonl_files().is_err());
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

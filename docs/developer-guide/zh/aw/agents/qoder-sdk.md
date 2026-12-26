@@ -3,7 +3,9 @@
 [English](../../../en/aw/agents/qoder-sdk.md)
 
 本指南说明如何在 Node.js 22+ 上将 `@qoder-ai/qoder-agent-sdk`（已验证基线 `1.0.56` / Worker `1.1.78`；
-最终工具结果检查使用 `1.0.57` / Worker `1.1.81`）接入 AW。如需应用原生启动并显式选择 `native_fallback`，
+最终工具结果检查使用 `1.0.57` / Worker `1.1.81`）接入 AW。
+可选的[共享 Worker 预加载模块](#在共享-nodejs-daemon-内绑定工具)对 Node.js 有更高的版本要求。
+如需应用原生启动并显式选择 `native_fallback`，
 见 [TypeScript SDK](../deployment/native-sdk.md)。
 
 按场景选择接入方式：
@@ -138,6 +140,57 @@ aw update --agent sdk
 execFileSync("aw", ["instance", "release", "--binding", instance.binding],
   { encoding: "utf8", timeout: 10000 });
 ```
+
+## 在共享 Node.js Daemon 内绑定工具
+
+此模块需要 [`module.registerHooks`](https://nodejs.org/api/module.html#moduleregisterhooksoptions)。
+使用 Node.js 22.x 时，版本须为 22.15.0 或更高。使用其他主版本时，版本须为 23.5.0 或更高。
+缺少该 API 时，安装预加载钩子会在 Worker 启动前报错。
+
+实验性预加载模块 `@anolisa/aw-sdk-qoder/session` 在同一个 Node.js Worker
+中传播可信会话身份。逐调用授权由公开的 `PreToolUse` Hook 和原生权限检查负责。
+工具可能在 Hook 执行前检查文件。请在资源侧实施私有文件访问控制，并拒绝缺标访问。
+
+Worker 需要从 ESM 模块 `async_hooks` 导入 `AsyncLocalStorage`，并在每次工具调用时
+用原生会话 ID 进入同一上下文。首次命中已登记 ID 时选定该实例，无需校准 Query。
+其他模块继续使用 Node 原实现。每个构建均须在部署前验证。SDK 1.0.56 和 Worker 1.1.78
+已在 Global 和 CN 验证 Read、Write 和前台 Bash。检查会话终态和每次工具调用的结果。
+并发会话复用工具调用 ID 时，启用和停用预加载模块均出现过 Shell 执行失败。
+适配器不使用工具调用 ID。
+
+恢复会话时，`stat` 等文件元数据检查可能在绑定范围外执行。
+后台任务、子进程和内核判权需单独验证。
+
+1. 从可信清单获取 Worker 的绝对路径和小写 SHA-256 摘要。直启时将 `launcher` 设为
+   `undefined`。通过 ESM 启动器启动时使用 `{ path, sha256, runtimePath }`，
+   提供绝对路径和获准的启动器摘要。在 `startDaemon` 的 `executableArgs` 中
+   用 `--import` 加载下列模块。保留已有参数。
+
+   ```js
+   import { installQoderSessionDispatch } from "@anolisa/aw-sdk-qoder/session";
+
+   const dispatch = installQoderSessionDispatch({ runtimeSha256, launcher });
+   ```
+
+2. 等待 Daemon 就绪和 `dispatch.loaded`。该标志确认已核验的 Worker 请求了专属导入。
+   失败或超时即停止 Daemon。新建或恢复会话前，通过宿主私有通道向该 Worker
+   交付准确的原生 ID（`resume ?? sessionId`）和可信绑定信息。在 Worker 内使用
+   支持 `bindSession` 的载体绑定已准入的 Task 和原始会话键。已发布的 0.3.1 SDK
+   尚未提供该方法。
+
+   ```js
+   const binding = carrier.bindSession(task, sessionKey);
+   const release = dispatch.bind(nativeSessionId, binding);
+   ```
+
+3. 仅在 `bind` 成功后确认登记。**每次提交前**都要核对该 Daemon 和会话的确认结果。
+   首次匹配前，未知 ID 可能空标执行。宿主必须拒绝未经确认的请求。
+   禁止从模型输出或工具参数推断绑定。
+4. 停止新提交，调用 `binding.close()` 拒绝新派发。存在排队或执行中的请求时保留登记。
+   遵守原生取消信号。所有请求结束后再调用 `release()` 并释放 Task。
+   过早移除登记会使旧请求空标执行或使用新绑定。`dispatch.active` 只统计适配器内
+   正在执行的调用。释放全部登记后调用 `dispatch.close()`。要停用预加载模块，
+   去除该模块后重启 Daemon。
 
 ## 原生配置
 

@@ -52,7 +52,8 @@ events:
 ```
 
 - `true` applies the step's `effects`; `false` applies none.
-- Nonzero exit, timeout, or invalid/oversized output triggers `on_error`.
+- This example omits `reply`. A nonzero exit, a timeout, or empty, invalid or oversized output triggers `on_error`.
+- To pass silently or explain a denial, first make sure that stderr on exit 2 is safe to show the caller. Set `reply: decision` on the command entry. Increase `max_output_bytes` if necessary. See [command Hook replies](../configuration.md#command-hook-replies).
 - To generate a fresh config with a boolean rule, append `--provider command --check /usr/bin/python3 --effect block -- /absolute/check.py` to `aw config init` from [Installation](../../../../user-guide/en/aw/installation.md). Or follow the step-by-step walkthrough in [Configuration editor](../reference/configuration-editor.md).
 
 ## Reuse native commands

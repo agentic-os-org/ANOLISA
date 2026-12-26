@@ -33,8 +33,7 @@ fn hook(binding: &Binding, value: Value) -> Operation {
 #[test]
 fn producer_calls_reclaim_both_phases_and_reject_late_or_changed_callbacks() {
     let fixture = Fixture::new();
-    let service = Running::start(&fixture, &fixture.document());
-    let binding = fixture.bind(&service.client);
+    let (service, binding) = fixture.start_bound();
     service
         .client
         .call(
@@ -45,7 +44,7 @@ fn producer_calls_reclaim_both_phases_and_reject_late_or_changed_callbacks() {
             Instant::now() + TIMEOUT,
         )
         .unwrap();
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     call(Operation::EnableInvocations {
         instance_id: binding.instance_id.clone(),
     })
@@ -107,7 +106,7 @@ fn invocation_overload_is_observable_and_recovers_without_replaying_old_calls() 
     document["spec"]["daemon"]["limits"] = json!({"invocations_per_binding":1});
     let service = Running::start(&fixture, &document);
     let binding = fixture.bind(&service.client);
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     call(Operation::OwnInstance {
         instance_id: binding.instance_id.clone(),
         pid: std::process::id(),
@@ -167,7 +166,7 @@ fn full_event_capacity_does_not_commit_legacy_protocol() {
     let service = Running::start(&fixture, &document);
     let occupied = fixture.bind(&service.client);
     let fresh = fixture.bind(&service.client);
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     let slots = || call(Operation::Status).unwrap()["resources"]["usage"]["event_slots"].clone();
     let held = open(
         &service.client,
@@ -211,7 +210,7 @@ fn saturated_connections_reserve_capacity_for_invocation_drain_and_status() {
     document["spec"]["daemon"]["limits"] = json!({"connections":1});
     let service = Running::start(&fixture, &document);
     let binding = fixture.bind(&service.client);
-    let call = |operation| service.client.call(operation, Instant::now() + TIMEOUT);
+    let call = |operation| service.call(operation);
     call(Operation::OwnInstance {
         instance_id: binding.instance_id.clone(),
         pid: std::process::id(),

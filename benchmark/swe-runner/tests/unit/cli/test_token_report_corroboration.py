@@ -123,3 +123,58 @@ def test_token_report_requires_one_billed_session(tmp_path: Path, other_session_
         assert report["totals"]["prompt_tokens"] == 40
         assert report["instances"]["case-a"]["session_id"] == "sample"
         assert report["totals"]["instances_without_aggregate"] == ["case-a"]
+
+
+@pytest.mark.parametrize(
+    ("foreign_input", "local_input", "agrees"),
+    [(99, 30, True), (30, None, None), (30, 29, False), ("bad", 30, True)],
+)
+def test_aggregate_belongs_to_the_billed_session(
+    tmp_path: Path, foreign_input: int | str, local_input: int | None, agrees: bool | None
+) -> None:
+    root = tmp_path / "profiles"
+    store = make_profile(root, "case-a", [])
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE trajectory_runtime_events ADD COLUMN session_id TEXT")
+        db.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?)",
+            ("other", 1, json.dumps({"message": {"role": "user"}})),
+        )
+        for session, kind, amount in [
+            ("other", "trace.artifacts", foreign_input),
+            ("sample", "model.completed", local_input),
+        ]:
+            if amount is not None:
+                usage = {"input": amount, "output": 4, "cacheRead": 10}
+                event = {"type": kind, "data": {"usage": usage}}
+                db.execute(
+                    "INSERT INTO trajectory_runtime_events (session_id, event_json) VALUES (?, ?)",
+                    (session, json.dumps(event)),
+                )
+
+    target = tmp_path / "report.json"
+    result = token_report(root, target)
+    assert result.exit_code == int(agrees is False), result.output
+    report = json.loads(target.read_bytes())
+    instance = report["instances"]["case-a"]
+    assert instance["session_id"] == "sample"
+    assert instance["aggregate_agrees"] is agrees
+    assert report["totals"]["prompt_tokens"] == 40
+    assert report["totals"]["instances_without_aggregate"] == (["case-a"] if agrees is None else [])
+    if local_input is None:
+        assert instance["reported_aggregate"] is None
+    else:
+        assert instance["reported_aggregate"]["input"] == local_input
+
+
+def test_missing_turns_do_not_hide_nonzero_session_usage(tmp_path: Path) -> None:
+    root = tmp_path / "profiles"
+    store = make_profile(root, "case-a", [("model.completed", {"input": 30, "output": 4, "cacheRead": 10})])
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute("ALTER TABLE trajectory_runtime_events ADD COLUMN session_id TEXT DEFAULT 'sample'")
+        db.execute("DELETE FROM transcript_events")
+    target = tmp_path / "report.json"
+    result = token_report(root, target)
+    assert result.exit_code == 1, result.output
+    report = json.loads(target.read_bytes())
+    assert report["totals"]["instances_with_disagreeing_aggregate"] == ["case-a"]

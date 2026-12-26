@@ -64,6 +64,20 @@ The standalone installer grants conversation hook access through `openclaw confi
 If restart fails after authorization was saved, the installer checks the gateway state again. If the service has stopped or been removed and no gateway is listening, installation succeeds with the same next-start notice. Invalid configuration, health-check timeouts, or an unverified gateway state still cause a non-zero exit; the plugin remains enabled and the permission remains on disk. Restore the gateway service, then rerun `ws-ckpt plugin install --runtime openclaw` while idle with the same `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` settings. Reinstallation reads the saved permission and retries the restart.
 
 
+After configuring the workspace, use the same OpenClaw profile to check tool
+registration if your CLI supports runtime inspection. This loads the plugin
+and can start workspace setup.
+
+```bash
+openclaw plugins inspect ws-ckpt --runtime --json
+```
+
+Check that `plugin.toolNames` lists all seven `ws-ckpt-*` tools, including
+`ws-ckpt-status`. A plugin can report `loaded` even when tool registration
+fails. If the diagnostics mention `contracts.tools`, check that the installed
+`openclaw.plugin.json` declares the tools. Changing the allowlist alone
+cannot supply a missing declaration.
+
 ## Natural Language Usage (Agent-Driven)
 
 When the ws-ckpt skill is installed, Agents can use checkpoints via natural language:
@@ -74,6 +88,14 @@ When the ws-ckpt skill is installed, Agents can use checkpoints via natural lang
 | Rollback | "Undo all changes", "Go back to the last good state" |
 | List checkpoints | "Show all saved states", "List my checkpoints" |
 | Diff | "What changed since the last save?" |
+
+OpenClaw checkpoints and Hermes automatic checkpoints require the
+ws-ckpt CLI 0.8.0 or later. After upgrading, restart the agent to refresh
+the cached version check. If the workspace is empty, the plugin reports
+the reason for skipping the checkpoint. If the outcome is unknown after
+a lost reply, the snapshot may already exist. Check its ID with
+`ws-ckpt list -w <workspace>` before retrying. OpenClaw only adds
+confirmed snapshots to its workspace cache.
 
 If OpenClaw blocks a restored workspace, follow
 [the version-specific recovery guidance](troubleshooting.md#rolling-back-an-openclaw-workspace-can-trigger-a-safety-block).
@@ -91,7 +113,10 @@ If OpenClaw blocks a restored workspace, follow
 }
 ```
 
-Set `workspace` to a path or a registered workspace ID.
+When setting the default `workspace` with `ws-ckpt-config` in OpenClaw or
+Hermes, enter an absolute path or an exact registered workspace ID. If the
+value is invalid, the tool reports an error and keeps the current workspace
+and scheduled checkpoints.
 Before using the default `~/.openclaw/workspace`, check the
 [OpenClaw version restrictions](#plugin-installation).
 
@@ -117,10 +142,14 @@ error and skips that turn's checkpoint.
 
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
-For scheduled checkpoints, both plugins treat a single name starting with
-`ws-` as a workspace ID. Use `./ws-project` to select a directory with that name.
-For a relative workspace path such as `project` or `./project`, both plugins save an
-absolute path based on the Agent's working directory at sync time. The job
+For scheduled checkpoints, both plugins apply the same selector rule as the
+CLI's `-w`: only the generated workspace ID format (`ws-` plus six lowercase
+hex digits, optionally with a collision suffix such as `-2`, for example
+`ws-abc123` or `ws-abc123-2`) is kept as an ID. Any other bare name, including
+`ws-project`, is a relative directory path.
+For an existing configuration with a relative workspace path such as `project`
+or `./project`, both plugins save an absolute path based on the Agent's working
+directory at sync time. The job
 keeps that target when cron runs from another directory. The next sync
 replaces old generated entries that used the same relative spelling.
 If resolving the workspace or launcher requires a working directory whose
@@ -143,6 +172,11 @@ other crontab lines. To clean up by hand, run `crontab -e` and delete the
 `%` doubled (`-w '/data/a\\%b'`).
 
 ### Hermes Plugin Configuration
+
+Within one Hermes process, overlapping `ws-ckpt-config` updates run in
+sequence. Two concurrent additions to `cronSchedules` keep both entries.
+Session startup uses the same ordering, so it cannot reinstall a job
+after a successful removal.
 
 Hermes resolves `ws-ckpt` from the Agent's `PATH` when synchronizing
 schedules and saves the absolute executable path in crontab. For a custom
@@ -228,7 +262,20 @@ continuation cursor. Keep the configured workspace unchanged between calls.
 and explicit null are invalid. `cursor` must be a non-empty string; explicit null
 is invalid. Supplying only a cursor uses the CLI default limit of 1000.
 
-With neither key supplied, `{}` preserves the complete table and the existing
+List newest snapshots first by adding `"reverse":true`. Repeat the same value on
+every continuation request; the cursor is bound to that direction, so omitting or
+changing it returns a CLI error rather than silently switching order:
+
+```json
+{"limit":2,"reverse":true}
+{"limit":2,"cursor":"<next_cursor>","reverse":true}
+```
+
+`reverse` must be a boolean. Omitting it or passing `false` preserves oldest-first
+order. With neither `limit` nor `cursor`, the response remains the complete table,
+including when `reverse` is supplied.
+
+Without `limit` or `cursor`, `{}` preserves the complete table and the existing
 `{"success":true,"output":"..."}` response. Explicit pagination performs one CLI
 call and returns `snapshots` and `next_cursor`, with no `output` wrapper or
 automatic traversal. It requires a pagination-capable CLI and matching daemon;

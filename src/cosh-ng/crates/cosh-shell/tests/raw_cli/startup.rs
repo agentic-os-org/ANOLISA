@@ -1350,6 +1350,35 @@ fn version_flag_writes_to_stdout_not_stderr() {
 }
 
 #[test]
+fn cosh_entry_version_flag_reports_the_cosh_product_version() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cosh-shell"))
+        .arg0("cosh")
+        .arg("--version")
+        .env(
+            "COSH_SHELL_DEFAULT_SHELL",
+            root.path().join("missing-shell"),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn cosh --version");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "cosh --version should exit 0, stderr={stderr:?}"
+    );
+    assert_eq!(stdout, format!("cosh {}\n", env!("CARGO_PKG_VERSION")));
+    assert!(
+        stderr.is_empty(),
+        "cosh --version should not write to stderr, got {stderr:?}"
+    );
+}
+
+#[test]
 fn diagnostics_export_help_writes_to_stdout_not_stderr() {
     let binary = env!("CARGO_BIN_EXE_cosh-shell");
     let output = Command::new(binary)

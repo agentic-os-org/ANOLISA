@@ -55,7 +55,7 @@ def patterns(text):
     for line in text.splitlines():
         if not line.strip() or line.startswith(("%defattr", "%dir", "%license", "#")):
             continue
-        line = re.sub(r"%(?:attr\([^)]*\)|config\([^)]*\))\s*", "", line)
+        line = re.sub(r"%(?:attr\([^)]*\)|config\([^)]*\)|ghost)\s*", "", line)
         for macro, path in (
             ("_unitdir", "/usr/lib/systemd/system"),
             ("_sysconfdir", "/etc"),
@@ -149,6 +149,7 @@ class RpmSplitTests(unittest.TestCase):
             "/usr/bin/asc-sandbox-docker-guard": "agent-sec-core",
             "/usr/bin/linux-sandbox": "agent-sec-core",
             "/etc/agent-sec/skillsec.json": "agent-sec-core",
+            "/usr/share/anolisa/sec-core/skillsec.json": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-core.service": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-gateway.service": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-core.service.d/gateway.conf": "agent-sec-core",

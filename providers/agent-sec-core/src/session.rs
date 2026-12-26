@@ -210,16 +210,7 @@ fn identifier(value: &Value) -> Result<&str, &'static str> {
         .ok_or("invalid_session_identity")
 }
 
-pub(super) fn bind(
-    config: &Session,
-    event: &Value,
-    identity: &Value,
-    remaining: impl Fn() -> Result<Duration, &'static str>,
-    notify: impl FnOnce(Value) -> Result<(), &'static str>,
-) -> Result<&'static str, &'static str> {
-    let session_id = identifier(&event["session_id"])?;
-    let instance_id = identifier(&identity["instance"]["instance_id"])?;
-    let path = &config.registry_path;
+fn registry_directory(path: &Path) -> Result<File, &'static str> {
     let parent = path.parent().ok_or(INVALID)?;
     let directory = File::open(parent).map_err(|_| IO)?;
     let meta = directory.metadata().map_err(|_| IO)?;
@@ -232,6 +223,41 @@ pub(super) fn bind(
     {
         return Err(INVALID);
     }
+    Ok(directory)
+}
+
+// Writers publish a complete snapshot by rename. Reading one open file
+// requires neither the writer lock nor permission to create registry files.
+pub(super) fn active_cwd(
+    config: &Session,
+    event: &Value,
+    identity: &Value,
+) -> Result<Option<String>, &'static str> {
+    let session = identifier(&event["session_id"])?;
+    let instance = identifier(&identity["instance"]["instance_id"])?;
+    registry_directory(&config.registry_path)?;
+    let registry = Registry::load(&config.registry_path)?;
+    let key = registry.key(instance, session);
+    let Some(row) = registry.sessions.get(&key) else {
+        return Ok(None);
+    };
+    if row.instance_id != instance || (row.active && row.pending) {
+        return Err(INVALID);
+    }
+    Ok(row.active.then(|| row.cwd.clone()))
+}
+
+pub(super) fn bind(
+    config: &Session,
+    event: &Value,
+    identity: &Value,
+    remaining: impl Fn() -> Result<Duration, &'static str>,
+    notify: impl FnOnce(Value) -> Result<(), &'static str>,
+) -> Result<&'static str, &'static str> {
+    let session_id = identifier(&event["session_id"])?;
+    let instance_id = identifier(&identity["instance"]["instance_id"])?;
+    let path = &config.registry_path;
+    let directory = registry_directory(path)?;
     let lock = private_file(&path.with_added_extension("lock"), true).map_err(|_| IO)?;
     loop {
         let budget = remaining()?;

@@ -14,15 +14,19 @@ fn invocation() -> Value {
     })
 }
 
-#[test]
-fn invocation_digest_binds_all_identity_layers_and_event() {
-    let protocol = Protocol::new().unwrap();
-    let context = IdentityContext {
+fn verified_context() -> IdentityContext {
+    IdentityContext {
         instance_id: "root".into(),
         startup_generation: Some("generation".into()),
         provenance: Provenance::PeerVerified,
         task_id: Some("task".into()),
-    };
+    }
+}
+
+#[test]
+fn invocation_digest_binds_all_identity_layers_and_event() {
+    let protocol = Protocol::new().unwrap();
+    let context = verified_context();
     let checked = protocol
         .bind_runtime_invocation(invocation(), &context)
         .unwrap();
@@ -87,12 +91,7 @@ fn invocation_identity_preserves_the_event_tool_name_limit() {
 #[test]
 fn obligations_require_the_identity_of_their_authorized_action() {
     let protocol = Protocol::new().unwrap();
-    let context = IdentityContext {
-        instance_id: "root".into(),
-        startup_generation: Some("generation".into()),
-        provenance: Provenance::PeerVerified,
-        task_id: Some("task".into()),
-    };
+    let context = verified_context();
     let identity = protocol
         .bind_runtime_invocation(invocation(), &context)
         .unwrap()
@@ -128,4 +127,52 @@ fn legacy_descriptions_report_protocol_version_mismatch() {
         protocol.check_response(&describe, &serde_json::to_vec(&reply).unwrap()),
         Err(Error::VersionMismatch),
     ));
+}
+
+#[test]
+fn process_reference_requires_verified_identity_and_binds_to_the_digest() {
+    let protocol = Protocol::new().unwrap();
+    let mut context = verified_context();
+    let process = aw_provider::LinuxProcess {
+        pid: 42,
+        start_ticks: 456,
+        pid_namespace: "pid:[123]".into(),
+        boot_id: "12345678-1234-1234-1234-123456789abc".into(),
+    };
+    let bind = |context: &IdentityContext| {
+        protocol.bind_runtime_invocation_with_process(invocation(), context, Some(&process))
+    };
+    let mut value = bind(&context).unwrap().as_value().clone();
+    let target = "/identity/instance/managed_target";
+    value.pointer_mut(target).unwrap()["reference"]["pid"] = json!(43);
+    assert!(matches!(
+        protocol.parse_request(&serde_json::to_vec(&value).unwrap()),
+        Err(Error::Invalid("invocation binding mismatch"))
+    ));
+    value.as_object_mut().unwrap().remove("input_digest");
+    for (field, invalid) in [
+        ("pid", json!(0)),
+        ("start_ticks", json!("456")),
+        ("pid_namespace", json!("123")),
+        ("boot_id", json!("unknown")),
+        ("extra", json!(true)),
+    ] {
+        let mut changed = value.clone();
+        changed.pointer_mut(target).unwrap()["reference"][field] = invalid;
+        assert!(protocol.bind_invocation(changed).is_err(), "{field}");
+    }
+    let mut bare = value.clone();
+    bare.pointer_mut(target).unwrap()["reference"] = json!("43");
+    assert!(protocol.bind_invocation(bare).is_err());
+    value.pointer_mut(target).unwrap()["provenance"] = json!("platform_confirmed");
+    assert!(protocol.bind_invocation(value.clone()).is_err());
+    *value.pointer_mut(target).unwrap() = json!({
+        "kind": "opaque", "reference": "legacy", "provenance": "peer_verified"
+    });
+    protocol.bind_invocation(value).unwrap();
+    context.provenance = Provenance::ApplicationReported;
+    assert!(bind(&context).is_err());
+    context.provenance = Provenance::PlatformConfirmed;
+    context.startup_generation = None;
+    assert!(bind(&context).is_err());
 }

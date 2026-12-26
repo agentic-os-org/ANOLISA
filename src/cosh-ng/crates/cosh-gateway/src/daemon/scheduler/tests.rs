@@ -2491,6 +2491,220 @@ fn resolving_at_provider_approval_deadline_expires_without_dispatch() {
 }
 
 #[test]
+fn provider_permission_pre_dispatch_lease_expiry_prevents_write_started_and_dispatch() {
+    let root = TempDir::new().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database_path = root.path().join("gateway.db");
+    let installation = InstallationId::new();
+    let mut coordinator =
+        TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+    let actor = actor_id_for_uid(&installation, 1000).unwrap();
+    coordinator
+        .submit(&actor, submission("pre-dispatch-lease-expiry"))
+        .unwrap();
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let mut scheduler = TaskScheduler::open(
+        &database_path,
+        Some(installation),
+        BoundedOpaque::new("worker-pre-dispatch-lease-expiry").unwrap(),
+        PermissionFactory {
+            decisions: Arc::clone(&decisions),
+            expires_at_ms: i64::MAX as u64,
+            abandon_before_decision: false,
+            core_native: false,
+        },
+    )
+    .unwrap();
+    let started_at = now_ms().unwrap().saturating_add(1);
+    assert!(matches!(
+        scheduler.tick(started_at).unwrap(),
+        SchedulerTick::Started(_)
+    ));
+    assert!(matches!(
+        scheduler.tick(started_at + 1).unwrap(),
+        SchedulerTick::Progressed(TaskView {
+            state: TaskState::WaitingApproval,
+            ..
+        })
+    ));
+    let approval_id = scheduler
+        .active
+        .as_ref()
+        .unwrap()
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .approval
+        .approval_id
+        .clone();
+    let decision_at = scheduler
+        .coordinator
+        .store
+        .load_approval_record(&approval_id)
+        .unwrap()
+        .updated_at_ms
+        .saturating_add(1);
+    scheduler.expire_lease_before_provider_dispatch_start = true;
+
+    assert!(matches!(
+        scheduler.resolve_approval(
+            &actor,
+            IdempotencyKey::new("approve-pre-dispatch-expired").unwrap(),
+            &approval_id,
+            ApprovalDecision::Approve,
+            decision_at,
+        ),
+        Err(GatewayDaemonError::Store(
+            StoreError::GenerationFenced { .. }
+        ))
+    ));
+    assert!(!scheduler.expire_lease_before_provider_dispatch_start);
+    assert!(
+        decisions.lock().unwrap().is_empty(),
+        "stale lease must not dispatch Runtime permission decision"
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_provider_permission_dispatch_record(&approval_id)
+            .unwrap()
+            .state,
+        ProviderPermissionDispatchState::Prepared,
+        "stale lease must not enter WriteStarted"
+    );
+}
+
+#[test]
+fn provider_permission_post_write_lease_expiry_settles_unknown_and_clears_active() {
+    assert_post_write_unknown_cleanup(true);
+}
+
+#[test]
+fn provider_permission_post_write_clock_failure_settles_unknown_and_clears_active() {
+    assert_post_write_unknown_cleanup(false);
+}
+
+fn assert_post_write_unknown_cleanup(expire_lease: bool) {
+    let root = TempDir::new().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let database_path = root.path().join("gateway.db");
+    let installation = InstallationId::new();
+    let mut coordinator =
+        TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+    let actor = actor_id_for_uid(&installation, 1000).unwrap();
+    coordinator
+        .submit(
+            &actor,
+            submission(&format!("post-write-unknown-{expire_lease}")),
+        )
+        .unwrap();
+    let decisions = Arc::new(Mutex::new(Vec::new()));
+    let mut scheduler = TaskScheduler::open(
+        &database_path,
+        Some(installation),
+        BoundedOpaque::new(format!("worker-post-write-unknown-{expire_lease}")).unwrap(),
+        PermissionFactory {
+            decisions: Arc::clone(&decisions),
+            expires_at_ms: i64::MAX as u64,
+            abandon_before_decision: false,
+            core_native: false,
+        },
+    )
+    .unwrap();
+    let started_at = now_ms().unwrap().saturating_add(1);
+    assert!(matches!(
+        scheduler.tick(started_at).unwrap(),
+        SchedulerTick::Started(_)
+    ));
+    assert!(matches!(
+        scheduler.tick(started_at + 1).unwrap(),
+        SchedulerTick::Progressed(TaskView {
+            state: TaskState::WaitingApproval,
+            ..
+        })
+    ));
+    let (approval_id, run_id, task_id) = {
+        let active = scheduler.active.as_ref().unwrap();
+        (
+            active
+                .pending_permission
+                .as_ref()
+                .unwrap()
+                .approval
+                .approval_id
+                .clone(),
+            active.scheduled.run_id.clone(),
+            active.scheduled.task_id.clone(),
+        )
+    };
+    let decision_at = scheduler
+        .coordinator
+        .store
+        .load_approval_record(&approval_id)
+        .unwrap()
+        .updated_at_ms
+        .saturating_add(1);
+    if expire_lease {
+        scheduler.expire_lease_after_provider_permission_write = true;
+    } else {
+        scheduler.fail_provider_post_write_clock = true;
+    }
+
+    let settled = scheduler
+        .resolve_approval(
+            &actor,
+            IdempotencyKey::new(format!("approve-post-write-unknown-{expire_lease}")).unwrap(),
+            &approval_id,
+            ApprovalDecision::Approve,
+            decision_at,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            settled,
+            SchedulerTick::Settled(TaskView {
+                state: TaskState::Failed,
+                ..
+            })
+        ),
+        "expected terminal Failed settlement, got {settled:?}"
+    );
+    assert!(
+        scheduler.active.is_none(),
+        "forced unknown cleanup must clear active run and pending_permission"
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_provider_permission_dispatch_record(&approval_id)
+            .unwrap()
+            .state,
+        ProviderPermissionDispatchState::Unknown
+    );
+    assert_eq!(
+        scheduler
+            .coordinator
+            .store
+            .load_task(&task_id)
+            .unwrap()
+            .state(),
+        TaskState::Failed
+    );
+    assert!(
+        scheduler
+            .coordinator
+            .store
+            .load_run_lease(&run_id)
+            .unwrap()
+            .expires_at_ms
+            <= decision_at.saturating_add(5_000),
+        "run lease must be released during forced unknown settlement"
+    );
+}
+
+#[test]
 fn durable_cancellation_takes_priority_over_pending_approval() {
     let root = TempDir::new().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();

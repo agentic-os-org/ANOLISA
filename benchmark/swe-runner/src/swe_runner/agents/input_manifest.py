@@ -17,9 +17,8 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Any, cast
 
 from swe_runner.agents.lifecycle import PreparedAgentRun
@@ -37,6 +36,27 @@ class CollectedInputManifest:
 InputManifestCollector = Callable[[PreparedAgentRun, Mapping[str, object]], CollectedInputManifest]
 
 _LEGACY_REGISTERED_COLLECTORS: list[InputManifestCollector] = []
+
+
+class _ReadOnlyMetadata(Mapping[str, object]):
+    """Read-only metadata view that merges back as a plain dictionary."""
+
+    def __init__(self, data: dict[str, object]) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> object:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, object]:
+        result = copy.deepcopy(self._data, memo)
+        memo[id(self)] = result
+        return result
 
 
 def register_input_manifest_collector(collector: InputManifestCollector) -> None:
@@ -59,7 +79,7 @@ def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, ob
     )
     collected_items: list[CollectedInputManifest] = []
     for collector in collectors:
-        readonly_metadata: Mapping[str, object] = MappingProxyType(copy.deepcopy(dict(metadata)))
+        readonly_metadata: Mapping[str, object] = _ReadOnlyMetadata(copy.deepcopy(dict(metadata)))
         result = collector(prepared, readonly_metadata)
         if not isinstance(result, CollectedInputManifest):
             raise TypeError(

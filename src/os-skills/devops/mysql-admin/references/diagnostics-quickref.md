@@ -14,7 +14,7 @@ user supplies one); never open an interactive shell.
 | Command | Purpose |
 |---------|---------|
 | `mysql --batch --raw -e "SELECT @@version, @@version_comment, @@hostname, @@port, @@socket;"` | Version (8.0 vs MariaDB shapes later command choice), host, port, socket |
-| `mysql --batch --raw -e "SELECT @@read_only, @@super_read_only;"` | Whether writes are expected to fail here (replica / hardened primary) |
+| `mysql --batch --raw -e "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('read_only', 'super_read_only');"` | Global read-only flags. An absent `super_read_only` row means the variable is not exposed, not `OFF`. |
 | `mysql --batch --raw -e "SELECT @@datadir, @@tmpdir, @@log_error;"` | Data, temp, and error-log locations from the server itself |
 | `mysql --batch --raw -e "SHOW GLOBAL STATUS LIKE 'Uptime';"` | Stats observation window (index-usage stats reset on restart) |
 | `mysqladmin ping` / `systemctl is-active mysqld mysql mariadb` | Liveness when SQL auth itself is the problem |

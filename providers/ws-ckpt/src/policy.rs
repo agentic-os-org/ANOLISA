@@ -85,6 +85,10 @@ impl Policy {
         self.workspaces.get(workspace)?.get(target)
     }
 
+    fn entry_mut(&mut self, workspace: &str, target: &str) -> Option<&mut Switch> {
+        self.workspaces.get_mut(workspace)?.get_mut(target)
+    }
+
     pub(super) fn enabled(&self, workspace: &str, target: &str) -> bool {
         self.entry(workspace, target)
             .is_some_and(|entry| entry.enabled)
@@ -132,6 +136,13 @@ fn rejected(reason: &'static str) -> io::Error {
 
 fn valid_workspace(path: &str) -> bool {
     Path::new(path).is_absolute() && !path.contains('\0')
+}
+
+fn workspace_arg(value: &OsStr) -> io::Result<&str> {
+    value
+        .to_str()
+        .filter(|path| valid_workspace(path))
+        .ok_or_else(|| invalid("expected an absolute workspace path"))
 }
 
 /// Resolve the same policy path for Hooks and Skill commands even if their environments differ.
@@ -211,26 +222,17 @@ pub(super) fn read(path: &Path) -> io::Result<Policy> {
 
 pub(super) fn bind_command(args: &[OsString]) -> io::Result<()> {
     let (target, workspace, options) = match args {
-        [agent_flag, target, workspace_flag, workspace, options @ ..]
-            if agent_flag == "--agent" && workspace_flag == "--workspace" =>
-        {
-            (target, workspace, options)
-        }
-        [workspace_flag, workspace, agent_flag, target, options @ ..]
-            if agent_flag == "--agent" && workspace_flag == "--workspace" =>
-        {
-            (target, workspace, options)
-        }
+        [first, target, second, workspace, options @ ..]
+            if first == "--agent" && second == "--workspace" => (target, workspace, options),
+        [first, workspace, second, target, options @ ..]
+            if first == "--workspace" && second == "--agent" => (target, workspace, options),
         _ => return Err(invalid("usage: aw-provider-ws-ckpt bind --agent TARGET --workspace ABSOLUTE_PATH [--preview | --confirm-preview JSON]")),
     };
     let target = target
         .to_str()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| invalid("expected a target"))?;
-    let workspace = workspace
-        .to_str()
-        .filter(|path| valid_workspace(path))
-        .ok_or_else(|| invalid("expected an absolute workspace path"))?;
+    let workspace = workspace_arg(workspace)?;
     let path = account_policy_path()?;
     let expected = match options {
         [flag] if flag == "--preview" => {
@@ -330,11 +332,7 @@ pub(super) fn record(
     )
     .map_err(io::Error::other)?;
     update(path, true, |policy| {
-        let Some(entry) = policy
-            .workspaces
-            .get_mut(workspace)
-            .and_then(|targets| targets.get_mut(target))
-        else {
+        let Some(entry) = policy.entry_mut(workspace, target) else {
             return Ok(false);
         };
         // An older submission may finish after a newer one has saved its result.
@@ -436,10 +434,7 @@ pub(super) async fn control(args: &[OsString]) -> io::Result<()> {
         [action, flag, workspace, options @ ..]
             if matches!(action.to_str(), Some("enable" | "disable")) && flag == "--workspace" =>
         {
-            let workspace = workspace
-                .to_str()
-                .filter(|path| valid_workspace(path))
-                .ok_or_else(|| invalid("expected an absolute workspace path"))?;
+            let workspace = workspace_arg(workspace)?;
             let enabled = action == "enable";
             let expected: Option<ConfirmedWorkspace> = match options {
                 [flag, value] if enabled && flag == "--expected-registration" => {
@@ -582,21 +577,9 @@ mod tests {
         bind(&file, "qoder", "/project", None)?;
         set_enabled(&file, "/project", "qoder", true, None)?;
         update(&file, false, |policy| {
-            policy
-                .workspaces
-                .get_mut("/project")
-                .unwrap()
-                .get_mut("qoder")
-                .unwrap()
-                .last_result = Some(String::new());
+            policy.entry_mut("/project", "qoder").unwrap().last_result = Some(String::new());
             let padding = LIMIT - serde_json::to_vec_pretty(policy)?.len();
-            policy
-                .workspaces
-                .get_mut("/project")
-                .unwrap()
-                .get_mut("qoder")
-                .unwrap()
-                .last_result = Some("x".repeat(padding));
+            policy.entry_mut("/project", "qoder").unwrap().last_result = Some("x".repeat(padding));
             Ok(true)
         })?;
         for (enabled, encoded) in [(false, 0), (true, 1)] {

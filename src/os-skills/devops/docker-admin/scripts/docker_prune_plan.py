@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Print the read-only inventory and ordered prune commands for docker-admin.
+
+Docker CLI rejects `docker system prune --filter until=... --volumes` with
+`ERROR: The "until" filter is not supported with "--volumes"` before pruning
+anything. This planner keeps the time-bounded prune and the anonymous-volume
+prune in separate steps and never executes docker.
+"""
+
+import argparse
+import calendar
+import re
+import sys
+
+DURATION_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|ms|s|m|h))+\Z")
+_HOUR_MINUTE = r"(?:[01]\d|2[0-3]):[0-5]\d"
+TIMESTAMP_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    rf"(?:T{_HOUR_MINUTE}(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]{_HOUR_MINUTE})?)?\Z",
+    re.ASCII,
+)
+UNIX_RE = re.compile(r"^([0-9]{9,})(?:\.[0-9]{1,9})?\Z")
+
+INVENTORY_COMMANDS = [
+    "docker system df",
+    "docker system df -v | head -80",
+    "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}'",
+    "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50",
+]
+VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}' | grep -E '^[0-9a-f]{64}$'"
+
+
+def validate_until(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError("--until requires a non-empty duration or timestamp")
+    if DURATION_RE.match(value):
+        return value
+    unix = UNIX_RE.match(value)
+    if unix:
+        # Docker parses seconds as int64. Bound the conversion and leave the
+        # fractional part untouched so nanoseconds survive plan rendering.
+        seconds = unix.group(1).lstrip("0") or "0"
+        if len(seconds) <= 19 and int(seconds) <= 2**63 - 1:
+            return value
+    stamp = TIMESTAMP_RE.match(value)
+    if stamp:
+        # Validate the calendar date without converting the daemon's local
+        # time or losing nanosecond precision in the printed filter.
+        year, month, day = map(int, stamp.groups())
+        if 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]:
+            return value
+    raise ValueError(
+        "--until must be a Docker duration (for example 24h or 30m), "
+        "an RFC3339 timestamp, or a Unix timestamp; got %r" % (value,)
+    )
+
+
+def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
+    until = validate_until(until)
+    inventory = list(INVENTORY_COMMANDS)
+    if volumes:
+        inventory.append(VOLUME_INVENTORY)
+    steps = []
+    system = ["docker system prune"]
+    if all_images:
+        system.append("-a")
+    if until and volumes:
+        system.extend(["--filter", "until=" + until])
+        steps.append(" ".join(system))
+        steps.append("docker volume prune")
+    elif until:
+        system.extend(["--filter", "until=" + until])
+        steps.append(" ".join(system))
+    elif volumes:
+        system.append("--volumes")
+        steps.append(" ".join(system))
+    else:
+        steps.append(" ".join(system))
+    if build_cache:
+        builder = ["docker builder prune"]
+        if until:
+            builder.extend(["--filter", "until=" + until])
+        steps.append(" ".join(builder))
+    return {
+        "inventory": inventory,
+        "steps": steps,
+        "until": until,
+        "volumes": volumes,
+        "split_volumes": bool(until and volumes),
+    }
+
+
+def render_plan(plan):
+    lines = ["# 1. Read-only inventory (show to the user before pruning)"]
+    lines.extend(plan["inventory"])
+    lines.append("")
+    lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
+    for index, command in enumerate(plan["steps"], 1):
+        lines.append("# step %d" % index)
+        lines.append(command)
+        lines.append("docker system df")
+    if plan["split_volumes"]:
+        lines.append("")
+        lines.append("# `docker volume prune` has no time filter: it prunes every unused")
+        lines.append("# anonymous volume, so confirm the inventory before running it.")
+    return "\n".join(lines)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="docker_prune_plan.py",
+        description=(
+            "Print the read-only inventory and ordered docker prune commands. "
+            "Docker rejects `--filter until` with `--volumes`, so the plan "
+            "keeps them in separate steps. Nothing is executed."
+        ),
+    )
+    parser.add_argument(
+        "--until",
+        metavar="DURATION",
+        help="duration such as 24h or 30m, RFC3339 time, or Unix seconds[.nanoseconds]",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_images",
+        help="prune all unused images, not just dangling ones",
+    )
+    parser.add_argument(
+        "--volumes",
+        action="store_true",
+        help="include anonymous volume pruning",
+    )
+    parser.add_argument(
+        "--build-cache",
+        action="store_true",
+        help="include a separate builder cache prune",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        plan = build_plan(
+            until=args.until,
+            all_images=args.all_images,
+            volumes=args.volumes,
+            build_cache=args.build_cache,
+        )
+    except ValueError as error:
+        sys.stderr.write("error: %s\n" % error)
+        return 2
+    print(render_plan(plan))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

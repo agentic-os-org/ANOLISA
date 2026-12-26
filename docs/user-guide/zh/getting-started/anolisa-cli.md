@@ -122,6 +122,11 @@ anolisa update self
 anolisa update --check
 ```
 
+在 RPM 系统上，运行 `anolisa --install-mode system update --check --motd`
+可查看简短的登录提示。软件包有更新或 ANOLISA 需要同步 RPM 记录时，命令会显示提示。
+仅缺少默认组件时，命令保持静默。运行 `anolisa --install-mode system update --check`
+可查看缺少的组件和检查错误。若登录检查指定了 `--target` 或 `--prefix`，请沿用相同的值。
+
 `update all` 不更新 CLI 本身。delegated 成员会在可行时合并成一次 native
 transaction，但每个组件仍保留独立的 recovery journal 和 record。若正在升级曾
 运行过 `anolisa system setup` 的 Linux 主机，请按
@@ -179,10 +184,14 @@ system root 时，它会在修复建议中补全
 显式执行输出的 `fix_plan`。
 
 在 system mode 下，`doctor <component>` 会把绕过 ANOLISA 安装的 RPM 报告为
-`observed`，依据的是与 `status` 相同的 rpmdb 事实和 package resolver。该组件
-已经安装，因此不会被报告为缺失，也不会建议 `install`；如需纳管请执行 `adopt`。
-若同名记录处于 quarantine 状态，doctor 仍会给出 finding 与 `repair`/`forget`
-建议；只有在没有 finding 时才显示 `adopt` 提示。
+`observed`，依据的是与 `status` 相同的 rpmdb 事实和 package resolver。
+如果检查未发现问题，`doctor` 会建议执行 `adopt` 记录该软件包。
+
+如果旧记录已隔离，即使系统中没有匹配的 RPM，`doctor <component>` 也会报告
+`component_quarantined`。执行 `repair` 可根据已安装的软件包或记录中的文件
+重建组件记录。如果恢复失败，请先检查诊断信息，再用 `forget` 删除记录。
+如果多条同名隔离记录中有组件记录，`doctor` 会优先建议执行 `repair`。
+如果同名隔离记录都属于无法重建的旧对象类型，`doctor` 只建议执行 `forget`。
 
 对于 raw 安装，`status` 和 `doctor` 允许修改声明为 `type = "config"` 的文件
 内容。文件缺失、不安全路径、意外符号链接、权限或 capability 偏移仍会检查失败；
@@ -230,8 +239,10 @@ sudo anolisa --install-mode system forget <component>
 
 `adopt` 将已有 system RPM 记录为 delegated-adopted，不取得 native removal
 authority。`repair` 协调指定 scope 的 record 与 rpmdb 或中断 journal。
-`forget` 只删除所选 scope 的记录，绝不执行 package 或 owned-file 删除；
-user scope 的 forget 不能删除只是在视图中可见的 system 记录。
+`repair` 和 `forget` 优先匹配完整的记录名称，再匹配软件包别名。
+`forget` 会删除所选作用域内该名称的全部记录，保留已安装的软件包和文件。
+在用户作用域执行 `forget` 无法删除可见的系统记录。如果用 `--prefix`
+指定了系统安装目录，权限错误中的重试命令会保留该目录。
 
 有 pending operation 时，即使安装尚未创建安装记录就失败，`forget` 也会
 引导先运行 `repair`。repair 会将 journal 与 rpmdb 协调；forget 不能丢弃
@@ -361,6 +372,10 @@ sudo anolisa telemetry unlink
 或移除具名上报链接及缓存的身份信息。systemd 不可用时，`enable` 回退
 为直接启动 uploader，并以警告形式报告。
 
+在 Linux 上，初始化 ops 通道时会将 `/var/log/anolisa/sls/ops/` 下受管的
+JSONL 文件权限设为 `0666`，恢复非 root 组件的写入权限并保留已有记录。
+每个日志必须是硬链接计数为 1 的普通文件。通道初始化会拒绝符号链接。
+
 #### 常驻 worker
 
 安装会在 CLI 旁交付常驻 worker `bin/anolisa-telemetry`。服务 unit 优先
@@ -451,8 +466,8 @@ journal 会有意保持 pending，等待人工检查。
 | `--version` | 显示 CLI 版本 |
 | `--help` | 显示命令帮助 |
 
-对于 `anolisa env`，`--quiet` 会隐藏面向用户的输出。与 `--json` 同时使用时，
-命令仍会输出 JSON envelope。
+`anolisa env`、`anolisa telemetry status` 和 `anolisa register status`
+使用 `--quiet` 时会隐藏文本输出。同时指定 `--json` 时，命令仍会输出 JSON 响应。
 
 ---
 
@@ -485,6 +500,11 @@ default_backend = "raw"
 [backends.raw]
 base_url = "https://repo.example.com/anolisa/v1/"
 ```
+
+如果上述文件和安装目录中的模板都不存在，发布版 CLI 在 `anolisa list` 等命令
+首次需要仓库配置时，会下载已发布的 `repo.toml` 并尝试保存到上述路径。
+发布版不会在构建机器的源码目录中查找 `repo.toml`。如果访问配置文件时被拒绝，
+请检查文件权限后重试。
 
 如果读取 `repo.toml` 时提示 `invalid base_url`，可根据错误中的后端名和原因
 定位并修正配置项。CLI 将配置文件和 `--repo` 覆盖中校验失败的 URL 显示为

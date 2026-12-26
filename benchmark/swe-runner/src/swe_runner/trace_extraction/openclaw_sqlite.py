@@ -33,9 +33,13 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import unicodedata
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_from_bytes
+
+from swe_runner.agents.openclaw.profile import active_profile_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +48,6 @@ logger = logging.getLogger(__name__)
 AGENT_STORE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
 
 _TURN_TABLE = "transcript_events"
-_AGGREGATE_TABLE = "trajectory_runtime_events"
 # Both events carry an identical session total; either alone is enough to
 # cross-check the per-turn sum, and reading both guards against one being absent
 # on an aborted run.
@@ -55,12 +58,51 @@ class SqliteUsageError(Exception):
     """Raised when a store cannot be read as an OpenClaw transcript."""
 
 
+_DUPLICATE = object()
+
+
+class _DuplicateFieldError(SqliteUsageError):
+    """A field used to select or account for a billing event is ambiguous."""
+
+
+def _event_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # Defer rejection until a field is used. Repeated keys in tool payloads
+    # and unrelated event metadata do not affect token accounting.
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        fields[key] = _DUPLICATE if key in fields else value
+    return fields
+
+
+def _event_field(fields: dict[str, object], key: str) -> object:
+    value = fields.get(key)
+    if value is _DUPLICATE:
+        raise _DuplicateFieldError(f"duplicate billing field {key!r}")
+    return value
+
+
+def _load_event_json(event_json: object) -> dict[str, object] | None:
+    """Decode one stored event, skipping malformed or deeply nested JSON.
+
+    Python 3.12 raises RecursionError for deeply nested JSON; newer versions
+    may parse it, so both paths skip the unusable row instead of aborting the
+    whole usage report.
+    """
+    try:
+        event = json.loads(event_json, object_pairs_hook=_event_fields)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    return event
+
+
 def _as_int(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def _billing_int(usage: dict[str, object], key: str) -> int:
-    value = usage.get(key)
+    value = _event_field(usage, key)
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise SqliteUsageError(f"missing or invalid required billing field: {key}")
     return value
@@ -166,47 +208,62 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
     turns: list[TurnUsage] = []
     query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
     for raw_session_id, seq, event_json in connection.execute(query):
-        try:
-            event = json.loads(event_json)
-        except (TypeError, ValueError):
+        event = _load_event_json(event_json)
+        if event is None:
             continue
-        message = event.get("message") if isinstance(event, dict) else None
-        if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        message = _event_field(event, "message")
+        if not isinstance(message, dict) or _event_field(message, "role") != "assistant":
             continue
-        usage = message.get("usage")
+        usage = _event_field(message, "usage")
         if not isinstance(usage, dict):
             continue
+        if not isinstance(raw_session_id, str) or not raw_session_id:
+            raise SqliteUsageError(f"missing or invalid session_id in OpenClaw agent store {store_path}")
         if not turns:
             session_id = raw_session_id
         elif session_id != raw_session_id:
             raise SqliteUsageError(f"multiple billed sessions in OpenClaw agent store {store_path}")
-        model = message.get("model")
+        # The query orders a single billed session by seq. Repeated usage
+        # amounts are fine, but the same turn must not be billed twice.
+        if type(seq) is not int or seq < 0:
+            raise SqliteUsageError(f"invalid billed sequence in OpenClaw agent store {store_path}")
+        if turns and turns[-1].seq == seq:
+            raise SqliteUsageError(f"duplicate billed sequence {seq} in OpenClaw agent store {store_path}")
+        model = _event_field(message, "model")
         turns.append(
             TurnUsage(
-                seq=_as_int(seq),
+                seq=seq,
                 model=model if isinstance(model, str) else None,
                 input_tokens=_billing_int(usage, "input"),
                 output_tokens=_billing_int(usage, "output"),
                 cache_read_tokens=_billing_int(usage, "cacheRead"),
-                cache_write_tokens=_as_int(usage.get("cacheWrite")),
+                cache_write_tokens=_as_int(_event_field(usage, "cacheWrite")),
             )
         )
     return session_id if isinstance(session_id, str) else "", turns
 
 
-def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
+def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: dict[str, int]) -> dict[str, int] | None:
     """Return a conflicting measurement if present, otherwise the first corroborating one."""
     first = None
-    query = f"SELECT event_json FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
-    for (event_json,) in connection.execute(query):
-        try:
-            event = json.loads(event_json)
-        except (TypeError, ValueError):
+    # Older stores lack session IDs. Without a billed turn, keep checking
+    # all aggregates so nonzero usage still contradicts an empty transcript.
+    columns = connection.execute("PRAGMA table_info(trajectory_runtime_events)")
+    if session_id and any(row[1] == "session_id" for row in columns):
+        events = connection.execute(
+            "SELECT event_json FROM trajectory_runtime_events WHERE session_id = ? ORDER BY rowid",
+            (session_id,),
+        )
+    else:
+        events = connection.execute("SELECT event_json FROM trajectory_runtime_events ORDER BY rowid")
+    for (event_json,) in events:
+        event = _load_event_json(event_json)
+        if event is None:
             continue
-        if not isinstance(event, dict) or event.get("type") not in _AGGREGATE_EVENT_TYPES:
+        if _event_field(event, "type") not in _AGGREGATE_EVENT_TYPES:
             continue
-        data = event.get("data")
-        usage = data.get("usage") if isinstance(data, dict) else None
+        data = _event_field(event, "data")
+        usage = _event_field(data, "usage") if isinstance(data, dict) else None
         if not isinstance(usage, dict):
             continue
         # The aggregate event names the sum "total" while per-turn rows call it
@@ -215,7 +272,7 @@ def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) ->
             "input": _billing_int(usage, "input"),
             "output": _billing_int(usage, "output"),
             "cacheRead": _billing_int(usage, "cacheRead"),
-            "total": _as_int(usage.get("total")),
+            "total": _as_int(_event_field(usage, "total")),
         }
         if any(reported[key] != value for key, value in expected.items()):
             return reported
@@ -234,11 +291,16 @@ def read_store_usage(store_path: Path) -> SessionUsage:
     """
     uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
     try:
-        with sqlite3.connect(uri, uri=True) as connection:
+        # SQLite's transaction context does not close the underlying file.
+        with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
+            # In legacy mode sqlite3 releases the snapshot when the first
+            # cursor is exhausted. Pin it until we have read the aggregate.
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
-            usage.reported = _read_aggregate(connection, usage.billing_totals)
-    except sqlite3.Error as exc:
+            usage.reported = _read_aggregate(connection, session_id, usage.billing_totals)
+    except (sqlite3.Error, _DuplicateFieldError) as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 
     if usage.aggregate_agrees is False:
@@ -261,39 +323,64 @@ def find_agent_stores(profile_dir: Path) -> list[Path]:
 
 
 def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
-    """Map instance id to session usage for every profile under a run's profiles root.
-
-    The profile directory name is the instance id, as written by the runner.
+    """Map original instance IDs to usage from their active profiles.
 
     Raises:
         SqliteUsageError: The root is missing or contains no profiles, or a
-            profile does not contain exactly one agent store.
+            profile does not contain exactly one agent store of its own.
     """
-    if not profiles_root.is_dir():
-        raise SqliteUsageError(f"profiles root not found: {profiles_root}")
+    try:
+        if not profiles_root.is_dir():
+            raise SqliteUsageError(f"profiles root not found: {profiles_root}")
+        entries = active_profile_dirs(profiles_root)
+    except (OSError, ValueError) as exc:
+        raise SqliteUsageError(f"cannot access profiles root {profiles_root}: {exc}") from exc
 
     usages: dict[str, SessionUsage] = {}
-    for profile_dir in sorted(path for path in profiles_root.iterdir() if path.is_dir()):
-        stores = find_agent_stores(profile_dir)
+    owners: dict[tuple[int, int] | Path, str] = {}
+    for instance_id, profile_dir in entries.items():
+        try:
+            stores = find_agent_stores(profile_dir)
+        except OSError as exc:
+            raise SqliteUsageError(f"cannot scan profile {profile_dir}: {exc}") from exc
         if not stores:
             raise SqliteUsageError(f"no agent SQLite store under profile {profile_dir}")
         if len(stores) > 1:
             raise SqliteUsageError(
                 f"profile {profile_dir} holds {len(stores)} agent stores; per-instance attribution needs exactly one"
             )
-        usages[profile_dir.name] = read_store_usage(stores[0])
+        store = stores[0]
+        # Distinct profile names need not mean distinct measurements. Follow
+        # symlinks and catch hard links without comparing session IDs or usage.
+        try:
+            info = store.stat()
+            identity = (info.st_dev, info.st_ino) if info.st_ino else store.resolve(strict=True)
+        except OSError as exc:
+            raise SqliteUsageError(f"cannot identify agent store {store}: {exc}") from exc
+        owner = owners.setdefault(identity, instance_id)
+        if owner != instance_id:
+            raise SqliteUsageError(f"profiles {owner!r} and {instance_id!r} refer to the same SQLite store")
+        usages[instance_id] = read_store_usage(store)
     if not usages:
         raise SqliteUsageError(f"no profiles under profiles root: {profiles_root}")
     return usages
 
 
+def validate_report_arm(arm: str) -> str:
+    """Validate the arm label recorded in a token usage report."""
+    if not isinstance(arm, str) or not arm.strip() or any(unicodedata.category(ch) == "Cc" for ch in arm):
+        raise ValueError("arm must be a non-empty string without control characters")
+    return arm
+
+
 def build_usage_report(*, arm: str, profiles_root: Path) -> dict[str, object]:
     """Build the per-arm token report that downstream comparisons are computed from."""
+    validated_arm = validate_report_arm(arm)
     usages = read_profiles_usage(profiles_root)
     instances = {instance_id: usage.to_dict() for instance_id, usage in sorted(usages.items())}
     return {
         "schema_version": 1,
-        "arm": arm,
+        "arm": validated_arm,
         "profiles_root": str(profiles_root),
         # metric_definition travels with the numbers on purpose: the same totals
         # support opposite readings depending on whether requests are shown.

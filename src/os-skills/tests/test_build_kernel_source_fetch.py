@@ -66,13 +66,21 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                         -qpl) echo kernel.spec ;;
                     esac
                 }}
-                rpmbuild() {{ return 0; }}
+                rpmbuild() {{
+                    if [ "$1" = -bc ]; then
+                        printf '%s\\n' "$@" > "{tmp}/compile-args"
+                    fi
+                }}
                 build_srpm
                 """
             )
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             self.assertIn("Building kernel: 6.6.102-5.2.alnx4.x86_64", res.stdout)
             self.assertNotIn("Building kernel: latest", res.stdout)
+            args = (tmp / "compile-args").read_text().splitlines()
+            defines = [value for key, value in zip(args, args[1:]) if key == "--define"]
+            self.assertIn("_smp_build_ncpus 2", defines)
+            self.assertIn("_smp_mflags -j2", defines)
             self.assertFalse(
                 yd_marker.exists(),
                 "cached SRPM for running kernel should be reused without calling yumdownloader",
@@ -212,9 +220,9 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                         IMAGE_PATH="arch/x86/boot/bzImage"
                         wget() {{
                             printf '%s' "$2" > "{url_record}"
-                            printf 'archive-bytes' > "$WORK_DIR/linux-{version}.tar.xz"
+                            printf 'archive-bytes' > "linux-{version}.tar.xz"
                         }}
-                        tar() {{ mkdir -p "$WORK_DIR/linux-{version}"; }}
+                        tar() {{ mkdir -p "linux-{version}"; }}
                         command() {{
                             if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                             builtin command "$@"
@@ -249,7 +257,7 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 IMAGE_TARGET="bzImage"
                 IMAGE_PATH="arch/x86/boot/bzImage"
                 wget() {{
-                    printf 'partial-corrupt' > "{tarball}"
+                    printf 'partial-corrupt' > linux-6.13.4.tar.xz
                     return 4
                 }}
                 build_upstream
@@ -277,9 +285,9 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 IMAGE_PATH="arch/x86/boot/bzImage"
                 wget() {{
                     touch "{wget_called}"
-                    printf 'valid-bytes' > "{tarball}"
+                    printf 'valid-bytes' > linux-6.13.4.tar.xz
                 }}
-                tar() {{ mkdir -p "$WORK_DIR/linux-6.13.4"; }}
+                tar() {{ mkdir -p linux-6.13.4; }}
                 command() {{
                     if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                     builtin command "$@"
@@ -315,8 +323,8 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 IMAGE_TARGET="bzImage"
                 IMAGE_PATH="arch/x86/boot/bzImage"
                 tar() {{
-                    mkdir -p "{src_dir}"
-                    echo "partial" > "{src_dir}/broken"
+                    mkdir -p linux-6.13.4
+                    echo "partial" > linux-6.13.4/broken
                     return 2
                 }}
                 build_upstream
@@ -327,6 +335,47 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 src_dir.exists(),
                 "half-extracted source directory must be removed when tar fails",
             )
+
+    def test_retry_sees_only_completed_source_steps(self):
+        for step in ("wget", "tar"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "cache with spaces"
+                archive = work / "linux-6.13.4.tar.xz"
+                source = work / "linux-6.13.4"
+                # Both tools write relative to their current directory. Exit the
+                # shell mid-step, before the caller can handle a failure status.
+                build = f"""
+                    source "{SCRIPT}"
+                    WORK_DIR="{work}"
+                    LOG_FILE="{td}/build.log"
+                    KERNEL_VERSION=6.13.4
+                    IMAGE_TARGET=bzImage
+                    wget() {{
+                        echo wget >> "{td}/calls"
+                        echo partial > linux-6.13.4.tar.xz
+                        if [ "$stop" = wget ]; then exit 74; fi
+                        echo complete > linux-6.13.4.tar.xz
+                    }}
+                    tar() {{
+                        echo tar >> "{td}/calls"
+                        grep -qx complete "$2" || return 1
+                        mkdir linux-6.13.4
+                        if [ "$stop" = tar ]; then exit 74; fi
+                        touch linux-6.13.4/ready
+                    }}
+                    make() {{ test -f ready; }}
+                    build_upstream
+                """
+                failed = self._run_bash(f"stop={step}\n" + build)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(archive.exists(), step == "tar")
+                self.assertFalse(source.exists())
+
+                retry = self._run_bash("stop=\n" + build)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertTrue((source / "ready").exists())
+                calls = (Path(td) / "calls").read_text().splitlines()
+                self.assertEqual(calls, ["wget", step, "tar"])
 
     def test_build_upstream_rejects_invalid_kernel_version_before_download(self):
         with tempfile.TemporaryDirectory() as td:
@@ -350,6 +399,70 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Invalid kernel version", res.stdout + res.stderr)
             self.assertFalse(wget_called.exists())
+
+    def test_install_srpm_rejects_missing_rpms_and_handles_spaced_output_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out_dir = tmp / "rpmbuild with spaces"
+            rpm_dir = out_dir / "RPMS" / "aarch64"
+            rpm_dir.mkdir(parents=True)
+            rpm_log = tmp / "rpm_args.log"
+            common = (
+                f'set -eo pipefail; source "{SCRIPT}"; OUTPUT_DIR="{out_dir}"; ARCH="aarch64"; '
+                f'LOG_FILE="{tmp}/install.log"; SUDO_CMD=""; '
+                f'rpm() {{ printf "%s\\n" "$@" >> "{rpm_log}"; }}; '
+                f'grub2-mkconfig() {{ return 0; }}; install_kernel "srpm"'
+            )
+            missing = self._run_bash(common)
+            missing_out = missing.stdout + missing.stderr
+            self.assertEqual(missing.returncode, 1, msg=missing_out)
+            self.assertIn(f"No kernel RPM packages found in {rpm_dir}/", missing_out)
+            self.assertFalse(rpm_log.exists())
+
+            pkg = rpm_dir / "kernel-6.6.102-5.2.alnx4.aarch64.rpm"
+            pkg.write_bytes(b"stub-rpm")
+            present = self._run_bash(common)
+            self.assertEqual(present.returncode, 0, msg=present.stdout + present.stderr)
+            self.assertEqual(rpm_log.read_text(encoding="utf-8").splitlines(), ["-ivh", str(pkg)])
+
+    def test_build_srpm_rejects_invalid_and_traversal_versions_before_download(self):
+        cases = (
+            ("../evil", "6.6.102-5.2.alnx4.x86_64"),
+            ("6.6.102/../../evil", "6.6.102-5.2.alnx4.x86_64"),
+            (".x86_64", "6.6.102-5.2.alnx4.x86_64"),
+            (".aarch64", "6.6.102-5.2.alnx4.x86_64"),
+            ("-6.6.102", "6.6.102-5.2.alnx4.x86_64"),
+            ("6.6.102;id", "6.6.102-5.2.alnx4.x86_64"),
+            ("6.6.102*", "6.6.102-5.2.alnx4.x86_64"),
+            ("latest", ""),
+            ("latest", "../evil"),
+        )
+        for kernel_ver, uname_ver in cases:
+            with self.subTest(kernel_ver=kernel_ver, uname_ver=uname_ver), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                called = tmp / "called"
+                res = self._run_bash(
+                    f"""
+                    set -eo pipefail
+                    source "{SCRIPT}"
+                    OUTPUT_DIR="{tmp}/rpmbuild"
+                    LOG_FILE="{tmp}/srpm.log"
+                    KERNEL_VERSION={kernel_ver!r}
+                    PARALLEL_JOBS="2"
+                    uname() {{ printf '%s\\n' {uname_ver!r}; }}
+                    yumdownloader() {{ echo yumdownloader >> "{called}"; return 0; }}
+                    rpm() {{ echo rpm >> "{called}"; return 0; }}
+                    rpmbuild() {{ echo rpmbuild >> "{called}"; return 0; }}
+                    build_srpm
+                    """
+                )
+                self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+                if kernel_ver == "latest":
+                    self.assertIn("invalid running kernel version", res.stdout + res.stderr)
+                else:
+                    self.assertIn("Invalid kernel version", res.stdout + res.stderr)
+                self.assertFalse(called.exists())
+                self.assertFalse((tmp / "rpmbuild").exists())
 
 
 if __name__ == "__main__":

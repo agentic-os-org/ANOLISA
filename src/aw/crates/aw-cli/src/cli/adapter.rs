@@ -34,6 +34,12 @@ impl HookBinding {
         ))?)?)
     }
 
+    pub(super) fn native_fallback(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(|r| r.native_fallback)
+    }
+
     pub(super) fn native_context(&self) -> NativeContext {
         NativeContext {
             target: self.binding.target.clone(),
@@ -44,27 +50,12 @@ impl HookBinding {
 }
 
 pub(super) fn read_private_file(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = super::open_record(path)?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid reads the process identity without changing it.
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.len() > 1024 * 1024
-    {
+    if !super::private_regular_file(&metadata) || metadata.len() > 1024 * 1024 {
         return Err("unsafe or oversized private hook file".into());
     }
-    let mut bytes = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("oversized private hook file".into());
-    }
-    Ok(bytes)
+    super::read_bounded(file, 1024 * 1024, "oversized private hook file")
 }
 
 pub(super) fn install(args: &Arguments) -> Result<Exit> {
@@ -75,11 +66,7 @@ pub(super) fn install(args: &Arguments) -> Result<Exit> {
         &["--config", "--agent", "--binding", "--native-profile"],
         false,
     )?;
-    let bytes = crate::configuration::load(
-        Path::new(args.required("--config")?),
-        args.flags.get("--binding").map(Path::new),
-    )?
-    .bytes;
+    let bytes = super::state_paths::launch(args)?;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let name = config.as_value()["spec"]["agents"][target]["adapter"]
@@ -87,11 +74,7 @@ pub(super) fn install(args: &Arguments) -> Result<Exit> {
         .ok_or("configured Agent target not found")?;
     let adapter = select(name)?;
     super::run::install_signals()?;
-    let executable = std::env::current_exe()?;
-    let _core_package_leases = PackageLeases::for_paths([executable.clone()])?;
-    if !std::fs::metadata(&executable)?.is_file() {
-        return Err("current AW executable is no longer available".into());
-    }
+    let (_, _core_package_leases) = super::lease_executable()?;
     let argv = config.as_value()["spec"]["agents"][target]["argv"]
         .as_array()
         .ok_or("Agent argv missing")?;

@@ -333,10 +333,12 @@ verdict 值域严格为 `pass/warn/deny/error`；finding severity 只为 `warn/d
 regex rules 当前可能只产生 pass/warn，但 deny 是 custom/LLM rule 的合法值，不能删除。
 
 regex 模式扫描 Python 时，除 Python 规则外，还从 `os.system`、`os.popen` 以及受支持的
-`subprocess` 执行 API 中提取在第一个参数位置通过位置参数或对应关键字参数传入的直接
+`subprocess` 执行 API 中提取通过第一个位置参数或任意位置对应关键字参数传入的直接
 字符串命令，并复用 Bash 规则扫描该命令。关键字参数按 API 的 Python 签名匹配：`os.system` 使用
 `command`，`os.popen`、`subprocess.getoutput` 和 `subprocess.getstatusoutput` 使用 `cmd`，
-其余受支持的 `subprocess` API 使用 `args`。结果保留 Bash 规则原生的 `rule_id`、severity、
+其余受支持的 `subprocess` API 使用 `args`。直接字符串包括无前缀的单引号、双引号和三引号
+字面量，含反斜杠转义时同样提取，三引号字面量跨行时也提取，提取内容保留源码中的字面
+拼写（不展开转义序列）。结果保留 Bash 规则原生的 `rule_id`、severity、
 描述和 evidence，顶层 `language` 仍为 `python`。变量、拼接字符串、带前缀字符串、argv
 列表、别名调用和其它动态表达式不执行 Shell 规则复用。
 
@@ -392,6 +394,14 @@ HTTP 200 的响应体还必须是已解析的 JSON chat 信封：顶层为对象
 
 未知字段忽略。非 multi-turn 调用 Rust native `scan_prompt`；multi-turn 把 history 作为
 JSON，并和 user text、assistant response 一起调用 Rust native `scan_multi_turn`。
+
+**[V2]** `action.prompt_scan` 和 `action.prompt_scan.warmup` 接受可选字符串
+`modelServiceBaseUrl`。CLI 仅在启用 L2/L4 且调用进程配置了非空
+`AGENT_SEC_MODEL_SERVICE_BASE_URL` 时发送它。缺省沿用 Daemon 配置。
+Daemon 只接受 HTTP(S) 回环地址和可选端口，拒绝凭据、非根路径、查询参数和片段，
+且不跟随请求指定地址的重定向。覆盖仅对当前请求生效，不写入共享扫描器缓存或审计请求。
+地址无效时扫描返回 `verdict: "error"`（CLI 退出 1），预热返回 `invalid_argument`。
+`fast` 不使用模型服务。
 
 ### 8.2 Data schema 1.0
 
@@ -746,7 +756,7 @@ root 注入依赖；agent-sec-cli 只处理终端交互和 RPC DTO，不读取�
 V2 使用 fancy-regex，回溯上限 1,000,000、循环预算 200 ms；不承诺 20 ms 中断单次匹配。
 100 条自定义发现之后首次省略命中会停止后续匹配。自定义规则直接采用 fancy-regex 原生语义；
 与 Python 不同本身不构成错误，invalid_regex 仅用于实际解析/编译/引擎限制或加载求值失败。
-检测语义版本 `scanner_version=2.2.2` 纳入规则标识，成功/失败报告及审计均保留；
+检测语义版本 `scanner_version=2.2.3` 纳入规则标识，成功/失败报告及审计均保留；
 内置 engine 为 regex_v2，自定义为 fancy_regex。2.0.0 修复空 claims JWT 的候选漏报，
 接受结构正确的大整数/深层 JSON；身份证统一 decimal 校验并支持全角 X，银行卡排除全零。
 2.0.1 与保留的 Python 检测器同步要求完整卡号表达式、支持网络的前缀/长度组合及 Luhn；
@@ -756,6 +766,7 @@ V2 使用 fancy-regex，回溯上限 1,000,000、循环预算 200 ms；不承诺
 识别最多五组的空格分组卡号，保留通过同样校验的最长完整卡号。格式范围和边界见
 [PII 用户指南](../../../../docs/user-guide/zh/agent-sec-core/pii-checker.md#支持的银行卡格式)。
 其他检测类型、置信度和脱敏格式保留，变化由共享卡号语料及独立质量用例定义。
+2.2.3 将 `Cookie`、`Set-Cookie` 与 `set_cookie` 字段按密钥字段识别。
 
 2.1.1 将负向上下文 `example`、`dummy`、`test`、`sample` 改为不区分 ASCII 大小写的
 完整词匹配，避免 `latest` 等普通词使真实敏感信息降分。词边界沿用 Python 3.11 / Unicode 14

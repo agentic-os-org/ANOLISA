@@ -148,9 +148,17 @@ the configured fallbacks.
 The external agent attributes per-round token usage to the session ID returned
 by OpenClaw. When that ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
-the runner uses the newest session JSONL in the trial profile.
+the runner uses the newest regular session JSONL in the trial profile.
+It ignores `*.trajectory.jsonl` files even if they were written later.
+If the selected transcript has no usable rounds, the runner omits usage
+instead of borrowing it from an older session.
 
-The runner skips malformed records without counting any of their tokens.
+Only assistant messages count toward model usage. The runner also accepts
+older records without a `message.role` field. It skips malformed records
+and messages with any other role without changing totals or input deltas.
+If a JSON object repeats a field used to identify a round or count tokens,
+the runner skips that record. A later valid record with the same event ID
+can still count.
 Each round needs a positive whole number for `totalTokens`. When present,
 `input` and `output` must be non-negative whole numbers. Missing counts default
 to zero. Totals sum input and output across accepted rounds, and input deltas
@@ -187,6 +195,27 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
+A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
+
+A successful CLI exit without a JSON reply on either stream stops the trial with an error.
+The no-output timeout permits one retry when neither stream contains an agent reply.
+If the guard fires after a reply arrives on stderr, the trial fails and retains
+the reply for diagnosis. The runner neither resubmits that turn nor runs its commands.
+A valid reply with no command on a normal exit can still prompt another turn.
+
+Blank payload text and empty content lists alone do not count as a reply.
+For example, a whitespace-only payload on stdout cannot hide an abort on
+stderr. A tool call in a payload, `meta.toolCalls` or `meta.tool_calls`
+counts without text if it has a nonblank `name` or `function.name`.
+A call ID or arguments alone do not count as a reply.
+
+A zero CLI exit code does not guarantee a successful turn. The external agent
+fails the trial if the reply sets `meta.aborted` to `true`, reports `error` or
+`aborted` in `meta.stopReason`, or supplies a nonempty `meta.error.kind` string.
+It records the reply and earlier command results in the trial metadata without
+running commands from that turn or accepting `TASK_COMPLETE`.
+
 Output collection continues after the direct OpenClaw process exits until both
 stdout and stderr reach EOF, subject to the same timeout and stdout-size guards.
 This also bounds waiting when a descendant keeps a pipe open. Trailing output is
@@ -194,15 +223,41 @@ retained while those limits permit it. The total-timeout guard is
 `max(OPENCLAW_TIMEOUT, 600)` seconds; the no-output guard applies only while no
 stdout has been received.
 
-When a guard fires, the runner stops collecting output, closes its pipe readers,
-and kills the direct process if it is still running. It does not terminate the
-whole descendant process group. The guard is reported in the runner log; a direct
-process that already exited retains its exit code, even if remaining output was
-cut short.
+When a guard fires, the runner logs the reason, stops collecting output
+and closes its pipe readers. It stops the running OpenClaw process and, on
+POSIX, attempts to stop its dedicated process group. A total timeout or output
+limit fails the turn even if the direct process already exited successfully.
+The runner retains captured output for diagnostics and skips commands from
+that turn. Existing nonzero exit codes are preserved.
+
+If Harbor cancels a trial during an OpenClaw call or its retry, the external
+agent stops that call and waits for the worker to finish cleanup before
+propagating cancellation. A call still queued for a worker is skipped.
+
+### Command feedback limits
+
+The runner sends command results as one `--message` argument of at most
+131,071 UTF-8 bytes. When OpenClaw echoes prompts in `meta.finalPromptText`,
+the runner counts JSON escapes against the limit of the stream carrying the
+reply (`OPENCLAW_MAX_STDOUT_BYTES` or `OPENCLAW_MAX_STDERR_BYTES`). It reserves
+the previous reply's non-prompt bytes, then uses up to seven eighths of the
+remaining space for feedback. This leaves room for a longer next reply.
+Larger increases can still hit the limit.
+
+For each command the next turn receives up to 2,000 characters of stdout
+and 500 of stderr, including any omission marker. The runner takes both
+ends from the original output so the final diagnostic can reach the agent
+even if it falls outside the prefix saved in `harbor_executions`.
+
+The runner marks omissions with `[truncated]` and keeps the start and end
+of shortened fields. If even the labels take too much space, it keeps both
+ends of the batch. The records in `harbor_executions` retain their usual limits.
 
 ### Per-trial isolation
 
 Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
+
+The runner sets `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` for each agent call, overriding inherited paths and Harbor overrides so retries use the same trial files.
 
 ### Auto-skill
 
@@ -212,7 +267,12 @@ Skill hints are loaded per-task (highest priority first):
 2. **`dataset/<task>/solution/solve.sh`** — auto-parsed into a step-by-step hint. **Disabled by default**; enable with `SKILL_FROM_SOLUTION=1`.
 
 The dataset directory is resolved via the `DATASET_DIR` env var (default `dataset`, relative to the `harbor run` working directory).
+
+Harbor `--agent-env` values for `DATASET_DIR` and `SKILL_FROM_SOLUTION` take precedence over host settings for that trial. Use `--agent-env SKILL_FROM_SOLUTION=0` to disable solution hints even if the host enables them. Manual hints still take priority.
+
 When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comments while preserving `#` inside quoted or escaped command text.
+Heredocs end only on an exact delimiter line. With `<<-`, the parser strips
+leading tabs from the body and delimiter line but preserves spaces.
 
 ---
 
@@ -230,6 +290,10 @@ When `SKILL_FROM_SOLUTION=1`, auto-parsing removes unquoted trailing shell comme
 | `DOCKER_EXEC_TIMEOUT` | `600` | Per-command `environment.exec()` timeout in seconds. |
 | `DATASET_DIR` | `dataset` | Path to the task dataset directory (used to locate `skill.md` / `solution/solve.sh`). |
 | `SKILL_FROM_SOLUTION` | `0` | Set to `1` to enable auto-generated skill hints from `solution/solve.sh`. |
+
+Harbor `--agent-env` overrides the host values of `OPENCLAW_AGENT_ID` and `OPENCLAW_THINKING`. Agent IDs are case-insensitive, start with a letter or digit and accept up to 64 ASCII letters, digits, underscores or hyphens.
+
+For numeric limits, a valid Harbor `--agent-env` value takes precedence over the host environment for that trial only. Invalid overrides fall back to the host setting.
 
 ---
 

@@ -10,10 +10,11 @@
 //! - `memory_auto_created`: List all auto-created memories for review
 //! - `memory_consent`: Set auto-memory preferences
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::fd::AsFd;
+use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use walkdir::WalkDir;
 
@@ -64,14 +65,56 @@ pub fn memory_about(svc: &MemoryService, topic: &str, limit: usize) -> Result<St
 
 // ── memory_forget ───────────────────────────────────────────────
 
+/// Resolve `[memory].agent_scope` for destructive `memory_forget`.
+///
+/// Unlike read-only `memory_search` (which warns and falls back to unscoped
+/// search when `MCP_CLIENT_NAME` is unset), `memory_forget` deletes files on
+/// disk and must fail closed whenever a scoped policy cannot be enforced.
+fn resolve_forget_agent_scope(
+    svc: &MemoryService,
+    client_name: Option<&str>,
+) -> Result<Option<String>> {
+    let config_scope = svc.config.memory.agent_scope.as_str();
+    if config_scope.is_empty() || config_scope == "shared" {
+        return Ok(None);
+    }
+    if !matches!(config_scope, "isolated" | "filter") {
+        return Err(MemoryError::InvalidArgument(format!(
+            "memory.agent_scope={config_scope:?} is not a recognised value \
+             (expected \"shared\", \"isolated\", or \"filter\"); \
+             refusing destructive memory_forget"
+        )));
+    }
+    let agent_id = client_name
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            MemoryError::InvalidArgument(format!(
+                "memory.agent_scope={config_scope:?} requires a non-empty MCP_CLIENT_NAME \
+                 for memory_forget; refusing unscoped deletion"
+            ))
+        })?;
+    Ok(Some(format!("{config_scope}:{agent_id}")))
+}
+
 /// Search and optionally delete memories about a topic.
 pub fn memory_forget(svc: &MemoryService, topic: &str, confirm: bool) -> Result<String> {
+    let client_name = std::env::var("MCP_CLIENT_NAME").ok();
+    memory_forget_with_client(svc, topic, confirm, client_name.as_deref())
+}
+
+fn memory_forget_with_client(
+    svc: &MemoryService,
+    topic: &str,
+    confirm: bool,
+    client_name: Option<&str>,
+) -> Result<String> {
     let index = svc
         .index
         .as_ref()
         .ok_or_else(|| MemoryError::NotImplemented("index required for memory_forget"))?;
 
-    let hits = index.search(topic, 20)?;
+    let scope = resolve_forget_agent_scope(svc, client_name)?;
+    let hits = index.search_scoped(topic, 20, scope.as_deref(), None)?;
 
     // BM25 scores are negative (closer to 0 = better match). We rely on the
     // search engine's own ranking (top-20) rather than a secondary score
@@ -142,8 +185,60 @@ pub struct AutoCreatedEntry {
     pub created_at: String,
 }
 
-/// List all memories created automatically (by consolidation or auto-capture).
-pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
+fn auto_created_entry(content: &str, relative: &Path) -> Option<AutoCreatedEntry> {
+    // Borrow the header without normalizing or copying the whole body.
+    let (header, _) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?
+        .split_once("\n---")?;
+
+    let mut source = "";
+    let mut created_at = "";
+    let mut title = None;
+    let mut category = "uncategorized";
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "source" => source = value,
+            "created_at" => created_at = value,
+            "title" => title = Some(value),
+            "category" => category = value,
+            _ => {}
+        }
+    }
+    if !source.starts_with("auto-") {
+        return None;
+    }
+    let path = relative.to_string_lossy().into_owned();
+    Some(AutoCreatedEntry {
+        title: title.unwrap_or(&path).to_owned(),
+        path,
+        category: category.to_owned(),
+        source: source.to_owned(),
+        created_at: created_at.to_owned(),
+    })
+}
+
+type DatedEntry = (Option<DateTime<Utc>>, AutoCreatedEntry);
+
+fn keep_newest(entries: &mut Vec<DatedEntry>, limit: usize) {
+    entries.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.created_at, &left.path),
+            (right_time, &right.created_at, &right.path),
+        )
+    });
+    entries.truncate(limit);
+}
+
+fn recent_auto_created(svc: &MemoryService, limit: usize) -> Vec<AutoCreatedEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
     let meta_dir = svc.mount.meta_dir.clone();
     let mut entries = Vec::new();
 
@@ -169,46 +264,26 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
             Err(_) => continue,
         };
 
-        let fm = parse_frontmatter_flat(&content);
-        let source = fm.get("source").cloned().unwrap_or_default();
-
-        // Only include auto-created memories
-        if !source.starts_with("auto-") {
+        let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        let Some(entry) = auto_created_entry(&content, relative) else {
             continue;
+        };
+        entries.push((parse_created_at(&entry.created_at), entry));
+
+        // Keep only the best prefix after each batch. Stable sorting keeps
+        // scan order even when two paths have the same lossy representation.
+        if entries.len() == limit.saturating_mul(2) {
+            keep_newest(&mut entries, limit);
         }
-
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-        let title = fm.get("title").cloned().unwrap_or_else(|| rel_path.clone());
-        let category = fm
-            .get("category")
-            .cloned()
-            .unwrap_or_else(|| "uncategorized".into());
-
-        entries.push((
-            parse_created_at(&created_at),
-            AutoCreatedEntry {
-                path: rel_path,
-                title,
-                category,
-                source,
-                created_at,
-            },
-        ));
     }
 
-    entries.sort_by(|(left_time, left), (right_time, right)| {
-        compare_created_at_descending(
-            (left_time, &left.created_at, &left.path),
-            (right_time, &right.created_at, &right.path),
-        )
-    });
-    let entries: Vec<AutoCreatedEntry> = entries.into_iter().take(limit).map(|(_, e)| e).collect();
+    keep_newest(&mut entries, limit);
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// List all memories created automatically (by consolidation or auto-capture).
+pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
+    let entries = recent_auto_created(svc, limit);
 
     svc.audit_log(
         AuditEntry::new("memory_auto_created")
@@ -458,30 +533,6 @@ pub fn is_source_allowed(svc: &MemoryService, source: &str) -> bool {
     }
 }
 
-// ── Helpers ─────────────────────────────────────────────────────
-
-fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
-    let mut fm = HashMap::new();
-
-    // Handle both LF and CRLF line endings
-    let content = content.replace("\r\n", "\n");
-
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-        }
-    }
-    fm
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +563,61 @@ mod tests {
         config.memory.git.enabled = false;
         config.memory.session.base_dir = dir.join("sessions").to_string_lossy().to_string();
         MemoryService::new(config).unwrap()
+    }
+
+    #[test]
+    fn auto_created_keeps_the_ranked_prefix_and_original_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+        let root = &svc.mount.root;
+        fs::create_dir_all(root).unwrap();
+        for n in (0..45).rev() {
+            fs::write(
+                root.join(format!("note-{n:02}.md")),
+                "---\nsource: auto-capture\ncreated_at: 2026-01-01\n---\nbody",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("recent.md"),
+            "---\r\nsource: manual\r\nsource: auto-extra\r\ntitle: \"A: title\"\r\n\
+             category: review\r\ncreated_at: 2025-12-31T20:00:00-05:00\r\n---\r\nsource: manual",
+        )
+        .unwrap();
+        fs::write(root.join("undated.md"), "---\nsource: auto-capture\n---").unwrap();
+        fs::write(
+            root.join("manual.md"),
+            "---\nsource: manual\n---\nsource: auto-capture",
+        )
+        .unwrap();
+
+        assert_eq!(
+            memory_auto_created(&svc, 0).unwrap(),
+            "(no auto-created memories found)"
+        );
+        let read = |limit| {
+            serde_json::from_str::<Vec<serde_json::Value>>(
+                &memory_auto_created(&svc, limit).unwrap(),
+            )
+            .unwrap()
+        };
+        let all = read(usize::MAX);
+        assert_eq!(all.len(), 47);
+        assert_eq!(
+            all[0],
+            serde_json::json!({
+                "path": "recent.md", "title": "A: title", "category": "review",
+                "source": "auto-extra", "created_at": "2025-12-31T20:00:00-05:00"
+            })
+        );
+        for n in 0..45 {
+            assert_eq!(all[n + 1]["path"], format!("note-{n:02}.md"));
+        }
+        assert_eq!(all[46]["title"], "undated.md");
+        assert_eq!(all[46]["category"], "uncategorized");
+        for limit in [1, 3, 20, 46, 47] {
+            assert_eq!(read(limit), all[..limit]);
+        }
     }
 
     #[test]
@@ -707,5 +813,134 @@ mod tests {
         assert!(is_source_allowed(&svc, "auto-consolidation"));
         assert!(is_source_allowed(&svc, "auto-capture"));
         assert!(is_source_allowed(&svc, "manual-observe"));
+    }
+
+    fn indexed_service_in(dir: &std::path::Path, agent_scope: &str) -> MemoryService {
+        let mut config = crate::config::AppConfig::default();
+        config.global.user_id = "tester".into();
+        config.memory.paths.base_dir = dir.to_string_lossy().to_string();
+        config.memory.session.base_dir = dir.join("sessions").to_string_lossy().to_string();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.git.enabled = false;
+        config.memory.index.enabled = true;
+        config.memory.agent_scope = agent_scope.to_string();
+        MemoryService::new(config).unwrap()
+    }
+
+    fn write_and_index(svc: &MemoryService, rel_path: &str, body: &str, agent_id: Option<&str>) {
+        let written = svc.write(rel_path, body, true).unwrap();
+        let mtime_ms = crate::safe_fs::metadata(svc.mount.root_fd.as_fd(), Path::new(rel_path))
+            .map(|m| crate::index::store::mtime_ms_of(&m))
+            .unwrap_or_else(|_| Utc::now().timestamp_millis());
+        svc.index
+            .as_ref()
+            .unwrap()
+            .reindex_file(rel_path, body, mtime_ms, written, agent_id)
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_forget_isolated_blocks_cross_agent_preview_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "isolated");
+
+        write_and_index(
+            &svc,
+            "notes/alpha.md",
+            "alpha secret codename zephyr projectx",
+            Some("alpha"),
+        );
+        write_and_index(
+            &svc,
+            "notes/beta.md",
+            "beta secret codename quasar projectx",
+            Some("beta"),
+        );
+        write_and_index(
+            &svc,
+            "notes/shared.md",
+            "unscoped shared note quasar projectx",
+            None,
+        );
+
+        // Preview and confirm on another agent's unique topic must find nothing
+        // and leave beta's and unscoped files intact.
+        let preview = memory_forget_with_client(&svc, "quasar", false, Some("alpha")).unwrap();
+        assert!(
+            preview.contains("Nothing to forget"),
+            "unexpected preview: {preview}"
+        );
+        let deleted = memory_forget_with_client(&svc, "quasar", true, Some("alpha")).unwrap();
+        assert!(
+            deleted.contains("Nothing to forget"),
+            "unexpected delete: {deleted}"
+        );
+        assert!(svc.read("notes/beta.md").is_ok());
+        assert!(svc.read("notes/shared.md").is_ok());
+
+        // On a shared keyword, isolated alpha only previews/deletes alpha's own note.
+        let own_preview =
+            memory_forget_with_client(&svc, "projectx", false, Some("alpha")).unwrap();
+        assert!(own_preview.contains("notes/alpha.md"));
+        assert!(!own_preview.contains("notes/beta.md"));
+        assert!(!own_preview.contains("notes/shared.md"));
+
+        let own_deleted = memory_forget_with_client(&svc, "projectx", true, Some("alpha")).unwrap();
+        assert!(own_deleted.contains("notes/alpha.md"));
+        assert!(!own_deleted.contains("notes/beta.md"));
+        assert!(!own_deleted.contains("notes/shared.md"));
+        assert!(svc.read("notes/alpha.md").is_err());
+        assert!(svc.read("notes/beta.md").is_ok());
+        assert!(svc.read("notes/shared.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_filter_keeps_other_agent_memories_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "filter");
+
+        write_and_index(&svc, "notes/alpha.md", "filtertoken alpha", Some("alpha"));
+        write_and_index(&svc, "notes/beta.md", "filtertoken beta", Some("beta"));
+        write_and_index(&svc, "notes/unscoped.md", "filtertoken shared", None);
+
+        let res = memory_forget_with_client(&svc, "filtertoken", true, Some("alpha")).unwrap();
+        assert!(res.contains("notes/alpha.md"), "missing alpha: {res}");
+        assert!(res.contains("notes/unscoped.md"), "missing unscoped: {res}");
+        assert!(!res.contains("notes/beta.md"), "leaked/deleted beta: {res}");
+        assert!(svc.read("notes/alpha.md").is_err());
+        assert!(svc.read("notes/unscoped.md").is_err());
+        assert!(svc.read("notes/beta.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_fails_closed_when_scoped_identity_or_config_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_iso = indexed_service_in(tmp.path(), "isolated");
+        write_and_index(&svc_iso, "notes/beta.md", "secret quasar", Some("beta"));
+
+        for bad_client in [None, Some(""), Some("   "), Some("alpha' OR 1=1--")] {
+            let err = memory_forget_with_client(&svc_iso, "quasar", true, bad_client).unwrap_err();
+            assert!(
+                matches!(err, MemoryError::InvalidArgument(_)),
+                "expected InvalidArgument for client={bad_client:?}, got {err:?}"
+            );
+            assert!(svc_iso.read("notes/beta.md").is_ok());
+        }
+
+        let svc_bad = indexed_service_in(tmp.path(), "strict");
+        let err = memory_forget_with_client(&svc_bad, "quasar", true, Some("alpha")).unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidArgument(_)));
+        assert!(svc_iso.read("notes/beta.md").is_ok());
+    }
+
+    #[test]
+    fn memory_forget_shared_retains_unscoped_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = indexed_service_in(tmp.path(), "shared");
+        write_and_index(&svc, "notes/beta.md", "sharedtopic beta", Some("beta"));
+
+        let res = memory_forget_with_client(&svc, "sharedtopic", true, None).unwrap();
+        assert!(res.contains("notes/beta.md"));
+        assert!(svc.read("notes/beta.md").is_err());
     }
 }

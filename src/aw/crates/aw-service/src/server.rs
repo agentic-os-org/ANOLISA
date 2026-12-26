@@ -24,6 +24,7 @@ use std::{
 };
 
 const CONTROL_RESERVE: usize = 16;
+const SEMANTIC_CONTROL_RESERVE: usize = CONTROL_RESERVE / 2;
 mod access;
 mod wait;
 use access::Surface;
@@ -109,7 +110,8 @@ impl Server {
     /// # Errors
     /// Reports accept, worker or audit failure after attempting owned cleanup.
     pub fn run(self, cancelled: &AtomicBool) -> Result<()> {
-        let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut workers: Vec<(Surface, JoinHandle<()>)> = Vec::new();
+        let limit = self.runtime.limits.connections;
         let result = (|| {
             while !cancelled.load(Ordering::Acquire)
                 && !self.runtime.stopped.load(Ordering::Acquire)
@@ -119,12 +121,16 @@ impl Server {
                 }
                 self.runtime.maintain(false)?;
                 let mut active = Vec::new();
+                let mut semantic_workers = 0;
                 let mut failed = false;
-                for worker in workers.drain(..) {
+                for (surface, worker) in workers.drain(..) {
                     if worker.is_finished() {
                         failed |= worker.join().is_err();
                     } else {
-                        active.push(worker);
+                        if surface == Surface::Semantic {
+                            semantic_workers += 1;
+                        }
+                        active.push((surface, worker));
                     }
                 }
                 workers = active;
@@ -139,7 +145,12 @@ impl Server {
                     match endpoint.listener().accept() {
                         Ok((stream, _)) => {
                             accepted = true;
-                            if workers.len() >= self.runtime.limits.connections + CONTROL_RESERVE {
+                            // Semantic cleanup needs room to decode its first frame.
+                            // Keep half the reserve beyond the reach of slow semantic peers.
+                            if workers.len() >= limit + CONTROL_RESERVE
+                                || (surface == Surface::Semantic
+                                    && semantic_workers >= limit + SEMANTIC_CONTROL_RESERVE)
+                            {
                                 self.runtime.overload("connection_limit");
                                 continue;
                             }
@@ -158,7 +169,10 @@ impl Server {
                                             connection, runtime, peer, process, surface,
                                         )
                                     })?;
-                            workers.push(worker);
+                            workers.push((surface, worker));
+                            if surface == Surface::Semantic {
+                                semantic_workers += 1;
+                            }
                         }
                         Err(error)
                             if matches!(
@@ -184,7 +198,7 @@ impl Server {
         self.runtime.stopped.store(true, Ordering::Release);
         let shutdown = self.runtime.maintain(true);
         let mut failed = false;
-        for worker in workers {
+        for (_, worker) in workers {
             failed |= worker.join().is_err();
         }
         let final_shutdown = self.runtime.maintain(true);
@@ -209,7 +223,7 @@ fn serve_connection(
     surface: Surface,
 ) {
     let stream = connection.stream();
-    // A legal request may fill the whole eight MiB frame; every received byte
+    // A legal request may fill the whole frame. Each received byte
     // resets the initial stall budget so only idle connections are shed,
     // while the total window still matches the protocol's call deadline cap.
     let stall = Duration::from_secs(1);

@@ -222,6 +222,7 @@ struct FakeFactory {
     polls: Option<VecDeque<RuntimePoll>>,
     started: Arc<Mutex<Vec<ScheduledRun>>>,
     cancellations: Arc<AtomicUsize>,
+    shutdown_reasons: Arc<Mutex<Vec<CancelReason>>>,
     ack_sabotage_path: Option<PathBuf>,
 }
 
@@ -258,6 +259,7 @@ impl RuntimeFactory for FakeFactory {
             handle: Box::new(FakeHandle {
                 polls: self.polls.take().unwrap_or_default(),
                 cancellations: Arc::clone(&self.cancellations),
+                shutdown_reasons: Arc::clone(&self.shutdown_reasons),
             }),
         })
     }
@@ -266,6 +268,7 @@ impl RuntimeFactory for FakeFactory {
 struct FakeHandle {
     polls: VecDeque<RuntimePoll>,
     cancellations: Arc<AtomicUsize>,
+    shutdown_reasons: Arc<Mutex<Vec<CancelReason>>>,
 }
 
 impl RuntimeHandle for FakeHandle {
@@ -279,9 +282,10 @@ impl RuntimeHandle for FakeHandle {
 
     fn shutdown(
         &mut self,
-        _reason: CancelReason,
+        reason: CancelReason,
     ) -> Result<(), cosh_gateway_contracts::error::ContractError> {
         self.cancellations.fetch_add(1, Ordering::Relaxed);
+        self.shutdown_reasons.lock().unwrap().push(reason);
         Ok(())
     }
 
@@ -295,15 +299,25 @@ impl RuntimeHandle for FakeHandle {
 }
 
 fn fake_factory(polls: impl IntoIterator<Item = RuntimePoll>) -> (FakeFactory, Arc<AtomicUsize>) {
+    let (factory, cancellations, _reasons) = fake_factory_with_reasons(polls);
+    (factory, cancellations)
+}
+
+fn fake_factory_with_reasons(
+    polls: impl IntoIterator<Item = RuntimePoll>,
+) -> (FakeFactory, Arc<AtomicUsize>, Arc<Mutex<Vec<CancelReason>>>) {
     let cancellations = Arc::new(AtomicUsize::new(0));
+    let shutdown_reasons = Arc::new(Mutex::new(Vec::new()));
     (
         FakeFactory {
             polls: Some(polls.into_iter().collect()),
             started: Arc::new(Mutex::new(Vec::new())),
             cancellations: Arc::clone(&cancellations),
+            shutdown_reasons: Arc::clone(&shutdown_reasons),
             ack_sabotage_path: None,
         },
         cancellations,
+        shutdown_reasons,
     )
 }
 
@@ -692,6 +706,7 @@ fn retryable_failure_requires_explicit_retry_and_replays_the_new_start_intent() 
         polls: Some(VecDeque::from([RuntimePoll::Succeeded])),
         started: Arc::clone(&started),
         cancellations: Arc::new(AtomicUsize::new(0)),
+        shutdown_reasons: Arc::new(Mutex::new(Vec::new())),
         ack_sabotage_path: None,
     };
     let mut retry_scheduler = TaskScheduler::open(
@@ -1037,6 +1052,58 @@ fn scheduler_cancels_runtime_when_start_ack_is_fenced() {
         coordinator.get(&actor, &queued.task_id).unwrap().state,
         TaskState::Failed
     );
+}
+
+#[test]
+fn scheduler_shuts_down_runtime_with_runtime_shutdown_on_post_open_errors() {
+    for guard in [
+        "renew_for_operation",
+        "persist_runtime_binding",
+        "record_runtime_binding_sequence",
+        "load_task",
+    ] {
+        let root = private_tempdir();
+        let database_path = root.path().join("gateway.db");
+        let installation = InstallationId::new();
+        let mut coordinator =
+            TaskCoordinator::open(&database_path, Some(installation.clone())).unwrap();
+        let actor = actor_id_for_uid(&installation, 1000).unwrap();
+        coordinator
+            .submit(&actor, submit(&format!("open-guard-{guard}")))
+            .unwrap();
+        let (factory, cancellations, shutdown_reasons) =
+            fake_factory_with_reasons([RuntimePoll::Pending]);
+        let mut scheduler = TaskScheduler::open(
+            &database_path,
+            Some(installation),
+            BoundedOpaque::new(format!("worker-open-{guard}")).unwrap(),
+            factory,
+        )
+        .unwrap();
+        scheduler.fail_next_tick_open_guard_for_test(guard);
+
+        let error = scheduler
+            .tick(now_ms().unwrap().saturating_add(1))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                GatewayDaemonError::Protocol(message)
+                    if message == &format!("injected {guard} failure")
+            ),
+            "guard {guard} returned unexpected error: {error:?}"
+        );
+        assert_eq!(
+            cancellations.load(Ordering::Relaxed),
+            1,
+            "guard {guard} must shut down Runtime exactly once"
+        );
+        assert_eq!(
+            *shutdown_reasons.lock().unwrap(),
+            vec![CancelReason::RuntimeShutdown],
+            "guard {guard} must request CancelReason::RuntimeShutdown"
+        );
+    }
 }
 
 #[test]
@@ -1537,5 +1604,7 @@ fn bind_replaces_only_an_owned_stale_socket() {
     assert!(!socket_path.exists());
 }
 
+#[path = "tests/admission.rs"]
+mod admission;
 #[path = "tests/snapshot.rs"]
 mod snapshot;

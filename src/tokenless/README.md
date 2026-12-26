@@ -692,6 +692,14 @@ Options in `openclaw.plugin.json`:
 The previous response, TOON, skip-tool, and shell-tool configuration keys are removed; Core now
 owns those decisions.
 
+The separate optional `selective-claw` context engine persists the recall IDs of its latest
+successfully assembled context window. Its `expand_turn` tool can recover complete turns with
+matching archived roles and content after cache eviction or restart. The saved boundary keeps
+later appends out of the published turn. Turns without a usable anchor are missing after
+cache loss. Old window labels can silently resolve to different turns in
+the latest window, including across concurrent runs in one session. See the
+[context engine configuration and recall boundaries](../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
+
 ## Hermes Agent Plugin
 
 The plugin registers hooks at three Hermes events while Core owns the lifecycle policy:
@@ -913,12 +921,31 @@ AgentScope middleware through `api.register_middleware` and a
 make qwenpaw-install
 ```
 
-The installer runs `qwenpaw plugin install <bundle> --force`; QwenPaw copies the
-bundle into `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
-`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`) and installs
-the `anolisa_tokenless` wheel listed in `requirements.txt` from the matching
-GitHub Release. Records are written under `<workspace>/.tokenless` by default;
-set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
+The bundled installer prepares the plugin in an isolated profile and publishes
+it to `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
+`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`). New installs
+carry a `.tokenless-owner` marker. Upgrades retain the old directory, including
+user files, in a printed backup location. An unmarked or foreign directory with
+different files is refused; after inspecting it, set
+`ANOLISA_TOKENLESS_FORCE_ADAPTERS=1` to preserve it in a backup and install the
+new bundle. Symlinks and regular files are always refused. An unmarked legacy
+conflict also stops `make setup`. Start or restart QwenPaw to load the plugin.
+
+**Upgrading from 0.9.10 or earlier.** If `make setup` reports
+`ownership is unverified`, check that the printed directory belongs to your
+previous Tokenless script installation. From `src/tokenless`, retry just the
+QwenPaw step once with `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install`.
+Keep the printed backup path for any local files, then restart QwenPaw.
+
+The separate `anolisa adapter enable tokenless qwenpaw` command checks its own
+ownership receipt and backs up the previous directory on managed upgrades.
+The script and the command use different ownership markers, so upgrade with
+the same installer you used originally. The script's frozen QwenPaw
+desktop compatibility has not been verified; dependencies installed in the
+temporary profile may be removed with it. See the
+[framework guide](../../docs/user-guide/en/tokenless/framework-integration.md#qwenpaw)
+for details. Records are written under `<workspace>/.tokenless` by default; set
+an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
 
 Before the bundle is handed over, the installer probes that pinned wheel URL and
 stops with an explanatory error when the asset answers `404`. Set

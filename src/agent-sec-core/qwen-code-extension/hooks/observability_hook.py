@@ -21,6 +21,13 @@ _DEFAULT_CLI_TIMEOUT_SECONDS = 5
 _MAX_CLI_TIMEOUT_SECONDS = 5
 
 
+def _cli_env() -> dict[str, str]:
+    """Run Python CLI children with UTF-8 stdio regardless of host locale."""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def _read_cli_timeout_seconds() -> int:
     try:
         timeout = int(
@@ -175,6 +182,8 @@ def _redact_text(text: str, trace_input: dict[str, Any]) -> str | None:
             input=text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            env=_cli_env(),
             timeout=_CLI_TIMEOUT_SECONDS,
             check=False,
         )
@@ -417,6 +426,8 @@ def _record_observability(record: dict[str, Any]) -> None:
             input=json.dumps(record, ensure_ascii=False),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            env=_cli_env(),
             timeout=_CLI_TIMEOUT_SECONDS,
             check=False,
         )

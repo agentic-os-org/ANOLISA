@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 COMPONENT = Path(__file__).resolve().parents[1]
 
@@ -81,6 +83,7 @@ class PackagingLayout(unittest.TestCase):
             {
                 "usr/bin/agent-memory",
                 "usr/lib/systemd/user/anolisa-memory@.service",
+                "usr/lib/tmpfiles.d/anolisa-memory.conf",
                 "usr/share/anolisa/agent-memory/default.toml",
                 "usr/share/anolisa/agent-memory/mcp-servers/agent-memory.json",
                 "usr/share/doc/agent-memory/LICENSE",
@@ -187,6 +190,10 @@ class PackagingLayout(unittest.TestCase):
         )
         unit = (self.destination / "usr/lib/systemd/user/anolisa-memory@.service").read_text()
         self.assertIn("ExecStart=/opt/memory/bin/agent-memory serve", unit)
+        self.assertIn("%h/.anolisa", next(
+            line.removeprefix("ReadWritePaths=").split()
+            for line in unit.splitlines() if line.startswith("ReadWritePaths=")
+        ))
         self.assertNotIn("{bindir}", unit)
         descriptor = json.loads(
             (
@@ -199,6 +206,9 @@ class PackagingLayout(unittest.TestCase):
             "/usr/bin/agent-memory",
         )
         self.assertIn("Environment=MEMORY_SESSION_DIR=%t/anolisa/sessions/%i", unit)
+        self.assertIn("Environment=MEMORY_MOUNT_STRATEGY=userland", unit.splitlines())
+        self.assertIn("SystemCallFilter=@system-service", unit.splitlines())
+        self.assertIn("RestrictNamespaces=user mnt", unit.splitlines())
         config = (self.destination / "usr/share/custom/agent-memory/default.toml").read_text()
         self.assertIn('base_dir = "~/.anolisa/memory"', config)
         adapter = self.destination / "usr/share/custom/adapters/agent-memory"
@@ -207,11 +217,36 @@ class PackagingLayout(unittest.TestCase):
         self.assertTrue(os.access(adapter / "openclaw/scripts/install.sh", os.X_OK))
         self.assertFalse((adapter / "openclaw/node_modules").exists())
         self.assertFalse((adapter / "openclaw/src").exists())
-        self.assertTrue((self.destination / "usr/share/doc/agent-memory/LICENSE").is_file())
+        license_path = self.destination / "usr/share/doc/agent-memory/LICENSE"
+        license_text = license_path.read_bytes()
+        self.assertEqual(license_text, (COMPONENT / "LICENSE").read_bytes())
+        self.assertIn(b"Version 2.0, January 2004", license_text)
+        self.assertIn(b"END OF TERMS AND CONDITIONS", license_text)
+        self.assertEqual(license_path.stat().st_mode & 0o777, 0o644)
+
+    def test_install_guides_stdio_clients_without_restarting_the_unit(self) -> None:
+        result = self.make("install-core", BINDIR="/opt/memory/bin", MCPDIR="/etc/mcp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("systemctl --user enable", result.stdout)
+        descriptor = json.loads((self.destination / "etc/mcp/agent-memory.json").read_text())
+        self.assertIn("stdio", result.stdout)
+        self.assertIn(f'command: {descriptor["command"]}', result.stdout)
+        self.assertIn("descriptor: /etc/mcp/agent-memory.json", result.stdout)
+
+        unit = self.destination / "usr/lib/systemd/user/anolisa-memory@.service"
+        restart = [line for line in unit.read_text().splitlines() if line.startswith("Restart=")]
+        self.assertEqual(restart, ["Restart=no"])
 
     def test_install_renders_the_unit_from_the_template(self) -> None:
         template = (COMPONENT / "packaging/systemd/anolisa-memory@.service.in").read_text()
         self.assertIn("ExecStart={bindir}/agent-memory serve", template)
+        paths = next(
+            line.split("=", 1)[1].split()
+            for line in template.splitlines()
+            if line.startswith("ReadWritePaths=")
+        )
+        self.assertIn("-/run/anolisa", paths)
+        self.assertNotIn("/run/anolisa", paths)
         result = self.make("install")
         self.assertEqual(result.returncode, 0, result.stderr)
         installed = self.destination / "usr/lib/systemd/user/anolisa-memory@.service"
@@ -223,6 +258,35 @@ class PackagingLayout(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("anolisa-memory@.service.in", result.stderr)
         self.assertFalse(self.destination.exists())
+
+    def test_only_system_install_requires_and_manages_tmpfiles(self) -> None:
+        (self.source / "packaging/systemd/anolisa-memory-tmpfiles.conf").unlink()
+        result = self.make("install")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("anolisa-memory-tmpfiles.conf", result.stderr)
+        self.assertFalse(self.destination.exists())
+
+        rule = self.destination / "usr/lib/tmpfiles.d/anolisa-memory.conf"
+        rule.parent.mkdir(parents=True)
+        rule.write_text("system rule")
+        for target in ("install", "uninstall"):
+            result = self.make(target, INSTALL_PROFILE="user")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(rule.read_text(), "system rule")
+
+    def test_tmpfiles_destination_is_checked_before_any_writes(self) -> None:
+        rule = self.destination / "etc/tmpfiles.d/anolisa-memory.conf"
+        rule.parent.mkdir(parents=True)
+        rule.symlink_to(self.binary)
+        binary = self.destination / "usr/bin/agent-memory"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("keep")
+        for target in ("install", "uninstall"):
+            result = self.make(target, TMPFILESDIR="/etc/tmpfiles.d")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr)
+            self.assertEqual(binary.read_text(), "keep")
+            self.assertTrue(rule.is_symlink())
 
     def test_explicit_legacy_layout_retains_resource_paths(self) -> None:
         result = self.make("install", PROFILE="legacy-anolisa")
@@ -309,6 +373,71 @@ class PackagingLayout(unittest.TestCase):
         result = self.make("install", DESTDIR=str(linked / "stage"))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_runtime_inventory_validates_declarations_and_nodes(self) -> None:
+        inventory = runpy.run_path(str(self.source / "packaging/stage-adapter.py"))["runtime_files"]
+        adapter = self.source / "adapters/agent-memory"
+        package = adapter / "openclaw"
+        metadata = package / "package.json"
+        for data in ([], {}, {"files": "dist"}, {"files": [None]}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                metadata.write_text(json.dumps(data))
+                inventory(adapter)
+        os.mkfifo(package / "pipe")
+        for name in ("", ".", "..", "\0", "C:other", "a\\b", "dist/index.js/", "pipe"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                metadata.write_text(json.dumps({"files": ["dist", name]}))
+                inventory(adapter)
+
+        metadata.write_text('{"files":["dist/index.js"]}')
+        with self.assertRaises(ValueError):
+            inventory(adapter, metadata)
+        real = self.work / "real"
+        (package / "dist").rename(real)
+        (package / "dist").symlink_to(real)
+        for dist in (None, package / "dist"):
+            with self.subTest(dist=dist), self.assertRaisesRegex(ValueError, "symlink"):
+                inventory(adapter, dist)
+        self.assertIn(Path("openclaw/dist/index.js"), inventory(adapter, real))
+
+    def test_adapter_preflight_and_interrupted_copy(self) -> None:
+        stage = runpy.run_path(str(self.source / "packaging/stage-adapter.py"))["stage"]
+        source = self.source / "adapters/agent-memory"
+        (self.work / "sibling").mkdir()
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            stage(source, self.work / "sibling/../source")
+        collision = self.destination / "openclaw/dist/index.js"
+        collision.mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            stage(source, self.destination)
+        manifest = self.destination / "manifest.json"
+        self.assertFalse(manifest.exists())
+
+        collision.rmdir()
+        manifest.write_bytes(b"previous")
+        with patch.object(shutil, "copyfileobj", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                stage(source, self.destination)
+        self.assertEqual(manifest.read_bytes(), b"previous")
+        self.assertEqual(set(self.destination.iterdir()), {manifest, self.destination / "openclaw"})
+        stage(source, self.destination)
+        self.assertEqual(manifest.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(collision.parent.stat().st_mode & 0o777, 0o755)
+
+    def test_adapter_cli_checks_arguments_and_utf8(self) -> None:
+        script = self.source / "packaging/stage-adapter.py"
+        source = self.source / "adapters/agent-memory"
+        for args in ([], ["--check"], [source, self.destination, "extra"], ["--check", source]):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, script, *args], capture_output=True,
+                    env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
+                )
+                if args == ["--check", source]:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(result.stderr.startswith(b"ERROR:"), result.stderr)
 
     def test_direct_adapter_staging_rejects_linked_payload_paths_before_writing(self) -> None:
         for kind in ("leaf", "directory", "ancestor"):
@@ -552,6 +681,7 @@ class PackagingLayout(unittest.TestCase):
                 "CONFIGDIR": "/opt/overrides/config",
                 "MCPDIR": "/opt/overrides/mcp",
                 "UNITDIR": "/opt/overrides/unit",
+                "TMPFILESDIR": "/opt/overrides/tmpfiles",
                 "DOCDIR": "/opt/overrides/doc",
                 "ADAPTERDIR": "/opt/overrides/adapters",
             },
@@ -561,9 +691,27 @@ class PackagingLayout(unittest.TestCase):
                 result = self.make("install", **settings)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 installed = {p for p in self.destination.rglob("*") if p.is_file()}
-                self.assertEqual(len(installed), 12)
                 layout = self.make("layout", **settings)
                 self.assertEqual(layout.returncode, 0, layout.stderr)
+                if settings["INSTALL_PROFILE"] == "system":
+                    directory = settings.get(
+                        "TMPFILESDIR", settings["PREFIX"] + "/lib/tmpfiles.d"
+                    )
+                    self.assertIn(
+                        f"TMPFILESDIR={directory}", layout.stdout.splitlines()
+                    )
+                    rule = (
+                        self.destination / directory.lstrip("/") / "anolisa-memory.conf"
+                    )
+                    source = (
+                        self.source / "packaging/systemd/anolisa-memory-tmpfiles.conf"
+                    )
+                    self.assertEqual(rule.read_bytes(), source.read_bytes())
+                    self.assertEqual(rule.stat().st_mode & 0o777, 0o644)
+                    self.assertEqual(len(installed), 13)
+                else:
+                    self.assertNotIn("TMPFILESDIR=", layout.stdout)
+                    self.assertEqual(len(installed), 12)
                 adapter = next(
                     line.removeprefix("ADAPTERDIR=")
                     for line in layout.stdout.splitlines()

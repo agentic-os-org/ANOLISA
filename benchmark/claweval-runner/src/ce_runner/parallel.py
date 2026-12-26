@@ -27,7 +27,19 @@ import httpx
 
 from ._common import (_PYTHON, init_config_defaults, is_sandbox_task,
                        load_task_yaml, log)
-from .mcp_mock_services import _parse_command, _shift_url
+from .mcp_mock_services import (
+    _probe_health,
+    _resolve_task_env_path,
+    _shift_url,
+    _validate_optional_url,
+    _validate_port_offset,
+    _validate_ready_timeout,
+    _validate_service_command,
+    _validate_service_env,
+    _validate_service_name,
+    _validate_services_list,
+    _validate_shifted_port,
+)
 from .tool_injector import ToolInjector
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
@@ -76,29 +88,24 @@ def setup_parallel_workers(
     )
 
 
-def _probe_health(url: str, method: str, timeout: float):
-    """Send a single HTTP health-check request using the normalized method."""
-    if method == "POST":
-        return httpx.post(url, json={}, timeout=timeout)
-    if method == "GET":
-        return httpx.get(url, timeout=timeout)
-    return httpx.request(method, url, timeout=timeout)
-
-
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
     """Start mock services for a task with the given port offset."""
+    port_offset = _validate_port_offset(port_offset)
     task = load_task_yaml(task_yaml) or {}
     project_root = os.path.abspath(os.path.join(task_dir, "..", ".."))
-    services = task.get("services") or []
+    services = _validate_services_list(task.get("services"))
     spawned: list = []
 
     try:
         for svc in services:
             if not isinstance(svc, dict):
                 continue
-            name = svc["name"]
-            port = svc["port"] + port_offset
-            health_check = _shift_url(svc.get("health_check") or "", port_offset)
+            name = _validate_service_name(svc)
+            port = _validate_shifted_port(svc, name, port_offset)
+            raw_health = _validate_optional_url(svc, name, "health_check")
+            raw_reset = _validate_optional_url(svc, name, "reset_endpoint")
+            health_check = _shift_url(raw_health, port_offset)
+            _shift_url(raw_reset, port_offset)
             health_method = str(svc.get("health_check_method") or "POST").upper()
 
             # Check if already running (only when a health_check URL is configured)
@@ -111,26 +118,31 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                     pass
 
             # Start service
-            cmd = _parse_command(svc["command"])
-            if not cmd:
-                raise ValueError(f"mock service '{name}' has an empty command")
+            cmd = _validate_service_command(svc, name)
+            raw_env = _validate_service_env(svc, name)
             env = os.environ.copy()
-            env["no_proxy"] = "localhost,127.0.0.1"
-            env["NO_PROXY"] = "localhost,127.0.0.1"
-            env["PORT"] = str(port)
-            for k, v in (svc.get("env") or {}).items():
+            for k, v in raw_env.items():
                 if v is None:
                     continue
                 v_str = str(v)
                 if v_str.startswith("tasks/"):
-                    v_str = os.path.join(project_root, v_str)
+                    v_str = _resolve_task_env_path(project_root, v_str, name, str(k))
                 env[str(k)] = v_str
+            env["no_proxy"] = "localhost,127.0.0.1,::1"
+            env["NO_PROXY"] = "localhost,127.0.0.1,::1"
 
-            # Apply limits in a fresh interpreter. A preexec_fn can deadlock
-            # between fork and exec when the batch runner has active threads.
-            launcher = Path(__file__).with_name("_service_exec.py")
+            # The child must bind the same shifted port used by this worker's
+            # health check, even when the task repeats the base PORT in env.
+            env["PORT"] = str(port)
+
+            # Windows execvp exits the launcher and leaves a separate service.
+            # Readiness and startup cleanup need the service's own handle.
+            if os.name != "nt":
+                # Apply RLIMIT_AS without a preexec_fn in the threaded runner.
+                launcher = Path(__file__).with_name("_service_exec.py")
+                cmd = [_PYTHON, str(launcher), *cmd]
             proc = subprocess.Popen(
-                [_PYTHON, str(launcher), *cmd], env=env, cwd=project_root,
+                cmd, env=env, cwd=project_root,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             spawned.append(proc)
@@ -145,9 +157,7 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
                 continue
 
             # Wait for health
-            timeout_s = svc.get("ready_timeout")
-            if timeout_s is None:
-                timeout_s = 15
+            timeout_s = _validate_ready_timeout(svc, name)
             deadline = time.monotonic() + timeout_s
             ready = False
             last_error: Exception | None = None
@@ -181,25 +191,39 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
 
 
 def reset_services_with_offset(
-    task_yaml: str, port_offset: int, *, require_success: bool = False
+    task_yaml: str,
+    port_offset: int,
+    *,
+    require_success: bool = False,
+    after_start: bool = False,
 ) -> None:
-    """Require a clean service state for batch trials, but allow cold-start resets."""
+    """Require clean state for every batch trial and each probed single-task service."""
+    port_offset = _validate_port_offset(port_offset)
+    if port_offset < 0:
+        raise ValueError(f"port_offset must be non-negative, got {port_offset!r}")
     task = load_task_yaml(task_yaml) or {}
-    for svc in task.get("services") or []:
+    validated: list[tuple[str, str, bool]] = []
+    for svc in _validate_services_list(task.get("services")):
         if not isinstance(svc, dict):
             continue
-        name = svc["name"]
-        reset_ep = _shift_url(svc.get("reset_endpoint") or "", port_offset)
+        name = _validate_service_name(svc)
+        raw_reset_ep = _validate_optional_url(svc, name, "reset_endpoint")
+        raw_health = _validate_optional_url(svc, name, "health_check")
+        reset_ep = _shift_url(raw_reset_ep, port_offset)
         if not reset_ep:
             continue
+        # A service without a health URL may still be starting.
+        required = require_success or (after_start and bool(raw_health))
+        validated.append((name, reset_ep, required))
+
+    for name, reset_ep, required in validated:
         try:
-            response = httpx.post(reset_ep, json={}, timeout=5)
+            response = httpx.post(reset_ep, json={}, timeout=5, trust_env=False)
         except Exception as exc:
-            if require_success:
+            if required:
                 raise RuntimeError(
                     f"reset {name} failed ({type(exc).__name__})"
                 ) from exc
-            # Single-task setup resets before starting its mock services.
             if isinstance(exc, httpx.ConnectError):
                 log(
                     f"  [INFO] reset {name} skipped (service not running yet — cold start, normal)"
@@ -210,7 +234,7 @@ def reset_services_with_offset(
 
         if not 200 <= response.status_code < 300:
             message = f"reset {name} returned HTTP {response.status_code}"
-            if require_success:
+            if required:
                 raise RuntimeError(message)
             log(f"  [WARNING] {message}")
 

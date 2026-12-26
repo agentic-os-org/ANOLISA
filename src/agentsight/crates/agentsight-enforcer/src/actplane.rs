@@ -44,6 +44,7 @@ mod file_protection_runtime;
 mod file_protection_topology;
 mod file_protection_tree_scan;
 mod inode_policy;
+mod pid_tree_binding;
 mod preexisting_maps;
 mod process_adoption;
 use file_protection_policy::{NormalizedFileProtectionPolicy, NormalizedFileProtectionTarget};
@@ -126,6 +127,7 @@ struct ActiveBinding {
     // Retain file identities through detach, including failed cleanup retries.
     inode_policy: InodePolicy,
     file_protection: Option<Arc<Mutex<ActiveFileProtection>>>,
+    pid_tree: Option<pid_tree_binding::PidTreeBinding>,
 }
 
 struct PreparedBinding {
@@ -140,6 +142,7 @@ struct PreparedBinding {
 
 struct RuntimeState {
     bindings: Mutex<HashMap<u32, ActiveBinding>>,
+    pid_trees: Mutex<pid_tree_binding::Trees>,
     events: EventHub,
     security_events: SecurityEventHub,
     runtime_error: Mutex<Option<String>>,
@@ -149,6 +152,7 @@ impl RuntimeState {
     fn new() -> Self {
         Self {
             bindings: Mutex::new(HashMap::new()),
+            pid_trees: Mutex::new(pid_tree_binding::Trees::default()),
             events: EventHub::default(),
             security_events: SecurityEventHub::default(),
             runtime_error: Mutex::new(None),
@@ -641,6 +645,7 @@ impl ActPlaneBackend {
             label_names,
             inode_policy,
             file_protection: None,
+            pid_tree: None,
         };
         if let Err(error) = active.inode_policy.install(&self.engine, id) {
             let cleanup = self.cleanup_binding(id, kernel_pid);
@@ -677,7 +682,13 @@ impl ActPlaneBackend {
         request: ApplyPolicy,
         credential_policy: Option<CredentialExfiltrationPolicy>,
     ) -> Result<Binding, BackendError> {
-        let _ = normalize_actplane_policy_payload(&request)?;
+        let structured = normalize_actplane_policy_payload(&request)?.is_some();
+        let pid_tree = self.engine.supports_pid_tree_policies();
+        if pid_tree && (!structured || credential_policy.is_some()) {
+            return Err(BackendError::UnsupportedEnvironment(
+                "the PID tree validation profile only supports structured file policies".into(),
+            ));
+        }
         let _lifecycle = self.lifecycle();
         let mut bindings = self.state.bindings();
         if let Some(existing) = bindings
@@ -692,7 +703,9 @@ impl ActPlaneBackend {
                 Err(BackendError::BindingConflict(request.binding_id))
             };
         }
-        if !bindings.is_empty() {
+        if !bindings.is_empty()
+            && (!pid_tree || bindings.values().any(|active| active.pid_tree.is_none()))
+        {
             return Err(BackendError::BindingConflict(request.binding_id));
         }
         let binding_id = request.binding_id;
@@ -703,7 +716,11 @@ impl ActPlaneBackend {
                 return Err(error);
             }
         };
-        let result = self.install_prepared_locked(&mut bindings, prepared, None);
+        let result = if pid_tree {
+            self.install_pid_tree_locked(&mut bindings, prepared)
+        } else {
+            self.install_prepared_locked(&mut bindings, prepared, None)
+        };
         match &result {
             Ok(binding) => log::info!(
                 "policy applied: binding_id={} root_pid={} domain_id={:?} state={:?}",
@@ -729,6 +746,17 @@ impl ActPlaneBackend {
         else {
             return Err(BackendError::MissingBinding(binding_id));
         };
+        if active.pid_tree.is_some() {
+            if let Err(error) = self.cleanup_pid_tree_binding(id, &active) {
+                if let Some(stored) = bindings.get_mut(&id) {
+                    stored.binding.state = BindingState::Degraded;
+                    stored.binding.message = Some(error.to_string());
+                }
+                return Err(error);
+            }
+            bindings.remove(&id);
+            return Ok(());
+        }
         if let Some(file_protection) = active.file_protection.as_ref() {
             let result = file_protection
                 .lock()
@@ -809,7 +837,19 @@ impl EnforcementBackend for ActPlaneBackend {
     fn replace(&self, request: ReplacePolicy) -> Result<ReplaceOutcome, BackendError> {
         let _lifecycle = self.lifecycle();
         let bindings = self.state.bindings();
-        let actual = bindings.values().next().cloned();
+        let target_id = match &request.replacement {
+            ReplacementPolicy::Generic(target) => target.binding_id,
+            ReplacementPolicy::Credential(target) => target.binding_id,
+        };
+        let actual = bindings
+            .values()
+            .find(|active| active.binding.request.binding_id == request.expected.request.binding_id)
+            .or_else(|| {
+                bindings
+                    .values()
+                    .find(|active| active.binding.request.binding_id == target_id)
+            })
+            .cloned();
 
         if let Err(error) = request.validate() {
             let exact_source = actual
@@ -1927,6 +1967,7 @@ mod tests {
             label_names: HashMap::from([(1, "CREDENTIAL".into())]),
             inode_policy: InodePolicy::default(),
             file_protection: None,
+            pid_tree: None,
         }
     }
 

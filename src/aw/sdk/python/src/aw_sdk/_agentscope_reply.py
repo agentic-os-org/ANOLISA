@@ -3,10 +3,21 @@
 import asyncio
 import json
 from decimal import Decimal
+from pathlib import Path
 
 from aw_sdk._source_helpers import is_plain_json
 from aw_sdk.deployment import object_fields
 from aw_sdk.transport import AwError
+
+
+def tool_directory(value: str | Path | None, error: Exception) -> str | None:
+    """Resolve a local tool directory, or keep an explicitly independent call."""
+    if value is None:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or not path.is_dir():
+        raise error
+    return str(path.resolve(strict=True))
 
 
 def tool_arguments(raw):

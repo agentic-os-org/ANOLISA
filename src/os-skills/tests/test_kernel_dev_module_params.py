@@ -25,7 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -56,6 +56,7 @@ class TestModuleParameterPassing(unittest.TestCase):
         bin_dir.mkdir()
         self.capture = self.tmp / "insmod-args"
         self.commands = self.tmp / "module-commands"
+        self.dmesg_log = self.tmp / "dmesg.log"
         self.loaded = self.tmp / "loaded"
         self.script = self.tmp / "test-module.sh"
 
@@ -96,7 +97,7 @@ class TestModuleParameterPassing(unittest.TestCase):
                 "fi\n"
             ),
             "modinfo": "#!/bin/bash\nexit 0\n",
-            "dmesg": "#!/bin/bash\nexit 0\n",
+            "dmesg": f'#!/bin/bash\nif [ -f "{self.dmesg_log}" ]; then cat "{self.dmesg_log}"; fi\nexit 0\n',
             "sleep": "#!/bin/bash\nexit 0\n",
         }
         for name, body in stubs.items():
@@ -120,11 +121,16 @@ class TestModuleParameterPassing(unittest.TestCase):
         kernel_name: str = MODULE_NAME,
         neighbor: str = "",
         keep_loaded: bool = False,
+        dmesg_lines: Optional[List[str]] = None,
     ) -> subprocess.CompletedProcess:
         # The requested filename remains distinct from the kernel's module name.
         (self.tmp / f"{module_name}.ko").write_bytes(b"")
         self.capture.unlink(missing_ok=True)
         self.commands.unlink(missing_ok=True)
+        if dmesg_lines is not None:
+            self.dmesg_log.write_text("\n".join(dmesg_lines) + "\n", encoding="utf-8")
+        else:
+            self.dmesg_log.unlink(missing_ok=True)
         env = dict(os.environ)
         env["PATH"] = f"{self.tmp / 'bin'}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
         env["KERNEL_TEST_MODULE_NAME"] = kernel_name
@@ -283,6 +289,49 @@ class TestModuleParameterPassing(unittest.TestCase):
             self.commands.read_text().splitlines(),
             ["rmmod:hello-module"],
         )
+
+    def test_invalid_module_name_is_rejected_before_loading(self) -> None:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.tmp / 'bin'}:{env.get('PATH', '')}"
+        for bad_name in ("../../evil", "sub/mod", ".", "..", "hello.mod", "bad*"):
+            with self.subTest(bad_name=bad_name):
+                proc = subprocess.run(
+                    ["bash", str(self.script), bad_name],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 1, self._report(proc))
+                self.assertIn("Invalid module name", proc.stderr)
+                self.assertFalse(self.commands.exists())
+
+    def test_parameterized_run_preserves_module_dmesg_behind_unrelated_burst(self) -> None:
+        params = ["greeting=Hello World", "pattern=*"]
+        dmesg_lines = ["[  10.100] mymod: loaded with greeting='Hello World'", "[  10.200] mymod: parameter validation complete"] + [
+            f"[  11.{i:03d}] netdev: unrelated burst line {i}" for i in range(20)
+        ]
+        proc = self._run(params, dmesg_lines=dmesg_lines)
+        self.assertEqual(proc.returncode, 0, self._report(proc))
+        self.assertEqual(self._insmod_params(), params, self._report(proc))
+        self.assertIn("mymod: loaded with greeting='Hello World'", proc.stdout)
+        self.assertIn("mymod: parameter validation complete", proc.stdout)
+        self.assertNotIn("No logs found", proc.stdout)
+
+    def test_hyphenated_module_dmesg_ignores_longer_neighbor_logs(self) -> None:
+        dmesg_lines = [
+            "[  20.100] hello_module2: neighbor module chatter",
+            "[  20.200] hello-module-extra: suffix neighbor chatter",
+            "[  20.300] hello_module: normalized kernel log entry",
+            "[  20.400] hello-module: dashed user log entry",
+        ] + [f"[  21.{i:03d}] usb 2-1: unrelated kernel event {i}" for i in range(15)]
+        proc = self._run([], module_name="hello-module", kernel_name="hello_module", neighbor="hello_module2", dmesg_lines=dmesg_lines)
+        self.assertEqual(proc.returncode, 0, self._report(proc))
+        self.assertIn("hello_module: normalized kernel log entry", proc.stdout)
+        self.assertIn("hello-module: dashed user log entry", proc.stdout)
+        self.assertNotIn("neighbor module chatter", proc.stdout)
+        self.assertNotIn("suffix neighbor chatter", proc.stdout)
+        self.assertNotIn("No logs found", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,201 @@ fn search_path_sharing_is_lossless_without_stash_or_recovery() {
 }
 
 #[test]
+fn windows_drive_path_search_results_compress_losslessly() {
+    let backslash_rows = (10..15)
+        .map(|line| format!(r"C:\repo\long_directory_name\src\main.rs:{line}:    let x = {line};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let slash_rows = (20..25)
+        .map(|line| {
+            format!("D:/repo/long_directory_name/src/lib.rs:{line}:pub fn run_{line}() {{}}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input = format!("{backslash_rows}\n{slash_rows}\n");
+    let mut req = request(&input);
+    req.tool_name = "SearchFiles".into();
+    req.content_origin = ContentOrigin::ApiResponse;
+    req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::SearchPathSharing]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.output.len() < input.len());
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn error_prefixed_search_matches_keep_path_sharing_route() {
+    let three_rows = (1..=3)
+        .map(|line| {
+            format!(
+                "src/configuration/production_services/long_directory_name/nested/errors.yaml:{line}:error: disabled\n"
+            )
+        })
+        .collect::<String>();
+    let thirty_rows = (1..=30)
+        .map(|line| {
+            format!(
+                "config/services/internationalization/production/messages.yaml:{line}:  error: Unable to start service 0\n"
+            )
+        })
+        .collect::<String>();
+
+    for input in [three_rows, thirty_rows] {
+        let mut req = request(&input);
+        req.tool_name = "SearchFiles".into();
+        req.content_origin = ContentOrigin::ApiResponse;
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::SearchPathSharing]
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.output.len() < input.len());
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn windows_go_diagnostics_keep_build_log_route_on_error() {
+    let mut input = String::new();
+    for line in 1..=50 {
+        input.push_str(&format!(
+            r"C:\repo\long_directory_name\pkg\main.go:{line}:2: undefined: value"
+        ));
+        input.push('\n');
+    }
+    for idx in 0..50 {
+        input.push_str(&format!("ok  \tgithub.com/acme/pkg{idx:02}\t0.010s\n"));
+    }
+    input.push_str("FAIL\tgithub.com/acme/pkg\t0.100s\n");
+
+    let mut req = request(&input);
+    req.command = Some("go test ./...".into());
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::BuildLogReduction]
+    );
+    assert!(run.response.output.len() < input.len());
+}
+
+fn restore_search_path_sharing(view: &str) -> String {
+    let mut lines = view.split_inclusive('\n');
+    assert_eq!(
+        lines.next(),
+        Some("[Search results grouped by file; all received lines retained]\n")
+    );
+    let mut path = String::new();
+    let mut original = String::new();
+    for line in lines {
+        if let Some(quoted) = line.strip_prefix("File=") {
+            path = serde_json::from_str(quoted).unwrap();
+        } else {
+            assert!(!path.is_empty());
+            original.push_str(&path);
+            original.push(':');
+            original.push_str(line);
+        }
+    }
+    original
+}
+
+fn assert_api_search_path_sharing(input: &str) {
+    let mut req = request(input);
+    req.tool_name = "SearchFiles".into();
+    req.content_origin = ContentOrigin::ApiResponse;
+    req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::SearchPathSharing]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.output.len() < input.len());
+    assert_eq!(restore_search_path_sharing(&run.response.output), input);
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn windows_go_column_search_results_keep_path_sharing_route() {
+    let with_col = (3..=14)
+        .map(|line| {
+            format!(
+                "C:\\repo\\long_directory_name\\pkg\\main.go:{line}:5:var needle{line:02} = 1\n"
+            )
+        })
+        .collect::<String>();
+    let without_col = (3..=14)
+        .map(|line| {
+            format!("C:\\repo\\long_directory_name\\pkg\\main.go:{line}:var needle{line:02} = 1\n")
+        })
+        .collect::<String>();
+    assert_api_search_path_sharing(&with_col);
+    assert_api_search_path_sharing(&without_col);
+}
+
+#[test]
+fn windows_c_column_search_results_keep_path_sharing_route() {
+    let with_col = (3..=14)
+        .map(|line| {
+            format!("C:\\repo\\long_directory_name\\src\\app.c:{line}:5:int needle{line:02} = 1;\n")
+        })
+        .collect::<String>();
+    let without_col = (3..=14)
+        .map(|line| {
+            format!("C:\\repo\\long_directory_name\\src\\app.c:{line}:int needle{line:02} = 1;\n")
+        })
+        .collect::<String>();
+    assert_api_search_path_sharing(&with_col);
+    assert_api_search_path_sharing(&without_col);
+}
+
+#[test]
+fn windows_clang_remarks_keep_build_log_route() {
+    let input = concat!(
+        "C:/repo/long_directory_name/src/remarks.c:2:25: remark: 'add1' inlined into 'foo' with cost=0 [-Rpass=inline]\n",
+        "C:/repo/long_directory_name/src/remarks.c:3:25: remark: 'add1' inlined into 'bar' with cost=0 [-Rpass=inline]\n",
+        "C:/repo/long_directory_name/src/remarks.c:4:25: remark: 'add1' inlined into 'baz' with cost=0 [-Rpass=inline]\n",
+    );
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&request(input), &build_log_config(), Some(&store));
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_ne!(run.response.disposition, Disposition::Passthrough);
+    assert!(
+        !run.response
+            .applied_operations
+            .contains(&AppliedOperation::SearchPathSharing)
+    );
+}
+
+#[test]
 fn grep_protection_is_independent_of_the_search_switch() {
     for (input, origin, content_type) in [
         (
@@ -2065,6 +2260,51 @@ fn error_fact_guard_rolls_back_stash_when_truncation_drops_diagnostic_code() {
         concrete.stash_calls.load(Ordering::Relaxed),
         concrete.delete_calls.load(Ordering::Relaxed)
     );
+}
+
+#[test]
+fn error_fact_guard_preserves_diagnostics_in_wrapped_json() {
+    let padding = "x".repeat(70_000);
+    let diagnostic = "ValueError: missing input";
+    let tail = serde_json::json!({"log": format!("{padding}\n{diagnostic}")}).to_string();
+    let separate = serde_json::json!({"log": padding, "error": diagnostic}).to_string();
+    let mut cfg = config(Duration::from_secs(1), 100);
+    cfg.force_json = false;
+    cfg.json.truncate_strings_at = 65_536;
+    for (case, input, should_apply) in [
+        ("wrapped tail", serde_json::to_string(&tail).unwrap(), false),
+        ("plain tail", tail, false),
+        (
+            "wrapped separate diagnostic",
+            serde_json::to_string(&separate).unwrap(),
+            true,
+        ),
+    ] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&input);
+        req.command = Some("python run.py".into());
+        req.capabilities.replace_with_text = false;
+        req.status = ToolResultStatus::Error;
+        req.exit_code = Some(1);
+        let run = PostToolPipeline::run(&req, &cfg, Some(&store));
+        assert!(concrete.stash_calls.load(Ordering::Relaxed) > 0, "{case}");
+        if should_apply {
+            assert_eq!(run.response.disposition, Disposition::Applied, "{case}");
+            assert!(run.response.output.contains(diagnostic), "{case}");
+            assert_eq!(run.fact_guard_violation, None, "{case}");
+        } else {
+            assert_eq!(run.response.disposition, Disposition::NoSavings, "{case}");
+            assert_eq!(
+                run.fact_guard_violation,
+                Some(super::super::FactViolation::DiagnosticSignal),
+                "{case}"
+            );
+            assert_eq!(run.response.output, input, "{case}");
+            assert!(run.response.stash_keys.is_empty(), "{case}");
+            assert_eq!(concrete.len(), 0, "{case}");
+        }
+    }
 }
 
 #[test]

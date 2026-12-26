@@ -23,16 +23,16 @@ fn many_uid_targets_share_source_and_an_oversized_assignment_fails_independently
     }
     let mappings = BTreeMap::from([(
         "qoder".into(),
-        ProcessMatcher::Name {
+        BTreeSet::from([ProcessMatcher::Name {
             process_name: "qoder".into(),
-        },
+        }]),
     )]);
     let (policies, views) = crate::selection::SelectionCache::isolated_deployment(
         policies,
         &[asc_policy_translator_agentsight::selection::SELECTOR],
     )
     .unwrap();
-    let desired = derive(policies.clone(), Ok(&mappings), views).unwrap();
+    let desired = derive(policies.clone(), Ok(&mappings), views, None).unwrap();
     assert!(Arc::ptr_eq(&desired.policies, &policies));
     let publications = publications(&BTreeMap::new(), &desired).unwrap();
     assert_eq!(publications.len(), 64);

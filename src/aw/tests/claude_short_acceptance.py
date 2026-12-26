@@ -6,6 +6,8 @@ import subprocess
 import sys
 from typing import Any
 
+from claude_sdk_callbacks import journal_records, tool_callbacks
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "crates/aw-cli/tests/fixtures"))
 import short_policy
 from short_policy import SCENARIOS
@@ -47,8 +49,8 @@ def bind(
         value,
         case,
         {
-            "shell_scan": {"provider": "security", "version": "0.3.1"},
-            "tool_output_compression": {"provider": "tokenless", "version": "0.3.1"},
+            "shell_scan": {"provider": "security", "version": "0.3.2"},
+            "tool_output_compression": {"provider": "tokenless", "version": "0.3.2"},
         },
     )
 
@@ -64,13 +66,7 @@ def verify(
 ) -> dict[str, Any]:
     allowed = mode in {"shell_allowed", "compression_adopted", "compression_recoverable_failure"}
     assert report["effect"] == allowed, report
-    events = report["events"]
-    before = [event for event in events if event["hook_event_name"] == "PreToolUse"]
-    after = [
-        event
-        for event in events
-        if event["hook_event_name"] in {"PostToolUse", "PostToolUseFailure"}
-    ]
+    before, after = tool_callbacks(report["events"])
     assert len(before) == 1 and len(after) == int(allowed), report
     scans_path = case / "short-scans.jsonl"
     scans = (
@@ -102,11 +98,7 @@ def verify(
         assert not report["rewritten_effect"], report
         assert "Tool argument rewriting is unsupported with AW" in json.dumps(report), report
 
-    journal = [
-        json.loads(line)["record"]
-        for path in (state / "journal").glob("*.jsonl")
-        for line in path.read_text().splitlines()
-    ]
+    journal = journal_records(state)
     completed = [record for record in journal if record.get("phase") == "completed"]
     if mode == "shell_denied":
         assert any(record.get("policy_block") is True for record in completed), completed

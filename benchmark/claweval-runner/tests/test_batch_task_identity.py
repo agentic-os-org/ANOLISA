@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -21,7 +22,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from ce_runner import batch_runner
+from ce_runner import batch_resume, batch_runner
 
 
 def _task(root: Path, directory: str, content: str) -> Path:
@@ -83,6 +84,216 @@ def test_different_yaml_paths_cannot_share_task_id(
 
 
 @pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        ("T001", "t001"),
+        ("T002_Demo", "t002_demo"),
+    ],
+)
+def test_task_ids_with_same_worker_identity_are_rejected_before_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    first_id: str,
+    second_id: str,
+) -> None:
+    _task(tmp_path, "first", f"task_id: {first_id!r}\n")
+    _task(tmp_path, "second", f"task_id: {second_id!r}\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "first,second", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate ClawEval worker ID" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+
+
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        ("x" * 30, hashlib.md5(("x" * 30).encode(), usedforsecurity=False).hexdigest()[:22]),
+        ("y" * 30, hashlib.md5(("y" * 30).encode(), usedforsecurity=False).hexdigest()[:24]),
+    ],
+)
+def test_effective_mcp_key_collision_is_rejected_before_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    first_id: str,
+    second_id: str,
+) -> None:
+    _task(tmp_path, "first", f"task_id: {first_id!r}\n")
+    _task(tmp_path, "second", f"task_id: {second_id!r}\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "first,second", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate effective MCP server key" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+
+
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        (
+            "x" * 30,
+            hashlib.md5(("x" * 30).encode(), usedforsecurity=False)
+            .hexdigest()[:22]
+            .upper(),
+        ),
+        (
+            "y" * 30,
+            hashlib.md5(("y" * 30).encode(), usedforsecurity=False)
+            .hexdigest()[:24]
+            .upper(),
+        ),
+    ],
+)
+def test_case_insensitive_effective_mcp_key_collision_is_rejected_before_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    first_id: str,
+    second_id: str,
+) -> None:
+    _task(tmp_path, "first", f"task_id: {first_id!r}\n")
+    _task(tmp_path, "second", f"task_id: {second_id!r}\n")
+    with pytest.raises(SystemExit) as error:
+        _run_selected(tmp_path, "first,second", monkeypatch)
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate effective MCP server key" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+
+
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_resume_keeps_pending_collision_after_completed_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retry_failed: bool,
+) -> None:
+    _task(tmp_path, "first", "task_id: T001\n")
+    _task(tmp_path, "second", "task_id: t001\n")
+    trace = tmp_path / "trace"
+    completed = {
+        "trial": 1, "passed": True, "task_score": 1.0, "wall_time_s": 1.0,
+        "completion": 1.0, "robustness": 1.0, "communication": 1.0, "safety": 1.0,
+    }
+    batch_resume.write_batch_checkpoint(
+        trace,
+        [{"task_id": "T001", "trial": completed}],
+        task_meta={"T001": {"task_name": "first"}, "t001": {"task_name": "second"}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=2,
+    )
+    before = {path.name: path.read_bytes() for path in trace.iterdir()}
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(side_effect=AssertionError("gateway boundary"))
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        chunk_size=1,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="first,second",
+        tasks_file=None,
+        resume_from=str(trace),
+        retry_failed=retry_failed,
+    )
+
+    with pytest.raises(AssertionError, match="gateway boundary"):
+        batch_runner.run_batch(
+            args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock()
+        )
+
+    gateway.assert_called_once()
+    assert {path.name: path.read_bytes() for path in trace.iterdir()} == before
+
+
+def test_resume_rejects_worker_collision_among_pending_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _task(tmp_path, "first", "task_id: T001\n")
+    _task(tmp_path, "second", "task_id: t001\n")
+    trace = tmp_path / "trace"
+    batch_resume.write_batch_checkpoint(
+        trace,
+        [],
+        task_meta={"T001": {"task_name": "first"}, "t001": {"task_name": "second"}},
+        trials_per_task=1,
+        chunk_size=2,
+        n_chunks=1,
+    )
+    before = {path.name: path.read_bytes() for path in trace.iterdir()}
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(side_effect=AssertionError("gateway queried before validation"))
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=2,
+        chunk_size=2,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="first,second",
+        tasks_file=None,
+        resume_from=str(trace),
+        retry_failed=False,
+    )
+
+    with pytest.raises(SystemExit) as error:
+        batch_runner.run_batch(
+            args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock()
+        )
+
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "Duplicate ClawEval worker ID 'claweval-t001'" in output
+    assert str(tmp_path / "first" / "task.yaml") in output
+    assert str(tmp_path / "second" / "task.yaml") in output
+    gateway.assert_not_called()
+    assert {path.name: path.read_bytes() for path in trace.iterdir()} == before
+
+
+def test_worker_collision_in_separate_chunks_is_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _task(tmp_path, "first", "task_id: T001\n")
+    _task(tmp_path, "second", "task_id: t001\n")
+    monkeypatch.setattr(batch_runner, "require_valid_config", lambda *args: None)
+    gateway = Mock(side_effect=AssertionError("gateway boundary"))
+    monkeypatch.setattr(batch_runner, "check_gateway", gateway)
+    args = SimpleNamespace(
+        tasks_dir=str(tmp_path),
+        tag=None,
+        parallel=1,
+        chunk_size=1,
+        config=None,
+        timeout=60,
+        trials=1,
+        tasks_string="first,second",
+        tasks_file=None,
+    )
+
+    with pytest.raises(AssertionError, match="gateway boundary"):
+        batch_runner.run_batch(
+            args, lambda cfg: {}, lambda cfg: {}, lambda cfg: {}, Mock()
+        )
+
+    gateway.assert_called_once()
+
+
+@pytest.mark.parametrize(
     "content",
     ["task_name: missing\n", "task_id: null\n", "task_id: 42\n", "task_id: ' '\n"],
 )
@@ -123,6 +334,9 @@ def test_valid_task_order_and_metadata_are_preserved(
     )
     assert yamls == [str(first / "task.yaml"), str(second / "task.yaml")]
     assert directory_map == {yamls[0]: str(first), yamls[1]: str(second)}
+    for values in metadata.values():
+        digest = values.pop("task_yaml_sha256")
+        assert len(bytes.fromhex(digest)) == 32
     assert metadata == {
         "T002": {"task_name": "second", "difficulty": "hard"},
         "T001": {"task_name": "", "difficulty": ""},
@@ -352,6 +566,52 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
         for e in events
         if e["type"] == "audit_snapshot"
     } == capture
+
+
+def test_resume_retries_only_failed_required_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner import sandbox_helpers
+
+    task = _task(
+        tmp_path,
+        "first",
+        "task_id: T001\nservices:\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n"
+        "expected_actions:\n  - service: calendar\n    action_key: created_events\n",
+    )
+    request = httpx.Request("GET", "http://localhost:9101/calendar/audit")
+    get = Mock(
+        side_effect=[
+            httpx.Response(200, request=request, json={"created_events": []}),
+            httpx.Response(503, request=request),
+            httpx.ReadTimeout(""),
+            httpx.Response(200, request=request, content=b'{"created_events":'),
+            httpx.Response(200, request=request, content=b"null"),
+            httpx.Response(200, request=request, json={"created_events": [{}]}),
+        ]
+    )
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(httpx, "post", Mock(return_value=httpx.Response(204)))
+
+    traces = _run_service_trials(tmp_path, monkeypatch, task, trials=6)
+    retained, pending = batch_resume.load_resume_state(
+        traces, ["T001"], 6, retry_failed=True
+    )
+    assert pending == {"T001": [2, 3, 4, 5]}
+    assert [entry["trial"]["trial"] for entry in retained] == [1, 6]
+    (result,) = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    for trial, reason in zip(
+        result["trials"][1:5],
+        ("503", "ReadTimeout", "JSONDecodeError", "object"),
+        strict=True,
+    ):
+        assert "calendar" in trial["error"] and reason in trial["error"]
+        assert not trial.get("trace_file")
+        (saved,) = (traces / "sessions").glob(f"T001_t{trial['trial']}_*.session.jsonl")
+        assert saved.read_bytes() == (tmp_path / "original.jsonl").read_bytes()
+    assert get.call_count == sandbox_helpers.stop_sandbox_container.call_count == 6
+    assert len(list(traces.glob("T001_*.jsonl"))) == 2
 
 
 def test_failed_resets_do_not_grade_previous_trial_state(tmp_path, monkeypatch):

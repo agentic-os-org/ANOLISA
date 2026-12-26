@@ -390,15 +390,13 @@ async fn process_admitted_connection(
     }
     let stream = reader.into_inner();
 
-    let dispatch_timeout =
-        dispatcher
-            .dispatch_timeout(&frame)
-            .map_or(config.dispatch_timeout, |budget| {
-                budget.clamp(
-                    std::time::Duration::from_millis(1),
-                    config.max_dispatch_timeout,
-                )
-            });
+    let options = dispatcher.dispatch_options(&frame);
+    let dispatch_timeout = options.timeout.map_or(config.dispatch_timeout, |budget| {
+        budget.clamp(
+            std::time::Duration::from_millis(1),
+            config.max_dispatch_timeout,
+        )
+    });
     let control = DispatchControl::new(std::time::Instant::now() + dispatch_timeout);
     let request = DispatchRequest {
         peer,
@@ -420,6 +418,11 @@ async fn process_admitted_connection(
         }
         DispatchAttempt::Close => ConnectionOutcome::DispatchedClose,
         DispatchAttempt::Reject(reason) => {
+            let rejection_encoder = if reason == RejectionReason::DispatchTimedOut {
+                options.timeout_encoder.unwrap_or(rejection_encoder)
+            } else {
+                rejection_encoder
+            };
             reject_on_stream(stream, peer, reason, config, rejection_encoder).await
         }
     }

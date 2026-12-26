@@ -53,7 +53,7 @@ struct Options {
     report_dir: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Options> {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut opts = Options {
         categories: Category::ALL.to_vec(),
         n: None,
@@ -61,12 +61,13 @@ fn parse_args() -> Result<Options> {
         model: None,
         report_dir: None,
     };
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--categories" => {
                 let value = args.next().context("--categories requires a value")?;
-                if value != "all" {
+                opts.categories = if value == "all" {
+                    Category::ALL.to_vec()
+                } else {
                     let mut cats = Vec::new();
                     for name in value.split(',') {
                         let cat = Category::parse(name.trim())
@@ -78,20 +79,22 @@ fn parse_args() -> Result<Options> {
                     if cats.is_empty() {
                         bail!("--categories parsed to an empty set");
                     }
-                    opts.categories = cats;
-                }
+                    cats
+                };
             }
             "--n" => {
                 let value = args.next().context("--n requires a value")?;
-                if value != "auto" {
+                opts.n = if value == "auto" {
+                    None
+                } else {
                     let n: usize = value
                         .parse()
                         .with_context(|| format!("bad --n {value:?}"))?;
                     if n == 0 {
                         bail!("--n must be at least 1");
                     }
-                    opts.n = Some(n);
-                }
+                    Some(n)
+                };
             }
             "--no-probe" => opts.no_probe = true,
             "--model" => opts.model = Some(args.next().context("--model requires a value")?),
@@ -193,7 +196,7 @@ struct CategoryData {
 }
 
 fn main() -> Result<()> {
-    let opts = parse_args()?;
+    let opts = parse_args(std::env::args().skip(1))?;
     let l2_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
     // Command specs run relative to the repository root (l2-module/ is
     // four levels below <repo>/src/tokenless/benchmark/l2-module).
@@ -1026,6 +1029,35 @@ fn rtk_provenance(tokenless_bin: &Path) -> (Option<String>, Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_category_selection_wins() {
+        let all = parse_args(
+            ["--categories", "json", "--categories", "all"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(all.categories, Category::ALL);
+
+        let only_json = parse_args(
+            ["--categories", "all", "--categories", "json"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(only_json.categories, [Category::Json]);
+    }
+
+    #[test]
+    fn last_repetition_mode_wins() {
+        let automatic =
+            parse_args(["--n", "1", "--n", "auto"].map(str::to_owned).into_iter()).unwrap();
+        assert_eq!(automatic.n, None);
+
+        let fixed = parse_args(["--n", "auto", "--n", "2"].map(str::to_owned).into_iter()).unwrap();
+        assert_eq!(fixed.n, Some(2));
+    }
 
     fn measure(sample_id: &str, rep: usize, rate: f64) -> Measure {
         measure_with_payload(sample_id, rep, rate, "same-payload")

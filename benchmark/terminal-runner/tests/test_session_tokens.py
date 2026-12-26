@@ -72,6 +72,96 @@ def test_rejected_row_changes_neither_totals_nor_deltas(
     assert [r["cumulative"] for r in rounds] == [10, 20]
 
 
+@pytest.mark.parametrize("role", ["user", "toolResult", "system", None])
+def test_only_assistant_and_legacy_usage_count(
+    runner: Any, tmp_path: Path, role: str | None
+) -> None:
+    def row(speaker: str | None, tokens: int) -> bytes:
+        usage = {"input": tokens, "totalTokens": tokens}
+        message = {"role": speaker, "usage": usage}
+        return json.dumps({"type": "message", "message": message}).encode()
+
+    first = row("assistant", 8)
+    other = row(role, 100)
+    last = _message(input=7, output=3, totalTokens=10)
+    expected = _collect(runner, tmp_path / "clean", first, last)
+    assert expected is not None
+    assert expected["num_rounds"] == 2
+    assert _collect(runner, tmp_path / "mixed", first, other, last) == expected
+    assert _collect(runner, tmp_path / "only", other) is None
+
+
+def test_replayed_event_id_counted_once_but_distinct_and_legacy_rows_remain(
+    runner: Any, tmp_path: Path
+) -> None:
+    def event(event_id: str, **usage: object) -> bytes:
+        payload = {
+            "id": event_id,
+            "type": "message",
+            "message": {"role": "assistant", "usage": usage},
+        }
+        return json.dumps(payload).encode()
+
+    report = _collect(
+        runner,
+        tmp_path,
+        event("a", input=7, output=3, totalTokens=10),
+        event("b", input=7, output=3, totalTokens=10),
+        event("a", input=7, output=3, totalTokens=10),
+        _message(input=7, output=3, totalTokens=10),
+        _message(input=7, output=3, totalTokens=10),
+    )
+    assert report is not None
+    assert report["num_rounds"] == 4
+    assert report["total_input"] == 28
+    assert report["total_output"] == 12
+    assert report["total_tokens"] == 40
+    assert [r["round"] for r in report["rounds"]] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    ("field", "extra"),
+    [
+        (b'"id":', b'"id":"other"'),
+        (b'"type":', b'"type":"session"'),
+        (b'"message":', b'"message":{}'),
+        (b'"role":', b'"role":"user"'),
+        (b'"usage":', b'"usage":{}'),
+        (b'"input":', b'"in\\u0070ut":7'),
+        (b'"output":', b'"output":0'),
+        (b'"totalTokens":', b'"totalTokens":0'),
+    ],
+)
+def test_ambiguous_usage_does_not_consume_event_id(
+    runner: Any, tmp_path: Path, field: bytes, extra: bytes
+) -> None:
+    first = _message(input=8, output=2, totalTokens=10)
+    event = (
+        b'{"type":"message","id":"b","message":{"role":"assistant",'
+        b'"usage":{"input":997,"output":3,"totalTokens":1000}}}'
+    )
+    damaged = event.replace(field, extra + b"," + field)
+    good = (
+        b'{"type":"message","id":"b","message":'
+        b'{"usage":{"input":7,"output":3,"totalTokens":10}}}'
+    )
+    expected = _collect(runner, tmp_path / "clean", first, good)
+    assert expected is not None and expected["total_tokens"] == 20
+    assert _collect(runner, tmp_path / "mixed", first, damaged, good, good) == expected
+    assert _collect(runner, tmp_path / "only", damaged) is None
+
+
+def test_duplicate_unrelated_metadata_preserves_usage(
+    runner: Any, tmp_path: Path
+) -> None:
+    row = (
+        b'{"type":"message","metadata":{"input":1,"input":2},'
+        b'"message":{"usage":{"input":8,"output":2,"totalTokens":10}}}'
+    )
+    report = _collect(runner, tmp_path, row)
+    assert report is not None and report["total_tokens"] == 10
+
+
 def test_keep_existing_counter_defaults_and_total_gate(
     runner: Any, tmp_path: Path
 ) -> None:

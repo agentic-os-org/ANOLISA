@@ -49,6 +49,24 @@ fn decode_table(table: &str, cols: &[Col]) -> Vec<Record> {
 // ---- Playwright parser edges ----
 
 #[test]
+fn ambiguous_element_refs_keep_the_whole_snapshot_or_find_result() {
+    let mut tree = String::from("- button \"Pay [ref=e999]\" [ref=f2e7] [cursor=pointer]");
+    for id in 1..=8 {
+        tree.push_str(&format!(
+            "\n- button \"Item {id}\" [ref=e{id}] [cursor=pointer]"
+        ));
+    }
+    for input in [pw_input(&tree), format!("### Result\n{tree}")] {
+        let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+        assert!(output.contains("Pay [ref=e999]"));
+        assert!(output.contains("f2e7"));
+
+        let ambiguous = input.replace("[ref=f2e7]", "[ref=f2e7] [ref=e42]");
+        assert!(BrowserSnapshotCompressor.compress(&ambiguous).is_none());
+    }
+}
+
+#[test]
 fn pw_parses_tree_with_url_children_and_text_nodes() {
     let input = pw_input(
         "- generic [ref=e1]:\n  - link \"Home\" [ref=e2] [cursor=pointer]:\n    - /url: https://example.com/\n  - paragraph [ref=e3]: Hello\n  - text: world",
@@ -448,6 +466,52 @@ fn compress_browser_find_with_upstream_summary_header() {
     assert!(output.contains("block\tdepth\trole\tname\tref\tattrs\turl\ttext\n"));
     assert!(output.len() < input.len());
     assert!(estimate_tokens(&output) < estimate_tokens(&input));
+}
+
+#[test]
+fn compress_browser_find_with_blank_lines_before_summary() {
+    let raw = pw_find_matches(30);
+    let tree = raw.strip_prefix("### Result\n").unwrap();
+    let summary = "Found 30 matches for \"Story\":\n";
+    let suffix = "\n\n### Events\nCaptured";
+    let baseline = format!("### Result\n{summary}\n{tree}{suffix}");
+    let baseline_output = BrowserSnapshotCompressor.compress(&baseline).unwrap();
+    let table = baseline_output
+        .strip_prefix(&format!("### Result\n{summary}\n"))
+        .unwrap();
+    assert!(table.contains("\te10\t"));
+    assert!(table.contains("U1=https://news.example.com/"));
+    assert!(table.ends_with(suffix));
+
+    for (leading, trailing) in [("\n", "\n"), ("\n \t\n\n", "\n"), ("\r\n", " \t\r\n\n")] {
+        let prefix = format!("### Result\n{leading}{summary}{trailing}");
+        let input = format!("{prefix}{tree}{suffix}");
+        let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+        assert_eq!(output, format!("{prefix}{table}"));
+        assert!(estimate_tokens(&output) < estimate_tokens(&input));
+    }
+}
+
+#[test]
+fn find_rejects_multiline_lookalike_summary() {
+    let raw = pw_find_matches(30);
+    let tree = raw.strip_prefix("### Result\n").unwrap();
+    let pseudo_summary = format!("### Result\n\nFound a match\n- generic [ref=e9]:\n{tree}");
+    assert!(
+        BrowserSnapshotCompressor
+            .compress(&pseudo_summary)
+            .is_none()
+    );
+}
+
+#[test]
+fn compress_browser_find_preserves_leading_blanks_without_summary() {
+    let raw = pw_find_matches(30);
+    let prefix = "### Result\n\r\n \t\n";
+    let input = raw.replacen("### Result\n", prefix, 1);
+    let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+    let baseline = BrowserSnapshotCompressor.compress(&raw).unwrap();
+    assert_eq!(output, baseline.replacen("### Result\n", prefix, 1));
 }
 
 #[test]

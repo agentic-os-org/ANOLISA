@@ -107,6 +107,6 @@ export function unpackProfileError(value) {
       })
     : new Error(value.message);
   if (!value.code && value.name) error.name = value.name;
-  if (value.toolExecuted) error.toolExecuted = true;
+  if (typeof value.toolExecuted === "boolean") error.toolExecuted = value.toolExecuted;
   return error;
 }

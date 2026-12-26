@@ -1,7 +1,7 @@
 //! SkillFS CLI — AI agent skill management via virtual filesystem.
 
 use std::ffi::OsString;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -228,7 +228,7 @@ enum Commands {
         )]
         config: Option<PathBuf>,
 
-        /// Inspect one skill on a running managed multi-source mount.
+        /// Inspect one skill on a managed mount with multiple sources or at least one package.
         #[arg(
             long,
             value_name = "PATH",
@@ -369,12 +369,7 @@ async fn main() {
             .replace("{pid}", &pid.to_string());
         let log_path = PathBuf::from(&log_path_str);
 
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)
-        {
+        match skillfs_core::startup_io::open_log(&log_path) {
             Ok(file) => {
                 let subscriber = tracing_subscriber::fmt()
                     .with_env_filter(log_filter(verbose))
@@ -385,6 +380,20 @@ async fn main() {
                 let _ = tracing::subscriber::set_global_default(subscriber);
                 // Can't use info!() yet — subscriber just set
                 eprintln!("skillfs: logging to {}", log_path.display());
+            }
+            Err(_)
+                if matches!(cli.command, Commands::Mount(_))
+                    && log_path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_fifo()) =>
+            {
+                let message = format!(
+                    "--log-file '{}' is a FIFO, expected a regular file",
+                    log_path.display()
+                );
+                eprintln!("skillfs: {message}");
+                finish_sls(sls_guard, Some(message));
+                std::process::exit(1);
             }
             Err(e) => {
                 // Fall back to stderr and warn.
@@ -440,6 +449,14 @@ async fn run(
                     mount_file::validate_options(args)?;
                 }
                 let inputs = if let Some(file) = mount_file {
+                    // Config validation walks every mountpoint component.
+                    // A dead endpoint would fail that walk with ENOTCONN.
+                    if !options.managed
+                        && managed::worker_fsname().is_none()
+                        && file.mountpoint.is_absolute()
+                    {
+                        skillfs_fuse::cleanup_stale_mount(&file.mountpoint)?;
+                    }
                     let file = file.validate()?;
                     options.config = None;
                     // Package-only mounts use the first package for managed
@@ -1216,6 +1233,12 @@ async fn cmd_mount(
         }
     }
 
+    let managed_worker = managed::worker_fsname().is_some();
+    // A disconnected in-place mount also hides its source directory.
+    if source == mountpoint && !managed_worker {
+        skillfs_fuse::cleanup_stale_mount(&mountpoint)?;
+    }
+
     // Validate source directory
     if !source.exists() {
         return Err(format!("Source directory does not exist: {}", source.display()).into());
@@ -1448,6 +1471,9 @@ async fn cmd_mount(
     // already equal the source (which was checked above), so this branch
     // only ever runs in compat mode where a fresh dedicated mountpoint is
     // the expected ergonomic.
+    if mount_file.is_none() && source != mountpoint && !managed_worker {
+        skillfs_fuse::cleanup_stale_mount(&mountpoint)?;
+    }
     if !mountpoint.exists() {
         info!("creating mount point directory");
         std::fs::create_dir_all(&mountpoint)?;
@@ -1539,8 +1565,16 @@ async fn cmd_mount(
 
     info!(count = store.len(), "skills loaded");
 
-    // Default membership is resolved from the store in memory. Rewriting a
-    // loaded views snapshot here would overwrite concurrent operator edits.
+    // Validate before creating the PID file or starting background workers.
+    // Package-only mounts have no legacy source for views.
+    let views_config = if mount_file
+        .as_ref()
+        .is_some_and(|file| file.sources.is_empty())
+    {
+        None
+    } else {
+        mount_file::load_views(runtime_roots.physical_source_root())?
+    };
 
     let shared_store: SharedSkillStore = Arc::new(parking_lot::RwLock::new(store));
 
@@ -2122,17 +2156,17 @@ async fn cmd_mount(
         eprintln!();
     }
 
+    // Resolve aliases before the FUSE overlay hides the original directory.
+    let mountpoint_for_signal = mountpoint.canonicalize()?;
+
     // Write PID file so the process can be managed without shell job control.
     // e.g. `kill -TERM $(cat /tmp/skillfs.pid)` to unmount cleanly.
     if let Some(ref pid_path) = pid_file {
         let pid = std::process::id();
-        std::fs::write(pid_path, format!("{}\n", pid))
+        skillfs_core::startup_io::write_pid(pid_path, pid)
             .map_err(|e| format!("failed to write pid file '{}': {}", pid_path.display(), e))?;
         info!(path = %pid_path.display(), pid, "wrote PID file");
     }
-
-    // Capture the mountpoint for signal-triggered cleanup.
-    let mountpoint_for_signal = mountpoint.clone();
 
     // Package W1 source drift observer wiring. Best-effort and visibility-only.
     //
@@ -2372,18 +2406,8 @@ async fn cmd_mount(
     let runtime_pruned_skill_count: u64;
     let runtime_token_saved_estimate: u64;
     {
-        // Load ViewsConfig once; derive all metrics from a single canonical set.
         let store_guard = shared_store.read();
         let total_skills = store_guard.len() as u64;
-        let views_config = if mount_file
-            .as_ref()
-            .is_some_and(|file| file.sources.is_empty())
-        {
-            None
-        } else {
-            ViewsConfig::load(runtime_roots.physical_source_root())
-        };
-
         // Build the canonical "real existing default-view skills" set.
         // Deduplicates and filters out stale/typo names not in the store.
         let default_served: std::collections::HashSet<String> = if let Some(ref cfg) = views_config
@@ -2593,26 +2617,16 @@ async fn cmd_mount(
         }
     }
 
-    /// Trigger a clean FUSE unmount by calling fusermount3 -u.
-    /// This causes fuser::mount2 event loop to exit, which unblocks the
-    /// spawn_blocking thread and allows the process to exit cleanly.
-    ///
-    /// The mountpoint is passed as the raw OS string, like every other
-    /// unmount call site in this change: a lossy UTF-8 view of an
-    /// invalid-byte mountpoint names a different (U+FFFD-mangled,
-    /// nonexistent) path, so fusermount3 would unmount nothing, the
-    /// mount would stay live, and the blocking FUSE task would keep the
-    /// process from exiting after the handler returns.
-    fn trigger_unmount(mountpoint: &std::path::Path) {
+    fn trigger_unmount(mountpoint: &Path, managed_worker: bool) {
         if !managed::worker_may_unmount(mountpoint) {
             return;
         }
-        let output = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg(mountpoint.as_os_str())
-            .output();
-        if !output.as_ref().is_ok_and(|output| output.status.success()) {
-            warn!(mountpoint = %mountpoint.display(), ?output, "signal-triggered FUSE unmount failed");
+        // Managed stop owns retries. A busy worker must keep serving
+        // its backing root and control socket until stop succeeds.
+        if let Err(error) =
+            skillfs_fuse::MountHandle::unmount_foreground(mountpoint, managed_worker)
+        {
+            warn!(mountpoint = %mountpoint.display(), %error, "signal-triggered FUSE unmount failed");
         }
     }
 
@@ -2626,15 +2640,29 @@ async fn cmd_mount(
                 _ = term.recv() => info!("received SIGTERM, unmounting"),
             }
         } => {
-            trigger_unmount(&mountpoint_for_signal);
-            // A busy mount still serves requests and needs its control plane.
-            mount_task.await
+            let shutdown = async {
+                tokio::task::spawn_blocking(move || trigger_unmount(&mountpoint_for_signal, managed_worker)).await?;
+                mount_task.await
+            };
+            if managed_worker {
+                shutdown.await
+            } else {
+                // Include helper execution and allow open handles to drain
+                // after lazy detach. A running spawn_blocking task cannot be
+                // aborted. Returning an error after cleanup makes main exit
+                // without waiting on it again during Tokio runtime drop.
+                tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+                    .await
+                    .unwrap_or_else(|_| Ok(Err(FuseErr::UnmountFailed(
+                        "FUSE session did not exit within 5 seconds of the signal".into(),
+                    ))))
+            }
         }
     };
     let result = joined.unwrap_or_else(|error| Err(FuseErr::MountFailed(error.to_string())));
 
-    // Mount exited on its own (FUSE event loop returned). Stop heartbeats.
     heartbeat_handle.abort();
+    let _ = heartbeat_handle.await;
 
     // Make sure the drift watcher does not outlive the mount it was paired
     // with: shut it down explicitly so the underlying notify watcher and the

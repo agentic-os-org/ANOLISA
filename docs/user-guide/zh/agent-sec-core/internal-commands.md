@@ -124,8 +124,8 @@ agent-sec-cli --trace-context '{"trace_id":"t-1","session_id":"s-1"}' \
 可观测元数据（`component.agent_name`）的形式传递，不存入事件本体，因此不要指望
 用它过滤事件。
 
-它必须出现在子命令之前——这是进程级选项，在命令之前解析，以保证子命令自身的 flag
-保持原有语义。JSON 格式错误会显式失败：CLI 向 stderr 打印
+请将 `--trace-context` 放在子命令和 `--` 之前。它可以放在 `--socket <path>`、
+`--timeout-ms <ms>` 或 `--otel-context <JSON>` 的前面或后面。JSON 格式错误时，CLI 向 stderr 打印
 `Error: invalid trace context JSON` 并以 `1` 退出，不执行子命令。空值等同于未提供。
 
 ## `skill-ledger rotate-keys`

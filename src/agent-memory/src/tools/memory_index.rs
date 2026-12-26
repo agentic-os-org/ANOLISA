@@ -19,10 +19,13 @@
 //! and truncated when limits are reached. Run `mem_index_refresh` after
 //! bulk writes to rebuild the index.
 
+use std::os::fd::AsFd;
+use std::path::Path;
+
 use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
-use crate::error::Result;
+use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
 
 const INDEX_FILE: &str = "MEMORY.md";
@@ -147,7 +150,7 @@ pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
             continue;
         }
         let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
-        if relative != std::path::Path::new(INDEX_FILE) {
+        if relative != Path::new(INDEX_FILE) {
             paths.push(relative.as_os_str().to_owned());
         }
     }
@@ -161,8 +164,9 @@ pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
     }
 
     let mut entries = Vec::with_capacity(paths.len().min(MAX_LINES));
+    let root_fd = svc.mount.root_fd.as_fd();
     for path in paths {
-        let content = match std::fs::read_to_string(svc.mount.root.join(&path)) {
+        let content = match crate::safe_fs::read_to_string(root_fd, Path::new(&path)) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -215,8 +219,11 @@ fn write_index_with_count(svc: &MemoryService, entries: &[IndexEntry]) -> Result
         content.replace_range(..header_len, &header(written));
     }
 
-    let index_path = svc.mount.root.join(INDEX_FILE);
-    std::fs::write(&index_path, &content)?;
+    crate::safe_fs::write(
+        svc.mount.root_fd.as_fd(),
+        Path::new(INDEX_FILE),
+        content.as_bytes(),
+    )?;
 
     svc.audit_log(
         AuditEntry::new("mem_index_refresh")
@@ -236,14 +243,12 @@ pub fn refresh_index(svc: &MemoryService) -> Result<usize> {
 /// Update a single entry in the index (upsert).
 /// Called after memory_observe or mem_write to keep the index current.
 pub fn update_index_entry(svc: &MemoryService, entry: &IndexEntry) -> Result<()> {
-    let index_path = svc.mount.root.join(INDEX_FILE);
-
-    let mut entries = if index_path.exists() {
-        let content = std::fs::read_to_string(&index_path)?;
-        parse_index(&content)
-    } else {
-        Vec::new()
-    };
+    let mut entries =
+        match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(INDEX_FILE)) {
+            Ok(content) => parse_index(&content),
+            Err(MemoryError::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
 
     // Upsert: replace if path matches, otherwise append
     if let Some(pos) = entries.iter().position(|e| e.path == entry.path) {
@@ -260,13 +265,12 @@ pub fn update_index_entry(svc: &MemoryService, entry: &IndexEntry) -> Result<()>
 
 /// Remove an entry from the index by path.
 pub fn remove_index_entry(svc: &MemoryService, path: &str) -> Result<()> {
-    let index_path = svc.mount.root.join(INDEX_FILE);
-
-    if !index_path.exists() {
-        return Ok(());
-    }
-
-    let content = std::fs::read_to_string(&index_path)?;
+    let content =
+        match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(INDEX_FILE)) {
+            Ok(content) => content,
+            Err(MemoryError::NotFound(_)) => return Ok(()),
+            Err(err) => return Err(err),
+        };
     let entries: Vec<IndexEntry> = parse_index(&content)
         .into_iter()
         .filter(|e| e.path != path)
@@ -592,5 +596,63 @@ mod tests {
         let (title, desc) = extract_title_and_description(content, "notes/observed/abc.md");
         assert_eq!(title, "notes/observed/abc.md");
         assert_eq!(desc, "Just plain markdown content here.");
+    }
+
+    #[test]
+    fn index_operations_reject_symlinked_index_file() {
+        use std::os::unix::fs::symlink;
+
+        let (_temporary, service) = setup_index_service();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.md");
+        std::fs::write(&target, "sentinel").unwrap();
+        symlink(&target, service.mount.root.join(INDEX_FILE)).unwrap();
+
+        let entry = IndexEntry {
+            title: "Note".into(),
+            path: "notes/a.md".into(),
+            description: "desc".into(),
+        };
+        assert!(matches!(
+            write_index(&service, std::slice::from_ref(&entry)),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
+        assert!(matches!(
+            update_index_entry(&service, &entry),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
+        assert!(matches!(
+            remove_index_entry(&service, "notes/a.md"),
+            Err(MemoryError::PathOutsideMount(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sentinel");
+    }
+
+    #[test]
+    fn build_index_skips_symlinks_and_reads_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let (_temporary, service) = setup_index_service();
+        let outside = tempfile::tempdir().unwrap();
+        let external = outside.path().join("external.md");
+        std::fs::write(&external, "---\ntitle: External\n---\noutside").unwrap();
+
+        let notes_dir = service.mount.root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        symlink(&external, notes_dir.join("linked.md")).unwrap();
+
+        let non_utf8_name = OsStr::from_bytes(b"note-\xff.md");
+        std::fs::write(
+            notes_dir.join(non_utf8_name),
+            "---\ntitle: NonUtf8\n---\nvalid body",
+        )
+        .unwrap();
+
+        let entries = build_index(&service).unwrap();
+        assert!(entries.iter().any(|e| e.title == "NonUtf8"));
+        assert!(!entries.iter().any(|e| e.title == "External"));
+        assert!(!entries.iter().any(|e| e.path.ends_with("linked.md")));
     }
 }

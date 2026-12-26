@@ -43,7 +43,7 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.y
 - **Tokenless PreTool 与 PostTool**：复制
   [SDK 生命周期示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)，
   替换路径并在 `sec-core` 映射 Toolkit 的准确工具名和参数指针。安全检查先于 Tokenless PreTool；
-  完成观察器和自定义 Hook 放在唯一最终 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
+  完成观察器和自定义 Hook 放在末尾的 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
   PreTool 拒绝原调用并返回完整重试参数，使新尝试重新经过原生权限与 `sec-core`；带 RTK 归属的重试不会重复压缩。
   无效替换指令报告故障并保留原结果。详见 [Tokenless 行为](../../../../user-guide/zh/aw/tokenless.md)。
 - **上下文压缩（`compact.before`）**：受管 `2.0.6` 工厂在 AgentScope 选出非空历史前缀、生成摘要前触发
@@ -98,6 +98,14 @@ subprocess.run(
     check=True, timeout=10,
 )
 ```
+
+如果所有适用事件均为可选，且所有步骤都使用 `best_effort`，已注册的 worker 在 Service 失联后可继续运行。
+工具登记或收尾失败时，原生结果仍可用。AW 跳过本轮回复的后续工具检查。
+同一 Service 恢复后，下一轮回复可重新使用 AW。私有执行仍需有效租约。
+
+如需添加强制检查，先释放可选实例，再准备新实例。直接热更新会返回 `native_fallback_policy_conflict`。
+如果 Service 无响应，原 worker 可以释放本地绑定文件。AW 会提示 Service 未确认清理。
+仍在运行的 Service 可在 worker 退出后回收注册。
 
 ## 在回复前检查用户输入
 

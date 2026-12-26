@@ -962,6 +962,42 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
 }
 
 #[test]
+fn before_model_preserves_descriptions_within_limits_with_tool_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let mut request = long_tool_request();
+    for (func_len, param_len) in [(160, 64), (256, 160)] {
+        request.tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": format!("lookup_{func_len}"),
+                "description": "A".repeat(func_len),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "B".repeat(param_len)}}
+                }
+            }
+        }));
+    }
+
+    let response = runtime
+        .before_model(&request, &ProtocolAttribution::new("runtime-test"))
+        .unwrap();
+    assert_eq!(response.tools[1..], request.tools[1..]);
+    let oversized = response.tools[0]["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(oversized.chars().count() <= 256);
+    assert!(oversized.contains("If needed, call tool tokenless_retrieve with hash_or_marker="));
+    assert_eq!(response.visible_markers.len(), 1);
+}
+
+#[test]
 fn before_model_without_a_stash_store_keeps_tools_and_records_nothing() {
     let directory = unopenable_stash_dir();
     let runtime = TokenlessRuntime::new(RuntimeConfig {
@@ -1141,17 +1177,27 @@ fn toon_declines_numbers_it_cannot_retain() {
     assert!(control.applied());
     assert!(control.after_tokens < control.before_tokens);
 
-    // `1e-400` underflows, `1.234567890123456789` rounds and
-    // `18446744073709551617` exceeds `u64`, so the literal scan rejects
-    // all three. `-0.0` and `1e3` survive the scan and are caught only by
-    // the decode round trip: TOON writes them as `0` and `1000`, losing
-    // the sign and the float type.
+    // `1e-400` underflows, `1.234567890123456789` rounds, and the remaining
+    // integer literals exceed `i64`/`u64`. In particular, `serde_json` writes
+    // some out-of-range powers of ten back with the same exact decimal value
+    // (`10^39` becomes `1e39`), so comparing only those values misses the
+    // integer-to-float coercion. `-0.0` and `1e3` survive the scan and are
+    // caught only by the decode round trip: TOON writes them as `0` and
+    // `1000`, losing the sign and the float type.
     for ratio in [
         "1e-400",
+        "-0",
         "-0.0",
         "1e3",
         "1.234567890123456789",
+        "18446744073709551616",
         "18446744073709551617",
+        "18446744073709552000",
+        "100000000000000000000",
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "-9223372036854775809",
+        "-9223372036854776000",
     ] {
         let input = keyed_records(ratio);
         let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
@@ -1189,6 +1235,25 @@ fn toon_declines_repeated_json_members_even_in_dry_run() {
         compress_toon(r#"{"code":1,"code":}"#, true, 0),
         Err(RuntimeError::InvalidJson(_))
     ));
+}
+
+#[test]
+fn toon_retains_in_range_integer_boundaries() {
+    for literal in [
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let input = keyed_records(literal);
+        let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
+        assert!(result.applied(), "integer {literal} should still encode");
+        let decoded: serde_json::Value =
+            toon_format::decode_default(&result.output).expect("valid TOON output");
+        assert_eq!(
+            decoded,
+            serde_json::from_str::<serde_json::Value>(&input).unwrap()
+        );
+    }
 }
 
 #[test]

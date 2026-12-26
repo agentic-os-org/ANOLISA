@@ -15,10 +15,8 @@ from unittest.mock import patch
 
 from aw_sdk.profile_source import ProfileSource
 from aw_sdk.sources import SourceDenied, SourceSession
-from test_profile_eval import document, field
-from test_profile_service import submit_target
-from test_profile_source import MODULE, load_module, tool_target
-from test_source_mutation import start_aw_service, stop_service
+from profile_fixture import MODULE, document, field, load_module, submit_target, tool_target
+from service_fixture import start_aw_service, stop_service
 
 MODES = ("direct", "wrapper", "profile")
 # One Scope records 256 observations. Each SDK path emits a before/after pair.
@@ -144,7 +142,7 @@ async def measure(root: Path, samples: int, warmup: int, observe_only: bool) -> 
     async def prompt(text: str, session_id: str, turn_id: str) -> str:
         return text
 
-    service, endpoint, log = start_aw_service(root, observe_only=observe_only)
+    service, endpoint, log = await start_aw_service(root, observe_only=observe_only)
     try:
         module = load_module()
         module.run, module.prompt = run, prompt

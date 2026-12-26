@@ -64,6 +64,30 @@ class ReportFailureTextTests(unittest.TestCase):
             cls.summarize = load_script("summarize_results")
             cls.analyze = load_script("analyze")
 
+    def test_conflicting_reports_do_not_choose_a_verdict_by_file_order(self) -> None:
+        good = failure_report()
+        contradicts = {"trace_file": TRACE, "status": "succ"}
+        other = {"trace_file": "other.jsonl", "status": "succ"}
+        for module in (self.summarize, self.analyze):
+            for first, second in ((good, contradicts), (contradicts, good)):
+                with (
+                    self.subTest(script=module.__name__, first=first["status"]),
+                    tempfile.TemporaryDirectory() as root,
+                ):
+                    for i, report in enumerate((first, second, first, other, other)):
+                        (Path(root) / f"{i}.json").write_text(
+                            json.dumps(report), encoding="utf-8"
+                        )
+                    with patch.object(
+                        sys, "stderr", new_callable=io.StringIO
+                    ) as errors:
+                        reports = module.load_reports(root)
+                    self.assertEqual(reports, {"other.jsonl": other})
+                    self.assertEqual(errors.getvalue().count(TRACE), 1)
+                    self.assertEqual(
+                        module.extract_failure_info(reports.get(TRACE)), "N/A"
+                    )
+
     def test_both_csv_reports_preserve_classified_reason(self) -> None:
         for module, builder in (
             (self.summarize, self.summarize.build_table),
@@ -90,6 +114,26 @@ class ReportFailureTextTests(unittest.TestCase):
         result = json.loads(json.dumps(result))
         self.assertEqual(result["tasks"][0]["trials"][0]["failure_reason"], REASON)
         self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+
+    def test_csv_and_json_ignore_a_report_for_another_task(self) -> None:
+        for task_id in ("T001", "T002"):
+            attached = task_id == DATA[0]["task_id"]
+            reports = {TRACE: {**failure_report(), "task_id": task_id}}
+            for builder in (self.summarize.build_table, self.analyze.build_summary_table):
+                with self.subTest(task_id=task_id, builder=builder.__name__):
+                    rows = builder(DATA, reports)
+                    expected = f"tool_error | {REASON}" if attached else "N/A"
+                    self.assertEqual(rows[1][rows[0].index("Failure Reason")], expected)
+
+            with self.subTest(task_id=task_id, builder="structured"):
+                result = self.analyze.build_structured_data(DATA, reports, "example")
+                trial = result["tasks"][0]["trials"][0]
+                if attached:
+                    self.assertEqual(trial["failure_reason"], REASON)
+                    self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+                else:
+                    self.assertNotIn("failure_reason", trial)
+                    self.assertEqual(result["failure_distribution"], {})
 
     def test_mixed_results_preserve_only_the_failed_trial_error(self) -> None:
         data = [
@@ -168,11 +212,16 @@ class ReportFailureTextTests(unittest.TestCase):
                 self.assertEqual(rows[1][-1], "worker timeout")
                 parsed = list(csv.reader(io.StringIO(self.summarize.render_csv(rows))))
                 self.assertEqual(parsed[1][-1], "worker timeout")
-                expected = self.analyze.build_structured_data(DATA, reports, "example")
+                # A stale judge report cannot explain a worker timeout.
+                # Compare against the same failed execution without a report.
+                expected = self.analyze.build_structured_data(data, {}, "example")
                 result = self.analyze.build_structured_data(data, reports, "example")
-                self.assertEqual(
-                    result["tasks"][0]["trials"][0].pop("error"), "worker timeout"
-                )
+                trial = result["tasks"][0]["trials"][0]
+                self.assertEqual(trial["error"], "worker timeout")
+                self.assertNotIn("failure_category", trial)
+                self.assertNotIn("failure_reason", trial)
+                self.assertNotIn("classification_error", trial)
+                self.assertEqual(result["failure_distribution"], {})
                 self.assertEqual(result, expected)
 
     def test_empty_and_missing_errors_do_not_add_diagnostics(self) -> None:
@@ -222,6 +271,33 @@ class ReportFailureTextTests(unittest.TestCase):
                 self.assertEqual(
                     module.extract_failure_info(report), first[:80] + "; second"
                 )
+
+    def test_invalid_fallback_reason_keeps_other_trials_in_the_summary(self) -> None:
+        neighbor_trace = "T002_other_trial-one.jsonl"
+        data = deepcopy(DATA)
+        data.append({
+            "task_id": "T002",
+            "trials": [{"trace": neighbor_trace, "passed": False}],
+        })
+        builders = (
+            ("summarize", self.summarize.build_table),
+            ("analyze", self.analyze.build_summary_table),
+        )
+        for name, builder in builders:
+            for invalid in (True, 17, 0.5, "legacy reason", {"message": "legacy reason"}):
+                with self.subTest(summary=name, failure_reason=invalid):
+                    rows = builder(data, {
+                        TRACE: {"status": "fail", "failure_reason": invalid},
+                        neighbor_trace: {
+                            "status": "fail",
+                            "failure_reason": [{"message": "keep this reason"}],
+                        },
+                    })
+                    column = rows[0].index("Failure Reason")
+                    self.assertEqual(
+                        [row[column] for row in rows[1:]],
+                        ["unknown", "keep this reason"],
+                    )
 
     def test_summary_cli_csv_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

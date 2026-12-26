@@ -27,13 +27,21 @@ pub enum PkgCommands {
         dry_run: bool,
     },
     /// Search for packages
+    ///
+    /// apt and dnf match the whole package name against the term or glob.
+    ///
+    /// Use a quoted glob such as 'bash*' for a prefix or '*bash*' for a
+    /// substring.
     Search {
-        /// Search query
+        /// Search term or glob pattern
         query: String,
     },
-    /// List packages
+    /// List installed packages
+    ///
+    /// Packages that are available in the repositories but not installed are
+    /// never listed; use `search` to find those.
     List {
-        /// Only show installed packages
+        /// Only show installed packages (already the default)
         #[arg(long)]
         installed: bool,
     },
@@ -68,7 +76,7 @@ pub fn run(action: PkgCommands, distro: &Distro, start: Instant) -> i32 {
                 Err(e) => print_failure(e, build_meta("pkg", distro, start, false)),
             }
         }
-        PkgCommands::List { installed } => match pkg::pkg_list(distro, installed) {
+        PkgCommands::List { .. } => match pkg::pkg_list(distro) {
             Ok(result) => print_success(result, build_meta("pkg", distro, start, false)),
             Err(e) => print_failure(e, build_meta("pkg", distro, start, false)),
         },

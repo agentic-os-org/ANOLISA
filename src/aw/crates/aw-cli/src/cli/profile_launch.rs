@@ -1,4 +1,4 @@
-//! Materialize trusted SDK bootstrap inputs and supervise the foreground owner.
+//! Prepare SDK profile startup for managed and application-owned processes.
 
 use super::{readiness, run, Exit, Result};
 use aw_adapter::Readiness;
@@ -8,14 +8,16 @@ use aw_contracts::{
 };
 use aw_core::admission::{AdmissionInput, PolicyCandidate};
 use aw_exec::{CommandSpec, PackageLeases};
+use aw_service::launch_service::{self, EnsuredService, ServicePaths};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     fs::OpenOptions,
-    io::Write,
-    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+    io::{Read, Write},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -47,11 +49,7 @@ pub(crate) fn compile_for_service(
     candidate: &PolicyCandidate,
     availability: Availability,
 ) -> Result<DeploymentDescriptor> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
-    let paths = aw_service::launch_service::resolve_candidate(
-        candidate,
-        runtime.as_deref().map(Path::new),
-    )?;
+    let paths = service_paths(candidate)?;
     Ok(aw_core::descriptor::from_candidate(
         candidate,
         availability,
@@ -60,11 +58,229 @@ pub(crate) fn compile_for_service(
     )?)
 }
 
+fn service_paths(candidate: &PolicyCandidate) -> Result<ServicePaths> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
+    Ok(launch_service::resolve_candidate(
+        candidate,
+        runtime.as_deref().map(Path::new),
+    )?)
+}
+
+fn start_or_reuse(configuration: &Path, bytes: &[u8]) -> Result<EnsuredService> {
+    super::connection::launch(
+        configuration,
+        bytes,
+        &std::env::current_exe()?,
+        false,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
+
+const SERVICE_READY: &str = "ready\n";
+
+pub(crate) fn ensure_service(config: &Path, snapshot: &Path, revision: &str) -> Result<Exit> {
+    let bytes = super::read_file(snapshot, aw_config::MAX_DOCUMENT_BYTES)?;
+    if launch_service::config_revision(&bytes) != revision {
+        return Err("profile configuration changed before service startup".into());
+    }
+    // Only the helper and its service need to wait for their own children.
+    // SAFETY: SIG_DFL is a valid disposition and installs no callback.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    start_or_reuse(config, &bytes)?;
+    std::io::stdout().write_all(SERVICE_READY.as_bytes())?;
+    Ok(Exit::Code(0))
+}
+
+fn start_service_helper(
+    executable: &Path,
+    config: &Path,
+    snapshot: &Path,
+    revision: &str,
+) -> Result<()> {
+    // Keep the caller's SIGCHLD disposition for its existing children. If the
+    // kernel auto-reaps the helper, only its explicit reply confirms startup.
+    let (reader, writer) = std::io::pipe()?;
+    let mut helper = Command::new(executable)
+        .args(["instance", "ensure-service"])
+        .arg(config)
+        .arg(snapshot)
+        .arg(revision)
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()?;
+    let reply = std::io::read_to_string(reader.take(64 * 1024));
+    let status = helper.wait();
+    let reply = reply?;
+    let failure = match status {
+        Ok(status) if !status.success() => status.to_string(),
+        Err(error) if error.raw_os_error() != Some(libc::ECHILD) => return Err(error.into()),
+        _ if reply == SERVICE_READY => return Ok(()),
+        _ => "did not confirm startup".into(),
+    };
+    Err(format!("service helper {failure}: {}", reply.trim()).into())
+}
+
+fn current_process_is_reaper() -> Result<bool> {
+    if std::process::id() == 1 {
+        return Ok(true);
+    }
+    let mut subreaper: libc::c_int = 0;
+    // SAFETY: the kernel writes one integer to this live local variable.
+    if unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper, 0, 0, 0) } == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(subreaper != 0)
+}
+
+struct ProcessStat {
+    parent: u32,
+    start: u64,
+}
+
+fn process_stat(pid: u32) -> Result<Option<ProcessStat>> {
+    let bytes = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // The command name can contain spaces, parentheses and non-UTF-8 bytes.
+    let stat = String::from_utf8_lossy(&bytes);
+    let mut fields = stat
+        .rsplit_once(')')
+        .ok_or("invalid process stat for AW service ancestry")?
+        .1
+        .split_ascii_whitespace();
+    // After comm, ppid and starttime are at indices 1 and 19.
+    let parent = fields.nth(1).ok_or("missing parent PID")?.parse()?;
+    let start = fields
+        .nth(17)
+        .ok_or("missing process start time")?
+        .parse()?;
+    Ok(Some(ProcessStat { parent, start }))
+}
+
+fn check_service_ancestry(pid: u32) -> Result<()> {
+    const OWNED: &str = "the application cannot own the AW service process";
+    let current = std::process::id();
+    let proc_pid = std::fs::read_link("/proc/self").map_err(|error| {
+        format!("cannot verify AW service process ancestry: /proc/self: {error}")
+    })?;
+    if proc_pid != Path::new(&current.to_string()) {
+        return Err("cannot verify AW service process ancestry: \
+            /proc does not match the current PID namespace"
+            .into());
+    }
+    if current == 1 || pid == current {
+        return Err(OWNED.into());
+    }
+    let service = || -> Result<ProcessStat> {
+        process_stat(pid)?
+            .ok_or_else(|| "AW service process is not in the current PID namespace".into())
+    };
+    let mut child = service()?;
+    let start = child.start;
+    // An intermediate parent can exit while we walk. Retry from the same
+    // service if a parent disappears or its PID now identifies a newer task.
+    for _ in 0..8 {
+        let mut ancestors = HashSet::new();
+        while child.parent != 0 {
+            if child.parent == current {
+                return Err(OWNED.into());
+            }
+            if ancestors.len() == 256 || !ancestors.insert(child.parent) {
+                return Err(
+                    "cannot verify AW service process ancestry: invalid parent chain".into(),
+                );
+            }
+            let Some(parent) = process_stat(child.parent)? else {
+                break;
+            };
+            if parent.start > child.start {
+                break;
+            }
+            child = parent;
+        }
+        let latest = service()?;
+        if latest.start != start {
+            return Err("AW service process changed during ancestry check".into());
+        }
+        if latest.parent == current {
+            return Err(OWNED.into());
+        }
+        if child.parent == 0 && (latest.parent == 0 || ancestors.contains(&latest.parent)) {
+            return Ok(());
+        }
+        child = latest;
+    }
+    Err("cannot verify AW service process ancestry: parent chain changed".into())
+}
+
+pub(super) enum Startup<'a> {
+    Cooperative,
+    Direct,
+    Managed(&'a Readiness),
+}
+
 impl Deployment {
+    fn service(&self, configuration: &Path, bytes: &[u8]) -> Result<EnsuredService> {
+        let service = start_or_reuse(configuration, bytes)?;
+        if service.paths.semantic_socket() != Path::new(self.descriptor.endpoint()) {
+            return Err("selected service differs from the profile endpoint".into());
+        }
+        Ok(service)
+    }
+
+    pub(super) fn direct_service(
+        &self,
+        executable: &Path,
+        config: &Path,
+        bytes: &[u8],
+        snapshot: &Path,
+    ) -> Result<()> {
+        let paths = service_paths(&self.candidate)?;
+        if paths.semantic_socket() != Path::new(self.descriptor.endpoint()) {
+            return Err("selected service differs from the profile endpoint".into());
+        }
+        let probe = || -> Result<u32> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let _record = super::connection::lock_recorded(config, &paths, deadline)?;
+            let (_, pid) = launch_service::probe_service(&paths, deadline)?;
+            Ok(pid)
+        };
+        // A helper's orphan would return to us if we were the nearest reaper.
+        let pid = if current_process_is_reaper()? {
+            probe().map_err(|error| -> Box<dyn std::error::Error> {
+                if paths.on_demand() {
+                    format!(
+                        "on-demand AW service requires an ancestor reaper; \
+                         start aw service serve separately or run under an init process ({error})"
+                    )
+                    .into()
+                } else {
+                    error
+                }
+            })?
+        } else if let Some(pid) = super::connection::reuse_service(
+            config,
+            bytes,
+            &paths,
+            Instant::now() + Duration::from_secs(30),
+        )? {
+            pid
+        } else {
+            start_service_helper(executable, config, snapshot, &paths.config_revision)?;
+            probe()?
+        };
+        check_service_ancestry(pid)
+    }
+
     pub(super) fn files(
         &self,
         config: &[u8],
-        ready: Option<&Readiness>,
+        startup: Startup<'_>,
         mut write: impl FnMut(&'static str, &[u8]) -> Result<PathBuf>,
     ) -> Result<(Runtime, Vec<PathBuf>)> {
         let descriptor = &self.descriptor;
@@ -81,9 +297,13 @@ impl Deployment {
             "configFile": files[0],
             "descriptorFile": files[1],
             "profiles": self.candidate.profiles().documents(),
-            "cooperative": ready.is_none(),
+            "cooperative": matches!(startup, Startup::Cooperative),
         });
-        if let Some(ready) = ready {
+        if matches!(startup, Startup::Direct) {
+            // Both preloads check the service requirement before loading the descriptor.
+            bootstrap["availability"] = json!(descriptor.availability());
+        }
+        if let Startup::Managed(ready) = startup {
             bootstrap["ready"] =
                 json!({"path": ready.path, "token": ready.token, "hooks": ready.hooks});
         }
@@ -100,6 +320,75 @@ impl Deployment {
         files.push(write("profile-bootstrap.json", &encoded)?);
         Ok((binding.runtime, files))
     }
+}
+
+// Direct exec has no launcher left to check readiness. Accept a plain env
+// prefix, but do not guess how a wrapper rewrites argv or the preload environment.
+fn direct_python_args(command: &CommandSpec) -> Result<&[OsString]> {
+    let unsupported = "Python profile startup requires python, python3, or python3.X \
+                       directly or immediately after env";
+    let (program, args) = if command.program.ends_with("env") {
+        let (python, args) = command.args.split_first().ok_or(unsupported)?;
+        if python.as_bytes().starts_with(b"-") || python.as_bytes().contains(&b'=') {
+            return Err(unsupported.into());
+        }
+        (Path::new(python), args)
+    } else {
+        (command.program.as_path(), command.args.as_slice())
+    };
+    let name = program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(unsupported)?;
+    let versioned = name
+        .strip_prefix("python3.")
+        .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()));
+    if matches!(name, "python" | "python3") || versioned {
+        Ok(args)
+    } else {
+        Err(unsupported.into())
+    }
+}
+
+// Reject modes that bypass sitecustomize, but leave application arguments untouched.
+pub(super) fn check_direct_preload(runtime: Runtime, command: &CommandSpec) -> Result<()> {
+    if runtime != Runtime::Python {
+        return Ok(());
+    }
+    let mut args = direct_python_args(command)?.iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
+        if matches!(bytes, b"-" | b"--") || !bytes.starts_with(b"-") {
+            break;
+        }
+        if bytes.starts_with(b"--") {
+            if bytes == b"--check-hash-based-pycs" {
+                args.next();
+            } else if matches!(bytes, b"--help" | b"--version") || bytes.starts_with(b"--help-") {
+                break;
+            }
+            continue;
+        }
+        for (index, flag) in bytes.iter().enumerate().skip(1) {
+            match flag {
+                b'I' | b'E' | b'S' => {
+                    return Err(
+                        "Python interpreter flags -I, -E, and -S disable AW profile preload".into(),
+                    );
+                }
+                b'c' | b'm' => return Ok(()),
+                b'W' | b'X' => {
+                    // The value consumes the rest of this cluster or the next argument.
+                    if index + 1 == bytes.len() {
+                        args.next();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn environment(
@@ -148,21 +437,11 @@ pub(super) fn launch(
     let deployment = compile(input, Availability::Required)?;
     let descriptor = &deployment.descriptor;
     let configuration = Path::new(args.required("--config")?);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let service = super::connection::launch(
-        configuration,
-        bytes,
-        &std::env::current_exe()?,
-        false,
-        deadline,
-    );
+    let service = deployment.service(configuration, bytes);
     if let Some(exit) = run::interrupted() {
         return Ok(exit);
     }
     let service = service?;
-    if service.paths.semantic_socket() != Path::new(descriptor.endpoint()) {
-        return Err("selected service differs from the profile endpoint".into());
-    }
     let artifacts = run::Artifacts::create(&service.paths.state_dir)?;
     let dir = artifacts.0.canonicalize()?;
     let ready = Readiness {
@@ -176,7 +455,7 @@ pub(super) fn launch(
             .map_or(0, |binding| binding.events.len()),
         timeout: STARTUP_TIMEOUT,
     };
-    let (runtime, files) = deployment.files(bytes, Some(&ready), |name, bytes| {
+    let (runtime, files) = deployment.files(bytes, Startup::Managed(&ready), |name, bytes| {
         let path = dir.join(name);
         let mut file = OpenOptions::new()
             .write(true)

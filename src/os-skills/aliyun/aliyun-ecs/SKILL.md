@@ -12,13 +12,38 @@ lifecycle: operations
 
 ### 1. 安装阿里云CLI
 
-```bash
-# 检查是否已安装
-aliyun --version
+先运行 `command -v aliyun`。如果已安装，直接检查版本。未安装时，查看 `/etc/os-release`，按系统选择一种安装方式。
 
-# 未安装时执行
-yum install aliyun-cli -y
+**RPM 版**：运行 `command -v dnf || command -v yum` 查找包管理器。若软件源提供 `aliyun-cli`，以 root 身份选择一条安装命令。
+
+- 有 `dnf` 时，用 `dnf info aliyun-cli` 查询，用 `dnf install aliyun-cli -y` 安装。
+- 只有 `yum` 时，用 `yum info aliyun-cli` 查询，用 `yum install aliyun-cli -y` 安装。
+
+**官方安装包**：Debian 和 Ubuntu 使用[阿里云 CLI v3.7.1](https://github.com/aliyun/aliyun-cli/releases/tag/v3.7.1)。RPM 系统缺少包管理器或软件源未提供该包时，也可使用此方法。
+在空目录中以普通用户身份执行以下命令。先按架构核对发布页提供的 SHA-256，校验通过后再解压并用 `sudo` 安装。
+
+```bash
+(
+  case "$(uname -m)" in
+    x86_64)
+      arch=amd64
+      sha256=4bd76de4479db07d50c7811b9c20b1b4f4057673e9a7b9f409fe7d51c20562ac
+      ;;
+    aarch64|arm64)
+      arch=arm64
+      sha256=4d530a2e6a8f55ecdde5734569f6225b7878ab727bfbfda34bb9d66a2f4d3e8e
+      ;;
+    *) echo "不支持此架构" >&2; exit 1 ;;
+  esac
+  url="https://github.com/aliyun/aliyun-cli/releases/download/v3.7.1"
+  curl -fsSL "$url/aliyun-cli-linux-3.7.1-$arch.tgz" -o aliyun-cli.tgz &&
+  printf '%s  aliyun-cli.tgz\n' "$sha256" | sha256sum -c - &&
+  tar -xzf aliyun-cli.tgz aliyun &&
+  sudo install -m 0755 aliyun /usr/local/bin/aliyun
+)
 ```
+
+任一步骤失败时，停止安装并报告错误。安装成功后运行 `aliyun version`。确认版本号符合预期后，再配置认证。
 
 ### 2. 配置认证
 

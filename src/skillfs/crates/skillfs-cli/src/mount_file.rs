@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use skillfs_core::{
     ParseConfig,
-    plugin::{PackageStore, load_package},
+    plugin::{DiagnosticSeverity, PackageStore, load_package},
     store::SkillStore,
+    views::ViewsConfig,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -84,7 +85,7 @@ impl Observer for IgnoreObservations {}
 
 /// Recognize mount keys while preserving legacy security configuration files.
 pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
-    let text = std::fs::read_to_string(path)
+    let text = skillfs_core::startup_io::read_config(path)
         .map_err(|e| format!("cannot read config '{}': {e}", path.display()))?;
     let value: toml::Value =
         toml::from_str(&text).map_err(|e| format!("invalid config '{}': {e}", path.display()))?;
@@ -103,6 +104,31 @@ pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
         return Err("canonical_root is reserved for managed workers".into());
     }
     Ok(Some(file))
+}
+
+/// Only an absent views file permits implicit default membership.
+pub(super) fn load_views(source: &Path) -> Result<Option<ViewsConfig>> {
+    let path = source.join("skillfs-views.toml");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A vanished source is not evidence that its views are absent.
+            std::fs::read_dir(source).map_err(|error| {
+                format!("cannot inspect views in '{}': {error}", source.display())
+            })?;
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect views '{}': {error}", path.display()).into());
+        }
+    }
+    // Do not follow `exists()`: it would classify dangling symlinks and some
+    // permission failures as absence. Once observed, read failures stay errors.
+    let text = skillfs_core::startup_io::read_config(&path)
+        .map_err(|error| format!("cannot read views '{}': {error}", path.display()))?;
+    let views = toml::from_str(&text)
+        .map_err(|error| format!("invalid views '{}': {error}", path.display()))?;
+    Ok(Some(views))
 }
 
 /// Reject flags whose single-root semantics have not been adapted.
@@ -217,7 +243,8 @@ pub(super) fn load_packages(
                 config.root,
                 validation
                     .diagnostics
-                    .first()
+                    .iter()
+                    .find(|d| d.severity == DiagnosticSeverity::RejectPlugin)
                     .map_or("invalid manifest", |d| d.message)
             )
         })?;

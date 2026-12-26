@@ -2,6 +2,12 @@ name: CI / sec-core tests
 
 on:
   workflow_call:
+    inputs:
+      run_cgroup_probe:
+        description: Run the real Kubernetes cgroup probe build and load checks
+        required: false
+        type: boolean
+        default: false
     secrets:
       CI_SCCACHE_REDIS_WRITER_PASSWORD:
         required: false
@@ -14,6 +20,102 @@ env:
   RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
 
 jobs:
+  test-agent-sec-cgroup-probe:
+    name: Test SecCore Kubernetes cgroup probe
+    if: inputs.run_cgroup_probe
+    runs-on: anolisa-k8s-general-ci-x64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /src/agentsight/src/bpf/vmlinux_x86.h
+            /LICENSE
+          sparse-checkout-cone-mode: false
+
+      - name: Install probe build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm gcc pkg-config libbpf-dev libelf-dev
+
+      - name: Compile and inspect the real probe artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/sec-core-cgroup-probe"
+          headers="$GITHUB_WORKSPACE/src/agentsight/src/bpf"
+          make -C src/agent-sec-core stage-kubernetes-cgroup-probe \
+            BUILD_DIR="$build_dir" TARGET_ARCH=x86_64 BPF_HEADERS="$headers"
+          helper="$build_dir/v2/cgroup-probe/rootfs/usr/libexec/agent-sec/kubernetes-memory-cgroup"
+          object="$helper.bpf.o"
+          test -x "$helper"
+          test -s "$object"
+          llvm-readelf -h "$object" | grep -q 'ELF Header'
+
+  test-agent-sec-cgroup-probe-load:
+    name: Load SecCore Kubernetes cgroup probe (Linux 5.10)
+    if: inputs.run_cgroup_probe
+    needs: test-agent-sec-cgroup-probe
+    runs-on: anolisa-agentsight-kernel510-x64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /src/agentsight/src/bpf/vmlinux_x86.h
+            /LICENSE
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the isolated kernel runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_kernel=$(uname -r)
+          case "$actual_kernel" in
+            5.10.*) ;;
+            *)
+              echo "Expected a Linux 5.10 runner, got $actual_kernel" >&2
+              exit 1
+              ;;
+          esac
+          sudo -n true
+          sudo test -r /sys/kernel/btf/vmlinux
+          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+          echo "Kernel: $actual_kernel"
+
+      - name: Install probe build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-15 llvm-15 gcc pkg-config libbpf-dev libelf-dev
+          echo "/usr/lib/llvm-15/bin" >> "$GITHUB_PATH"
+
+      - name: Compile, load and release the probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/sec-core-cgroup-probe"
+          headers="$GITHUB_WORKSPACE/src/agentsight/src/bpf"
+          make -C src/agent-sec-core stage-kubernetes-cgroup-probe \
+            BUILD_DIR="$build_dir" TARGET_ARCH=x86_64 BPF_HEADERS="$headers" \
+            CLANG=clang-15
+          helper="$build_dir/v2/cgroup-probe/rootfs/usr/libexec/agent-sec/kubernetes-memory-cgroup"
+          object="$helper.bpf.o"
+          install_dir=/usr/libexec/agent-sec
+          cleanup() {
+            sudo rm -f "$install_dir/kubernetes-memory-cgroup" \
+              "$install_dir/kubernetes-memory-cgroup.bpf.o"
+          }
+          trap cleanup EXIT
+          sudo install -Dm755 "$helper" "$install_dir/kubernetes-memory-cgroup"
+          sudo install -Dm644 "$object" "$install_dir/kubernetes-memory-cgroup.bpf.o"
+
+          pod_uid=00000000-0000-0000-0000-000000000000
+          observer=$(printf '%064d' 0)
+          printf '' | sudo -n timeout --signal=TERM 30s \
+            "$install_dir/kubernetes-memory-cgroup" "$pod_uid" "$observer"
+
   test-agent-sec-core:
     name: Test sec-core components
     runs-on: anolisa-k8s-general-ci-x64
@@ -26,7 +128,13 @@ jobs:
           # Keep full history for the merge-base diff-cover compares against,
           # but skip historical blobs this job never reads.
           fetch-depth: 0
-          filter: blob:none
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /.github/actions/setup-sccache/
+            /scripts/
+            /distribution/anolisa/Cargo.toml
+            /LICENSE
+          sparse-checkout-cone-mode: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -222,6 +330,12 @@ jobs:
     environment: *cache_environment
     steps:
       - uses: actions/checkout@v4
+        with: &checkout
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /.github/actions/setup-sccache/
+            /LICENSE
+          sparse-checkout-cone-mode: false
       - uses: dtolnay/rust-toolchain@1.93.0
         with:
           components: llvm-tools-preview, rustfmt, clippy
@@ -237,7 +351,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          key: sec-core-v2
+          # Set repository variable SEC_CORE_V2_CACHE_TRIAL=true for the isolated dependencies-only trial.
+          cache-targets: ${{ vars.SEC_CORE_V2_CACHE_TRIAL == 'true' && 'false' || 'true' }}
+          key: ${{ vars.SEC_CORE_V2_CACHE_TRIAL == 'true' && 'sec-core-v2-deps-trial' || 'sec-core-v2' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: src/agent-sec-core/v2
       - name: Install build dependencies
@@ -283,6 +399,7 @@ jobs:
     environment: *cache_environment
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
       - uses: dtolnay/rust-toolchain@1.93.0
         with:
           components: rustfmt, clippy
@@ -324,7 +441,10 @@ jobs:
         with:
           # diff-cover needs the merge-base, so keep full history but not blobs.
           fetch-depth: 0
-          filter: blob:none
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /LICENSE
+          sparse-checkout-cone-mode: false
       - uses: astral-sh/setup-uv@v8.0.0
         with:
           enable-cache: false
@@ -500,6 +620,14 @@ jobs:
       RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agent-sec-core/
+            /src/cosh-ng/
+            /.github/actions/prebuilt-rust-common/
+            /LICENSE
+            /.gitignore
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22.23.2'
@@ -550,8 +678,16 @@ jobs:
           fi
           cargo llvm-cov clean --workspace
           RUSTFLAGS="-C target-feature=+crt-static" cargo llvm-cov --locked --no-fail-fast --no-report --target x86_64-unknown-linux-gnu -- --skip bwrap_seccomp
-          sudo --preserve-env=ASC_LANDLOCK_INTEGRATION env ASC_SANDBOX_INTEGRATION=1 LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/root-%p-%m.profraw" "$(find target/llvm-cov-target/x86_64-unknown-linux-gnu/debug/deps -maxdepth 1 -type f -executable -name 'all-*' | head -1)" suite::strict_runtime:: --nocapture
-          sudo chown "$(id -u):$(id -g)" target/llvm-cov-target/*.profraw
+          # After noexec staging, namespace root cannot override the runner's
+          # directory permissions. Collect its profiles separately until merge.
+          root_profiles=$(sudo mktemp -d)
+          trap 'sudo rm -rf -- "$root_profiles"' EXIT
+          sudo --preserve-env=ASC_LANDLOCK_INTEGRATION env ASC_SANDBOX_INTEGRATION=1 \
+            LLVM_PROFILE_FILE="$root_profiles/root-%p-%m.profraw" \
+            "$(find target/llvm-cov-target/x86_64-unknown-linux-gnu/debug/deps -maxdepth 1 -type f -executable -name 'all-*' | head -1)" \
+            suite::strict_runtime:: --nocapture
+          sudo chown -R "$(id -u):$(id -g)" "$root_profiles"
+          mv "$root_profiles"/*.profraw target/llvm-cov-target/
           cargo llvm-cov report --target x86_64-unknown-linux-gnu --cobertura --output-path ../rust-sandbox-coverage.xml
       - name: Build and verify the static sandbox helper
         if: ${{ !cancelled() }}

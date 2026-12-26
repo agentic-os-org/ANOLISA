@@ -6,7 +6,7 @@ use anyhow::Context;
 use chrono::Utc;
 use dashmap::DashMap;
 use tokio::sync::{Mutex, Notify, OnceCell, RwLock, Semaphore};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use ws_ckpt_common::backend::BackendType;
 use ws_ckpt_common::backend::StorageBackend;
@@ -15,8 +15,8 @@ use ws_ckpt_common::persist::{
 };
 use ws_ckpt_common::{
     load_workspace_policy, load_workspace_policy_with_failsafe, DaemonConfig, ErrorCode,
-    LoadPolicyOutcome, Response, SnapshotIndex, WorkspaceInfo, WorkspacePolicy, INDEXES_DIR,
-    INDEX_FILE,
+    LoadPolicyOutcome, Response, SnapshotIndex, WorkspaceInfo, WorkspacePolicy, WsCkptError,
+    INDEXES_DIR, INDEX_FILE,
 };
 
 use crate::fs_watcher::WorkspaceWatcher;
@@ -24,6 +24,7 @@ use crate::index_store;
 use crate::snapshot_mgr::ListKey;
 
 const HEALTH_ADVISORY_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const UNREGISTERED_INDEX_SUFFIX: &str = ".unregistered";
 
 /// Keep advisory samples available when periodic health diagnostics are disabled.
 pub(crate) fn effective_health_advisory_interval_secs(interval: u64) -> u64 {
@@ -50,6 +51,130 @@ pub enum Quiescence {
     /// The watch is known stale and re-arming failed; quiescence cannot
     /// be established.
     MonitoringUnavailable,
+}
+
+/// Validate a persisted registration anchor without following parent symlinks.
+///
+/// Separate from [`normalize_registration_path`] (which resolves caller aliases
+/// on live lookup/init): a parent directory replaced by a symlink while the
+/// daemon was down must never be canonicalized into a new target before
+/// `save_manifest` or automatic symlink recovery runs.
+pub(crate) fn validate_persisted_registration_path(path: &Path) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        anyhow::bail!("persisted workspace registration path {path:?} must be absolute");
+    }
+    let mut normal_count = 0usize;
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => clean.push(comp.as_os_str()),
+            Component::Normal(seg) => {
+                normal_count += 1;
+                clean.push(seg);
+            }
+            _ => anyhow::bail!(
+                "persisted workspace registration path {path:?} contains non-canonical component"
+            ),
+        }
+    }
+    if normal_count == 0 {
+        anyhow::bail!(
+            "workspace registration anchor {path:?} must be a user path outside backend storage"
+        );
+    }
+    Ok(clean)
+}
+
+fn anchor_parent_is_nofollow_dir(path: &Path) -> bool {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_some_and(|p| crate::backends::fd_fs::open_nofollow_dir(p).is_ok())
+}
+
+fn is_verified_canonical_anchor(path: &Path) -> bool {
+    validate_persisted_registration_path(path).is_ok() && anchor_parent_is_nofollow_dir(path)
+}
+
+fn lexically_collapse_abs_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Resolve a legacy persisted path whose parent chain contains `..` without
+/// traversing any symlink component, reusing `fd_fs::open_nofollow_dir` and
+/// `fd_fs::dir_identity_from_fd` to verify every parent step and `..` hop.
+fn resolve_unredirected_legacy_anchor(raw_path: &Path) -> anyhow::Result<PathBuf> {
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+    use std::path::Component;
+
+    if raw_path.as_os_str().is_empty() || !raw_path.is_absolute() {
+        anyhow::bail!("persisted workspace registration path {raw_path:?} must be absolute");
+    }
+    let mut comps: Vec<Component<'_>> = raw_path.components().collect();
+    let Some(Component::Normal(leaf_name)) = comps.pop() else {
+        anyhow::bail!(
+            "persisted workspace registration path {raw_path:?} must end in a normal component"
+        );
+    };
+
+    let root_fd = crate::backends::fd_fs::open_nofollow_dir(Path::new("/"))?;
+    let root_id = crate::backends::fd_fs::dir_identity_from_fd(root_fd.as_fd())?;
+    let mut cur = PathBuf::from("/");
+    let mut stack: Vec<(crate::backends::fd_fs::DirIdentity, OwnedFd)> = Vec::new();
+    for comp in comps {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(_) => {
+                anyhow::bail!("unsupported prefix in persisted path {raw_path:?}");
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let fd = crate::backends::fd_fs::open_nofollow_dir(&cur)?;
+                let id = crate::backends::fd_fs::dir_identity_from_fd(fd.as_fd())?;
+                stack.push((id, fd));
+            }
+            Component::ParentDir => {
+                let cur_fd = stack
+                    .last()
+                    .map(|(_, fd)| fd.as_raw_fd())
+                    .unwrap_or(root_fd.as_raw_fd());
+                let up_st =
+                    nix::sys::stat::fstatat(Some(cur_fd), "..", nix::fcntl::AtFlags::empty())
+                        .with_context(|| format!("fstatat '..' in {raw_path:?}"))?;
+                let _ = cur.pop();
+                stack.pop();
+                let exp = stack.last().map(|(id, _)| id).unwrap_or(&root_id);
+                if (up_st.st_dev, up_st.st_ino) != (exp.dev, exp.ino) {
+                    anyhow::bail!(
+                        "parent traversal '..' in {raw_path:?} crossed a directory identity boundary"
+                    );
+                }
+            }
+        }
+    }
+
+    cur.push(leaf_name);
+    let clean = validate_persisted_registration_path(&cur)?;
+    if !anchor_parent_is_nofollow_dir(&clean) {
+        anyhow::bail!("resolved parent of {clean:?} is not a real non-symlink directory");
+    }
+    Ok(clean)
 }
 
 /// Resolve parent aliases without following the final workspace symlink.
@@ -158,9 +283,16 @@ pub struct DaemonState {
     /// that recover may unregister). Held across `await`.
     wsid_locks: DashMap<String, Arc<Mutex<()>>>,
     /// Serializes init and recovery before a workspace ID can be resolved.
-    pub(crate) init_lock: Mutex<()>,
+    pub(crate) init_lock: Arc<Mutex<()>>,
+    /// Bound in-flight forks to one preparing and one finishing publication.
+    pub(crate) fork_slots: Semaphore,
+    /// Prevent writes to reserved members until a failed operation resumes.
+    pub(crate) reserved_members: DashMap<String, PathBuf>,
     /// Serializes manifest snapshots and writes across different workspaces.
     manifest_save_lock: Mutex<()>,
+    pub(crate) pending_writes: crate::pending_writes::WriteDrain,
+    #[cfg(test)]
+    pub(crate) policy_commit_ready: Notify,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,6 +323,9 @@ pub struct WorkspaceState {
     /// hence `tokio::sync::Mutex`. The ws write lock itself is taken only to
     /// commit the in-memory result, never across the disk op.
     pub policy_io_mu: Arc<Mutex<()>>,
+    /// Set when a cleanup changed the in-memory index but saving `index.json`
+    /// failed, so the next cleanup retry flushes it even with no new removals.
+    pub cleanup_index_pending_persist: bool,
 }
 
 impl WorkspaceState {
@@ -289,8 +424,13 @@ impl DaemonState {
             state_dir,
             selection_method,
             wsid_locks: DashMap::new(),
-            init_lock: Mutex::new(()),
+            init_lock: Arc::new(Mutex::new(())),
+            fork_slots: Semaphore::new(2),
+            reserved_members: DashMap::new(),
             manifest_save_lock: Mutex::new(()),
+            pending_writes: crate::pending_writes::WriteDrain::new(),
+            #[cfg(test)]
+            policy_commit_ready: Notify::new(),
         }
     }
 
@@ -414,8 +554,13 @@ impl DaemonState {
     ) -> Option<(String, tokio::sync::OwnedMutexGuard<()>)> {
         let ws_id = workspace.read().await.ws_id.clone();
         let guard = self.lock_wsid(&ws_id).await;
-        self.workspace_arc_is_current(&ws_id, workspace)
+        (self.workspace_arc_is_current(&ws_id, workspace) && !self.mutation_reserved(&ws_id))
             .then_some((ws_id, guard))
+    }
+
+    /// Check under the ID lock so a confirmed removal cannot race a new write.
+    pub(crate) fn mutation_reserved(&self, ws_id: &str) -> bool {
+        self.reserved_members.contains_key(ws_id)
     }
 
     /// get the index storage directory for a workspace
@@ -458,31 +603,55 @@ impl DaemonState {
         let mut workspaces_without_watcher: Vec<String> = Vec::new();
         for entry in &state_file.workspaces {
             let ws_id = &entry.ws_id;
-            let workspace_path = normalize_registration_path(&entry.workspace_path).with_context(|| {
-                format!(
-                    "restore workspace {ws_id:?} at {:?}: restore its parent directory before restarting",
-                    entry.workspace_path
-                )
-            })?;
             let index_dir = state.index_dir(ws_id);
             let index_path = index_dir.join(INDEX_FILE);
 
             let recovered = Self::restore_interrupted_unregister(&index_dir).await?;
-            let index = if let Some((index, _)) = &recovered {
-                index.clone()
+            let loaded_index = if let Some((index, _)) = &recovered {
+                Some(index.clone())
             } else {
                 match tokio::fs::read_to_string(&index_path).await {
-                    Ok(content) => serde_json::from_str::<SnapshotIndex>(&content)
-                        .with_context(|| format!("parse snapshot index {index_path:?}"))?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        SnapshotIndex::new(workspace_path.clone())
-                    }
+                    Ok(content) => Some(
+                        serde_json::from_str::<SnapshotIndex>(&content)
+                            .with_context(|| format!("parse snapshot index {index_path:?}"))?,
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => {
                         return Err(e)
                             .with_context(|| format!("read snapshot index {index_path:?}"))
                     }
                 }
             };
+
+            let existing_index_anchor = loaded_index
+                .as_ref()
+                .map(|idx| idx.workspace_path.as_path());
+            let workspace_path = state
+                .resolve_persisted_registration_path(
+                    ws_id,
+                    &entry.workspace_path,
+                    existing_index_anchor,
+                )
+                .with_context(|| {
+                    format!(
+                        "restore workspace {ws_id:?} at {:?}: invalid persisted anchor",
+                        entry.workspace_path
+                    )
+                })?;
+
+            let mut index =
+                loaded_index.unwrap_or_else(|| SnapshotIndex::new(workspace_path.clone()));
+            if workspace_path != entry.workspace_path
+                && is_verified_canonical_anchor(&workspace_path)
+                && index.workspace_path != workspace_path
+            {
+                index.workspace_path = workspace_path.clone();
+                if tokio::fs::try_exists(&index_path).await.unwrap_or(false) {
+                    let _ = index_store::save(&index_dir, &index).await;
+                }
+            }
+            backfill_and_persist_legacy_owner_uid(&index_dir, &workspace_path, ws_id, &mut index)
+                .await;
 
             info!(
                 "Restoring workspace from persisted state: {} -> {:?}",
@@ -496,7 +665,7 @@ impl DaemonState {
                 None => load_workspace_policy_with_failsafe(&index_dir, ws_id, "rebuild"),
             };
             state
-                .register_workspace_with_policy(
+                .register_persisted_workspace_with_policy(
                     ws_id.clone(),
                     workspace_path.clone(),
                     index,
@@ -504,19 +673,11 @@ impl DaemonState {
                     failsafe,
                 )
                 .with_context(|| format!("restore workspace registration {ws_id:?}"))?;
-            // Start file watcher
+            // Start file watcher only when the saved parent chain is still a real
+            // non-symlink directory; a redirected parent must remain detached.
             restored_workspaces += 1;
-            match WorkspaceWatcher::start(&workspace_path) {
-                Ok(watcher) => {
-                    state.register_watcher(ws_id.clone(), watcher);
-                }
-                Err(e) => {
-                    workspaces_without_watcher.push(ws_id.clone());
-                    warn!(
-                        "Failed to start file watcher for workspace {}: {}",
-                        ws_id, e
-                    );
-                }
+            if !state.start_watcher_if_unredirected(ws_id, &workspace_path) {
+                workspaces_without_watcher.push(ws_id.clone());
             }
         }
 
@@ -535,8 +696,15 @@ impl DaemonState {
             );
         }
 
+        crate::lineage::reconcile(&state).await?;
+        crate::workspace_actions::resume(&state).await?;
+        crate::fork_recovery::reconcile(&state).await?;
+
         // Reconcile both sides of a crash between backend mutation and index save.
         for ws_id in state.workspace_ids() {
+            if state.mutation_reserved(&ws_id) {
+                continue;
+            }
             if let Some(ws_arc) = state.get_by_wsid(&ws_id) {
                 let mut ws = ws_arc.write().await;
                 let snapshot_dir = state.backend.snapshots_root().join(&ws_id);
@@ -575,7 +743,11 @@ impl DaemonState {
         let ws_id = index_dir
             .file_name()
             .context("index directory has no workspace ID")?;
-        let archive = index_dir.with_file_name(format!("{}.unregistered", ws_id.to_string_lossy()));
+        let archive = index_dir.with_file_name(format!(
+            "{}{}",
+            ws_id.to_string_lossy(),
+            UNREGISTERED_INDEX_SUFFIX
+        ));
         match tokio::fs::symlink_metadata(&archive).await {
             Ok(meta) => anyhow::ensure!(
                 meta.is_dir(),
@@ -609,6 +781,39 @@ impl DaemonState {
             index_dir
         );
         Ok(Some((index, policy)))
+    }
+
+    /// Hold the real persistence boundary while a test interrupts a request.
+    #[cfg(test)]
+    pub(crate) async fn pause_manifest_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.manifest_save_lock.lock().await
+    }
+
+    /// Rebind the survivor after the old root has been unregistered.
+    pub(crate) async fn move_registration(&self, id: &str, path: &Path) -> anyhow::Result<()> {
+        let ws = self.get_by_wsid(id).context("missing survivor")?;
+        let mut ws = ws.write().await;
+        let mut next = ws.index.clone();
+        next.workspace_path = path.into();
+        index_store::save_durable(&self.index_dir(id), &next).await?;
+        {
+            let mut registry = self.registry.write().unwrap_or_else(|err| err.into_inner());
+            anyhow::ensure!(
+                registry
+                    .path_to_wsid
+                    .get(path)
+                    .is_none_or(|owner| owner == id),
+                "root registration changed"
+            );
+            registry.path_to_wsid.remove(&ws.path);
+            registry.path_to_wsid.insert(path.into(), id.to_owned());
+            ws.path = path.into();
+            ws.index = next;
+        }
+        drop(ws);
+        self.save_manifest().await?;
+        self.rearm_watcher(id, path);
+        Ok(())
     }
 
     /// Save current runtime state to state.json (atomic write+rename+fsync)
@@ -658,7 +863,7 @@ impl DaemonState {
 
         // Perform sync IO in a blocking thread
         let state_dir = self.state_dir.clone();
-        tokio::task::spawn_blocking(move || persist::save_state(&state_dir, &state_file))
+        crate::pending_writes::spawn_blocking(move || persist::save_state(&state_dir, &state_file))
             .await
             .map_err(|e| anyhow::anyhow!("spawn_blocking failed: {}", e))??;
 
@@ -699,6 +904,11 @@ impl DaemonState {
             })
             .await?;
         Ok(())
+    }
+
+    /// Whether storage is set up, for read-only callers that must not start it.
+    pub(crate) fn is_bootstrapped(&self) -> bool {
+        self.bootstrapped.get().is_some()
     }
 
     /// Seed the OnceCell after startup already called bootstrap directly.
@@ -836,6 +1046,9 @@ impl DaemonState {
     /// adoption case), and only canonicalization follows every hop. Any
     /// resolution failure (path missing, broken symlink) counts as detached.
     pub(crate) async fn registration_is_live(&self, ws_id: &str, registration_path: &Path) -> bool {
+        if !anchor_parent_is_nofollow_dir(registration_path) {
+            return false;
+        }
         let live_path = self.backend.data_root().join(ws_id);
         match tokio::try_join!(
             tokio::fs::canonicalize(registration_path),
@@ -939,20 +1152,83 @@ impl DaemonState {
         self.register_workspace_with_policy(ws_id, path, index, WorkspacePolicy::default(), false)
     }
 
-    /// Reject duplicate IDs or anchors without modifying either registry index.
-    pub fn register_workspace_with_policy(
+    fn start_watcher_if_unredirected(&self, ws_id: &str, workspace_path: &Path) -> bool {
+        if !anchor_parent_is_nofollow_dir(workspace_path) {
+            warn!(
+                "Skipping file watcher for workspace {}: saved parent of {:?} is missing or redirected through a symlink",
+                ws_id, workspace_path
+            );
+            return false;
+        }
+        match WorkspaceWatcher::start(workspace_path) {
+            Ok(watcher) => {
+                self.register_watcher(ws_id.to_string(), watcher);
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to start file watcher for workspace {}: {}",
+                    ws_id, e
+                );
+                false
+            }
+        }
+    }
+
+    fn path_matches_backend_storage(&self, cand: &Path) -> bool {
+        let root = self.backend.data_root();
+        let canon_root = std::fs::canonicalize(root).ok();
+        let norm_root = normalize_registration_path(root).ok();
+        cand == Path::new("/")
+            || cand.starts_with(root)
+            || canon_root.as_deref().is_some_and(|r| cand.starts_with(r))
+            || norm_root.as_deref().is_some_and(|r| cand.starts_with(r))
+    }
+
+    fn ensure_canonical_anchor_external(&self, clean: &Path) -> anyhow::Result<()> {
+        if clean.as_os_str().is_empty() || !clean.is_absolute() {
+            anyhow::bail!("persisted workspace registration path {clean:?} must be absolute");
+        }
+        let norm_internal = normalize_registration_path(clean)
+            .ok()
+            .is_some_and(|n| self.path_matches_backend_storage(&n));
+        let clean_internal = self.registration_path_is_internal(clean).unwrap_or(false);
+        if self.path_matches_backend_storage(clean) || norm_internal || clean_internal {
+            anyhow::bail!(
+                "workspace registration anchor {clean:?} must be a user path outside backend storage"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_persisted_anchor_external(&self, path: &Path) -> anyhow::Result<()> {
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            anyhow::bail!("persisted workspace registration path {path:?} must be absolute");
+        }
+        if let Ok(clean) = validate_persisted_registration_path(path) {
+            return self.ensure_canonical_anchor_external(&clean);
+        }
+        let collapsed_internal = lexically_collapse_abs_path(path)
+            .is_some_and(|c| self.path_matches_backend_storage(&c));
+        let norm_internal = normalize_registration_path(path)
+            .ok()
+            .is_some_and(|n| self.path_matches_backend_storage(&n));
+        if path == Path::new("/") || collapsed_internal || norm_internal {
+            anyhow::bail!(
+                "workspace registration anchor {path:?} must be a user path outside backend storage"
+            );
+        }
+        Ok(())
+    }
+
+    fn insert_workspace_entry(
         &self,
         ws_id: String,
         path: PathBuf,
-        mut index: SnapshotIndex,
+        index: SnapshotIndex,
         policy: WorkspacePolicy,
         failsafe: bool,
     ) -> anyhow::Result<()> {
-        let path = normalize_registration_path(&path)?;
-        if path == Path::new("/") || self.registration_path_is_internal(&path)? {
-            anyhow::bail!("workspace registration anchor {path:?} must be a user path outside backend storage");
-        }
-        index.workspace_path = path.clone();
         let mut workspace = WorkspaceState {
             ws_id: ws_id.clone(),
             path: path.clone(),
@@ -961,6 +1237,7 @@ impl DaemonState {
             policy,
             policy_failsafe: failsafe,
             policy_io_mu: Arc::new(Mutex::new(())),
+            cleanup_index_pending_persist: false,
         };
         workspace.rebuild_snapshot_order();
         let state = Arc::new(RwLock::new(workspace));
@@ -978,6 +1255,130 @@ impl DaemonState {
         self.config_notify.notify_waiters();
         self.advisory_notify.notify_one();
         Ok(())
+    }
+
+    fn resolve_persisted_registration_path(
+        &self,
+        ws_id: &str,
+        raw_path: &Path,
+        existing_index_anchor: Option<&Path>,
+    ) -> anyhow::Result<PathBuf> {
+        if raw_path.as_os_str().is_empty() || !raw_path.is_absolute() {
+            anyhow::bail!("persisted workspace registration path {raw_path:?} must be absolute");
+        }
+        if raw_path == Path::new("/") {
+            anyhow::bail!(
+                "workspace registration anchor {raw_path:?} must be a user path outside backend storage"
+            );
+        }
+        if let Ok(clean) = validate_persisted_registration_path(raw_path) {
+            self.ensure_canonical_anchor_external(&clean)?;
+            if anchor_parent_is_nofollow_dir(&clean) {
+                return Ok(clean);
+            }
+        }
+
+        // 1. Live subvolume identity proof: migrate healthy legacy registrations
+        // (including `M/shortcut/../ws-ckpt-data/project` where `M/shortcut -> /work/real/tmp`,
+        // `ws-ckpt-data/../parent/project`, `parent/tmp/../project`, or `alias/project`)
+        // by judging the storage boundary against the proven real canonical anchor.
+        let live_subvol = self.backend.data_root().join(ws_id);
+        if raw_path.file_name().is_some() {
+            if let (Ok(raw_target), Ok(live_target)) = (
+                std::fs::canonicalize(raw_path),
+                std::fs::canonicalize(&live_subvol),
+            ) {
+                if raw_target == live_target {
+                    if let Ok(clean_anchor) = normalize_registration_path(raw_path)
+                        .and_then(|c| validate_persisted_registration_path(&c))
+                    {
+                        self.ensure_canonical_anchor_external(&clean_anchor)?;
+                        if anchor_parent_is_nofollow_dir(&clean_anchor)
+                            && std::fs::canonicalize(&clean_anchor)
+                                .is_ok_and(|target| target == live_target)
+                        {
+                            info!(
+                                "Migrated legacy persisted workspace anchor for {}: {:?} -> {:?}",
+                                ws_id, raw_path, clean_anchor
+                            );
+                            return Ok(clean_anchor);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Detached leaf proof via canonical index: prefer an unredirected parent chain,
+        // or a resolved parent chain that lands on the exact canonical anchor in `index.json`
+        // whose own parent directory chain has no symlinks and lies outside backend storage.
+        let detached_candidate = resolve_unredirected_legacy_anchor(raw_path)
+            .ok()
+            .or_else(|| {
+                let idx_clean = existing_index_anchor
+                    .and_then(|idx| validate_persisted_registration_path(idx).ok())?;
+                let resolved = normalize_registration_path(raw_path)
+                    .and_then(|c| validate_persisted_registration_path(&c))
+                    .ok()?;
+                (resolved == idx_clean && anchor_parent_is_nofollow_dir(&resolved))
+                    .then_some(resolved)
+            });
+        if let Some(clean_anchor) = detached_candidate {
+            self.ensure_canonical_anchor_external(&clean_anchor)?;
+            if existing_index_anchor
+                .and_then(|idx| validate_persisted_registration_path(idx).ok())
+                .is_some_and(|idx_clean| idx_clean == clean_anchor)
+                && std::fs::symlink_metadata(&live_subvol).is_ok()
+            {
+                info!(
+                    "Migrated detached legacy workspace anchor via verified index for {}: {:?} -> {:?}",
+                    ws_id, raw_path, clean_anchor
+                );
+                return Ok(clean_anchor);
+            }
+        }
+
+        // 3. Unprovable entry: fall back to conservative lexical + normalized boundary check.
+        self.ensure_persisted_anchor_external(raw_path)?;
+        Ok(raw_path.to_path_buf())
+    }
+
+    fn register_persisted_workspace_with_policy(
+        &self,
+        ws_id: String,
+        path: PathBuf,
+        mut index: SnapshotIndex,
+        policy: WorkspacePolicy,
+        failsafe: bool,
+    ) -> anyhow::Result<()> {
+        self.ensure_persisted_anchor_external(&path)?;
+        if is_verified_canonical_anchor(&path)
+            || (validate_persisted_registration_path(&index.workspace_path).is_err()
+                && validate_persisted_registration_path(&path).is_ok())
+        {
+            index.workspace_path = path.clone();
+        }
+        self.insert_workspace_entry(ws_id, path, index, policy, failsafe)
+    }
+
+    /// Reject duplicate IDs or anchors without modifying either registry index.
+    pub fn register_workspace_with_policy(
+        &self,
+        ws_id: String,
+        path: PathBuf,
+        mut index: SnapshotIndex,
+        policy: WorkspacePolicy,
+        failsafe: bool,
+    ) -> anyhow::Result<()> {
+        let path = normalize_registration_path(&path)?;
+        if path == Path::new("/") || self.registration_path_is_internal(&path)? {
+            anyhow::bail!("workspace registration anchor {path:?} must be a user path outside backend storage");
+        }
+        index.workspace_path = path.clone();
+        if index.owner_uid.is_none() {
+            use std::os::unix::fs::MetadataExt;
+            index.owner_uid = std::fs::metadata(&path).ok().map(|meta| meta.uid());
+        }
+        self.insert_workspace_entry(ws_id, path, index, policy, failsafe)
     }
 
     /// Reload every `policy.toml` from disk into the in-memory state.
@@ -1001,13 +1402,14 @@ impl DaemonState {
     /// Per-ws tasks run concurrently (capped by semaphore) so a 500-ws fleet
     /// doesn't serialize into a multi-second reload; invariant #1 still holds
     /// per task because `policy_io_mu` is per-ws, not shared.
-    pub async fn reload_all_workspace_policies(&self) {
+    pub async fn reload_all_workspace_policies(&self) -> Vec<(String, String)> {
         // Cap to avoid flooding the blocking pool during reload.
         const RELOAD_CONCURRENCY: usize = 32;
         let sem = Arc::new(Semaphore::new(RELOAD_CONCURRENCY));
 
         let ws_ids = self.workspace_ids();
         let mut set = tokio::task::JoinSet::new();
+        let mut workspace_by_task = HashMap::new();
         for ws_id in ws_ids {
             let arc = match self.get_by_wsid(&ws_id) {
                 Some(a) => a,
@@ -1015,35 +1417,47 @@ impl DaemonState {
             };
             let dir = self.index_dir(&ws_id);
             let sem = Arc::clone(&sem);
-            set.spawn(async move {
+            let task_ws_id = ws_id.clone();
+            let abort_handle = set.spawn(async move {
                 let _permit = sem.acquire_owned().await.expect("semaphore not closed");
-                Self::reload_one_workspace_policy_inner(&ws_id, dir, &arc).await;
+                let result = Self::reload_one_workspace_policy_inner(&ws_id, dir, &arc).await;
+                (ws_id, result)
             });
+            workspace_by_task.insert(abort_handle.id(), task_ws_id);
         }
+
+        let mut failures = Vec::new();
         // Drain so a panicking task can't abort the reload.
-        while let Some(res) = set.join_next().await {
-            if let Err(e) = res {
-                warn!("reload: per-ws task panicked or was cancelled: {}", e);
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok((_ws_id, Ok(()))) => {}
+                Ok((ws_id, Err(error))) => failures.push((ws_id, error)),
+                Err(error) => {
+                    let ws_id = workspace_by_task
+                        .remove(&error.id())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    warn!("reload: per-ws task panicked or was cancelled for {ws_id}: {error}");
+                    failures.push((ws_id, format!("policy reload task failed: {error}")));
+                }
             }
         }
+        failures.sort_by(|a, b| a.0.cmp(&b.0));
+        failures
     }
 
-    /// Reload a single workspace's `policy.toml`. Returns `false` if the ws is
+    /// Reload a single workspace's `policy.toml`. Returns `None` if the ws is
     /// no longer registered. Same write-lock-first invariant as the bulk path.
-    pub async fn reload_workspace_policy(&self, ws_id: &str) -> bool {
-        let Some(arc) = self.get_by_wsid(ws_id) else {
-            return false;
-        };
+    pub async fn reload_workspace_policy(&self, ws_id: &str) -> Option<Result<(), String>> {
+        let arc = self.get_by_wsid(ws_id)?;
         let dir = self.index_dir(ws_id);
-        Self::reload_one_workspace_policy_inner(ws_id, dir, &arc).await;
-        true
+        Some(Self::reload_one_workspace_policy_inner(ws_id, dir, &arc).await)
     }
 
     async fn reload_one_workspace_policy_inner(
         ws_id: &str,
         dir: PathBuf,
         arc: &Arc<RwLock<WorkspaceState>>,
-    ) {
+    ) -> Result<(), String> {
         // (1) Tiny read lock: grab the per-ws fs serializer.
         let policy_io_mu = {
             let ws = arc.read().await;
@@ -1057,6 +1471,7 @@ impl DaemonState {
         let _io_guard = policy_io_mu.lock().await;
 
         // (3) Disk read on a blocking worker, with NO ws RwLock held.
+        let policy_path = dir.join("policy.toml");
         let outcome = tokio::task::spawn_blocking(move || load_workspace_policy(&dir)).await;
 
         // (4) Tiny write lock to commit the in-memory result. Disk is the
@@ -1074,15 +1489,29 @@ impl DaemonState {
                 ws.policy = p;
                 ws.policy_failsafe = false;
             }
-            Ok(Err(e)) => warn!(
-                "reload: failed to load policy for {}: {}; preserving live in-memory policy",
-                ws_id, e
-            ),
-            Err(join_err) => warn!(
-                "reload: spawn_blocking joined with error for {}: {}; preserving live policy",
-                ws_id, join_err
-            ),
+            Ok(Err(error)) => {
+                warn!(
+                    "reload: failed to load policy for {}: {}; preserving live in-memory policy",
+                    ws_id, error
+                );
+                let message = match &error {
+                    WsCkptError::Io(_) => format!("{}: {error}", policy_path.display()),
+                    _ => error.to_string(),
+                };
+                return Err(message);
+            }
+            Err(error) => {
+                warn!(
+                    "reload: spawn_blocking joined with error for {}: {}; preserving live policy",
+                    ws_id, error
+                );
+                return Err(format!(
+                    "failed to join policy load task for {}: {error}",
+                    policy_path.display()
+                ));
+            }
         }
+        Ok(())
     }
 
     /// True iff at least one workspace's effective policy (local-or-global)
@@ -1417,59 +1846,74 @@ impl DaemonState {
     ) -> anyhow::Result<Self> {
         let state = Self::new(config.clone(), backend, state_dir);
 
-        // Use backend's snapshots root (not config.mount_path) so BtrfsBase and
-        // BtrfsLoop both point at the correct on-disk location.
+        // Discover workspaces from both `state_dir/indexes` (registered
+        // workspaces, including ones with zero snapshots or no snapshot dir
+        // yet) and `backend.snapshots_root()` (so unindexed buckets still
+        // surface a warning instead of disappearing silently).
+        let indexes_dir = state.state_dir.join(INDEXES_DIR);
         let snapshots_dir = state.backend.snapshots_root().to_path_buf();
+        let mut ws_ids = BTreeSet::new();
 
-        let mut read_dir = match tokio::fs::read_dir(&snapshots_dir).await {
-            Ok(rd) => rd,
-            Err(e) => {
-                warn!(
-                    "Could not read snapshots directory {:?}: {}",
-                    snapshots_dir, e
-                );
-                return Ok(state);
-            }
-        };
+        collect_workspace_dir_ids(
+            &indexes_dir,
+            "indexes",
+            Some(UNREGISTERED_INDEX_SUFFIX),
+            &mut ws_ids,
+        )
+        .await?;
+        collect_workspace_dir_ids(&snapshots_dir, "snapshots", None, &mut ws_ids).await?;
 
-        while let Some(entry) = read_dir.next_entry().await? {
-            let path = entry.path();
-            let file_type = match entry.file_type().await {
-                Ok(ft) => ft,
-                Err(e) => {
-                    warn!("Error reading file type for {:?}: {}", path, e);
-                    continue;
-                }
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-
-            if let Err(e) = Self::rebuild_single_workspace(&state, &path).await {
-                warn!("Failed to rebuild workspace at {:?}: {}", path, e);
-            }
+        for ws_id in ws_ids {
+            Self::rebuild_single_workspace(&state, &ws_id).await?;
         }
 
+        crate::lineage::reconcile(&state).await?;
+        crate::workspace_actions::resume(&state).await?;
+        crate::fork_recovery::reconcile(&state).await?;
         Ok(state)
     }
 
-    async fn rebuild_single_workspace(state: &Self, path: &Path) -> anyhow::Result<()> {
-        let ws_id = path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("Invalid path: missing file name"))?
-            .to_string_lossy()
-            .to_string();
+    async fn rebuild_single_workspace(state: &Self, ws_id: &str) -> anyhow::Result<()> {
+        let index_dir = state.index_dir(ws_id);
+        let snap_dir = state.backend.snapshots_root().join(ws_id);
 
-        let index_path = path.join(INDEX_FILE);
+        let index_path = index_dir.join(INDEX_FILE);
         let index_content = match tokio::fs::read_to_string(&index_path).await {
             Ok(c) => c,
-            Err(e) => {
-                warn!("Failed to read {:?}: {}", index_path, e);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let archive =
+                    index_dir.with_file_name(format!("{ws_id}{UNREGISTERED_INDEX_SUFFIX}"));
+                match tokio::fs::symlink_metadata(&archive).await {
+                    Ok(meta) if meta.is_dir() => {
+                        debug!(
+                            "Skipping unregistered workspace {} (retained archive at {:?})",
+                            ws_id, archive
+                        );
+                    }
+                    Ok(_) => {
+                        warn!("Failed to read {:?}: {}", index_path, e);
+                    }
+                    Err(arch_err) if arch_err.kind() == std::io::ErrorKind::NotFound => {
+                        warn!("Failed to read {:?}: {}", index_path, e);
+                    }
+                    Err(arch_err) => {
+                        return Err(anyhow::Error::new(arch_err).context(format!(
+                            "Failed to inspect archive {:?} while checking missing {:?}",
+                            archive, index_path
+                        )));
+                    }
+                }
                 return Ok(());
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "Failed to read index {:?} for workspace {}",
+                    index_path, ws_id
+                )));
             }
         };
 
-        let index: SnapshotIndex = match serde_json::from_str(&index_content) {
+        let mut index: SnapshotIndex = match serde_json::from_str(&index_content) {
             Ok(idx) => idx,
             Err(e) => {
                 warn!("Failed to parse {:?}: {}", index_path, e);
@@ -1477,14 +1921,30 @@ impl DaemonState {
             }
         };
 
-        let workspace_path = normalize_registration_path(&index.workspace_path)?;
+        let workspace_path = match state.resolve_persisted_registration_path(
+            ws_id,
+            &index.workspace_path,
+            Some(index.workspace_path.as_path()),
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("Failed to rebuild workspace {}: {}", ws_id, e);
+                return Ok(());
+            }
+        };
+        if validate_persisted_registration_path(&workspace_path).is_ok()
+            && index.workspace_path != workspace_path
+        {
+            index.workspace_path = workspace_path.clone();
+        }
 
         // If loaded index has no snapshots, try rebuilding from filesystem
         let index = if index.snapshots.is_empty() {
-            match index_store::rebuild_from_fs(path, workspace_path.clone()).await {
+            match index_store::rebuild_from_fs(&snap_dir, workspace_path.clone()).await {
                 Ok(mut rebuilt) if !rebuilt.snapshots.is_empty() => {
                     // Filesystem recovery reconstructs snapshot metadata only;
-                    // retained guarded receipts must survive the rebuild.
+                    // retained guarded receipts and owner identity must survive the rebuild.
+                    rebuilt.owner_uid = index.owner_uid;
                     rebuilt.governed_evidence = index.governed_evidence.clone();
                     rebuilt.guarded_rollbacks = index.guarded_rollbacks.clone();
                     info!(
@@ -1496,7 +1956,7 @@ impl DaemonState {
                     // on-disk index diverging from the in-memory one, so the
                     // same rebuild repeats on every restart until it
                     // succeeds — surface it instead of dropping it silently.
-                    if let Err(error) = index_store::save(path, &rebuilt).await {
+                    if let Err(error) = index_store::save(&index_dir, &rebuilt).await {
                         warn!(
                             "Failed to persist rebuilt index for {}: {error:#}; \
                              rebuild will repeat on next restart",
@@ -1505,34 +1965,47 @@ impl DaemonState {
                     }
                     rebuilt
                 }
-                _ => index,
+                Ok(_) => index,
+                Err(e)
+                    if io_error_kind(&e)
+                        .is_some_and(|kind| kind != std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(e.context(format!(
+                        "Failed to scan snapshot directory {:?} for workspace {}",
+                        snap_dir, ws_id
+                    )));
+                }
+                Err(e) if io_error_kind(&e) == Some(std::io::ErrorKind::NotFound) => index,
+                Err(e) => {
+                    warn!(
+                        "Failed to rebuild snapshots from {:?} for {}: {e:#}",
+                        snap_dir, ws_id
+                    );
+                    index
+                }
             }
         } else {
             index
         };
+        let mut index = index;
+        backfill_and_persist_legacy_owner_uid(&index_dir, &workspace_path, ws_id, &mut index).await;
 
         info!("Restored workspace {} -> {:?}", ws_id, workspace_path);
         // Shared fail-safe helper; same `(policy, failsafe)` semantics as
         // every other register entry. See [[ws-failsafe]].
-        let policy_dir = state.index_dir(&ws_id);
-        let (policy, failsafe) =
-            load_workspace_policy_with_failsafe(&policy_dir, &ws_id, "rebuild");
-        state.register_workspace_with_policy(
-            ws_id.clone(),
+        let (policy, failsafe) = load_workspace_policy_with_failsafe(&index_dir, ws_id, "rebuild");
+        if let Err(e) = state.register_persisted_workspace_with_policy(
+            ws_id.to_string(),
             workspace_path.clone(),
             index,
             policy,
             failsafe,
-        )?;
-        // Start file watcher for write-lock detection
-        match WorkspaceWatcher::start(&workspace_path) {
-            Ok(watcher) => {
-                state.register_watcher(ws_id.clone(), watcher);
-            }
-            Err(e) => {
-                warn!("Failed to start watcher for {}: {}", ws_id, e);
-            }
+        ) {
+            warn!("Failed to rebuild workspace {}: {}", ws_id, e);
+            return Ok(());
         }
+        // Start file watcher for write-lock detection only when parent has no symlink.
+        let _ = state.start_watcher_if_unredirected(ws_id, &workspace_path);
 
         Ok(())
     }
@@ -1581,6 +2054,144 @@ impl DaemonState {
             });
         }
         out
+    }
+}
+
+fn io_error_kind(err: &anyhow::Error) -> Option<std::io::ErrorKind> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)
+}
+
+trait DirEntrySource {
+    async fn next_dir_entry(&mut self) -> anyhow::Result<Option<(std::ffi::OsString, bool)>>;
+}
+
+struct ReadDirSource<'a> {
+    read_dir: tokio::fs::ReadDir,
+    dir: &'a Path,
+    label: &'a str,
+}
+
+impl DirEntrySource for ReadDirSource<'_> {
+    async fn next_dir_entry(&mut self) -> anyhow::Result<Option<(std::ffi::OsString, bool)>> {
+        loop {
+            let entry = match self.read_dir.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "Failed to read {} directory entry in {:?}",
+                        self.label, self.dir
+                    )));
+                }
+            };
+            let path = entry.path();
+            let file_type = match entry.file_type().await {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("Failed to read file type for {:?}", path)));
+                }
+            };
+            return Ok(Some((entry.file_name(), file_type.is_dir())));
+        }
+    }
+}
+
+async fn collect_workspace_dir_ids_from_source(
+    dir: &Path,
+    label: &str,
+    skip_suffix: Option<&str>,
+    ws_ids: &mut BTreeSet<String>,
+    source: &mut impl DirEntrySource,
+) -> anyhow::Result<()> {
+    while let Some((file_name, is_dir)) = source.next_dir_entry().await? {
+        if !is_dir {
+            continue;
+        }
+        match file_name.into_string() {
+            Ok(ws_id) => {
+                if skip_suffix.is_some_and(|suffix| ws_id.ends_with(suffix)) {
+                    debug!(
+                        "Skipping archived {} directory {:?} in {:?}",
+                        label, ws_id, dir
+                    );
+                    continue;
+                }
+                ws_ids.insert(ws_id);
+            }
+            Err(raw) => {
+                warn!(
+                    "Skipping non-UTF-8 workspace directory name {:?} in {:?}",
+                    raw, dir
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect direct child directory names (excluding symlinks and files) from a
+/// workspace root directory into `ws_ids`. Missing roots (`NotFound`) are
+/// skipped; all other directory open or entry-read I/O errors fail closed so
+/// startup aborts instead of committing a partial manifest.
+async fn collect_workspace_dir_ids(
+    dir: &Path,
+    label: &str,
+    skip_suffix: Option<&str>,
+    ws_ids: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let read_dir = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("Could not read {} directory {:?}: {}", label, dir, e);
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("Failed to read {} directory {:?}", label, dir)));
+        }
+    };
+
+    let mut source = ReadDirSource {
+        read_dir,
+        dir,
+        label,
+    };
+    collect_workspace_dir_ids_from_source(dir, label, skip_suffix, ws_ids, &mut source).await
+}
+
+/// Backfill `owner_uid` from the live workspace directory for legacy indexes
+/// written before owner persistence existed, and immediately persist the
+/// updated index so an abnormal exit before the next write (combined with a
+/// missing live workspace on restart) does not lose the recovered owner.
+async fn backfill_and_persist_legacy_owner_uid(
+    index_dir: &Path,
+    workspace_path: &Path,
+    ws_id: &str,
+    index: &mut SnapshotIndex,
+) {
+    if index.owner_uid.is_some() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = std::fs::metadata(workspace_path)
+            .ok()
+            .map(|meta| meta.uid())
+        {
+            index.owner_uid = Some(uid);
+            if let Err(error) = index_store::save(index_dir, index).await {
+                warn!(
+                    "Failed to persist backfilled owner_uid for {}: {error:#}; \
+                     backfill will repeat on next restart",
+                    ws_id
+                );
+            }
+        }
     }
 }
 
@@ -1846,7 +2457,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path).unwrap();
-        let index_dir = temp.path().join("indexes").join("ws-abcdef");
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        let index_dir = state_dir.join(INDEXES_DIR).join("ws-abcdef");
+        let snap_dir = backend.snapshots_root().join("ws-abcdef");
 
         let mut index = SnapshotIndex::new(workspace_path.clone());
         index.governed_evidence.insert(
@@ -1864,10 +2481,10 @@ mod tests {
             },
         );
         crate::index_store::save(&index_dir, &index).await.unwrap();
-        std::fs::create_dir(index_dir.join("orphan-snapshot")).unwrap();
+        std::fs::create_dir_all(snap_dir.join("orphan-snapshot")).unwrap();
 
-        let state = DaemonState::new(test_config(), test_backend(), temp.path().join("state"));
-        DaemonState::rebuild_single_workspace(&state, &index_dir)
+        let state = DaemonState::new(test_config(), backend, state_dir);
+        DaemonState::rebuild_single_workspace(&state, "ws-abcdef")
             .await
             .unwrap();
 
@@ -1875,6 +2492,405 @@ mod tests {
         let restored = restored.read().await;
         assert!(restored.index.snapshots.contains_key("orphan-snapshot"));
         assert!(restored.index.governed_evidence.contains_key("skipped-1"));
+        assert!(!snap_dir.join(INDEX_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_reads_and_persists_split_index_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        let ws_id = "ws-abcdef";
+        let index_dir = state_dir.join(INDEXES_DIR).join(ws_id);
+        let snap_dir = backend.snapshots_root().join(ws_id);
+        std::fs::create_dir_all(snap_dir.join("orphan-snapshot")).unwrap();
+
+        let mut index = SnapshotIndex::new(workspace_path.clone());
+        index.governed_evidence.insert(
+            "skipped-1".to_string(),
+            GuardedCheckpointEvidenceV2 {
+                ws_id: ws_id.to_string(),
+                registered_path: workspace_path.to_string_lossy().into_owned(),
+                generation: WorkspaceGenerationTokenV2::from_bytes([1; 32]),
+                checkpoint_id: "skipped-1".to_string(),
+                operation_digest: [2; 32],
+                caller_uid: 1000,
+                outcome: GuardedCheckpointOutcomeV2::Skipped {
+                    reason: "empty".to_string(),
+                },
+            },
+        );
+        index.guarded_rollbacks.insert(
+            "rb-1".to_string(),
+            ws_ckpt_common::GuardedRollbackEvidenceV2 {
+                ws_id: ws_id.to_string(),
+                registered_path: workspace_path.to_string_lossy().into_owned(),
+                expected_generation: WorkspaceGenerationTokenV2::from_bytes([3; 32]),
+                target_snapshot_id: "orphan-snapshot".to_string(),
+                expected_diff_digest: [4; 32],
+                operation_id: "rb-1".to_string(),
+                operation_digest: [5; 32],
+                caller_uid: 1000,
+                outcome: ws_ckpt_common::GuardedRollbackOutcomeV2::Started,
+            },
+        );
+        // Leave owner_uid unset to verify legacy backfill writes to index_dir.
+        index.owner_uid = None;
+        crate::index_store::save(&index_dir, &index).await.unwrap();
+        save_workspace_policy(
+            &index_dir,
+            &WorkspacePolicy {
+                auto_cleanup: Some(false),
+                auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+            },
+        )
+        .unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir.clone())
+            .await
+            .unwrap();
+
+        let restored = state.get_by_wsid(ws_id).expect("rebuilt workspace");
+        let restored = restored.read().await;
+        assert!(restored.index.snapshots.contains_key("orphan-snapshot"));
+        assert!(restored.index.governed_evidence.contains_key("skipped-1"));
+        assert!(restored.index.guarded_rollbacks.contains_key("rb-1"));
+        assert_eq!(restored.policy.auto_cleanup, Some(false));
+        assert_eq!(
+            restored.policy.auto_cleanup_keep,
+            Some(CleanupRetention::Count(7))
+        );
+        #[cfg(unix)]
+        let expected_uid = {
+            use std::os::unix::fs::MetadataExt;
+            Some(std::fs::metadata(&workspace_path).unwrap().uid())
+        };
+        #[cfg(unix)]
+        assert_eq!(restored.index.owner_uid, expected_uid);
+
+        let persisted: SnapshotIndex =
+            serde_json::from_str(&std::fs::read_to_string(index_dir.join(INDEX_FILE)).unwrap())
+                .unwrap();
+        assert!(persisted.snapshots.contains_key("orphan-snapshot"));
+        assert!(persisted.governed_evidence.contains_key("skipped-1"));
+        assert!(persisted.guarded_rollbacks.contains_key("rb-1"));
+        #[cfg(unix)]
+        assert_eq!(persisted.owner_uid, expected_uid);
+        assert!(
+            !snap_dir.join(INDEX_FILE).exists(),
+            "rebuild_from_disk must never write index.json into snapshots_root"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_preserves_workspaces_without_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+
+        let ws_empty_dir = temp.path().join("ws-empty-path");
+        let ws_absent_dir = temp.path().join("ws-absent-path");
+        std::fs::create_dir(&ws_empty_dir).unwrap();
+        std::fs::create_dir(&ws_absent_dir).unwrap();
+
+        let empty_index_dir = state_dir.join(INDEXES_DIR).join("ws-empty");
+        let absent_index_dir = state_dir.join(INDEXES_DIR).join("ws-absent");
+        std::fs::create_dir_all(backend.snapshots_root().join("ws-empty")).unwrap();
+
+        let mut empty_index = SnapshotIndex::new(ws_empty_dir.clone());
+        empty_index.owner_uid = Some(1234);
+        let mut absent_index = SnapshotIndex::new(ws_absent_dir.clone());
+        absent_index.owner_uid = Some(5678);
+
+        crate::index_store::save(&empty_index_dir, &empty_index)
+            .await
+            .unwrap();
+        crate::index_store::save(&absent_index_dir, &absent_index)
+            .await
+            .unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend.clone(), state_dir)
+            .await
+            .unwrap();
+
+        let empty = state
+            .get_by_wsid("ws-empty")
+            .expect("workspace with empty snapshot dir must be preserved");
+        assert!(empty.read().await.index.snapshots.is_empty());
+        assert_eq!(empty.read().await.index.owner_uid, Some(1234));
+        assert!(!backend
+            .snapshots_root()
+            .join("ws-empty")
+            .join(INDEX_FILE)
+            .exists());
+
+        let absent = state
+            .get_by_wsid("ws-absent")
+            .expect("workspace with absent snapshot dir must be preserved");
+        assert!(absent.read().await.index.snapshots.is_empty());
+        assert_eq!(absent.read().await.index.owner_uid, Some(5678));
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_recovers_index_when_snapshots_root_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        assert!(!backend.snapshots_root().exists());
+
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let index_dir = state_dir.join(INDEXES_DIR).join("ws-only-index");
+        let mut index = SnapshotIndex::new(workspace_path);
+        index.owner_uid = Some(1000);
+        crate::index_store::save(&index_dir, &index).await.unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir)
+            .await
+            .unwrap();
+
+        let restored = state
+            .get_by_wsid("ws-only-index")
+            .expect("workspace must be recovered even when snapshots_root does not exist");
+        assert_eq!(restored.read().await.index.owner_uid, Some(1000));
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_skips_unregistered_archive_and_preserves_active_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace_path = temp.path().join("shared-workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+
+        let archive_dir = state_dir
+            .join(INDEXES_DIR)
+            .join(format!("ws-old{UNREGISTERED_INDEX_SUFFIX}"));
+        let mut old_index = SnapshotIndex::new(workspace_path.clone());
+        // Leave owner_uid unset to verify rebuild never rewrites archived index.json.
+        old_index.owner_uid = None;
+        crate::index_store::save(&archive_dir, &old_index)
+            .await
+            .unwrap();
+        save_workspace_policy(
+            &archive_dir,
+            &WorkspacePolicy {
+                auto_cleanup: Some(false),
+                auto_cleanup_keep: Some(CleanupRetention::Count(3)),
+            },
+        )
+        .unwrap();
+        let archive_index_path = archive_dir.join(INDEX_FILE);
+        let archive_index_before = std::fs::read(&archive_index_path).unwrap();
+        std::fs::create_dir_all(backend.snapshots_root().join("ws-old").join("snap-old")).unwrap();
+
+        let active_dir = state_dir.join(INDEXES_DIR).join("ws-new");
+        let mut new_index = SnapshotIndex::new(workspace_path.clone());
+        new_index.owner_uid = Some(1000);
+        crate::index_store::save(&active_dir, &new_index)
+            .await
+            .unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir.clone())
+            .await
+            .unwrap();
+
+        assert!(state.get_by_wsid("ws-old").is_none());
+        assert!(state
+            .get_by_wsid(&format!("ws-old{UNREGISTERED_INDEX_SUFFIX}"))
+            .is_none());
+        assert!(!state_dir.join(INDEXES_DIR).join("ws-old").exists());
+        assert_eq!(
+            std::fs::read(&archive_index_path).unwrap(),
+            archive_index_before,
+            "archived index.json must not be modified by rebuild_from_disk"
+        );
+        assert_eq!(state.all_workspaces().len(), 1);
+        let active = state
+            .get_by_wsid("ws-new")
+            .expect("active workspace sharing path with unregistered archive must recover");
+        assert_eq!(active.read().await.index.owner_uid, Some(1000));
+        assert_eq!(active.read().await.index.workspace_path, workspace_path);
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_skips_orphan_snapshot_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+        let orphan_snap_dir = backend.snapshots_root().join("ws-orphan");
+        std::fs::create_dir_all(orphan_snap_dir.join("snap-1")).unwrap();
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir.clone())
+            .await
+            .unwrap();
+
+        assert!(state.get_by_wsid("ws-orphan").is_none());
+        assert!(state.all_workspaces().is_empty());
+        assert!(!state_dir.join(INDEXES_DIR).join("ws-orphan").exists());
+        assert!(!orphan_snap_dir.join(INDEX_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn collect_workspace_dir_ids_fails_closed_on_mid_scan_entry_error() {
+        struct FailingDirSource {
+            items: std::collections::VecDeque<anyhow::Result<(std::ffi::OsString, bool)>>,
+        }
+
+        impl DirEntrySource for FailingDirSource {
+            async fn next_dir_entry(
+                &mut self,
+            ) -> anyhow::Result<Option<(std::ffi::OsString, bool)>> {
+                match self.items.pop_front() {
+                    Some(Ok(item)) => Ok(Some(item)),
+                    Some(Err(err)) => Err(err),
+                    None => Ok(None),
+                }
+            }
+        }
+
+        let mut source = FailingDirSource {
+            items: std::collections::VecDeque::from([
+                Ok((std::ffi::OsString::from("ws-a"), true)),
+                Err(anyhow::Error::new(std::io::Error::other(
+                    "simulated mid-scan read_dir EIO",
+                ))),
+                Ok((std::ffi::OsString::from("ws-b"), true)),
+            ]),
+        };
+        let mut ws_ids = BTreeSet::new();
+        let err = collect_workspace_dir_ids_from_source(
+            Path::new("/tmp/indexes"),
+            "indexes",
+            Some(UNREGISTERED_INDEX_SUFFIX),
+            &mut ws_ids,
+            &mut source,
+        )
+        .await
+        .expect_err("mid-scan directory entry error must fail closed");
+        assert!(
+            err.to_string().contains("simulated mid-scan read_dir EIO"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_from_disk_fails_closed_on_unreadable_index_file_and_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("mount"),
+            temp.path().join("test.img"),
+        ));
+
+        let ws_a_path = temp.path().join("ws-a");
+        let ws_b_path = temp.path().join("ws-b");
+        std::fs::create_dir(&ws_a_path).unwrap();
+        std::fs::create_dir(&ws_b_path).unwrap();
+
+        let mut idx_a = SnapshotIndex::new(ws_a_path);
+        idx_a.owner_uid = Some(1000);
+        idx_a.snapshots.insert(
+            "snap-a1".into(),
+            ws_ckpt_common::SnapshotMeta {
+                message: Some("snap-a1".into()),
+                metadata: None,
+                pinned: false,
+                created_at: chrono::Utc::now(),
+                missing: false,
+                parent_id: None,
+                child_ids: vec![],
+            },
+        );
+        crate::index_store::save(&state_dir.join(INDEXES_DIR).join("ws-a"), &idx_a)
+            .await
+            .unwrap();
+
+        let mut idx_b = SnapshotIndex::new(ws_b_path);
+        idx_b.owner_uid = Some(1000);
+        idx_b.snapshots.insert(
+            "snap-b1".into(),
+            ws_ckpt_common::SnapshotMeta {
+                message: Some("snap-b1".into()),
+                metadata: None,
+                pinned: false,
+                created_at: chrono::Utc::now(),
+                missing: false,
+                parent_id: None,
+                child_ids: vec![],
+            },
+        );
+        let ws_b_index_dir = state_dir.join(INDEXES_DIR).join("ws-b");
+        crate::index_store::save(&ws_b_index_dir, &idx_b)
+            .await
+            .unwrap();
+
+        // Inject a read I/O error on ws-b/index.json (PermissionDenied when non-root;
+        // fall back to an EISDIR directory blocker if running as root with CAP_DAC_OVERRIDE).
+        let ws_b_index_path = ws_b_index_dir.join(INDEX_FILE);
+        let saved_bytes = std::fs::read(&ws_b_index_path).unwrap();
+        #[cfg(unix)]
+        let used_dir_blocker = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws_b_index_path, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            if std::fs::read_to_string(&ws_b_index_path).is_ok() {
+                std::fs::set_permissions(&ws_b_index_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::remove_file(&ws_b_index_path).unwrap();
+                std::fs::create_dir(&ws_b_index_path).unwrap();
+                true
+            } else {
+                false
+            }
+        };
+
+        let err =
+            match DaemonState::rebuild_from_disk(test_config(), backend.clone(), state_dir.clone())
+                .await
+            {
+                Ok(_) => panic!("transient index.json I/O error must abort rebuild_from_disk"),
+                Err(err) => err,
+            };
+        assert!(
+            err.to_string().contains("ws-b"),
+            "error should identify failing workspace: {err:#}"
+        );
+
+        #[cfg(unix)]
+        if used_dir_blocker {
+            std::fs::remove_dir(&ws_b_index_path).unwrap();
+            std::fs::write(&ws_b_index_path, &saved_bytes).unwrap();
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws_b_index_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+
+        let state = DaemonState::rebuild_from_disk(test_config(), backend, state_dir)
+            .await
+            .expect("rebuild_from_disk must recover all workspaces once I/O fault clears");
+        let a = state.get_by_wsid("ws-a").expect("ws-a must be recovered");
+        let b = state.get_by_wsid("ws-b").expect("ws-b must be recovered");
+        assert!(a.read().await.index.snapshots.contains_key("snap-a1"));
+        assert!(b.read().await.index.snapshots.contains_key("snap-b1"));
     }
 
     async fn unregister_restart_fixture(root: &Path) -> DaemonState {
@@ -1948,6 +2964,49 @@ mod tests {
                 .join("ws-restart/retained-snapshot")
                 .exists());
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_unregister_drains_the_archive_and_manifest_together() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(unregister_restart_fixture(temp.path()).await);
+        let active = state.index_dir("ws-restart");
+        let archive = active.with_file_name("ws-restart.unregistered");
+
+        // Stop the real unregister between the directory rename and manifest commit.
+        let barrier = state.manifest_save_lock.lock().await;
+        let caller = state.clone();
+        let handler = tokio::spawn(state.pending_writes.track(async move {
+            crate::workspace_mgr::unregister_missing_workspace(&caller, "ws-restart").await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tokio::fs::try_exists(&archive).await.unwrap() {
+                assert!(!handler.is_finished(), "unregister exited before archiving");
+            }
+        })
+        .await
+        .unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert!(state.init_lock.try_lock().is_err());
+        tokio::select! {
+            biased;
+            _ = state.pending_writes.wait() => panic!("shutdown overtook unregister"),
+            _ = std::future::ready(()) => {}
+        }
+
+        drop(barrier);
+        tokio::time::timeout(Duration::from_secs(5), state.pending_writes.wait())
+            .await
+            .unwrap();
+        let manifest = persist::load_state(&state.state_dir).unwrap().unwrap();
+        assert!(manifest.workspaces.is_empty());
+        assert!(state.get_by_wsid("ws-restart").is_none());
+        assert!(!active.exists());
+        assert!(archive.join(INDEX_FILE).exists());
+        assert!(archive.join("policy.toml").exists());
     }
 
     #[tokio::test]
@@ -2507,11 +3566,171 @@ mod tests {
             assert!(g.policy.is_empty());
         }
 
-        state.reload_all_workspace_policies().await;
+        let failures = state.reload_all_workspace_policies().await;
+        assert!(failures.is_empty(), "{failures:?}");
 
         let ws = state.get_by_wsid(ws_id).unwrap();
         let g = ws.read().await;
         assert_eq!(g.policy, new_policy);
+    }
+
+    #[tokio::test]
+    async fn reload_reports_all_policy_failures_and_preserves_live_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(test_config(), test_backend(), tmp.path().to_path_buf());
+        let retained = WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+        };
+        let failsafe = WorkspacePolicy {
+            auto_cleanup: Some(false),
+            auto_cleanup_keep: None,
+        };
+
+        for (ws_id, policy, policy_failsafe) in [
+            ("ws-bad-count", retained.clone(), false),
+            ("ws-bad-bool", failsafe, true),
+            ("ws-good", WorkspacePolicy::default(), false),
+        ] {
+            let path = PathBuf::from(format!("/tmp/{ws_id}"));
+            state
+                .register_workspace_with_policy(
+                    ws_id.to_string(),
+                    path.clone(),
+                    SnapshotIndex::new(path),
+                    policy,
+                    policy_failsafe,
+                )
+                .unwrap();
+            std::fs::create_dir_all(state.index_dir(ws_id)).unwrap();
+        }
+        std::fs::write(
+            state.index_dir("ws-bad-count").join("policy.toml"),
+            "auto_cleanup_keep = \"bogus\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            state.index_dir("ws-bad-bool").join("policy.toml"),
+            "auto_cleanup = \"not-a-bool\"\n",
+        )
+        .unwrap();
+        let good_policy = WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(3)),
+        };
+        save_workspace_policy(&state.index_dir("ws-good"), &good_policy).unwrap();
+
+        let failures = state.reload_all_workspace_policies().await;
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures[0].0, "ws-bad-bool");
+        assert_eq!(failures[1].0, "ws-bad-count");
+        assert!(failures
+            .iter()
+            .all(|(_, error)| { error.contains("policy.toml") && error.contains("auto_cleanup") }));
+
+        let bad_count = state.get_by_wsid("ws-bad-count").unwrap();
+        let bad_count = bad_count.read().await;
+        assert_eq!(bad_count.policy, retained);
+        assert!(!bad_count.policy_failsafe);
+        drop(bad_count);
+        let bad_bool = state.get_by_wsid("ws-bad-bool").unwrap();
+        let bad_bool = bad_bool.read().await;
+        assert!(bad_bool.policy_failsafe);
+        assert_eq!(bad_bool.policy.auto_cleanup, Some(false));
+        drop(bad_bool);
+        let good = state.get_by_wsid("ws-good").unwrap();
+        assert_eq!(good.read().await.policy, good_policy);
+
+        save_workspace_policy(&state.index_dir("ws-bad-count"), &retained).unwrap();
+        save_workspace_policy(
+            &state.index_dir("ws-bad-bool"),
+            &WorkspacePolicy {
+                auto_cleanup: Some(true),
+                auto_cleanup_keep: Some(CleanupRetention::Count(9)),
+            },
+        )
+        .unwrap();
+        assert!(state.reload_all_workspace_policies().await.is_empty());
+        assert!(
+            !state
+                .get_by_wsid("ws-bad-bool")
+                .unwrap()
+                .read()
+                .await
+                .policy_failsafe
+        );
+
+        std::fs::remove_file(state.index_dir("ws-good").join("policy.toml")).unwrap();
+        assert!(state.reload_all_workspace_policies().await.is_empty());
+        assert!(state
+            .get_by_wsid("ws-good")
+            .unwrap()
+            .read()
+            .await
+            .policy
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_unknown_policy_fields_forward_compatible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(test_config(), test_backend(), tmp.path().to_path_buf());
+        let ws_id = "ws-unknown-field";
+        let path = PathBuf::from("/tmp/ws-unknown-field");
+        state
+            .register_workspace_with_policy(
+                ws_id.to_string(),
+                path.clone(),
+                SnapshotIndex::new(path),
+                WorkspacePolicy::default(),
+                false,
+            )
+            .unwrap();
+        std::fs::create_dir_all(state.index_dir(ws_id)).unwrap();
+        std::fs::write(
+            state.index_dir(ws_id).join("policy.toml"),
+            "future_setting = \"ignored\"\nauto_cleanup_keep = 9\n",
+        )
+        .unwrap();
+
+        assert!(state.reload_all_workspace_policies().await.is_empty());
+        let policy = state
+            .get_by_wsid(ws_id)
+            .unwrap()
+            .read()
+            .await
+            .policy
+            .clone();
+        assert_eq!(policy.auto_cleanup_keep, Some(CleanupRetention::Count(9)));
+    }
+
+    #[tokio::test]
+    async fn reload_io_error_includes_policy_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(test_config(), test_backend(), tmp.path().to_path_buf());
+        let ws_id = "ws-invalid-utf8";
+        let path = PathBuf::from("/tmp/ws-invalid-utf8");
+        state
+            .register_workspace_with_policy(
+                ws_id.to_string(),
+                path.clone(),
+                SnapshotIndex::new(path),
+                WorkspacePolicy::default(),
+                false,
+            )
+            .unwrap();
+        std::fs::create_dir_all(state.index_dir(ws_id)).unwrap();
+        let policy_path = state.index_dir(ws_id).join("policy.toml");
+        std::fs::write(&policy_path, [0xff, 0xfe]).unwrap();
+
+        let Some(Err(error)) = state.reload_workspace_policy(ws_id).await else {
+            panic!("invalid UTF-8 must fail the policy reload");
+        };
+        assert!(
+            error.contains(&policy_path.display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("io error"), "{error}");
     }
 
     #[tokio::test]
@@ -2542,7 +3761,8 @@ mod tests {
         };
         save_workspace_policy(&state.index_dir(ws_id), &real_policy).unwrap();
 
-        state.reload_all_workspace_policies().await;
+        let failures = state.reload_all_workspace_policies().await;
+        assert!(failures.is_empty(), "{failures:?}");
 
         let ws = state.get_by_wsid(ws_id).unwrap();
         let g = ws.read().await;
@@ -2631,18 +3851,28 @@ mod tests {
     #[tokio::test]
     async fn normalized_registration_survives_detachment_and_restart() {
         let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("data");
+        let live = data_root.join("ws-normalized");
+        std::fs::create_dir_all(&live).unwrap();
         let real = root.path().join("real");
         std::fs::create_dir(&real).unwrap();
         std::fs::create_dir(real.join("tmp")).unwrap();
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let live = root.path().join("live");
-        std::fs::create_dir(&live).unwrap();
         let anchor = real.join("workspace");
         std::os::unix::fs::symlink(&live, &anchor).unwrap();
         let input = alias.join("tmp/../workspace");
         let state_dir = root.path().join("state");
-        let state = DaemonState::new(test_config(), test_backend(), state_dir.clone());
+        let mut config = test_config();
+        config.mount_path = data_root.clone();
+        config.backend_type = "btrfs-base".to_string();
+        config.btrfs_mount = Some(data_root.clone());
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+                data_root.clone(),
+                root.path().join("loop.img"),
+            ));
+        let state = DaemonState::new(config.clone(), backend.clone(), state_dir.clone());
         state
             .register_workspace(
                 "ws-normalized".into(),
@@ -2655,17 +3885,41 @@ mod tests {
         assert_eq!(workspace.read().await.index.workspace_path, anchor);
         state.save_manifest().await.unwrap();
         let mut manifest = persist::load_state(&state.state_dir).unwrap().unwrap();
-        // Also migrate persisted records written by the old raw-path registry.
+        // Also migrate persisted records written by the old raw-path registry
+        // while the legacy alias still resolves to the managed subvolume.
         manifest.workspaces[0].workspace_path = alias.join("workspace");
+        let healthy_rebuilt = DaemonState::rebuild_from_persisted(
+            &manifest,
+            config.clone(),
+            backend.clone(),
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            healthy_rebuilt.collect_workspace_entries()[0].workspace_path,
+            anchor
+        );
+        assert!(healthy_rebuilt.has_watcher("ws-normalized"));
+        let by_id = healthy_rebuilt.get_by_wsid("ws-normalized").unwrap();
+        assert!(healthy_rebuilt
+            .detached_registration_error(&by_id)
+            .await
+            .is_none());
+        healthy_rebuilt.save_manifest().await.unwrap();
+        let migrated_manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        assert_eq!(migrated_manifest.workspaces[0].workspace_path, anchor);
+
         std::fs::remove_file(&anchor).unwrap();
         for replacement_directory in [false, true] {
             if replacement_directory {
                 std::fs::create_dir(&anchor).unwrap();
             }
             let rebuilt = DaemonState::rebuild_from_persisted(
-                &manifest,
-                test_config(),
-                test_backend(),
+                &migrated_manifest,
+                config.clone(),
+                backend.clone(),
                 state_dir.clone(),
                 "persisted",
             )
@@ -2673,6 +3927,9 @@ mod tests {
             .unwrap();
             let by_path = rebuilt.get_by_path(&anchor).unwrap();
             assert_eq!(by_path.read().await.ws_id, "ws-normalized");
+            // Alias lookup continues to resolve to the saved anchor.
+            let by_alias = rebuilt.get_by_path(&alias.join("workspace")).unwrap();
+            assert!(Arc::ptr_eq(&by_path, &by_alias));
             assert_eq!(
                 rebuilt.collect_workspace_entries()[0].workspace_path,
                 anchor
@@ -2682,6 +3939,591 @@ mod tests {
                 .await
                 .is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_dotdot_manifest_migrates_provable_entry_and_preserves_healthy_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("data");
+        for ws_id in ["ws-healthy", "ws-dotdot", "ws-unprovable"] {
+            std::fs::create_dir_all(data_root.join(ws_id)).unwrap();
+        }
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let healthy_parent = root.path().join("healthy-parent");
+        std::fs::create_dir_all(&healthy_parent).unwrap();
+        let healthy_anchor = healthy_parent.join("project");
+        std::os::unix::fs::symlink(data_root.join("ws-healthy"), &healthy_anchor).unwrap();
+
+        let legacy_parent = root.path().join("legacy-parent");
+        std::fs::create_dir_all(legacy_parent.join("tmp")).unwrap();
+        let dotdot_canonical = legacy_parent.join("project");
+        std::os::unix::fs::symlink(data_root.join("ws-dotdot"), &dotdot_canonical).unwrap();
+        let dotdot_raw = legacy_parent.join("tmp/../project");
+
+        // `missing` does not exist so `ws-unprovable` cannot prove identity,
+        // yet it must not abort startup for `ws-healthy` or `ws-dotdot`.
+        let unprovable_raw = legacy_parent.join("missing/../stale");
+
+        let mut config = test_config();
+        config.mount_path = data_root.clone();
+        config.backend_type = "btrfs-base".to_string();
+        config.btrfs_mount = Some(data_root.clone());
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+                data_root.clone(),
+                root.path().join("loop.img"),
+            ));
+
+        let initial = DaemonState::new(config.clone(), backend.clone(), state_dir.clone());
+        initial
+            .register_workspace(
+                "ws-healthy".into(),
+                healthy_anchor.clone(),
+                SnapshotIndex::new(healthy_anchor.clone()),
+            )
+            .unwrap();
+        initial.save_manifest().await.unwrap();
+
+        let mut manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        let base_entry = manifest.workspaces[0].clone();
+        let mut dotdot_entry = base_entry.clone();
+        dotdot_entry.ws_id = "ws-dotdot".into();
+        dotdot_entry.workspace_path = dotdot_raw.clone();
+        manifest.workspaces.push(dotdot_entry);
+        let mut unprovable_entry = base_entry;
+        unprovable_entry.ws_id = "ws-unprovable".into();
+        unprovable_entry.workspace_path = unprovable_raw.clone();
+        manifest.workspaces.push(unprovable_entry);
+
+        let rebuilt = DaemonState::rebuild_from_persisted(
+            &manifest,
+            config,
+            backend,
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .unwrap();
+        rebuilt.save_manifest().await.unwrap();
+        crate::util::ensure_symlinks(&rebuilt).await;
+
+        let healthy_ws = rebuilt.get_by_wsid("ws-healthy").unwrap();
+        assert!(rebuilt.has_watcher("ws-healthy"));
+        assert!(rebuilt
+            .detached_registration_error(&healthy_ws)
+            .await
+            .is_none());
+
+        let dotdot_ws = rebuilt.get_by_wsid("ws-dotdot").unwrap();
+        assert_eq!(dotdot_ws.read().await.path, dotdot_canonical);
+        assert!(rebuilt.has_watcher("ws-dotdot"));
+        assert!(rebuilt
+            .detached_registration_error(&dotdot_ws)
+            .await
+            .is_none());
+
+        let unprovable_ws = rebuilt.get_by_wsid("ws-unprovable").unwrap();
+        assert_eq!(unprovable_ws.read().await.path, unprovable_raw);
+        assert!(!rebuilt.has_watcher("ws-unprovable"));
+        assert!(rebuilt
+            .detached_registration_error(&unprovable_ws)
+            .await
+            .is_some());
+        assert!(std::fs::symlink_metadata(legacy_parent.join("stale")).is_err());
+
+        let saved = persist::load_state(&state_dir).unwrap().unwrap();
+        let saved_by_id: std::collections::HashMap<_, _> = saved
+            .workspaces
+            .into_iter()
+            .map(|e| (e.ws_id, e.workspace_path))
+            .collect();
+        assert_eq!(saved_by_id.get("ws-healthy"), Some(&healthy_anchor));
+        assert_eq!(saved_by_id.get("ws-dotdot"), Some(&dotdot_canonical));
+        assert_eq!(saved_by_id.get("ws-unprovable"), Some(&unprovable_raw));
+    }
+
+    #[tokio::test]
+    async fn legacy_data_root_dotdot_external_anchor_migrates_with_healthy_sibling_and_rejects_internal(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("ws-ckpt-data");
+        for ws_id in ["ws-healthy", "ws-escaped", "ws-shortcut"] {
+            std::fs::create_dir_all(data_root.join(ws_id)).unwrap();
+        }
+        std::fs::create_dir_all(data_root.join("sub")).unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let healthy_parent = root.path().join("healthy-parent");
+        std::fs::create_dir_all(&healthy_parent).unwrap();
+        let healthy_anchor = healthy_parent.join("project");
+        std::os::unix::fs::symlink(data_root.join("ws-healthy"), &healthy_anchor).unwrap();
+
+        let escaped_parent = root.path().join("escaped-parent");
+        std::fs::create_dir_all(&escaped_parent).unwrap();
+        let escaped_canonical = escaped_parent.join("project");
+        std::os::unix::fs::symlink(data_root.join("ws-escaped"), &escaped_canonical).unwrap();
+        let escaped_raw = data_root.join("../escaped-parent/project");
+
+        // Parent symlink + `..` whose lexical collapse looks internal (`M/ws-ckpt-data/project`)
+        // while its real canonical anchor (`/work/real/ws-ckpt-data/project`) is outside storage.
+        let external_work = root.path().join("work/real");
+        std::fs::create_dir_all(external_work.join("tmp")).unwrap();
+        std::fs::create_dir_all(external_work.join("ws-ckpt-data")).unwrap();
+        let shortcut_canonical = external_work.join("ws-ckpt-data/project");
+        std::os::unix::fs::symlink(data_root.join("ws-shortcut"), &shortcut_canonical).unwrap();
+        let shortcut_link = root.path().join("shortcut");
+        std::os::unix::fs::symlink(external_work.join("tmp"), &shortcut_link).unwrap();
+        let shortcut_raw = shortcut_link.join("../ws-ckpt-data/project");
+
+        let mut config = test_config();
+        config.mount_path = data_root.clone();
+        config.backend_type = "btrfs-base".to_string();
+        config.btrfs_mount = Some(data_root.clone());
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+                data_root.clone(),
+                root.path().join("loop.img"),
+            ));
+
+        let initial = DaemonState::new(config.clone(), backend.clone(), state_dir.clone());
+        initial
+            .register_workspace(
+                "ws-healthy".into(),
+                healthy_anchor.clone(),
+                SnapshotIndex::new(healthy_anchor.clone()),
+            )
+            .unwrap();
+        initial.save_manifest().await.unwrap();
+
+        // Persist legacy index + manifest entries for `ws-ckpt-data/../escaped-parent/project`
+        // and `M/shortcut/../ws-ckpt-data/project`.
+        let escaped_index_dir = initial.index_dir("ws-escaped");
+        std::fs::create_dir_all(&escaped_index_dir).unwrap();
+        index_store::save(&escaped_index_dir, &SnapshotIndex::new(escaped_raw.clone()))
+            .await
+            .unwrap();
+
+        let shortcut_index_dir = initial.index_dir("ws-shortcut");
+        std::fs::create_dir_all(&shortcut_index_dir).unwrap();
+        index_store::save(
+            &shortcut_index_dir,
+            &SnapshotIndex::new(shortcut_canonical.clone()),
+        )
+        .await
+        .unwrap();
+
+        let mut manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        let mut escaped_entry = manifest.workspaces[0].clone();
+        escaped_entry.ws_id = "ws-escaped".into();
+        escaped_entry.workspace_path = escaped_raw.clone();
+        let mut shortcut_entry = manifest.workspaces[0].clone();
+        shortcut_entry.ws_id = "ws-shortcut".into();
+        shortcut_entry.workspace_path = shortcut_raw.clone();
+        manifest.workspaces.push(escaped_entry);
+        manifest.workspaces.push(shortcut_entry);
+
+        let rebuilt = DaemonState::rebuild_from_persisted(
+            &manifest,
+            config.clone(),
+            backend.clone(),
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .expect("external canonical anchor via ws-ckpt-data/.. must not abort daemon startup");
+        rebuilt.save_manifest().await.unwrap();
+        crate::util::ensure_symlinks(&rebuilt).await;
+
+        let healthy_ws = rebuilt.get_by_wsid("ws-healthy").unwrap();
+        assert!(rebuilt.has_watcher("ws-healthy"));
+        assert!(rebuilt
+            .detached_registration_error(&healthy_ws)
+            .await
+            .is_none());
+
+        let escaped_ws = rebuilt.get_by_wsid("ws-escaped").unwrap();
+        assert_eq!(escaped_ws.read().await.path, escaped_canonical);
+        assert_eq!(
+            escaped_ws.read().await.index.workspace_path,
+            escaped_canonical
+        );
+        assert!(rebuilt.has_watcher("ws-escaped"));
+        assert!(rebuilt
+            .detached_registration_error(&escaped_ws)
+            .await
+            .is_none());
+
+        let shortcut_ws = rebuilt.get_by_wsid("ws-shortcut").unwrap();
+        assert_eq!(shortcut_ws.read().await.path, shortcut_canonical);
+        assert_eq!(
+            shortcut_ws.read().await.index.workspace_path,
+            shortcut_canonical
+        );
+        assert!(rebuilt.has_watcher("ws-shortcut"));
+        assert!(rebuilt
+            .detached_registration_error(&shortcut_ws)
+            .await
+            .is_none());
+
+        let saved_manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        let saved_by_id: std::collections::HashMap<_, _> = saved_manifest
+            .workspaces
+            .into_iter()
+            .map(|e| (e.ws_id, e.workspace_path))
+            .collect();
+        assert_eq!(saved_by_id.get("ws-healthy"), Some(&healthy_anchor));
+        assert_eq!(saved_by_id.get("ws-escaped"), Some(&escaped_canonical));
+        assert_eq!(saved_by_id.get("ws-shortcut"), Some(&shortcut_canonical));
+
+        let reloaded_index: SnapshotIndex = serde_json::from_str(
+            &std::fs::read_to_string(escaped_index_dir.join(INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reloaded_index.workspace_path, escaped_canonical);
+
+        // Genuine or unprovable internal storage paths (direct or via `..`) must remain rejected.
+        for internal_path in [
+            data_root.join("ws-evil"),
+            data_root.join("sub/../ws-evil"),
+            escaped_parent.join("../ws-ckpt-data/ws-evil"),
+            root.path().join("missing-shortcut/../ws-ckpt-data/ws-evil"),
+        ] {
+            let mut bad_manifest = persist::load_state(&state_dir).unwrap().unwrap();
+            let mut bad_entry = bad_manifest.workspaces[0].clone();
+            bad_entry.ws_id = "ws-evil".into();
+            bad_entry.workspace_path = internal_path.clone();
+            bad_manifest.workspaces.push(bad_entry);
+
+            let err = DaemonState::rebuild_from_persisted(
+                &bad_manifest,
+                config.clone(),
+                backend.clone(),
+                state_dir.clone(),
+                "persisted",
+            )
+            .await
+            .err()
+            .expect("genuine internal storage path must be rejected");
+            assert!(
+                format!("{err:#}").contains("outside backend storage"),
+                "unexpected error for {internal_path:?}: {err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_legacy_dotdot_recovers_with_canonical_index_or_preserves_index_across_shutdown_restart(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("data");
+        for ws_id in ["ws-recover", "ws-preserve", "ws-alias-preserve"] {
+            std::fs::create_dir_all(data_root.join(ws_id)).unwrap();
+        }
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let mut config = test_config();
+        config.mount_path = data_root.clone();
+        config.backend_type = "btrfs-base".to_string();
+        config.btrfs_mount = Some(data_root.clone());
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+                data_root.clone(),
+                root.path().join("loop.img"),
+            ));
+
+        // 1. Detached leaf symlink with real unredirected parent chain + canonical index:
+        //    migrates anchor, restores leaf symlink, and starts watcher.
+        let parent_ok = root.path().join("parent-ok");
+        std::fs::create_dir_all(parent_ok.join("tmp")).unwrap();
+        let canonical_ok = parent_ok.join("project");
+        let raw_ok = parent_ok.join("tmp/../project");
+
+        // 2. Detached leaf symlink with redirected `tmp` symlink + canonical index:
+        //    must stay quarantined without clobbering canonical `index.json` across shutdown/restart,
+        //    and recover cleanly once `tmp` is restored as a real directory.
+        let parent_redir = root.path().join("parent-redir");
+        std::fs::create_dir_all(&parent_redir).unwrap();
+        let redirected_target = root.path().join("redirected-target");
+        std::fs::create_dir_all(&redirected_target).unwrap();
+        std::os::unix::fs::symlink(&redirected_target, parent_redir.join("tmp")).unwrap();
+        let canonical_redir = parent_redir.join("project");
+        let raw_redir = parent_redir.join("tmp/../project");
+
+        // 3. Detached leaf symlink with legacy parent alias (`alias/project`) and canonical
+        //    `index.json` (`real/project`) when BOTH parent alias and leaf are missing:
+        //    must preserve canonical `index.json` across shutdown/restart, then migrate and
+        //    recover once `alias -> real` is restored.
+        let real_alias_parent = root.path().join("real-alias-parent");
+        std::fs::create_dir_all(&real_alias_parent).unwrap();
+        let missing_alias_parent = root.path().join("missing-alias-parent");
+        let canonical_alias = real_alias_parent.join("project");
+        let raw_alias = missing_alias_parent.join("project");
+
+        // Seed a minimal state.json template and both canonical index.json files.
+        let seed_parent = root.path().join("seed-parent");
+        std::fs::create_dir_all(&seed_parent).unwrap();
+        let seed_anchor = seed_parent.join("seed");
+        std::fs::create_dir_all(data_root.join("ws-seed")).unwrap();
+        std::os::unix::fs::symlink(data_root.join("ws-seed"), &seed_anchor).unwrap();
+        let initial = DaemonState::new(config.clone(), backend.clone(), state_dir.clone());
+        initial
+            .register_workspace(
+                "ws-seed".into(),
+                seed_anchor.clone(),
+                SnapshotIndex::new(seed_anchor),
+            )
+            .unwrap();
+        initial.save_manifest().await.unwrap();
+
+        let ok_index_dir = initial.index_dir("ws-recover");
+        std::fs::create_dir_all(&ok_index_dir).unwrap();
+        index_store::save(&ok_index_dir, &SnapshotIndex::new(canonical_ok.clone()))
+            .await
+            .unwrap();
+
+        let redir_index_dir = initial.index_dir("ws-preserve");
+        std::fs::create_dir_all(&redir_index_dir).unwrap();
+        index_store::save(
+            &redir_index_dir,
+            &SnapshotIndex::new(canonical_redir.clone()),
+        )
+        .await
+        .unwrap();
+
+        let alias_index_dir = initial.index_dir("ws-alias-preserve");
+        std::fs::create_dir_all(&alias_index_dir).unwrap();
+        index_store::save(
+            &alias_index_dir,
+            &SnapshotIndex::new(canonical_alias.clone()),
+        )
+        .await
+        .unwrap();
+
+        let mut manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        let template = manifest.workspaces.pop().unwrap();
+        let mut entry_ok = template.clone();
+        entry_ok.ws_id = "ws-recover".into();
+        entry_ok.workspace_path = raw_ok;
+        let mut entry_redir = template.clone();
+        entry_redir.ws_id = "ws-preserve".into();
+        entry_redir.workspace_path = raw_redir.clone();
+        let mut entry_alias = template;
+        entry_alias.ws_id = "ws-alias-preserve".into();
+        entry_alias.workspace_path = raw_alias.clone();
+        manifest.workspaces = vec![entry_ok, entry_redir, entry_alias];
+
+        // Startup cycle 1
+        let rebuilt1 = DaemonState::rebuild_from_persisted(
+            &manifest,
+            config.clone(),
+            backend.clone(),
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .unwrap();
+        rebuilt1.save_manifest().await.unwrap();
+        crate::util::ensure_symlinks(&rebuilt1).await;
+
+        let ok_ws = rebuilt1.get_by_wsid("ws-recover").unwrap();
+        assert_eq!(ok_ws.read().await.path, canonical_ok);
+        assert!(std::fs::symlink_metadata(&canonical_ok).is_ok());
+        assert!(rebuilt1.has_watcher("ws-recover"));
+        assert!(rebuilt1.detached_registration_error(&ok_ws).await.is_none());
+
+        let preserve_ws = rebuilt1.get_by_wsid("ws-preserve").unwrap();
+        assert_eq!(preserve_ws.read().await.path, raw_redir);
+        assert_eq!(
+            preserve_ws.read().await.index.workspace_path,
+            canonical_redir
+        );
+        assert!(!rebuilt1.has_watcher("ws-preserve"));
+        assert!(std::fs::symlink_metadata(&canonical_redir).is_err());
+        assert!(std::fs::symlink_metadata(redirected_target.join("project")).is_err());
+
+        let alias_preserve_ws = rebuilt1.get_by_wsid("ws-alias-preserve").unwrap();
+        assert_eq!(alias_preserve_ws.read().await.path, raw_alias);
+        assert_eq!(
+            alias_preserve_ws.read().await.index.workspace_path,
+            canonical_alias
+        );
+        assert!(!rebuilt1.has_watcher("ws-alias-preserve"));
+        assert!(std::fs::symlink_metadata(&canonical_alias).is_err());
+
+        // Simulate shutdown_daemon flushing every workspace index + manifest
+        for ws in &rebuilt1.all_workspaces() {
+            let guard = ws.read().await;
+            index_store::save(&rebuilt1.index_dir(&guard.ws_id), &guard.index)
+                .await
+                .unwrap();
+        }
+        rebuilt1.save_manifest().await.unwrap();
+
+        let redir_idx_after_shutdown: SnapshotIndex = serde_json::from_str(
+            &std::fs::read_to_string(redir_index_dir.join(INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            redir_idx_after_shutdown.workspace_path, canonical_redir,
+            "shutdown must preserve canonical index.json instead of overwriting with raw '..' path"
+        );
+        let alias_idx_after_shutdown: SnapshotIndex = serde_json::from_str(
+            &std::fs::read_to_string(alias_index_dir.join(INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            alias_idx_after_shutdown.workspace_path, canonical_alias,
+            "shutdown must preserve canonical index.json instead of overwriting with unverified alias"
+        );
+
+        // Startup cycle 2 (still redirected / alias still missing): index.json stays canonical across restart + shutdown
+        let manifest2 = persist::load_state(&state_dir).unwrap().unwrap();
+        let rebuilt2 = DaemonState::rebuild_from_persisted(
+            &manifest2,
+            config.clone(),
+            backend.clone(),
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .unwrap();
+        crate::util::ensure_symlinks(&rebuilt2).await;
+        assert!(!rebuilt2.has_watcher("ws-preserve"));
+        assert!(!rebuilt2.has_watcher("ws-alias-preserve"));
+        for ws in &rebuilt2.all_workspaces() {
+            let guard = ws.read().await;
+            index_store::save(&rebuilt2.index_dir(&guard.ws_id), &guard.index)
+                .await
+                .unwrap();
+        }
+        rebuilt2.save_manifest().await.unwrap();
+
+        let redir_idx_after_cycle2: SnapshotIndex = serde_json::from_str(
+            &std::fs::read_to_string(redir_index_dir.join(INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(redir_idx_after_cycle2.workspace_path, canonical_redir);
+        let alias_idx_after_cycle2: SnapshotIndex = serde_json::from_str(
+            &std::fs::read_to_string(alias_index_dir.join(INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(alias_idx_after_cycle2.workspace_path, canonical_alias);
+
+        // Startup cycle 3: restore `parent-redir/tmp` and `missing-alias-parent -> real-alias-parent`;
+        // preserved canonical indices enable full migration, symlink restoration, and watcher recovery.
+        std::fs::remove_file(parent_redir.join("tmp")).unwrap();
+        std::fs::create_dir(parent_redir.join("tmp")).unwrap();
+        std::os::unix::fs::symlink(&real_alias_parent, &missing_alias_parent).unwrap();
+        let manifest3 = persist::load_state(&state_dir).unwrap().unwrap();
+        let rebuilt3 = DaemonState::rebuild_from_persisted(
+            &manifest3,
+            config,
+            backend,
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .unwrap();
+        rebuilt3.save_manifest().await.unwrap();
+        crate::util::ensure_symlinks(&rebuilt3).await;
+
+        let recovered_ws = rebuilt3.get_by_wsid("ws-preserve").unwrap();
+        assert_eq!(recovered_ws.read().await.path, canonical_redir);
+        assert!(std::fs::symlink_metadata(&canonical_redir).is_ok());
+        assert!(rebuilt3.has_watcher("ws-preserve"));
+        assert!(rebuilt3
+            .detached_registration_error(&recovered_ws)
+            .await
+            .is_none());
+
+        let recovered_alias_ws = rebuilt3.get_by_wsid("ws-alias-preserve").unwrap();
+        assert_eq!(recovered_alias_ws.read().await.path, canonical_alias);
+        assert!(std::fs::symlink_metadata(&canonical_alias).is_ok());
+        assert!(rebuilt3.has_watcher("ws-alias-preserve"));
+        assert!(rebuilt3
+            .detached_registration_error(&recovered_alias_ws)
+            .await
+            .is_none());
+        let final_manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        let saved_alias = final_manifest
+            .workspaces
+            .iter()
+            .find(|w| w.ws_id == "ws-alias-preserve")
+            .unwrap();
+        assert_eq!(saved_alias.workspace_path, canonical_alias);
+    }
+
+    #[tokio::test]
+    async fn restart_with_redirected_parent_neither_creates_link_nor_rewrites_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let data_root = root.path().join("data");
+        let ws_id = "ws-redirected";
+        std::fs::create_dir_all(data_root.join(ws_id)).unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let real_parent = root.path().join("real-parent");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let anchor = real_parent.join("workspace");
+        std::os::unix::fs::symlink(data_root.join(ws_id), &anchor).unwrap();
+
+        let mut config = test_config();
+        config.mount_path = data_root.clone();
+        config.backend_type = "btrfs-base".to_string();
+        config.btrfs_mount = Some(data_root.clone());
+
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            data_root.clone(),
+            data_root.join("loop.img"),
+        ));
+        let initial = DaemonState::new(config.clone(), backend.clone(), state_dir.clone());
+        initial
+            .register_workspace(
+                ws_id.to_string(),
+                anchor.clone(),
+                SnapshotIndex::new(anchor.clone()),
+            )
+            .unwrap();
+        initial.save_manifest().await.unwrap();
+
+        // Simulate offline parent redirection: replace `real_parent` with a symlink
+        // to `redirected` while the daemon is stopped.
+        std::fs::remove_file(&anchor).unwrap();
+        std::fs::remove_dir(&real_parent).unwrap();
+        let redirected = root.path().join("redirected");
+        std::fs::create_dir_all(&redirected).unwrap();
+        std::os::unix::fs::symlink(&redirected, &real_parent).unwrap();
+
+        // Run the real restart sequence (`rebuild_from_persisted` -> `save_manifest`
+        // -> `util::ensure_symlinks`).
+        let manifest = persist::load_state(&state_dir).unwrap().unwrap();
+        let rebuilt = DaemonState::rebuild_from_persisted(
+            &manifest,
+            config,
+            backend,
+            state_dir.clone(),
+            "persisted",
+        )
+        .await
+        .unwrap();
+        rebuilt.save_manifest().await.unwrap();
+        crate::util::ensure_symlinks(&rebuilt).await;
+
+        assert!(
+            std::fs::symlink_metadata(redirected.join("workspace")).is_err(),
+            "restart must not create a workspace symlink inside the redirected directory"
+        );
+        let saved = persist::load_state(&state_dir).unwrap().unwrap();
+        assert_eq!(
+            saved.workspaces[0].workspace_path, anchor,
+            "restart must not rewrite state.json to the redirected parent target"
+        );
+        assert!(!rebuilt.has_watcher(ws_id));
+        assert!(!rebuilt.registration_is_live(ws_id, &anchor).await);
     }
 
     #[test]
@@ -3310,6 +5152,10 @@ mod tests {
 
     #[tokio::test]
     async fn gate_reobserves_after_a_fast_barrier_reply() {
+        use crate::fs_watcher::{activity_now_ms, quiescent_after, QUIET_WINDOW_MS};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
         // #9777 review: a barrier that replies after the gate sampled its
         // quiescence inputs must still disable the idle shortcut. The hook
         // releases the held reply between the sample and the readiness check,
@@ -3318,16 +5164,19 @@ mod tests {
         let (_root, state, anchor) = watcher_fixture();
         let watcher = crate::fs_watcher::WorkspaceWatcher::start(&anchor).expect("arm watch");
         let shared = std::sync::Arc::clone(watcher.shared());
+        let activity = watcher.last_activity();
         state.register_watcher("ws".to_string(), watcher);
-        // Let initial settling expire so only the fast reply can disable
-        // the idle shortcut in the check below.
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while shared.delivery_settling() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // Only the fast reply should disable the idle shortcut.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while shared.delivery_settling()
+                || !quiescent_after(activity.load(Ordering::Acquire), activity_now_ms())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("initial watcher settling did not end");
+        .expect("watcher did not become idle");
+        shared.freeze_settle_clock_for_test();
 
         let (release, held) = std::sync::mpsc::channel();
         shared.hold_barrier_reply_for_test(held);
@@ -3338,26 +5187,23 @@ mod tests {
             "a walk with no barrier must not be reported Safe"
         );
 
-        let (reply_at_tx, reply_at_rx) = std::sync::mpsc::channel();
         let hook_shared = std::sync::Arc::clone(&shared);
         shared.set_gate_sample_hook_for_test(Box::new(move || {
             release.send(()).unwrap();
             hook_shared.wait_until_walk_covered_for_test();
-            // Only time the quiet window after the barrier reply is recorded.
-            reply_at_tx.send(std::time::Instant::now()).unwrap();
+            assert!(hook_shared.delivery_settling());
         }));
+        // Only the gate's sleep advances virtual time. Scheduling delays
+        // during the synchronous barrier exchange cannot count as a wait.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
         assert_eq!(
             state.check_workspace_quiescent("ws", Some(&anchor)).await,
             Quiescence::Safe
         );
-        let elapsed = reply_at_rx
-            .try_recv()
-            .expect("gate never observed the barrier reply")
-            .elapsed();
         assert!(
-            elapsed >= std::time::Duration::from_millis(190),
-            "a barrier that replied after the sample must still disable the idle shortcut \
-             (took {elapsed:?} after the reply)"
+            start.elapsed() >= Duration::from_millis(QUIET_WINDOW_MS),
+            "a reply after sampling must force a full quiet window"
         );
     }
 
@@ -3413,5 +5259,35 @@ mod tests {
             state.check_workspace_quiescent("ws", Some(&anchor)).await,
             Quiescence::Safe
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backfill_legacy_owner_uid_persists_to_disk_before_live_loss() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let live_ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::create_dir_all(&live_ws).unwrap();
+        let expected_uid = std::fs::metadata(&live_ws).unwrap().uid();
+
+        let mut legacy_index = SnapshotIndex::new(live_ws.clone());
+        assert_eq!(legacy_index.owner_uid, None);
+        index_store::save(&index_dir, &legacy_index).await.unwrap();
+
+        backfill_and_persist_legacy_owner_uid(&index_dir, &live_ws, "ws-legacy", &mut legacy_index)
+            .await;
+        assert_eq!(legacy_index.owner_uid, Some(expected_uid));
+
+        // Simulate an abnormal daemon exit followed by removal of the live
+        // workspace: reloading index.json from disk still retains owner_uid.
+        std::fs::remove_dir_all(&live_ws).unwrap();
+        let on_disk = tokio::fs::read_to_string(index_dir.join(INDEX_FILE))
+            .await
+            .unwrap();
+        let reloaded: SnapshotIndex = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(reloaded.owner_uid, Some(expected_uid));
     }
 }

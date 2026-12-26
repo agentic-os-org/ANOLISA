@@ -105,7 +105,8 @@ resource.path == "/a\\b"    // 反斜杠
 
 本 Skill 只交付 Cedar 源码，不负责提交。下游可直接把源码保存为 UTF-8 的 `.cedar` 文件，
 用 `agent-sec-cli policy create --name <名称> --file <文件>.cedar` 导入；schema 引用缺省为
-`seccore.system` revision 3，也可用 `--schema-id`、`--schema-revision` 显式指定。只有使用
+`seccore.system` revision 3，也可用 `--schema-id`、`--schema-revision` 显式指定。
+`SecCore::Cgroup` 仅用于文件读写防护部署。只有使用
 `--language json` 或直接调用 RPC 时，才需要把源码放入 JSON 封装的 `content.text`，例如：
 
 ```json

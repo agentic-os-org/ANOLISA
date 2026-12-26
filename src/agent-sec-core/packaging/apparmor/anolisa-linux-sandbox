@@ -1,0 +1,9 @@
+# AppArmor 4 user namespace exception for the system helper.
+# Ubuntu reserves the profile name linux-sandbox for Bazel.
+# Keep the distribution's separate bubblewrap and child policies in force.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile anolisa-linux-sandbox /usr/bin/linux-sandbox flags=(unconfined) {
+  userns,
+}

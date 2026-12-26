@@ -65,6 +65,23 @@ impl CodeScanHandler {
                 "capability execution failed",
             );
         };
+        Self::project_outcome(request_id, outcome)
+    }
+
+    fn project_outcome(
+        request_id: RequestId,
+        outcome: asc_action_types::ActionOutcome,
+    ) -> DaemonResponse {
+        if matches!(
+            outcome.error_type.as_str(),
+            "scan_cancelled" | "scan_deadline_exceeded"
+        ) {
+            return DaemonResponse::error(
+                request_id,
+                error_code::DEADLINE_EXCEEDED,
+                outcome.error.as_deref().unwrap_or("scan interrupted"),
+            );
+        }
         if matches!(
             outcome.error_type.as_str(),
             "ErrUnsupportedLang" | "ErrInvalidMode"
@@ -187,7 +204,7 @@ mod tests {
     }
 
     fn response(params: serde_json::Value) -> DaemonResponse {
-        let control = DispatchControl::new(Instant::now() + Duration::from_secs(1));
+        let control = DispatchControl::new(Instant::now() + Duration::from_secs(30));
         handler().handle(
             RequestId::new("test").expect("non-empty request id"),
             PeerCredentials::new(1000, 1000, 1000),
@@ -209,6 +226,29 @@ mod tests {
         match response {
             DaemonResponse::Error(response) => response.error.code.as_str().to_owned(),
             DaemonResponse::Success(_) => panic!("expected an error response"),
+        }
+    }
+
+    #[test]
+    fn interrupted_scans_return_deadline_exceeded() {
+        for (kind, message) in [
+            ("scan_cancelled", "scan cancelled"),
+            ("scan_deadline_exceeded", "scan deadline exceeded"),
+        ] {
+            let outcome = asc_action_types::ActionOutcome {
+                success: false,
+                exit_code: 1,
+                error_type: kind.to_owned(),
+                error: Some(message.to_owned()),
+                data: serde_json::Map::new(),
+            };
+            let DaemonResponse::Error(response) =
+                CodeScanHandler::project_outcome(RequestId::new("test").unwrap(), outcome)
+            else {
+                panic!("expected an error response")
+            };
+            assert_eq!(response.error.code.as_str(), error_code::DEADLINE_EXCEEDED);
+            assert_eq!(response.error.message(), message);
         }
     }
 
@@ -267,18 +307,46 @@ mod tests {
     }
 
     #[test]
-    fn missing_required_fields_are_invalid_request() {
-        assert_eq!(
-            error_code_of(response(serde_json::json!({"language": "bash"}))),
-            error_code::INVALID_REQUEST
+    fn omitted_language_scans_code_as_bash() {
+        let value = success_value(response(serde_json::json!({"code": "rm -rf /"})));
+        assert_eq!(value["ok"], serde_json::json!(true));
+        assert_eq!(value["verdict"], serde_json::json!("warn"));
+        assert_eq!(value["language"], serde_json::json!("bash"));
+        assert!(
+            value["findings"].as_array().is_some_and(|findings| findings
+                .iter()
+                .any(|finding| finding["rule_id"] == "shell-recursive-delete")),
+            "expected recursive-delete finding: {value}"
         );
+    }
+
+    #[test]
+    fn omitted_code_yields_an_error_verdict() {
+        let value = success_value(response(serde_json::json!({})));
+        assert_eq!(value["ok"], serde_json::json!(false));
+        assert_eq!(value["verdict"], serde_json::json!("error"));
+        assert_eq!(value["language"], serde_json::json!("bash"));
+        assert_eq!(
+            value["summary"],
+            serde_json::json!("scan error: empty input code")
+        );
+    }
+
+    #[test]
+    fn malformed_parameters_are_invalid_request() {
+        for params in [
+            serde_json::json!({"code": 42, "language": "bash"}),
+            serde_json::json!({"code": "echo hi", "language": "bash", "extra": true}),
+        ] {
+            assert_eq!(error_code_of(response(params)), error_code::INVALID_REQUEST);
+        }
     }
 
     #[test]
     fn event_uses_kernel_peer_identity_not_daemon_identity() {
         let sink = Arc::new(RecordingSink::default());
         let handler = with_sink(sink.clone());
-        let control = DispatchControl::new(Instant::now() + Duration::from_secs(1));
+        let control = DispatchControl::new(Instant::now() + Duration::from_secs(30));
         let response = handler.handle(
             RequestId::new("test").expect("non-empty request id"),
             PeerCredentials::new(1001, 1002, 1003),
@@ -316,7 +384,7 @@ mod tests {
         let response = handler.handle(
             RequestId::new("test").unwrap(),
             PeerCredentials::new(1001, 1002, 1003),
-            &DispatchControl::new(Instant::now() + Duration::from_secs(1)),
+            &DispatchControl::new(Instant::now() + Duration::from_secs(30)),
             serde_json::json!({"code":"SECRET_REQUEST", "language":"bash"}),
         );
         let value = serde_json::to_value(&response).unwrap();

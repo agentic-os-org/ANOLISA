@@ -70,7 +70,7 @@ pub fn validate_policy_snapshot(
     use asc_policy_types::{Validate, authoring::PolicySource};
     policy.validate().map_err(PapError::InvalidPolicy)?;
     let rules = match &policy.template {
-        PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)?,
+        PolicySource::Cedar(source) => snapshot_registrations(source)?,
         PolicySource::SecCore(source) if source.uses_credentials() => {
             return Err(PapError::InvalidCedar(
                 "native credential snapshots are unsupported".into(),
@@ -91,6 +91,39 @@ pub fn validate_policy_snapshot(
         ));
     }
     Ok(())
+}
+
+// SQLite rechecks pinned snapshots on every read, including background scans.
+// Remember only successful, empty registration sets for the embedded schema.
+// Neither policy IDs nor revisions can prove that stored source is unchanged.
+fn snapshot_registrations(
+    source: &asc_policy_types::cedar::CedarPolicySource,
+) -> Result<Vec<asc_policy_cedar::http::CredentialRegistration>, PapError> {
+    use asc_policy_types::cedar::CedarSchemaReference;
+    use sha2::{Digest, Sha256};
+    use std::{collections::VecDeque, sync::Mutex};
+
+    // Bound retained metadata and keep policy text out of the cache.
+    const CAPACITY: usize = 64;
+    type Key = (CedarSchemaReference, [u8; 32]);
+    static EMPTY: Mutex<VecDeque<Key>> = Mutex::new(VecDeque::new());
+    let key = (source.schema.clone(), Sha256::digest(&source.text).into());
+    if EMPTY.lock().is_ok_and(|entries| entries.contains(&key)) {
+        return Ok(Vec::new());
+    }
+
+    // Never hold the lock across Cedar parsing. A poisoned cache is a miss.
+    let rules = asc_policy_cedar::http::registrations(source)?;
+    if rules.is_empty()
+        && let Ok(mut entries) = EMPTY.lock()
+        && !entries.contains(&key)
+    {
+        if entries.len() == CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(key);
+    }
+    Ok(rules)
 }
 
 /// Pin the bare statements that an operator can assign to a process Scope.
@@ -264,6 +297,14 @@ pub trait ScopeExecution: Send + Sync {
 
 /// Lifecycle of Scope-owned instance discovery.
 pub trait ScopeDiscovery: Send + Sync {
+    /// Returns the container selected by the trusted deployment configuration.
+    /// # Errors
+    /// Return `NotFound` if this integration does not support containers. Other
+    /// errors leave the configured target unknown and must not imply withdrawal.
+    fn configured_container(&self) -> Result<asc_policy_types::scope::ScopeSelector, PapError> {
+        Err(PapError::NotFound)
+    }
+
     /// Starts one worker from the stored assignment. On error no worker may remain.
     /// # Errors
     /// Rejects unavailable discovery or exhausted job capacity.
@@ -272,6 +313,15 @@ pub trait ScopeDiscovery: Send + Sync {
     /// # Errors
     /// Reports failure to stop the worker.
     fn stop(&self, id: &asc_foundation_types::ResourceId) -> Result<(), PapError>;
+}
+
+/// An inconclusive observation never authorizes a Binding mutation.
+#[derive(Clone, Copy)]
+pub enum ContainerIssue {
+    /// The target is starting and has no usable instance yet.
+    Waiting,
+    /// A fixed, non-sensitive explanation suitable for the Policy administrator.
+    Failed(&'static str),
 }
 
 /// Trusted discovery input; repository transactions own admission and deduplication.
@@ -284,6 +334,29 @@ pub trait ScopeBindingSink: Send + Sync {
         _id: &asc_foundation_types::ResourceId,
     ) -> Result<Option<u64>, PapError> {
         Ok(None)
+    }
+
+    /// Report an incomplete scan separately from a confirmed absence.
+    fn report_container_issue(
+        &self,
+        _id: &asc_foundation_types::ResourceId,
+        _generation: Option<u64>,
+        _issue: ContainerIssue,
+    ) {
+    }
+
+    /// Admits a verified cgroup instance, or a confirmed absence. Recheck
+    /// existing deployments once after recovery or losing the Pod watch.
+    /// # Errors
+    /// Returns a conflict for a stale generation or incompatible scope.
+    fn sync_cgroup_instance(
+        &self,
+        _id: &asc_foundation_types::ResourceId,
+        _instance: Option<&asc_policy_types::binding::CgroupIdentity>,
+        _generation: Option<u64>,
+        _recheck: bool,
+    ) -> Result<(), PapError> {
+        Err(PapError::Unavailable)
     }
 
     /// Current-round owner observations, keyed by pinned process identity.

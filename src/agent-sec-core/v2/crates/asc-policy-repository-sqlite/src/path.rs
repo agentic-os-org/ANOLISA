@@ -12,80 +12,66 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 mod tests;
 
-/// Selects a Policy database, repairing owned leaf permissions without creating files.
+/// Selects a Policy database without creating files or moving existing state.
 ///
-/// Validates ancestors before setting an owned leaf to 0700. Only unsafe primary
-/// ancestors permit fallback; an existing database must agree with the selection.
-/// An explicit path without a fallback still rejects an orphaned sidecar before
-/// any directory preparation, so interrupted database evidence is never
-/// reclaimed as a fresh database.
+/// With a state path, retain a safe legacy database only when it is the sole
+/// database. Without one, check only the explicit path. Check for orphaned
+/// sidecars before repairing permissions on the selected leaf.
+///
 /// # Errors
-/// Rejects conflicting databases, a selection that would bypass an existing
-/// database, unsafe directories, orphaned sidecars and ambiguous I/O failures.
+/// Rejects conflicting databases, unsafe directories, orphaned sidecars and
+/// ambiguous I/O failures.
 pub fn select_policy_database_path(
-    primary: &Path,
-    fallback: Option<&Path>,
+    legacy_or_explicit: &Path,
+    state: Option<&Path>,
 ) -> Result<PathBuf, RepositoryError> {
-    validate_database_path(primary)?;
-    let primary_directory = primary.parent().ok_or_else(|| invalid_path(primary))?;
-    let Some(fallback) = fallback.filter(|path| *path != primary) else {
-        // With no second candidate the orphan guard must still run: sidecars
-        // left by an interrupted write prove the primary was present, so a new
-        // database here would overwrite the only remaining copy of that state.
-        database_exists(primary)?;
-        directory(primary_directory, Access::Prepare)?;
-        return Ok(primary.into());
+    validate_database_path(legacy_or_explicit)?;
+    let legacy_exists = database_exists(legacy_or_explicit)?;
+    let Some(state) = state.filter(|path| *path != legacy_or_explicit) else {
+        return prepare_database_path(legacy_or_explicit);
     };
-    validate_database_path(fallback)?;
-    let primary_exists = database_exists(primary)?;
-    let fallback_exists = database_exists(fallback)?;
-    if primary_exists && fallback_exists {
+    validate_database_path(state)?;
+    let state_exists = database_exists(state)?;
+    if !legacy_exists {
+        return prepare_database_path(state);
+    }
+
+    let legacy = legacy_or_explicit;
+    if state_exists {
         return Err(unsafe_path(
-            primary,
+            legacy,
             format!(
-                "Policy databases exist at both A '{}' and B '{}'; refusing to choose or merge them; stop the daemon and explicitly resolve the authoritative database",
-                primary.display(),
-                fallback.display()
+                "Policy databases exist at both '{}' and '{}'. Stop the daemon, \
+                 back up both databases and their sidecars, and retain only the authoritative set.",
+                legacy.display(),
+                state.display()
             ),
         ));
     }
-    let primary_check = directory(primary_directory, Access::Prepare);
-    let (selected, reason) = match primary_check {
-        Ok(_) => (
-            primary,
-            "A's directory satisfies the safety requirements".to_owned(),
+
+    prepare_database_path(legacy).map_err(|error| match error {
+        RepositoryError::UnsafePath { path, reason } => unsafe_path(
+            &path,
+            format!(
+                "{reason}. Refusing to bypass existing Policy state. \
+                 Run systemctl stop agent-sec-core.service. Verify and back up the source. \
+                 Check that the destination is private and empty. \
+                 Run mv -n -- {} {} and move any matching -wal, -shm and -journal files. \
+                 Leave AGENT_SEC_DATA_DIR unset for this destination.",
+                legacy.display(),
+                state.display()
+            ),
         ),
-        Err(RepositoryError::UnsafePath { path, reason }) if path != primary_directory => {
-            let error = RepositoryError::UnsafePath { path, reason };
-            directory(
-                fallback.parent().ok_or_else(|| invalid_path(fallback))?,
-                Access::Prepare,
-            ).map_err(|fallback_error| unsafe_path(primary, format!(
-                "neither Policy database directory is usable; A '{}': {error}; B '{}': {fallback_error}; no database was created or migrated",
-                primary.display(), fallback.display()
-            )))?;
-            (fallback, format!("A's directory is unsafe: {error}"))
-        }
-        Err(error) => return Err(error),
-    };
-    let existing = if primary_exists {
-        Some(primary)
-    } else if fallback_exists {
-        Some(fallback)
-    } else {
-        None
-    };
-    if let Some(existing) = existing.filter(|path| *path != selected) {
-        return Err(unsafe_path(
-            existing,
-            format!(
-                "Policy database already exists at '{}', but directory checks select '{}' because {reason}; refusing to bypass existing Policy state or create an empty database; restore the previous directory configuration or explicitly migrate the database while the daemon is stopped",
-                existing.display(),
-                selected.display()
-            ),
-        ));
-    }
-    Ok(selected.into())
+        error => error,
+    })
+}
+
+fn prepare_database_path(path: &Path) -> Result<PathBuf, RepositoryError> {
+    directory(
+        path.parent().ok_or_else(|| invalid_path(path))?,
+        Access::Prepare,
+    )?;
+    Ok(path.into())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -5,7 +5,7 @@ use crate::{
     Result,
 };
 use aw_core::admission::{AdmittedStep, StepExecution};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{fs, sync::atomic::AtomicBool};
 
 pub(super) fn profile(
@@ -103,31 +103,18 @@ pub(super) fn configure(context: &LaunchContext<'_>) -> Result<()> {
 }
 
 pub(super) fn normalize(binding: &NativeContext, native: &Value) -> Result<Value> {
-    if native["hook_event_name"] != "AWFinalToolResult"
-        || native.get("aw_source").is_some()
-        || !native["tool_response"]["isError"].is_boolean()
-        || !native["tool_response"]["content"]
-            .as_array()
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .all(|item| item["type"] == "text" && item["text"].is_string())
-            })
-    {
-        return Err("Claude final gate requires text content and error status".into());
-    }
-    let mut payload = native.clone();
-    payload["hook_event_name"] = json!("PostToolUse");
-    let mut event =
-        super::sdk_tools::normalize_tools(binding, "tool.after", &payload, "claude-sdk")?;
-    event["name"] = json!("security.violation");
-    event["native"] = native.clone();
-    Ok(event)
+    super::sdk_tools::normalize_final(
+        binding,
+        native,
+        "claude-sdk",
+        "Claude final gate requires text content and error status",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn admission_requires_exact_sdk_cli_and_source_fingerprints() {
@@ -240,9 +227,7 @@ esac
                     .contains("on_error: block"));
             } else {
                 prepared.validate_steps(&steps).unwrap();
-                let launch = root.path().join(mode);
-                fs::create_dir(&launch).unwrap();
-                let files = crate::test_support::Artifacts(launch);
+                let files = crate::test_support::Artifacts::create(root.path().join(mode));
                 let plan = prepared
                     .configure(&LaunchContext {
                         files: &files,

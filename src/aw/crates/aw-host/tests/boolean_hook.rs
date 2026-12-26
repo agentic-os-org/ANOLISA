@@ -128,11 +128,14 @@ fn invalid_booleans_nonzero_exit_and_timeout_preserve_the_failure_action() {
 
 #[test]
 fn early_stdin_close_cannot_turn_incomplete_input_into_a_match_or_a_miss() {
-    for result in ["true", "false"] {
+    for result in ["printf true", "printf false", "exit 0", "exit 2"] {
         let fixture = Fixture::new();
         let mut value = document(&fixture);
+        if result.starts_with("exit") {
+            value["spec"]["providers"]["policy"]["reply"] = json!("decision");
+        }
         value["spec"]["providers"]["policy"]["transport"]["argv"] =
-            json!(["/bin/sh", "-c", format!("exec 0<&-; printf {result}")]);
+            json!(["/bin/sh", "-c", format!("exec 0<&-; {result}")]);
         let host = fixture.prepare(&value);
         let cancelled = AtomicBool::new(false);
         let mut input = event("tool.before", "normal");
@@ -144,6 +147,155 @@ fn early_stdin_close_cannot_turn_incomplete_input_into_a_match_or_a_miss() {
             .unwrap();
         assert!(matches!(invocation.result, Err(Failure::IncompleteInput)));
         assert_eq!(invocation.failure_action, Some(FailureAction::Block));
+    }
+}
+
+#[test]
+fn default_command_rejects_missing_decisions_and_preserves_the_boolean_limit() {
+    let fixture = Fixture::new();
+    let mut value = document(&fixture);
+    value["spec"]["providers"]["policy"]["transport"]["argv"] =
+        json!(["/bin/sh", "-c", "cat >/dev/null; cat reply"]);
+    let host = fixture.prepare(&value);
+    for reply in [
+        "",
+        "  ",
+        r#"{"decision":"allow"}"#,
+        &format!("{:>33}", "false"),
+    ] {
+        fs::write(fixture.0.join("reply"), reply).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let invocation = host
+            .event(
+                event("tool.before", "normal"),
+                Instant::now() + TIMEOUT,
+                &cancelled,
+            )
+            .unwrap()
+            .invoke("check")
+            .unwrap();
+        if reply.len() > 32 {
+            assert!(matches!(
+                invocation.result,
+                Err(Failure::Transport(aw_exec::Error::OutputLimit {
+                    limit: 32,
+                    ..
+                }))
+            ));
+        } else {
+            assert!(matches!(invocation.result, Err(Failure::Protocol(_))));
+        }
+        assert_eq!(invocation.failure_action, Some(FailureAction::Block));
+    }
+}
+
+#[test]
+fn command_decisions_preserve_admission_and_step_reasons() {
+    let fixture = Fixture::new();
+    let mut value = document(&fixture);
+    value["spec"]["providers"]["policy"]["reply"] = json!("decision");
+    value["spec"]["events"]["tool.before"]["steps"][0]["reason_code"] = json!("default");
+    value["spec"]["providers"]["policy"]["transport"]["argv"] = json!([
+        "/bin/sh",
+        "-c",
+        "cat >/dev/null; cat reply; cat diagnostic >&2; exit $(cat status)"
+    ]);
+    let host = fixture.prepare(&value);
+    let invoke = |name: &str, status: i32, stdout: &str, stderr: &[u8]| {
+        fs::write(fixture.0.join("reply"), stdout).unwrap();
+        fs::write(fixture.0.join("diagnostic"), stderr).unwrap();
+        fs::write(fixture.0.join("status"), status.to_string()).unwrap();
+        let step = if name == "tool.before" {
+            "check"
+        } else {
+            "record"
+        };
+        let cancelled = AtomicBool::new(false);
+        host.event(event(name, "normal"), Instant::now() + TIMEOUT, &cancelled)
+            .unwrap()
+            .invoke(step)
+            .unwrap()
+    };
+    let block = json!([{"type":"block","reason_code":"default"}]);
+    for (status, stdout, stderr, expected) in [
+        (0, "false", "", json!([])),
+        (
+            0,
+            "true",
+            "",
+            json!([{"type":"observe","reason_code":"default"},{"type":"block","reason_code":"default"}]),
+        ),
+        (0, "", "ignored", json!([])),
+        (0, " \n\t\r", "", json!([])),
+        (0, r#"{"decision":"allow"}"#, "", json!([])),
+        (0, r#"{"decision":"block"}"#, "", block.clone()),
+        (
+            0,
+            r#"{"decision":"block","reason":"denied","reason_code":"custom-1"}"#,
+            "",
+            json!([{"type":"block","reason_code":"custom-1","text":"denied"}]),
+        ),
+        (2, "", "", block.clone()),
+        (2, "\n", " \t ", block),
+        (
+            2,
+            "\t ",
+            "  denied \r\n",
+            json!([{"type":"block","reason_code":"default","text":"denied"}]),
+        ),
+    ] {
+        let result = invoke("tool.before", status, stdout, stderr.as_bytes());
+        assert_eq!(result.failure_action, None);
+        let StepOutput::Provider(outcome) = result.result.unwrap() else {
+            panic!("expected hook outcome")
+        };
+        assert_eq!(outcome.as_value()["effects"], expected);
+    }
+    for reply in [
+        r#"{}"#,
+        r#"[]"#,
+        r#"{"decision":false}"#,
+        r#"{"decision":"deny"}"#,
+        r#"{"decision":"allow","decision":"block"}"#,
+        r#"{"decision":"allow","reason":"text"}"#,
+        r#"{"decision":"allow","reason_code":"valid"}"#,
+        r#"{"decision":"allow","unknown":null}"#,
+        r#"{"decision":"block","unknown":true}"#,
+        r#"{"decision":"block","reason":null}"#,
+        r#"{"decision":"block","reason":42}"#,
+        r#"{"decision":"block","reason":""}"#,
+        r#"{"decision":"block","reason":"  "}"#,
+        r#"{"decision":"block","reason_code":null}"#,
+        r#"{"decision":"block","reason_code":1}"#,
+        r#"{"decision":"block","reason_code":""}"#,
+        r#"{"decision":"block","reason_code":"a/b"}"#,
+        &json!({"decision":"block","reason_code":"x".repeat(129)}).to_string(),
+        &" ".repeat(65537),
+    ] {
+        let result = invoke("tool.before", 0, reply, b"");
+        assert!(
+            matches!(result.result, Err(Failure::Protocol(_))),
+            "{reply}"
+        );
+        assert_eq!(result.failure_action, Some(FailureAction::Block));
+    }
+    for (status, stdout, stderr) in [(2, "false", &b""[..]), (2, "", b"\xff"), (1, "", b"denied")] {
+        assert!(matches!(
+            invoke("tool.before", status, stdout, stderr).result,
+            Err(Failure::Exit)
+        ));
+    }
+    assert!(matches!(
+        invoke("tool.before", 2, "", &vec![b'x'; 65537]).result,
+        Err(Failure::Protocol(_))
+    ));
+    for (status, stdout) in [(2, ""), (0, r#"{"decision":"block"}"#)] {
+        let result = invoke("tool.after", status, stdout, b"denied");
+        assert!(matches!(
+            result.result,
+            Err(Failure::Exit | Failure::Protocol(_))
+        ));
+        assert_eq!(result.failure_action, Some(FailureAction::Report));
     }
 }
 

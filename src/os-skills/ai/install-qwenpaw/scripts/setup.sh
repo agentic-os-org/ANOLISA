@@ -9,32 +9,90 @@
 set -euo pipefail
 
 # ── 参数校验 ──────────────────────────────────────────────
-DASHSCOPE_API_KEY="${1:-}"
-DINGTALK_CLIENT_ID="${2:-}"
-DINGTALK_CLIENT_SECRET="${3:-}"
-MODEL_NAME="${4:-qwen3-max}"
+usage() {
+  printf '%s\n' \
+    '用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]' \
+    '      bash setup.sh -h | --help' \
+    '' \
+    '必填参数:' \
+    '  百炼API_KEY        以 sk- 开头，从 https://bailian.console.aliyun.com/ 获取' \
+    '  钉钉CLIENT_ID      即 AppKey，从钉钉开发者后台获取' \
+    '  钉钉CLIENT_SECRET  即 AppSecret，从钉钉开发者后台获取' \
+    '' \
+    '可选参数:' \
+    '  模型名称           默认 qwen3-max，可选 qwen3-235b-a22b-thinking-2507, deepseek-v3.2 等' \
+    '  -h, --help         显示本帮助信息并退出'
+}
 
-if [ "$#" -gt 4 ] || [ -z "$DASHSCOPE_API_KEY" ] ||
-   [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
-  echo "用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]"
-  echo ""
-  echo "必填参数:"
-  echo "  百炼API_KEY        以 sk- 开头，从 https://bailian.console.aliyun.com/ 获取"
-  echo "  钉钉CLIENT_ID      即 AppKey，从钉钉开发者后台获取"
-  echo "  钉钉CLIENT_SECRET  即 AppSecret，从钉钉开发者后台获取"
-  echo ""
-  echo "可选参数:"
-  echo "  模型名称           默认 qwen3-max，可选 qwen3-235b-a22b-thinking-2507, deepseek-v3.2 等"
+_trim_ascii_ws() {
+  local _var="$1"
+  local _val="$2"
+  local _ws=$' \t\r\n'
+  while [[ -n "$_val" && "$_ws" == *"${_val:0:1}"* ]]; do
+    _val="${_val:1}"
+  done
+  while [[ -n "$_val" && "$_ws" == *"${_val: -1}"* ]]; do
+    _val="${_val:0:${#_val}-1}"
+  done
+  printf -v "$_var" '%s' "$_val"
+}
+
+_has_ws_or_ctrl() {
+  case "$1" in
+    *[$' \t\r\n\v\f\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f']*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+  usage
+  exit 0
+fi
+
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  usage >&2
   exit 1
 fi
 
-if [[ "$DASHSCOPE_API_KEY" != sk-* ]]; then
-  echo "错误: 百炼 API Key 应以 sk- 开头，请检查"
+RAW_MODEL_NAME="${4:-}"
+_trim_ascii_ws DASHSCOPE_API_KEY "$1"
+_trim_ascii_ws DINGTALK_CLIENT_ID "$2"
+_trim_ascii_ws DINGTALK_CLIENT_SECRET "$3"
+_trim_ascii_ws MODEL_NAME "$RAW_MODEL_NAME"
+
+if [ -z "$DASHSCOPE_API_KEY" ] ||
+   [ -z "$DINGTALK_CLIENT_ID" ] ||
+   [ -z "$DINGTALK_CLIENT_SECRET" ]; then
+  usage >&2
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [ "$#" -eq 4 ] && [ -n "$RAW_MODEL_NAME" ] && [ -z "$MODEL_NAME" ]; then
+  echo "错误: 模型名称不能为空白字符，请检查" >&2
+  exit 1
+fi
+MODEL_NAME="${MODEL_NAME:-qwen3-max}"
+
+if [[ "$DASHSCOPE_API_KEY" != sk-* ]] || [ "${#DASHSCOPE_API_KEY}" -le 3 ]; then
+  echo "错误: 百炼 API Key 应以 sk- 开头且包含有效密钥内容，请检查" >&2
+  exit 1
+fi
+
+for _field_entry in \
+  "百炼 API Key:$DASHSCOPE_API_KEY" \
+  "钉钉 Client ID:$DINGTALK_CLIENT_ID" \
+  "钉钉 Client Secret:$DINGTALK_CLIENT_SECRET" \
+  "模型名称:$MODEL_NAME"; do
+  if _has_ws_or_ctrl "${_field_entry#*:}"; then
+    echo "错误: ${_field_entry%%:*} 不能包含空白或控制字符，请检查" >&2
+    exit 1
+  fi
+done
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
@@ -46,54 +104,7 @@ echo "钉钉 Client ID: ${DINGTALK_CLIENT_ID:0:8}..."
 echo "模型: $MODEL_NAME"
 echo ""
 
-# ── 步骤 1: 检查并安装 uv ─────────────────────────────────
-echo "[1/6] 检查 uv..."
-uv_command=uv
-if command -v uv &>/dev/null; then
-  echo "  uv 已安装: $(uv --version 2>/dev/null)"
-else
-  echo "  uv 未安装，正在安装..."
-  if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
-    if ! command -v uv &>/dev/null && [ -x "$HOME/.local/bin/uv" ]; then
-      uv_command="$HOME/.local/bin/uv"
-    fi
-    echo "  uv 安装完成 (pip): $("$uv_command" --version 2>/dev/null)"
-  else
-    echo "  pip 安装失败，尝试官方脚本..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$PATH"
-    echo "  uv 安装完成 (script): $(uv --version 2>/dev/null)"
-  fi
-fi
-
-# ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
-echo "[2/6] 安装 QwenPaw..."
-# Non-login shells may not have read the PATH entry written by setup.
-if ! command -v qwenpaw &>/dev/null \
-  && [ -n "${QWENPAW_DIR:-}" ] \
-  && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
-  && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
-  export PATH="$PATH:${QWENPAW_DIR}/bin"
-fi
-if command -v qwenpaw &>/dev/null; then
-  echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
-else
-  if "$uv_command" pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
-    echo "  安装完成 (阿里云镜像)"
-  else
-    echo "  阿里云镜像安装失败，尝试官方脚本..."
-    curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
-  fi
-  export PATH="$HOME/.qwenpaw/bin:$PATH"
-  # 写入 bashrc（如果还没有的话）
-  if ! grep -q '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
-    echo 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"
-  fi
-  echo "  安装完成: $(qwenpaw --version 2>/dev/null || echo '请重新打开终端')"
-fi
-
-# ── 步骤 3: 创建目录结构 ──────────────────────────────────
-echo "[3/6] 创建目录结构..."
+# Reject symlinked state directories before uv, qwenpaw, or ~/.bashrc is touched.
 for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
   if [ -L "$qwenpaw_path" ]; then
     echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
@@ -106,6 +117,96 @@ for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/
     exit 1
   fi
 done
+
+# ── 步骤 1: 检查并安装 uv ─────────────────────────────────
+echo "[1/6] 检查 uv..."
+_probe_uv() {
+  local candidate="$1"
+  local out=""
+  if out="$("$candidate" --version 2>/dev/null)" && [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  return 1
+}
+uv_command=""
+uv_version=""
+if command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+  uv_command="uv"
+  echo "  uv 已安装: $uv_version"
+else
+  if command -v uv &>/dev/null; then
+    echo "  警告: 检测到 uv 但无法正常运行，尝试重新安装..." >&2
+  else
+    echo "  uv 未安装，正在安装..."
+  fi
+  if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
+    if [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+      uv_command="$HOME/.local/bin/uv"
+    elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+      uv_command="uv"
+    fi
+    if [ -n "$uv_command" ]; then
+      echo "  uv 安装完成 (pip): $uv_version"
+    fi
+  fi
+  if [ -z "$uv_command" ]; then
+    echo "  pip 安装失败或未获得可用 uv，尝试官方脚本..."
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"
+    if [ -x "$HOME/.local/bin/uv" ] && uv_version="$(_probe_uv "$HOME/.local/bin/uv")"; then
+      uv_command="$HOME/.local/bin/uv"
+    elif command -v uv &>/dev/null && uv_version="$(_probe_uv uv)"; then
+      uv_command="uv"
+    else
+      echo "错误: uv 安装后仍不可用，请手动安装 uv 并确保其在 PATH 中可执行" >&2
+      exit 1
+    fi
+    echo "  uv 安装完成 (script): $uv_version"
+  fi
+fi
+
+# ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
+echo "[2/6] 安装 QwenPaw..."
+# Non-login shells may not have read the PATH entry written by setup.
+if ! command -v qwenpaw &>/dev/null \
+  && [ -n "${QWENPAW_DIR:-}" ] \
+  && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
+  && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
+  export PATH="$PATH:${QWENPAW_DIR}/bin"
+fi
+if qwenpaw_version="$(qwenpaw --version 2>/dev/null)" && [ -n "$qwenpaw_version" ]; then
+  echo "  qwenpaw 已安装: $qwenpaw_version"
+else
+  uv_pip_args=(pip install qwenpaw)
+  if [ -z "${VIRTUAL_ENV:-}" ]; then
+    uv_pip_args+=(--system)
+  fi
+  if "$uv_command" "${uv_pip_args[@]}" --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
+    echo "  安装完成 (阿里云镜像)"
+  else
+    echo "  阿里云镜像安装失败，尝试官方脚本..."
+    curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
+  fi
+  export PATH="$HOME/.qwenpaw/bin:$PATH"
+  if ! qwenpaw_version="$(qwenpaw --version 2>/dev/null)" || [ -z "$qwenpaw_version" ]; then
+    echo "  错误: 安装后无法运行 qwenpaw --version，请检查 Python 环境和 PATH。" >&2
+    exit 1
+  fi
+  # 写入 bashrc（如果还没有的话）
+  if ! grep -qF -- '.qwenpaw/bin' "$HOME/.bashrc" 2>/dev/null; then
+    # A read-only ~/.bashrc must not abort the remaining steps under set -e.
+    if ! { { [ ! -s "$HOME/.bashrc" ] || [ -z "$(tail -c 1 "$HOME/.bashrc")" ] ||
+             printf '\n' >> "$HOME/.bashrc"; } &&
+           printf '%s\n' 'export PATH="$HOME/.qwenpaw/bin:$PATH"' >> "$HOME/.bashrc"; } 2>/dev/null; then
+      echo '  警告: 无法写入 ~/.bashrc，请手动添加: export PATH="$HOME/.qwenpaw/bin:$PATH"' >&2
+    fi
+  fi
+  echo "  安装完成: $qwenpaw_version"
+fi
+
+# ── 步骤 3: 创建目录结构 ──────────────────────────────────
+echo "[3/6] 创建目录结构..."
 mkdir -p "$QWENPAW_DIR/media"
 mkdir -p "$QWENPAW_DIR/active_skills"
 mkdir -p "$QWENPAW_DIR/customized_skills"
@@ -116,6 +217,21 @@ echo "  目录创建完成"
 # ── 步骤 4: 写入配置文件 ──────────────────────────────────
 echo "[4/6] 写入配置文件..."
 
+# Verify all required reference Markdown files exist and target paths are not directories before publishing configs.
+REQUIRED_MD_FILES=(AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md)
+for md_file in "${REQUIRED_MD_FILES[@]}"; do
+  src="$SKILL_DIR/reference/$md_file"
+  dest="$QWENPAW_DIR/$md_file"
+  if [ ! -f "$src" ]; then
+    echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
+  fi
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    echo "  错误: 参考文件目标路径是目录: $dest" >&2
+    exit 1
+  fi
+done
+
 # Stage all three files before replacing any working configuration.
 QP_DINGTALK_CLIENT_ID="$DINGTALK_CLIENT_ID" \
 QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
@@ -123,19 +239,78 @@ QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
 QP_MODEL_NAME="$MODEL_NAME" \
 python3 - "$SKILL_DIR/reference" "$QWENPAW_DIR" "$SECRET_DIR/providers" <<'PY'
 import json
+import math
 import os
 import sys
 import tempfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
-def render_template(template: Path, assignments: dict) -> str:
-    if not template.is_file():
-        raise SystemExit(f"错误: 找不到模板文件 {template}")
+def _validate_utf8_strings(data, template: Path) -> None:
+    stack = [("$", data)]
+    while stack:
+        location, value = stack.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise SystemExit(
+                    f"{template}: invalid UTF-8 surrogate at {location}"
+                ) from exc
+        elif isinstance(value, dict):
+            for key, item in reversed(list(value.items())):
+                if isinstance(key, str):
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise SystemExit(
+                            f"{template}: invalid UTF-8 surrogate in key at {location}"
+                        ) from exc
+                child = f"{location}.{key}" if location != "$" else str(key)
+                stack.append((child, item))
+        elif isinstance(value, list):
+            for idx in range(len(value) - 1, -1, -1):
+                stack.append((f"{location}[{idx}]", value[idx]))
+
+
+# The final check in step 5 repeats these two rules; keep them the same.
+# Their messages leave out the key and number, since output may be shared.
+def _exact_number(token: str) -> float:
+    # json accepts NaN and Infinity, and reads 1e400 as inf. Neither can be
+    # written back as valid JSON.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
     try:
+        # Compare values, not text: 1.10 and 1e-3 may be reformatted safely.
+        exact = Decimal(token) == Decimal(json.dumps(value))
+    except InvalidOperation:
+        exact = False
+    if not exact:
+        raise ValueError("JSON number would change when written back")
+    return value
+
+
+def _unique_keys(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key in one object")
+    return fields
+
+
+def render_template(template: Path, assignments: dict) -> str:
+    try:
+        if not template.is_file():
+            raise SystemExit(f"错误: 找不到模板文件 {template}")
         with template.open(encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            data = json.load(
+                fh,
+                object_pairs_hook=_unique_keys,
+                parse_constant=_exact_number,
+                parse_float=_exact_number,
+            )
+    except (ValueError, OSError) as exc:
         raise SystemExit(f"{template}: {exc}") from exc
 
     for dotted_key, env_var in assignments.items():
@@ -148,7 +323,8 @@ def render_template(template: Path, assignments: dict) -> str:
         if not isinstance(cursor, dict) or parts[-1] not in cursor:
             raise SystemExit(f"{template}: missing key path: {dotted_key}")
         cursor[parts[-1]] = os.environ[env_var]
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    _validate_utf8_strings(data, template)
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 reference, workspace, providers = map(Path, sys.argv[1:])
@@ -173,12 +349,18 @@ configs = (
     ),
 )
 
+rendered_err_target = None
+rendered = []
 staged = {}
 try:
     for template, dest, assignments in configs:
+        rendered_err_target = dest
         if not dest.is_symlink() and dest.is_dir():
             raise SystemExit(f"错误: 配置文件路径是目录: {dest}")
-        payload = render_template(template, assignments)
+        rendered.append((dest, render_template(template, assignments)))
+
+    for dest, payload in rendered:
+        rendered_err_target = dest
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -197,23 +379,33 @@ try:
 
     # Each rename is atomic. A crash between renames can still leave a mixed set.
     for _, dest, _ in configs:
+        rendered_err_target = dest
         os.replace(staged[dest], dest)
         del staged[dest]
+except OSError as exc:
+    raise SystemExit(f"{rendered_err_target}: {exc}") from exc
 finally:
     for tmp_name in staged.values():
         try:
             os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
+        except OSError as unlink_err:
+            print(
+                f"警告: 清理临时配置文件失败 {tmp_name}: {unlink_err}",
+                file=sys.stderr,
+            )
 PY
 echo "  config.json 已写入"
 echo "  dashscope.json 已写入"
 echo "  active_model.json 已写入"
 
 # 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）
-for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md; do
+for md_file in "${REQUIRED_MD_FILES[@]}"; do
   src="$SKILL_DIR/reference/$md_file"
   dest="$QWENPAW_DIR/$md_file"
+  if [ ! -L "$dest" ] && [ -d "$dest" ]; then
+    echo "  错误: 参考文件目标路径是目录: $dest" >&2
+    exit 1
+  fi
   if [ -f "$src" ]; then
     tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
     if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
@@ -223,7 +415,8 @@ for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md;
       exit 1
     fi
   else
-    echo "  警告: 找不到 $src，跳过"
+    echo "  错误: 找不到参考文件 $src" >&2
+    exit 1
   fi
 done
 echo "  Markdown 文件已复制"
@@ -251,9 +444,25 @@ done
 
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
-  if python3 -c 'import json, sys
+  if python3 -c 'import json, math, sys
+from decimal import Decimal
+def exact_number(token):
+    value = float(token)
+    if not math.isfinite(value) or Decimal(token) != Decimal(json.dumps(value)):
+        raise ValueError("number cannot be kept")
+    return value
+def unique_keys(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate key")
+    return fields
 with open(sys.argv[1], encoding="utf-8-sig") as fh:
-    json.load(fh)' "$jf" 2>/dev/null; then
+    json.load(
+        fh,
+        object_pairs_hook=unique_keys,
+        parse_constant=exact_number,
+        parse_float=exact_number,
+    )' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"
@@ -269,20 +478,187 @@ fi
 
 # ── 步骤 6: 启动服务 ─────────────────────────────────────
 echo "[6/6] 启动服务..."
-
-# 先停掉旧进程（如果有）
-if pgrep -f "qwenpaw app" > /dev/null 2>&1; then
-  echo "  停止已有 QwenPaw 进程..."
-  kill $(pgrep -f "qwenpaw app") 2>/dev/null || true
-  sleep 2
-fi
-
-if [ -L "$QWENPAW_DIR/qwenpaw.log" ]; then
-  echo "错误: 日志文件不能是符号链接: $QWENPAW_DIR/qwenpaw.log" >&2
+PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
+if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
+  echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
   exit 1
+fi
+if [ -L "$QWENPAW_DIR/qwenpaw.log" ] || [ -d "$QWENPAW_DIR/qwenpaw.log" ]; then
+  echo "错误: 日志文件不能是符号链接或目录: $QWENPAW_DIR/qwenpaw.log" >&2
+  exit 1
+fi
+# 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）
+OLD_QWENPAW_PID="$(python3 - "$PID_FILE" "$$" "$PPID" <<'PY'
+import os, re, stat, subprocess, sys
+from pathlib import Path
+def _is_qwenpaw_app(args_str, argv):
+    tokens = argv if argv is not None else args_str.split()
+    while tokens and os.path.basename(tokens[0]) in ("nohup", "env"):
+        is_env = os.path.basename(tokens[0]) == "env"
+        tokens = tokens[1:]
+        after_dd = False
+        while tokens:
+            tok = tokens[0]
+            if after_dd:
+                if "=" in tok and not tok.startswith("=") and "/" not in tok.split("=", 1)[0]:
+                    tokens = tokens[1:]
+                    continue
+                break
+            if tok == "--":
+                tokens = tokens[1:]
+                if is_env:
+                    after_dd = True
+                    continue
+                break
+            if not is_env:
+                break
+            if tok in ("--unset", "--chdir", "--argv0", "--env0-from"):
+                tokens = tokens[2:]
+            elif tok.startswith(("--unset=", "--chdir=", "--argv0=", "--env0-from=")):
+                tokens = tokens[1:]
+            elif tok == "--split-string" or tok.startswith("--split-string="):
+                return False
+            elif tok == "-" or tok in ("--ignore-environment", "--null", "--debug", "--list-signal-handling", "--block-signal", "--default-signal", "--ignore-signal") or tok.startswith(("--block-signal=", "--default-signal=", "--ignore-signal=")):
+                tokens = tokens[1:]
+            elif tok.startswith("--"):
+                return False
+            elif tok.startswith("-"):
+                step = 1
+                for k, ch in enumerate(tok[1:]):
+                    if ch == "S":
+                        return False
+                    if ch in ("u", "C", "a"):
+                        if k + 1 == len(tok[1:]):
+                            step = 2
+                        break
+                    if ch not in ("i", "0", "v"):
+                        return False
+                tokens = tokens[step:]
+            elif "=" in tok and not tok.startswith("=") and "/" not in tok.split("=", 1)[0]:
+                tokens = tokens[1:]
+            else:
+                break
+    if len(tokens) < 2:
+        return False
+    exe = os.path.basename(tokens[0])
+    if exe == "qwenpaw":
+        return tokens[1] == "app"
+    is_py = exe.lower() in ("python", "pypy3") or exe.lower().startswith("python3")
+    is_sh = exe in ("sh", "bash", "dash", "zsh")
+    idx = 1 if (is_py or is_sh) else None
+    while idx is not None and idx < len(tokens):
+        flag = tokens[idx]
+        if flag == "--":
+            idx += 1
+            break
+        if flag == "-":
+            return False
+        if is_py:
+            if not flag.startswith("-"):
+                break
+            if flag == "--check-hash-based-pycs":
+                idx += 2
+            elif flag.startswith("--"):
+                return False
+            else:
+                step = 1
+                for k, ch in enumerate(flag[1:]):
+                    if ch in ("c", "m"):
+                        return False
+                    if ch in ("W", "X", "Q"):
+                        if k + 1 == len(flag[1:]):
+                            step = 2
+                        break
+                    if ch not in ("b", "B", "d", "E", "i", "I", "O", "P", "q", "s", "S", "u", "v", "x", "t"):
+                        return False
+                idx += step
+        else:
+            if not flag.startswith(("-", "+")):
+                break
+            if flag == "+":
+                return False
+            if flag in ("--init-file", "--rcfile"):
+                idx += 2
+            elif flag.startswith(("--init-file=", "--rcfile=")):
+                idx += 1
+            elif flag in ("--debug", "--debugger", "--login", "--noediting", "--noprofile", "--norc", "--no-rcs", "--posix", "--restricted", "--verbose"):
+                idx += 1
+            elif flag.startswith("--"):
+                return False
+            else:
+                cluster = flag[1:]
+                step = 1
+                for k, ch in enumerate(cluster):
+                    if ch in ("c", "s", "D") or (flag.startswith("-") and ch == "n"):
+                        return False
+                    if ch == "o":
+                        glued = exe == "zsh" and k + 1 < len(cluster)
+                        if glued:
+                            opt_name = cluster[k + 1:]
+                        else:
+                            if idx + step >= len(tokens):
+                                return False
+                            opt_name = tokens[idx + step]
+                        if exe == "zsh":
+                            norm = opt_name.lower().replace("_", "").replace("-", "")
+                            neg = flag.startswith("+")
+                            if norm.startswith("no") and norm[2:] in ("shinstdin", "stdin", "exec"):
+                                neg = not neg
+                                norm = norm[2:]
+                            if (norm in ("shinstdin", "stdin") and not neg) or (norm == "exec" and neg):
+                                return False
+                        elif flag.startswith("-") and opt_name == "noexec":
+                            return False
+                        if glued:
+                            break
+                        step += 1
+                    elif ch == "O" and exe == "bash":
+                        step += 1
+                idx += step
+    if idx is not None and idx + 1 < len(tokens) and os.path.basename(tokens[idx]) == "qwenpaw" and tokens[idx + 1] == "app":
+        return True
+    if argv is None:
+        # Handle space-containing executable/script paths when ps joins argv with spaces.
+        for j in range(1, len(tokens)):
+            if tokens[j] == "app" and any(os.path.basename(c) == "qwenpaw" and os.path.isfile(c) for c in ([" ".join(tokens[:j])] + ([" ".join(tokens[idx:j])] if idx is not None and idx < j else []))):
+                return True
+    return False
+def _read_process_info(pid):
+    try:
+        proc = subprocess.run(["ps", "-ww", "-o", "uid=,args=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, check=False)
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()] if proc.returncode == 0 else []
+        parts = lines[0].split(None, 1) if lines else []
+        return (int(parts[0]), parts[1], None) if len(parts) == 2 and parts[0].isdigit() else None
+    except OSError:
+        try:
+            proc_dir = Path("/proc") / str(pid)
+            argv = [arg.decode("utf-8", "surrogateescape") for arg in (proc_dir / "cmdline").read_bytes().split(b"\x00") if arg]
+            return (proc_dir.stat().st_uid, " ".join(argv), argv) if argv else None
+        except OSError:
+            return None
+pid_path, excluded = Path(sys.argv[1]), {os.getpid(), os.getppid(), int(sys.argv[2]), int(sys.argv[3])}
+try:
+    raw_pid = pid_path.read_bytes()[:64].strip() if stat.S_ISREG(os.lstat(pid_path).st_mode) else b""
+except OSError:
+    raw_pid = b""
+if re.fullmatch(rb"[0-9]+", raw_pid) and int(raw_pid) > 1 and int(raw_pid) not in excluded:
+    info = _read_process_info(int(raw_pid))
+    if info is not None and info[0] == os.getuid() and _is_qwenpaw_app(info[1], info[2]):
+        print(int(raw_pid))
+PY
+)"
+if [ -n "$OLD_QWENPAW_PID" ]; then
+  echo "  停止已有 QwenPaw 进程 (PID: $OLD_QWENPAW_PID)..."
+  kill "$OLD_QWENPAW_PID" 2>/dev/null || true
+  sleep 2
 fi
 nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
 QWENPAW_PID=$!
+tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")"
+if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$QWENPAW_PID" > "$tmp_pid" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_pid" "$PID_FILE"); then
+  rm -f "$tmp_pid"
+  exit 1
+fi
 echo "  QwenPaw 已启动 (PID: $QWENPAW_PID)"
 echo "  等待服务就绪..."
 sleep 5
@@ -301,6 +677,7 @@ echo "=============================="
 echo ""
 echo "服务地址:  http://localhost:8088/"
 echo "日志文件:  $QWENPAW_DIR/qwenpaw.log"
+echo "PID 文件:  $PID_FILE"
 echo "停止服务:  kill $QWENPAW_PID"
 echo ""
 echo "在钉钉中搜索你的机器人名称即可开始对话。"

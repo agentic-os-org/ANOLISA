@@ -9,11 +9,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ChangeType, CleanupRetention, ConfigReport, DiffEntry,
-    EffectivePolicy, GlobalPolicySnapshot, GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2,
-    GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2, PolicyFieldOp, RecoveryPreview, Request,
-    Response, SnapshotEntry, SnapshotListItem, SnapshotMeta, StatusReport,
-    WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy,
+    decode_payload, encode_frame, ChangeType, CleanupPreview, CleanupRetention, ConfigReport,
+    DiffEntry, EffectivePolicy, GlobalPolicySnapshot, GuardedCheckpointEvidenceV2,
+    GuardedCheckpointOutcomeV2, GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2, PolicyFieldOp,
+    RecoveryPreview, Request, Response, SnapshotEntry, SnapshotListItem, SnapshotMeta,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy, WorkspaceTreeNode,
 };
 
 /// Helper: create a temporary socket path using tempfile
@@ -60,6 +60,18 @@ async fn mock_server_handle(mut stream: tokio::net::UnixStream) {
     let response = match request {
         Request::Init { workspace } => Response::InitOk {
             ws_id: format!("ws-{}", &workspace[..6.min(workspace.len())]),
+        },
+        Request::Fork {
+            destination,
+            snapshot,
+            ..
+        } => Response::ForkOk {
+            ws_id: "ws-forked".to_string(),
+            path: destination,
+            source_ws_id: "ws-source".to_string(),
+            source_snapshot_id: snapshot,
+            initial_snapshot_id: "fork-initial".to_string(),
+            warnings: Vec::new(),
         },
         Request::Checkpoint { .. } => Response::CheckpointOk {
             snapshot_id: "msg1-step0".to_string(),
@@ -109,6 +121,18 @@ async fn mock_server_handle(mut stream: tokio::net::UnixStream) {
         },
         Request::Cleanup { .. } => Response::CleanupOk {
             removed: vec!["msg1-step0".to_string()],
+        },
+        Request::CleanupPreview { workspace, keep } => Response::CleanupPreviewOk {
+            preview: CleanupPreview {
+                ws_id: workspace,
+                keep: keep.unwrap_or(20),
+                remove_count: 0,
+                remove: Vec::new(),
+                retain_count: 0,
+                oldest_retained: None,
+                pinned_count: 0,
+                missing_count: 0,
+            },
         },
         Request::Config => Response::ConfigOk {
             config: ConfigReport {
@@ -335,6 +359,34 @@ async fn mock_server_handle(mut stream: tokio::net::UnixStream) {
                 caller_uid: 1000,
                 outcome: GuardedRollbackOutcomeV2::Started,
             }),
+        },
+        Request::WorkspaceList => Response::WorkspaceListOk { nodes: vec![] },
+        Request::SnapshotTree { workspace, .. } => Response::SnapshotTreeOk {
+            ws_id: workspace,
+            nodes: vec![],
+        },
+        Request::ManageWorkspace { .. } => Response::Error {
+            code: ws_ckpt_common::ErrorCode::InvalidPath,
+            message: "no workspace selected".into(),
+        },
+        Request::WorkspaceTree { .. } => Response::WorkspaceTreeOk {
+            target_ws_id: "ws-child".to_string(),
+            root_ws_id: "ws-root".to_string(),
+            nodes: vec![WorkspaceTreeNode {
+                recovery_pending: false,
+                retained_at: None,
+                reconnected_from: None,
+                source_available: false,
+                snapshot_count: 0,
+                ws_id: "ws-child".to_string(),
+                path: "/tmp/child".to_string(),
+                depth: 1,
+                source_ws_id: Some("ws-root".to_string()),
+                source_snapshot_id: Some("snap-a".to_string()),
+                source_registered: true,
+                target: true,
+            }],
+            warnings: vec![],
         },
     };
 

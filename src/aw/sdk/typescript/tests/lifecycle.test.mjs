@@ -1,109 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  mkdtemp,
-  mkdir,
-  writeFile,
-  readFile,
-  rm,
-  rename,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { once } from "node:events";
-import { Admission, AwError, Instance, Task } from "../src/client.mjs";
+import { rename } from "node:fs/promises";
+import { bindings, makeClient, payload, setup } from "./cleanup-fixture.mjs";
+import { Admission, AwError, Task } from "../src/client.mjs";
 import { TaskScope } from "../src/task-scope.mjs";
 import { rpc } from "../src/transport.mjs";
-const binary =
-  process.env.AW_TEST_BINARY ??
-  fileURLToPath(new URL("../../../target/debug/aw", import.meta.url));
-const config = {
-  apiVersion: "aw/v1alpha1",
-  kind: "AWConfiguration",
-  metadata: { name: "sdk" },
-  spec: {
-    daemon: { startup: "on_demand", endpoint: "auto", state_dir: "auto" },
-    execution: { guarantee: "native_hook", default_event_budget_ms: 1000 },
-    audit: { enabled: true, payload: "metadata_only" },
-    agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
-    providers: {},
-    events: Object.fromEntries(
-      ["tool.before", "tool.after"].map((name) => [
-        name,
-        { enabled: true, required: false, steps: [] },
-      ]),
-    ),
-  },
-};
-async function setup(configure = () => {}) {
-  const directory = await mkdtemp(join(tmpdir(), "aw-sdk-test-"));
-  const state = join(directory, "state");
-  await mkdir(state, { mode: 0o700 });
-  const file = join(directory, "config.json");
-  const document = structuredClone(config);
-  configure(document);
-  await writeFile(file, JSON.stringify(document));
-  const endpoint = join(state, "aw.sock");
-  let service;
-  return {
-    endpoint,
-    async start() {
-      service = spawn(
-        binary,
-        ["service", "serve", "--config", file, "--state-dir", state],
-        { stdio: "ignore" },
-      );
-      for (let i = 0; i < 100; i++) {
-        try {
-          await rpc(endpoint, null, { method: "status" }, 1000);
-          return;
-        } catch (error) {
-          if (!error.unavailable) throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      throw Error("service readiness deadline");
-    },
-    async stop() {
-      if (service && service.exitCode === null) {
-        const done = once(service, "exit");
-        service.kill("SIGTERM");
-        await done;
-      }
-    },
-    async close() {
-      await this.stop();
-      await rm(directory, { recursive: true });
-    },
-  };
+
+function instance(endpoint, options) {
+  return makeClient(endpoint, { availability: "native_fallback", ...options });
 }
-function instance(endpoint, options = {}) {
-  return new Instance({
-    endpoint,
-    target: "app",
-    availability: "native_fallback",
-    timeoutMs: 1500,
-    capabilities: {
-      adapter: "qoder-sdk",
-      version: "public-hooks/v1",
-      entrypoint: "sdk-worker",
-      events: { "tool.before": ["observe"], "tool.after": ["observe"] },
-    },
-    install: async () => true,
-    ...options,
-  });
-}
-const contract = JSON.parse(
-  await readFile(
-    new URL("../../tests/fixtures/contract.json", import.meta.url),
-  ),
-);
-const payload = () => ({
-  ...structuredClone(contract.native_before),
-  cwd: process.cwd(),
-});
 
 test(
   "absence, transport loss and recovery affect only new tasks",
@@ -199,8 +104,7 @@ test(
       assert(!client.tasks.has(task));
       await client.close();
       assert.equal(
-        (await rpc(server.endpoint, null, { method: "status" }, 500)).result
-          .bindings,
+        await bindings(server.endpoint, 500),
         0,
       );
     } finally {
@@ -446,8 +350,7 @@ test(
       assert(task.closed);
       assert(!client.tasks.has(task));
       assert.equal(
-        (await rpc(server.endpoint, null, { method: "status" }, 500)).result
-          .bindings,
+        await bindings(server.endpoint, 500),
         0,
       );
     } finally {
@@ -479,7 +382,7 @@ test(
       assert.equal((await task.invoke(task.routes.hooks[0], payload())).code, 0);
       await client.close();
       assert.equal(
-        (await rpc(server.endpoint, null, { method: "status" }, 500)).result.bindings,
+        await bindings(server.endpoint, 500),
         0,
       );
     } finally {
@@ -528,12 +431,12 @@ test(
       );
       await scope.close();
       assert.equal(
-        (await rpc(server.endpoint, null, { method: "status" }, 500)).result.bindings,
+        await bindings(server.endpoint, 500),
         1,
       );
       await client.close();
       assert.equal(
-        (await rpc(server.endpoint, null, { method: "status" }, 500)).result.bindings,
+        await bindings(server.endpoint, 500),
         0,
       );
     } finally {

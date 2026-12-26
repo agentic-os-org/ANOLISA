@@ -89,13 +89,11 @@ fn step(
 }
 
 fn command(fixture: &Fixture) -> Command {
-    let mut command = fixture.command();
+    let mut command = fixture.agent_command("run", "openclaw");
     // Exercise installations where Node exists only on the test runner's PATH.
     command.env("PATH", fixture.root.join("home"));
     command
-        .args(["run", "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "openclaw", "--native-settings"])
+        .arg("--native-settings")
         .arg(fixture.root.join("native.json"))
         .arg("--native-state-dir")
         .arg(fixture.root.join("profile"));

@@ -92,6 +92,16 @@ pub struct DeploymentProfile {
     pub session_start_hint: bool,
 }
 
+impl DeploymentProfile {
+    fn service(capabilities: AdapterCapabilities) -> Self {
+        Self {
+            capabilities,
+            requires_service: true,
+            session_start_hint: false,
+        }
+    }
+}
+
 struct ProfileDefinition {
     name: &'static str,
     build: fn() -> DeploymentProfile,
@@ -131,11 +141,7 @@ const PROFILES: &[ProfileDefinition] = &[
     },
     ProfileDefinition {
         name: "qoder-bash-approvals",
-        build: || DeploymentProfile {
-            capabilities: crate::adapters::qoder_sdk::approval::capabilities(),
-            requires_service: true,
-            session_start_hint: false,
-        },
+        build: || DeploymentProfile::service(crate::adapters::qoder_sdk::approval::capabilities()),
     },
     ProfileDefinition {
         name: "qwenpaw-installed-native-hooks",
@@ -164,27 +170,15 @@ const PROFILES: &[ProfileDefinition] = &[
     },
     ProfileDefinition {
         name: "qwenpaw-tool-approvals",
-        build: || DeploymentProfile {
-            capabilities: super::adapters::qwenpaw::approval_capabilities(),
-            requires_service: true,
-            session_start_hint: false,
-        },
+        build: || DeploymentProfile::service(super::adapters::qwenpaw::approval_capabilities()),
     },
     ProfileDefinition {
         name: "codex-gateway-hooks",
-        build: || DeploymentProfile {
-            capabilities: codex_gateway_sdk(),
-            requires_service: true,
-            session_start_hint: false,
-        },
+        build: || DeploymentProfile::service(codex_gateway_sdk()),
     },
     ProfileDefinition {
         name: "codex-gateway-approvals",
-        build: || DeploymentProfile {
-            capabilities: codex_approval_sdk(),
-            requires_service: true,
-            session_start_hint: false,
-        },
+        build: || DeploymentProfile::service(codex_approval_sdk()),
     },
     ProfileDefinition {
         name: "deepseek-cordis-hooks",
@@ -214,18 +208,14 @@ const PROFILES: &[ProfileDefinition] = &[
     // cleanup, so AW must be available for every admitted Task.
     ProfileDefinition {
         name: "claude-resident-approvals",
-        build: || DeploymentProfile {
-            capabilities: claude_approvals(),
-            requires_service: true,
-            session_start_hint: false,
-        },
+        build: || DeploymentProfile::service(claude_approvals()),
     },
     ProfileDefinition {
         name: "claude-resident-hooks",
-        build: || DeploymentProfile {
-            capabilities: catalog::CLAUDE_SDK.capabilities("resident-hooks/v1", "sdk-worker"),
-            requires_service: true,
-            session_start_hint: false,
+        build: || {
+            DeploymentProfile::service(
+                catalog::CLAUDE_SDK.capabilities("resident-hooks/v1", "sdk-worker"),
+            )
         },
     },
     ProfileDefinition {
@@ -240,14 +230,19 @@ const PROFILES: &[ProfileDefinition] = &[
 
 pub(crate) const CLAUDE_APPROVALS: &str = "resident-approvals/0.2.88-2.1.161";
 
-pub(crate) fn claude_approvals() -> AdapterCapabilities {
-    let mut caps = catalog::CLAUDE_SDK.capabilities(CLAUDE_APPROVALS, "sdk-worker");
-    for event in ["permission.request", "tool.before"] {
+/// Overwrite `tool.before` and `permission.request` with approval-only effects (`observe`, `block`, `ask`).
+pub(crate) fn set_approval_only_effects(caps: &mut AdapterCapabilities) {
+    for event in ["tool.before", "permission.request"] {
         caps.events.insert(
             event.into(),
-            ["observe".into(), "block".into(), "ask".into()].into(),
+            vec!["observe".into(), "block".into(), "ask".into()],
         );
     }
+}
+
+pub(crate) fn claude_approvals() -> AdapterCapabilities {
+    let mut caps = catalog::CLAUDE_SDK.capabilities(CLAUDE_APPROVALS, "sdk-worker");
+    set_approval_only_effects(&mut caps);
     caps
 }
 
@@ -278,11 +273,7 @@ pub(crate) fn deepseek_cordis(interactive: bool) -> DeploymentProfile {
             vec!["observe".into(), "block".into(), "ask".into()],
         );
     }
-    DeploymentProfile {
-        capabilities,
-        requires_service: true,
-        session_start_hint: false,
-    }
+    DeploymentProfile::service(capabilities)
 }
 
 pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
@@ -293,11 +284,7 @@ pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
         .entry("tool.before".into())
         .or_default()
         .push("ask".into());
-    DeploymentProfile {
-        capabilities,
-        requires_service: true,
-        session_start_hint: false,
-    }
+    DeploymentProfile::service(capabilities)
 }
 
 pub(crate) const PI_APPROVAL_VERSION: &str = "worker-approvals/v1";
@@ -319,31 +306,16 @@ fn pi_worker(interactive: bool) -> DeploymentProfile {
             .or_default()
             .push("ask".into());
     }
-    DeploymentProfile {
-        capabilities,
-        requires_service: true,
-        session_start_hint: false,
-    }
+    DeploymentProfile::service(capabilities)
 }
 
 pub(crate) const AGENTSCOPE_APPROVAL_VERSION: &str = "factory-approvals/2.0.6";
 
 pub(crate) fn agentscope_approvals() -> DeploymentProfile {
     let mut capabilities = catalog::AGENTSCOPE.capabilities(AGENTSCOPE_APPROVAL_VERSION, "factory");
-    capabilities.events = ["permission.request", "tool.before"]
-        .into_iter()
-        .map(|event| {
-            (
-                event.into(),
-                vec!["observe".into(), "block".into(), "ask".into()],
-            )
-        })
-        .collect();
-    DeploymentProfile {
-        capabilities,
-        requires_service: true,
-        session_start_hint: false,
-    }
+    capabilities.events.clear();
+    set_approval_only_effects(&mut capabilities);
+    DeploymentProfile::service(capabilities)
 }
 
 pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
@@ -357,12 +329,7 @@ pub(crate) fn codex_gateway_sdk() -> AdapterCapabilities {
 pub(crate) fn codex_approval_sdk() -> AdapterCapabilities {
     let mut caps = codex_gateway_sdk();
     caps.entrypoint = "gateway-approval-worker".into();
-    for event in ["tool.before", "permission.request"] {
-        caps.events.insert(
-            event.into(),
-            vec!["observe".into(), "block".into(), "ask".into()],
-        );
-    }
+    set_approval_only_effects(&mut caps);
     caps
 }
 

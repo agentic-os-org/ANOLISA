@@ -3,6 +3,11 @@ import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { AwError } from "./transport.mjs";
 
+export function checkAttachTimeout(value, minimum = 100) {
+  if (!Number.isInteger(value) || value < minimum || value > 60000)
+    throw new AwError("invalid_attach_timeout");
+}
+
 function checkReadiness(instance) {
   if (instance.closed) throw new AwError("instance_closed");
   const error = instance.lastError;
@@ -33,8 +38,7 @@ export class Admission {
     instance,
     { events, timeoutMs = 5000, cwd, environment, deferAcknowledgement, toolPolicy },
   ) {
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
-      throw new AwError("invalid_attach_timeout");
+    checkAttachTimeout(timeoutMs);
     if (
       !Array.isArray(events) ||
       events.some(

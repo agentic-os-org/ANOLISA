@@ -766,6 +766,63 @@ class TestReadMediaFrameWindow:
         assert aligned == 150
 
 
+def _call_with_first_failure(monkeypatch, tool, failure):
+    import ce_runner.mcp_sandbox_tools as mst
+
+    attempts = []
+    delays = []
+
+    def handle(request):
+        attempts.append(request.url.path)
+        if len(attempts) == 1:
+            raise failure
+        return mst.httpx.Response(200, json={"ok": True})
+
+    client = mst.httpx.Client
+    monkeypatch.setattr(
+        mst.httpx,
+        "Client",
+        lambda **kw: client(transport=mst.httpx.MockTransport(handle), **kw),
+    )
+    monkeypatch.setattr(time, "sleep", delays.append)
+    reply = json.loads(mst._call_container("http://sandbox.test", tool, {}))
+    return reply, len(attempts), delays
+
+
+@pytest.mark.parametrize("tool", ["Bash", "Edit", "Write", "BrowserScreenshot"])
+@pytest.mark.parametrize("disconnect", ["protocol", "reset"])
+def test_bridge_does_not_replay_after_losing_a_reply(monkeypatch, tool, disconnect):
+    import httpx
+
+    failure = (
+        ConnectionResetError()
+        if disconnect == "reset"
+        else httpx.RemoteProtocolError("lost")
+    )
+    reply, attempts, delays = _call_with_first_failure(monkeypatch, tool, failure)
+    assert attempts == 1
+    assert delays == []
+    assert "may have completed" in reply["error"]
+
+
+@pytest.mark.parametrize(
+    "tool", ["Read", "Glob", "Grep", "ReadMedia", "Download", "Edit"]
+)
+def test_bridge_replay_keeps_safe_retries(monkeypatch, tool):
+    import httpx
+
+    # An Edit can still be retried if the connection was never established.
+    failure = (
+        httpx.ConnectError("offline")
+        if tool == "Edit"
+        else httpx.RemoteProtocolError("lost")
+    )
+    reply, attempts, delays = _call_with_first_failure(monkeypatch, tool, failure)
+    assert reply == {"ok": True}
+    assert attempts == 2
+    assert delays == [1]
+
+
 class TestContainerCallTimeoutsAndMediaHardening:
     """Unit tests for _call_container timeout sizing, URL normalization, and screenshots."""
 
@@ -783,7 +840,7 @@ class TestContainerCallTimeoutsAndMediaHardening:
                 return {"exit_code": 0}
 
         class FakeClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, **kwargs):
                 self._timeout = timeout
 
             def __enter__(self):
@@ -846,7 +903,7 @@ class TestContainerCallTimeoutsAndMediaHardening:
                 raise json.JSONDecodeError("Expecting value", self.text, 0)
 
         class FakeClient:
-            def __init__(self, timeout):
+            def __init__(self, timeout, **kwargs):
                 pass
 
             def __enter__(self):

@@ -70,12 +70,14 @@ class ClaudeCodeNvmFallbackTestCase(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def _run_installer(self) -> subprocess.CompletedProcess[str]:
+    def _run_installer(self, extra_env=None) -> subprocess.CompletedProcess[str]:
         env = {
             "HOME": str(self.home),
             "PATH": os.pathsep.join([str(self.stub_dir), str(self.sys_bin)]),
             "LC_ALL": "C",
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             ["bash", str(INSTALLER), "--skip-tokenless"],
             env=env,
@@ -283,6 +285,31 @@ class ClaudeCodeNvmFallbackTestCase(unittest.TestCase):
                     msg=f"npm install -g ran despite {label}",
                 )
                 self.assertIn("nvm failed to install or activate Node.js LTS.", output)
+
+
+    def test_nvm_fallback_clears_conflicting_npmrc_and_env_prefix_without_system_npm(self):
+        """Verify Method C clears stale prefix env vars and private ~/.npmrc prefix= without system npm."""
+        self._write_stub("curl", "#!/usr/bin/env bash\nexit 22\n")
+        npmrc = self.home / ".npmrc"
+        npmrc.write_text('registry=https://registry.npmmirror.com/\nprefix = "/opt/custom-npm"\n', encoding="utf-8")
+        npmrc.chmod(0o600)
+        nvm_dir, npm_log = self.home / ".nvm", self.root / "npm_clean.log"
+        self._write_fake_nvm_sh(nvm_dir, npm_log=npm_log, probe_unset=False)
+        prefix_guard = (
+            'if [ -n "${NPM_CONFIG_PREFIX:-}" ] || [ -n "${npm_config_prefix:-}" ]; then exit 11; fi\n'
+            'if [ -f "$HOME/.npmrc" ] && grep -iEq "^[[:space:]]*prefix[[:space:]]*=" "$HOME/.npmrc"; then exit 11; fi\n'
+        )
+        (nvm_dir / "nvm.sh").write_text(prefix_guard + (nvm_dir / "nvm.sh").read_text(encoding="utf-8"), encoding="utf-8")
+
+        res = self._run_installer(extra_env={"NPM_CONFIG_PREFIX": "/opt/env-upper", "npm_config_prefix": "/opt/env-lower"})
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 0, msg=output)
+        self.assertIn("Claude Code installed via nvm + npm.", output)
+        remaining = npmrc.read_text(encoding="utf-8")
+        self.assertIn("registry=https://registry.npmmirror.com/", remaining)
+        self.assertNotIn("prefix", remaining.lower())
+        self.assertEqual(npmrc.stat().st_mode & 0o777, 0o600)
+        self.assertIn("install -g @anthropic-ai/claude-code", npm_log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

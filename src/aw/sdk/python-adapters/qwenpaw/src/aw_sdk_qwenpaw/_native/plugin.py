@@ -11,7 +11,11 @@ async def observe_session_start(started, session, hooks, scope):
     instance = getattr(scope, "instance", None)
     if instance is None:
         instance = getattr(getattr(scope, "plugin", None), "instance", None)
-    admission = getattr(instance, "__dict__", {}).get("_qwenpaw_tid_admission")
+    bindings = getattr(instance, "__dict__", {})
+    sight = bindings.get("_qwenpaw_sight")
+    if sight is not None:
+        sight._attach(session, scope)
+    admission = bindings.get("_qwenpaw_tid_admission")
     if admission is None:
         return await _framework_plugin.observe_session_start(
             started, session, hooks, scope

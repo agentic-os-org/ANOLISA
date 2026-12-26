@@ -143,6 +143,13 @@ trusted_commands = ["ls", "cat", "echo"]
 input_wait_timeout_secs = 120
 ```
 
+Set `input_wait_timeout_secs` to a nonnegative integer. The timer counts
+only the time an approved command spends waiting for terminal input.
+For example, if you set the timeout to `30` in the file and start Cosh with
+`COSH_SHELL_INPUT_WAIT_TIMEOUT_SECS=60`, the session uses 60 seconds.
+An invalid override such as `60s` leaves the file setting in effect. If
+neither source supplies a valid value, the default is 120 seconds.
+
 `trusted_commands` matches exact trust keys, not arbitrary command substrings, and does not override the irrecoverable-command gate. See [Configuration](../configuration.md) for environment overrides.
 
 Configuration and environment overrides also accept the legacy values

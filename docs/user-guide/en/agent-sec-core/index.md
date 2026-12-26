@@ -120,6 +120,13 @@ below.
 
 ### Migrate a legacy source-installed service
 
+Upgrades preserve SkillSec settings at the same configuration path. When moving
+from `install-core-v2` under `/usr` to the public source layout under `/usr/local`,
+use `sudo make -C src/agent-sec-core install-core PREFIX=/usr/local CONFIGDIR=/etc/agent-sec`
+to reuse the original configuration. If you change the configuration path, merge the
+old settings into the new file before switching units. Verify the active
+`--skillsec-config` path and check each protected Skill after restarting.
+
 Older versions of `build-all.sh` installed a complete unit at
 `/etc/systemd/system/agent-sec-core.service`. That file takes precedence over
 the new unit under `PREFIX/lib/systemd/system`; reloading or starting the
@@ -156,6 +163,10 @@ if sudo test -d /etc/systemd/system/agent-sec-core.service.d; then
 fi
 sudo diff -u /etc/systemd/system/agent-sec-core.service "$ASC_UNIT_FILE" || true
 ```
+
+If the old service relied on a missing file or omitted `enableDefaultSkillDirs`,
+set it to `true` in the new configuration to keep the same directory coverage.
+Check each required path with `agent-sec-cli skillsec show` after restarting.
 
 Also back up the configuration actually used by the old service. Review and
 merge its settings into the reported `CONFIGDIR/skillsec.json`, or deliberately
@@ -327,7 +338,7 @@ Set `PROMPT_SCANNER_HOOK_ENABLED=false` to skip prompt scanner hooks entirely.
 | `PROMPT_SCANNER_HOOK_ENABLED` | `true` | All six | Set to `false` to short-circuit the hook before input is read |
 | `PROMPT_SCANNER_MODE` | `observe` | Qoder, Codex, Qwen Code | `observe` audits silently; `deny` blocks prompt-scanner `warn` or `deny` findings. `ask` and `block` are not valid prompt-scanner modes. |
 | `PROMPT_SCANNER_SCAN_MODE` | `standard` | All six | Scan strength: `fast` / `standard` / `strict` |
-| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds |
+| `PROMPT_SCANNER_TIMEOUT` | `10` | Qoder, Codex, Qwen Code | Scanner timeout in seconds; Codex falls back to `10` for non-positive values and caps values above `300` at `300` |
 
 cosh, Hermes, and OpenClaw do not read `PROMPT_SCANNER_MODE` or
 `PROMPT_SCANNER_TIMEOUT`. On those hosts the prompt policy comes from native
@@ -365,6 +376,9 @@ For per-agent hook environment variables and supported interaction modes, see [C
 ### Skill Ledger
 
 OS-level skill integrity tracking with Ed25519 signatures and append-only version chain.
+
+Before scanning or enforcing a Hook, check the [V2 directory scope](skillsec-v2.md#system-configuration-and-trust).
+New RPM and core source installations require explicit enrollment or opt-in to default discovery.
 
 **States:**
 
@@ -522,7 +536,26 @@ agent-sec-cli observability report --last
 agent-sec-cli observability report --session-id <id> --format json
 ```
 
+V2 `observability record` requires a date-time string with a timezone for
+`observedAt`, such as `"2030-01-02T03:04:05Z"`. If you previously supplied a Unix
+timestamp, convert it using the source unit (seconds or milliseconds) before
+sending it. Numbers and numeric strings are rejected without writing a record.
+
+V2 reports include records with an empty `runId`. Use `--session-id ""` to
+select a session with an empty `sessionId`. The `--last` option can also select
+that session.
+
 ### Security Events
+
+To reduce the SQLite page cache budget for the security event writer, set
+`AGENT_SEC_AUDIT_CACHE_KIB=512` in the V2 **daemon's** service environment.
+Restart the daemon and verify event recording and query latency under load.
+Smaller caches can increase disk I/O. The total process memory can exceed this
+budget. Readers, policy storage and observability retain their own settings.
+
+Valid values are integers from 1 to 65535 KiB. An invalid value produces a
+diagnostic and leaves the SQLite default in effect. Remove the variable and
+restart to restore the SQLite default.
 
 Query the security event store. In the V2 CLI the query goes through the system
 daemon, which scopes every read to the kernel-authenticated caller: each user
@@ -667,6 +700,11 @@ bundled Hermes configuration. For Hermes, an unset, empty, invalid, or
 non-positive `OBSERVABILITY_TIMEOUT` falls back to the observability capability
 `timeout`, bounded to at most `5`; a lower configured value therefore remains
 effective. Every integration caps a valid environment value above `5` at `5`.
+
+For Codex, `PROMPT_SCANNER_TIMEOUT` and `SKILL_LEDGER_TIMEOUT` are bounded:
+non-positive or invalid values fall back to their defaults (`10` and `5` seconds
+respectively), and valid values above `300` are capped at `300`. Other hosts
+retain their existing timeout semantics.
 
 Where a variable is not read by a host, that host's native configuration governs
 the behavior. For example OpenClaw takes its prompt policy from
@@ -816,9 +854,13 @@ anolisa adapter enable sec-core qwencode
 
 The synchronous `PreToolUse` hook protects only model-triggered Qwen Code
 `skill` Tool calls for managed project (`.qwen/skills`) and user
-(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills. Scan or certify
-each skill first; these commands best-effort add its directory to
-`managedSkillDirs`:
+(`$QWEN_HOME/skills`, defaulting to `~/.qwen/skills`) skills.
+
+On V2, check the [daemon's directory scope](skillsec-v2.md#system-configuration-and-trust)
+before scanning. Fresh core installs disable default directory discovery. For
+paths outside the current scope, add the absolute Skill directories to
+`managedSkillDirs` and restart the daemon. Then scan or certify each Skill
+and check its status. Scanning cannot authorize a directory outside the scope.
 
 ```bash
 agent-sec-cli skill-ledger scan .qwen/skills/<skill>

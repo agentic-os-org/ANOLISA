@@ -39,7 +39,7 @@ timeout = 60000
 | 事件 | 运行时机 | 能否拦截 |
 |---|---|---|
 | `PreToolUse` | 工具调用前 | 可以 |
-| `PostToolUse` | 工具调用成功后 | 可以 |
+| `PostToolUse` | 工具返回结果后，包括执行失败的情况 | 可以 |
 | `PostToolUseFailure` | 工具调用失败后 | 不可以 |
 | `UserPromptSubmit` | 提交 prompt 时 | 可以 |
 | `SessionStart` | 会话初始化后 | 不可以 |
@@ -48,6 +48,8 @@ timeout = 60000
 
 使用 `matcher` 限制工具事件。Hook 命令从 stdin 接收一个 JSON 对象，其中包含 `hook_event_name`、`session_id`、`cwd`，以及 `tool_name`、`tool_input` 等事件数据。
 执行前因参数格式错误被拒绝的调用仍会触发 `PostToolUse` 与 `PostToolUseFailure`，错误文本为拒绝原因。`tool_input` 在参数可解析时为其 JSON 值，否则为原始参数字符串。
+
+处理 `PostToolUse` 时，读取顶层布尔字段 `is_error` 判断工具是否报错。Shell 命令有数字退出码时，顶层 `exit_code` 会保留该值，包括 0。超时、因信号退出或工具没有进程状态时，事件会省略该字段。即使退出码为 0，输出采集不完整等情况仍可能导致工具报错。原有文本仍在 `tool_response.llmContent` 和 `tool_response.returnDisplay` 中。
 
 ## 返回决策
 
@@ -74,6 +76,11 @@ Cosh 将 `COSH_HOOK_EMPTY_OUTPUT_POLICY` 设置为当次调用实际使用的 `b
 配置 Hook 可返回 `{}` 显式透传。
 默认超时为 60 秒；需要快速完成的检查可以设置更短的 `timeout`。
 同一事件的多个 Hook 需要按顺序运行时，设置 `sequential = true`。
+
+如果 `PreToolUse` Hook 通过 `hookSpecificOutput.tool_input` 修改工具参数，
+`cosh-core` 会按策略重新检查合并后的参数。修改可能触发审批或阻止调用，
+但不能撤销已有的拒绝或审批要求，包括 Hook 的 `ask`。审批提示和执行审计记录
+反映最终参数，`tool.requested` 事件保留原始参数的哈希值。
 
 Hook 返回 `ask` 时，可以附带可选的 `approvalReason`：
 

@@ -63,6 +63,27 @@ RPM installs to system-level FHS paths:
 | OpenClaw adapter bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | Docs | `/usr/share/doc/agent-memory/` |
 
+For a stdio MCP client, leave `anolisa-memory@.service` disabled and use
+the [client configuration](#integration) below. Starting the unit with
+`systemctl --user` alone gives the server no client to send `initialize`.
+The server exits. The template uses `Restart=no` because only the client
+can open a new session. If you followed an older standalone enablement
+hint, stop that instance with
+`systemctl --user disable --now "anolisa-memory@$USER.service"`
+before switching to the client.
+
+Use the template only with a launcher that connects the client's requests
+to the server's stdin and returns stdout to the client for the entire
+session. For that setup, prepare the state directory as the user running
+the unit before the first start:
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+Without this directory, systemd cannot apply the unit's writable path and may
+fail with `status=226/NAMESPACE` before launching Agent Memory.
+
 ### Source build (developers)
 
 ```bash
@@ -75,6 +96,12 @@ make install       # install to ~/.local
 
 Run these commands as your normal user; the executable is installed to
 `~/.local/bin/agent-memory`.
+
+Only `INSTALL_PROFILE=system` installs the tmpfiles rule at
+`$PREFIX/lib/tmpfiles.d/anolisa-memory.conf`. To change the directory, set
+`TMPFILESDIR` to the same absolute path for installation and removal.
+The user unit stores sessions in `%t/anolisa/sessions/%i` and can start
+without the legacy `/run/anolisa` directory.
 
 Source installs default to the `anolisa` namespace. Existing files from an
 earlier source installation stay in the previous layout; use `make install AWPRJ=`
@@ -98,7 +125,10 @@ make remote-test    # same + tests + clippy
 
 ### Claude Code / Cursor / Continue / any stdio MCP client
 
-Add to your MCP config:
+Add this entry to your MCP client configuration. Replace `alice` with
+your user ID and set `command` to the installed binary's absolute path.
+The example uses the RPM path. For a source install, use the command
+printed by `make install`. With no arguments the binary defaults to `serve`.
 
 ```json
 {
@@ -114,6 +144,10 @@ Add to your MCP config:
   }
 }
 ```
+
+Connect from the client and verify that `tools/list` returns Agent Memory
+tools after initialization. Disconnecting closes the server's stdin and
+ends the session.
 
 The descriptor lists tool names for auto-discovering clients. A source
 installation for your user places it at
@@ -310,7 +344,7 @@ All tools are invoked via MCP `tools/call` with JSON object arguments. Errors re
 | `mem_write` | `path`, `content` | `overwrite` | `wrote N bytes to <path>` |
 | `mem_append` | `path`, `content` | — | `appended N bytes to <path>` |
 | `mem_edit` | `path`, `old_str`, `new_str` | — | `edited <path>` (`old_str` must match exactly once) |
-| `mem_list` | — | `dir`, `recursive`, `glob` | `{name, type, size, mtime}` array, capped at 5000 entries (the log warns only if additional matching entries are omitted; exactly 5000 does not warn) |
+| `mem_list` | — | `dir`, `recursive`, `glob` | `{path, kind, size}` array, capped at 5000 entries (the log warns only if additional matching entries are omitted; exactly 5000 does not warn) |
 | `mem_grep` | `pattern` | `dir`, `type`, `max`, `case_insensitive` | `{path, line, text}` array |
 | `mem_diff` | `path1`, `path2` | — | unified diff |
 | `mem_mkdir` | `path` | — | `created <path>` |
@@ -594,9 +628,16 @@ Every file open is anchored at the mount root via kernel `openat2(RESOLVE_BENEAT
 
 | Strategy | When | Behavior |
 |------|------|------|
-| `userland` (default) | any environment | mount is just a directory; sandbox enforced by `openat2` |
+| `userland` | any environment | mount is just a directory; sandbox enforced by `openat2` |
 | `userns` | Linux ≥ 4.6 with unprivileged user namespace | `unshare` into a new user+mount namespace, mount a private tmpfs, then bind-mount the backing dir; host-side processes can't see `/mnt/memory/<ns>/` |
-| `auto` | runtime probe | try `userns`; fall back to `userland` on any error |
+| `auto` (CLI default) | runtime probe | try `userns` and fall back to `userland` on recoverable errors |
+
+The optional `anolisa-memory@.service` user unit sets
+`MEMORY_MOUNT_STRATEGY=userland`. Its syscall filter can stop the `auto`
+probe with `SIGSYS` before fallback. The unit uses the backing directory
+directly. It requires a writable memory directory and a client connected
+to stdin and stdout. For a stdio MCP client, let the client launch
+`agent-memory serve` directly.
 
 ### Version control
 
@@ -758,17 +799,26 @@ later sweeps once it ages past the guard.
 
 ### Environment variables
 
-Every config key has a matching `MEMORY_*` env var. Priority: **env > config.toml > default**.
+Environment variables override `config.toml`, which overrides built-in defaults.
+For a valid mount configuration, `--mount-strategy` takes precedence over
+`MEMORY_MOUNT_STRATEGY`. Configuration loads before the flag is applied, so
+the flag cannot override an invalid environment value.
+
+For `MEMORY_PROFILE`, `MEMORY_SESSION_END` and `MEMORY_MOUNT_STRATEGY`,
+agent-memory trims surrounding whitespace and ignores case. Empty or
+whitespace-only values act like unset variables and keep the file setting
+or default. Any other unrecognized value or non-UTF-8 input stops startup
+with exit code 1 before creating a mount or opening a session.
 
 | Variable | Description | Default |
 |----------|------|------|
 | `USER_ID` | user identity (validated; invalid values warn-and-ignore) | — |
-| `MEMORY_PROFILE` | profile (basic/advanced/expert) | advanced |
+| `MEMORY_PROFILE` | Tool profile (`basic`, `advanced` or `expert`) | advanced |
 | `MEMORY_BASE_DIR` | memory store root | `~/.anolisa/memory` |
 | `MEMORY_SESSION_DIR` | session root | `/run/anolisa/sessions` |
 | `MEMORY_SESSION_ID` | fixed session id (required for `mem_promote`) | new `ses_<random>` |
-| `MEMORY_SESSION_END` | session end action (discard/keep) | discard |
-| `MEMORY_MOUNT_STRATEGY` | mount strategy (auto/userland/userns) | auto |
+| `MEMORY_SESSION_END` | Action on session close (`discard` or `keep`) | discard |
+| `MEMORY_MOUNT_STRATEGY` | `auto` (alias `default`), `userland` (alias `home`) or `userns` (aliases `user-ns` and `namespace`) | auto |
 | `MEMORY_MAX_READ_BYTES` | per-read cap | 1 MiB |
 | `MEMORY_MAX_WRITE_BYTES` | per-write cap | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | per-append cap | 4 MiB |
@@ -957,8 +1007,15 @@ CI runs `fmt --check` + `clippy -D warnings` + `cargo test` on Rust 1.89.
 
 ### Interactive `mcp-harness`
 
+On Linux, build the server first and point the harness at that binary. Without
+`--binary`, the harness starts `agent-memory` from your `PATH`, which may be a
+different build.
+
 ```bash
-cargo run --example mcp-harness -- /tmp/mem-test
+cd src/agent-memory
+cargo build --locked --bin agent-memory --target-dir target
+data_dir=$(mktemp -d)
+cargo run --locked --example mcp-harness -- "$data_dir" --binary ./target/debug/agent-memory
 ```
 
 | Command | Description |
@@ -968,7 +1025,9 @@ cargo run --example mcp-harness -- /tmp/mem-test
 | `help` | help |
 | `quit` | quit |
 
-Scenarios: `--scenario full` / `git --git` / `promote` / `--verbose` (prints JSON-RPC).
+To run a preset instead of the interactive prompt, append `--scenario full`,
+`--scenario git`, or `--scenario promote` to the last command. The `git` scenario
+enables Git versioning automatically. Add `--verbose` to print raw JSON-RPC.
 
 ### Raw JSON-RPC (protocol-level debugging)
 
@@ -1027,7 +1086,9 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` fails on `libsystemd`/`nix` | non-Linux host | `make remote-build` / `remote-test` |
 | `tools/call memory_search` returns `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` hides Tier B | switch to `advanced`, or use Tier A directly |
 | config typos silently ignored | — | now hard-fail; check startup stderr |
-| `mem_log` returns `[]` despite writes | git versioning not enabled | `MEMORY_GIT_ENABLED=true MEMORY_GIT_AUTO_COMMIT=true` |
+| Startup exits with code 1 or the supervisor repeatedly restarts the process | Invalid `MEMORY_PROFILE`, `MEMORY_SESSION_END` or `MEMORY_MOUNT_STRATEGY` | Check stderr for the variable, its value and the accepted choices. Correct or unset it in the launcher, then restart. |
+| `mem_log` reports that Git versioning is disabled | Git versioning is disabled | Set `MEMORY_GIT_ENABLED=true` |
+| `mem_log` returns `[]` after a write | No commits match the query | Check the path filter and whether the write was committed |
 | search misses just-written content | inside the 200 ms debounce window | retry, or use `mem_grep` (regex on the filesystem, no index) |
 | startup warns `index unavailable` with `duplicate column name`; search stays disabled | older builds can repeat a schema migration when clients start against the same index concurrently | update agent-memory and restart the affected MCP client after the other clients finish starting; preserve the memory files. If the warning persists, inspect the index schema: an index already made inconsistent by the old race may need repair |
 | `mem_promote` reports `session not found` | `MEMORY_SESSION_ID`/`MEMORY_SESSION_DIR` unset or scratch missing | see Promote workflow |

@@ -309,7 +309,8 @@ class Invocations:
             self.pending.pop(ticket.request_id, None)
             self.changed.set()
 
-    async def drain(self) -> None:
+    async def drain(self, *, retire: bool = True) -> None:
+        """Fence callbacks before turn completion or the final disconnect."""
         self.closing = True
         async with asyncio.timeout(5):
             # Registration must acknowledge before retirement; adoption owns
@@ -319,16 +320,25 @@ class Invocations:
                     self.changed.clear()
                     if self.pending:
                         await self.changed.wait()
+                if retire:
+                    await self.retire(final=False)
+
+    async def retire(self, *, final: bool = True) -> None:
+        """Finish the AW ledger after native callbacks have drained."""
+        try:
+            async with asyncio.timeout(5):
                 for entry in list(self.active.values()):
-                    if entry.phase == "producing":
-                        if entry.sequence:
-                            raise CallbackFailure("AW invocation registration did not complete")
-                    else:
-                        await self.finish(entry)
+                    if entry.phase == "producing" and entry.sequence:
+                        raise CallbackFailure("AW invocation registration did not complete")
+                    await self.finish(entry)
                     del self.active[entry.call_id]
-        self.native_ids.clear()
-        self.running = False
-        self.closing = False
+        finally:
+            # A failed turn must keep unconfirmed entries fenced until disconnect.
+            if final or not self.active:
+                self.active.clear()
+                self.native_ids.clear()
+                self.running = False
+                self.closing = False
 
     async def check_model_request(self, body: dict[str, Any]) -> None:
         # Concurrent subagent requests can contain the same completed history.

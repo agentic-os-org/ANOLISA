@@ -48,17 +48,18 @@ sudo restic init \
 ### 备份整个系统
 
 ```bash
-# 排除虚拟文件系统和临时目录（/proc /sys /dev /run /tmp 等不含需要备份的持久数据）
+# 排除虚拟文件系统和临时目录的内容（/proc /sys /dev /run /tmp 等不含需要备份的持久数据）
+# 写成 /proc/* 可保留空目录，恢复后的系统需要这些挂载点
 sudo restic -r /backups/system-repo \
     --password-file /root/.restic-password \
     backup / \
-    --exclude=/proc \
-    --exclude=/sys \
-    --exclude=/dev \
-    --exclude=/run \
-    --exclude=/tmp \
-    --exclude=/mnt \
-    --exclude=/media \
+    --exclude='/proc/*' \
+    --exclude='/sys/*' \
+    --exclude='/dev/*' \
+    --exclude='/run/*' \
+    --exclude='/tmp/*' \
+    --exclude='/mnt/*' \
+    --exclude='/media/*' \
     --exclude=/lost+found \
     --exclude=/backups \
     --tag "full-system"
@@ -130,15 +131,15 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 DEST="/backups/system"
 mkdir -p "$DEST"
 
-# -p 保留文件权限，排除虚拟文件系统和备份目录本身
+# -p 保留文件权限；用 /proc/* 只排除目录内容，保留恢复时需要的挂载点
 sudo tar -czpf "${DEST}/system_${TIMESTAMP}.tar.gz" \
-    --exclude=/proc \
-    --exclude=/sys \
-    --exclude=/dev \
-    --exclude=/run \
-    --exclude=/tmp \
-    --exclude=/mnt \
-    --exclude=/media \
+    --exclude='/proc/*' \
+    --exclude='/sys/*' \
+    --exclude='/dev/*' \
+    --exclude='/run/*' \
+    --exclude='/tmp/*' \
+    --exclude='/mnt/*' \
+    --exclude='/media/*' \
     --exclude=/lost+found \
     --exclude="$DEST" \
     /
@@ -231,11 +232,15 @@ sudo lvcreate -L 5G -s -n root_snap /dev/aliyun_vg/root
 # 查看快照状态（snap_percent 显示空间使用率）
 sudo lvs -o +snap_percent
 
-# 挂载快照（只读查看或备份）
-sudo mkdir -p /mnt/snap
-sudo mount -o ro /dev/aliyun_vg/root_snap /mnt/snap
+# XFS 快照与原卷 UUID 相同，必须加 nouuid 才能挂载；ext4 不支持此选项
+MOUNT_OPTS=ro
+if [ "$(sudo blkid -o value -s TYPE /dev/aliyun_vg/root_snap)" = "xfs" ]; then
+    MOUNT_OPTS=ro,nouuid
+fi
 
-# 从挂载的快照创建 tar 备份
+# 只读挂载快照，挂载成功才创建 tar 备份，避免把空目录当成备份
+sudo mkdir -p /mnt/snap
+sudo mount -o "$MOUNT_OPTS" /dev/aliyun_vg/root_snap /mnt/snap && \
 sudo tar -czf "/backups/system/system_snap_$(date +%Y%m%d).tar.gz" \
     --exclude=/mnt/snap/proc \
     --exclude=/mnt/snap/sys \
@@ -290,6 +295,9 @@ sudo restic -r /backups/system-repo \
     restore latest --target /mnt
 
 # 3. 挂载虚拟文件系统（chroot 前必须）
+# 旧备份可能不含这些空目录，先补齐
+sudo mkdir -p /mnt/{proc,sys,dev,run,tmp,mnt,media}
+sudo chmod 1777 /mnt/tmp
 sudo mount --bind /proc /mnt/proc
 sudo mount --bind /sys /mnt/sys
 sudo mount --bind /dev /mnt/dev
@@ -353,13 +361,13 @@ export RESTIC_PASSWORD_FILE="/root/.restic-password"
 
 # 执行备份
 restic backup / \
-    --exclude=/proc \
-    --exclude=/sys \
-    --exclude=/dev \
-    --exclude=/run \
-    --exclude=/tmp \
-    --exclude=/mnt \
-    --exclude=/media \
+    --exclude='/proc/*' \
+    --exclude='/sys/*' \
+    --exclude='/dev/*' \
+    --exclude='/run/*' \
+    --exclude='/tmp/*' \
+    --exclude='/mnt/*' \
+    --exclude='/media/*' \
     --exclude=/lost+found \
     --exclude="$RESTIC_REPOSITORY" \
     --tag "scheduled"

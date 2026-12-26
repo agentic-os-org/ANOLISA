@@ -27,6 +27,8 @@ struct TargetRecord {
 pub struct ProcessIdentity {
     /// Init-namespace kernel TGID.
     pub kernel_pid: i32,
+    /// 线程组首线程的内核启动时间，保留纳秒精度以匹配内核归属键。
+    pub start_boottime: u64,
     /// Namespace-init ticks subtracted by procfs in container uptime mode.
     pub procfs_start_time_bias: u64,
 }
@@ -91,7 +93,7 @@ pub fn resolve_process_identity(
         boottime_offset.value,
         clock_ticks,
     )?;
-    let kernel_pid = select_kernel_pid(
+    let target_record = select_target_record(
         &records,
         iterator_pid,
         namespace.ino(),
@@ -107,7 +109,8 @@ pub fn resolve_process_identity(
         ));
     }
     Ok(ProcessIdentity {
-        kernel_pid,
+        kernel_pid: target_record.kernel_pid,
+        start_boottime: target_record.start_boottime,
         procfs_start_time_bias,
     })
 }
@@ -307,7 +310,7 @@ fn select_procfs_start_time_bias(
     }
 }
 
-fn select_kernel_pid(
+fn select_target_record(
     records: &[TargetRecord],
     local_pid: i32,
     pidns_inum: u64,
@@ -315,7 +318,7 @@ fn select_kernel_pid(
     boottime_offset: i128,
     clock_ticks: u64,
     start_time_bias: u64,
-) -> io::Result<i32> {
+) -> io::Result<TargetRecord> {
     let mut candidates = records.iter().filter(|record| {
         record.local_pid == local_pid && u64::from(record.pidns_inum) == pidns_inum
     });
@@ -355,7 +358,7 @@ fn select_kernel_pid(
             format!("process {local_pid} is stale or has been reused"),
         ));
     }
-    Ok(candidate.kernel_pid)
+    Ok(*candidate)
 }
 
 fn select_kernel_process_start_ticks(
@@ -525,8 +528,33 @@ fn clock_ticks_per_second() -> io::Result<u64> {
 }
 
 #[cfg(test)]
+#[path = "pid_tree_membership_tests.rs"]
+mod pid_tree_membership_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn select_kernel_pid(
+        records: &[TargetRecord],
+        local_pid: i32,
+        pidns_inum: u64,
+        expected_start_time: u64,
+        boottime_offset: i128,
+        clock_ticks: u64,
+        start_time_bias: u64,
+    ) -> io::Result<i32> {
+        select_target_record(
+            records,
+            local_pid,
+            pidns_inum,
+            expected_start_time,
+            boottime_offset,
+            clock_ticks,
+            start_time_bias,
+        )
+        .map(|record| record.kernel_pid)
+    }
 
     fn record(kernel_pid: i32, local_pid: i32, pidns_inum: u32, start: u64) -> TargetRecord {
         TargetRecord {
@@ -568,8 +596,8 @@ mod tests {
             record(4200, 18, 2000, 123_000_000),
         ];
         let resolved =
-            select_kernel_pid(&records, 17, 2000, 12, 0, 100, 0).expect("resolve target");
-        assert_eq!(resolved, 4100);
+            select_target_record(&records, 17, 2000, 12, 0, 100, 0).expect("resolve target");
+        assert_eq!(resolved, records[1]);
     }
 
     #[test]

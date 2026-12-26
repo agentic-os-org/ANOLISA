@@ -22,8 +22,8 @@ from agentscope.message import Msg, TextBlock
 from agentscope.middleware import MiddlewareBase
 
 from aw_scope_ledger import (
-    COMPACTION_CONTEXT_BYTES, CallbackFailure, close_turn_scope, open_turn_scope,
-    turn_scope, wait_owned,
+    COMPACTION_CONTEXT_BYTES, AwTaskScope, CallbackFailure, close_turn_scope, open_turn_scope,
+    cleanup_blocks_native_reply, turn_scope, wait_owned,
 )
 
 
@@ -328,7 +328,20 @@ class AwSubmissionAgent(Agent):
 
         token = scope_token = execution_token = None
         try:
-            scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
+            try:
+                scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
+            except (CallbackFailure, OSError, TimeoutError, ValueError):
+                if (self._aw_execution_factory is not None
+                        or self._aw_config.get("native_fallback") is not True
+                        or cleanup_blocks_native_reply()):
+                    raise
+                from aw_agentscope import AwToolMiddleware
+
+                AwToolMiddleware._diagnostic(b"AW optional reply scope unavailable\n")
+                # An unconfirmed child stays owned by the ledger. Keep this
+                # native reply separate from it and never replay the handler.
+                scope = AwTaskScope({**self._aw_config, "hooks": []})
+                scope.failed = True
             execution_token = current_execution.set(scope.execution.lease if scope.execution else None)
             scope_token = turn_scope.set(scope)
             token = _turn.set({"agent": self, "scope": scope, "session": session, "id": uuid4().hex})
@@ -339,7 +352,10 @@ class AwSubmissionAgent(Agent):
                     await _settle_scope(scope)
                     if not scope.closed or scope.reservation is not None:
                         error = sys.exc_info()[1]
-                        if error is None or isinstance(error, GeneratorExit):
+                        optional = (self._aw_execution_factory is None
+                                    and self._aw_config.get("native_fallback") is True
+                                    and not any(not task.done() for task in scope.tasks))
+                        if not optional and (error is None or isinstance(error, GeneratorExit)):
                             raise CallbackFailure("aw_scope_cleanup_failed")
                         from aw_agentscope import AwToolMiddleware
 

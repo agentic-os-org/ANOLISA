@@ -29,6 +29,7 @@ aw config init --help
 | `aw connect` | Register persistent native Hooks or attach a supported native/SDK application |
 | `aw disconnect` | Detach a live native/SDK application while keeping its process running |
 | `aw config init` | Generate configuration offline (`aw/v1alpha1` or `--short` `aw/v1alpha2`) |
+| `aw config profile` | Generate a custom SDK profile for one tool function |
 | `aw config descriptor` | Compile config-bound SDK deployment hints (`aw-deployment/v1alpha1`) |
 | `aw config show` | Print full or filtered configuration as JSON |
 | `aw config validate` | Validate configuration and optionally check `--against` update scope |
@@ -53,6 +54,7 @@ aw config init --help
 | `aw commands` | Enumerate public commands and optional machine-readable metadata |
 | `aw completion` | Print a shell completion script |
 | `aw instance setup` | Install startup assets in a selected private directory |
+| `aw instance exec` | Replace AW with the configured SDK application in the same process |
 | `aw instance prepare` | Prepare the calling application's native factory and registration |
 | `aw instance release` | Release the owner's registration and staged assets |
 | `aw instance list` | Discover applications with installed cooperative SDK support |
@@ -98,7 +100,13 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directo
 
 AW starts its local service on demand and keeps it reusable after exit. See [Service and policy updates](#service-and-policy-updates), [Agent guides](../../../developer-guide/en/aw/native-agents.md), and [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
+Keep the configuration and the deployment binding outside the service state directory or use ordinary names such as `settings.yaml` and `settings.deployment.json` there.
+AW reserves `aw.sock`, `io.sock`, `.aw.tmp`, `.io.tmp`, `service.log`, `service.lock`, `launch.lock`, `journal` and its contents, and `config-<revision>.yaml` (64 lowercase hexadecimal digits).
+If either input path uses a reserved entry, AW exits with code `1` before launch. AW checks each symbolic link along the path and the final target. The same rules apply to bind mounts of the state directory. Move the file and update its path. `aw config validate` can still validate the file at its original location.
+
 ### `aw connect`
+
+Native Hook registration, process attachment, and `--sdk-pid` without `--socket` apply the [input path restrictions](#aw-run) before changing the connection.
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
@@ -146,6 +154,11 @@ All `aw config` commands run offline without starting Providers, Agents, or serv
 | `-- CHECK_ARGS...` | Optional for `--provider command` | Literal args passed to `--check` |
 | Shared output options | Optional | See [Output options](#output-options) |
 
+If you put `--config` inside `--state-dir`, you can use a name such as `settings.yaml`.
+The AW service reserves `aw.sock`, `io.sock`, `.aw.tmp`, `.io.tmp`, `service.log`, `service.lock`, `launch.lock`, `journal`, and `config-<hash>.yaml` directly under `--state-dir`.
+The value of `<hash>` is 64 lowercase hexadecimal digits.
+Both full and `--short` modes reject these paths and all paths below them. This rule also applies to bind mounts of the state directory.
+
 Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides](../../../developer-guide/en/aw/native-agents.md). See [Configuration and launch](configuration.md) for templates.
 
 ### `aw config validate`
@@ -153,8 +166,8 @@ Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
 | `--config FILE` | Required | Candidate configuration (relative paths accepted) |
-| `--against BASELINE_FILE` | Optional | Verify changes stay within allowed policy-only update scope |
-| `--binding FILE` | Optional (sibling `.deployment.json`) | Target and Provider binding for `aw/v1alpha2` |
+| `--against BASELINE_FILE` | Optional | Check the policy update scope. An `aw/v1alpha2` baseline uses its own sibling `<stem>.deployment.json`. You can also use an expanded `aw/v1alpha1` baseline. |
+| `--binding FILE` | Optional (sibling `<stem>.deployment.json`) | Deployment binding for the `aw/v1alpha2` candidate (`--config`) only. Use regular files or symlinks to regular files for `--config`, `--against` and all deployment bindings. |
 | Shared output options | Optional | See [Output options](#output-options) |
 
 Each target may select at most **64 enabled steps** across all enabled events (disabled events/steps and steps excluded by tool selectors do not count).
@@ -165,6 +178,38 @@ A successful check exits `0`. The summary shows which checks passed.
 - `policy update scope valid; runtime activation is not checked` indicates that the comparison with `--against` passed.
 
 A failed check exits `1`. For configuration errors, `--json` reports `invalid_configuration`. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
+
+### `aw config profile`
+
+Create an `aw-instrumentation-profile/v1alpha1` file in the application's environment.
+Install the matching AW SDK and the target package first. Use only trusted code.
+The probe imports the module and runs its initializers. It does not call the tool or install Hooks.
+For Node.js, the probe clears `NODE_OPTIONS`. Use a writable named CommonJS export when the package supports `import`.
+If `import` and `require()` select different files, both must expose a writable target with the same function fingerprint.
+
+For example, run these commands from an application directory where `app-tools` exports synchronous `run(input)`.
+Use a new output path.
+
+```sh
+aw config profile --runtime js --module app-tools --target run --output tools.json
+sha256sum tools.json
+```
+
+AW creates a mode `0600` file with the package release and function fingerprint.
+Add its absolute path and the printed file digest to [`sdk.profile_files`](configuration.md#pin-application-tool-functions).
+After an upgrade, generate a new file and update both values. Keep the previous file and digest for rollback.
+
+| Option | Use |
+| --- | --- |
+| `--runtime`, `--module`, `--target` | Required. Select `python` or `js`, the import name or npm specifier, and the dotted function or export path. |
+| `--package` | Supply the Python distribution name if it differs from the top-level import. |
+| `--id` | Set a unique profile ID. The default is the target path. |
+| `--call` | Select `sync` (default), `async`, `sync_iter`, or `async_iter`. |
+| `--event` | Use `tool.before` (default) for observation and blocking or `tool.after` for observation of a JSON result. Repeat to include both. |
+| `--tool-name`, `--tool-name-from` | Set a literal name or read text from a field path. The default is the last target segment. |
+| `--input-from` | Read JSON input from a field path. The default is `arg.0`. For `run(name, input)`, use `--tool-name-from arg.0 --input-from arg.1`. |
+| `--resolve-from`, `--interpreter` | Select the application directory or entry file and interpreter. Defaults are the current directory and `python3` or `node` on `PATH`. |
+| `--output` | Atomically create a new file. Omit this option to print formatted JSON to stdout. |
 
 ### `aw config descriptor`
 
@@ -191,6 +236,7 @@ The command validates config, wiring support, and offline socket resolution (`aw
 
 With no selector, `aw config show` prints the complete configuration as JSON (expanded `aw/v1alpha1` for short policies). Review output before sharing because it includes private Provider values.
 All runtime/inspection commands (`run`, `plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service`, `inspect`, `config descriptor`) accept `--binding FILE` for short policies (defaulting to sibling `.deployment.json`).
+If you use only a full `aw/v1alpha1` configuration, omit `--binding`. AW rejects the option before it reads the binding file.
 
 ### `aw plan`
 
@@ -232,6 +278,8 @@ Requires `--config ABS_FILE --agent TARGET`. Prints redacted native source decla
 
 ### `aw service serve`
 
+AW checks the [reserved paths](#aw-run) under `--state-dir` before it creates sockets. On-demand startup uses a verified, read-only configuration snapshot in that directory.
+
 Requires `--config FILE --state-dir ABS_DIR`. Runs the local AW service in the foreground until stopped (no systemd unit is installed). Routine use prefers on-demand startup via `aw run`.
 
 ### `aw service status` and `aw service stop`
@@ -246,7 +294,7 @@ Both commands return JSON without starting a service. Exit all sharing Agents be
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
 | `--config FILE` or `--socket ABS_PATH` | Default: `--config aw.yaml` | Select the running service |
-| `--binding FILE` | Optional | Deployment binding for `aw/v1alpha2` |
+| `--binding FILE` | Optional | Deployment binding for a short policy in `--config` or `--policy` |
 | `--agent TARGET` | At least one selector required | Select unique target root, or constrain `--instance` / `--pid` |
 | `--instance ID` | Conflicts with `--pid` | Select instance by AW ID |
 | `--pid PID` | Conflicts with `--instance` | Select unique root for a caller-owned live PID in the same PID namespace |
@@ -321,9 +369,53 @@ Removed legacy commands (update scripts before upgrading AW):
 
 Hidden internal commands (`aw hook`, `aw bridge`, `aw scope`) are invoked only by Adapters with version-matched private bindings and are omitted from `aw commands` and shell completion. Never handcraft calls or share bindings between workers; use the managed factories in [Agent guides](../../../developer-guide/en/aw/native-agents.md).
 
+## `aw instance exec`
+
+The [input path restrictions](#aw-run) apply before AW creates startup files.
+
+```text
+aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
+```
+
+Select an SDK target with instrumentation profiles. The default configuration is `./aw.yaml`.
+For Python profiles, set `argv` to start `python`, `python3`, or a versioned interpreter such as `python3.12`.
+You can specify a path or use a plain `env` prefix, as in `[/usr/bin/env, python3, app.py]`.
+AW rejects other launchers, `env` options, and variable assignments.
+The preload uses `PYTHONPATH` to load `sitecustomize.py`. AW rejects `-I`, `-E`, and `-S` as interpreter options.
+After the script, module, or command, these values pass to the application unchanged.
+Use `--binding` to specify a deployment binding for an `aw/v1alpha2` short policy.
+For each launch, specify a fresh directory that you own with mode `0700`.
+AW creates the directory if necessary. After the application exits, remove the directory and its files manually.
+
+The application replaces AW and keeps its PID and current working directory.
+AW appends the arguments after `--` to the configured `argv` as literal values.
+The SDK preload connects directly to the service. No launcher remains to check readiness or a `.closed` cleanup receipt.
+
+Run the service and the application as the same user in the same PID namespace.
+For `on_demand` startup, run `aw instance exec` under an init process that runs as PID 1 and reaps orphaned processes.
+If `aw instance exec` runs as PID 1, it has no ancestor reaper in that namespace and cannot use a service.
+If `aw instance exec` is a child subreaper (`PR_SET_CHILD_SUBREAPER`), it can only reuse a service outside its process subtree.
+For this subreaper, start a matching service separately with `aw service serve` in either `on_demand` or `external` mode.
+AW rejects direct children and indirect descendants.
+If AW cannot use a service, a `required` policy stops the launch before `exec`.
+With `native_fallback`, the application starts without the profile preload.
+
 ## `aw instance setup`, `prepare`, and `release`
 
+The [input path restrictions](#aw-run) apply to setup and preparation. You can still remove an existing installation with `aw instance setup --remove` if a file occupies a reserved path.
+
 Use these commands to keep an application's native startup command after one-time integration (`setup` for Qoder TUI/print, OpenClaw Gateway, Hermes local chat, and QwenPaw App; `prepare` and `release` for SDK application startup/teardown). Unprepared processes must be prepared and restarted before they can report Ready.
+
+Before Qoder `setup` or `setup --remove`, stop Qoder and all other programs
+that write `$HOME/.qoder/settings.json`. Close all writable handles to the file.
+After the command finishes, reopen the current file by path. Online attachment,
+probes and detachment do not require this shutdown.
+
+The directory lock coordinates only AW setup and removal in the same startup
+directory. AW protects replacements at the original descriptor path during
+cleanup. Do not modify or replace AW's internal temporary files. AW can miss
+concurrent writes and cannot guarantee recovery if a program replaces a
+temporary file or writes through an old handle.
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
@@ -336,6 +428,7 @@ Use these commands to keep an application's native startup command after one-tim
 | `--binding FILE` | `release` | Exact private binding returned by `prepare` |
 
 - `setup` outputs JSON with `environment` and created `files`, refuses overwrites, keeps existing Python `sitecustomize`, and leaves running processes unchanged. Apply `environment` and restart the target app.
+- AW rejects detected conflicts before it publishes Qoder settings. After an exchange, AW keeps the displaced file and reports its path if directory sync or safe reading fails, or if the contents changed. If AW reports a retained file, keep Qoder stopped and follow the [recovery steps](../../../developer-guide/en/aw/agents/qoder.md#recover-from-a-setup-or-removal-error).
 - `prepare` must run as a direct child of the app owner (no shell wrapper); it returns JSON (`instance_id`, `environment`, `binding`, `command`, `state: pending_ready`). Apply `environment` and enter the documented factory; native confirmation establishes readiness.
 - After work and cleanup finish, call `aw instance release --binding FILE` as a direct child to remove staged files without stopping sibling instances or the daemon. See [Independent instances](../../../developer-guide/en/aw/deployment/independent-instances.md).
 

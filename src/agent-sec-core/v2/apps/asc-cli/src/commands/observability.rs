@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_normalizes_v1_timestamp_inputs_before_the_wire_boundary() {
+    fn cli_only_forwards_timezone_aware_timestamp_strings() {
         let cases: Vec<Value> = serde_json::from_str(include_str!(
             "../../../../fixtures/observability/v1-timestamps.json"
         ))
@@ -202,9 +202,14 @@ mod tests {
                 .request(input.as_slice())
                 .ok()
                 .map(|request| request.params["observedAt"].clone());
+            // Only date-time strings from the V1 oracle can reach the V2 wire.
+            let expected = case["input"]
+                .as_str()
+                .filter(|text| text.parse::<f64>().is_err())
+                .and(case["expected"].as_str());
             assert_eq!(
                 actual,
-                (!case["expected"].is_null()).then(|| case["expected"].clone()),
+                expected.map(Value::from),
                 "input: {}",
                 case["input"]
             );

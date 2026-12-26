@@ -19,6 +19,36 @@ class CallbackFailure(RuntimeError):
     """A fixed adapter failure code, separate from a native policy denial."""
 
 
+async def _run_callback(
+    arguments: list[str], value: bytearray | dict[str, Any], deadline: float, **options: Any
+) -> tuple[int, bytes, bytes]:
+    """Keep child startup and the request within one absolute deadline."""
+    proc = None
+    try:
+        async with asyncio.timeout_at(deadline):
+            proc = await asyncio.create_subprocess_exec(
+                *arguments,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                **options,
+            )
+            stdout, stderr = await proc.communicate(
+                value if isinstance(value, bytearray) else json.dumps(value).encode()
+            )
+    except BaseException:
+        if proc is not None:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await proc.wait()
+        raise
+    return proc.returncode, stdout, stderr
+
+
 # Legacy task scope per bridge process, opened before the first hook event and
 # closed at process exit; the invocation ledger recycles correlation capacity
 # per call instead of per instance release.
@@ -35,9 +65,21 @@ turn_scope: ContextVar["AwTaskScope | None"] = ContextVar("aw_agentscope_turn_sc
 
 def _drop_closed_scopes() -> None:
     """Forget scopes that cannot hold a child binding."""
-    for scope in [s for s in _unclosed_scopes if (s.closed or s.handle is None) and s.reservation is None]:
-        _unclosed_scopes.discard(scope)
-        scope.invocations.clear()
+    for scope in list(_unclosed_scopes):
+        if ((scope.closed or scope.handle is None) and scope.reservation is None
+                and not any(not task.done() for task in scope.tasks)):
+            _unclosed_scopes.discard(scope)
+            scope.invocations.clear()
+
+
+def cleanup_blocks_native_reply() -> bool:
+    """Only optional AW bookkeeping may outlive the next native reply."""
+    return any(
+        scope.pid == os.getpid() and (
+            not scope.native_fallback or any(not task.done() for task in scope.tasks)
+        )
+        for scope in _unclosed_scopes
+    )
 
 
 def _active_scope() -> "AwTaskScope | None":
@@ -80,11 +122,7 @@ async def _retry_unclosed_scopes() -> None:
         else:
             await scope._close_binding(remaining)
     _drop_closed_scopes()
-    if any(
-        scope.pid == pid and ((scope.handle is not None and not scope.closed)
-                             or scope.reservation is not None)
-        for scope in _unclosed_scopes
-    ):
+    if any(scope.pid == pid for scope in _unclosed_scopes):
         raise CallbackFailure("aw_scope_cleanup_failed")
 
 
@@ -110,7 +148,8 @@ async def _ensure_task_scope(config: dict[str, Any]) -> "AwTaskScope":
     global _task_scope, _task_scope_pid, _task_scope_lock, _task_scope_lock_pid, _atexit_registered
     scope = turn_scope.get()
     if scope is not None:
-        scope._check()
+        if not (scope.failed and scope.native_fallback):
+            scope._check()
         return scope
     scope = _active_scope()
     if scope is not None:
@@ -242,6 +281,11 @@ class AwTaskScope:
         # reorder or interleave their sequence bookkeeping.
         self.lock = asyncio.Lock()
 
+    @property
+    def native_fallback(self) -> bool:
+        # Private execution always requires an acquired and revocable lease.
+        return self.execution is None and self.config.get("native_fallback") is True
+
     def _check(self) -> None:
         if self.handle is None or self.closed or self.failed or self.pid != os.getpid():
             raise CallbackFailure("aw_scope_unavailable")
@@ -270,30 +314,9 @@ class AwTaskScope:
         if close_event:
             arguments += ["--close-event", "true"]
         deadline = asyncio.get_running_loop().time() + timeout
-        proc = None
-        try:
-            async with asyncio.timeout_at(deadline):
-                proc = await asyncio.create_subprocess_exec(
-                    *arguments,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                    env=self.config.get("provider_environment"),
-                )
-                stdout, stderr = await proc.communicate(
-                    json.dumps(value).encode()
-                )
-        except BaseException:
-            if proc is not None:
-                if proc.returncode is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                await proc.wait()
-            raise
-        return proc.returncode, stdout, stderr
+        return await _run_callback(
+            arguments, value, deadline, env=self.config.get("provider_environment")
+        )
 
     async def reserve(self) -> None:
         if not self.config.get("resident_policy_reload"):

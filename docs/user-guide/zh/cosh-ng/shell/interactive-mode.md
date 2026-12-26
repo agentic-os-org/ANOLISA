@@ -16,7 +16,7 @@
 | `cosh --login` | 启动login shell。 |
 | `cosh --resume [id]` | 打开会话选择器或恢复指定会话。 |
 | `cosh -c '<command>'` | 通过Shell执行一条命令后退出。 |
-| `cosh -- <program> [args...]` | 直接执行程序后退出。 |
+| `cosh -- <script> [args...]` | 像 `bash -- <script> [args...]` 一样，用所选Shell运行脚本文件。`--` 只结束选项解析，不会直接执行程序。 |
 
 未指定Shell时，`cosh`使用配置或检测到的bash/zsh，无法确定时回退到bash。
 集成状态在启动时确定，Enhanced 是默认值。需要长期使用无 Hook 会话时，在

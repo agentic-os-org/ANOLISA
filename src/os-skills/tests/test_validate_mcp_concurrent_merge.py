@@ -65,6 +65,30 @@ class ConcurrentMergeTests(unittest.TestCase):
             self.assertIn("docs", json.loads(path.read_bytes())["mcpServers"])
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_retry_recovers_after_malformed_replace_failure(self) -> None:
+        merge = runpy.run_path(str(SCRIPT))["merge"]
+        raw = b'{"mcpServers": {"broken": {"command": "npx"}}, }'
+        update = '{"mcpServers":{"fresh":{"command":"echo"}}}'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            backup = Path(directory) / "settings.json.bak"
+            path.write_bytes(raw)
+            real_replace = os.replace
+            def fail_target(src: str, dst: str) -> None:
+                if Path(dst).resolve() == path.resolve():
+                    raise OSError("device busy")
+                real_replace(src, dst)
+            with mock.patch.object(os, "replace", side_effect=fail_target), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    merge(update, str(path))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertFalse(backup.exists())
+            retry = subprocess.run([sys.executable, "-B", str(SCRIPT), update, "--merge", str(path)], capture_output=True, timeout=15)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(backup.read_bytes(), raw)
+            self.assertIn("fresh", json.loads(path.read_bytes())["mcpServers"])
+
 
 if __name__ == "__main__":
     unittest.main()

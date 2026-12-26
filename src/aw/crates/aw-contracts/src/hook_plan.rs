@@ -195,14 +195,9 @@ impl ResolvedHookPoint {
             "resolved Hook point has no dispatch owner",
         ))?;
         let dispatch_capability = dispatch_owner.as_capability();
-        let enforcing = self
-            .steps
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| !step.shadow);
-        let last = enforcing.clone().next_back().map(|(index, _)| index);
+        let enforcing = self.steps.iter().filter(|step| !step.shadow);
         let mut seen_steps = BTreeSet::new();
-        for (index, step) in self.steps.iter().enumerate() {
+        for step in &self.steps {
             require(
                 seen_steps.insert(step.step_id.as_str()),
                 "duplicate step identifier in resolved Hook point",
@@ -276,14 +271,15 @@ impl ResolvedHookPoint {
                     "control failure action requires a control owner",
                 )?;
             }
-            if step.effects.contains(&HookEffect::ReplaceResult) {
-                require(
-                    self.event == "tool.after" && Some(index) == last,
-                    "result replacement must be the last applicable enabled event step",
-                )?;
-            }
         }
-        let handoff = input_handoff(enforcing.map(|(_, step)| {
+        result_order(
+            self.event == "tool.after",
+            enforcing
+                .clone()
+                .map(|step| step.effects.contains(&HookEffect::ReplaceResult)),
+        )
+        .map_err(Error::Invariant)?;
+        let handoff = input_handoff(enforcing.map(|step| {
             (
                 step.step_id.as_str(),
                 step.effects.iter().map(|effect| effect.as_str()),
@@ -297,6 +293,23 @@ impl ResolvedHookPoint {
         )?;
         Ok(())
     }
+}
+
+/// Check whether the enforcing steps end with zero or more result writers.
+///
+/// # Errors
+/// Rejects writers outside the post-tool result slot or before a read-only step.
+pub fn result_order(
+    post_tool: bool,
+    writers: impl Iterator<Item = bool>,
+) -> Result<(), &'static str> {
+    if writers
+        .skip_while(|writer| !writer)
+        .any(|writer| !post_tool || !writer)
+    {
+        return Err("result replacement must be the last applicable enabled event step");
+    }
+    Ok(())
 }
 
 /// Coverage summary for one satisfied enabled semantic Hook point.

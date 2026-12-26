@@ -3,13 +3,13 @@
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use serde::{Deserialize, Serialize};
 
-pub use asc_agentsight_protocol::FILE_PROTECTION_POLICY_MEDIA_TYPE;
+pub use asc_agentsight_protocol::{
+    AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION, AGENTSIGHT_CGROUP_BINDING_PLAN_SCHEMA_VERSION,
+    FILE_PROTECTION_POLICY_MEDIA_TYPE,
+};
 
 /// Versioned format of the `AgentSight` Binding plan passed through PCP.
 pub const AGENTSIGHT_BINDING_PLAN_FORMAT: &str = "agentsight.actplane.binding.v2";
-
-/// Schema version encoded by [`AgentSightBindingPlan`].
-pub const AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION: u16 = 2;
 
 /// Media type of the nested `ActPlane` DSL text.
 pub const ACTPLANE_POLICY_MEDIA_TYPE: &str = "application/vnd.actplane.dsl.v1";
@@ -63,6 +63,10 @@ pub struct AgentSightPolicyPlan {
     deny_unknown_fields
 )]
 pub enum AgentSightScopePlan {
+    /// Container scope, including local replay fences.
+    Cgroup {
+        instance: asc_policy_types::binding::CgroupIdentity,
+    },
     /// Process tree rooted at the PID selected by the immutable Scope.
     ProcessTree {
         /// Positive PID accepted by the `AgentSight` apply protocol.

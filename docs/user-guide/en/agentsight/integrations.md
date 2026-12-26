@@ -173,9 +173,11 @@ package and is started by `agentsight-enforcer.service`. When its socket
 AgentSight enforcement unavailable: enforcer I/O failed: No such file or directory (os error 2)
 ```
 
-Capture and analysis are unaffected; only the Risk Enforcement page and the
-`/api/enforcement/*` endpoints disappear. Start the enforcer daemon separately.
-For source builds, see [Source build](deployment.md#source-build).
+Capture and analysis are unaffected; the Risk Enforcement page and
+`/api/enforcement/*` endpoints are unavailable. On Linux 7.0.x, the packaged launcher intentionally
+skips the enforcer even when its systemd unit is started separately. See
+[Packaged install with systemd](deployment.md#packaged-install-with-systemd-recommended) for the
+compatibility limit and [Source build](deployment.md#source-build) for source installation.
 
 ActPlane policy application supports both the host's initial PID namespace and a container's
 default PID namespace. `hostPID: true` / `--pid=host` remains supported but is not required when

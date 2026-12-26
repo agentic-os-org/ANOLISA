@@ -9,6 +9,7 @@ This directory maintains the AW bridge binary (`aw-provider-sec-core`); `src/age
 
 | Operation | Hook phase | Purpose | Guide |
 | --- | --- | --- | --- |
+| `check_session_dir` | `tool.before` | Check explicit paths against the session root without a backend | [Session directory checks](../../docs/developer-guide/en/aw/providers/sec-core.md#check-session-directories-before-tool-calls) |
 | `scan_code` | `tool.before` | Scan code or shell arguments before execution | [Configuration](../../docs/developer-guide/en/aw/providers/sec-core.md#configure-a-provider) |
 | `scan_prompt`, `scan_user_input` | `input.submit` | Block prompt injection and sensitive user text before model calls | [Submission checks](../../docs/developer-guide/en/aw/providers/sec-core.md#user-submission-checks) |
 | `scan_tool_input`, `scan_tool_output`, `check_final_tool_output` | `tool.before`, `tool.after` | Block sensitive tool arguments and mask or replace PII in tool results | [Tool PII example](examples/aw.tool-pii.yaml) |

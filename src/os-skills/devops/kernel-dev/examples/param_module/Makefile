@@ -3,10 +3,7 @@ obj-m += param_module.o
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 MODULE_NAME := param_module
-
-ifeq ($(wildcard $(KERNEL_DIR)),)
-$(error Kernel build directory not found: $(KERNEL_DIR). Please run: sudo yum install kernel-devel-$(shell uname -r))
-endif
+MODULE_KO := $(MODULE_DIR)/$(MODULE_NAME).ko
 
 all: check-deps modules
 
@@ -19,10 +16,14 @@ check-deps:
 	@echo "✓ Kernel build directory: $(KERNEL_DIR)"
 
 modules:
-	make -C $(KERNEL_DIR) M=$(MODULE_DIR) modules
+	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" modules
 
 clean:
-	make -C $(KERNEL_DIR) M=$(MODULE_DIR) clean
+	@if [ -d "$(KERNEL_DIR)" ]; then \
+		$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" clean; \
+	else \
+		echo "Kernel build directory not found: $(KERNEL_DIR); skipping clean"; \
+	fi
 
 rebuild: clean all
 
@@ -32,35 +33,41 @@ check-deps modules: | clean
 endif
 
 install:
-	sudo insmod $(MODULE_NAME).ko
+	sudo insmod "$(MODULE_KO)"
 
 unload:
 	sudo rmmod $(MODULE_NAME) || true
 
 reload: unload install
 
+# Finish unloading before installing when reloading under -j.
+ifneq ($(filter reload,$(MAKECMDGOALS)),)
+install: unload
+endif
+
 status status-after-unload:
 	@echo "=== Module Status ==="
-	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
+	@lsmod_out=$$(lsmod) || { echo "Error: Failed to query loaded modules (lsmod exited $$?)" >&2; exit 1; }; \
+	if matched=$$(printf '%s\n' "$$lsmod_out" | grep -- "^$(MODULE_NAME)[[:space:]]"); then \
 		echo "Module is loaded"; \
-		lsmod | grep "^$(MODULE_NAME) "; \
+		printf '%s\n' "$$matched"; \
 	else \
 		echo "Module is not loaded"; \
 	fi
 	@echo ""
 	@echo "=== Recent dmesg logs ==="
-	@dmesg | tail -10 | grep -i $(MODULE_NAME) || echo "No recent logs found"
+	@dmesg | awk -v mod="$(MODULE_NAME)" 'BEGIN{m=tolower(mod)} {l=tolower($$0); if (l ~ ("(^|[^a-z0-9_-])" m "([^a-z0-9_-]|$$)")) print}' | tail -n 10 | grep . || echo "No recent logs found"
 
 info:
 	@echo "=== Module Information ==="
-	modinfo $(MODULE_NAME).ko 2>/dev/null || echo "Module not compiled yet"
+	modinfo "$(MODULE_KO)" 2>/dev/null || echo "Module not compiled yet"
 	@echo ""
 	@echo "=== Module Parameters ==="
-	@modinfo -p $(MODULE_NAME).ko 2>/dev/null || echo "No parameters"
+	@modinfo -p "$(MODULE_KO)" 2>/dev/null || echo "No parameters"
 
 log:
 	@echo "=== Kernel Logs ==="
-	@dmesg | tail -20 | grep -i $(MODULE_NAME) || echo "No logs found"
+	@dmesg | awk -v mod="$(MODULE_NAME)" 'BEGIN{m=tolower(mod)} {l=tolower($$0); if (l ~ ("(^|[^a-z0-9_-])" m "([^a-z0-9_-]|$$)")) print}' | tail -n 20 | grep . || echo "No logs found"
 
 test: all install status unload status-after-unload
 
@@ -74,6 +81,6 @@ endif
 
 # Load with custom parameters
 load-custom:
-	sudo insmod $(MODULE_NAME).ko greeting="Welcome" repeat_count=3
+	sudo insmod "$(MODULE_KO)" greeting="Welcome" repeat_count=3
 
 .PHONY: all check-deps modules clean rebuild install unload reload status status-after-unload info log test load-custom

@@ -57,7 +57,6 @@ def test_counter_golden_values_and_tolerant_lines(
     path = tmp_path / "log.jsonl"
     lines = [
         "",
-        "{broken",
         "null",
         "[]",
         '"non-record"',
@@ -82,7 +81,7 @@ def test_counter_golden_values_and_tolerant_lines(
     result = getattr(MODULE, reader)(path)
     expected = {"assistants": 2, "has_usage_evidence": True, "input": 6, "output": 4}
     if reader == "session_totals":
-        expected.update(total=10, cache_read=2, cache_write=4, last_total=5)
+        expected.update(total=10, cache_read=2, cache_write=4, last_total=5, total_mismatch=False)
     else:
         expected.update(end_input=6, end_output=4, end_total=10)
     assert result == expected
@@ -124,22 +123,89 @@ def test_unicode_separators_inside_content_keep_one_record(
 
 
 @pytest.mark.parametrize(
+    ("totals", "status"),
+    [
+        ([None, "5"], "ok"),
+        ([5, 5], "ok"),
+        ([5, 45], "session_total"),
+        ([4, 6], "session_total"),  # Opposite errors cancel in the sum.
+    ],
+)
+def test_uncached_session_totals_are_checked_per_turn(
+    tmp_path, monkeypatch, capsys, totals, status
+):
+    run = tmp_path / "run"
+    (run / "sessions").mkdir(parents=True)
+    turns = []
+    for total in totals:
+        usage = {"input": 3, "output": 2}
+        if total is not None:
+            usage["totalTokens"] = total
+        turns.append({"message": {"role": "assistant", "usage": usage}})
+    (run / "sessions/a.session.jsonl").write_text(
+        "\n".join(map(json.dumps, turns)), encoding="utf-8"
+    )
+    (run / "a.jsonl").write_text(
+        (json.dumps(_record("trace_totals")) + "\n") * len(turns), encoding="utf-8"
+    )
+    output = tmp_path / "audit.csv"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(tmp_path), "--csv", str(output)])
+    MODULE.main()
+    summary = capsys.readouterr().out.splitlines()
+    assert f"  matched: {int(status == 'ok')}" in summary
+    with output.open(encoding="utf-8", newline="") as source:
+        assert [row["status"] for row in csv.DictReader(source)] == [status]
+
+
+@pytest.mark.parametrize(
     ("end_counts", "status"),
     [
         ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 5}, "ok"),
         ({"model_input_tokens": 3}, "ok"),
         ({"model_output_tokens": 2}, "ok"),
         ({"total_tokens": 5}, "ok"),
+        ({"input_tokens": 3, "output_tokens": 2}, "ok"),
+        ({"input_tokens": 99}, "trace_end"),
+        ({"output_tokens": 99}, "trace_end"),
+        ({"input_tokens": -1}, "insufficient_evidence"),
+        ({"model_input_tokens": 99, "input_tokens": 3}, "trace_end"),
+        ([{"total_tokens": -1}, {"total_tokens": 5}], "insufficient_evidence"),
+        ([{"total_tokens": 5}, {"total_tokens": -1}], "insufficient_evidence"),
+        ([{"total_tokens": 25}, {"total_tokens": 5}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 25}], "trace_end"),
+        ([{"total_tokens": 5}, {"total_tokens": 5}], "ok"),
+        ([{"model_input_tokens": 99}, {"input_tokens": 3}], "trace_end"),
+        ([{"output_tokens": 9}, {"total_tokens": 5}], "trace_end"),
+        (
+            [{"output_tokens": 2}, {"output_tokens": 9}, {"model_output_tokens": -1}],
+            "insufficient_evidence",
+        ),
+        (
+            {
+                "model_input_tokens": 3,
+                "model_output_tokens": 2,
+                "input_tokens": 99,
+                "output_tokens": 88,
+                "total_tokens": 5,
+            },
+            "trace_end",
+        ),
         ({"model_output_tokens": 9}, "trace_end"),
-        ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 900}, "trace_end"),
-        ({"model_input_tokens": 9, "model_output_tokens": 8, "total_tokens": 17}, "trace_end"),
+        (
+            {"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 900},
+            "trace_end",
+        ),
+        (
+            {"model_input_tokens": 9, "model_output_tokens": 8, "total_tokens": 17},
+            "trace_end",
+        ),
     ],
 )
 def test_offline_comparison_csv_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    end_counts: dict[str, int],
+    end_counts: dict[str, int] | list[dict[str, int]],
     status: str,
 ) -> None:
     run = tmp_path / "run-one"
@@ -154,11 +220,11 @@ def test_offline_comparison_csv_contract(
     (sessions / "case-1.session.jsonl").write_text(
         json.dumps(session) + "\n", encoding="utf-8"
     )
+    endings = [end_counts] if isinstance(end_counts, dict) else end_counts
+    events = [_record("trace_totals")]
+    events.extend({"type": "trace_end", **counts} for counts in endings)
     (run / "case-1.jsonl").write_text(
-        json.dumps(_record("trace_totals"))
-        + "\n"
-        + json.dumps({"type": "trace_end", **end_counts}),
-        encoding="utf-8",
+        "\n".join(map(json.dumps, events)), encoding="utf-8"
     )
     output = tmp_path / "comparison.csv"
     monkeypatch.setattr(
@@ -176,11 +242,24 @@ def test_offline_comparison_csv_contract(
     summary = capsys.readouterr().out.splitlines()
     assert f"  matched: {int(status == 'ok')}" in summary
     assert f"  trace_end_mismatch: {int(status == 'trace_end')}" in summary
+    assert (
+        f"  insufficient_evidence: {int(status == 'insufficient_evidence')}" in summary
+    )
     with output.open(encoding="utf-8", newline="") as source:
         rows = list(csv.DictReader(source))
     assert len(rows) == 1
     assert rows[0]["status"] == status
     assert rows[0]["session_input"] == rows[0]["trace_input"] == "3"
+    if status == "trace_end":
+        # The CSV should show the discrepancy even when one alias is correct.
+        assert any(
+            row_value and row_value != str(measured)
+            for row_value, measured in (
+                (rows[0]["trace_end_input"], 3),
+                (rows[0]["trace_end_output"], 2),
+                (rows[0]["trace_end_total"], 5),
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -271,6 +350,8 @@ OPTIONAL_COUNTERS = [
     ("session_totals", "cacheWrite", "cache_write"),
     ("trace_totals", "model_input_tokens", "end_input"),
     ("trace_totals", "model_output_tokens", "end_output"),
+    ("trace_totals", "input_tokens", "end_input"),
+    ("trace_totals", "output_tokens", "end_output"),
     ("trace_totals", "total_tokens", "end_total"),
 ]
 
@@ -374,3 +455,232 @@ def test_bom_and_invalid_bytes(
     assert (result["input"], result["output"]) == (6, 4)
     assert not result["has_usage_evidence"]
     assert f"{path}:2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
+def test_malformed_json_marks_token_evidence_incomplete(
+    tmp_path: Path, reader: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    valid = json.dumps(_record(reader))
+    read = getattr(MODULE, reader)
+
+    # Blank separators and a valid final record without a newline still work.
+    path.write_text(valid + "\n\n" + valid, encoding="utf-8")
+    assert read(path)["has_usage_evidence"]
+
+    # A damaged line between readable records must not look like a smaller,
+    # complete transcript. Retain the neighboring counts for diagnostics.
+    path.write_text(valid + '\n{"message":\n' + valid, encoding="utf-8")
+    result = read(path)
+    assert (result["assistants"], result["input"], result["output"]) == (2, 6, 4)
+    assert not result["has_usage_evidence"]
+    assert f"{path}:2: malformed JSON record" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("reader", "ambiguous"),
+    [
+        (
+            "session_totals",
+            '{"message":{"role":"assistant","usage":{"input":99,"input":3,"output":2}}}',
+        ),
+        (
+            "trace_totals",
+            (
+                '{"type":"message","message":{"role":"assistant"},'
+                '"usage":{"input_tokens":99,"input_tokens":3,"output_tokens":2}}'
+            ),
+        ),
+        (
+            "trace_totals",
+            '{"type":"trace_end","total_tokens":99,"total_tokens":5}',
+        ),
+    ],
+)
+def test_duplicate_fields_cannot_hide_token_mismatches(
+    tmp_path: Path, reader: str, ambiguous: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    valid = json.dumps(_record(reader))
+    path.write_text(ambiguous + "\n" + valid + "\n", encoding="utf-8")
+    result = getattr(MODULE, reader)(path)
+    assert not result["has_usage_evidence"]
+    assert (result["assistants"], result["input"], result["output"]) == (1, 3, 2)
+    assert f"{path}:1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("records", "expected_evidence", "expected_counts"),
+    [
+        # Matching trace_id across header, message, and trace_end stays valid.
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "A"},
+                {
+                    "type": "trace_end",
+                    "trace_id": "A",
+                    "model_input_tokens": 3,
+                    "model_output_tokens": 2,
+                    "total_tokens": 5,
+                },
+            ],
+            True,
+            (1, 3, 2),
+        ),
+        # Legacy records without trace_id (or partial omission) remain valid.
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                _record("trace_totals"),
+            ],
+            True,
+            (1, 3, 2),
+        ),
+        # Header and message from different traces (#15922).
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        # Conflicting trace_id on trace_end or intermediate non-message event.
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {"type": "tool_call", "trace_id": "B"},
+                {**_record("trace_totals"), "trace_id": "A"},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        (
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "A"},
+                {
+                    "type": "trace_end",
+                    "trace_id": "B",
+                    "model_input_tokens": 3,
+                    "model_output_tokens": 2,
+                    "total_tokens": 5,
+                },
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        # Distinct types that compare equal in Python (1 vs True) or None vs str.
+        (
+            [
+                {"type": "trace_start", "trace_id": 1},
+                {**_record("trace_totals"), "trace_id": True},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        (
+            [
+                {"type": "trace_start", "trace_id": None},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+            False,
+            (1, 3, 2),
+        ),
+        # Header omits trace_id; two later records disagree.
+        (
+            [
+                {"type": "trace_start"},
+                {**_record("trace_totals"), "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+            False,
+            (2, 6, 4),
+        ),
+    ],
+)
+def test_trace_totals_rejects_conflicting_trace_ids_without_dropping_counts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    records: list[dict[str, Any]],
+    expected_evidence: bool,
+    expected_counts: tuple[int, int, int],
+) -> None:
+    path = tmp_path / "spliced.jsonl"
+    path.write_text("\n".join(map(json.dumps, records)) + "\n", encoding="utf-8")
+    result = MODULE.trace_totals(path)
+    assert result["has_usage_evidence"] is expected_evidence
+    assert (result["assistants"], result["input"], result["output"]) == expected_counts
+    stderr = capsys.readouterr().err
+    if expected_evidence:
+        assert stderr == ""
+    else:
+        assert f"{path}: conflicting trace_id" in stderr
+
+
+def test_cli_marks_spliced_trace_pair_as_insufficient_evidence(tmp_path: Path) -> None:
+    run = tmp_path / "run-one"
+    sessions = run / "sessions"
+    sessions.mkdir(parents=True)
+
+    session_turn = {
+        "message": {
+            "role": "assistant",
+            "usage": {"input": 3, "output": 2, "totalTokens": 5},
+        }
+    }
+    for stem, trace_records in (
+        (
+            "a-spliced",
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "B"},
+            ],
+        ),
+        (
+            "b-clean",
+            [
+                {"type": "trace_start", "trace_id": "A"},
+                {**_record("trace_totals"), "trace_id": "A"},
+            ],
+        ),
+    ):
+        (sessions / f"{stem}.session.jsonl").write_text(
+            json.dumps(session_turn) + "\n", encoding="utf-8"
+        )
+        (run / f"{stem}.jsonl").write_text(
+            "\n".join(map(json.dumps, trace_records)) + "\n", encoding="utf-8"
+        )
+
+    output = tmp_path / "audit.csv"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(tmp_path),
+            "--detail",
+            "--csv",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "  total_pairs: 2\n" in result.stdout
+    assert "  matched: 1\n" in result.stdout
+    assert "  insufficient_evidence: 1\n" in result.stdout
+    with output.open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    assert [
+        (row["trial"], row["status"], row["trace_assistants"], row["trace_input"], row["trace_output"])
+        for row in rows
+    ] == [
+        ("a-spliced", "insufficient_evidence", "1", "3", "2"),
+        ("b-clean", "ok", "1", "3", "2"),
+    ]

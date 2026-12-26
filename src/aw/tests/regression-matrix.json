@@ -54,9 +54,15 @@
     "aw-cli/test/deepseek",
     "aw-cli/test/codex",
     "aw-cli/test/sdk_protocol",
-    "aw-cli/test/deployment_descriptor"
+    "aw-cli/test/deployment_descriptor",
+    "aw-cli/test/launch_service",
+    "aw-cli/test/short_policy"
   ],
   "cases": {
+    "profile-launch-short-policy-binding": {
+      "target": "aw-cli/test/launch_service",
+      "test": "profile_launcher::profile_launch_uses_explicit_short_policy_binding"
+    },
     "pi-worker-approvals": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::pi::tests::approval_binds_the_opt_in_profile_and_original_bash_call"
@@ -1161,6 +1167,22 @@
       "target": "aw-cli/test/launcher",
       "test": "qoder_bootstrap::shared_profile_owners_reject_missing_stale_and_cross_owner_locators"
     },
+    "qoder-native-start-fallback": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::native_only::optional_startup_preserves_callbacks_and_reclaims_native_only_owners"
+    },
+    "qoder-native-start-required": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::native_only::required_startup_rejects_the_same_service_outage"
+    },
+    "qoder-optional-input-occupancy": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::occupancy::failed_optional_input_keeps_the_request_until_idle"
+    },
+    "qoder-optional-tool-occupancy": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_bootstrap::occupancy::failed_optional_tool_check_keeps_the_after_observer"
+    },
     "qoder-native-start-recovery": {
       "target": "aw-cli/lib/aw_cli",
       "test": "cli::qoder_bootstrap::tests::interrupted_publication_reclaims_only_private_claims_of_exited_owners"
@@ -2009,6 +2031,10 @@
         "qoder-instance-input-timeout",
         "qoder-native-start",
         "qoder-native-start-isolation",
+        "qoder-native-start-fallback",
+        "qoder-native-start-required",
+        "qoder-optional-input-occupancy",
+        "qoder-optional-tool-occupancy",
         "qoder-native-start-recovery",
         "native-event-admission",
         "native-event-generation",

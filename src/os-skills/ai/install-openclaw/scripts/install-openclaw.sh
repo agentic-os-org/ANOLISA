@@ -1,24 +1,102 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# bash's [:space:] is locale-dependent: under LC_ALL=C it matches ASCII
+# whitespace only, while the Python side trims with locale-independent
+# str.strip(). An alias padded with U+00A0/U+3000 (common when pasting from a
+# web page) would therefore fall through to --provider-id with the plan's
+# name but the pay-as-you-go endpoint. Trim the Unicode spaces explicitly.
+# Python str.isspace() also counts U+001C-U+001F and does not count
+# U+180E, so this list matches it instead of the Unicode White_Space set.
+UNICODE_SPACES=$'\x1c\n\x1d\n\x1e\n\x1f\n\xc2\x85\n\xc2\xa0\n\xe1\x9a\x80\n\xe2\x80\x80\n\xe2\x80\x81\n\xe2\x80\x82\n\xe2\x80\x83\n\xe2\x80\x84\n\xe2\x80\x85\n\xe2\x80\x86\n\xe2\x80\x87\n\xe2\x80\x88\n\xe2\x80\x89\n\xe2\x80\x8a\n\xe2\x80\xa8\n\xe2\x80\xa9\n\xe2\x80\xaf\n\xe2\x81\x9f\n\xe3\x80\x80'
+
+trim_provider_value() {
+  local value="$1" sequence head changed=1
+  while [ "$changed" = 1 ]; do
+    changed=0
+    # An ASCII trim runs before and after every Unicode peel: mixed padding
+    # such as U+00A0 + " " must not depend on the locale either.
+    head="${value#"${value%%[![:space:]]*}"}"
+    if [ "$head" != "$value" ]; then
+      value="$head"
+      changed=1
+    fi
+    head="${value%"${value##*[![:space:]]}"}"
+    if [ "$head" != "$value" ]; then
+      value="$head"
+      changed=1
+    fi
+    while IFS= read -r sequence; do
+      head="${value#"$sequence"}"
+      if [ "$head" != "$value" ]; then
+        value="$head"
+        changed=1
+        continue
+      fi
+      head="${value%"$sequence"}"
+      if [ "$head" != "$value" ]; then
+        value="$head"
+        changed=1
+      fi
+    done <<< "$UNICODE_SPACES"
+  done
+  printf '%s' "$value"
+}
+
+append_option() {
+  local flag="$1" value="$2"
+  # argparse reads a separate value beginning with "-" as an option; attach it
+  # so values such as "-custom" or "--" reach the installer unchanged.
+  case "$value" in
+    -*)
+      args+=("$flag=$value")
+      ;;
+    *)
+      args+=("$flag" "$value")
+      ;;
+  esac
+}
 
 append_provider() {
   local provider="$1"
+  local normalized
+  normalized="$(trim_provider_value "$provider" | LC_ALL=C tr 'A-Z' 'a-z')"
+  [ -n "$normalized" ] || {
+    echo "missing value for --provider" >&2
+    exit 1
+  }
   case "$provider" in
-    aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go)
+    *$'\n'*|*$'\r'*|*$'\v'*|*$'\f'*|*$'\x1c'*|*$'\x1d'*|*$'\x1e'*|*$'\x1f'*)
+      echo "invalid value for --provider: must not contain control characters" >&2
+      exit 1
+      ;;
+  esac
+  case "$normalized" in
+    aliyun-mode|aliyun|bailian|dashscope|payg|pay-as-you-go|standard|postpaid)
       args+=(--billing payg)
       ;;
-    coding|coding-plan)
+    coding|coding-plan|bailian-coding-plan)
       args+=(--billing coding)
       ;;
-    token|token-plan)
+    token|token-plan|bailian-token-plan)
       args+=(--billing token)
       ;;
     *)
-      args+=(--provider-id "$provider")
+      append_option --provider-id "$provider"
       ;;
   esac
+}
+
+require_nonblank_apikey() {
+  local value="$1"
+  local trimmed
+  trimmed="$(trim_provider_value "$value")"
+  if [ -z "$trimmed" ]; then
+    echo "missing value for --apikey" >&2
+    exit 1
+  fi
 }
 
 args=()
@@ -30,20 +108,26 @@ while [ "$#" -gt 0 ]; do
       break
       ;;
     --apikey)
-      args+=(--api-key "${2:?missing value for --apikey}")
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --apikey" >&2
+        exit 1
+      fi
+      require_nonblank_apikey "$2"
+      append_option --api-key "$2"
       shift 2
       ;;
     --apikey=*)
       apikey="${1#--apikey=}"
-      if [ -z "$apikey" ]; then
-        echo "missing value for --apikey" >&2
-        exit 1
-      fi
-      args+=(--api-key "$apikey")
+      require_nonblank_apikey "$apikey"
+      append_option --api-key "$apikey"
       shift
       ;;
     --provider)
-      provider="${2:?missing value for --provider}"
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "missing value for --provider" >&2
+        exit 1
+      fi
+      provider="$2"
       append_provider "$provider"
       shift 2
       ;;

@@ -14,18 +14,21 @@ use tokio::net::UnixStream;
 
 use ws_ckpt_common::{
     decode_payload, default_auto_cleanup_keep, encode_frame, escape_terminal_text,
-    load_config_file, load_config_file_unvalidated, save_config_file, ChangeType, CleanupRetention,
-    DaemonConfig, ErrorCode, GlobalConfigJson, PolicyFieldOp, RecoveryPreview, Request, Response,
-    SnapshotListItem, StatusReport, WorkspacePolicyJson, ADVISORY_SNAPSHOT_LIMIT, CONFIG_FILE_PATH,
-    DEFAULT_AUTO_CLEANUP, DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+    load_config_file, load_config_file_unvalidated, save_config_file, ChangeType, CleanupPreview,
+    CleanupRetention, DaemonConfig, ErrorCode, GlobalConfigJson, PolicyFieldOp, RecoveryPreview,
+    Request, Response, SnapshotListItem, SnapshotRef, StatusReport, WorkspacePolicyJson,
+    ADVISORY_SNAPSHOT_LIMIT, CONFIG_FILE_PATH, DEFAULT_AUTO_CLEANUP,
+    DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
     DEFAULT_IMG_MAX_PERCENT, DEFAULT_IMG_SIZE_GB, DEFAULT_MOUNT_PATH, DEFAULT_SOCKET_PATH,
     GLOBAL_CONFIG_JSON_SCHEMA, MAX_FRAME_SIZE, MAX_LIST_PAGE_ITEMS, OVERVIEW_JSON_SCHEMA,
+    WORKSPACE_TREE_JSON_SCHEMA,
 };
 
 use std::cell::RefCell;
 
 mod checkpoint;
 mod rollback;
+mod workspace;
 
 /// Backend-usage advisory threshold (percent); CLI-side since daemon returns raw bytes.
 const ADVISORY_FS_USAGE_PCT: f64 = 90.0;
@@ -51,6 +54,28 @@ fn emit_json(value: serde_json::Value) {
 
 fn take_json_output() -> Option<serde_json::Value> {
     JSON_OUTPUT.with(|buf| buf.borrow_mut().take())
+}
+
+/// Write one already-rendered stdout body through the pipe policy.
+///
+/// A consumer that stops reading (`ws-ckpt status | head`) closes the pipe,
+/// and `println!` panics on that EPIPE with exit 101 and a Rust backtrace.
+/// A closed pipe is the normal end of a pipeline, so it is not an error; any
+/// other write failure (a full disk behind a redirect) still is.
+fn write_body(writer: &mut impl Write, rendered: &str) -> io::Result<()> {
+    match writer
+        .write_all(rendered.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+/// Write one already-rendered stdout body. See [`write_body`].
+fn write_stdout(rendered: &str) -> Result<()> {
+    write_body(&mut io::stdout().lock(), rendered)
+        .map_err(|error| anyhow::anyhow!("cannot write to stdout: {error}"))
 }
 
 // Parse CLI value for `--auto-cleanup-keep`: integer -> Count mode, duration
@@ -146,18 +171,68 @@ enum Commands {
         #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
         socket: PathBuf,
 
-        /// Log level (debug/info/warn/error)
-        #[arg(long, default_value = "info")]
+        /// Log level
+        #[arg(long, default_value = "info", value_parser = ["debug", "info", "warn", "error"])]
         log_level: String,
     },
 
     /// Initialize a workspace for btrfs snapshot management
     Init {
-        /// Workspace path or ID (absolute path, relative path, or workspace ID)
+        /// Workspace directory path (absolute or relative to the caller's directory)
         #[arg(long, short = 'w', value_parser = workspace_value_parser())]
         workspace: String,
     },
 
+    /// Create an independent workspace from a snapshot of another workspace
+    Fork {
+        /// Source workspace path or ID (absolute path, relative path, or workspace ID)
+        #[arg(long, short = 'w', value_parser = workspace_value_parser())]
+        workspace: String,
+
+        /// Source snapshot (ID or unique prefix)
+        #[arg(long = "snapshot", short = 's', value_parser = snapshot_id_value_parser())]
+        snapshot: String,
+
+        /// New workspace path; the parent directory must exist and the path must be absent
+        #[arg(long)]
+        destination: PathBuf,
+
+        /// Output format: text or json (default: text)
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
+
+    /// Show which workspaces were forked from which snapshots
+    Tree {
+        /// Workspace path or ID (absolute path, relative path, or workspace ID)
+        #[arg(long, short = 'w', value_parser = workspace_value_parser())]
+        workspace: String,
+
+        /// Show local checkpoint ancestry instead of workspace provenance
+        #[arg(short = 's', long, value_parser = snapshot_id_value_parser())]
+        snapshot: Option<String>,
+
+        /// Walk to the root and show every descendant
+        #[arg(long)]
+        all: bool,
+
+        /// Output format: text or json (default: text)
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
+    /// List registrations or delete a single fork
+    Workspace {
+        #[command(subcommand)]
+        command: workspace::Command,
+    },
+    /// Mark a preferred fork, optionally pruning the rest of its tree
+    Promote {
+        /// Keep this fork at the original path and delete all other members
+        #[arg(long)]
+        prune_root: bool,
+        #[command(flatten)]
+        options: workspace::Options,
+    },
     /// Create a checkpoint (readonly snapshot)
     Checkpoint {
         /// Workspace path or ID (absolute path, relative path, or workspace ID)
@@ -312,6 +387,10 @@ enum Commands {
         /// Number of recent unpinned snapshots to keep (default: 20)
         #[arg(long, default_value = "20")]
         keep: u32,
+
+        /// Show what would be removed without deleting any snapshot
+        #[arg(long)]
+        preview: bool,
     },
 
     /// View or update daemon / per-workspace configuration.
@@ -406,14 +485,20 @@ async fn main() {
                     if let serde_json::Value::Object(map) = &mut data {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
-                    println!("{}", serde_json::to_string_pretty(&data).unwrap());
+                    let rendered = format!("{}\n", serde_json::to_string_pretty(&data).unwrap());
+                    if let Err(error) = write_stdout(&rendered) {
+                        eprintln!("\x1b[31mError: {error:#}\x1b[0m");
+                        process::exit(1);
+                    }
                     if (rollback_json && !rollback::succeeded(&data))
                         || (checkpoint_json && !checkpoint::succeeded(&data))
                     {
                         process::exit(1);
                     }
-                } else {
-                    println!("Completed in {:.3}s", elapsed);
+                } else if let Err(error) = write_stdout(&format!("Completed in {:.3}s\n", elapsed))
+                {
+                    eprintln!("\x1b[31mError: {error:#}\x1b[0m");
+                    process::exit(1);
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
@@ -494,6 +579,13 @@ fn load_daemon_config(
     })
 }
 
+/// Whether `init` must still reach the daemon for a target this process
+/// cannot see. The daemon restores a directory whose interrupted initialization
+/// left only the `.pre-init-bak` sibling behind.
+fn daemon_resolves_missing_init_target(workspace: &str) -> bool {
+    std::fs::symlink_metadata(format!("{}.pre-init-bak", workspace.trim_end_matches('/'))).is_ok()
+}
+
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Daemon {
@@ -510,21 +602,177 @@ async fn run(cli: Cli) -> Result<()> {
             ws_ckpt_daemon::run_daemon(config).await?;
         }
         Commands::Init { workspace } => {
-            let workspace = resolve_workspace_arg(&workspace)?;
+            let workspace = resolve_init_workspace_arg(&workspace)?;
             // Catch a plain missing path here so the caller gets that answer
             // instead of the daemon's namespace-scoped one, which has to hedge
             // about shared volumes. symlink_metadata, not exists(): a dangling
             // workspace symlink is the daemon's re-init recovery path. Only
             // NotFound is conclusive — the daemon is privileged and may reach
             // paths this process cannot stat, so any other error goes to it.
+            // An interrupted initialization is not a plain missing path: the
+            // daemon owns the backup-only recovery decision.
             if let Err(e) = std::fs::symlink_metadata(&workspace) {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !daemon_resolves_missing_init_target(&workspace)
+                {
                     anyhow::bail!("path does not exist: {}", workspace);
                 }
             }
             let request = Request::Init { workspace };
             let response = send_request_to_daemon(&request).await?;
             handle_response(response, &request).await?;
+        }
+        Commands::Fork {
+            workspace,
+            snapshot,
+            destination,
+            format,
+        } => {
+            let destination = destination
+                .to_str()
+                .context("destination is not valid UTF-8")?;
+            let request = Request::Fork {
+                workspace: resolve_workspace_arg(&workspace)?,
+                snapshot,
+                destination: resolve_path_arg_from(
+                    std::env::current_dir().ok().as_deref(),
+                    destination,
+                    false,
+                )?,
+            };
+            let response = send_request_to_daemon(&request).await?;
+            match response {
+                Response::ForkOk {
+                    ws_id,
+                    path,
+                    source_ws_id,
+                    source_snapshot_id,
+                    initial_snapshot_id,
+                    warnings,
+                } => {
+                    // Buffered like every other command: printing here would
+                    // leave the shared buffer empty, and `main` would then add
+                    // its timing line, so stdout would no longer parse as one
+                    // JSON document.
+                    if format == "json" {
+                        emit_json(serde_json::json!({
+                            "schema": "ws-ckpt/fork/v1",
+                            "ws_id": ws_id,
+                            "path": path,
+                            "source": {
+                                "ws_id": source_ws_id,
+                                "snapshot_id": source_snapshot_id,
+                            },
+                            "initial_snapshot_id": initial_snapshot_id,
+                            "warnings": warnings,
+                        }));
+                    } else {
+                        println!(
+                            "\x1b[32m✓ Workspace forked: {}\x1b[0m",
+                            escape_terminal_text(&ws_id)
+                        );
+                        println!("  Path: {}", escape_terminal_text(&path));
+                        println!(
+                            "  Forked from: {}/{}",
+                            escape_terminal_text(&source_ws_id),
+                            escape_terminal_text(&source_snapshot_id)
+                        );
+                        println!(
+                            "  Initial checkpoint: {}",
+                            escape_terminal_text(&initial_snapshot_id)
+                        );
+                        for warning in &warnings {
+                            eprintln!("\x1b[33m! {}\x1b[0m", escape_terminal_text(warning));
+                        }
+                    }
+                }
+                other => handle_response(other, &request).await?,
+            }
+        }
+        Commands::Workspace { command } => workspace::run(command).await?,
+        Commands::Promote {
+            prune_root,
+            options,
+        } => workspace::promote(options, prune_root).await?,
+        Commands::Tree {
+            workspace,
+            snapshot: Some(snapshot),
+            all,
+            format,
+        } => {
+            workspace::snapshots(resolve_workspace_arg(&workspace)?, snapshot, all, &format)
+                .await?;
+        }
+        Commands::Tree {
+            workspace,
+            snapshot: None,
+            all,
+            format,
+        } => {
+            let request = Request::WorkspaceTree {
+                workspace: resolve_workspace_arg(&workspace)?,
+                all,
+            };
+            let response = send_request_to_daemon(&request).await?;
+            match response {
+                Response::WorkspaceTreeOk {
+                    target_ws_id,
+                    root_ws_id,
+                    nodes,
+                    warnings,
+                } => {
+                    if format == "json" {
+                        emit_json(serde_json::json!({
+                            "schema": WORKSPACE_TREE_JSON_SCHEMA,
+                            "all": all,
+                            "target_ws_id": target_ws_id,
+                            "root_ws_id": root_ws_id,
+                            "nodes": nodes
+                                .iter()
+                                .map(|node| serde_json::json!({
+                                    "ws_id": node.ws_id,
+                                    "path": node.path,
+                                    "depth": node.depth,
+                                    "source": node.source_ws_id.as_ref().map(|source| serde_json::json!({
+                                        "ws_id": source,
+                                        "snapshot_id": node.source_snapshot_id,
+                                        "registered": node.source_registered,
+                                        "available": node.source_available,
+                                    })),
+                                    "target": node.target,
+                                    "reconnected_from": node.reconnected_from,
+                                    "retained_at": node.retained_at,
+                                    "recovery_pending": node.recovery_pending,
+                                    "snapshot_count": node.snapshot_count,
+                                }))
+                                .collect::<Vec<_>>(),
+                            "warnings": warnings,
+                        }));
+                    } else {
+                        println!(
+                            "\x1b[1mWorkspace forks\x1b[0m (root: {})",
+                            escape_terminal_text(&root_ws_id)
+                        );
+                        for node in &nodes {
+                            let indent = "  ".repeat(node.depth as usize);
+                            let marker = if node.target { " *" } else { "" };
+                            let source = workspace::describe(node);
+                            println!(
+                                "{}- {} {}{}{}",
+                                indent,
+                                escape_terminal_text(&node.ws_id),
+                                escape_terminal_text(&node.path),
+                                source,
+                                marker
+                            );
+                        }
+                        for warning in &warnings {
+                            println!("warning: {}", escape_terminal_text(warning));
+                        }
+                    }
+                }
+                other => handle_response(other, &request).await?,
+            }
         }
         Commands::Checkpoint {
             workspace,
@@ -589,7 +837,11 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 emit_json(
                     rollback::run_json(
-                        resolve_workspace_arg(&workspace),
+                        if guarded && check {
+                            resolve_guarded_registration_arg(&workspace)
+                        } else {
+                            resolve_workspace_arg(&workspace)
+                        },
                         to,
                         num_ancestors,
                         guarded,
@@ -712,9 +964,39 @@ async fn run(cli: Cli) -> Result<()> {
             // cosh-ng mirror (#7592 review). An older daemon fails the
             // request and the section is simply omitted.
             let watcher_health = fetch_watcher_health().await;
-            handle_status_response(response, &format, watcher_health)?;
+            // A missing sidecar means unknown, never a claim that recovery is complete.
+            let provenance = match tokio::time::timeout(
+                WATCHER_HEALTH_TIMEOUT,
+                try_send_request_to_daemon_silent(&Request::WorkspaceList),
+            )
+            .await
+            {
+                Ok(Ok(Response::WorkspaceListOk { nodes })) => Some(nodes),
+                _ => None,
+            };
+            handle_status_response(response, &format, watcher_health, provenance.as_deref())?;
         }
-        Commands::Cleanup { workspace, keep } => {
+        Commands::Cleanup {
+            workspace,
+            keep,
+            preview: true,
+        } => {
+            let request = Request::CleanupPreview {
+                workspace: resolve_workspace_arg(&workspace)?,
+                keep: Some(keep),
+            };
+            // An older daemon closes the connection. Never fall back to Cleanup.
+            let response = send_request_to_daemon(&request).await.context(
+                "Cleanup preview failed and no snapshot was deleted; \
+                 the daemon may be too old to support it",
+            )?;
+            handle_cleanup_preview_response(response)?;
+        }
+        Commands::Cleanup {
+            workspace,
+            keep,
+            preview: false,
+        } => {
             let request = Request::Cleanup {
                 workspace: resolve_workspace_arg(&workspace)?,
                 keep: Some(keep),
@@ -1103,16 +1385,83 @@ fn resolve_workspace_arg(workspace: &str) -> Result<String> {
     resolve_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
 }
 
+/// Resolve a guarded check without following registration symlinks.
+fn resolve_guarded_registration_arg(workspace: &str) -> Result<String> {
+    let resolved = resolve_workspace_arg(workspace)?;
+    if std::path::Path::new(workspace).is_absolute() {
+        return Ok(resolved);
+    }
+    // Exact registration lookup compares strings. Remove redundant dots in
+    // caller-relative paths, retaining parents for the daemon to reject.
+    let path: std::path::PathBuf = std::path::Path::new(&resolved).components().collect();
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("workspace path is not valid UTF-8"))
+}
+
 /// [`resolve_workspace_arg`] against an explicit working directory, so the
 /// conversion is testable without depending on the test process's directory.
 fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
-    let path = std::path::Path::new(workspace);
-    // Generated workspace IDs are single `ws-...` components. Any other
-    // separator-free argument is a bare relative path, such as `relws`.
-    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
+    // Only the daemon's generated ID format passes through as an ID. A bare
+    // `ws-` name outside that format (e.g. `ws-project`) is a relative
+    // directory like any other separator-free name such as `relws`; treating
+    // it as an ID would fail daemon lookup for a directory the caller can see.
+    if is_generated_ws_id(workspace) {
         return Ok(workspace.to_string());
     }
-    // Convert to absolute path WITHOUT following symlinks
+    resolve_path_arg_from(cwd, workspace, true)
+}
+
+/// Whether a selector matches the daemon's generated workspace ID format:
+/// `ws-` plus six lowercase hex digits (the SHA-256 path-hash prefix),
+/// optionally followed by a decimal collision suffix (`-2`, `-3`, ...).
+///
+/// Mirrors `generate_ws_id_base` and the collision-counter loop in the
+/// daemon's `workspace_mgr`; CLI and daemon always ship the same version.
+/// The grammar excludes path separators, so a match is a single component.
+fn is_generated_ws_id(workspace: &str) -> bool {
+    let Some(rest) = workspace.strip_prefix("ws-") else {
+        return false;
+    };
+    let (hash, suffix) = match rest.split_once('-') {
+        Some((hash, suffix)) => (hash, Some(suffix)),
+        None => (rest, None),
+    };
+    if hash.len() != 6 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    match suffix {
+        // The collision counter is a u32 rendered without leading zeros.
+        Some(suffix) => {
+            !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && (suffix.len() == 1 || !suffix.starts_with('0'))
+                && suffix.parse::<u32>().is_ok()
+        }
+        None => true,
+    }
+}
+
+/// Resolve an init target as a filesystem path, including bare `ws-*` names.
+fn resolve_init_workspace_arg(workspace: &str) -> Result<String> {
+    resolve_init_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+}
+
+/// [`resolve_init_workspace_arg`] against an explicit working directory.
+fn resolve_init_workspace_arg_from(
+    cwd: Option<&std::path::Path>,
+    workspace: &str,
+) -> Result<String> {
+    resolve_path_arg_from(cwd, workspace, false)
+}
+
+fn resolve_path_arg_from(
+    cwd: Option<&std::path::Path>,
+    workspace: &str,
+    allow_workspace_id: bool,
+) -> Result<String> {
+    let path = std::path::Path::new(workspace);
+    // Convert to absolute path WITHOUT following symlinks.
     if path.is_absolute() {
         return Ok(workspace.to_string());
     }
@@ -1127,8 +1476,13 @@ fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) ->
         .into_os_string()
         .into_string()
         .map_err(|_| {
+            let guidance = if allow_workspace_id {
+                "pass an absolute path or a workspace ID"
+            } else {
+                "pass an absolute path"
+            };
             anyhow::anyhow!(
-                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; pass an absolute path or a workspace ID"
+                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; {guidance}"
             )
         })
 }
@@ -1237,8 +1591,13 @@ async fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<Respons
 }
 
 /// Best-effort pre-view reload. `None` = global only; `Some(ws)` = global + that ws.
+/// Global daemon config reload is root-only, so non-root callers skip it to avoid
+/// spurious permission-denied warnings on read-only workspace config views.
 async fn try_reload_daemon_for_view(workspace: Option<&str>) {
-    silent_reload(&Request::ReloadGlobalConfig).await;
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0) {
+        silent_reload(&Request::ReloadGlobalConfig).await;
+    }
     if let Some(ws) = workspace {
         // The view request below reports an unresolvable selector; the
         // best-effort reload must not send it unresolved.
@@ -1254,7 +1613,7 @@ async fn silent_reload(req: &Request) {
         Ok(Response::Error { message, .. }) => {
             eprintln!(
                 "\x1b[33m\u{26a0} View may be stale: daemon reload failed: {}\x1b[0m",
-                message
+                escape_terminal_text(&message)
             );
         }
         Ok(_) => {}
@@ -1777,6 +2136,7 @@ fn handle_status_response(
     response: Response,
     format: &str,
     watcher_health: Option<(Vec<String>, u64)>,
+    provenance: Option<&[ws_ckpt_common::WorkspaceTreeNode]>,
 ) -> Result<()> {
     match response {
         Response::StatusOk { report } => {
@@ -1785,6 +2145,14 @@ fn handle_status_response(
             let watcher_health = scope_watcher_health_to_report(watcher_health, &report);
             if format == "json" {
                 let mut value = serde_json::to_value(&report)?;
+                if let (Some(nodes), Some(items)) = (provenance, value["workspaces"].as_array_mut())
+                {
+                    for item in items {
+                        if let Some(node) = nodes.iter().find(|n| item["ws_id"] == n.ws_id) {
+                            item["provenance"] = serde_json::to_value(node)?;
+                        }
+                    }
+                }
                 if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
                 {
                     value["workspaces_without_watcher"] =
@@ -1793,33 +2161,57 @@ fn handle_status_response(
                 }
                 emit_json(value);
             } else {
-                println!("\x1b[1mDaemon Status\x1b[0m");
-                println!("  Uptime: {} seconds", report.uptime_secs);
-                println!(
+                // Render the report first: `println!` panics on EPIPE, so
+                // `ws-ckpt status | head` exited 101 with a Rust panic instead
+                // of ending the pipeline.
+                use std::fmt::Write as _;
+                let mut rendered = String::new();
+                let _ = writeln!(&mut rendered, "\x1b[1mDaemon Status\x1b[0m");
+                let _ = writeln!(&mut rendered, "  Uptime: {} seconds", report.uptime_secs);
+                let _ = writeln!(
+                    &mut rendered,
                     "  Filesystem: {:.2} GB used / {:.2} GB total",
                     report.fs_used_bytes as f64 / 1_073_741_824.0,
                     report.fs_total_bytes as f64 / 1_073_741_824.0,
                 );
-                println!();
+                let _ = writeln!(&mut rendered);
                 if report.workspaces.is_empty() {
-                    println!("  No workspaces registered.");
+                    let _ = writeln!(&mut rendered, "  No workspaces registered.");
                 } else {
-                    println!("  {:<25} {:<40} SNAPSHOTS", "WORKSPACE", "PATH");
-                    println!("  {}", "-".repeat(75));
+                    let _ = writeln!(
+                        &mut rendered,
+                        "  {:<25} {:<40} SNAPSHOTS",
+                        "WORKSPACE", "PATH"
+                    );
+                    let _ = writeln!(&mut rendered, "  {}", "-".repeat(75));
                     for ws in &report.workspaces {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "  {:<25} {:<40} {}",
                             escape_terminal_text(&ws.ws_id),
                             escape_terminal_text(&ws.path),
                             ws.snapshot_count
                         );
+                        if let Some(node) =
+                            provenance.and_then(|nodes| nodes.iter().find(|n| n.ws_id == ws.ws_id))
+                        {
+                            let details = workspace::describe(node);
+                            if !details.is_empty() {
+                                let _ = writeln!(&mut rendered, "  {details}");
+                            }
+                        }
                     }
-                    println!("\n  Total: {} workspace(s)", report.workspaces.len());
+                    let _ = writeln!(
+                        &mut rendered,
+                        "\n  Total: {} workspace(s)",
+                        report.workspaces.len()
+                    );
                 }
                 if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
                 {
                     if !workspaces_without_watcher.is_empty() {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "\x1b[33m  Watcher: {} workspace(s) run without a live file \
                              watcher (change detection degraded): {}\x1b[0m",
                             workspaces_without_watcher.len(),
@@ -1827,13 +2219,15 @@ fn handle_status_response(
                         );
                     }
                     if *watcher_queue_overflows > 0 {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "\x1b[33m  Watcher: the shared inotify queue overflowed {} \
                              time(s); dropped events forced quiescence re-checks\x1b[0m",
                             watcher_queue_overflows
                         );
                     }
                 }
+                write_stdout(&rendered)?;
             }
         }
         Response::Error { code, message } => {
@@ -1845,6 +2239,66 @@ fn handle_status_response(
         }
     }
     Ok(())
+}
+
+/// Print a CleanupPreviewOk response.
+fn handle_cleanup_preview_response(response: Response) -> Result<()> {
+    match response {
+        Response::CleanupPreviewOk { preview } => write_stdout(&format_cleanup_preview(&preview)),
+        Response::Error { code, message } => {
+            anyhow::bail!("Cleanup preview failed [{code:?}]: {message}")
+        }
+        _ => anyhow::bail!("unexpected response type while reading cleanup preview"),
+    }
+}
+
+fn format_cleanup_preview(preview: &CleanupPreview) -> String {
+    let describe = |snapshot: &SnapshotRef| {
+        format!(
+            "{}  {}",
+            escape_terminal_text(&snapshot.id),
+            snapshot
+                .created_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+        )
+    };
+    let mut lines = vec![
+        "\x1b[1mCleanup preview (no snapshots deleted)\x1b[0m".to_string(),
+        format!("Workspace: {}", escape_terminal_text(&preview.ws_id)),
+        String::new(),
+        format!("Would remove {} snapshot(s)", preview.remove_count),
+    ];
+    if !preview.remove.is_empty() {
+        lines.extend(
+            preview
+                .remove
+                .iter()
+                .map(|snapshot| format!("  - {}", describe(snapshot))),
+        );
+        let hidden = preview
+            .remove_count
+            .saturating_sub(preview.remove.len() as u64);
+        if hidden > 0 {
+            lines.push(format!("  ... and {hidden} newer snapshot(s)"));
+        }
+    }
+    lines.push(format!(
+        "Would keep {} unpinned snapshot(s) (--keep {})",
+        preview.retain_count, preview.keep
+    ));
+    if let Some(oldest) = &preview.oldest_retained {
+        lines.push(format!("  oldest kept: {}", describe(oldest)));
+    }
+    lines.push(format!(
+        "Skipped: {} pinned (always kept), {} missing (already gone from storage)",
+        preview.pinned_count, preview.missing_count
+    ));
+    lines.push(String::new());
+    lines.push(
+        "This reflects the current snapshots. Cleanup selects them again when it runs.\n".into(),
+    );
+    lines.join("\n")
 }
 
 /// Handle CleanupOk response.
@@ -2591,7 +3045,11 @@ async fn handle_reload() -> Result<()> {
             Ok(())
         }
         Response::Error { code, message } => {
-            anyhow::bail!("Daemon reload failed [{:?}]: {}", code, message);
+            anyhow::bail!(
+                "Daemon reload failed [{:?}]: {}",
+                code,
+                escape_terminal_text(&message)
+            );
         }
         other => anyhow::bail!("Unexpected response from daemon: {:?}", other),
     }
@@ -2810,6 +3268,39 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use std::io::{self, Write};
+
+    struct Pipe(std::io::Result<usize>);
+
+    impl Write for Pipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            match &self.0 {
+                Ok(written) => Ok(*written),
+                Err(error) => Err(io::Error::new(error.kind(), "write failed")),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_stdout_is_a_normal_pipeline_end() {
+        let mut pipe = Pipe(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(super::write_body(&mut pipe, "Daemon Status\n").is_ok());
+    }
+
+    #[test]
+    fn other_stdout_failures_stay_errors() {
+        let mut pipe = Pipe(Err(io::Error::from(io::ErrorKind::Other)));
+        let error = super::write_body(&mut pipe, "Daemon Status\n").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+    }
 }
 
 #[cfg(test)]
@@ -3234,11 +3725,91 @@ mod tests {
     }
 
     #[test]
+    fn parse_daemon_accepts_documented_log_levels() {
+        for level in ["debug", "info", "warn", "error"] {
+            let cli = Cli::try_parse_from(["ws-ckpt", "daemon", "--log-level", level]).unwrap();
+            match cli.command {
+                Commands::Daemon { log_level, .. } => assert_eq!(log_level, level),
+                _ => panic!("expected Daemon"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_daemon_rejects_undocumented_log_levels() {
+        for level in ["warning", "3", "trace", "INFO", "", "ws_ckpt=debug"] {
+            let err = Cli::try_parse_from(["ws-ckpt", "daemon", "--log-level", level])
+                .err()
+                .unwrap_or_else(|| panic!("expected parse error for log level {level:?}"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
+
+    #[test]
     fn parse_init() {
         let cli = Cli::try_parse_from(["ws-ckpt", "init", "--workspace", "/tmp/test"]).unwrap();
         match cli.command {
             Commands::Init { workspace } => assert_eq!(workspace, "/tmp/test"),
             _ => panic!("expected Init"),
+        }
+    }
+
+    #[test]
+    fn parse_fork() {
+        let cli = Cli::try_parse_from([
+            "ws-ckpt",
+            "fork",
+            "-w",
+            "/tmp/source",
+            "-s",
+            "snap-1",
+            "--destination",
+            "/tmp/forked",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Fork {
+                workspace,
+                snapshot,
+                destination,
+                format,
+            } => {
+                assert_eq!(workspace, "/tmp/source");
+                assert_eq!(snapshot, "snap-1");
+                assert_eq!(destination, PathBuf::from("/tmp/forked"));
+                assert_eq!(format, "json");
+            }
+            _ => panic!("expected Fork"),
+        }
+    }
+
+    #[test]
+    fn parse_tree() {
+        let cli = Cli::try_parse_from(["ws-ckpt", "tree", "-w", "/tmp/forked", "--all"]).unwrap();
+        match cli.command {
+            Commands::Tree {
+                workspace,
+                all,
+                snapshot: None,
+                format,
+            } => {
+                assert_eq!(workspace, "/tmp/forked");
+                assert!(all);
+                assert_eq!(format, "text");
+            }
+            _ => panic!("expected Tree"),
+        }
+
+        let cli = Cli::try_parse_from(["ws-ckpt", "tree", "-w", "/tmp/forked", "--format", "json"])
+            .unwrap();
+        match cli.command {
+            Commands::Tree { all, format, .. } => {
+                assert!(!all);
+                assert_eq!(format, "json");
+            }
+            _ => panic!("expected Tree"),
         }
     }
 
@@ -3254,6 +3825,7 @@ mod tests {
             &["status", "-w"],
             &["cleanup", "-w"],
             &["recover", "-w"],
+            &["fork", "-w"],
         ];
         // Trailing args needed to satisfy required-flag validation for some
         // subcommands. Tested independently for each blank value.
@@ -3267,6 +3839,7 @@ mod tests {
             ("status", &[]),
             ("cleanup", &[]),
             ("recover", &[]),
+            ("fork", &["-s", "snap-1", "--destination", "/tmp/forked"]),
         ];
         for blank in ["", "   ", "\t"] {
             for sub in subcommands {
@@ -3333,6 +3906,12 @@ mod tests {
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
         let error = resolve_workspace_arg_from(Some(&cwd), "relws").unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("pass an absolute path or a workspace ID"),
+            "{error:#}"
+        );
         assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
         let dotted = resolve_workspace_arg_from(Some(&cwd), "./relws")
             .unwrap_err()
@@ -3365,6 +3944,104 @@ mod tests {
         assert_eq!(
             resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
             "ws-abc123"
+        );
+    }
+
+    /// A bare `ws-` name outside the generated ID format is a relative
+    /// directory (#14518): it must resolve against the caller's cwd instead
+    /// of passing through as a workspace ID the daemon cannot find.
+    #[test]
+    fn resolve_workspace_arg_treats_non_id_ws_names_as_paths() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        for name in [
+            "ws-project",
+            "ws-demo",
+            "ws-",
+            "ws-abc12",
+            "ws-abc1234",
+            "ws-ABC123",
+            "ws-abc12g",
+            "ws-abc123-",
+            "ws-abc123-x",
+            "ws-abc123-02",
+            "ws-abc123-4294967296",
+            "ws-abc123/sub",
+        ] {
+            assert_eq!(
+                resolve_workspace_arg_from(Some(&cwd), name).unwrap(),
+                format!("/tmp/caller/{name}"),
+                "{name} should resolve as a relative path"
+            );
+        }
+        // Without a cwd the name takes the relative-path error, not ID
+        // passthrough.
+        let error = resolve_workspace_arg_from(None, "ws-project").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_arg_passes_generated_ids_and_collision_suffixes() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        for id in [
+            "ws-abc123",
+            "ws-000000",
+            "ws-abcdef",
+            "ws-abc123-2",
+            "ws-abc123-42",
+        ] {
+            assert_eq!(
+                resolve_workspace_arg_from(Some(&cwd), id).unwrap(),
+                id,
+                "{id} should pass through as a workspace ID"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_treats_ws_names_as_paths() {
+        let cwd = std::path::PathBuf::from("/tmp/caller");
+        assert_eq!(
+            resolve_init_workspace_arg_from(Some(&cwd), "ws-abc123").unwrap(),
+            "/tmp/caller/ws-abc123"
+        );
+        assert_eq!(
+            resolve_init_workspace_arg_from(Some(&cwd), "/abs/path").unwrap(),
+            "/abs/path"
+        );
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_rejects_unrepresentable_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
+        let error = resolve_init_workspace_arg_from(Some(&cwd), "ws-abc123").unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(
+            error.to_string().contains("pass an absolute path"),
+            "{error:#}"
+        );
+        assert!(!error.to_string().contains("workspace ID"), "{error:#}");
+        assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_rejects_relative_selector_without_cwd() {
+        let error = resolve_init_workspace_arg_from(None, "ws-abc123").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resolve_init_workspace_arg_from(None, "/abs/path").unwrap(),
+            "/abs/path"
         );
     }
 
@@ -4661,9 +5338,14 @@ mod tests {
     fn parse_cleanup() {
         let cli = Cli::try_parse_from(["ws-ckpt", "cleanup", "--workspace", "/tmp/test"]).unwrap();
         match cli.command {
-            Commands::Cleanup { workspace, keep } => {
+            Commands::Cleanup {
+                workspace,
+                keep,
+                preview,
+            } => {
                 assert_eq!(workspace, "/tmp/test");
                 assert_eq!(keep, 20); // default
+                assert!(!preview);
             }
             _ => panic!("expected Cleanup"),
         }
@@ -5402,5 +6084,26 @@ mod tests {
         let e = eff(false, CleanupRetention::Count(0));
         let l = ws_ckpt_common::WorkspacePolicy::default();
         assert!(disabled_warning_for(false, false, &e, &l).is_none());
+    }
+
+    #[test]
+    fn init_daemon_resolves_only_interrupted_initializations() {
+        // A bare `ws-*` name is still a caller-relative path, not a registry ID.
+        assert!(!daemon_resolves_missing_init_target("ws-abc123"));
+        // Any other name is a path, like anything that contains a separator.
+        assert!(!daemon_resolves_missing_init_target("myws"));
+        assert!(!daemon_resolves_missing_init_target("ws-abc123/sub"));
+        assert!(!daemon_resolves_missing_init_target("sub\\ws-abc123"));
+
+        let dir =
+            std::env::temp_dir().join(format!("ws-ckpt-init-precheck-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("ws").to_str().unwrap().to_owned();
+        assert!(!daemon_resolves_missing_init_target(&original));
+        // The daemon's `backup_path_for` ignores trailing slashes.
+        std::fs::create_dir(format!("{original}.pre-init-bak")).unwrap();
+        assert!(daemon_resolves_missing_init_target(&original));
+        assert!(daemon_resolves_missing_init_target(&format!("{original}/")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

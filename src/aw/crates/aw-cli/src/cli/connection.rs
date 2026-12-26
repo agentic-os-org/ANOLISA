@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -28,6 +28,12 @@ struct Connection {
     configuration: PathBuf,
     socket: PathBuf,
     identity: Identity,
+}
+
+impl Connection {
+    fn matches(&self, paths: &launch_service::ServicePaths) -> bool {
+        self.socket == paths.socket && self.identity.config_revision == paths.config_revision
+    }
 }
 
 fn private_directory(path: &Path, create: bool) -> Result<bool> {
@@ -82,10 +88,7 @@ fn location(config: &Path, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
             return Err("invalid XDG_RUNTIME_DIR for AW connections".into());
         }
     }
-    if !private_directory(&root, create)? {
-        return Ok(None);
-    }
-    if !private_directory(&directory, create)? {
+    if !private_directory(&root, create)? || !private_directory(&directory, create)? {
         return Ok(None);
     }
     Ok(Some((configuration, path)))
@@ -93,32 +96,20 @@ fn location(config: &Path, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
 
 fn private_file(file: &File) -> Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.nlink() != 1
-    {
+    if !super::private_regular_file(&metadata) || metadata.nlink() != 1 {
         return Err("unsafe AW connection file".into());
     }
     Ok(())
 }
 
 fn read(path: &Path, configuration: &Path) -> Result<Option<Connection>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match super::open_record(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     private_file(&file)?;
-    let mut bytes = Vec::new();
-    file.take(65537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65536 {
-        return Err("AW connection file exceeds limit".into());
-    }
+    let bytes = super::read_bounded(file, 65536, "AW connection file exceeds limit")?;
     let connection: Connection = serde_json::from_slice(&bytes)?;
     if connection.configuration != configuration {
         return Err("AW connection configuration path mismatch".into());
@@ -133,11 +124,11 @@ fn check_cancelled() -> Result<()> {
     Ok(())
 }
 
-fn lock(path: &Path, deadline: Instant) -> Result<File> {
+fn lock(path: &Path, deadline: Instant, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(create)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -159,6 +150,23 @@ fn lock(path: &Path, deadline: Instant) -> Result<File> {
     Err("AW connection is being changed; retry explicitly".into())
 }
 
+// Keep a mutable configuration pinned during a read-only service probe.
+// Only a launch that can publish a new record may redirect the configuration.
+pub(super) fn lock_recorded(
+    config: &Path,
+    expected: &launch_service::ServicePaths,
+    deadline: Instant,
+) -> Result<Option<File>> {
+    let Some((configuration, path)) = location(config, false)? else {
+        return Ok(None);
+    };
+    let guard = lock(&path, deadline, false)?;
+    if read(&path, &configuration)?.is_some_and(|record| !record.matches(expected)) {
+        return Err("configuration path already selects another service".into());
+    }
+    Ok(Some(guard))
+}
+
 pub(super) fn connect_recorded(
     config: &Path,
     expected: Option<&launch_service::ServicePaths>,
@@ -170,10 +178,7 @@ pub(super) fn connect_recorded(
     let Some(connection) = read(&path, &configuration)? else {
         return Ok(None);
     };
-    if expected.is_some_and(|paths| {
-        paths.socket != connection.socket
-            || paths.config_revision != connection.identity.config_revision
-    }) {
+    if expected.is_some_and(|paths| !connection.matches(paths)) {
         return Err("--binding does not match the recorded AW service".into());
     }
     let client = Client::connect(&connection.socket, deadline)?;
@@ -199,7 +204,7 @@ impl LockedRecord {
         let Some((configuration, path)) = location(config, create)? else {
             return Ok(None);
         };
-        let lock = lock(&path, deadline)?;
+        let lock = lock(&path, deadline, true)?;
         check_cancelled()?;
         let previous = read(&path, &configuration)?;
         Ok(Some(Self {
@@ -272,10 +277,23 @@ pub(super) fn launch(
     create: bool,
     deadline: Instant,
 ) -> Result<EnsuredService> {
-    let ensure =
-        || launch_service::ensure_service_cancellable(bytes, executable, deadline, &CANCELLED);
+    let record = launch_record(config, bytes, create, deadline)?;
+    let service =
+        launch_service::ensure_service_cancellable(bytes, executable, deadline, &CANCELLED)?;
+    if let Some(record) = record {
+        record.save(&service.paths.socket, &service.client)?;
+    }
+    Ok(service)
+}
+
+fn launch_record(
+    config: &Path,
+    bytes: &[u8],
+    create: bool,
+    deadline: Instant,
+) -> Result<Option<LockedRecord>> {
     let Some(mut record) = LockedRecord::open(config, create, deadline)? else {
-        return Ok(ensure()?);
+        return Ok(None);
     };
     let probe = deadline.min(Instant::now() + Duration::from_secs(5));
     if let Some((client, _)) = record.reconnect(bytes, probe)? {
@@ -283,9 +301,35 @@ pub(super) fn launch(
             return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
         }
     }
-    let service = ensure()?;
-    record.save(&service.paths.socket, &service.client)?;
-    Ok(service)
+    Ok(Some(record))
+}
+
+// Release the record before the helper repeats discovery under the startup
+// lock. Only a missing or refused on-demand endpoint can need that helper.
+pub(super) fn reuse_service(
+    config: &Path,
+    bytes: &[u8],
+    paths: &launch_service::ServicePaths,
+    deadline: Instant,
+) -> Result<Option<u32>> {
+    let record = launch_record(config, bytes, false, deadline)?;
+    let (client, pid) = match launch_service::probe_service(paths, deadline) {
+        Ok(service) => service,
+        Err(aw_service::Error::Io(error))
+            if paths.on_demand()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(record) = record {
+        record.save(&paths.socket, &client)?;
+    }
+    Ok(Some(pid))
 }
 
 // Keep an owned child handle alive until the caller finishes using the client.

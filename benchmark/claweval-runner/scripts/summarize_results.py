@@ -40,19 +40,31 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 from report_formatting import (
     build_table as build_table,
     col_widths as col_widths,
+    count_passed_tasks,
+    count_passed_trials,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
+    index_trial_report,
     render_csv as render_csv,
     render_table as render_table,
+    unique_batch_fields,
+    validate_pass_flags,
 )
 
-from report_paths import find_latest_batch_dir
+from report_paths import (
+    expand_report_path,
+    find_latest_batch_dir,
+    has_control_chars,
+    validate_dir_target,
+    validate_file_target,
+)
 
 try:
     import yaml
@@ -62,6 +74,7 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 DEFAULT_BASE_DIR = REPO_DIR
+_ASCII_FS = os.name == "posix" and sys.getfilesystemencoding() == "ascii"
 
 
 def find_latest_trace_dir(base: Path) -> Path | None:
@@ -69,21 +82,72 @@ def find_latest_trace_dir(base: Path) -> Path | None:
     return find_latest_batch_dir(base / "claw-eval" / "traces")
 
 
+def _validate_file_arg(raw: str, flag: str) -> Path:
+    path = expand_report_path(raw, flag=flag)
+    validate_file_target(path, flag=flag, raw=raw)
+    return path
+
+
+def _validate_cli_paths(args: argparse.Namespace) -> None:
+    """Validate and expand explicit CLI path arguments before disk I/O."""
+    for attr, flag in (("input", "--input"), ("config", "--config"), ("output", "--output")):
+        raw = getattr(args, attr)
+        if raw is not None:
+            setattr(args, attr, str(_validate_file_arg(raw, flag)))
+    if args.report_dir is not None:
+        report_path = expand_report_path(args.report_dir, flag="--report-dir")
+        validate_dir_target(report_path, flag="--report-dir")
+        args.report_dir = str(report_path)
+
+
 def resolve_input(args) -> Path:
     """Resolve the batch_results.json path from args."""
-    if args.input:
-        return Path(args.input)
+    if args.input is not None:
+        if args.config is not None:
+            _validate_file_arg(args.config, "--config")
+        return _validate_file_arg(args.input, "--input")
 
     traces = DEFAULT_BASE_DIR / "claw-eval" / "traces"
-    if args.config:
-        config_path = Path(args.config)
+    if args.config is not None:
+        raw_config = args.config
+        try:
+            config_path = _validate_file_arg(raw_config, "--config")
+        except (OSError, ValueError) as error:
+            print(f"Error reading {raw_config}: {error}", file=sys.stderr)
+            sys.exit(1)
         if yaml is None:
             print("Error: pyyaml is required for --config. Install with: pip install pyyaml", file=sys.stderr)
             sys.exit(1)
-        with open(config_path, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        defaults = cfg.get("defaults", {})
-        traces = config_path.parent / defaults.get("trace_dir", "traces")
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                cfg = yaml.safe_load(f)
+            if cfg is not None and not isinstance(cfg, dict):
+                raise ValueError("expected a YAML mapping")
+            defaults = (cfg or {}).get("defaults")
+            if defaults is not None and not isinstance(defaults, dict):
+                raise ValueError("defaults must be a mapping or null")
+            directory = (defaults or {}).get("trace_dir")
+            if directory is not None and not isinstance(directory, str):
+                raise ValueError("defaults.trace_dir must be a string or null")
+            if directory is not None and has_control_chars(directory):
+                raise ValueError("defaults.trace_dir must not contain control characters")
+            # Preserve existing defaults.trace_dir whitespace trimming contract.
+            trimmed = directory.strip() if directory is not None else ""
+            if trimmed:
+                expanded = expand_report_path(
+                    trimmed, flag="defaults.trace_dir", anchor_relative_tilde=False
+                )
+                if _ASCII_FS:
+                    # Match the filesystem representation of UTF-8 paths passed via argv.
+                    expanded = Path(os.fsdecode(str(expanded).encode("utf-8")))
+                traces = expanded if expanded.is_absolute() else config_path.parent / expanded
+                if not traces.is_absolute() and traces.parts and traces.parts[0].startswith("~"):
+                    traces = Path.cwd() / traces
+            else:
+                traces = config_path.parent / "traces"
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            print(f"Error reading {config_path}: {error}", file=sys.stderr)
+            sys.exit(1)
 
     latest = find_latest_batch_dir(traces)
     if latest:
@@ -95,8 +159,8 @@ def resolve_input(args) -> Path:
 
 
 def load_data(path):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f, object_pairs_hook=unique_batch_fields)
 
 
 def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -> dict:
@@ -106,16 +170,18 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
     Returns dict mapping trace filename (e.g. M001_clock_abc123.jsonl) -> report dict.
     """
     reports = {}
-    if not report_dir:
+    conflicts: set[str] = set()
+    if report_dir is None:
         return reports
-    rd = Path(report_dir)
+    rd = expand_report_path(report_dir, flag="--report-dir")
+    validate_dir_target(rd, flag="--report-dir")
     if not rd.is_dir():
         print(f"Warning: report directory not found: {report_dir}", file=sys.stderr)
         return reports
     for rp in rd.glob("*.json"):
         try:
-            with open(rp, encoding="utf-8") as f:
-                report = json.load(f)
+            with open(rp, encoding="utf-8-sig") as f:
+                report = json.load(f, object_pairs_hook=unique_batch_fields)
             if not isinstance(report, dict):
                 continue
             if "trace_file" not in report:
@@ -124,12 +190,70 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
             if not isinstance(trace_file, str) or not trace_file.strip():
                 print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
                 continue
-            reports[trace_file] = report
+            index_trial_report(reports, conflicts, trace_file, report)
             if sources is not None:
                 sources.append(rp)
         except (json.JSONDecodeError, KeyError):
             continue
+        except (OSError, ValueError) as error:
+            print(f"Skipping {rp}: {error}", file=sys.stderr)
+            continue
     return reports
+
+
+def write_summary(
+    path: str,
+    output: str,
+    newline: str | None,
+    sources: list[Path],
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Publish a regular file only after the complete stream has closed."""
+    # Keep the original path for the OS checks (including a trailing slash).
+    try:
+        destination = os.stat(path)
+    except FileNotFoundError:
+        parent, name = os.path.split(path)
+        if not name or name in (".", "..") or os.path.islink(path):
+            raise
+        target = Path(parent).resolve(strict=True) / name
+        destination = None
+    else:
+        # Require write access as before, and stream directly to pipes/devices.
+        with open(path, "a", encoding="utf-8", newline=newline) as stream:
+            destination = os.fstat(stream.fileno())
+            if not stat.S_ISREG(destination.st_mode):
+                stream.write(output)
+                return
+            for source in sources:
+                if os.path.samestat(destination, source.stat()):
+                    parser.error(f"--output would overwrite input file {source}")
+
+        # Follow an output symlink without replacing the link itself.
+        target = Path(path).resolve(strict=True)
+        if destination.st_nlink > 1:
+            parser.error("--output has multiple hard links; choose a separate file")
+        if not os.path.samestat(destination, target.stat()):
+            parser.error("--output resolves to a different file")
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline=newline,
+            dir=target.parent,
+            prefix=".summary-",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(output)
+        if destination is not None:
+            temporary.chmod(destination.st_mode & 0o777)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -149,17 +273,26 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    try:
+        _validate_cli_paths(args)
+    except (ValueError, IsADirectoryError, NotADirectoryError) as error:
+        parser.error(str(error))
+
     input_file = resolve_input(args)
     print(f"Reading: {input_file}", file=sys.stderr)
 
     sources = [input_file]
-    if args.config and not args.input:
+    if args.config is not None and args.input is None:
         sources.append(Path(args.config))
     reports = load_reports(args.report_dir, sources=sources)
     if reports:
         print(f"Loaded {len(reports)} trial reports from: {args.report_dir}", file=sys.stderr)
 
-    data = load_data(input_file)
+    try:
+        data = load_data(input_file)
+        validate_pass_flags(data)
+    except ValueError as error:
+        sys.exit(f"Error: batch_results.json: {error}")
     rows = build_table(data, reports)
 
     if args.format == "csv":
@@ -168,12 +301,9 @@ def main():
         output = render_table(rows)
         # Summary stats for table mode
         total_tasks = len(data)
-        passed_tasks = sum(1 for t in data if t.get("avg_passed"))
+        passed_tasks = count_passed_tasks(data)
         total_trials = sum(len(t.get("trials", [])) for t in data)
-        passed_trials = sum(
-            sum(1 for tr in t.get("trials", []) if tr.get("passed"))
-            for t in data
-        )
+        passed_trials = sum(count_passed_trials(t.get("trials", [])) for t in data)
         # 空/零试次批次不得在输出后以 ZeroDivisionError 崩溃——守卫与
         # batch_runner 的既有写法一致
         task_pct = passed_tasks / total_tasks * 100 if total_tasks else 0.0
@@ -181,25 +311,25 @@ def main():
         output += f"\n\nSummary: {total_tasks} tasks, {passed_tasks} passed ({task_pct:.1f}%)\n"
         output += f"Trials: {total_trials} total, {passed_trials} passed ({trial_pct:.1f}%)\n"
 
-    if args.output:
-        # Open without truncating, then check the actual file we will write.
-        with open(
-            args.output,
-            "a",
-            encoding="utf-8",
-            newline="" if args.format == "csv" else None,
-        ) as f:
-            destination = os.fstat(f.fileno())
-            if stat.S_ISREG(destination.st_mode):
-                for source in sources:
-                    if os.path.samestat(destination, source.stat()):
-                        parser.error(f"--output would overwrite input file {source}")
-                f.truncate(0)
-            f.write(output)
-        print(f"Written to {args.output}")
+    if args.output is not None:
+        newline = "" if args.format == "csv" else None
+        write_summary(args.output, output, newline, sources, parser)
+        display_path = args.output
+        if _ASCII_FS:
+            # Recover the original bytes for display only, after the file is closed.
+            display_path = os.fsencode(display_path).decode("utf-8", "backslashreplace")
+        print(f"Written to {display_path}")
+    elif args.format == "csv":
+        # csv.writer already terminated every record, including the last.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="")
+        sys.stdout.write(output)
     else:
         print(output)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OSError as error:
+        sys.exit(f"Error: {error}")

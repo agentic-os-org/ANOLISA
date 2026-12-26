@@ -22,11 +22,18 @@ mod shutdown;
 #[path = "qoder_sdk/submission.rs"]
 mod submission;
 
+fn node_test(script: &str) -> Command {
+    let mut command = Command::new("node");
+    command.args(["--test", "--test-reporter=tap"]).arg(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qoder_sdk")
+            .join(script),
+    );
+    command
+}
+
 fn setup(f: &Fixture) -> Value {
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("node"))
-        .find(|p| p.is_file())
-        .expect("SDK fixtures require Node");
+    let node = Fixture::node();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk");
     let app = f.root.join("app.mjs");
     fs::copy(source.join("synthetic.mjs"), &app).unwrap();
@@ -40,12 +47,7 @@ fn setup(f: &Fixture) -> Value {
     document
 }
 fn launch(f: &Fixture) -> Command {
-    let mut command = f.command();
-    command
-        .args(["run", "--config"])
-        .arg(f.root.join("aw.json"))
-        .args(["--agent", "sdk"]);
-    command
+    f.agent_command("run", "sdk")
 }
 
 #[test]
@@ -186,13 +188,8 @@ fn invalid_metadata_and_launch_overrides_are_rejected() {
 #[test]
 fn callback_composition_preserves_vetoes_isolation_and_cancellation() {
     let f = Fixture::new();
-    let mut command = Command::new("node");
-    command
-        .current_dir(&f.root)
-        .args(["--test", "--test-reporter=tap"])
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk/bridge.test.mjs"),
-        );
+    let mut command = node_test("bridge.test.mjs");
+    command.current_dir(&f.root);
     // The bridge suite includes deliberate deadline waits.
     let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(45));
     assert!(
@@ -207,14 +204,9 @@ fn callback_composition_preserves_vetoes_isolation_and_cancellation() {
 #[test]
 fn callback_deadlines_preserve_late_denials_and_cleanup_diagnostics() {
     let f = Fixture::new();
-    let mut command = Command::new("node");
+    let mut command = node_test("deadline.test.mjs");
     command
         .current_dir(&f.root)
-        .args(["--test", "--test-reporter=tap"])
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/qoder_sdk/deadline.test.mjs"),
-        )
         .env("AW_DEADLINE_TEST_EXECUTABLE", env!("CARGO_BIN_EXE_aw"));
     let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(30));
     let evidence = format!(
@@ -363,10 +355,7 @@ fn missing_native_query_interface_rejects_other_releases_before_execution() {
 #[test]
 fn skill_catalog_resolution_matches_native_names_and_rejects_ambiguity() {
     let f = Fixture::new();
-    let mut command = Command::new("node");
-    command.args(["--test", "--test-reporter=tap"]).arg(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qoder_sdk/skills.test.mjs"),
-    );
+    let command = node_test("skills.test.mjs");
     let output = support::Process::spawn(&f, command).finish_with_timeout(Duration::from_secs(15));
     assert!(
         output.status.success(),

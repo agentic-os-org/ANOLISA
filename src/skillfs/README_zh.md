@@ -48,6 +48,8 @@ SkillFS 是面向 agent skill 的本地 FUSE 文件系统。它解析 `SKILL.md`
 | `mkfifo` | 透传 | 透传 | 仅 FIFO；device/socket node 拒绝。 |
 | `xattr user.*` | 透传 | 透传 | 仅普通 passthrough 路径。 |
 
+在 flat 布局中，`mkdir` 和 `rename` 拒绝以点号开头的 Skill 名称，已配置的安装暂存目录除外。
+
 ## 范围
 
 - 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate`、`list` 和 `tools`（实验功能，需安装 mcpfs-fusefs）。
@@ -163,9 +165,9 @@ skillfs mount --config /path/to/skillfs-mount.toml --managed
 TOML 示例、支持的参数和 OpenClaw 接入限制见
 [配置参考](../../docs/user-guide/zh/skillfs/index.md#挂载配置)。
 
-`explain --config` 检查磁盘上的当前配置。对于运行中的 Linux 托管多来源挂载，
-可用 `skillfs explain --mountpoint /mnt/skillfs --skill demo` 查看工作进程选中的来源，
-以及默认目录是否列出该技能。输出和退出码见
+`explain --config` 检查磁盘上的当前配置。对于包含多个源或至少一个包的 Linux 托管挂载，
+可用 `skillfs explain --mountpoint /mnt/skillfs --skill demo` 查看工作进程启动时
+选中的来源，以及当时默认目录是否列出该技能。输出和退出码见
 [诊断参考](../../docs/user-guide/zh/skillfs/index.md#explain)。
 
 ### Managed Mount 模式
@@ -278,8 +280,14 @@ Linux 上直接检查 `PATH` 中的可执行文件，无需额外安装 `which`�
   独立调用使用保守的命令位置启发式判断；未结束的
   参数（包括续行和命令替换）保持原样。文件描述符重定向不会终止参数检查。
   列表或散文中的行内代码片段单独处理；命令后的括号说明不会阻止改写。
-- `python -m venv` -> `uv venv`
-- `npm install` -> `pnpm install` / `yarn install`
+- `python -m venv .venv` -> `uv venv --allow-existing .venv`，与 Python 一样复用已有环境。一次创建多个环境的命令保留 Python，
+  例如 `python3 -m venv build test`。带 `--clear` 的调用保留 `uv venv --clear`
+  （0.8.0 之前的 uv 在带 `--allow-existing` 时会忽略 `--clear`）。
+- `npm install` -> `pnpm install` / `yarn install`。全局安装（`npm install -g`、`--global`）在 pnpm 主机上保留 npm，
+  因为 pnpm 未执行 `pnpm setup` 前无法安装全局包。
+- `npm run` 和 `npm test` 使用 `--` 转发参数时保留 npm。例如，
+  `npm run build -- --mode local` 仍将 `--mode local` 传给构建脚本。
+- 脚本名后带选项时（如 `npm run lint --if-present`）也保留 npm，因为 pnpm 和 Yarn 会把选项传给脚本。
 
 ## 读时转换流水线
 

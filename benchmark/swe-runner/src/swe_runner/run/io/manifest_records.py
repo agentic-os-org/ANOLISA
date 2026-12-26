@@ -23,6 +23,8 @@ import re
 from pathlib import Path
 from typing import Any, cast
 
+from swe_runner.common.path_validation import resolve_io_path
+
 logger = logging.getLogger(__name__)
 
 _REDACTED = "<redacted>"
@@ -43,10 +45,22 @@ _SENSITIVE_EXACT_KEYS = frozenset(
 )
 _SENSITIVE_KEY_SUFFIXES = (
     "_api_key",
+    "api_keys",
     "apikey",
+    "apikeys",
     "password",
+    "passwords",
     "secret",
+    "secrets",
     "token",
+    "_cookie",
+    "_cookies",
+    "_authorization",
+    "_credentials",
+    "access_tokens",
+    "refresh_tokens",
+    "auth_tokens",
+    "bearer_tokens",
 )
 # A credential mapping or list is routinely named in the plural ("tokens",
 # "secrets"); only whole words are generalised, so a numeric limit such as
@@ -96,7 +110,7 @@ def file_record(path: Path | str | None) -> dict[str, Any]:
     if path is None:
         return {"path": None, "exists": False}
 
-    file_path = Path(path)
+    file_path = resolve_io_path(path, label="file_record path")
     record: dict[str, Any] = {
         "path": str(file_path),
         "exists": file_path.is_file(),
@@ -118,7 +132,7 @@ def directory_tree_record(path: Path | str | None) -> dict[str, Any]:
     if path is None:
         return {"path": None, "exists": False}
 
-    root = Path(path)
+    root = resolve_io_path(path, label="directory_tree_record path")
     record: dict[str, Any] = {
         "path": str(root),
         "exists": root.is_dir(),
@@ -182,7 +196,7 @@ def _redact_sensitive(value: Any, *, key: str = "") -> Any:
 def redacted_json_file(path: Path | str | None) -> dict[str, Any] | None:
     if path is None:
         return None
-    file_path = Path(path)
+    file_path = resolve_io_path(path, label="redacted_json_file path")
     if not file_path.is_file():
         return None
     try:

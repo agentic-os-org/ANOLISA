@@ -663,13 +663,18 @@ fn last_command_segment_tokens(prefix: &str) -> Option<Vec<&str>> {
 /// checks always run against the full (pre-substitution) line with absolute
 /// offsets, so a later match on the same line — an argument of an earlier
 /// rewritten command — keeps its original context.
-fn rewrite_command_invocations(line: &str, from: &str, to: &str) -> String {
+fn rewrite_command_invocations(
+    line: &str,
+    from: &str,
+    to: &str,
+    accept: impl Fn(&str, &str) -> bool,
+) -> String {
     let mut out = String::with_capacity(line.len());
     let mut copied = 0; // bytes of `line` already emitted
     let mut search = 0; // search offset within the original line
     while let Some(rel) = line[search..].find(from) {
         let abs = search + rel;
-        if is_command_position(line, abs) {
+        if is_command_position(line, abs) && accept(&line[..abs], &line[abs + from.len()..]) {
             out.push_str(&line[copied..abs]);
             out.push_str(to);
             copied = abs + from.len();
@@ -817,6 +822,32 @@ fn pip_option_requires_pip(word: &str) -> bool {
             | "--implementation"
             | "--abi"
             | "--upgrade-strategy"
+            // pip options that uv pip install rejects as unexpected arguments.
+            | "-I"
+            | "--ignore-installed"
+            | "--no-warn-script-location"
+            | "--no-warn-conflicts"
+            | "--root-user-action"
+            | "--prefer-binary"
+            | "--progress-bar"
+            | "--timeout"
+            | "--retries"
+            | "--resume-retries"
+            | "--proxy"
+            | "--client-cert"
+            | "--exists-action"
+            | "--no-input"
+            | "--src"
+            | "--no-clean"
+            | "--log"
+            | "--global-option"
+            | "--use-pep517"
+            | "--check-build-dependencies"
+            | "--require-virtualenv"
+            | "--no-python-version-warning"
+            | "--use-feature"
+            | "--use-deprecated"
+            | "--debug"
     )
 }
 
@@ -830,19 +861,21 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
     {
         return false;
     }
-    invocation_can_use_uv(prefix, tail, pip_option_requires_pip)
+    invocation_can_be_rewritten(prefix, tail, |word, _| pip_option_requires_pip(word))
 }
 
 // Inspect only this invocation's arguments. An unfinished token can continue
 // on the next line, so preserve the original command in that case too.
-fn invocation_can_use_uv(
+fn invocation_can_be_rewritten(
     prefix: &str,
     tail: &str,
-    requires_original: impl Fn(&str) -> bool,
+    mut requires_original: impl FnMut(&str, bool) -> bool,
 ) -> bool {
     let mut word = String::new();
     let mut quote = None;
     let mut escaped = false;
+    let mut quoted = false;
+    let mut redirect_target = false;
     let mut chars = tail.chars().peekable();
     let inline_delimiter = inline_code_delimiter(prefix);
     while let Some(ch) = chars.next() {
@@ -851,6 +884,7 @@ fn invocation_can_use_uv(
             escaped = false;
         } else if ch == '\\' && quote != Some('\'') {
             escaped = true;
+            quoted = true;
         } else if let Some(delimiter) = quote {
             if ch == delimiter {
                 quote = None;
@@ -861,10 +895,13 @@ fn invocation_can_use_uv(
             }
         } else {
             match ch {
-                '\'' | '"' => quote = Some(ch),
-                ';' | '|' | ')' => return !requires_original(&word),
-                '&' if chars.peek() != Some(&'>') => return !requires_original(&word),
-                '#' if word.is_empty() => return true,
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    quoted = true;
+                }
+                ';' | '|' | ')' => break,
+                '&' if chars.peek() != Some(&'>') => break,
+                '#' if word.is_empty() && !quoted => break,
                 '`' => {
                     let mut length = 1;
                     while chars.peek() == Some(&'`') {
@@ -872,64 +909,123 @@ fn invocation_can_use_uv(
                         length += 1;
                     }
                     // Stop at this span, not at a later span or trailing prose.
-                    return !requires_original(&word) && inline_delimiter == Some(length);
+                    if inline_delimiter != Some(length) {
+                        return false;
+                    }
+                    break;
                 }
                 // Bare parentheses delimit prose; substitutions can supply
                 // unknown arguments and must retain the original command.
                 '$' if chars.peek() == Some(&'(') => return false,
-                '(' => return !requires_original(&word),
+                '(' => break,
                 '<' | '>' => {
-                    if requires_original(&word) || chars.peek() == Some(&'(') {
+                    // In `2>log`, neither the descriptor nor the target is a
+                    // positional argument. A quoted digit is a real argument.
+                    let descriptor = !quoted && word.bytes().all(|b| b.is_ascii_digit());
+                    if chars.peek() == Some(&'(')
+                        || (!descriptor && requires_original(&word, redirect_target))
+                    {
                         return false;
                     }
                     word.clear();
-                    // The ampersand in >& / <& duplicates a descriptor; it
-                    // does not end this invocation like a background operator.
-                    if chars.peek() == Some(&'&') {
+                    quoted = false;
+                    redirect_target = true;
+                    // In >&, <& and >| the second character belongs to the
+                    // redirection. Arguments can still follow its target.
+                    if chars.peek() == Some(&'&') || (ch == '>' && chars.peek() == Some(&'|')) {
                         chars.next();
                     }
                 }
                 ch if ch.is_whitespace() || ch == '&' => {
-                    if requires_original(&word) {
-                        return false;
+                    // An empty quoted word can still supply a --prompt value.
+                    if quoted || !word.is_empty() {
+                        if requires_original(&word, redirect_target) {
+                            return false;
+                        }
+                        word.clear();
+                        quoted = false;
+                        redirect_target = false;
                     }
-                    word.clear();
                 }
                 _ => word.push(ch),
             }
         }
     }
-    !escaped && quote.is_none() && !requires_original(&word)
+    !escaped
+        && quote.is_none()
+        && ((!quoted && word.is_empty()) || !requires_original(&word, redirect_target))
+}
+
+// Python accepts ENV_DIR [ENV_DIR ...], whereas uv accepts just one path.
+// Count operands per invocation, excluding the value consumed by --prompt.
+fn venv_can_use_uv(prefix: &str, tail: &str) -> bool {
+    let mut prompt_value = false;
+    let mut options = true;
+    let mut directories = 0;
+    invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+        if prompt_value && !redirect_target {
+            prompt_value = false;
+            return false;
+        }
+        if options && word.starts_with("--") {
+            match word {
+                "--" if !redirect_target => options = false,
+                "--prompt" if !redirect_target => prompt_value = true,
+                "--clear" | "--system-site-packages" => {}
+                _ if word.starts_with("--prompt=") => {}
+                // Keep Python-only options such as --copies and --upgrade.
+                _ => return true,
+            }
+            return false;
+        }
+        // A placeholder like <env-dir> can make the next option look like a
+        // redirect target. Check options above, but never count a target.
+        if redirect_target {
+            return false;
+        }
+        directories += 1;
+        directories > 1
+    })
+}
+
+/// Python and virtualenv reuse an existing environment, whereas `uv venv`
+/// replaces it (older uv) or exits with an error (newer uv).
+const UV_VENV: &str = "uv venv --allow-existing";
+
+/// Whether this invocation carries `--clear`. Such invocations keep plain
+/// `uv venv`: before uv 0.8.0 `--clear` is only a virtualenv-compat
+/// argument, and with `--allow-existing` set uv keeps the old environment
+/// instead of clearing it. A `--clear` that is a prompt value, a quoted
+/// word, or a directory name also counts; dropping `--allow-existing`
+/// there is harmless.
+fn venv_has_clear(prefix: &str, tail: &str) -> bool {
+    !invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+        word == "--clear" && !redirect_target
+    })
 }
 
 /// Normalize `python -m venv` / `python3 -m venv` without changing prose or
 /// argument positions: `echo python -m venv`, a prose mention, and the module
 /// name inside another command's arguments are not invocations. `venv` must be
 /// the whole module name, so `python -m venvwrapper` keeps its text. Both
-/// spellings keep Python when an option requires its venv module. The `Run: `
+/// spellings keep Python for multiple directories or Python-only options. The `Run: `
 /// documentation label is transparent, as for the pip form.
 fn rewrite_python_venv_invocations(line: &str) -> String {
     rewrite_after_doc_label(line, |commands| {
-        rewrite_invocation_tokens_if(
+        let commands = rewrite_invocation_tokens_if(
             commands,
             "python",
             &[
                 ("python3 -m venv", "uv venv"),
                 ("python -m venv", "uv venv"),
             ],
-            |prefix, _, tail| {
-                invocation_can_use_uv(prefix, tail, |word| {
-                    matches!(
-                        word,
-                        "--copies"
-                            | "--symlinks"
-                            | "--upgrade"
-                            | "--upgrade-deps"
-                            | "--without-pip"
-                            | "--without-scm-ignore-files"
-                    )
-                })
-            },
+            |prefix, _, tail| venv_can_use_uv(prefix, tail) && venv_has_clear(prefix, tail),
+        );
+        rewrite_invocation_tokens_if(
+            &commands,
+            "python",
+            &[("python3 -m venv", UV_VENV), ("python -m venv", UV_VENV)],
+            |prefix, _, tail| venv_can_use_uv(prefix, tail) && !venv_has_clear(prefix, tail),
         )
     })
 }
@@ -963,7 +1059,18 @@ fn normalize_line(
         // which stays transparent.
         if result.contains("virtualenv ") {
             result = rewrite_after_doc_label(&result, |commands| {
-                rewrite_command_invocations(commands, "virtualenv ", "uv venv ")
+                let commands = rewrite_command_invocations(
+                    commands,
+                    "virtualenv ",
+                    "uv venv ",
+                    venv_has_clear,
+                );
+                rewrite_command_invocations(
+                    &commands,
+                    "virtualenv ",
+                    "uv venv --allow-existing ",
+                    |prefix, tail| !venv_has_clear(prefix, tail),
+                )
             });
         }
     }
@@ -992,14 +1099,33 @@ fn normalize_line(
                     ("npm run", run.as_str()),
                     ("npm test", test.as_str()),
                 ],
-                |prefix, command, tail| {
+                |prefix, command, tail| match command {
                     // Yarn installs the manifest with `install`, but adds named
                     // packages with `add` and has different flags across versions.
                     // Preserve argument-bearing npm installs instead of guessing
                     // their translation. Only an unambiguous end of command is safe.
-                    node_pm != "yarn"
-                        || command != "npm install"
-                        || bare_install_ends_here(prefix, tail)
+                    "npm install" if node_pm == "yarn" => bare_install_ends_here(prefix, tail),
+                    // pnpm installs global packages into its own PNPM_HOME,
+                    // which fails until `pnpm setup` puts it on PATH. Keep
+                    // global npm installs as written.
+                    "npm install" => {
+                        let mut location = false;
+                        invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+                            let global = !redirect_target
+                                && (matches!(word, "-g" | "--global" | "--location=global")
+                                    || (location && word == "global"));
+                            location = !redirect_target && word == "--location";
+                            global
+                        })
+                    }
+                    // npm consumes the first -- and reads other options as
+                    // its own config. pnpm and Yarn pass both to the script.
+                    "npm run" | "npm test" => {
+                        invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
+                            !redirect_target && word.starts_with('-')
+                        })
+                    }
+                    _ => true,
                 },
             )
         });
@@ -2066,7 +2192,10 @@ Run: pip install requests
             let pipeline = crate::transform::TransformPipeline::directive_only(env.clone());
             assert_eq!(pipeline.run(input), input, "PIP_USER={value}");
             // PIP_USER only constrains pip normalization.
-            assert_eq!(compile("python -m venv .venv\n", &env), "uv venv .venv\n");
+            assert_eq!(
+                compile("python -m venv .venv\n", &env),
+                "uv venv --allow-existing .venv\n"
+            );
         }
         let mut env = env_node_pnpm();
         env.env_vars.insert("PIP_USER".into(), "1".into());
@@ -2077,6 +2206,16 @@ Run: pip install requests
     fn test_heuristic_pip_preserves_pip_only_options() {
         let env = env_darwin_uv();
         let pipeline = crate::transform::TransformPipeline::directive_only(env.clone());
+        for input in [
+            "pip install <package> --user",
+            "pip3 install <package> --root /tmp/rootz",
+            "pip install <package>==<version> --user",
+            "pip install <package> --root=/tmp/rootz",
+            "pip install requests > --user",
+        ] {
+            assert_eq!(compile(input, &env), input, "{input}");
+            assert_eq!(pipeline.run(input), input, "read-time pipeline: {input}");
+        }
         for option in [
             "--root",
             "--report",
@@ -2084,6 +2223,10 @@ Run: pip install requests
             "--implementation",
             "--abi",
             "--upgrade-strategy",
+            "--root-user-action",
+            "--progress-bar",
+            "--timeout",
+            "--proxy",
         ] {
             for input in [
                 format!("pip install {option} value requests\n"),
@@ -2097,6 +2240,16 @@ Run: pip install requests
                 assert_eq!(pipeline.run(&input), input, "read-time pipeline: {input}");
                 assert_eq!(compile(&input, &env_linux_no_uv()), input);
             }
+        }
+        for flag in [
+            "-I",
+            "--ignore-installed",
+            "--no-warn-script-location",
+            "--prefer-binary",
+        ] {
+            let input = format!("pip install {flag} requests\n");
+            assert_eq!(compile(&input, &env), input, "{input}");
+            assert_eq!(pipeline.run(&input), input, "read-time pipeline: {input}");
         }
         for (input, expected) in [
             (
@@ -2330,8 +2483,8 @@ Run: pip install requests
         ] {
             for (command, replacement) in [
                 ("pip install requests", "uv pip install requests"),
-                ("python3 -m venv .venv", "uv venv .venv"),
-                ("virtualenv .venv", "uv venv .venv"),
+                ("python3 -m venv .venv", "uv venv --allow-existing .venv"),
+                ("virtualenv .venv", "uv venv --allow-existing .venv"),
                 ("npm install", "pnpm install"),
             ] {
                 let input = format!("{prefix} {command}\n");
@@ -2407,9 +2560,9 @@ Run: pip install requests
             "virtualenv a && virtualenv b\n",
         );
         let expected = concat!(
-            "uv venv .venv && uv venv proj\n",
-            "uv venv x && uv venv y\n",
-            "uv venv a && uv venv b\n",
+            "uv venv --allow-existing .venv && uv venv --allow-existing proj\n",
+            "uv venv x && uv venv --allow-existing y\n",
+            "uv venv --allow-existing a && uv venv --allow-existing b\n",
         );
         let result = compile(input, &env);
         assert_eq!(result, expected);
@@ -2461,11 +2614,11 @@ Run: pip install requests
         // venv rewrites; the sibling virtualenv rewrite must honor it too.
         assert_eq!(
             compile("Run: virtualenv proj\n", &env),
-            "Run: uv venv proj\n"
+            "Run: uv venv --allow-existing proj\n"
         );
         assert_eq!(
             compile("  Run: virtualenv proj\n", &env),
-            "  Run: uv venv proj\n"
+            "  Run: uv venv --allow-existing proj\n"
         );
         // A label in argument position is not transparent.
         assert_eq!(
@@ -2638,7 +2791,7 @@ Run: pip install requests
     fn test_heuristic_virtualenv_through_timeout() {
         let env = env_darwin_uv();
         let input = "timeout 30 virtualenv myenv\n";
-        let expected = "timeout 30 uv venv myenv\n";
+        let expected = "timeout 30 uv venv --allow-existing myenv\n";
         assert_eq!(compile(input, &env), expected);
         assert_eq!(compile(&compile(input, &env), &env), expected);
     }
@@ -2656,10 +2809,10 @@ Run: pip install requests
             "setsid python -m venv .venv\n",
         );
         let expected = concat!(
-            "timeout 30 uv venv .venv\n",
-            "nice -n 5 uv venv /opt/venv\n",
-            "time uv venv .venv\n",
-            "setsid uv venv .venv\n",
+            "timeout 30 uv venv --allow-existing .venv\n",
+            "nice -n 5 uv venv --allow-existing /opt/venv\n",
+            "time uv venv --allow-existing .venv\n",
+            "setsid uv venv --allow-existing .venv\n",
         );
         let result = compile(input, &env);
         assert_eq!(result, expected);
@@ -2680,7 +2833,7 @@ Run: pip install requests
         let env = env_darwin_uv();
         let content = "python -m venv .venv\n";
         let result = compile(content, &env);
-        assert!(result.contains("uv venv .venv"));
+        assert!(result.contains("uv venv --allow-existing .venv"));
     }
 
     #[test]
@@ -2698,15 +2851,15 @@ Run: pip install requests
             "python3 -m venv\n",
         );
         let expected = concat!(
-            "uv venv .venv\n",
-            "uv venv /opt/venv\n",
+            "uv venv --allow-existing .venv\n",
+            "uv venv --allow-existing /opt/venv\n",
             "sudo python3 -m venv /opt/venv\n",
-            "cd /tmp && uv venv .venv\n",
-            "env FOO=1 uv venv .venv\n",
-            "uv venv a && uv venv b\n",
-            "  Run: uv venv .venv\n",
-            "uv venv; echo done\n",
-            "uv venv\n",
+            "cd /tmp && uv venv --allow-existing .venv\n",
+            "env FOO=1 uv venv --allow-existing .venv\n",
+            "uv venv --allow-existing a && uv venv --allow-existing b\n",
+            "  Run: uv venv --allow-existing .venv\n",
+            "uv venv --allow-existing; echo done\n",
+            "uv venv --allow-existing\n",
         );
         let result = compile(input, &env);
         assert_eq!(result, expected);
@@ -2718,6 +2871,8 @@ Run: pip install requests
     fn test_heuristic_venv_preserves_python_options() {
         let env = env_darwin_uv();
         for input in [
+            "python -m venv <env-dir> --copies",
+            "python -m venv <env-dir> --upgrade-deps",
             "python3 -m venv --copies .venv",
             "python -m venv .venv --copies",
             "python3 -m venv '.venv;a' '--copies'\r\n",
@@ -2745,8 +2900,70 @@ Run: pip install requests
                 "./--copies-backup",
             ] {
                 let input = format!("{interpreter} -m venv {tail}");
-                assert_eq!(compile(&input, &env), format!("uv venv {tail}"), "{input}");
+                assert_eq!(
+                    compile(&input, &env),
+                    format!("uv venv --allow-existing {tail}"),
+                    "{input}"
+                );
             }
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_keeps_multiple_directories() {
+        let env = env_darwin_uv();
+        for line in [
+            "python3 -m venv build test",
+            "python -m venv 'red team' blue",
+            "python -m venv --prompt 'CI env' build qa",
+            "python3 -m venv --prompt='' build qa",
+            "python3 -m venv --prompt \"\" build qa",
+            "python -m venv --system-site-packages docs\\ env test",
+            "python3 -m venv -- -build -test",
+            "python3 -m venv first >out second",
+            "python3 -m venv > --prompt first second",
+            "python3 -m venv first >|log second",
+            "python -m venv 2>| log first second",
+            "python -m venv '2'>out second",
+            "python3 -m venv first 2>&1 second",
+            "Run: python -m venv 'one;two' three # both",
+            "Use `python3 -m venv first second` for two environments.",
+        ] {
+            assert_eq!(compile(line, &env), line, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_scopes_directories_to_invocation() {
+        let env = env_darwin_uv();
+        for tail in [
+            "'red team'",
+            "docs\\ env",
+            "--prompt 'CI env' .venv",
+            "--prompt=\"CI env\" .venv",
+            "--system-site-packages --clear .venv",
+            "-- -name",
+            ".venv 2>&1",
+            ".venv >build.log",
+            ".venv >| build.log",
+            ".venv | cat > log",
+            "> 'build log' .venv",
+            "--prompt 'CI' .venv 2>>log",
+            "--prompt >log CI .venv",
+            ".venv # extra words",
+        ] {
+            let input = format!("python -m venv build test && python3 -m venv {tail}");
+            // --clear keeps plain `uv venv`: uv before 0.8.0 ignores
+            // --clear once --allow-existing is present.
+            let rewritten = if tail.contains("--clear") {
+                "uv venv"
+            } else {
+                "uv venv --allow-existing"
+            };
+            let expected = format!("python -m venv build test && {rewritten} {tail}");
+            assert_eq!(compile(&input, &env), expected, "{input}");
+            assert_eq!(compile(&expected, &env), expected);
+            assert_eq!(compile(&input, &env_linux_no_uv()), input);
         }
     }
 
@@ -2776,7 +2993,7 @@ Run: pip install requests
         let env = env_darwin_uv();
         let content = "virtualenv myenv\n";
         let result = compile(content, &env);
-        assert!(result.contains("uv venv myenv"));
+        assert!(result.contains("uv venv --allow-existing myenv"));
     }
 
     #[test]
@@ -2791,11 +3008,11 @@ Run: pip install requests
         assert_eq!(lines[0], "echo sudo virtualenv myenv");
         assert_eq!(lines[1], "VENV_TOOL=virtualenv make");
         assert_eq!(
-            lines[2], "exec -a custom uv venv myenv",
+            lines[2], "exec -a custom uv venv --allow-existing myenv",
             "prefix option values are walked past"
         );
         assert_eq!(
-            lines[3], "env FOO=1 uv venv myenv",
+            lines[3], "env FOO=1 uv venv --allow-existing myenv",
             "env assignments keep the chain"
         );
     }
@@ -2812,11 +3029,11 @@ Run: pip install requests
         assert_eq!(lines[0], "exec -a virtualenv id");
         assert_eq!(lines[1], "command -p python virtualenv myenv");
         assert_eq!(
-            lines[2], "env -u FOO env BAR=1 uv venv .venv",
+            lines[2], "env -u FOO env BAR=1 uv venv --allow-existing .venv",
             "chained prefixes rewrite"
         );
         assert_eq!(
-            lines[3], "env FOO=1 nohup uv venv .venv",
+            lines[3], "env FOO=1 nohup uv venv --allow-existing .venv",
             "assignment then chained prefix rewrite"
         );
     }
@@ -2829,7 +3046,7 @@ Run: pip install requests
         let content = "virtualenv virtualenv --python=python3\n";
         assert_eq!(
             compile(content, &env),
-            "uv venv virtualenv --python=python3\n"
+            "uv venv --allow-existing virtualenv --python=python3\n"
         );
     }
 
@@ -2862,7 +3079,7 @@ Run: pip install requests
             "an escaped separator is not a command boundary"
         );
         assert_eq!(
-            lines[2], "cd /tmp; uv venv .venv",
+            lines[2], "cd /tmp; uv venv --allow-existing .venv",
             "a real command separator is honored"
         );
         assert_eq!(
@@ -2898,7 +3115,7 @@ Run: pip install requests
             lines[3], "sudo virtualenv myenv",
             "the privileged environment was not probed"
         );
-        assert_eq!(lines[4], "uv venv myenv");
+        assert_eq!(lines[4], "uv venv --allow-existing myenv");
     }
 
     #[test]
@@ -2958,6 +3175,73 @@ Run: pip install requests
             "echo Run: npm install\n",
             "the label in argument position hides nothing"
         );
+    }
+
+    #[test]
+    fn test_npm_argument_forwarding_preserves_script_argv() {
+        for env in [env_node_pnpm(), env_node_yarn()] {
+            for source in [
+                "npm run build -- --mode local\n",
+                "npm test -- --watch=false\n",
+                "Run: npm test -- -- --literal\n",
+                "npm run build \"--\" --mode 'two words'\n",
+                "npm run build \\-\\- --flag\n",
+                "npm run check --\n",
+                "npm test >|log -- --mode ci\n",
+                "npm test -- 2>log\n",
+                "npm run check 2>&1 -- --mode ci\n",
+                "npm run build -- --mode staging && npm test -- --mode ci\n",
+            ] {
+                assert_eq!(compile(source, &env), source, "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_npm_script_options_are_not_forwarded_by_another_runner() {
+        // npm reads options after the script name as its own config, while
+        // pnpm and Yarn pass them to the script.
+        for env in [env_node_pnpm(), env_node_yarn()] {
+            for source in [
+                "npm run lint --if-present\n",
+                "npm test --silent\n",
+                "npm run build -s 2>&1\n",
+                "npm run build --workspace=web && echo done\n",
+            ] {
+                assert_eq!(compile(source, &env), source, "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_npm_argument_forwarding_stays_local_to_the_invocation() {
+        for (env, runner) in [(env_node_pnpm(), "pnpm"), (env_node_yarn(), "yarn")] {
+            for (source, expected) in [
+                (
+                    "npm run build -- --mode ci && npm test\n",
+                    format!("npm run build -- --mode ci && {runner} test\n"),
+                ),
+                (
+                    "npm run build; npm test -- --mode ci\n",
+                    format!("{runner} run build; npm test -- --mode ci\n"),
+                ),
+                ("npm test | echo --\n", format!("{runner} test | echo --\n")),
+                (
+                    "npm run build fixture--name\n",
+                    format!("{runner} run build fixture--name\n"),
+                ),
+                (
+                    "npm test # use -- for args\n",
+                    format!("{runner} test # use -- for args\n"),
+                ),
+                (
+                    "npm run build 'two -- words'\n",
+                    format!("{runner} run build 'two -- words'\n"),
+                ),
+            ] {
+                assert_eq!(compile(source, &env), expected, "{source:?}");
+            }
+        }
     }
 
     /// A package-manager name that merely contains `npm` is not the npm
@@ -3125,5 +3409,30 @@ Run: pip install requests
         let content = "---\r\nname: x\r\n---\r\n<!-- @if os == darwin -->\r\nDarwin body.\r\n<!-- @endif -->\r\n";
         let expected = "---\r\nname: x\r\n---\r\nDarwin body.\r\n";
         assert_eq!(compile(content, &env), expected);
+    }
+
+    #[test]
+    fn test_heuristic_venv_rewrite_reuses_existing_environment() {
+        // python -m venv and virtualenv keep an existing environment; plain
+        // `uv venv` replaces it (older uv) or exits 2 (newer uv).
+        let env = env_darwin_uv();
+        assert_eq!(
+            compile("python3 -m venv .venv\nvirtualenv env\n", &env),
+            "uv venv --allow-existing .venv\nuv venv --allow-existing env\n"
+        );
+        // --clear asks for a clean environment, so it must not gain
+        // --allow-existing: uv before 0.8.0 then ignores --clear and
+        // keeps the old packages.
+        assert_eq!(
+            compile(
+                "python -m venv --clear .venv\nvirtualenv --clear env\n",
+                &env
+            ),
+            "uv venv --clear .venv\nuv venv --clear env\n"
+        );
+        assert_eq!(
+            compile("python -m venv .venv && virtualenv --clear env\n", &env),
+            "uv venv --allow-existing .venv && uv venv --clear env\n"
+        );
     }
 }

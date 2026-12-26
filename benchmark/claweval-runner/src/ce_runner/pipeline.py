@@ -21,9 +21,15 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ._common import _PYTHON, log
+from .grader_paths import validate_grader_file_path
+
+if TYPE_CHECKING:
+    from .agent import DialogueProgress
 
 
 def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
@@ -57,9 +63,15 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
         return ""
 
 
-def phase_convert(session_file: str, task_yaml: str, output: str,
-                  mock_port_offset: int = 0,
-                  audit_data_path: str = None) -> bool:
+def phase_convert(
+    session_file: str,
+    task_yaml: str,
+    output: str,
+    mock_port_offset: int = 0,
+    audit_data_path: str = None,
+    dialogue: DialogueProgress | None = None,
+    env_snapshot_id: str | None = None,
+) -> bool:
     """Convert openclaw session to claw-eval trace.
 
     *mock_port_offset* is added to every mock-service port when fetching
@@ -78,6 +90,12 @@ def phase_convert(session_file: str, task_yaml: str, output: str,
         cmd.extend(["--mock-port-offset", str(mock_port_offset)])
     if audit_data_path:
         cmd.extend(["--audit-data", audit_data_path])
+    if env_snapshot_id:
+        cmd.append(f"--env-snapshot-id={env_snapshot_id}")
+    if dialogue is not None:
+        cmd.extend(["--user-agent-rounds", str(dialogue.rounds)])
+        if dialogue.done:
+            cmd.append("--user-agent-done")
     r = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
@@ -93,15 +111,32 @@ def phase_convert(session_file: str, task_yaml: str, output: str,
     return os.path.exists(output)
 
 
-def _trace_identity(trace_file: str) -> tuple[int, int] | None:
+def _grading_source(trace_file: str) -> tuple[tuple[int, int] | None, str | None]:
+    """Read the original file identity and trial ID from the same open file."""
     try:
-        info = os.stat(trace_file)
+        with open(trace_file, "rb") as source:
+            info = os.fstat(source.fileno())
+            first = next((line for line in source if line.strip()), b"{}")
     except OSError:
-        return None
-    return info.st_dev, info.st_ino
+        return None, None
+
+    identity = (info.st_dev, info.st_ino)
+    try:
+        header = json.loads(first)
+    except ValueError:
+        return identity, None
+    if isinstance(header, dict) and header.get("type") == "trace_start":
+        return identity, header.get("trace_id")
+    return identity, None
 
 
-def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> tuple[dict, bool]:
+def _read_grading_scores(
+    trace_file: str | None,
+    *,
+    expected_trace_id: str | None = None,
+    expected_attempt_id: str | None = None,
+    ignore_grade_from: tuple[int, int] | None = None,
+) -> tuple[dict, bool]:
     """Read terminal token counts and the current grading result.
 
     The trace JSONL is written by ``ce_runner.session_trace_converter`` as
@@ -117,8 +152,14 @@ def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> t
         return scores, False
 
     grading_result_seen = False
+    header_pending = expected_trace_id is not None
+    empty = scores.copy()
     try:
         with open(trace_file, encoding="utf-8") as f:
+            use_grade = True
+            if ignore_grade_from is not None:
+                info = os.fstat(f.fileno())
+                use_grade = (info.st_dev, info.st_ino) != ignore_grade_from
             for line in f:
                 if not line.strip():
                     continue
@@ -128,12 +169,35 @@ def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> t
                     continue
                 if not isinstance(event, dict):
                     continue
+                # A successful child can lose the path to another trial
+                # before we open it. Discard that trial's usage as well.
+                if expected_trace_id is not None:
+                    if header_pending and event.get("type") != "trace_start":
+                        return empty, False
+                    check_id = header_pending or "trace_id" in event
+                    if check_id and event.get("trace_id") != expected_trace_id:
+                        return empty, False
+                    header_pending = False
                 if event.get("type") == "trace_end":
                     for field in ("input_tokens", "output_tokens"):
                         count = event.get(field)
                         if type(count) is int and count >= 0:
                             scores[field] = count
                 elif use_grade and event.get("type") == "grading_result":
+                    # Another grader can replace the result for the same
+                    # trace after our child exits but before we open it.
+                    if (expected_attempt_id is not None
+                            and event.get("grading_attempt_id") != expected_attempt_id):
+                        return empty, False
+                    passed = event.get("passed")
+                    # Older traces also encode verdicts as integer flags.
+                    if type(passed) is int and passed in (0, 1):
+                        passed = bool(passed)
+                    if not isinstance(passed, bool):
+                        # A replacement supersedes the earlier grade, not trace_end usage.
+                        scores.update(empty)
+                        grading_result_seen = False
+                        continue
                     raw_s = event.get("scores")
                     s = raw_s if isinstance(raw_s, dict) else {}
                     for key in ("completion", "robustness", "communication", "safety"):
@@ -149,15 +213,21 @@ def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> t
                         if isinstance(ts, (int, float)) and not isinstance(ts, bool)
                         else 0.0
                     )
-                    scores["passed"] = bool(event.get("passed", False))
+                    scores["passed"] = passed
                     grading_result_seen = True
     except Exception:
         pass
     return scores, grading_result_seen
 
 
-def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
-                env_snapshot_path: str = None) -> dict:
+def phase_grade(
+    trace_file: str,
+    task_yaml: str,
+    judge_config: dict | None,
+    env_snapshot_path: str | None = None,
+    *,
+    task_snapshot: str | None = None,
+) -> dict:
     """Grade the converted trace. Returns scores from the trace's grading_result event.
 
     The grader subprocess's stderr is written to
@@ -167,26 +237,41 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
     file is removed when the subprocess succeeds with empty stderr to avoid
     cluttering the trace directory.
     """
+    resolved_trace = str(validate_grader_file_path(trace_file, label="trace_file", must_exist=False))
+    resolved_task_yaml = str(validate_grader_file_path(task_yaml, label="task_yaml", must_exist=False))
+    resolved_env_snapshot = (
+        str(validate_grader_file_path(env_snapshot_path, label="env_snapshot_path", must_exist=False))
+        if env_snapshot_path is not None and env_snapshot_path != "" else None
+    )
+    resolved_task_snapshot = (
+        str(validate_grader_file_path(task_snapshot, label="task_snapshot", must_exist=False))
+        if task_snapshot is not None else None
+    )
+
     cfg = judge_config if isinstance(judge_config, dict) else {}
     judge_model = str(cfg.get("model") or cfg.get("model_id") or "")
     judge_base_url = str(cfg.get("base_url") or "")
     judge_api_key = str(cfg.get("api_key") or "")
+    attempt_id = uuid.uuid4().hex
     cmd = [
         _PYTHON, "-m", "ce_runner.grader_runner",
-        "--trace", trace_file,
-        "--task-yaml", task_yaml,
+        "--grading-attempt-id", attempt_id,
+        "--trace", resolved_trace,
+        "--task-yaml", resolved_task_yaml,
         "--judge-model", judge_model,
         "--judge-base-url", judge_base_url,
         "--judge-api-key", judge_api_key,
     ]
-    if env_snapshot_path:
-        cmd.extend(["--env-snapshot", env_snapshot_path])
+    if resolved_env_snapshot is not None:
+        cmd.extend(["--env-snapshot", resolved_env_snapshot])
+    if resolved_task_snapshot is not None:
+        cmd.extend(["--task-snapshot", resolved_task_snapshot])
 
     err_log = os.path.join(
-        os.path.dirname(trace_file),
-        f"grader_{Path(trace_file).stem}.err.log",
+        os.path.dirname(resolved_trace),
+        f"grader_{Path(resolved_trace).stem}.err.log",
     )
-    trace_before = _trace_identity(trace_file)
+    trace_before, trace_id = _grading_source(resolved_trace)
     with open(err_log, "wb") as ef:
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=ef).returncode
 
@@ -218,12 +303,21 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
     except OSError:
         pass
 
+    # On an explicit conflict any replacement belongs to another writer.
+    # Do not import its grade or token counts into this trial.
+    if rc == getattr(os, "EX_TEMPFAIL", 75):
+        scores, _ = _read_grading_scores(None)
+        scores["error"] = f"grader_rc_{rc}"
+        return scores
+
     # The grader publishes by replacing the file. A failed regrade may leave
     # an older result in place, even if the original file's timestamp changed.
-    previous_result = rc != 0 and _trace_identity(trace_file) == trace_before
     scores, grading_result_seen = _read_grading_scores(
-        trace_file, use_grade=not previous_result
+        resolved_trace if trace_before is not None else None,
+        expected_trace_id=trace_id,
+        expected_attempt_id=attempt_id,
+        ignore_grade_from=trace_before if rc else None,
     )
-    if rc != 0 and not grading_result_seen:
-        scores["error"] = f"grader_rc_{rc}"
+    if not grading_result_seen:
+        scores["error"] = f"grader_rc_{rc}" if rc else "grader_result_unavailable"
     return scores

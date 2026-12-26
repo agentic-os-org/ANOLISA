@@ -40,7 +40,28 @@ export function sameIdentity(a, b) {
     a.config_revision === b.config_revision
   );
 }
-export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
+
+export function callbackResult(result) {
+  const bytes = (value) =>
+    Array.isArray(value) &&
+    value.length <= 1024 * 1024 &&
+    value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+  if (
+    !result || ![0, 2].includes(result.code) ||
+    !bytes(result.stdout) ||
+    !bytes(result.stderr)
+  )
+    throw new AwError("invalid_callback_response");
+  return {
+    code: result.code,
+    stdout: Buffer.from(result.stdout),
+    stderr: Buffer.from(result.stderr),
+    directive: result.directive,
+    replacementJson: result.replacement_json,
+  };
+}
+
+export async function rpc(endpoint, identity, operation, timeoutMs, signal, attempt) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
     throw new AwError("invalid_timeout");
   if (!isAbsolute(endpoint)) throw new AwError("endpoint_must_be_absolute");
@@ -81,6 +102,7 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (attempt) attempt.ref = undefined;
       signal?.removeEventListener("abort", abort);
       socket.destroy();
       if (error) reject(error);
@@ -98,6 +120,14 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       () => close(new AwError("ETIMEDOUT", { transport: true, requestSent })),
       Math.max(0, left),
     );
+    if (attempt?.background) {
+      socket.unref();
+      timer.unref();
+      attempt.ref = () => {
+        socket.ref();
+        timer.ref();
+      };
+    }
     signal?.addEventListener("abort", abort, { once: true });
     socket.on("connect", () => {
       if (signal?.aborted) return abort();
@@ -125,7 +155,10 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
       if (size === undefined || data.length < size + 4) return;
       try {
         if (data.length !== size + 4) throw new AwError("invalid_frame");
-        const text = data.subarray(4).toString("utf8");
+        // Keep a leading BOM visible so JSON.parse rejects it.
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          data.subarray(4),
+        );
         const response = JSON.parse(text);
         if (response.api_version !== SERVICE)
           throw new AwError("protocol_version");

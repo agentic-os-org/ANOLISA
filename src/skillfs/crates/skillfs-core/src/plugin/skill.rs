@@ -103,6 +103,19 @@ fn discover_one(
         }
         Err(OpenError::Absent | OpenError::WrongKind) => return None,
     };
+
+    // A Skill that owns its container would also own every sibling.
+    if container.path.starts_with(&directory.path) {
+        emit(
+            diagnostics,
+            &format!("skills/{}", name.to_string_lossy()),
+            None,
+            "§7.1",
+            "skill directory resolves to the skills container or an ancestor",
+        );
+        return None;
+    }
+
     let logical_path = || format!("skills/{}/SKILL.md", name.to_string_lossy());
     let unreadable = "cannot read UTF-8 skill document";
     let document = match root.open_below(&directory, Path::new("SKILL.md"), Kind::RegularFile) {
@@ -121,20 +134,20 @@ fn discover_one(
             emit(diagnostics, &logical_path(), None, "§7.1", unreadable);
             return None;
         }
-        Err(OpenError::Absent | OpenError::WrongKind) => return None,
+        Err(OpenError::Absent) => {
+            // Nonempty directories can hold shared resources or nested layouts.
+            let name = name.to_str()?;
+            let (path, message) = match directory.is_empty(root) {
+                Ok(false) => return None,
+                Ok(true) => (logical_path(), "missing SKILL.md"),
+                Err(_) => (format!("skills/{name}"), "cannot list skill directory"),
+            };
+            emit(diagnostics, &path, None, "§7.1", message);
+            return None;
+        }
+        Err(OpenError::WrongKind) => return None,
     };
 
-    // A Skill that owns its container would also own every sibling.
-    if container.path.starts_with(&directory.path) {
-        emit(
-            diagnostics,
-            &format!("skills/{}", name.to_string_lossy()),
-            None,
-            "§7.1",
-            "skill directory resolves to the skills container or an ancestor",
-        );
-        return None;
-    }
     let path = logical_path();
     let Some(name) = name.to_str() else {
         emit(

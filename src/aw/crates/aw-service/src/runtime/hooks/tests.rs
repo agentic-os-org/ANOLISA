@@ -88,6 +88,23 @@ fn wait(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
+fn poisoned_event_registry_rejects_sender_lookup() {
+    let fixture = Fixture::new();
+    let events = &fixture.runtime.events;
+    std::panic::catch_unwind(|| {
+        let _guard = events.lock().unwrap();
+        panic!("poison the event registry");
+    })
+    .unwrap_err();
+
+    let result = fixture.runtime.event_sender("missing", &fixture.id);
+    let poisoned = events.is_poisoned();
+    events.clear_poison();
+    assert!(poisoned);
+    assert!(matches!(result, Err(crate::Error::Rejected(code)) if code == "state_poisoned"));
+}
+
+#[test]
 fn legacy_hook_admission_atomically_excludes_protocol_enable() {
     let fixture = Fixture::new();
     let (hooks, state) = {

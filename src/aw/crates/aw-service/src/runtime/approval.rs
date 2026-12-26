@@ -13,7 +13,11 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Broker(Mutex<BTreeMap<String, PendingApproval>>);
+pub(super) struct Broker {
+    entries: Mutex<BTreeMap<String, PendingApproval>>,
+    #[cfg(test)]
+    pub(super) expire_caller_on_resume: AtomicBool,
+}
 
 struct PendingApproval {
     request: Value,
@@ -73,7 +77,14 @@ fn response_outcome(
 
 impl Broker {
     fn entries(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, PendingApproval>>> {
-        self.0.lock().map_err(|_| rejected("state_poisoned"))
+        self.entries.lock().map_err(|_| rejected("state_poisoned"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_caller_if_requested(&self, event: &str) {
+        if self.expire_caller_on_resume.swap(false, Ordering::Relaxed) {
+            self.entries().unwrap().get_mut(event).unwrap().caller_until = Instant::now();
+        }
     }
 
     pub(super) fn holding(&self, event: &str) -> bool {
@@ -247,6 +258,11 @@ impl Runtime {
     }
 
     pub(super) fn approval_next(&self, root: &str, active: &[String]) -> Result<Value> {
+        if !crate::wire::valid_active_approvals(active) {
+            return Err(rejected("approval_active_invalid"));
+        }
+        let mut cancelled: std::collections::BTreeSet<_> =
+            active.iter().map(String::as_str).collect();
         let instances = self
             .instances
             .lock()
@@ -254,8 +270,6 @@ impl Runtime {
         let mut entries = self.approvals.entries()?;
         let now = Instant::now();
         let mut request = Value::Null;
-        let mut cancelled: std::collections::BTreeSet<_> =
-            active.iter().map(String::as_str).collect();
         for p in entries.values_mut().filter(|p| {
             p.root == root
                 && p.live(&instances)
@@ -272,6 +286,8 @@ impl Runtime {
                 p.delivered = true;
             }
         }
+        drop(entries);
+        drop(instances);
         Ok(json!({"request":request,"cancelled":cancelled}))
     }
 
@@ -310,6 +326,7 @@ impl Runtime {
         raw: &str,
         cwd: &Value,
         host_event: &aw_host::Event<'_>,
+        approval_skip: &mut Option<&'static str>,
     ) -> Result<Value> {
         let instances = self
             .instances
@@ -342,30 +359,42 @@ impl Runtime {
         let p = entries
             .remove(event)
             .ok_or_else(|| rejected("approval_unknown"))?;
+        // Once removed, the approval cannot be discarded at retirement.
+        // Any failure before a decision reaches the caller cancels the check.
+        *approval_skip = Some("approval_cancelled");
         drop(entries);
         drop(instances);
         let id = p.request["instanceId"]
             .as_str()
             .ok_or_else(|| rejected("approval_unknown"))?;
-        self.check_execution_admission(id, p.execution.as_ref())?;
+        if let Err(error) = self.check_execution_admission(id, p.execution.as_ref()) {
+            p.cancelled.store(true, Ordering::Release);
+            self.resolve_approval(event, &p, "approval_cancelled")?;
+            return Err(error);
+        }
         let instances = self
             .instances
             .lock()
             .map_err(|_| rejected("state_poisoned"))?;
         let live = p.live(&instances) && !p.cancelled.load(Ordering::Acquire);
         let reason = if live { reason } else { "approval_cancelled" };
-        self.audit.append(event,json!({"phase":"approval_resolved","request_id":request_id,"digest":p.digest,"decision":reason}))?;
+        self.resolve_approval(event, &p, reason)?;
         if reason == "allow_once"
             && Instant::now() < p.expiry
             && !p.cancelled.load(Ordering::Acquire)
         {
+            *approval_skip = None;
             host_event.resume_after_approval(p.opened.elapsed());
             Ok(json!({"decision":"allow_once"}))
         } else {
             p.cancelled.store(true, Ordering::Release);
-            Ok(
-                json!({"decision":"block","reason_code":if reason == "allow_once" {"approval_expired"} else {reason}}),
-            )
+            let reason = if reason == "allow_once" {
+                "approval_expired"
+            } else {
+                reason
+            };
+            *approval_skip = Some(reason);
+            Ok(json!({"decision":"block","reason_code":reason}))
         }
     }
 
@@ -377,12 +406,28 @@ impl Runtime {
         }
     }
 
-    pub(super) fn discard_approval(&self, event: &str) -> Result<()> {
-        if let Some(p) = self.approvals.entries()?.remove(event) {
-            self.audit.append(event,json!({"phase":"approval_resolved","request_id":p.request["requestId"],
-                "digest":p.digest,"decision":if Instant::now() >= p.expiry {"approval_expired"} else {"approval_cancelled"}}))?;
-        }
+    fn resolve_approval(&self, event: &str, pending: &PendingApproval, reason: &str) -> Result<()> {
+        self.audit.append(
+            event,
+            json!({
+                "phase":"approval_resolved", "request_id":pending.request["requestId"],
+                "digest":pending.digest, "decision":reason
+            }),
+        )?;
         Ok(())
+    }
+
+    pub(super) fn discard_approval(&self, event: &str) -> Result<Option<&'static str>> {
+        let Some(p) = self.approvals.entries()?.remove(event) else {
+            return Ok(None);
+        };
+        let reason = if Instant::now() >= p.expiry {
+            "approval_expired"
+        } else {
+            "approval_cancelled"
+        };
+        self.resolve_approval(event, &p, reason)?;
+        Ok(Some(reason))
     }
 }
 

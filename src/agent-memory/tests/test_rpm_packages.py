@@ -132,6 +132,7 @@ class RpmPackages(unittest.TestCase):
         custom_root = self.fixture.work / "rpm-custom-root"
         macros["buildroot"] = str(custom_root)
         macros["_bindir"] = "/opt/agent-memory/bin"
+        macros["_tmpfilesdir"] = "/opt/agent-memory/tmpfiles.d"
         custom_script = expand(self.spec.split("%install\n", 1)[1].split("\n%files", 1)[0])
         result = subprocess.run(
             ["bash", "-e", "-c", custom_script],
@@ -144,6 +145,10 @@ class RpmPackages(unittest.TestCase):
         custom_unit = custom_root / "usr/lib/systemd/user/anolisa-memory@.service"
         self.assertIn("ExecStart=/opt/agent-memory/bin/agent-memory serve", custom_unit.read_text())
         self.assertNotIn(str(custom_root), custom_unit.read_text())
+        rule = custom_root / "opt/agent-memory/tmpfiles.d/anolisa-memory.conf"
+        source = self.source / "packaging/systemd/anolisa-memory-tmpfiles.conf"
+        self.assertEqual(rule.read_bytes(), source.read_bytes())
+        self.assertEqual(rule.stat().st_mode & 0o777, 0o644)
 
 
 if __name__ == "__main__":

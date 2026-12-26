@@ -136,6 +136,34 @@ class TestProvidedApiKey(InstallClaudeCodeConfigTestCase):
         self.assertEqual(len(backups), 1, "existing settings were not backed up")
         self.assertEqual(backups[0].read_text(encoding="utf-8"), '{"env":{}}')
 
+    def test_invalid_api_key_sets_failure_flag_and_continues_without_writing(self):
+        self.driver.write_text(
+            "set -euo pipefail\n"
+            f'source "{self.lib}"\n'
+            "write_config\n"
+            'echo "FAILED=$CONFIG_WRITE_FAILED"\n'
+            f'echo "{MARKER}"\n',
+            encoding="utf-8",
+        )
+        self.settings.parent.mkdir(parents=True)
+        original = '{"env":{"KEEP":"1"}}\n'
+        self.settings.write_text(original, encoding="utf-8")
+        for label, bad_key, expected in (
+            ("whitespace-only", "   ", "whitespace-only"),
+            ("newline", "secret-part-a\nsecret-part-b", "control characters"),
+            ("carriage-return", "secret-cr\r", "control characters"),
+            ("tab", "secret-tab\tvalue", "control characters"),
+        ):
+            with self.subTest(case=label):
+                proc = self.run_driver(api_key=bad_key)
+                output = proc.stdout + proc.stderr
+                self.assertContinued(proc)
+                self.assertIn("FAILED=true", proc.stdout)
+                self.assertIn(expected, output)
+                self.assertNotIn("secret-", output)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+                self.assertEqual(list(self.settings.parent.glob("settings.json.bak.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

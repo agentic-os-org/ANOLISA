@@ -4,20 +4,35 @@
 
 set -e
 
+if (( $# > 0 )); then
+    if (( $# == 1 )) && [[ $1 == -h || $1 == --help ]]; then
+        printf 'Usage: %s [-h|--help]\n' "${0##*/}"
+        exit 0
+    fi
+    printf 'Error: expected no arguments or a single help flag.\n' >&2
+    printf 'Usage: %s [-h|--help]\n' "${0##*/}" >&2
+    exit 2
+fi
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+OS_RELEASE_FILE="/etc/os-release"
+
+# Detect architecture
+ARCH=$(uname -m)
+
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+KERNEL_VER=$(require_kernel_release)
+
 echo "========================================"
 echo "  Kernel Development Environment Setup"
 echo "========================================"
 echo ""
-
-# Detect architecture
-ARCH=$(uname -m)
-KERNEL_VER=$(uname -r)
 
 echo -e "${BLUE}Step 1: System Detection${NC}"
 echo "  Architecture: $ARCH"
@@ -42,13 +57,17 @@ echo ""
 
 # Check OS
 echo -e "${BLUE}Step 2: OS Verification${NC}"
-if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
-    echo -e "  ${GREEN}✓${NC} $OS_NAME"
+if is_alinux_os_release "$OS_RELEASE_FILE"; then
+    OS_NAME=$(read_alinux_os_name "$OS_RELEASE_FILE")
+    printf '  %b %s\n' "${GREEN}✓${NC}" "$OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system"
     echo "  This script is optimized for Alinux4, but may work on other distributions."
-    read -p "  Continue? [y/N] " -n 1 -r
+    if ! read -p "  Continue? [y/N] " -n 1 -r; then
+        echo "" >&2
+        echo -e "  ${RED}✗${NC} Aborted: non-interactive input or EOF." >&2
+        exit 1
+    fi
     echo
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         exit 1
@@ -70,8 +89,16 @@ echo ""
 
 # Install dependencies
 echo -e "${BLUE}Step 4: Installing Dependencies${NC}"
+if command -v dnf &>/dev/null; then
+    PKG_MGR="dnf"
+elif command -v yum &>/dev/null; then
+    PKG_MGR="yum"
+else
+    echo -e "  ${RED}✗${NC} No supported RPM package manager found (dnf or yum)" >&2
+    exit 1
+fi
 echo "  Installing common packages..."
-$SUDO_CMD yum install -y \
+$SUDO_CMD "$PKG_MGR" install -y \
     gcc gcc-c++ make binutils \
     flex bison \
     libelf-devel openssl-devel ncurses-devel \
@@ -86,7 +113,7 @@ echo ""
 
 # Install kernel-devel
 echo "  Installing kernel development packages..."
-$SUDO_CMD yum install -y "kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER" \
+$SUDO_CMD "$PKG_MGR" install -y "kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER" \
     > /dev/null 2>&1 || {
     echo -e "  ${RED}✗${NC} Failed to install kernel-devel packages"
     echo "  Please check if your kernel version is available in the repository."
@@ -98,11 +125,21 @@ echo ""
 # Verify installation
 echo -e "${BLUE}Step 5: Verification${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
+if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
+   && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} Kernel build directory: $REAL_PATH"
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
     echo -e "  ${RED}✗${NC} Kernel build directory symlink is broken: $BUILD_DIR" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is not accessible: $BUILD_DIR" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build Makefile symlink is broken: $BUILD_DIR/Makefile" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build Makefile is not readable: $BUILD_DIR/Makefile" >&2
     exit 1
 elif [ -d "$BUILD_DIR" ]; then
     echo -e "  ${RED}✗${NC} Kernel build directory is incomplete (missing Makefile): $BUILD_DIR" >&2
@@ -116,18 +153,21 @@ else
 fi
 
 if command -v gcc &>/dev/null; then
-    if ! GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1) || [ -z "${GCC_OUTPUT%%$'\n'*}" ]; then
+    GCC_VERSION=""
+    if GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1); then
+        GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
+    fi
+    if [ -z "${GCC_VERSION//[[:space:]]/}" ]; then
         echo -e "  ${RED}✗${NC} gcc --version failed" >&2
         echo "  The compiler binary is present but could not be executed." >&2
-        echo "  Reinstall gcc (yum reinstall -y gcc) and re-run this script." >&2
+        echo "  Reinstall gcc ($PKG_MGR reinstall -y gcc) and re-run this script." >&2
         exit 1
     fi
-    GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
     echo -e "  ${GREEN}✓${NC} Compiler: $GCC_VERSION"
 else
     echo -e "  ${RED}✗${NC} gcc not found"
     echo "  The compiler packages above may have failed to install."
-    echo "  Install gcc manually (yum install -y gcc) and re-run this script."
+    echo "  Install gcc manually ($PKG_MGR install -y gcc) and re-run this script."
     exit 1
 fi
 echo ""

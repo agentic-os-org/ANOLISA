@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from swe_runner.common.path_validation import resolve_directory_path
 from swe_runner.run.workspace.git import (
     GitCommandError,
     cached_diff,
@@ -30,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 def extract_patch(
-    work_dir: Path | None = None,
+    work_dir: Path | str | None = None,
     *,
     instance_id: str = "unknown",
     base_revision: str | None = None,
@@ -46,15 +47,12 @@ def extract_patch(
       ``patch unexpectedly ends in middle of line``.
     """
     if work_dir is not None:
+        resolved_work_dir = resolve_directory_path(work_dir, label="work_dir")
         try:
-            # ``git add -A`` without an explicit pathspec keeps the existing
-            # contract of honouring ``.gitignore`` / ``.git/info/exclude`` and
-            # avoids noisy ``paths are ignored`` warnings that would flip the
-            # exit code to 1 on otherwise-healthy repos.
-            stage_all(work_dir)
+            stage_all(resolved_work_dir)
             # Intentionally NO ``--binary``: produce a text-only diff.
             raw = cached_diff(
-                work_dir,
+                resolved_work_dir,
                 base_revision=base_revision,
                 pathspecs=PATCH_DIFF_EXCLUDE_PATHSPECS,
             )
@@ -62,16 +60,24 @@ def extract_patch(
             logger.warning(
                 "PATCH_EXTRACT_FAILED instance=%s method=git-diff-cached work_dir=%s error=%s",
                 instance_id,
-                work_dir,
+                resolved_work_dir,
                 exc,
             )
         else:
             patch = clean_model_patch_diff(raw)
+            # Only retained hunks and paths must round-trip through UTF-8
+            # predictions. A discarded helper may contain arbitrary bytes.
+            if patch:
+                try:
+                    patch.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    line = patch.count("\n", 0, exc.start) + 1
+                    raise ValueError(f"Cannot submit prediction: non-UTF-8 bytes in Git diff at line {line}") from exc
             logger.info(
                 "PATCH_EXTRACT instance=%s method=git-diff-cached found=%s work_dir=%s size=%s base_revision=%s",
                 instance_id,
                 patch is not None,
-                work_dir,
+                resolved_work_dir,
                 len(patch) if patch else 0,
                 base_revision,
             )

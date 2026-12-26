@@ -777,9 +777,9 @@ pub struct QwenCodeClaim {
     pub plugin_resource: String,
 }
 
-/// QwenPaw driver payload. QwenPaw copies, validates and hot-loads the
-/// plugin through its own CLI; the receipt references the working directory
-/// and the installed plugin directory the CLI populated.
+/// QwenPaw driver payload. The CLI prepares the bundle in an isolated
+/// profile. The receipt references the live profile and the plugin directory
+/// ANOLISA publishes there.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QwenPawClaim {
     /// Resource id of the QwenPaw working directory
@@ -788,6 +788,15 @@ pub struct QwenPawClaim {
     /// Resource id of the installed plugin directory
     /// ([`ClaimResourceKind::ExternalPath`]).
     pub plugin_resource: String,
+    /// Random marker linking a plugin directory to the receipt that installed it.
+    /// Legacy receipts have no marker and cannot prove directory ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership_token: Option<String>,
+    /// True only while no live publication has ever been attempted. The
+    /// transition to false is persisted before publication; older receipts
+    /// default to false because their publication history is unknown.
+    #[serde(default)]
+    pub never_published: bool,
 }
 
 /// DeepSeek Harness native-plugin receipt. A single ANOLISA receipt owns the
@@ -1746,6 +1755,8 @@ mod tests {
             driver_payload: DriverPayload::QwenPaw(QwenPawClaim {
                 home_resource: "qwenpaw_home".to_string(),
                 plugin_resource: "qwenpaw_plugin".to_string(),
+                ownership_token: None,
+                never_published: false,
             }),
         }
     }

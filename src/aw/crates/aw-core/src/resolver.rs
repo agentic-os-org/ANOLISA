@@ -9,7 +9,7 @@ mod ordering_tests;
 pub use configuration::resolve_configuration;
 use configuration::{
     gap_reason_to_preflight, provider_protocol, to_selected, valid_identifier, valid_selectors,
-    validate_boolean_effects, validate_candidates,
+    validate_candidates,
 };
 
 use crate::admission::{AdapterCapabilities, AdmissionError, AdmittedStep, StepExecution};
@@ -44,7 +44,6 @@ const ERR_ACT_SURF: &str = "Adapter evidence exceeds the supported failure actio
 const ERR_VER_EP: &str = "Adapter evidence requires a version and entrypoint";
 const ERR_TARGET_MISMATCH: &str = "Adapter evidence does not match the configured target";
 const ERR_SRC_ADAPTER: &str = "candidate source adapter does not match target adapter";
-const ERR_REPLACE_RES: &str = "result replacement must be the last applicable enabled event step";
 
 /// Pure Hook Source resolution failures without configuration values in diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -418,13 +417,16 @@ pub fn resolve_shadow_preflight(
         None => source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?,
     };
     let requirements = aw_config::requirements::project(config, target)?;
+    let mut checked = Vec::with_capacity(requirements.len());
     for req in &requirements {
-        if EventGate::for_event(req.event).is_none() {
-            return Err(Reject("enabled event is not supported"));
-        }
-        if source.hook(req.event).is_none() && !req.best_effort_only() {
+        let (gate, handoff) = crate::admission::validate_requirement(spec, req)?;
+        if source.hook(req.event).is_none() {
+            if req.best_effort_only() {
+                continue;
+            }
             return Err(Reject(ERR_EVT));
         }
+        checked.push((req, gate, handoff));
     }
 
     let single_source = std::slice::from_ref(&source);
@@ -434,19 +436,12 @@ pub fn resolve_shadow_preflight(
     }
 
     let mut steps = Vec::new();
-    for req in &requirements {
-        if req.best_effort_only()
-            && resolved.as_ref().is_ok_and(|plan| {
-                plan.coverage()
-                    .gaps
-                    .iter()
-                    .any(|gap| gap.event == req.event)
-            })
-        {
-            continue;
-        }
-        let handoff = crate::admission::admitted_handoff(req, caps)?;
+    for (req, gate, handoff) in checked {
+        let handoff = crate::admission::admitted_handoff(handoff, req.event, caps)?;
         for s in &req.steps {
+            if source.kind() != SourceKind::Native && s.configuration().get("native").is_some() {
+                return Err(Reject("native hook step is required"));
+            }
             if s.configuration()["assurance"] == "best_effort"
                 && resolved.as_ref().is_ok_and(|plan| {
                     plan.hooks().get(req.event).is_none_or(|point| {
@@ -459,7 +454,7 @@ pub fn resolve_shadow_preflight(
             {
                 continue;
             }
-            let mut step = compile_shadow_step(spec, req, s, &source)?;
+            let mut step = compile_shadow_step(spec, req, s, &source, gate)?;
             step.post_permission = handoff == Some(s.step_id);
             steps.push(step);
         }
@@ -539,14 +534,13 @@ fn check_step_ordering(
     sources: &[SourceCapability],
 ) -> Result<bool, ResolveError> {
     let enforcing = steps.iter().filter(|step| !step.shadow);
-    if enforcing
-        .clone()
-        .rev()
-        .skip(1)
-        .any(|step| step.effects.contains(&HookEffect::ReplaceResult))
-    {
-        return Err(BadReq(ERR_REPLACE_RES));
-    }
+    aw_contracts::hook_plan::result_order(
+        event == "tool.after",
+        enforcing
+            .clone()
+            .map(|step| step.effects.contains(&HookEffect::ReplaceResult)),
+    )
+    .map_err(BadReq)?;
     let any_replace_input = sources.iter().any(|s| {
         s.hook(event)
             .is_some_and(|c| c.supports_effect(HookEffect::ReplaceInput))
@@ -617,9 +611,9 @@ fn compile_shadow_step(
     req: &HookRequirement<'_>,
     step_req: &StepRequirement<'_>,
     source: &SourceCapability,
+    gate: EventGate,
 ) -> Result<AdmittedStep, AdmissionError> {
     let event = req.event;
-    let gate = EventGate::for_event(event).ok_or(Reject("enabled event is not supported"))?;
     let cap = source.hook(event).ok_or(Reject(ERR_EVT))?;
     let provider = spec["providers"]
         .get(step_req.provider)
@@ -657,7 +651,6 @@ fn compile_shadow_step(
             return Err(Reject(ERR_EFF));
         }
         if protocol == aw_config::HOOK_PROTOCOL {
-            validate_boolean_effects(step_req).map_err(Reject)?;
             let reason_code = step_req.configuration()["reason_code"]
                 .as_str()
                 .map(str::to_owned);

@@ -233,6 +233,7 @@ impl ScanPromptCommand {
             params: serde_json::to_value(PromptScanWarmupParams {
                 mode: Some(mode.clone()),
                 model: resolved,
+                model_service_base_url: model_service_base_url(&mode),
             })?,
         };
         Ok(PromptScanPlan {
@@ -354,6 +355,7 @@ impl ScanPromptCommand {
                 mode: Some(mode.to_owned()),
                 source,
                 model,
+                model_service_base_url: model_service_base_url(mode),
                 history,
                 assistant_response,
             })?,
@@ -378,6 +380,16 @@ fn string_field(payload: &Value, field: &str) -> Result<String, ScanPromptInputE
         Some(Value::String(value)) => Ok(value.clone()),
         Some(_) => Err(ScanPromptInputError::InvalidPayload),
     }
+}
+
+/// The daemon has its own environment. Only model-backed modes need an override.
+fn model_service_base_url(mode: &str) -> Option<String> {
+    if mode == "fast" {
+        return None;
+    }
+    std::env::var_os("AGENT_SEC_MODEL_SERVICE_BASE_URL")
+        .map(|url| url.to_string_lossy().trim().to_owned())
+        .filter(|url| !url.is_empty())
 }
 
 /// Resolves the L2 backend override: `--model` > `PROMPT_SCANNER_L2_MODEL` >

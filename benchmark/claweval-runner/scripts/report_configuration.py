@@ -16,10 +16,106 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+
+def _has_available_home(raw: str) -> bool:
+    """Return True if the home directory referenced by a leading '~' is available."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    if os.name == "nt":
+        if "USERPROFILE" in os.environ:
+            return bool(os.environ["USERPROFILE"].strip())
+        if "HOMEPATH" in os.environ:
+            return bool(os.environ["HOMEPATH"].strip())
+        return is_current_user and bool(os.environ.get("HOME", "").strip())
+    if is_current_user:
+        if "HOME" in os.environ:
+            return bool(os.environ["HOME"].strip())
+        try:
+            import pwd
+
+            return bool(pwd.getpwuid(os.getuid()).pw_dir.strip())
+        except (ImportError, KeyError, AttributeError):
+            return False
+    sep_index = raw.find("/")
+    username = raw[1:] if sep_index < 0 else raw[1:sep_index]
+    try:
+        import pwd
+
+        return bool(pwd.getpwnam(username).pw_dir.strip())
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def _expand_user_path(raw: str, label: str) -> str:
+    """Validate against NUL bytes and expand a leading ``~`` user prefix."""
+    if "\x00" in raw:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    if not raw.startswith("~"):
+        return raw
+    if not _has_available_home(raw):
+        raise ValueError(
+            f"{label} cannot expand '~' in {raw!r}: home directory is unavailable"
+        )
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        seps = ("/", "\\") if os.name == "nt" else ("/",)
+        if (
+            os.name == "nt"
+            and home_env.strip()
+            and (raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps))
+        ):
+            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+            return str(Path(home_env) / suffix if suffix else Path(home_env))
+        raise ValueError(
+            f"{label} cannot expand '~' in {raw!r}: home directory is unavailable"
+        )
+    return str(Path(expanded))
+
+
+def _resolve_config_file(config_path: str | os.PathLike[str]) -> Path:
+    """Validate and resolve an explicit report configuration file path."""
+    if not isinstance(config_path, (str, os.PathLike)):
+        raise TypeError(
+            f"Report configuration path must be a path or None, "
+            f"got {type(config_path).__name__}"
+        )
+    raw = os.fspath(config_path)
+    if not isinstance(raw, str):
+        raise TypeError(
+            f"Report configuration path must be a string path, got {type(raw).__name__}"
+        )
+    if "\x00" in raw:
+        raise ValueError("Report configuration path must not contain NUL bytes")
+    if not raw.strip():
+        raise ValueError("Report configuration path must not be empty")
+    config_file = Path(_expand_user_path(raw, "Report configuration path"))
+    if config_file.is_dir():
+        raise ValueError(
+            f"Report configuration {config_file} is a directory, expected a YAML file"
+        )
+    return config_file
+
+
+def _mapping_section(
+    config: dict[str, Any], name: str, config_file: Path
+) -> dict[str, Any]:
+    """Return an optional mapping section, treating null as absent."""
+    value = config.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(
+            f"Report configuration {config_file}: {name} must be a mapping, "
+            f"got {type(value).__name__}"
+        )
+    return value
 
 
 def resolve_report_configuration(
@@ -44,21 +140,49 @@ def resolve_report_configuration(
         result["output_dir"] = None
     result.update(judge_api_key="", judge_base_url="", judge_model_id="")
 
-    if config_path:
-        config_file = Path(config_path)
-        with config_file.open() as handle:
-            config = yaml.safe_load(handle) or {}
-        judge = config.get("judge", {})
-        defaults = config.get("defaults", {})
-        result["judge_api_key"] = judge.get("api_key", "")
-        result["judge_base_url"] = judge.get("base_url", "")
-        result["judge_model_id"] = judge.get("model_id", "")
-        result["trace_dir"] = str(
-            config_file.parent / defaults.get("trace_dir", "traces")
-        )
-        result["tasks_dir"] = str(
-            config_file.parent / defaults.get("tasks_dir", "tasks")
-        )
+    if config_path is not None:
+        config_file = _resolve_config_file(config_path)
+        with config_file.open(encoding="utf-8") as handle:
+            config = yaml.safe_load(handle)
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"Report configuration {config_file} must contain a YAML mapping "
+                f"at the root, got {type(config).__name__}"
+            )
+        judge = _mapping_section(config, "judge", config_file)
+        defaults = _mapping_section(config, "defaults", config_file)
+        for judge_key, result_key in (
+            ("api_key", "judge_api_key"),
+            ("base_url", "judge_base_url"),
+            ("model_id", "judge_model_id"),
+        ):
+            value = judge.get(judge_key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"Report configuration {config_file}: judge.{judge_key} must be a "
+                    f"string or null, got {type(value).__name__}"
+                )
+            result[result_key] = value.strip() if isinstance(value, str) else ""
+        for key, fallback in (("trace_dir", "traces"), ("tasks_dir", "tasks")):
+            value = defaults.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"Report configuration {config_file}: defaults.{key} must be a "
+                    f"string or null, got {type(value).__name__}"
+                )
+            if isinstance(value, str) and value.strip():
+                expanded = Path(
+                    _expand_user_path(
+                        value, f"Report configuration {config_file}: defaults.{key}"
+                    )
+                )
+                result[key] = str(
+                    expanded if expanded.is_absolute() else config_file.parent / expanded
+                )
+            else:
+                result[key] = str(config_file.parent / fallback)
         if include_output_dir:
             result["output_dir"] = str(config_file.parent / "reports")
 
@@ -71,7 +195,23 @@ def resolve_report_configuration(
     }
     if include_output_dir:
         overrides["output_dir"] = output_dir
-    result.update({key: value for key, value in overrides.items() if value})
+    judge_override_keys = {"judge_model_id", "judge_base_url", "judge_api_key"}
+    path_override_keys = {"trace_dir", "tasks_dir", "output_dir"}
+    normalized_overrides = {}
+    for key, value in overrides.items():
+        if not value:
+            continue
+        if isinstance(value, str):
+            if key in judge_override_keys:
+                value = value.strip()
+                if not value:
+                    continue
+            elif not value.strip():
+                continue
+            elif key in path_override_keys:
+                value = _expand_user_path(value, f"--{key.replace('_', '-')}")
+        normalized_overrides[key] = value
+    result.update(normalized_overrides)
 
     for key, directory in (
         ("trace_dir", "traces"),

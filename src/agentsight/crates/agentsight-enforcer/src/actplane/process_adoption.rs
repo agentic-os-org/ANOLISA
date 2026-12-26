@@ -13,9 +13,9 @@ const MAX_DETAILS: usize = 16;
 /// 快照身份；重新托管只改变父进程，不改变启动时间。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Process {
-    pid: i32,
-    parent: i32,
-    start: u64,
+    pub(super) pid: i32,
+    pub(super) parent: i32,
+    pub(super) start: u64,
 }
 
 #[derive(Default)]
@@ -275,7 +275,7 @@ fn validate_procfs(control_pid: i32) -> io::Result<bool> {
     Ok(initial)
 }
 
-fn read_process(pid: i32) -> io::Result<Option<Process>> {
+pub(super) fn read_process(pid: i32) -> io::Result<Option<Process>> {
     let bytes = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -303,7 +303,7 @@ fn read_process(pid: i32) -> io::Result<Option<Process>> {
     Ok(Some(Process { pid, parent, start }))
 }
 
-fn process_tree(root: i32) -> io::Result<Vec<Process>> {
+pub(super) fn process_tree(root: i32) -> io::Result<Vec<Process>> {
     let mut children: HashMap<i32, Vec<Process>> = HashMap::new();
     let root_process =
         read_process(root)?.ok_or_else(|| io::Error::other("root process disappeared"))?;

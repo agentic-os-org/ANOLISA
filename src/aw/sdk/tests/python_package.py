@@ -5,27 +5,61 @@ import json
 import os
 import shutil
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import zipfile
-from semantic_contract import run as semantic
-from event_contract import run as events
-from source_contract import run as language_source
+
+from package_harness import CONTRACTS, complete_contracts, run, submit_contracts
+
+CORE_SHARDS = 4
 
 
-def run(command: list[str], cwd: Path, environment: dict[str, str]) -> None:
-    result = subprocess.run(
-        command,
-        cwd=cwd,
-        env=environment,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=90,
-    )
-    if result.returncode:
-        raise RuntimeError(result.stdout)
+def core_test_counts(installed: Path, tests: Path, index: int) -> tuple[int, int]:
+    import unittest
+
+    # Keep the wheel ahead of test helpers, including during discovery.
+    sys.path[:0] = [str(installed), str(tests)]
+    import aw_sdk
+
+    if not Path(aw_sdk.__file__).resolve().is_relative_to(installed.resolve()):
+        raise RuntimeError(f"Expected the installed wheel, got {aw_sdk.__file__}")
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(tests))
+    if loader.errors:
+        raise RuntimeError("\n".join(loader.errors))
+    total = suite.countTestCases()
+    # Discovery orders the module suites by path. Keep module fixtures together.
+    shard = unittest.TestSuite(list(suite)[index::CORE_SHARDS])
+    expected = shard.countTestCases()
+    if not expected:
+        raise RuntimeError(f"Empty test shard {index}")
+    result = unittest.TextTestRunner().run(shard)
+    if not result.wasSuccessful() or result.skipped or result.testsRun != expected:
+        raise RuntimeError(f"Failed or incomplete test shard {index}")
+    return total, result.testsRun
+
+
+def run_core_tests(
+    pool: concurrent.futures.ThreadPoolExecutor,
+    root: Path,
+    tests: Path,
+    environment: dict[str, str],
+) -> None:
+    command = [
+        sys.executable, "-B", __file__, "--core-tests", environment["PYTHONPATH"], str(tests)
+    ]
+
+    def run_shard(index: int) -> tuple[int, int]:
+        # Test diagnostics and child processes can write to both standard streams.
+        output = root / f"core-{index}.json"
+        run([*command, str(index), str(output)], root, environment)
+        return tuple(json.loads(output.read_text()))
+
+    counts = list(pool.map(run_shard, range(CORE_SHARDS)))
+    executed = sum(count for _, count in counts)
+    for total, _ in counts:
+        if executed != total:
+            raise RuntimeError(f"Ran {executed} of {total} discovered core tests")
 
 
 def build_wheel(python: str, package: Path, out: Path, environment: dict[str, str]) -> Path:
@@ -120,21 +154,11 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             agentscope_wheels = []  # Existing release bundles contain three Python wheels.
         assert_core_wheel_boundary(core_wheel)
         core_installed = root / "installed-core"
-        run(
-            [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-index",
-                "--target",
-                str(core_installed),
-                str(core_wheel),
-            ],
-            root,
-            environment,
-        )
+        install = [
+            python, "-m", "pip", "install", "--no-deps", "--no-index",
+            "--target", str(core_installed),
+        ]
+        run([*install, str(core_wheel)], root, environment)
         core_env = dict(environment, PYTHONPATH=str(core_installed))
         # Core-only install loads zero framework adapters and gives actionable install errors.
         run(
@@ -165,54 +189,18 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             root,
             core_env,
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [
-                pool.submit(
-                    semantic,
-                    binary,
-                    [sys.executable, str(sdk / "tests/semantic_consumer.py")],
-                    root,
-                    core_env,
-                ),
-                pool.submit(
-                    events,
-                    binary,
-                    [sys.executable, str(sdk / "tests/event_consumer.py")],
-                    root,
-                    core_env,
-                ),
-                pool.submit(
-                    language_source,
-                    binary,
-                    [sys.executable, str(sdk / "tests/source_consumer.py")],
-                    root,
-                    core_env,
-                ),
-                pool.submit(
-                    run,
-                    [sys.executable, "-m", "unittest", "discover", "-s", str(core_package / "tests")],
-                    root,
-                    core_env,
-                ),
-            ]
-            for future in futures:
-                future.result()
+        commands = {
+            name: [sys.executable, "-B", str(sdk / f"tests/{name}_consumer.py")]
+            for name in CONTRACTS
+        }
+        with concurrent.futures.ThreadPoolExecutor(max_workers=CORE_SHARDS + len(CONTRACTS)) as pool:
+            futures = submit_contracts(pool, binary, commands, root, core_env)
+            run_core_tests(pool, root, core_package / "tests", core_env)
+            completed = complete_contracts(futures)
 
         # Install optional framework adapter wheels alongside core and verify zero regression.
         run(
-            [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--no-index",
-                "--target",
-                str(core_installed),
-                str(claude_wheel),
-                str(qwenpaw_wheel),
-                *agentscope_wheels,
-            ],
+            [*install, str(claude_wheel), str(qwenpaw_wheel), *agentscope_wheels],
             root,
             environment,
         )
@@ -242,6 +230,7 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
                     run,
                     [
                         sys.executable,
+                        "-B",
                         "-m",
                         "unittest",
                         "discover",
@@ -255,8 +244,12 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             ]
             for future in adapter_futures:
                 future.result()
-    print(json.dumps({"status": "passed", "package": "python"}))
+    print(json.dumps({"status": "passed", "package": "python", "contracts": completed}))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--core-tests":
+        counts = core_test_counts(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
+        Path(sys.argv[5]).write_text(json.dumps(counts))
+    else:
+        main(sys.argv[1])

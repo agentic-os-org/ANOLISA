@@ -742,6 +742,37 @@ async fn spawn_with_env(
 }
 
 #[tokio::test]
+async fn malformed_agent_scope_is_not_an_omitted_mcp_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) =
+        spawn_with_env(tmp.path(), &[("MEMORY_INDEX_ENABLED", "true")]).await;
+    handshake(&mut reader, &mut stdin).await;
+    let omitted = call_tool(
+        &mut reader,
+        &mut stdin,
+        2,
+        "memory_search",
+        json!({"query":"private"}),
+    )
+    .await;
+    assert_ne!(omitted["result"]["isError"], true, "{omitted}");
+    for (id, bad) in [(3, ""), (4, "isolated"), (5, " isolated:alpha")] {
+        let reply = call_tool(
+            &mut reader,
+            &mut stdin,
+            id,
+            "memory_search",
+            json!({"query":"private", "agent_scope":bad}),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(extract_text(&reply).contains("agent_scope"), "{reply}");
+    }
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn literal_search_recalls_saved_filenames_via_mcp() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut child, mut reader, mut stdin) = spawn_with_dir(tmp.path()).await;

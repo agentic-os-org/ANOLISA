@@ -11,9 +11,7 @@ use asc_daemon_protocol::{
     method::ObservabilityQueryMethod,
 };
 use asc_daemon_service::DispatchControl;
-use asc_security_events::timestamp::{
-    NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch_and_rank,
-};
+use asc_security_events::timestamp::{NaivePolicy, iso_to_epoch_and_rank};
 use serde_json::Value;
 
 impl crate::QueryHandler {
@@ -62,8 +60,8 @@ fn execute(
     if !(1..=1000).contains(&page.limit) || page.offset < 0 {
         return Err(QueryError::InvalidArgument);
     }
-    // Sub-microsecond input truncates to the stored precision in `bound`, so
-    // an inverted nanosecond pair would otherwise collapse onto one point.
+    // An exact inversion on raw nanoseconds would otherwise be missed when two
+    // sub-microsecond values round to one rank.
     if let (Some(start), Some(end)) = (params.start_ns, params.end_ns)
         && start > end
     {
@@ -80,52 +78,38 @@ fn execute(
     if window.is_inverted() {
         return Err(QueryError::InvalidArgument);
     }
-    if !timeline && (params.run_id.is_some() || params.include_security.is_some()) {
+    if !timeline && params.include_security.is_some() {
         return Err(QueryError::InvalidArgument);
-    }
-    match method {
-        ObservabilityQueryMethod::Sessions if params.session_id.is_some() => {
-            required(params.session_id.as_deref())?;
-        }
-        ObservabilityQueryMethod::Runs | ObservabilityQueryMethod::Timeline => {
-            required(params.session_id.as_deref())?;
-        }
-        ObservabilityQueryMethod::Sessions => {}
-    }
-    if timeline {
-        required(params.run_id.as_deref())?;
     }
     let signal = control.clone();
     let control = QueryControl::new(control.deadline(), move || signal.is_cancelled());
-    control.check()?;
-    let service = service.ok_or(QueryError::Unavailable)?;
-    match method {
-        ObservabilityQueryMethod::Sessions => {
-            service.sessions(scope, params.session_id.as_deref(), window, page, &control)
+    let service = || {
+        control.check()?;
+        service.ok_or(QueryError::Unavailable)
+    };
+    // Ingestion preserves IDs verbatim, including empty strings. Only None is missing.
+    match (
+        method,
+        params.session_id.as_deref(),
+        params.run_id.as_deref(),
+    ) {
+        (ObservabilityQueryMethod::Sessions, session, None) => {
+            service()?.sessions(scope, session, window, page, &control)
         }
-        ObservabilityQueryMethod::Runs => service.runs(
+        (ObservabilityQueryMethod::Runs, Some(session), None) => {
+            service()?.runs(scope, session, window, page, &control)
+        }
+        (ObservabilityQueryMethod::Timeline, Some(session), Some(run)) => service()?.timeline(
             scope,
-            required(params.session_id.as_deref())?,
-            window,
-            page,
-            &control,
-        ),
-        ObservabilityQueryMethod::Timeline => service.timeline(
-            scope,
-            required(params.session_id.as_deref())?,
-            required(params.run_id.as_deref())?,
+            session,
+            run,
             window,
             page,
             params.include_security.unwrap_or(true),
             &control,
         ),
+        _ => Err(QueryError::InvalidArgument),
     }
-}
-
-fn required(value: Option<&str>) -> Result<&str, QueryError> {
-    value
-        .filter(|s| !s.trim().is_empty())
-        .ok_or(QueryError::InvalidArgument)
 }
 
 fn bound(iso: Option<&str>, nanos: Option<u64>) -> Result<Option<(f64, i64)>, QueryError> {
@@ -133,9 +117,7 @@ fn bound(iso: Option<&str>, nanos: Option<u64>) -> Result<Option<(f64, i64)>, Qu
         return Err(QueryError::InvalidArgument);
     }
     if let Some(iso) = iso {
-        let value = normalize_iso_to_utc_iso(iso, "time", NaivePolicy::Local)
-            .map_err(|_| QueryError::InvalidArgument)?;
-        return utc_iso_to_epoch_and_rank(&value, "time")
+        return iso_to_epoch_and_rank(iso, "time", NaivePolicy::Local)
             .map(Some)
             .map_err(|_| QueryError::InvalidArgument);
     }
@@ -185,7 +167,9 @@ mod tests {
             json!({"since":"bad"}),
             json!({"since":"2030-01-01T00:00:00Z","start_ns":1}),
             json!({"start_ns":2,"end_ns":1}),
-            json!({"session_id":" "}),
+            json!({"since":"2030-01-01T00:00:00.123456001Z","until":"2030-01-01T00:00:00.123456Z"}),
+            json!({"session_id":42}),
+            json!({"run_id":""}),
         ] {
             assert!(
                 matches!(
@@ -232,20 +216,22 @@ mod tests {
     #[test]
     fn sessions_accepts_exact_identifier_before_storage_access() {
         let control = DispatchControl::new(Instant::now() + Duration::from_secs(5));
-        assert!(matches!(
-            execute(
-                PeerCredentials::new(1000, 1000, 1),
-                &control,
-                None,
-                ObservabilityQueryMethod::Sessions,
-                json!({"session_id":" s "})
-            ),
-            Err(QueryError::Unavailable)
-        ));
+        for session in ["", " ", " s "] {
+            assert!(matches!(
+                execute(
+                    PeerCredentials::new(1000, 1000, 1),
+                    &control,
+                    None,
+                    ObservabilityQueryMethod::Sessions,
+                    json!({"session_id":session})
+                ),
+                Err(QueryError::Unavailable)
+            ));
+        }
     }
 
     #[test]
-    fn nanos_are_seconds_and_identifiers_retain_significant_whitespace() {
+    fn nanos_are_seconds() {
         let nanos = bound(None, Some(1_893_456_000_123_000_000))
             .unwrap()
             .unwrap();
@@ -254,7 +240,6 @@ mod tests {
             .unwrap();
         assert_eq!(nanos, iso);
         assert_eq!(nanos, (1_893_456_000.123, 123_000));
-        assert_eq!(required(Some(" s ")).unwrap(), " s ");
     }
 
     #[test]
@@ -275,6 +260,27 @@ mod tests {
         assert!(
             (stored_epoch, stored_rank) < (epoch, rank),
             "a stored earlier microsecond stays below the absolute boundary"
+        );
+
+        let iso = bound(Some("2030-01-01T00:00:00.123456900Z"), None)
+            .unwrap()
+            .unwrap();
+        let iso_stored = bound(Some("2030-01-01T00:00:00.123456Z"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(iso, (epoch, rank), "ISO and nanoseconds agree");
+        assert_eq!(iso_stored, (stored_epoch, stored_rank));
+        assert!(iso_stored < iso);
+
+        let inverted_since = bound(Some("2030-01-01T00:00:00.123456001Z"), None)
+            .unwrap()
+            .unwrap();
+        let inverted_until = bound(Some("2030-01-01T00:00:00.123456Z"), None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            inverted_since > inverted_until,
+            "a 1ns inversion stays observable"
         );
     }
 }

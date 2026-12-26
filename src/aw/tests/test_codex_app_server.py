@@ -1,6 +1,7 @@
 """Pinned Codex app-server stdio acceptance with one AW policy and a local model."""
 
 import argparse
+from collections.abc import Callable
 from contextlib import ExitStack
 import json
 import os
@@ -12,7 +13,15 @@ import tempfile
 import time
 
 from codex_model import Model
-from test_codex_native import direct_catalog, document, run
+from test_codex_native import (
+    direct_catalog,
+    document,
+    model_settings,
+    native_environment,
+    native_workspace,
+    prepare_native,
+    run,
+)
 
 
 class Rpc:
@@ -50,6 +59,38 @@ class Rpc:
         if "error" in frame:
             raise RuntimeError(f"{method}: {frame['error']}")
         return frame["result"]
+
+
+def worker_args(description: str) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=description)
+    for arg in ("aw", "codex", "output"):
+        parser.add_argument("--" + arg, type=Path, required=True)
+    return parser.parse_args()
+
+
+def gateway_environment(root: Path, home: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ["PATH"], "HOME": str(root), "CODEX_HOME": str(home),
+        "TERM": "dumb", "LOCAL_CODEX_GATEWAY_KEY": "fixture-key",
+    }
+
+
+def gateway_cli(aw: Path, cwd: Path, env: dict[str, str]) -> Callable[..., str]:
+    def cli(*args: str | Path) -> str:
+        return subprocess.check_output([aw, *args], cwd=cwd, env=env, text=True, timeout=15)
+
+    return cli
+
+
+def write_descriptor(
+    cli: Callable[..., str], config: Path, policy: dict, descriptor: Path, profile: str
+) -> None:
+    config.write_text(json.dumps(policy))
+    config.chmod(0o600)
+    descriptor.write_text(
+        cli("config", "descriptor", "--config", config, "--agent", "codex", "--profile", profile)
+    )
+    descriptor.chmod(0o600)
 
 
 def start_child(argv, workspace, environment, stderr_path):
@@ -123,9 +164,7 @@ def turn(rpc, request_id, prompt, **thread_options):
 def exercise_compaction(aw: Path, codex: Path) -> None:
     with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
         root = Path(temp)
-        home, work = root / "native", root / "work"
-        home.mkdir(mode=0o700)
-        work.mkdir()
+        home, work, state = native_workspace(root)
         env = {"PATH": os.environ["PATH"], "HOME": temp, "CODEX_HOME": str(home), "TERM": "dumb"}
         model = Model(root, "replace")
         cleanup.callback(model.close)
@@ -145,7 +184,7 @@ def exercise_compaction(aw: Path, codex: Path) -> None:
             f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
             'requires_openai_auth=false\nsupports_websockets=false\n'
         )
-        policy = document(aw, codex, root / "state", "compact", root)
+        policy = document(aw, codex, state, "compact", root)
         policy["spec"]["agents"]["codex"]["argv"] = [str(codex), "app-server"]
         policy["spec"]["events"] = {}
         manifest = {
@@ -216,29 +255,16 @@ def main():
     parser.add_argument("--expected-version", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    args.aw = args.aw.resolve()
-    args.codex = args.codex.absolute()
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True)
-    version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
+    version = prepare_native(args)
     assert version == f"codex-cli {args.expected_version}", version
     exercise_compaction(args.aw, args.codex)
     with tempfile.TemporaryDirectory(prefix="aw-codex-app-") as temporary, ExitStack() as cleanup:
         root = Path(temporary)
-        home, workspace, state = root / "native", root / "work", root / "state"
-        home.mkdir(mode=0o700)
-        workspace.mkdir()
+        home, workspace, state = native_workspace(root)
         model = Model(args.output, "replace")
         cleanup.callback(model.close)
-        environment = {"PATH": os.environ["PATH"], "HOME": str(root),
-                       "CODEX_HOME": str(home), "NO_PROXY": "127.0.0.1,localhost", "TERM": "dumb"}
-        native = ('model="gpt-5.4"\nmodel_provider="fixture"\n'
-                  'model_reasoning_effort="low"\napproval_policy="never"\n'
-                  'sandbox_mode="danger-full-access"\n'
-                  '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
-                  f'base_url="http://127.0.0.1:{model.server.server_port}/v1"\n'
-                  'requires_openai_auth=false\nsupports_websockets=false\n'
-                  '[features]\ncode_mode=false\n')
+        environment = native_environment(root, home)
+        native = model_settings(model.server.server_port, "gpt-5.4")
         if args.expected_version == "0.166.0":
             native = direct_catalog(home) + native
         (home / "config.toml").write_text(native)

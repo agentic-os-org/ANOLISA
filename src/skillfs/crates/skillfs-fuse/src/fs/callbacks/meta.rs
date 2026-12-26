@@ -14,6 +14,16 @@ use crate::security::{SkillEventKind, lifecycle::is_reserved_lifecycle_name};
 use crate::sys::errno;
 
 impl SkillFs {
+    // The kernel shares positive entries across callers. A trusted lookup
+    // of the reserved root must not make it visible to another process.
+    fn hermes_root_attr_ttl(&self, path_type: &PathType, req: &Request) -> Option<Duration> {
+        match self.is_trusted_skill_meta_access(path_type, req) {
+            Some(false) => None,
+            Some(true) => Some(Duration::ZERO),
+            None => Some(Duration::from_secs(1)),
+        }
+    }
+
     pub(in crate::fs) fn lookup_impl(
         &mut self,
         _req: &Request,
@@ -304,10 +314,9 @@ impl SkillFs {
                 }
             }
             PathType::HermesMeta { ref name } => {
-                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+                let Some(ttl) = self.hermes_root_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 let physical = self.source_base().join(name);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
@@ -315,7 +324,7 @@ impl SkillFs {
                         let ino = self.inodes.allocate(&path_str, attr.kind, parent);
                         self.inodes.remember(ino);
                         attr.ino = ino;
-                        reply.entry(&Duration::from_secs(1), &attr, 0);
+                        reply.entry(&ttl, &attr, 0);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -344,14 +353,17 @@ impl SkillFs {
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::CategoryDir { category } => {
-                let physical = self.source_base().join(&category);
+            PathType::CategoryDir { ref category } => {
+                let Some(ttl) = self.hermes_root_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
+                let physical = self.source_base().join(category);
                 if self.backing_metadata(&physical).is_ok_and(|m| m.is_dir()) {
                     let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                     self.inodes.remember(ino);
                     let mut attr = self.dir_attr();
                     attr.ino = ino;
-                    reply.entry(&Duration::from_secs(1), &attr, 0);
+                    reply.entry(&ttl, &attr, 0);
                 } else {
                     reply.error(libc::ENOENT);
                 }
@@ -543,7 +555,17 @@ impl SkillFs {
         };
 
         if let Some(key) = self.package_path(&path) {
-            return match self.package_attr(key) {
+            // A vanished document can still have readers that fstat before
+            // reading. Keep lookup and new opens tied to the live package.
+            let attr = match self.package_attr(key) {
+                Err(libc::ENOENT) => self
+                    .handles
+                    .captured_size(ino, fh)
+                    .map(|size| self.virtual_file_attr(size))
+                    .ok_or(libc::ENOENT),
+                result => result,
+            };
+            return match attr {
                 Ok(mut attr) => {
                     attr.ino = ino;
                     reply.attr(&Duration::ZERO, &attr);
@@ -712,17 +734,16 @@ impl SkillFs {
                     Err(e) => reply.error(errno(&e)),
                 }
             }
-            PathType::HermesMeta { ref name } => {
-                if self.is_trusted_skill_meta_access(&path_type, _req) == Some(false) {
-                    reply.error(libc::ENOENT);
-                    return;
-                }
+            PathType::HermesMeta { ref name } | PathType::CategoryDir { category: ref name } => {
+                let Some(ttl) = self.hermes_root_attr_ttl(&path_type, _req) else {
+                    return reply.error(libc::ENOENT);
+                };
                 let physical = self.source_base().join(name);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);
                         attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
+                        reply.attr(&ttl, &attr);
                     }
                     Err(e) => reply.error(errno(&e)),
                 }
@@ -740,17 +761,6 @@ impl SkillFs {
                     return;
                 }
                 let physical = self.source_base().join(name).join(relative_path);
-                match self.backing_metadata(&physical) {
-                    Ok(meta) => {
-                        let mut attr = file_attr_from_metadata(&meta);
-                        attr.ino = ino;
-                        reply.attr(&Duration::from_secs(1), &attr);
-                    }
-                    Err(e) => reply.error(errno(&e)),
-                }
-            }
-            PathType::CategoryDir { category } => {
-                let physical = self.source_base().join(&category);
                 match self.backing_metadata(&physical) {
                     Ok(meta) => {
                         let mut attr = file_attr_from_metadata(&meta);

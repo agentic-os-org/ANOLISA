@@ -2,14 +2,16 @@
 import { setTimeout as approvalDelay } from "node:timers/promises";
 import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./approval.mjs";
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
-import { readFile, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { confirmToolOwners, instanceCapabilities } from "./source-profile.mjs";
 import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
-import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
+import { AwError, callbackResult, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
 export { Admission, degradesAttachment } from "./admission.mjs";
 import {
   Controller,
+  processOwner,
   releaseRegistration,
   releaseTask,
   retryPendingReleases,
@@ -31,17 +33,7 @@ export class Instance {
       throw new AwError("ready_confirmation_required");
     if (options.reloadable !== undefined && typeof options.reloadable !== "boolean")
       throw new AwError("invalid_reloadable");
-    const capabilities = structuredClone(options.capabilities);
-    if (options.onApprovalRequested !== undefined && typeof options.onApprovalRequested !== "function")
-      throw new AwError("approval_presenter_required");
-    const infer = options.onApprovalRequested && capabilities.adapter === "sdk" &&
-      !Object.values(capabilities.events).some(effects => effects.includes("ask"));
-    if (infer) capabilities.events["permission.request"] ??= ["observe", "block"];
-    for (const [event, effects] of Object.entries(capabilities?.events ?? {})) {
-      if (infer &&
-          ["tool.before", "permission.request"].includes(event) && !effects.includes("ask")) effects.push("ask");
-      if (effects.includes("ask") && !options.onApprovalRequested) throw new AwError("approval_presenter_required");
-    }
+    const capabilities = instanceCapabilities(options);
     this.options = Object.freeze({
       timeoutMs: 1000,
       reconnectMs: 1000,
@@ -60,16 +52,30 @@ export class Instance {
     this.releases = new Set();
     this.closed = false;
   }
-  async connect() {
+  #attempt;
+  #keepAlive() {
+    // A foreground waiter owns this RPC and the rest of the shared attempt.
+    if (this.#attempt) {
+      this.#attempt.background = false;
+      this.#attempt.ref?.();
+    }
+  }
+  connect() {
+    this.#keepAlive();
+    return this.#connect(false);
+  }
+  async #connect(background) {
     if (this.closed) throw new AwError("instance_closed");
     if (this.state === "ready") return true;
     if (this.connecting) return this.connecting;
-    this.connecting = this.prepare().finally(() => {
+    this.#attempt = { background };
+    this.connecting = this.prepare(this.#attempt).finally(() => {
+      this.#attempt = undefined;
       this.connecting = undefined;
     });
     return this.connecting;
   }
-  async prepare() {
+  async prepare(attempt) {
     const o = this.options;
     try {
       const discovery = await rpc(
@@ -77,24 +83,21 @@ export class Instance {
         null,
         { method: "status" },
         o.timeoutMs,
+        undefined,
+        attempt,
       );
       if (discovery.result.sdk_protocol !== SDK)
         throw new AwError("sdk_protocol_version");
       const identity = discovery.identity;
       if (this.retired && sameIdentity(this.retired.identity, identity)) {
-        await this.releaseRegistration(this.retired);
+        await this.releaseRegistration(this.retired, attempt);
         for (const task of [...this.releases])
           if (task.connection === this.retired) await task.close();
       }
       this.retired = undefined;
       this.cwd = await realpath(o.cwd ?? process.cwd());
       this.environment = { ...(o.environment ?? process.env) };
-      const stat = await readFile("/proc/self/stat", "utf8");
-      const ticks = stat
-        .slice(stat.lastIndexOf(")") + 1)
-        .trim()
-        .split(/\s+/)[19];
-      const owner = { pid: process.pid, start_ticks: ticks };
+      const owner = await processOwner();
       const recovered =
         this.pending && sameIdentity(this.pending.identity, identity);
       if (!recovered)
@@ -110,16 +113,20 @@ export class Instance {
             key,
             target: o.target,
             capabilities: o.capabilities,
+            ...(o.toolSources && { tool_sources: o.toolSources }),
             ...(o.profileDigests && { profile_digests: o.profileDigests }),
             cwd: this.cwd,
             environment: this.environment,
             ...(o.config === undefined ? {} : { config: o.config }),
           };
-      const call = async (operation) =>
-        (await rpc(o.endpoint, identity, operation, o.timeoutMs)).result;
+      const call = async (operation, timeoutMs = o.timeoutMs) =>
+        (await rpc(o.endpoint, identity, operation, timeoutMs, undefined, attempt)).result;
       let result;
       try {
-        result = await call({ method: "registration", command });
+        result = await call(
+          { method: "registration", command },
+          recovered ? o.timeoutMs : o.prepareTimeoutMs,
+        );
       } catch (error) {
         if (recovered && error.code === "registration_unknown") {
           this.pending = undefined;
@@ -245,7 +252,7 @@ export class Instance {
     this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
-      this.connect().catch((error) => {
+      this.#connect(true).catch((error) => {
         this.lastError = error;
         if (!error.unavailable) this.stop();
       });
@@ -255,7 +262,8 @@ export class Instance {
     this.timer.unref();
   }
   retryRelease() {
-    return retryPendingReleases(this);
+    // A later stop still interrupts a batch started while running.
+    return retryPendingReleases(this, { allowPaused: this.releasePaused });
   }
   async stop() {
     this.releasePaused = true;
@@ -264,12 +272,10 @@ export class Instance {
     this.timer = undefined;
     clearTimeout(this.releaseTimer);
     this.releaseTimer = undefined;
-    await this.pump;
-    return (
-      this.controller?.stop().catch((error) => {
-        this.lastError = error;
-      }) ?? Promise.resolve()
-    );
+    await Promise.all([this.pump, this.reconciling]);
+    return this.controller?.stop().catch((error) => {
+      this.lastError = error;
+    });
   }
   lost(connection, error = new AwError("ECONNRESET", { transport: true })) {
     if (this.connection === connection) {
@@ -323,14 +329,33 @@ export class Instance {
     catch { process.stderr.write("AW attached instance release failed\n"); }
   }
   close() {
+    this.#keepAlive();
     this.closed = true;
     // Concurrent callers share one shutdown; a failed one can be retried.
     this.closing ??= shutdownInstance(this).finally(() => { this.closing = undefined; });
     return this.closing;
   }
-  releaseRegistration(connection) {
-    return releaseRegistration(this, connection);
+  releaseRegistration(connection, attempt) {
+    return releaseRegistration(this, connection, attempt);
   }
+}
+
+function callbackOperation(binding, hook, payload, close) {
+  return {
+    method: "sdk_callback",
+    instance_id: binding.instance_id,
+    event: hook.event,
+    step_id: hook.step,
+    native_input: payload,
+    close,
+  };
+}
+
+function rejectedToolSource(error) {
+  return error instanceof AwError && [
+    "sdk_tool_source_mismatch",
+    "sdk_tool_unassigned",
+  ].includes(error.code);
 }
 
 export class Task {
@@ -392,7 +417,7 @@ export class Task {
       pid: process.pid,
       cwd: this.cwd,
       environment: this.environment,
-    });
+    }, this.signal, this.instance.options.prepareTimeoutMs);
     if (!binding) return;
     this.binding = binding;
     // Native factories may need the snapshot before they can install callbacks.
@@ -402,6 +427,8 @@ export class Task {
       instance_id: binding.instance_id,
     });
     if (!routes && !this.fallback) throw new AwError("scope_policy_unavailable");
+    if (this.instance.options.toolSources)
+      this.toolOwners = confirmToolOwners(routes, this.instance.options.toolSources);
     if (routes) this.routes = routes;
     // Updates can change routes between tasks. Confirm the current snapshot.
     if (!this.fallback) {
@@ -438,11 +465,11 @@ export class Task {
     }
   }
   async abortEvent(hook, payload, cause) {
+    if (rejectedToolSource(cause)) return;
     try {
       await this.closeEvent(hook, payload, cause);
     } catch (error) {
-      // Normalization rejected this payload before the Service could open an event.
-      if (error instanceof AwError && error.code === "sdk_input_invalid") return;
+      if (rejectedToolSource(error) || (error instanceof AwError && error.code === "sdk_input_invalid")) return;
       // Uncertain cleanup affects only the Task that owns the event.
       this.connectionError = error;
     }
@@ -456,14 +483,7 @@ export class Task {
       await rpc(
         this.instance.options.endpoint,
         this.connection.identity,
-        {
-          method: "sdk_callback",
-          instance_id: this.binding.instance_id,
-          event: hook.event,
-          step_id: hook.step,
-          native_input: payload,
-          close: true,
-        },
+        callbackOperation(this.binding, hook, payload, true),
         this.instance.options.timeoutMs,
       );
     } catch (error) {
@@ -471,7 +491,7 @@ export class Task {
       if (cause instanceof AwError && cause.code === "invocation_input_mismatch" &&
           error instanceof AwError && error.code === "invocation_retired_or_unknown") return;
       if (error.code === "stale_service") this.instance.lost(this.connection, error);
-      else if (error.code !== "sdk_input_invalid") this.connectionError = error;
+      else if (error.code !== "sdk_input_invalid" && !rejectedToolSource(error)) this.connectionError = error;
       throw error;
     }
   }
@@ -480,14 +500,7 @@ export class Task {
     if (this.closedOrPending) throw new AwError("task_closed");
     if (this.fallback) return { ...neutral(), directive: undefined };
     let result = await this.call(
-      {
-        method: "sdk_callback",
-        instance_id: this.binding.instance_id,
-        event: hook.event,
-        step_id: hook.step,
-        native_input: payload,
-        close: false,
-      },
+      callbackOperation(this.binding, hook, payload, false),
       signal,
       Math.max(this.instance.options.timeoutMs, (hook.budget_ms ?? 0) + 1000),
     );
@@ -507,27 +520,8 @@ export class Task {
       if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
       throw new AwError("approval_closed");
     }
-    if (!result) {
-      if (this.fallback) return { ...neutral(), directive: undefined };
-      throw new AwError("invalid_callback_response");
-    }
-    const bytes = (value) =>
-      Array.isArray(value) &&
-      value.length <= 1024 * 1024 &&
-      value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
-    if (
-      ![0, 2].includes(result.code) ||
-      !bytes(result.stdout) ||
-      !bytes(result.stderr)
-    )
-      throw new AwError("invalid_callback_response");
-    return {
-      code: result.code,
-      stdout: Buffer.from(result.stdout),
-      stderr: Buffer.from(result.stderr),
-      directive: result.directive,
-      replacementJson: result.replacement_json,
-    };
+    if (!result && this.fallback) return { ...neutral(), directive: undefined };
+    return callbackResult(result);
   }
   async invokeStep(hook, payload, signal) {
     const { code, stdout, stderr, reasonCode, approvalDecision } = await this.invokeStepRaw(
@@ -553,6 +547,9 @@ export class Task {
       throw new AwError("semantic_profile_required");
     if (!Object.hasOwn(this.instance.options.capabilities.events, event))
       throw new AwError("semantic_event_unavailable");
+    const owners = this.toolOwners;
+    if (owners && Object.hasOwn(owners, event) && payload.aw_tool_source !== owners[event])
+      throw new AwError("sdk_tool_source_mismatch");
     const native = {
       ...structuredClone(payload),
       api_version: "aw-hook-source/v1",

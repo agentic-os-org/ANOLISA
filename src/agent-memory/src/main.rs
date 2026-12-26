@@ -53,7 +53,8 @@ fn main() -> Result<()> {
     let config_path = cli.config.as_deref().map(std::path::Path::new);
     let mut config = AppConfig::load(config_path)?;
 
-    // CLI flag wins over config + env.
+    // --mount-strategy overrides a valid file or environment setting.
+    // AppConfig::load already rejected any invalid MEMORY_MOUNT_STRATEGY.
     if let Some(s) = &cli.mount_strategy {
         match MountStrategyKind::from_str_loose(s) {
             Some(k) => config.memory.mount.strategy = k,

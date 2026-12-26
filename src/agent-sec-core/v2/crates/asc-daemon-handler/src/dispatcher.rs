@@ -7,7 +7,8 @@ use asc_daemon_core::{
 use asc_daemon_protocol::method::{self, AccessPolicy, MethodId};
 use asc_daemon_protocol::{DaemonRequest, DaemonResponse, RequestId, error_code};
 use asc_daemon_service::{
-    DispatchError, DispatchRequest, PeerPidfd, RequestDispatcher, ResponseDisposition,
+    DispatchError, DispatchOptions, DispatchRequest, PeerPidfd, RequestDispatcher,
+    ResponseDisposition,
 };
 
 use crate::action::CodeScanHandler;
@@ -235,7 +236,9 @@ impl DaemonDispatcher {
             MethodId::GuardianBind | MethodId::GuardianEnd | MethodId::GuardianReview => {
                 self.guardian(request_id, peer, control, request)
             }
-            MethodId::IntentPropose
+            MethodId::IntentSnapshot => self.pap.snapshot(request_id, &principal, &request.params),
+            MethodId::IntentExtract
+            | MethodId::IntentPropose
             | MethodId::IntentProposeCommand
             | MethodId::IntentDrift
             | MethodId::IntentDriftObserve
@@ -318,25 +321,8 @@ fn is_authorized(principal: &Principal, access: AccessPolicy) -> bool {
     }
 }
 
-impl RequestDispatcher for DaemonDispatcher {
-    fn is_administrator(&self, peer: asc_daemon_service::PeerCredentials) -> bool {
-        self.principal_policy
-            .is_administrator_for_admission(PeerCredentials::new(
-                peer.uid(),
-                peer.gid(),
-                peer.pid(),
-            ))
-    }
-
-    fn dispatch_timeout(&self, payload: &[u8]) -> Option<std::time::Duration> {
-        if let Ok(request) = serde_json::from_slice::<asc_daemon_protocol::V1Request>(payload)
-            && request.caller.as_deref() == Some("agentsight")
-        {
-            return request
-                .timeout_ms
-                .filter(|ms| (1..=300_000).contains(ms))
-                .map(std::time::Duration::from_millis);
-        }
+impl DaemonDispatcher {
+    fn v2_dispatch_timeout(payload: &[u8]) -> Option<std::time::Duration> {
         let request: DaemonRequest = serde_json::from_slice(payload).ok()?;
         if request.method == method::GUARDIAN_REVIEW {
             return Some(std::time::Duration::from_secs(20));
@@ -372,6 +358,39 @@ impl RequestDispatcher for DaemonDispatcher {
             .unwrap_or(60_000)
             .clamp(1, 120_000);
         Some(std::time::Duration::from_millis(millis))
+    }
+}
+
+impl RequestDispatcher for DaemonDispatcher {
+    fn is_administrator(&self, peer: asc_daemon_service::PeerCredentials) -> bool {
+        self.principal_policy
+            .is_administrator_for_admission(PeerCredentials::new(
+                peer.uid(),
+                peer.gid(),
+                peer.pid(),
+            ))
+    }
+
+    fn dispatch_timeout(&self, payload: &[u8]) -> Option<std::time::Duration> {
+        self.dispatch_options(payload).timeout
+    }
+
+    fn dispatch_options(&self, payload: &[u8]) -> DispatchOptions {
+        if let Ok(request) = serde_json::from_slice::<asc_daemon_protocol::V1Request>(payload)
+            && request.caller.as_deref() == Some("agentsight")
+        {
+            return DispatchOptions {
+                timeout: request
+                    .timeout_ms
+                    .filter(|ms| (1..=300_000).contains(ms))
+                    .map(std::time::Duration::from_millis),
+                timeout_encoder: Some(Arc::new(crate::rejection::V1RejectionEncoder)),
+            };
+        }
+        DispatchOptions {
+            timeout: Self::v2_dispatch_timeout(payload),
+            timeout_encoder: None,
+        }
     }
 
     fn dispatch(

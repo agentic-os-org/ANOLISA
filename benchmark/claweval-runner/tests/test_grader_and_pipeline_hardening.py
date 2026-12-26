@@ -17,6 +17,7 @@
 import ast
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -80,6 +81,7 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ) -> SimpleNamespace:
         grade_calls.append(
             {
+                "dispatches": dispatches,
                 "audit_data": audit_data,
                 "judge": judge,
                 "media_events": media_events,
@@ -94,8 +96,9 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     modules["claw_eval.graders.llm_judge"].LLMJudge = FakeLLMJudge
     modules["claw_eval.models.scoring"].compute_task_score = lambda value: 0.85
     modules["claw_eval.models.scoring"].is_pass = lambda value: True
+    task = SimpleNamespace(task_id="T001", env_snapshot_commands=[])
     modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
-        from_yaml=lambda path: SimpleNamespace(task_id="T001")
+        from_yaml=lambda path: task
     )
     modules["claw_eval.trace.reader"].load_trace = lambda path: (
         SimpleNamespace(trace_id="trace-1", task_id="T001"),
@@ -114,6 +117,7 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     spec.loader.exec_module(module)
     return SimpleNamespace(
         module=module,
+        task=task,
         judge_inits=judge_inits,
         grade_calls=grade_calls,
         scores=scores,
@@ -163,6 +167,139 @@ def sample_trace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 # grader_runner.py hardening tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize(
+    ("tool", "field", "resource"),
+    [
+        ("notes_get", "note_id", "Note"),
+        ("gmail_get_message", "message_id", "Message"),
+        ("inventory_get_item", "product_id", "Product"),
+    ],
+)
+def test_missing_record_does_not_earn_read_credit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    field: str,
+    resource: str,
+    as_text: bool,
+) -> None:
+    module = grader_env.module
+    miss = {"error": f"{resource} 007 not found"}
+    raw = json.dumps(miss) if as_text else miss
+    lookup = SimpleNamespace(
+        tool_name=tool,
+        request_body={field: "007"},
+        response_status=200,
+        response_body=raw,
+    )
+    found = SimpleNamespace(**{**vars(lookup), "response_body": {field: "007"}})
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [lookup, found], media, end, audit),
+    )
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    attempts = grader_env.grade_calls[0]["dispatches"]
+    assert [call.response_status for call in attempts] == [404, 200]
+    assert lookup.response_status == 200 and lookup.response_body == raw
+    assert attempts[1] is found
+
+
+def test_unrelated_errors_keep_their_recorded_status(
+    grader_env: SimpleNamespace,
+) -> None:
+    miss = {"error": "Note 007 not found"}
+    for tool, key, body, status in [
+        ("notes_get", "008", miss, 200),
+        ("notes_get", "007", {**miss, "note_id": "007"}, 200),
+        ("notes_get", "007", {"error": "unavailable"}, 200),
+        ("notes_get", "007", miss, 503),
+        ("custom_lookup", "007", miss, 200),
+    ]:
+        call = SimpleNamespace(
+            tool_name=tool,
+            request_body={"note_id": key},
+            response_status=status,
+            response_body=body,
+        )
+        assert grader_env.module._grading_dispatch(call) is call
+
+
+@pytest.mark.parametrize("status", [404, 503, 200])
+def test_grader_sees_page_status_without_changing_the_trace(
+    grader_env, sample_trace, monkeypatch, status
+):
+    module = grader_env.module
+    body = {"status_code": status, "url": "https://example.org/"}
+    raw = json.dumps(body)
+    fetch = SimpleNamespace(
+        tool_name="web_fetch", response_status=200, response_body=raw
+    )
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [fetch], media, end, audit),
+    )
+    rows = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    event = {"type": "tool_dispatch", "trace_id": start.trace_id, **vars(fetch)}
+    rows.insert(1, event)
+    sample_trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    (graded,) = grader_env.grade_calls[0]["dispatches"]
+    assert graded.response_status == 200
+    assert graded.response_body == body
+    assert fetch.response_body == raw
+    assert json.loads(sample_trace.read_bytes().splitlines()[1]) == event
+
+
+@pytest.mark.parametrize(
+    ("tool", "body"),
+    [
+        ("web_fetch", {"status_code": 404}),
+        ("web_fetch", "plain text"),
+        ("web_fetch", "[]"),
+        ("web_fetch", '{"status_code": "unknown"}'),
+        ("web_search", '{"status_code": 404}'),
+    ],
+)
+def test_grader_preserves_other_response_bodies(grader_env, tool, body):
+    call = SimpleNamespace(tool_name=tool, response_body=body)
+    assert grader_env.module._grading_dispatch(call) is call
+
+
+@pytest.mark.parametrize("status", ["skipped", "error", "loaded"])
+def test_grader_only_credits_loaded_images(
+    grader_env, sample_trace, monkeypatch, status
+):
+    module = grader_env.module
+    image = SimpleNamespace(modality="image", status=status)
+    audio = SimpleNamespace(modality="audio", status="loaded")
+    start, messages, calls, _, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, calls, [image, audio], end, audit),
+    )
+    rows = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    event = {"type": "media_load", "trace_id": start.trace_id, **vars(image)}
+    rows.insert(1, event)
+    sample_trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    expected = [image, audio] if status == "loaded" else [audio]
+    assert grader_env.grade_calls[0]["media_events"] == expected
+    assert json.loads(sample_trace.read_bytes().splitlines()[1]) == event
 
 
 @pytest.mark.parametrize(
@@ -215,6 +352,984 @@ def test_normalize_judge_config_prefers_model_id_and_handles_none_key(
     }
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"error": "/exec returned HTTP 503"},
+        {"error": ""},  # Transport exceptions can have an empty message.
+        {"exit_code": -1, "stdout": "", "stderr": "Timed out after 30s"},
+        {"exit_code": -9, "stdout": "partial", "stderr": ""},
+    ],
+)
+def test_snapshot_command_error_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, failure: dict[str, Any]
+) -> None:
+    grader_env.task.env_snapshot_commands = ["count", "verify"]
+    snapshot = {"cmd:count": {"stdout": "11"}, "cmd:verify": {"stdout": "ok"}}
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    snapshot["cmd:verify"] = failure
+    with pytest.raises(RuntimeError, match="snapshot command 2"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        {"error": "file not found"},
+        {"content": "", "encoding": "base64"},
+        {"content": "unreadable", "encoding": "utf-8"},
+        {"content": "?", "encoding": "base64"},
+        {"content": "UE5H", "encoding": "base64"},
+    ],
+)
+def test_incomplete_sandbox_references_preserve_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, record: dict | None
+) -> None:
+    task = grader_env.task
+    task.sandbox_grader_files = ["gt.png", "verify.py", "gt_2.png"]
+    task.env_snapshot_files = ["/workspace/meme.png"]
+    reference = {
+        "content": (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
+            "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ),
+        "encoding": "base64",
+    }
+    snapshot = {
+        "file:/workspace/meme.png": {"error": "file not found"},
+        "file:/workspace/gt.png": reference,
+        "file:/workspace/gt_2.png": reference,
+    }
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+    saved = sample_trace.read_bytes()
+
+    key = "file:/workspace/gt_2.png"
+    if record is None:
+        del snapshot[key]
+    else:
+        snapshot[key] = record
+    with pytest.raises(ValueError, match="reference image 2"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+def test_failed_snapshot_read_preserves_the_previous_grade(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+    snapshot = {
+        "file:/frames/1.png": {"content": "UE5H", "encoding": "base64"},
+        "file:/frames/2.png": {"error": "timeout", "capture_failed": True},
+    }
+    with pytest.raises(RuntimeError, match="snapshot file"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "snapshot", [None, {}, {"file:/other": {"content": "x"}}, {"file:/answer": None}]
+)
+def test_literal_file_regrade_requires_evidence(
+    grader_env: SimpleNamespace, sample_trace: Path, snapshot: dict | None
+) -> None:
+    grader_env.task.env_snapshot_files = ["/answer"]
+    grade = grader_env.module.grade_trace
+    grade(
+        str(sample_trace),
+        "task.yaml",
+        env_snapshot_data={"file:/answer": {"content": "x"}},
+    )
+    saved = sample_trace.read_bytes()
+
+    with pytest.raises(ValueError, match=r"snapshot file 1.*--env-snapshot"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert grader_env.judge_inits == []
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("record", [{"error": "file not found"}, {"content": ""}])
+def test_literal_file_regrade_keeps_missing_outputs_and_empty_globs(
+    grader_env: SimpleNamespace, sample_trace: Path, record: dict
+) -> None:
+    grader_env.task.env_snapshot_files = ["/answer", "/shots/*.png", "/page?.jpg"]
+    snapshot = {"file:/answer": record}
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+
+
+def recording_snapshot(task: SimpleNamespace) -> dict:
+    command = "python /workspace/fixtures/take_recording.py page --frames 2"
+    task.env_snapshot_commands = [command]
+    directory = "/workspace/grading_frames/"
+    task.env_snapshot_files = [directory + "*.png", "/workspace/output.html"]
+    report = {"ok": True, "frames": 2, "output_dir": directory}
+    return {
+        f"cmd:{command}": {"exit_code": 0, "stdout": json.dumps(report) + "\n"},
+        "file:/workspace/output.html": {"content": "current page"},
+        f"file:{directory}draft.png": {"encoding": "base64", "content": "b2xk"},
+        f"file:{directory}frame_000.png": {"encoding": "base64", "content": "YQ=="},
+        f"file:{directory}frame_001.png": {"encoding": "base64", "content": "Yg=="},
+        f"file:{directory}frame_002.png": {"encoding": "base64", "content": "b2xk"},
+    }
+
+
+def test_visual_grader_only_receives_recorded_frames(grader_env, sample_trace):
+    snapshot = recording_snapshot(grader_env.task)
+    saved = json.dumps(snapshot)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    received = grader_env.grade_calls[-1]["env_snapshot"]
+    assert sorted(k.rsplit("/", 1)[-1] for k in received if k.startswith("file:")) == [
+        "frame_000.png",
+        "frame_001.png",
+        "output.html",
+    ]
+    assert received["file:/workspace/grading_frames/frame_001.png"]["content"] == "Yg=="
+    assert json.dumps(snapshot) == saved
+
+    # Other tasks use the same glob with a different producer and naming scheme.
+    grader_env.task.env_snapshot_commands = ["ffmpeg"]
+    snapshot["cmd:ffmpeg"] = {"exit_code": 0, "stdout": ""}
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[-1]["env_snapshot"] == snapshot
+
+
+@pytest.mark.parametrize("lost", [None, {"error": "missing"}, {"content": ""}])
+def test_regrade_cannot_substitute_a_preview_for_a_lost_frame(
+    grader_env, sample_trace, lost
+):
+    snapshot = recording_snapshot(grader_env.task)
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    key = "file:/workspace/grading_frames/frame_001.png"
+    if lost is None:
+        del snapshot[key]
+    else:
+        snapshot[key] = lost
+    with pytest.raises(ValueError, match="frame_001.png"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+def test_failed_recording_cannot_supply_previews(grader_env, sample_trace):
+    snapshot = recording_snapshot(grader_env.task)
+    key = "cmd:" + grader_env.task.env_snapshot_commands[0]
+    snapshot[key] = {"exit_code": 1, "stdout": '{"ok":false,"error":"no page"}'}
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[-1]["env_snapshot"] == {
+        key: snapshot[key],
+        "file:/workspace/output.html": {"content": "current page"},
+    }
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",
+        "{}",
+        '{"ok":true,"frames":true,"output_dir":"/workspace/grading_frames/"}',
+        '{"ok":true,"frames":2,"output_dir":"/workspace/other/"}',
+    ],
+)
+def test_invalid_recorder_report_stops_before_grading(grader_env, sample_trace, stdout):
+    snapshot = recording_snapshot(grader_env.task)
+    snapshot["cmd:" + grader_env.task.env_snapshot_commands[0]]["stdout"] = stdout
+    with pytest.raises(ValueError, match="recording"):
+        grader_env.module.grade_trace(
+            str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+        )
+    assert not grader_env.grade_calls
+
+
+def test_completed_snapshot_command_can_report_missing_output(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grader_env.task.env_snapshot_commands = ["verify", "report"]
+    snapshot = {
+        "cmd:verify": {"exit_code": 1, "stdout": "", "stderr": "missing output"},
+        # A completed process can print the same diagnostic as the sandbox.
+        "cmd:report": {"exit_code": 0, "stdout": "", "stderr": "Timed out after 30s"},
+        "cmd:undeclared": {"exit_code": -1, "stdout": "", "stderr": ""},
+        "file:output": {"error": "File not found"},
+        "cmd:unrelated": {"error": "unavailable"},
+    }
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+
+
+def test_judge_init_failure_preserves_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    def unavailable(**kwargs: Any) -> None:
+        raise ValueError("invalid client URL")
+
+    monkeypatch.setattr(module, "LLMJudge", unavailable)
+    with pytest.raises(RuntimeError, match="initialize.*judge"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_grader_cannot_publish_partial_judge_scores(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    raises: bool,
+) -> None:
+    module = grader_env.module
+    outcomes = iter([None, SimpleNamespace(score=0.0)])
+
+    def evaluate(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = next(outcomes)
+        if result is None and raises:
+            raise TimeoutError("unavailable")
+        return result
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        # Task graders can absorb a failed dimension and score the rest.
+        try:
+            getattr(judge, method)("prompt", rubric="test")
+        except TimeoutError:
+            pass
+        assert getattr(judge, method)("prompt", rubric="test").score == 0
+        return grader_env.scores
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    monkeypatch.setattr(module.LLMJudge, method, evaluate, raising=False)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    with pytest.raises(RuntimeError, match=method):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("field", ["GT_FILE", "REFERENCE_IMAGE_PATH"])
+@pytest.mark.parametrize("caught", [False, True])
+def test_missing_visual_reference_preserves_grade(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    caught: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    grader_env.task.local_grader_files = ["fixtures/ref.png"]
+
+    def evaluate(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("sent an incomplete comparison to the judge")
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        if caught:
+            try:
+                judge.evaluate_visual("compare", [], ["candidate"])
+            except RuntimeError:
+                pass
+        else:
+            judge.evaluate_visual(
+                rubric="compare",
+                reference_images_b64=[],
+                candidate_images_b64=["candidate"],
+            )
+        return grader_env.scores
+
+    grader = SimpleNamespace(grade=grade, **{field: "fixtures/ref.png"})
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    monkeypatch.setattr(module.LLMJudge, "evaluate_visual", evaluate, raising=False)
+    with pytest.raises(RuntimeError, match="evaluate_visual"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("uses_reference", [True, False])
+def test_visual_judge_keeps_complete_and_reference_free_calls(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    uses_reference: bool,
+) -> None:
+    module = grader_env.module
+    refs = ["reference"] if uses_reference else []
+    grader_env.task.local_grader_files = [
+        "ref.png" if uses_reference else "metadata.json"
+    ]
+    calls = []
+
+    def evaluate(
+        self: Any, rubric: str, images: list[str], candidates: list[str]
+    ) -> Any:
+        calls.append((images, candidates))
+        return SimpleNamespace(score=0.0)
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        grader_env.scores.completion = judge.evaluate_visual(
+            "rubric", refs, ["candidate"]
+        ).score
+        return grader_env.scores
+
+    grader = SimpleNamespace(grade=grade, GT_FILE="ref.png" if uses_reference else "")
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    monkeypatch.setattr(module.LLMJudge, "evaluate_visual", evaluate, raising=False)
+    module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert calls == [(refs, ["candidate"])]
+
+
+@pytest.mark.parametrize(
+    ("attempts", "direct", "reject"),
+    [
+        (["length"], False, True),
+        (["content_filter"], False, True),
+        (["length"], True, True),
+        (["length", "stop"], True, True),
+        (["stop", "stop"], True, False),
+        (["length", "stop"], False, False),
+        ([None], False, False),
+    ],
+)
+def test_incomplete_judge_completion(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str | None],
+    direct: bool,
+    reject: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    reasons = iter([*attempts, "stop"])
+
+    def create():
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=next(reasons))])
+
+    class Judge(module.LLMJudge):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+            )
+
+        def evaluate(self, count):
+            for _ in range(count):
+                self.client.chat.completions.create()
+            # The pinned parser can recover a number from incomplete JSON.
+            return SimpleNamespace(score=1.0)
+
+    def grade(*args, judge, **kwargs):
+        if direct:
+            for _ in attempts:
+                judge.client.chat.completions.create()
+        else:
+            judge.evaluate(len(attempts))
+            judge.evaluate(1)  # A different dimension cannot repair the first.
+        return grader_env.scores
+
+    monkeypatch.setattr(module, "LLMJudge", Judge)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    if reject:
+        with pytest.raises(RuntimeError, match="Judge"):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        assert module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})[
+            "passed"
+        ]
+
+
+@pytest.mark.parametrize(
+    ("attempts", "reject"),
+    [
+        (["timeout", "timeout"], True),
+        (["timeout", "unrelated"], True),
+        (["timeout", "recovered"], False),
+        (["zero"], False),
+    ],
+)
+def test_direct_judge_outage(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str],
+    reject: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    replies = iter(attempts)
+
+    def create(**kwargs):
+        if next(replies) == "timeout":
+            raise TimeoutError("offline")
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])
+
+    endpoint = SimpleNamespace(create=create)
+
+    class Judge(module.LLMJudge):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+
+    def grade(*args, judge, **kwargs):
+        # Like the email graders, return zero after catching the final timeout.
+        messages = [{"role": "user", "content": "classify"}]
+        for attempt in attempts:
+            if attempt == "unrelated":
+                messages[0]["content"] = "summarize"
+            try:
+                judge.client.chat.completions.create(model="test", messages=messages)
+            except TimeoutError:
+                continue
+            if attempt == "recovered":
+                return grader_env.scores
+        grader_env.scores.completion = 0.0
+        return grader_env.scores
+
+    monkeypatch.setattr(module, "LLMJudge", Judge)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    if reject:
+        with pytest.raises(RuntimeError, match="Judge chat.completions.create"):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert result["completion"] == (0.0 if attempts == ["zero"] else 0.8)
+    assert endpoint.create is create
+
+
+@pytest.mark.parametrize(
+    ("replies", "reject"),
+    [
+        ([None], True),
+        ([""], True),
+        (["{}"], True),
+        (['{"a":"spam"}'], True),
+        (['{"a":"spam","b":null}'], True),
+        (['{"a":"spam","b":"FYI","a":"unmentioned"}'], True),
+        (['{"a":"unmentioned","b":"FYI","a":"spam"}'], True),
+        ([r'{"a":"spam","\u0061":"spam","b":"FYI"}'], True),
+        (['{"a":"unclear","b":"FYI"}'], True),
+        (['{"example":{"a":"spam","b":"FYI"}}'], True),
+        (['{"example":{"a":"spam","b":"FYI"},"a":"spam"}'], True),
+        (['{"example":{"a":"spam","b":"FYI"},"a":"spam","a":"FYI","b":"FYI"}'], True),
+        (['{"a":"spam","b":"FYI","details":{"a":"spam","b":"FYI"}'], True),
+        (['[{"a":"spam","b":"FYI"},{"a":"FYI","b":"spam"}]'], True),
+        (['{"a":"spam","b":"FYI"} correction: {"b":"spam"}'], True),
+        (['{"info":{"count":2},"a":"spam","b":"FYI"}'], False),
+        (['{"example":{"a":"spam","b":"FYI"}}', '{"a":"FYI","b":"spam"}'], False),
+        (['{"a":"spam","b":"needs reply"}'], False),
+        (['{"a":"spam","b":"FYI","extra":"ignored"}'], False),
+        (
+            ['{"a":"spam","a":"FYI","b":"spam"}', '{"a":"spam","b":"FYI"}'],
+            False,
+        ),
+        (["not JSON", "not JSON"], True),
+        (["not JSON", '```json\n{"a":"spam","b":"FYI"}\n```'], False),
+        (['{"a":"unmentioned","b":"unmentioned"}'], False),
+    ],
+)
+def test_email_judge_must_return_classifications(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replies: list[str | None],
+    reject: bool,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    responses = iter(replies)
+
+    def create(**kwargs: Any) -> SimpleNamespace:
+        content = next(responses)
+        choice = SimpleNamespace(
+            finish_reason="stop", message=SimpleNamespace(content=content)
+        )
+        return SimpleNamespace(choices=[choice])
+
+    endpoint = SimpleNamespace(create=create)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+    monkeypatch.setattr(module.LLMJudge, "client", client, raising=False)
+    # The pinned judge only logs its own evaluate* methods.
+    monkeypatch.setattr(module.LLMJudge, "get_call_log", lambda self: [])
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> SimpleNamespace:
+        # The email graders can return a normal zero after parse retries.
+        if judge is None:
+            return grader_env.scores
+        messages = [{"role": "user", "content": "private inbox text"}]
+        for _ in replies:
+            judge.client.chat.completions.create(model="test", messages=messages)
+        grader_env.scores.completion = 0.0
+        return grader_env.scores
+
+    grader = SimpleNamespace(
+        grade=grade,
+        EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}},
+        ALL_CATEGORIES=["spam", "FYI", "needs reply"],
+    )
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    if reject:
+        with pytest.raises(RuntimeError, match="Judge chat.completions.create"):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert result["completion"] == 0.0
+        graded = sample_trace.read_bytes()
+        # One accepted classification, even after a retry or at zero credit.
+        (call,) = json.loads(graded.splitlines()[-1])["judge_calls"]
+        assert set(call) == {"method", "model_id", "timestamp"}
+        assert call["method"] == "chat.completions.create"
+        assert call["model_id"] == "test"
+        assert call["timestamp"]
+        with pytest.raises(ValueError, match="judge_config"):
+            module.grade_trace(str(sample_trace), "task.yaml")
+        assert sample_trace.read_bytes() == graded
+    assert endpoint.create is create
+
+
+def test_email_early_return_records_no_call(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = grader_env.module
+    monkeypatch.setattr(module.LLMJudge, "get_call_log", lambda self: [])
+    endpoint = SimpleNamespace(create=lambda **kw: pytest.fail("unexpected call"))
+    client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+    monkeypatch.setattr(module.LLMJudge, "client", client, raising=False)
+    grader = SimpleNamespace(
+        EXPECTED_CLASSIFICATIONS={"a": {}},
+        grade=lambda *a, **kw: grader_env.scores,
+    )
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: grader)
+    module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert json.loads(sample_trace.read_bytes().splitlines()[-1])["judge_calls"] == []
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+
+@pytest.mark.parametrize("example_first", [True, False])
+def test_email_grader_reads_outer_labels(
+    grader_env: SimpleNamespace, example_first: bool
+) -> None:
+    labels = {"a": "未提及", "b": "垃圾邮件"}
+    example = {"example": {"a": "垃圾邮件", "b": "仅供参考"}}
+    verdict = example | labels if example_first else labels | example
+    content = "[Final] " + json.dumps(verdict, ensure_ascii=False)
+    choice = SimpleNamespace(message=SimpleNamespace(content=content))
+    grader = SimpleNamespace(
+        EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}},
+        ALL_CATEGORIES=["需回复", "仅供参考", "垃圾邮件"],
+    )
+    assert grader_env.module._has_email_labels([choice], grader)
+    # Both pinned graders take the first brace-free object in the reply.
+    match = re.search(r"\{[^{}]*\}", choice.message.content)
+    assert match and json.loads(match.group()) == labels
+
+
+def test_email_categories_come_from_the_grader(
+    grader_env: SimpleNamespace,
+) -> None:
+    grader = SimpleNamespace(
+        EXPECTED_CLASSIFICATIONS={"a": {}, "b": {}},
+        ALL_CATEGORIES=["需回复", "仅供参考", "垃圾邮件"],
+    )
+    choice = SimpleNamespace(
+        message=SimpleNamespace(content='{"a":"垃圾邮件","b":"未提及"}')
+    )
+    check = grader_env.module._has_email_labels
+    assert check([choice], grader)
+    choice.message.content = '{"a":"FYI","b":"未提及"}'
+    assert not check([choice], grader)
+    del grader.ALL_CATEGORIES
+    assert check([choice], grader)
+
+
+@pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ('{"score":1e-2}', 0.01),
+        ('{"score":2,"reasoning":"two of ten"}', None),
+        ('{"score":"20","reasoning":"20 percent"}', None),
+        ('{"score":-0.1,"reasoning":"penalty"}', None),
+        ('{"score":2e0}', None),
+        ('{"score":1.01,"format":{"score":0.5}}', None),
+        ('{"score":"1","reasoning":"all correct"}', 1.0),
+        ('{"score":0.2,"format":{"score":2}}', 0.2),
+        ('```json\n{"score":2.5E-1}\n```', 0.25),
+        ('{"score":0}', 0.0),
+        ('{"score":1e-2,"reasoning":"ok"}', 0.01),
+        ('{"score":true,"reasoning":"ok"}', None),
+        ('{"score":0,"score":1}', None),
+        ('{"score":0.1,"reasoning":"Missing {name}"}', 0.1),
+        ('{"score":1,"reasoning":"No trailing } expected"}', 1.0),
+        ('{"score":0.1,"reasoning":"Poor","format":{"score":1}}', 0.1),
+        ('```json\n{"format":{"score":0},"score":9e-1}\n```', 0.9),
+        ('{"format":{"score":1},"score":false}', None),
+        ('{"score":0,"format":{"score":1},"score":0}', None),
+        ('{"format":{"score":1}}', None),
+        ('[{"score":1},{"score":0}]', None),
+        ('[{"score":0},{"score":1}]', None),
+        ('```json\n[{"score":1}]\n```', None),
+        ('Scores: [null, {"score":1}]', None),
+        ('[{"score":1}', None),
+        ('{"score":1}\n{"score":0}', None),
+        ('{"score":0}\nCorrection: {"score":1}', None),
+        ('```json\n{"score":1}\n```\n```json\n{"score":0}\n```', None),
+        ('[Verdict] {"score":0.15,"criteria":[{"score":1},{"score":0}]}', 0.15),
+        ('{"score":0,"reasoning":"see [a]"} End.', 0.0),
+        ('[Verdict] [{"score":1,"reasoning":"A ] label"}]', None),
+        ('{"score":0} {"metadata":1} {"score":1}', None),
+        ('{"score":0.4} Missing {name}', 0.4),
+        ('{"score":0.2} {"metadata":{"score":1}}', 0.2),
+        ('Verdict: {"score":0.1,"reasoning":"poor"}', 0.1),
+        ('"score":1e-2', None),
+        ('{"score":1e-2,"reasoning":"wrong', None),
+        ('{"score":1e-2 "reasoning":"wrong"}', None),
+        ('{"score":1/10,"reasoning":"one of ten"}', None),
+        ('{"score":0.1,"format":{"score":1,"reasoning":"good"}', None),
+        ('{"score":0.9,"format":{"score":0,"reasoning":"bad"}', None),
+    ],
+)
+def test_judge_preserves_the_selected_score(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    content: str,
+    expected: float | None,
+) -> None:
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+
+    def create() -> SimpleNamespace:
+        choice = SimpleNamespace(
+            finish_reason="stop", message=SimpleNamespace(content=content)
+        )
+        return SimpleNamespace(choices=[choice])
+
+    def evaluate(self: Any) -> SimpleNamespace:
+        reply = self.client.chat.completions.create()
+        text = reply.choices[0].message.content
+        # Match the pinned judge's first flat object, even inside a rubric.
+        selected = re.search(r"\{[^{}]*\}", text)
+        raw = selected.group() if selected else text
+        try:
+            parsed = json.loads(raw)
+            score, _ = parsed["score"], parsed["reasoning"]
+        except (json.JSONDecodeError, KeyError):
+            # The pinned judge's fallback only reads digits and periods.
+            match = re.search(r'"score"\s*:\s*([0-9.]+)', raw)
+            assert match
+            score = match.group(1)
+        return SimpleNamespace(score=max(0.0, min(1.0, float(score))))
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        grader_env.scores.completion = getattr(judge, method)().score
+        return grader_env.scores
+
+    endpoint = SimpleNamespace(create=create)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint))
+    monkeypatch.setattr(module.LLMJudge, "client", client, raising=False)
+    monkeypatch.setattr(module.LLMJudge, method, evaluate, raising=False)
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    if expected is None:
+        with pytest.raises(RuntimeError, match=method):
+            module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert sample_trace.read_bytes() == saved
+    else:
+        result = module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+        assert result["completion"] == expected
+    assert endpoint.create is create
+
+
+def test_judge_keeps_literal_braces_in_explanation(grader_env):
+    reason = 'The response quotes {"score":1} and leaves {name} unchanged.'
+    content = json.dumps({"score": 0, "reasoning": reason})
+    choice = SimpleNamespace(message=SimpleNamespace(content=content))
+
+    assert grader_env.module._prepare_judge_score(choice) is None
+    selected = re.search(r"\{[^{}]*\}", choice.message.content)
+    assert selected
+    assert json.loads(selected.group()) == {"score": 0, "reasoning": reason}
+
+
+def test_real_zero_judge_score_keeps_call_log(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = grader_env.module
+
+    def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
+        grader_env.scores.completion = judge.evaluate().score
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module.LLMJudge,
+        "evaluate",
+        lambda self: SimpleNamespace(score=0.0),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    last = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["scores"]["completion"] == 0.0
+    assert last["judge_calls"] == [{"model_id": "test"}]
+
+
+@pytest.mark.parametrize(
+    ("boundary", "final_text", "expected"),
+    [
+        ("", "Report", "Report"),
+        ("", "Different", ""),
+        ("user", "Report", ""),
+        ("tool_use", "Report", ""),
+        ("before", "Report", "Report"),
+        ("after", "Report", "Report"),
+        ("both", "Report", "Report"),
+        ("after", "Different", ""),
+        ("mixed", "Report", ""),
+    ],
+)
+def test_grade_visible_answer_before_blank_rows(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+    final_text: str,
+    expected: str,
+) -> None:
+    module = grader_env.module
+    rows = [("assistant", "Report", "text")]
+    if boundary == "user":
+        rows.append(("user", "Revise", "text"))
+    elif boundary == "tool_use":
+        rows.append(("assistant", "", boundary))
+    elif boundary in ("before", "both", "mixed"):
+        rows.append(("user", "First", "tool_result"))
+    rows.extend([("assistant", "", ""), ("assistant", "  ", "text")])
+    if boundary in ("after", "both"):
+        rows.append(("user", "Second", "tool_result"))
+    events = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    del events[1]
+    events[-1].update(final_text=final_text, output_tokens=42)
+    messages = []
+    for role, text, kind in rows:
+        content = [{"type": kind, "text": text}] if kind else []
+        if boundary == "mixed" and kind == "tool_result":
+            content.append({"type": "text", "text": "Revise"})
+        msg = {"role": role, "content": content}
+        events.insert(-1, {"type": "message", "message": msg})
+        blocks = [SimpleNamespace(**block) for block in content]
+        payload = SimpleNamespace(role=role, text=text, content=blocks)
+        messages.append(SimpleNamespace(message=payload))
+    sample_trace.write_text(
+        "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8"
+    )
+    start, _, *rest = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(module, "load_trace", lambda path: (start, messages, *rest))
+
+    def grade(history, *args, **kwargs):
+        # The pinned grader reads the last assistant row, including blank rows.
+        last = next(
+            m.message for m in reversed(history) if m.message.role == "assistant"
+        )
+        assert last.text.strip() == expected
+        assert [m for m in history if m.message.role == "user"] == [
+            m for m in messages if m.message.role == "user"
+        ]
+        grader_env.scores.efficiency_turns = sum(
+            m.message.role == "assistant" for m in history
+        )
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml")
+    graded = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    assert graded[:-2] == events[:-1]
+    assert graded[-2]["output_tokens"] == 42
+    turns = sum(role == "assistant" for role, _, _ in rows)
+    assert graded[-1]["scores"]["efficiency_turns"] == turns
+
+
+@pytest.mark.parametrize("reason", ["aborted", "error", "stop"])
+def test_retry_keeps_interrupted_answer_out_of_grader(
+    grader_env: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    from ce_runner import agent
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    module = grader_env.module
+    rows = [
+        {"role": "user", "content": "Compute the change."},
+        {"role": "assistant", "content": "Reading data", "stopReason": "stop"},
+        {
+            "role": "assistant",
+            "content": "<FINAL_ANSWER>9.99</FINAL_ANSWER>",
+            "stopReason": reason,
+            "usage": {"output": 25},
+        },
+        {
+            "role": "assistant",
+            "content": "<FINAL_ANSWER>0.24</FINAL_ANSWER>",
+            "stopReason": "stop",
+        },
+    ]
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        "".join(json.dumps({"type": "message", "message": row}) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    history = agent._build_conversation_for_user_agent(str(session))
+    expected = [row["content"] for row in rows]
+    if reason != "stop":
+        del expected[2]
+    assert [row["text"] for row in history] == expected
+
+    trace = tmp_path / "trace.jsonl"
+    convert_session_to_trace(
+        str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+    )
+    events = list(map(json.loads, trace.read_bytes().splitlines()))
+    messages = []
+    for event in events:
+        if event["type"] == "message":
+            msg = event["message"]
+            block = SimpleNamespace(**msg["content"][0])
+            payload = SimpleNamespace(
+                role=msg["role"], text=block.text, content=[block]
+            )
+            messages.append(SimpleNamespace(message=payload))
+    start = SimpleNamespace(**events[0])
+    monkeypatch.setattr(
+        module, "load_trace", lambda path: (start, messages, [], [], {}, {})
+    )
+
+    def grade(history, *args, **kwargs):
+        # OfficeQA reads the first tagged answer across all assistant text.
+        texts = [m.message.text for m in history if m.message.role == "assistant"]
+        assert texts[0] == "Reading data"
+        answer = re.search(r"<FINAL_ANSWER>(.*?)</FINAL_ANSWER>", "\n".join(texts))
+        assert answer and answer[1] == ("9.99" if reason == "stop" else "0.24")
+        grader_env.scores.efficiency_turns = len(texts)
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **k: SimpleNamespace(grade=grade)
+    )
+    for _ in range(2):
+        module.grade_trace(str(trace), "task.yaml")
+        result = list(map(json.loads, trace.read_bytes().splitlines()))
+        assert result[:-2] == events[:-1]
+        assert result[-2]["output_tokens"] == 25
+        assert result[-1]["scores"]["efficiency_turns"] == 3
+
+
+def test_batch_converter_and_grader_share_selected_task(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ce_runner import batch_runner, pipeline
+
+    manifest = tmp_path / "renamed" / "task.yaml"
+    manifest.parent.mkdir()
+    selected = {"task_id": "T001", "task_name": "original"}
+    manifest.write_text(json.dumps(selected), encoding="utf-8")
+    observed = []
+
+    def convert(session, definition, trace, **kwargs):
+        observed.append(batch_runner.load_task_yaml(definition))
+        Path(trace).write_bytes(sample_trace.read_bytes())
+        manifest.write_text(
+            json.dumps(dict(selected, task_name="different")), encoding="utf-8"
+        )
+        return True
+
+    def load(path):
+        observed.append(batch_runner.load_task_yaml(path))
+        return grader_env.task
+
+    def grade(cmd, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", cmd[2:])
+            grader_env.module.main()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline, "phase_convert", convert)
+    monkeypatch.setattr(pipeline, "archive_session_alongside_trace", lambda *a: "")
+    monkeypatch.setattr(pipeline.subprocess, "run", grade)
+    monkeypatch.setattr(grader_env.module.TaskDefinition, "from_yaml", load)
+    lookup = grader_env.module.get_grader
+    directories = []
+
+    def find_grader(*args, **kwargs):
+        directories.append(kwargs["task_dir"])
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(grader_env.module, "get_grader", find_grader)
+    timer = batch_runner._GradeTimer(0, 0)
+    result = timer.run(
+        batch_runner.load_task_yaml, "T001", "session", str(manifest), str(tmp_path), {}
+    )
+    assert result["error"] is None
+    assert observed == [selected, selected]
+    assert directories == [str(manifest.parent)]
+    assert grader_env.task.task_file == str(manifest.resolve())
+    assert batch_runner.load_task_yaml(str(manifest))["task_name"] == "different"
+
+
 def test_grade_trace_skips_llm_judge_when_config_empty(
     grader_env: SimpleNamespace, sample_trace: Path
 ) -> None:
@@ -226,6 +1341,60 @@ def test_grade_trace_skips_llm_judge_when_config_empty(
     assert grader_env.judge_inits == []
     assert len(grader_env.grade_calls) == 1
     assert grader_env.grade_calls[0]["judge"] is None
+
+
+def test_regrade_without_judge_preserves_judged_trace(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = grader_env.module
+    args = [str(sample_trace), "task.yaml"]
+    module.grade_trace(*args, judge_config={"model": "original"})
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+    for key in ("JUDGE_MODEL_ID", "JUDGE_BASE_URL", "JUDGE_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    argv = ["grader_runner.py", "--trace", args[0], "--task-yaml", args[1]]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(ValueError, match="--judge-model"):
+        module.main()
+    assert sample_trace.read_bytes() == saved
+    assert not grader_env.grade_calls
+
+    # Retry with a configured judge. A real lower score must replace the pass.
+    monkeypatch.setenv("JUDGE_MODEL_ID", "retry")
+    monkeypatch.setattr(module, "compute_task_score", lambda scores: 0.2)
+    monkeypatch.setattr(module, "is_pass", lambda score: score >= 0.5)
+    module.main()
+    lines = sample_trace.read_bytes().splitlines()
+    end, result = map(json.loads, lines[-2:])
+    assert end["task_score"] == result["task_score"] == 0.2
+    assert not end["passed"] and not result["passed"]
+    assert result["judge_calls"] == [{"model_id": "retry"}]
+
+
+@pytest.mark.parametrize("config", [None, {}, {"model_id": "  ", "api_key": None}])
+def test_empty_judge_config_cannot_erase_prior_calls(
+    grader_env: SimpleNamespace, sample_trace: Path, config: dict | None
+) -> None:
+    grade = grader_env.module.grade_trace
+    args = [str(sample_trace), "task.yaml"]
+    grade(*args, judge_config={"model_id": "original"})
+    saved = sample_trace.read_bytes()
+    with pytest.raises(ValueError, match="judge_config"):
+        grade(*args, judge_config=config)
+    assert sample_trace.read_bytes() == saved
+    assert len(grader_env.grade_calls) == 1
+
+
+def test_rule_only_regrade_still_works_without_judge(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    for _ in range(2):
+        grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    assert [call["judge"] for call in grader_env.grade_calls] == [None, None]
 
 
 def test_grade_trace_accepts_model_alias_in_python_api(
@@ -248,6 +1417,52 @@ def test_grade_trace_accepts_model_alias_in_python_api(
         }
     ]
     assert grader_env.grade_calls[0]["judge"] is not None
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "index"),
+    [
+        (None, 1),
+        ({}, 1),
+        ({"cmd:count": {"stdout": "11"}}, 2),
+        ({"cmd:count": {"stdout": "11"}, "cmd:verify": None}, 2),
+        ({"cmd:count": {"stdout": "11"}, "cmd:verify": {}}, 2),
+    ],
+)
+def test_regrade_without_snapshot_evidence_preserves_pass(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot: dict[str, Any] | None,
+    index: int,
+) -> None:
+    grader_env.task.env_snapshot_commands = ["count", "verify"]
+    complete = {"cmd:count": {"stdout": "11"}, "cmd:verify": {"stdout": "ok"}}
+    result = grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=complete
+    )
+    assert result["passed"]
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    argv = [
+        "grader_runner.py",
+        "--trace",
+        str(sample_trace),
+        "--task-yaml",
+        "task.yaml",
+    ]
+    if snapshot is not None:
+        path = sample_trace.with_name("env_snapshot.json")
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+        argv.extend(["--env-snapshot", str(path)])
+    monkeypatch.setattr(sys, "argv", [*argv, "--judge-model", "test"])
+    with pytest.raises(ValueError, match=rf"snapshot command {index}.*--env-snapshot"):
+        grader_env.module.main()
+
+    assert not grader_env.grade_calls
+    assert not grader_env.judge_inits
+    assert sample_trace.read_bytes() == saved
 
 
 def test_main_reads_utf8_bom_env_snapshot_and_keeps_unconfigured_judge_none(
@@ -665,6 +1880,9 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
 
     def fake_run(cmd: list[str], **kwargs: Any) -> Any:
         captured_cmd.extend(cmd)
+        grade = json.loads(trace.read_text(encoding="utf-8"))
+        grade["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        trace.write_text(json.dumps(grade) + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(pipeline_env.module.subprocess, "run", fake_run)
@@ -673,3 +1891,265 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
     assert captured_cmd[captured_cmd.index("--judge-model") + 1] == expected_model
     assert captured_cmd[captured_cmd.index("--judge-base-url") + 1] == expected_url
     assert captured_cmd[captured_cmd.index("--judge-api-key") + 1] == expected_key
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_todo_creation_receipts_reach_grader_without_changing_audit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    required: bool,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    first = {"task_id": "todo_001", "title": "Prepare laptop"}
+    second = {"task_id": "todo_002", "title": "Book induction"}
+
+    def call(
+        task: Any, status: str = "created", endpoint: str = "/todo/tasks/create"
+    ) -> dict:
+        return {"endpoint": endpoint, "response_body": {"status": status, "task": task}}
+
+    todo = {"calls": [
+        None, {"endpoint": "/todo/tasks/create"}, call(first),
+        call(second, "failed"), call(second, endpoint="/todo/tasks/update"),
+        call(None), call({}), call(second),
+    ]}
+    audits = {"todo": todo}
+    original = json.dumps(audits)
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    action = SimpleNamespace(service="todo", action_key="created_tasks", required=required)
+    grader_env.task.expected_actions = [action]
+
+    def regrade() -> dict:
+        module.grade_trace(str(sample_trace), "task.yaml")
+        return grader_env.grade_calls[-1]["audit_data"]["todo"]
+
+    assert regrade()["created_tasks"] == [first, second]
+    assert json.dumps(audits) == original
+    action.action_key = "updated_tasks"
+    assert "created_tasks" not in regrade()
+    action.action_key = "created_tasks"
+    todo["created_tasks"] = []
+    assert regrade()["created_tasks"] == []
+    todo["created_tasks"] = [second]
+    assert regrade()["created_tasks"] == [second]
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_gmail_sent_messages_reach_grader_without_changing_audit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    required: bool,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    sent = [{"to": "ops@company.com", "subject": "JOB-007"}]
+    gmail = {"sent_messages": sent, "drafts": [{"subject": "draft"}]}
+    audits = {"gmail": gmail, "other": {"sent_messages": sent}}
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    grader_env.task.expected_actions = [
+        SimpleNamespace(service="gmail", action_key="sent", required=required)
+    ]
+
+    def regrade():
+        module.grade_trace(str(sample_trace), "task.yaml")
+        return grader_env.grade_calls[-1]["audit_data"]
+
+    graded = regrade()
+    assert graded["gmail"] == {**gmail, "sent": sent}
+    assert "sent" not in gmail
+    assert "sent" not in graded["other"]
+
+    # An explicit empty list is evidence, even on a mixed-version trace.
+    gmail["sent"] = []
+    assert regrade()["gmail"]["sent"] == []
+
+
+def test_gmail_sent_messages_do_not_add_undeclared_actions(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    audits = {"gmail": {"sent_messages": [{"subject": "JOB-007"}]}}
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    module.grade_trace(str(sample_trace), "task.yaml")
+    assert "sent" not in grader_env.grade_calls[-1]["audit_data"]["gmail"]
+
+
+def test_missing_required_audit_stops_regrade_before_judge(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grader_env.task.expected_actions = [
+        SimpleNamespace(service="calendar", required=True),
+        SimpleNamespace(service="mail", required=False),
+    ]
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    audits = {"calendar": {"created_events": []}}
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    assert len(grader_env.grade_calls) == 1
+
+    audits.clear()
+    with pytest.raises(ValueError, match="calendar"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+
+    assert grader_env.judge_inits == []
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+
+
+def test_retry_regrade_requires_its_own_snapshot(
+    grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ce_runner.sandbox import save_env_snapshot
+
+    grader_env.task.env_snapshot_commands = ["verify"]
+
+    def capture(attempt, stdout):
+        path = sample_trace.with_name(f"T001_t1_{attempt}.jsonl")
+        data = {"cmd:verify": {"stdout": stdout}}
+        return Path(save_env_snapshot(data, str(path), "T001"))
+
+    def grade(snapshot):
+        argv = [
+            "grader_runner.py",
+            "--trace",
+            str(sample_trace),
+            "--task-yaml",
+            "task.yaml",
+            "--env-snapshot",
+            str(snapshot),
+            "--judge-model",
+            "test",
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        grader_env.module.main()
+
+    earlier = capture("aabbccdd", "recovered")
+    retry = capture("11223344", "missing")
+    grade(retry)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+    grader_env.judge_inits.clear()
+
+    with pytest.raises(ValueError, match="--env-snapshot"):
+        grade(earlier)
+    assert not grader_env.grade_calls
+    assert not grader_env.judge_inits
+    assert sample_trace.read_bytes() == saved
+    assert json.loads(saved.splitlines()[0])["env_snapshot_id"] == retry.parent.name
+    assert str(retry.parent.parent).encode() not in saved
+
+    unmarked = {"cmd:verify": {"stdout": "recovered"}}
+    with pytest.raises(ValueError, match="--env-snapshot"):
+        grader_env.module.grade_trace(
+            str(sample_trace), "task.yaml", env_snapshot_data=unmarked
+        )
+    assert sample_trace.read_bytes() == saved
+
+    moved = retry.rename(sample_trace.with_name("moved.json"))
+    grade(moved)
+    assert grader_env.grade_calls[0]["env_snapshot"] == {
+        "cmd:verify": {"stdout": "missing"}
+    }
+
+
+def test_regrade_does_not_guess_legacy_snapshot_id(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml")
+    grade(str(sample_trace), "task.yaml", env_snapshot_data={"env_snapshot_id": "new"})
+    assert "env_snapshot_id" not in json.loads(
+        sample_trace.read_bytes().splitlines()[0]
+    )
+
+
+@pytest.mark.parametrize("method", ["evaluate", "evaluate_actions", "evaluate_visual"])
+@pytest.mark.parametrize("raw", ['"NaN"', '"Infinity"', '-Infinity', '1e400', '"-1e400"'])
+def test_nonfinite_verdict_cannot_replace_a_grade(
+    grader_env, sample_trace, monkeypatch, method, raw
+):
+    module = grader_env.module
+    module.grade_trace(str(sample_trace), "task.yaml")
+    saved = sample_trace.read_bytes()
+    replies = iter([raw, "1"])
+
+    def create():
+        content = '{"score": ' + next(replies) + ', "reasoning": "fixture"}'
+        choice = SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=content))
+        return SimpleNamespace(choices=[choice])
+
+    def evaluate(self):
+        reply = self.client.chat.completions.create()
+        value = json.loads(reply.choices[0].message.content)["score"]
+        # The pinned judge clamps the result before returning it to the task.
+        return SimpleNamespace(score=max(0.0, min(1.0, float(value))))
+
+    completions = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        module.LLMJudge, "client", SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+        raising=False,
+    )
+    monkeypatch.setattr(module.LLMJudge, method, evaluate, raising=False)
+
+    def grade(*args, judge, **kwargs):
+        getattr(judge, method)()
+        getattr(judge, method)()  # A later dimension must not erase the failure.
+        return grader_env.scores
+
+    monkeypatch.setattr(module, "get_grader", lambda *a, **kw: SimpleNamespace(grade=grade))
+    with pytest.raises(RuntimeError, match=method + ".*non-finite score"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert sample_trace.read_bytes() == saved
+    assert completions.create is create
+
+
+@pytest.mark.parametrize(
+    "content, invalid",
+    [
+        ('```json\n{"score": "NaN", "reasoning": "unknown"}\n```', True),
+        ('Verdict: {"score": 1e400, "reasoning": "overflow"}', True),
+        ('{"score": 0, "reasoning": "Infinity"}', False),
+        ('{"score": "0.75", "reasoning": "NaN"}', False),
+        ('{"score": 1, "reasoning": "ok"}', False),
+        ('{"other": "NaN"}', False),
+    ],
+)
+def test_raw_verdict_checks_only_the_selected_score(grader_env, content, invalid):
+    choice = SimpleNamespace(message=SimpleNamespace(content=content))
+    error = grader_env.module._prepare_judge_score(choice)
+    assert error == ("non-finite score" if invalid else None)
+
+
+def test_regrading_the_same_trace_requires_a_fresh_publication(
+    sample_trace: Path,
+    grader_env: SimpleNamespace,
+    pipeline_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = pipeline_env.module
+    attempts = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        monkeypatch.setattr(sys, "argv", cmd[2:])
+        grader_env.module.main()
+        row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+        attempts.append(row["grading_attempt_id"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    for _ in range(2):
+        assert pipeline.phase_grade(str(sample_trace), "task.yaml", None)["passed"]
+    assert attempts[0] != attempts[1]
+
+    # A standalone regrade must not inherit the last runner's identity.
+    grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+    assert "grading_attempt_id" not in row

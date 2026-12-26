@@ -289,6 +289,35 @@ fn identical_leaf_names_have_distinct_signed_identity() {
 }
 
 #[test]
+fn snapshot_preserves_file_restrictions() {
+    let f = Fixture::new();
+    for (name, mode) in [
+        ("private.txt", 0o600),
+        ("readonly.txt", 0o440),
+        ("shared.txt", 0o666),
+    ] {
+        let path = f.root.io_dir.join(name);
+        fs::write(&path, "fixture\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    f.service
+        .scan(&f.root, &ScanOptions::default(), deadline())
+        .unwrap();
+    let snapshot = f.meta("versions/v000001.snapshot");
+    for (name, mode) in [
+        ("private.txt", 0o600),
+        ("readonly.txt", 0o440),
+        ("shared.txt", 0o644),
+    ] {
+        assert_eq!(
+            fs::metadata(snapshot.join(name)).unwrap().mode() & 0o7777,
+            mode,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn snapshots_skip_links_but_scan_preserves_original_link_findings() {
     let f = Fixture::new();
     symlink("main.sh", f.root.io_dir.join("inside")).unwrap();

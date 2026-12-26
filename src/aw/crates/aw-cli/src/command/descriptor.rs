@@ -16,7 +16,8 @@ pub(super) struct Options {
     /// Generated target and Provider binding for an aw/v1alpha2 policy
     #[arg(long, value_name = "FILE")]
     binding: Option<std::path::PathBuf>,
-    /// Write the exact expanded JSON snapshot for SDK registration
+    /// Write the SDK registration snapshot (expanded JSON for aw/v1alpha2,
+    /// exact source bytes for aw/v1alpha1)
     #[arg(long, value_name = "ABS_FILE")]
     write_config: Option<std::path::PathBuf>,
     /// Installed SDK integration whose capability ceiling must admit the policy

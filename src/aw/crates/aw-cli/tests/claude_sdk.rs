@@ -1,10 +1,13 @@
 //! Claude callback transport fixtures; real CLI adoption uses the opt-in Python test.
 #![cfg(target_os = "linux")]
 // Only the fixture service and metadata helpers are used by this callback target.
+#[path = "launcher/hooks.rs"]
+mod hooks;
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;
-use aw_service::{Binding, Capabilities, Operation};
+use aw_service::{Capabilities, Operation};
+use hooks::Hooks;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, time::Instant};
 use support::{Fixture, Service, TIMEOUT};
@@ -20,6 +23,56 @@ mod stop_replay;
 
 #[path = "claude_sdk/probe.rs"]
 mod probe;
+
+fn python_worker(fixture: &Fixture) -> Value {
+    let mut document = fixture.with_provider();
+    document["spec"]["agents"] =
+        json!({"claude":{"adapter":"claude-sdk","argv":["python3","worker.py"]}});
+    document
+}
+
+fn worker_environment(fixture: &Fixture) -> BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    fixture
+        .command()
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+        .collect()
+}
+
+fn claude_hooks(
+    fixture: &Fixture,
+    service: &Service,
+    version: &str,
+    effects: BTreeMap<String, Vec<String>>,
+    environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    events: Value,
+) -> Hooks {
+    Hooks::bind(
+        fixture,
+        service,
+        "claude",
+        Capabilities {
+            post_permission: false,
+            failure_actions: Default::default(),
+            adapter: "claude-sdk".into(),
+            version: version.into(),
+            entrypoint: "sdk-worker".into(),
+            events: effects,
+        },
+        environment,
+        events,
+    )
+}
+
+fn contract(fixture: &Fixture, script: &str) -> std::process::Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = std::process::Command::new(&fixture.python);
+    command
+        .arg("-B")
+        .arg(root.join("tests/fixtures/claude-sdk").join(script))
+        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    command
+}
 
 #[test]
 fn final_runtime_gate_checks_owned_bytes_and_native_identity() {
@@ -48,12 +101,7 @@ fn final_runtime_gate_checks_owned_bytes_and_native_identity() {
 #[test]
 fn final_factory_rejects_uncovered_delivery_paths() {
     let fixture = Fixture::new();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = std::process::Command::new(&fixture.python);
-    command
-        .arg("-B")
-        .arg(root.join("tests/fixtures/claude-sdk/final_contract.py"))
-        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    let command = contract(&fixture, "final_contract.py");
     // One process exercises all three modes up to the 1,024-record limit.
     let output = support::Process::spawn(&fixture, command)
         .finish_with_timeout(std::time::Duration::from_secs(45));
@@ -67,12 +115,7 @@ fn final_factory_rejects_uncovered_delivery_paths() {
 #[test]
 fn native_configuration_preserves_sources_plugins_and_http_mcp() {
     let fixture = Fixture::new();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = std::process::Command::new(&fixture.python);
-    command
-        .arg("-B")
-        .arg(root.join("tests/fixtures/claude-sdk/options_contract.py"))
-        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    let command = contract(&fixture, "options_contract.py");
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -84,12 +127,7 @@ fn native_configuration_preserves_sources_plugins_and_http_mcp() {
 #[test]
 fn resident_model_settings_preserve_native_precedence_and_require_relay_adoption() {
     let fixture = Fixture::new();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = std::process::Command::new(&fixture.python);
-    command
-        .arg("-B")
-        .arg(root.join("tests/fixtures/claude-sdk/settings_contract.py"))
-        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    let command = contract(&fixture, "settings_contract.py");
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -101,12 +139,7 @@ fn resident_model_settings_preserve_native_precedence_and_require_relay_adoption
 #[test]
 fn managed_response_iterators_close_before_native_teardown() {
     let fixture = Fixture::new();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = std::process::Command::new(&fixture.python);
-    command
-        .arg("-B")
-        .arg(root.join("tests/fixtures/claude-sdk/receive_contract.py"))
-        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    let command = contract(&fixture, "receive_contract.py");
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -118,12 +151,7 @@ fn managed_response_iterators_close_before_native_teardown() {
 #[test]
 fn resident_report_recovery_preserves_failure_fences() {
     let fixture = Fixture::new();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = std::process::Command::new(&fixture.python);
-    command
-        .args(["-B"])
-        .arg(root.join("tests/fixtures/claude-sdk/report_contract.py"))
-        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    let command = contract(&fixture, "report_contract.py");
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -153,47 +181,21 @@ fn managed_mcp_freezes_registered_tools_and_checked_results() {
 #[test]
 fn claude_hook_cli_preserves_deny_success_failure_identity_and_audit() {
     let fixture = Fixture::new();
-    let mut document = fixture.document();
-    document["spec"]["agents"] =
-        json!({"claude":{"adapter":"claude-sdk","argv":["python3","worker.py"]}});
-    fixture.provider(&mut document);
+    let document = python_worker(&fixture);
     let service = Service::start(&fixture, &document);
-    let binding: Binding = serde_json::from_value(
-        service
-            .client
-            .call(
-                Operation::Bind {
-                    target: "claude".into(),
-                    capabilities: Capabilities {
-                        post_permission: false,
-                        failure_actions: Default::default(),
-                        adapter: "claude-sdk".into(),
-                        version: "0.2.88".into(),
-                        entrypoint: "sdk-worker".into(),
-                        events: BTreeMap::from([
-                            ("tool.before".into(), vec!["observe".into(), "block".into()]),
-                            ("tool.after".into(), vec!["observe".into()]),
-                        ]),
-                    },
-                    cwd: fixture.root.to_str().unwrap().into(),
-                    environment: fixture
-                        .command()
-                        .get_envs()
-                        .filter_map(|(key, value)| {
-                            value.map(|value| (key.to_owned(), value.to_owned()))
-                        })
-                        .collect(),
-                },
-                Instant::now() + TIMEOUT,
-            )
-            .unwrap(),
-    )
-    .unwrap();
-    let path = fixture.root.join("binding.json");
-    fs::write(&path, json!({"adapter":"claude-sdk","binding":binding,"socket":fixture.root.join("state/aw.sock"),"cwd":fixture.root,"events":{
-        "tool.before":{"budget_ms":5000,"steps":{"check":"block"}},"tool.after":{"budget_ms":5000,"steps":{"record":"report"}}
-    }}).to_string()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let hooks = claude_hooks(
+        &fixture,
+        &service,
+        "0.2.88",
+        BTreeMap::from([
+            ("tool.before".into(), vec!["observe".into(), "block".into()]),
+            ("tool.after".into(), vec!["observe".into()]),
+        ]),
+        worker_environment(&fixture),
+        json!({
+            "tool.before":{"budget_ms":5000,"steps":{"check":"block"}},"tool.after":{"budget_ms":5000,"steps":{"record":"report"}}
+        }),
+    );
     for (index, event, name, deny, expected) in [
         (0, "tool.before", "PreToolUse", false, 0),
         (1, "tool.before", "PreToolUse", true, 2),
@@ -202,30 +204,14 @@ fn claude_hook_cli_preserves_deny_success_failure_identity_and_audit() {
         (2, "tool.after", "PostToolUseFailure", false, 0),
     ] {
         let payload = json!({"session_id":"native-session","cwd":fixture.root,"tool_use_id":format!("native-{index}"),"tool_name":"Bash","tool_input":{"command":"fixture","deny":deny},"hook_event_name":name,"scenario":if deny {"block"} else {"observe"},"tool_response":"native-success","error":"native-failure"});
-        let input = fixture.root.join(format!("input-{index}-{event}.json"));
-        fs::write(&input, payload.to_string()).unwrap();
-        let mut command = fixture.command();
-        command
-            .args(["hook", "--adapter", "claude-sdk", "--binding"])
-            .arg(&path)
-            .args([
-                "--event",
-                event,
-                "--step",
-                if event == "tool.before" {
-                    "check"
-                } else {
-                    "record"
-                },
-                "--on-error",
-                if event == "tool.before" {
-                    "block"
-                } else {
-                    "report"
-                },
-            ])
-            .stdin(fs::File::open(input).unwrap());
-        let result = command.output().unwrap();
+
+        let (step, action) = if event == "tool.before" {
+            ("check", "block")
+        } else {
+            ("record", "report")
+        };
+        let command = hooks.command(&fixture, event, step, action);
+        let result = fixture.run_input(command, Some(payload.to_string().as_bytes()));
         assert_eq!(
             result.status.code(),
             Some(expected),
@@ -234,16 +220,8 @@ fn claude_hook_cli_preserves_deny_success_failure_identity_and_audit() {
         );
     }
     let mut found = BTreeMap::new();
-    for entry in fs::read_dir(fixture.root.join("state/journal")).unwrap() {
-        let path = entry.unwrap().path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != "jsonl")
-        {
-            continue;
-        }
-        let entries: Vec<Value> = fs::read_to_string(path)
-            .unwrap()
+    for text in fixture.journals() {
+        let entries: Vec<Value> = text
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
@@ -275,15 +253,7 @@ fn claude_hook_cli_preserves_deny_success_failure_identity_and_audit() {
             found[&(format!("native-{index}"), "tool.after".into())]
         );
     }
-    service
-        .client
-        .call(
-            Operation::ReleaseInstance {
-                instance_id: binding.instance_id,
-            },
-            Instant::now() + TIMEOUT,
-        )
-        .unwrap();
+    hooks.release(&service);
     service.released(&fixture);
 }
 
@@ -323,11 +293,7 @@ fn sdk_and_cli_releases_reach_readiness_checks_without_a_version_allowlist() {
         document["spec"]["agents"] =
             json!({"sdk":{"adapter":"claude-sdk","argv":[host,"worker.py"]}});
         let service = Service::start(&fixture, &document);
-        let mut command = fixture.command();
-        command
-            .args(["run", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "sdk"]);
+        let command = fixture.agent_command("run", "sdk");
         let output = fixture.run(command);
         assert!(!output.status.success());
         assert!(

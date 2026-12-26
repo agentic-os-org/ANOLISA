@@ -142,6 +142,29 @@ class TestSessionCleanup:
         # Should not raise
         cleanup_session(str(session_file))
 
+    def test_cleanup_escapes_glob_metacharacters_in_session_stem(self, tmp_path: Path) -> None:
+        """Session stems with glob metacharacters only delete their own sidecars."""
+        import os
+        from ce_runner.infra import cleanup_session
+
+        cases = [("task[1]", "checkpoint")]
+        if os.name == "posix":
+            cases.append(("task*", "deleted"))
+        for stem, sidecar_ext in cases:
+            case_dir = tmp_path / sidecar_ext
+            case_dir.mkdir()
+            session_file = case_dir / f"{stem}.jsonl"
+            own_sidecar = case_dir / f"{stem}.{sidecar_ext}"
+            other_file = case_dir / "task1.jsonl"
+            for path in (session_file, own_sidecar, other_file):
+                path.write_text(path.name, encoding="utf-8")
+
+            cleanup_session(str(session_file))
+
+            assert not session_file.exists()
+            assert not own_sidecar.exists(), f"{own_sidecar.name} should be removed"
+            assert other_file.exists(), f"unrelated {other_file.name} must be preserved"
+
 
 class TestPortManagement:
     """Test port allocation and availability."""

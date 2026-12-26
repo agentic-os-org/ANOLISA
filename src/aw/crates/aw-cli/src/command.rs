@@ -10,6 +10,7 @@ mod inventory;
 mod management;
 mod package;
 mod plan;
+mod profile;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -108,6 +109,8 @@ enum Service {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Config {
+    /// Generate a custom instrumentation profile for one trusted tool function
+    Profile(Box<profile::Options>),
     /// Compile SDK wiring hints without starting an Agent, service or Provider
     Descriptor(descriptor::Options),
     /// Show redacted native source declarations; does not load or activate them

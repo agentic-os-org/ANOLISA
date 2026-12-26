@@ -27,14 +27,8 @@ pub(crate) fn preflight_landlock(
     helper: &Path,
     spec: &ExecutionSpec,
     options: LinuxSandboxOptions,
-) -> Result<(), PepError> {
-    let result = linux::run(helper, spec, options, true, false)?;
-    if let Some(error) = result.error {
-        return Err(PepError::Unsupported(format!(
-            "Landlock required preflight failed: {error}"
-        )));
-    }
-    Ok(())
+) -> Result<ExecutionResult, PepError> {
+    linux::run(helper, spec, options, true, false)
 }
 
 /// Linux namespace enforcement is unavailable on other operating systems.

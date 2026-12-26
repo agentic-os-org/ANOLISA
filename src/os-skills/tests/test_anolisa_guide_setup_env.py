@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,96 @@ class SetupEnvironmentTests(unittest.TestCase):
         self.assertEqual(status, 1, output)
         self.assertIn("NOT_READY", output)
         self.assertEqual(calls, [])
+
+    def test_check_and_force_are_mutually_exclusive(self):
+        for flags in (("--check", "--force"), ("--force", "--check")):
+            with self.subTest(flags=flags):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    status, output, calls = self.run_setup(args=flags)
+                self.assertEqual(status, 2, err.getvalue())
+                self.assertEqual(output, "")
+                self.assertEqual(calls, [])
+                self.assertIn("not allowed with argument", err.getvalue())
+
+    def test_existing_broken_venv_recreates_with_clear_without_force(self):
+        spec = importlib.util.spec_from_file_location("guide_setup_clear", SCRIPT)
+        guide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guide)
+        recorded, out = [], io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide.USER_CACHE_DIR, guide.VENV_DIR = root, root / ".venv"
+            guide.CACHE_DIR = root / "skills" / "anolisa-guide" / "reference"
+            venv_python = guide.get_venv_python()
+            venv_python.parent.mkdir(parents=True)
+            venv_python.symlink_to(root / "missing-python-binary")
+
+            def fake_run(command, **_):
+                recorded.append(list(command))
+                if command[:4] == [sys.executable, "-m", "venv", "--clear"]:
+                    venv_python.unlink()
+                    venv_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0)
+
+            with contextlib.redirect_stdout(out), patch.object(guide.sys, "argv", [str(SCRIPT)]), patch.object(guide.subprocess, "run", side_effect=fake_run), self.assertRaises(SystemExit) as exit_call:
+                guide.main()
+            self.assertEqual(exit_call.exception.code, 0, out.getvalue())
+            self.assertEqual(recorded[0][:4], [sys.executable, "-m", "venv", "--clear"])
+            self.assertTrue(venv_python.exists())
+            self.assertIn("[完成]", out.getvalue())
+
+    def test_main_isolates_check_and_install_subprocesses_from_caller_env(self):
+        spec = importlib.util.spec_from_file_location("guide_setup_isolated", SCRIPT)
+        guide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guide)
+        recorded, out = [], io.StringIO()
+        polluted_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HTTPS_PROXY": "http://proxy.example.internal:3128",
+            "PIP_INDEX_URL": "https://pypi.example.internal/simple", "PYTHONHOME": "/invalid/python-home",
+            "PYTHONPATH": "/invalid/python-path", "PIP_USER": "1", "PIP_TARGET": "/tmp/outside-target",
+            "PIP_PREFIX": "/tmp/outside-prefix", "PIP_ROOT": "/tmp/outside-root", "PIP_DRY_RUN": "1", "PIP_NO_DEPS": "1",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide.USER_CACHE_DIR, guide.VENV_DIR = root, root / ".venv"
+            guide.CACHE_DIR = root / "skills" / "anolisa-guide" / "reference"
+            venv_python = guide.get_venv_python()
+
+            def fake_run(command, **kwargs):
+                recorded.append((list(command), kwargs.get("cwd"), kwargs.get("env")))
+                if command[:3] == [sys.executable, "-m", "venv"]:
+                    venv_python.parent.mkdir(parents=True, exist_ok=True)
+                    venv_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(os.environ, polluted_env, clear=True), contextlib.redirect_stdout(out), patch.object(guide.sys, "argv", [str(SCRIPT)]), patch.object(guide.subprocess, "run", side_effect=fake_run), self.assertRaises(SystemExit) as exit_call:
+                guide.main()
+            self.assertEqual(exit_call.exception.code, 0, out.getvalue())
+            install_call = next(item for item in recorded if item[0][:4] == [str(venv_python), "-m", "pip", "install"])
+            check_call = next(item for item in recorded if item[0][:2] == [str(venv_python), "-c"])
+            self.assertEqual(install_call[1], str(guide.VENV_DIR))
+            self.assertEqual(check_call[1], str(guide.VENV_DIR))
+            for key in ("PYTHONHOME", "PYTHONPATH", "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS"):
+                self.assertNotIn(key, install_call[2])
+            self.assertNotIn("PYTHONHOME", check_call[2])
+            self.assertNotIn("PYTHONPATH", check_call[2])
+            self.assertEqual(install_call[2]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
+            self.assertEqual(install_call[2]["PIP_INDEX_URL"], polluted_env["PIP_INDEX_URL"])
+
+    def test_stat_permission_error_degrades_check_and_setup_without_traceback(self):
+        spec = importlib.util.spec_from_file_location("guide_setup_oserror", SCRIPT)
+        guide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guide)
+        real_symlink, out, err = Path.is_symlink, io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            guide.USER_CACHE_DIR, guide.VENV_DIR, guide.CACHE_DIR = Path(tmp) / "locked", Path(tmp) / "locked" / ".venv", Path(tmp) / "locked" / "skills" / "anolisa-guide" / "reference"
+            deny = lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied", str(p))) if str(p).startswith(str(guide.USER_CACHE_DIR)) else real_symlink(p)
+            with patch.object(Path, "is_symlink", deny), patch.object(guide.subprocess, "run") as run_mock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as check_exit: guide.main(["--check"])
+                with self.assertRaises(SystemExit) as setup_exit: guide.main([])
+            self.assertEqual((check_exit.exception.code, out.getvalue().strip(), setup_exit.exception.code, "[失败]" in err.getvalue()), (1, "NOT_READY", 1, True))
+            run_mock.assert_not_called()
 
 
 if __name__ == "__main__":

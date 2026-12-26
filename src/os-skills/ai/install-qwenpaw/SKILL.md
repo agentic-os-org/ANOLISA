@@ -25,6 +25,7 @@ lifecycle: usage
 
 ```bash
 bash scripts/setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]
+bash scripts/setup.sh --help
 ```
 
 示例：
@@ -34,9 +35,22 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret
 bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinking-2507
 ```
 
-脚本会自动完成：检查 uv → 安装 QwenPaw → 创建目录 → 写入配置（替换占位符）→ 验证文件 → 后台启动服务。
+脚本会自动完成：检查 uv → 安装 QwenPaw → 创建目录 → 写入配置（替换占位符）→ 验证文件 → 后台启动服务。传入 `-h` / `--help` 会直接打印用法并正常退出（不执行任何安装或配置写入）；参数校验会在修改环境前去除首尾 ASCII 空白并拒绝裸 `sk-`、纯空白以及包含内部空白或控制字符的凭证或模型名称。
 
 脚本先生成三份 JSON 配置的临时文件，全部写入成功后再逐个替换目标文件。如果模板有误或临时文件写入失败，原有配置会保留。如果替换过程中断，请在重试前核对下方列出的三份配置是否一致。
+
+参数与模板字符串在暂存前会校验是否为合法 UTF-8（包含非法字节或孤立 UTF-16 代理字符时会直接报错退出），读取模板或替换目标文件遇到 `OSError` 时同样输出简洁诊断并清理未发布的临时文件。
+
+模板里的数字必须是 JSON 能表示的有限数字。遇到 `NaN`、`Infinity` 或 `1e400` 这类超出范围的数字时，脚本报错 `<模板路径>: non-finite JSON number` 并退出，原有配置不变，服务也不会启动。把报错模板中的这个数字改成正常数值（`1.0`、`1e-3` 等写法都可以）后重跑脚本。
+
+自定义模板时还要注意以下两种情况。脚本会以同样方式退出，三份原有配置都不变：
+
+- `<模板路径>: JSON number would change when written back`：数字写回后数值会变，例如 `1e-400` 会变成 `0.0`，位数过多的小数会被舍入。减少小数位数，或改用双精度浮点数能保留的值。`1.10`、`1e-3` 这类只改变写法、不改变数值的数字可以正常使用。
+- `<模板路径>: duplicate JSON key in one object`：同一个对象里有重复的键，写回后只会留下最后一个。合并这些内容或删除多余的键。不同对象可以使用同名键。
+
+报错只给出模板路径，不显示键名和数值。
+
+服务启动后会将进程号原子写入 `~/.qwenpaw/qwenpaw.pid`（权限 `0600`），重跑脚本时仅校验并停止该记录对应的当前用户 `qwenpaw app` 进程，避免全局匹配误停其他进程。
 
 执行前需要先将本 skill 目录上传到服务器，或通过工具将 `scripts/setup.sh` 和 `reference/` 目录写入服务器。
 
@@ -65,12 +79,18 @@ fi
 
 ```bash
 # 方式 1: 阿里云镜像（推荐）
-uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/
+if [ -z "${VIRTUAL_ENV:-}" ]; then
+  uv pip install qwenpaw --system --index-url https://mirrors.aliyun.com/pypi/simple/
+else
+  uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/
+fi
 
 # 方式 2: 官方安装脚本（镜像不可用时）
 # curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
 # source ~/.bashrc
 ```
+
+> 未激活虚拟环境时需传入 `--system`（否则 `uv pip install` 会报 `No virtual environment found`）；已激活 `VIRTUAL_ENV` 时无需 `--system`。若系统 Python 受 PEP 668（externally-managed）限制，请改用虚拟环境或在确认风险后附加 `--break-system-packages`。
 
 验证：
 
@@ -238,7 +258,7 @@ nohup qwenpaw app --host 0.0.0.0 --port 9090 > ~/.qwenpaw/qwenpaw.log 2>&1 &
 ### 停止服务
 
 ```bash
-kill $(pgrep -f "qwenpaw app")
+kill "$(cat ~/.qwenpaw/qwenpaw.pid)"
 ```
 
 ---

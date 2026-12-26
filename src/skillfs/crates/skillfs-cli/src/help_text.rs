@@ -83,8 +83,9 @@ then reads only the first source's skillfs-views.toml. Earlier sources win whole
 skills. --skill matches the directory name exactly and cannot hide a blocking
 error elsewhere.
 
---mountpoint PATH --skill EXACT_NAME reports one running Linux managed
-multi-source mount's selected and shadowed copies and default /skills listing.
+--mountpoint PATH --skill EXACT_NAME reports the selected and shadowed copies
+and the default /skills listing at worker startup. Use a Linux managed mount
+with multiple sources or at least one package.
 The caller must share the mounting user's runtime directory and mount namespace.
 The worker generation is verified before its observation is reported. A
 stopped mount or a worker without a verified observation reports unavailable.

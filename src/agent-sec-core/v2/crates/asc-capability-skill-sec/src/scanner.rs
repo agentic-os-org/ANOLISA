@@ -18,6 +18,12 @@ pub(crate) use analyze::{analyze_directory, bad_input};
 pub(crate) use input::EntryKind;
 pub(crate) use input::ScanTree;
 
+/// Decode bounded Qwen YAML metadata without applying the scanner's legacy schema.
+#[must_use]
+pub fn qwen_metadata(source: &str) -> Option<Value> {
+    metadata::parse_qwen(source).ok()
+}
+
 /// Default built-in scanner order retained by scan and baseline operations.
 pub const DEFAULT_SCANNERS: [&str; 2] = ["code-scanner", "static-scanner"];
 /// Reproducible version of the bundled static rule implementation.

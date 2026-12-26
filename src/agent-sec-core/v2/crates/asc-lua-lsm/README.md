@@ -171,7 +171,8 @@ registration-instance token prevents reuse of transfer markers after re-registra
 Incomplete transfer keeps the old protection and uses the existing retry policy.
 
 The deployment record includes the boot ID, the digest of the source and other
-deployment inputs including process identity, and whether initialization completed.
+deployment inputs including process identity, whether initialization completed,
+and the template revision that rendered its control commands.
 A same-boot daemon restart preserves Ready Bindings and both deployment receipts
 of a mixed Binding. Pending work resumes. Interrupted apply/delete follows the
 existing retry budget. When an apply is retried, the Client checks the native module

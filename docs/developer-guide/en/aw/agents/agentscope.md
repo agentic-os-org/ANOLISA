@@ -55,7 +55,7 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.y
   [SDK lifecycle example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml),
   replace paths, and map your Toolkit's exact tool names and argument pointers
   in `sec-core`. Security runs before Tokenless PreTool; completion observers
-  and custom Hooks run before the single final `replace_result` step (in
+  and custom Hooks run before any trailing `replace_result` steps (in
   declared order when replacement is enabled; observe-only chains keep native
   reverse unwind order). PreTool denies the original call and returns full retry
   arguments so the retry passes native permissions and `sec-core` again;
@@ -126,6 +126,19 @@ subprocess.run(
     check=True, timeout=10,
 )
 ```
+
+If all applicable events are optional and all steps use `best_effort`,
+the registered worker can continue when Service fails. A failed tool
+registration or cleanup leaves the native result available. AW skips the
+remaining tool checks for that reply. A later reply can use AW again if
+the same Service recovers. Private execution still requires its lease.
+
+To add required checks, release the optional instance and prepare a new
+one. An idle update that adds required checks fails with
+`native_fallback_policy_conflict`. If Service cannot respond, the original
+worker can release its local binding files. AW reports that Service cleanup
+is unconfirmed. A live Service can reclaim the registration when the worker
+exits.
 
 ## Check user input before a reply
 

@@ -73,12 +73,19 @@ done
 
 write_tokenless_stub
 
-# The codex CLI stand-in: it logs every call and answers both listings with an
-# empty inventory, so only the file operations under test are observable.
+# The codex CLI stand-in logs every call and defaults to an empty inventory.
 CODEX_STUB="$SANDBOX/bin/codex"
 cat > "$CODEX_STUB" <<'STUBEOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$HOME/.codex-stub.log"
+if [[ "$*" == "plugin marketplace list" ]]; then
+    case "${TEST_MARKETPLACE_LIST:-}" in
+        large)
+            echo "anolisa-tokenless local"
+            exec awk 'BEGIN { for (i = 0; i < 200000; i++) print "other", i }' ;;
+        failed) echo "anolisa-tokenless local"; exit 1 ;;
+    esac
+fi
 exit 0
 STUBEOF
 chmod +x "$CODEX_STUB"
@@ -130,9 +137,11 @@ expect_line "dry-run install keeps the resolved binary" \
 expect_line "dry-run install previews the marketplace tree" \
     "DRY-RUN: mkdir -p $AGENTS_DIR" "$dry_install_out"
 expect_line "dry-run install previews the plugin symlink" \
-    "DRY-RUN: ln -sfn $PLUGIN_SRC $PLUGIN_LINK" "$dry_install_out"
+    "DRY-RUN: ln -s $PLUGIN_SRC $PLUGIN_LINK" "$dry_install_out"
 expect_line "dry-run install previews the manifest write" \
     "DRY-RUN: write $AGENTS_DIR/marketplace.json" "$dry_install_out"
+expect_line "dry-run install previews the manifest ownership record" \
+    "hard link at $AGENTS_DIR/.tokenless-manifest" "$dry_install_out"
 expect_line "dry-run install previews the conditional marketplace removal" \
     "DRY-RUN: $CODEX_STUB plugin marketplace remove anolisa-tokenless (only when it is already registered)" "$dry_install_out"
 expect_line "dry-run install previews the marketplace registration" \
@@ -206,7 +215,8 @@ if [ -L "$PLUGIN_LINK" ] && [ "$(readlink "$PLUGIN_LINK")" = "$PLUGIN_SRC" ] && 
 else
     fail "install did not create the marketplace layout"
 fi
-if [ "$(calls 'plugin marketplace add')" -ge 1 ] && \
+if [ "$(calls 'plugin marketplace add')" -eq 1 ] && \
+        [ "$(calls 'plugin marketplace remove')" -eq 0 ] && \
         [ "$(calls 'plugin add tokenless@anolisa-tokenless')" -ge 1 ]; then
     pass "install registers the marketplace and the plugin through the CLI"
 else
@@ -226,7 +236,7 @@ expect_line "dry-run uninstall previews the plugin removal" \
 expect_line "dry-run uninstall previews the marketplace removal" \
     "DRY-RUN: $CODEX_STUB plugin marketplace remove anolisa-tokenless (only when it is registered)" "$dry_uninstall_out"
 expect_line "dry-run uninstall previews the marketplace directory removal" \
-    "DRY-RUN: rm -rf $MARKETPLACE_DIR (only when it is there and the registration is confirmed gone)" "$dry_uninstall_out"
+    "DRY-RUN: remove only matching Tokenless files from $MARKETPLACE_DIR after deregistration" "$dry_uninstall_out"
 expect_line "dry-run uninstall previews the binary removal" \
     "DRY-RUN: rm -f $TOKENLESS_BIN (only when it is there; interactive mode asks first; without a terminal it is kept)" "$dry_uninstall_out"
 if [ -L "$PLUGIN_LINK" ] && [ -f "$TOKENLESS_BIN" ] && \
@@ -257,7 +267,7 @@ expect_line "a no-CLI dry run with config.toml naming tokenless keeps the tree" 
 expect_line "that preview still announces the binary removal" \
     "DRY-RUN: rm -f $TOKENLESS_BIN (only when it is there; interactive mode asks first; without a terminal it is kept)" "$mentioned_out"
 expect_no_line "that preview does not announce the directory removal" \
-    "rm -rf $MARKETPLACE_DIR" "$mentioned_out"
+    "remove only matching Tokenless files" "$mentioned_out"
 if [ -L "$PLUGIN_LINK" ]; then
     pass "the dry run kept the marketplace tree it said it would keep"
 else
@@ -279,13 +289,12 @@ fi
 # Restore the stub binary for the scenarios below.
 write_tokenless_stub
 
-# Without a record the real path does remove the directory, so the preview must
-# say so - that was the hidden `rm -rf` this branch used to omit.
+# Without a record the real path can clean up matching files.
 rm -f "$CONFIG_TOML"
 clean_out="$(env_for env ANOLISA_DRY_RUN=1 CODEX_BIN="$SANDBOX/bin/missing-codex" \
     bash "$UNINSTALL_SH" --non-interactive 2>&1)"
 expect_line "a no-CLI dry run without a record announces the directory removal" \
-    "DRY-RUN: rm -rf $MARKETPLACE_DIR (only when it is there), and the real run exits 0" "$clean_out"
+    "DRY-RUN: remove only matching Tokenless files from $MARKETPLACE_DIR" "$clean_out"
 expect_line "that preview announces the binary removal as well" \
     "DRY-RUN: rm -f $TOKENLESS_BIN (only when it is there; interactive mode asks first; without a terminal it is kept)" "$clean_out"
 if [ -L "$PLUGIN_LINK" ] && [ -f "$TOKENLESS_BIN" ]; then
@@ -305,6 +314,200 @@ if [ ! -e "$MARKETPLACE_DIR" ] && [ ! -e "$TOKENLESS_BIN" ]; then
 else
     fail "uninstall left the marketplace directory or the binary behind"
 fi
+
+# Only the generated pair belongs to this installation.
+write_tokenless_stub
+new_marketplace_case() {
+    XDG="$SANDBOX/xdg $1"
+    MARKETPLACE_DIR="$XDG/anolisa/codex-marketplace"
+    AGENTS_DIR="$MARKETPLACE_DIR/.agents/plugins"
+    PLUGIN_LINK="$MARKETPLACE_DIR/tokenless"
+    manifest="$AGENTS_DIR/marketplace.json"
+    mkdir -p "$AGENTS_DIR"
+}
+new_marketplace_case alias
+alias_dir="$SANDBOX/alias to codex"
+ln -s "$PLUGIN_SRC" "$alias_dir"
+if env_for bash "$alias_dir/scripts/install.sh" >/dev/null &&
+        env_for bash "$INSTALL_SH" >/dev/null &&
+        [[ "$(readlink "$PLUGIN_LINK")" == "$alias_dir" ]] &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null &&
+        [[ ! -e "$MARKETPLACE_DIR" ]]; then
+    pass "install via alias, reuse and remove via physical path"
+else
+    fail "equivalent plugin paths were treated as foreign"
+fi
+new_marketplace_case orphan
+if env_for bash "$INSTALL_SH" >/dev/null && cp "$manifest" "$SANDBOX/generated.json" &&
+        rm "$PLUGIN_LINK" &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null &&
+        [[ ! -e "$MARKETPLACE_DIR" ]]; then
+    pass "unchanged manifest is removed even when the plugin link is gone"
+else
+    fail "an orphaned generated manifest survived"
+fi
+
+new_marketplace_case copied
+cp "$SANDBOX/generated.json" "$manifest"
+if env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "a matching manifest copied into an unused marketplace survives"
+else
+    fail "a matching manifest was mistaken for an installed one"
+fi
+if env_for bash "$INSTALL_SH" >/dev/null &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        [[ ! -L "$PLUGIN_LINK" ]] && cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "reusing an existing manifest does not transfer ownership"
+else
+    fail "installation adopted or changed a local manifest"
+fi
+
+new_marketplace_case replaced
+if env_for bash "$INSTALL_SH" >/dev/null && rm "$PLUGIN_LINK" "$manifest" &&
+        cp "$SANDBOX/generated.json" "$manifest" &&
+        env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "a byte-identical replacement survives after the link is lost"
+else
+    fail "stale ownership evidence removed a replacement"
+fi
+
+new_marketplace_case repeat
+if env_for bash "$INSTALL_SH" >/dev/null && env_for bash "$INSTALL_SH" >/dev/null; then
+    pass "repeated installation accepts the generated marketplace"
+else
+    fail "repeated installation rejected its own marketplace"
+fi
+printf 'local notes' > "$MARKETPLACE_DIR/.notes"
+printf 'unrelated plugin' > "$AGENTS_DIR/other.json"
+if env_for env TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" >/dev/null 2>&1 &&
+        [[ ! -L "$PLUGIN_LINK" && ! -e "$manifest" ]] &&
+        [[ "$(cat "$MARKETPLACE_DIR/.notes")" == "local notes" ]] &&
+        [[ "$(cat "$AGENTS_DIR/other.json")" == "unrelated plugin" ]]; then
+    pass "confirmed removal prunes only generated files"
+else
+    fail "confirmed removal lost a local file or left managed files behind"
+fi
+
+check_conflict() {
+    local label="$1" before output dry_run
+    before="$(snapshot_log)"
+    for dry_run in 0 1; do
+        if output="$(env_for env ANOLISA_DRY_RUN="$dry_run" bash "$INSTALL_SH" 2>&1)" ||
+                [[ "$(snapshot_log)" != "$before" ]]; then
+            fail "$label: conflicting install reached Codex or reported success"
+        else
+            expect_line "$label: refuses conflict (dry run $dry_run)" \
+                "Conflicting Codex marketplace at $MARKETPLACE_DIR" "$output"
+        fi
+    done
+    if ! env_for env TOKENLESS_DEREGISTER_ONLY=1 CODEX_BIN="$SANDBOX/missing" \
+            bash "$UNINSTALL_SH" >/dev/null 2>&1; then
+        fail "$label: an unregistered local marketplace blocked deregistration"
+    fi
+}
+
+new_marketplace_case redirected-owner
+cp "$SANDBOX/generated.json" "$manifest"
+ln -s "$manifest" "$AGENTS_DIR/.tokenless-manifest"
+check_conflict "symlink posing as a manifest ownership record"
+if [[ -L "$AGENTS_DIR/.tokenless-manifest" && ! -L "$PLUGIN_LINK" ]] &&
+        cmp -s "$manifest" "$SANDBOX/generated.json"; then
+    pass "a symlink cannot claim a local manifest"
+else
+    fail "redirected ownership record changed the marketplace"
+fi
+
+new_marketplace_case file
+printf 'local file' > "$PLUGIN_LINK"
+check_conflict "regular file"
+if [[ -f "$PLUGIN_LINK" && "$(cat "$PLUGIN_LINK")" == "local file" && ! -e "$manifest" ]]; then
+    pass "ordinary file survives both operations without creating a manifest"
+else
+    fail "ordinary file overwritten or partial manifest written"
+fi
+
+new_marketplace_case dangling
+ln -s "$SANDBOX/another checkout" "$PLUGIN_LINK"
+check_conflict "foreign dangling link"
+if [[ "$(readlink "$PLUGIN_LINK")" == "$SANDBOX/another checkout" && ! -e "$manifest" ]]; then
+    pass "a foreign symlink survives"
+else
+    fail "foreign symlink replaced"
+fi
+
+new_marketplace_case custom
+printf '%s' '{"name":"anolisa-tokenless","plugins":[{"name":"local"}]}' > "$manifest"
+cp "$manifest" "$SANDBOX/original"
+check_conflict "custom manifest"
+if cmp -s "$manifest" "$SANDBOX/original" && [[ ! -L "$PLUGIN_LINK" ]]; then
+    pass "custom manifest survives without a partial link"
+else
+    fail "custom manifest changed or partial link created"
+fi
+
+new_marketplace_case edited
+cp "$SANDBOX/original" "$manifest"
+ln -s "$PLUGIN_SRC" "$PLUGIN_LINK"
+check_conflict "manifest edited after installation"
+if cmp -s "$manifest" "$SANDBOX/original" && [[ "$(readlink "$PLUGIN_LINK")" == "$PLUGIN_SRC" ]]; then
+    pass "an edited marketplace keeps its source link"
+else
+    fail "edited marketplace was partially pruned"
+fi
+
+new_marketplace_case linked
+ln -s "$SANDBOX/original" "$manifest"
+check_conflict "linked manifest"
+if [[ -L "$manifest" && ! -L "$PLUGIN_LINK" ]] &&
+        grep -Fq '"name":"local"' "$SANDBOX/original"; then
+    pass "linked manifest and its target survive"
+else
+    fail "linked manifest or target changed"
+fi
+
+new_marketplace_case redirected
+mv "$AGENTS_DIR" "$SANDBOX/external"
+ln -s "$SANDBOX/external" "$AGENTS_DIR"
+check_conflict "redirected metadata directory"
+if [[ -L "$AGENTS_DIR" && ! -L "$PLUGIN_LINK" && ! -e "$SANDBOX/external/marketplace.json" ]]; then
+    pass "redirected metadata directory is not populated"
+else
+    fail "redirected metadata directory was modified"
+fi
+
+rm -f "$AGENTS_DIR"
+mv "$SANDBOX/external" "$AGENTS_DIR"
+
+# Keep returning the same listing after removal to exercise the verification.
+write_tokenless_stub
+for listing in large failed; do
+    data="$SANDBOX/$listing"
+    market="$data/anolisa/codex-marketplace"
+    expected=0
+    if [ "$listing" = large ]; then expected=1; fi
+    : > "$STUB_LOG"
+    if env_for env TEST_MARKETPLACE_LIST="$listing" XDG_DATA_HOME="$data" \
+            bash "$INSTALL_SH" >/dev/null 2>&1 &&
+            [ "$(calls 'plugin marketplace remove anolisa-tokenless')" -eq "$expected" ] &&
+            [ "$(calls 'plugin marketplace add')" -eq 1 ]; then
+        pass "install handles a $listing marketplace listing"
+    else
+        fail "unexpected registration calls for a $listing marketplace listing"
+    fi
+    : > "$STUB_LOG"
+    env_for env TEST_MARKETPLACE_LIST="$listing" XDG_DATA_HOME="$data" \
+        TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" --non-interactive >/dev/null 2>&1
+    uninstall_rc=$?
+    if [ "$uninstall_rc" -eq 1 ] && [ -d "$market" ] &&
+            [ "$(calls 'plugin marketplace remove anolisa-tokenless')" -eq "$expected" ] &&
+            [ "$(calls 'plugin marketplace list')" -eq "$((expected + 1))" ]; then
+        pass "uninstall keeps the marketplace when removal is unconfirmed ($listing listing)"
+    else
+        fail "uninstall lost track of the marketplace with a $listing listing"
+    fi
+done
 
 echo ""
 # HOME-derived discovery must never select a working-directory-relative CLI.

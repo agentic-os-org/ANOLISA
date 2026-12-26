@@ -37,6 +37,18 @@ def same_identity(left: dict | None, right: dict | None) -> bool:
     return bool(left and right and left == right)
 
 
+def callback_command(instance_id: str, hook: dict, payload: dict, *, close: bool) -> dict:
+    """Use the same event identity for dispatch and interrupted step cleanup."""
+    return {
+        "method": "sdk_callback",
+        "instance_id": instance_id,
+        "event": hook["event"],
+        "step_id": hook["step"],
+        "native_input": payload,
+        "close": close,
+    }
+
+
 def register_sdk_command(instance: "Instance") -> dict:
     """Build a new registration and the owner key used to recover its response."""
     ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
@@ -48,6 +60,7 @@ def register_sdk_command(instance: "Instance") -> dict:
         "key": {"request_id": str(uuid4()), "owner": {"pid": os.getpid(), "start_ticks": ticks}},
         "target": instance.target,
         "capabilities": instance.capabilities,
+        **({"tool_sources": instance.tool_sources} if instance.tool_sources is not None else {}),
         "cwd": instance.cwd,
         "environment": instance.environment,
         **({"profile_digests": instance.profile_digests} if instance.profile_digests else {}),

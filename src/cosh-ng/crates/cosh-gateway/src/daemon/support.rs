@@ -203,6 +203,30 @@ fn unsafe_path(path: &Path, message: &str) -> GatewayDaemonError {
     }
 }
 
+struct AdmissionReader<'a> {
+    stream: &'a UnixStream,
+    deadline: std::time::Instant,
+}
+
+impl Read for AdmissionReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // A per-syscall timeout lets drip-fed frames block scheduler ticks and
+        // shutdown far beyond admission. Header and payload share this deadline.
+        let remaining = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::TimedOut,
+                    "Gateway connection admission timed out",
+                )
+            })?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buffer)
+    }
+}
+
 fn read_frame<T: for<'de> Deserialize<'de>>(
     reader: &mut impl Read,
 ) -> Result<T, GatewayDaemonError> {

@@ -24,6 +24,8 @@ sudo ./scripts/build-kernel.sh srpm 6.6.102-5.2.alnx4.x86_64
 sudo ./scripts/build-kernel.sh install upstream
 ```
 
+> 注意：运行 `build-kernel.sh srpm` 或 `build-kernel.sh upstream` 时，并行编译任务数参数 `jobs`（第 3 个参数，默认 `$(nproc)`）必须为正整数（如 `4`、`8`），否则脚本会在安装依赖前直接拒绝执行；缺少或无 `ID=` 的 `/etc/os-release` 会安全回退为 `unknown`（可通过 `OS_RELEASE_FILE` 覆盖路径）。
+
 ---
 
 ## 两种编译方法对比
@@ -244,6 +246,8 @@ ls -lh /root/rpmbuild/RPMS/x86_64/kernel-*.rpm
 ---
 
 ## 安装内核
+
+> 注意：执行 `./scripts/build-kernel.sh install <srpm|upstream> [version]` 时，未知安装方式、缺少匹配的 `kernel-*.rpm` 包或缺少 `linux-<version>` 源码目录都会直接报错并退出。
 
 ### 方式 A: 安装 Upstream 内核
 

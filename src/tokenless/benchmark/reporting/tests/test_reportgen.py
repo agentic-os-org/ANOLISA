@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from reportgen import ReportError, Row
-from reportgen.__main__ import generate, parser
+from reportgen.__main__ import generate, main, parser
 from reportgen.loaders import l1, l2, l3
 from reportgen.model import combine, digest
 from reportgen.privacy import check_output
@@ -287,6 +287,17 @@ def test_l3_model_score_requires_matching_source_document(tmp_path):
         attach([row], [("l3", tmp_path)])
 
 
+def test_l3_conflicting_scenarios_in_one_document_are_refused(tmp_path):
+    path = data(tmp_path)["l3"]
+    doc = json.loads(path.read_text())
+    scenario = doc["scenarios"][0]
+    scenario["tokenless_retention"] = [1, 2]
+    doc["scenarios"].append(dict(scenario, tokenless_retention=[1, 1]))
+    save(path, doc)
+    with pytest.raises(ReportError, match="L3 .*1/2 .*1/1"):
+        combine(l3(path))
+
+
 def test_l3_different_source_runs_are_never_merged(tmp_path):
     first = data(tmp_path)["l3"]
     doc = json.loads(first.read_text())
@@ -335,7 +346,8 @@ def test_l4_cumulative_metadata_keeps_identity_limits_visible(tmp_path):
     assert "多次运行" in text and "派生" in text and "运行标识未记录" in text
 
 
-def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path):
+@pytest.mark.parametrize("inline", ["absent", "null", "matching"])
+def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path, inline):
     path = data(tmp_path)["l2"]
     doc = json.loads(path.read_text())
     raw = doc["rows"][0]["row"]
@@ -346,13 +358,61 @@ def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path):
         key = digest(text)
         doc["text_store"][key] = text
         raw[field + "_ref"] = key
+        if inline != "absent":
+            raw[field] = text if inline == "matching" else None
     save(path, doc)
     row = l2(path)[0]
     assert row.input_hash == digest("original")
+    assert row.output_hash == digest("short")
     doc["text_store"][raw["input_ref"]] = "wrong bytes"
     save(path, doc)
     with pytest.raises(ReportError, match="指纹"):
         l2(path)
+
+
+def test_l2_matching_empty_inline_text_is_valid(tmp_path):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text())
+    raw = doc["rows"][0]["row"]
+    raw.update(output="", output_ref=digest(""), tokens_after=0)
+    doc.update(schema_version=2, text_store={digest(""): ""})
+    save(path, doc)
+    assert l2(path)[0].output_hash == digest("")
+
+
+@pytest.mark.parametrize("field", ["input", "output"])
+@pytest.mark.parametrize(
+    "inline", ["private-inline-text", "", 0, False, ["private-list"], {"text": "private-object"}]
+)
+def test_l2_rejects_conflicting_inline_and_referenced_text(tmp_path, capsys, field, inline):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text())
+    doc["rows"].append(json.loads(json.dumps(doc["rows"][0])))
+    raw = doc["rows"][1]["row"]
+    raw["sample_id"] = "private-bad-row"
+    stored = "private-stored-text"
+    reference = digest(stored)
+    doc.update(schema_version=2, text_store={reference: stored})
+    raw[field + "_ref"] = reference
+    raw["payload_hash" if field == "input" else "output_hash"] = reference
+    raw[field] = inline
+    save(path, doc)
+
+    output = tmp_path / "reports"
+    assert main(["--l2", str(path), "--out", str(output)]) == 2
+    error = capsys.readouterr().err
+    assert "L2 行 1" in error and field in error and "不一致" in error
+    for value in (
+        stored,
+        "private-inline-text",
+        "private-list",
+        "private-object",
+        "private-bad-row",
+        reference,
+        str(path),
+    ):
+        assert value not in error
+    assert not output.exists()
 
 
 def test_group_labels_expose_dataset_and_tokenizer_without_raw_names(tmp_path):
@@ -429,6 +489,76 @@ def test_duplicate_l3_lifecycle_identity_is_refused(tmp_path):
     save(path.with_name("lifecycle.json"), {"rows": [row, row], "tokenless_mode": "recovery"})
     with pytest.raises(ReportError, match="重复"):
         l3(path)
+
+
+@pytest.mark.parametrize("layer, loader", [("l1", l1), ("l2", l2)])
+@pytest.mark.parametrize(
+    "scores",
+    [
+        ((1, 1), (0, 1)),
+        ((0, 1), (1, 1)),
+        ((1, 2), (1, 1)),
+        (None, (1, 1), (0, 1)),
+        ((1, 1), (1, 1)),
+        (None, (1, 1)),
+        ((1, 1), None),
+        (None, None),
+    ],
+)
+def test_duplicate_retention(tmp_path, layer, loader, scores, capsys):
+    from reportgen.__main__ import main
+
+    paths = []
+    for index, score in enumerate(scores):
+        row = {
+            "input": "private-payload",
+            "output": "short",
+            "tokens_before": 12,
+            "tokens_after": 6,
+            "latency_s": 0.01,
+        }
+        if layer == "l1":
+            row["case"] = {
+                "id": "s",
+                "domain": "json",
+                "mode": "default",
+                "input": row.pop("input"),
+            }
+            if score is not None:
+                row["facts"] = score
+            entry = row
+        else:
+            row["sample_id"] = "s"
+            if score is not None:
+                row.update(retention_passed=score[0], retention_total=score[1])
+            entry = {"side": "tokenless", "mode": "default", "category": "json", "row": row}
+        paths.append(save(tmp_path / f"round-{index}.json", {"rows": [entry]}))
+
+    out = tmp_path / "reports"
+    args = [arg for path in paths for arg in (f"--{layer}", str(path))] + ["--out", str(out)]
+    known = [score for score in scores if score is not None]
+    if len(set(known)) > 1:
+        counts = " 与 ".join(f"{passed}/{total}" for passed, total in known)
+        with pytest.raises(
+            ReportError, match=f"{layer.upper()} 同一测量的重要信息检查计数不一致：{counts}"
+        ):
+            generate(parser().parse_args(args))
+        assert not out.exists()
+        out.mkdir()
+        targets = [out / name for name in ("tokenless-report_zh.md", "comparison-report_zh.md")]
+        for target in targets:
+            target.write_bytes(b"previous")
+        assert main(args) == 2
+        assert "private-payload" not in capsys.readouterr().err
+        assert all(target.read_bytes() == b"previous" for target in targets)
+    else:
+        (merged,) = combine(loader(paths[0]) + loader(paths[1]))
+        assert merged.latency_ms == [10, 10]
+        assert merged.facts == ((1, 1) if (1, 1) in scores else None)
+        documents = generate(parser().parse_args(args))
+        assert len(documents) == 2
+        for text in documents.values():
+            assert ("| 1/1 |" in text) == ((1, 1) in scores)
 
 
 def test_l2_same_payload_with_distinct_commands_does_not_combine_latencies(tmp_path):
@@ -522,6 +652,72 @@ def test_l3_no_entry_preserves_counts_without_polluting_statistics(tmp_path):
     applicable = next(row for row in l3(path) if row.side == "tokenless")
     assert applicable.applicable and applicable.rate == 0
     assert summary([applicable])["measured"] == 1
+
+
+@pytest.mark.parametrize("field", ["started_at", "ended_at"])
+@pytest.mark.parametrize("offset", ["+00:60", "-0060", "+00:00:60", "-00:60:00.5"])
+def test_l4_invalid_offset_does_not_publish_duration(tmp_path, capsys, field, offset):
+    root = tmp_path / "input"
+    meta = {
+        "instance_ids": ["case-one"],
+        "started_at": "2026-12-01T01:45:00Z",
+        "ended_at": "2026-12-01T02:00:00Z",
+    }
+    meta[field] = meta[field].removesuffix("Z") + offset
+    save(root / "out/repeat-1/arm-a/run/run_metadata.json", meta)
+    out = tmp_path / "reports"
+
+    assert main(["--l4", str(root), "--out", str(out)]) == 2
+    assert "L4 时间记录不可解析" in capsys.readouterr().err
+    assert not list(out.glob("*.md"))
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("01:45:00+00:00", "02:00:00Z"),
+        ("01:45:00z", "02:00:00z"),
+        ("07:15:00.125+05:30", "02:00:00.125Z"),
+        ("01:45:00-0330", "05:30:00+00:00"),
+        ("01:45:00+00:59:59", "02:00:00+00:59:59"),
+        ("01:45:00", "02:00:00"),
+    ],
+)
+def test_l4_duration_respects_valid_offsets(tmp_path, start, end):
+    root = tmp_path / "input"
+    save(
+        root / "out/repeat-1/arm-a/run/run_metadata.json",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": f"2026-12-01T{start}",
+            "ended_at": f"2026-12-01T{end}",
+        },
+    )
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "reports")])
+    assert "| 900.000 s |" in generate(args)["tokenless-report_zh.md"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "elapsed"),
+    [
+        ("01:45:00Z", "01:00:00Z", "未测/不适用"),
+        ("01:00:00Z", "02:15:00+02:00", "未测/不适用"),
+        ("01:00:00.000001Z", "01:00:00Z", "未测/不适用"),
+        ("02:00:00+01:00", "01:00:00Z", "0.000 s"),
+        ("02:15:00+02:00", "01:00:00Z", "2700.000 s"),
+    ],
+)
+def test_l4_duration_order_preserves_verified_score(tmp_path, start, end, elapsed):
+    root = l4_snapshot(tmp_path)
+    score_l4_snapshot(root, ["fixture"])
+    save(
+        root / "out/repeat-1/arm-b/run/run_metadata.json",
+        {"started_at": f"2026-12-01T{start}", "ended_at": f"2026-12-01T{end}"},
+    )
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "reports")])
+    for text in generate(args).values():
+        assert "| 1 | 1 | 1 | 100.0% |" in text
+        assert f"| {elapsed} | 官方已评分 |" in text
 
 
 def test_l4_metadata_identity_survives_relocation(tmp_path):
@@ -989,6 +1185,88 @@ def test_missing_prediction_files_are_not_observed_zero(tmp_path):
     assert "未知" in report(rows) and "None" not in report(rows)
 
 
+@pytest.mark.parametrize(
+    "ended_at",
+    [
+        True,
+        "   ",
+        "not-a-time",
+        "2026-12-01",
+        "2026-02-30T00:00:00Z",
+        "2026-12-01T01:45:00+00:60",
+    ],
+)
+def test_l4_invalid_end_time_cannot_establish_completion(tmp_path, ended_at):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(arm / "run/run_metadata.json", {"instance_ids": ["fixture"], "ended_at": ended_at})
+    row = load(tmp_path)[0]
+    assert row.task["selected"] == 1
+    assert row.task["submitted"] is None and row.task["resolved"] is None
+    assert row.task["status"] == "unscored"
+
+
+def test_l4_attempt_complete_only_applies_to_selection(tmp_path):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    manifest = {"instance_ids": ["fixture"], "attempt_complete": True}
+    save(arm / "run/run_metadata.json", manifest)
+    assert load(tmp_path)[0].task["status"] == "unscored"
+    save(arm / "selection.json", manifest)
+    assert load(tmp_path)[0].task["status"] == "completed_no_predictions"
+
+
+def test_l4_metadata_completion_yields_to_a_new_selection(tmp_path):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["fixture"], "ended_at": "2026-12-01T00:00:00.123456789Z"},
+    )
+    row = load(tmp_path)[0]
+    assert row.task["status"] == "completed_no_predictions"
+    assert row.task["submitted"] == row.task["resolved"] == 0
+
+    save(arm / "selection.json", {"instance_ids": ["retry"], "attempt_complete": False})
+    assert load(tmp_path)[0].task["status"] == "unscored"
+
+
+def test_l4_completion_rules_agree_with_the_standalone_collector():
+    import runpy
+
+    from reportgen.l4 import valid_end_time
+
+    benchmark = Path(__file__).resolve().parents[2]
+    script = benchmark / "l4-end-to-end/assets/scripts/analyze_solve_rate.py"
+    collector = runpy.run_path(str(script))["valid_end_time"]
+    for value, expected in [
+        ("2026-12-01T00:00:00Z", True),
+        ("2026-12-01T00:00:00.123456789Z", True),
+        ("2026-12-01t00:00:00z", True),
+        ("2026-12-01 00:00:00-07:30", True),
+        ("2026-12-01T00:00:00+00:60", False),
+        ("2026-12-01T00:00:00-24:00", False),
+        ("20261201T000000Z", False),
+        ("2026-12-01T24:00:00Z", False),
+    ]:
+        assert valid_end_time(value) is collector(value) is expected, value
+
+
+@pytest.mark.parametrize("ended_at", [True, "bad", "2026-12-01T01:45:00+00:60"])
+def test_l4_invalid_duration_cannot_publish_a_score(tmp_path, ended_at):
+    from reportgen.l4 import load
+
+    save(
+        tmp_path / "out/repeat-1/arm-b/run/run_metadata.json",
+        {"instance_ids": ["fixture"], "started_at": "2026-12-01T00:00:00Z", "ended_at": ended_at},
+    )
+    with pytest.raises(ReportError, match="时间记录不可解析"):
+        load(tmp_path)
+
+
 def test_explicit_null_run_id_uses_recorded_id(tmp_path):
     from reportgen.l4 import load
 
@@ -1134,11 +1412,33 @@ def test_l4_scoring_binds_to_current_predictions_and_keeps_timeout(tmp_path):
     (evaluation / ".eval-complete").write_text(digest(predictions.read_text()) + " run\n")
     args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "output")])
     assert "| 2 | 1 | 1 | 50.0% |" in generate(args)["tokenless-report_zh.md"]
+    save(
+        arm / "run/run_metadata.json",
+        {"started_at": "2026-12-01T00:00:00Z", "ended_at": "20261201T004500Z"},
+    )
+    assert "| 2 | 1 | 1 | 50.0% |" in generate(args)["tokenless-report_zh.md"]
     predictions.write_text("{}")
     (arm / "selection.json").write_text(
         '{"instance_ids":["fixture","timeout"],"attempt_complete":false}'
     )
-    assert "未评分" in generate(args)["tokenless-report_zh.md"]
+    assert "| 2 | 0 | 未评分 |" in generate(args)["tokenless-report_zh.md"]
+
+
+def test_l4_legacy_duration_does_not_establish_completion(tmp_path):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(
+        arm / "run/run_metadata.json",
+        {
+            "instance_ids": ["fixture"],
+            "started_at": "2026-12-01T00:00:00Z",
+            "ended_at": "20261201T004500Z",
+        },
+    )
+    row = load(tmp_path)[0]
+    assert row.task["duration_s"] == 2700
+    assert row.task["submitted"] is None and row.task["status"] == "unscored"
 
 
 def test_malformed_l4_usage_is_not_fabricated_zero(tmp_path):
@@ -1426,6 +1726,34 @@ def test_aliases_do_not_inflate_paired_sample_count():
     header = next(line for line in table if line.startswith("| 层 |"))
     columns = [cell.strip(" |") for cell in header.split(" | ")]
     assert cells[0][columns.index("差值95%估计范围")].startswith("样本不足")
+
+
+def test_paired_totals_skip_per_side_summaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        Row(
+            "l2",
+            side,
+            mode,
+            str(i),
+            "code",
+            before,
+            after,
+            input_hash=digest(str(i)),
+            output_hash=digest(str(after)),
+            latency_ms=[i + 1],
+        )
+        for i, (before, left, right) in enumerate([(100, 10, 50), (300, 210, 180)])
+        for side, mode, after in [("tokenless", "default", left), ("headroom", "router", right)]
+    ]
+    # An unpaired input must not contribute to either weighted rate.
+    rows.append(Row("l2", "tokenless", "default", "extra", "code", 700, 0, digest("extra")))
+
+    def unexpected_summary(_rows: list[Row]) -> None:
+        pytest.fail("The paired table only needs the distribution of differences")
+
+    monkeypatch.setattr("reportgen.render.summary", unexpected_summary)
+    line = next(line for line in comparisons(rows) if line.startswith("| L2 |"))
+    assert line.split(" | ")[3:8] == ["2", "45.0%", "42.5%", "15.000", "[-10.0, 40.0]"]
 
 
 @pytest.mark.parametrize(

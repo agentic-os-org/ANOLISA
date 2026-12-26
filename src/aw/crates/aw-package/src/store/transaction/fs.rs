@@ -182,11 +182,7 @@ fn stable(path: &Path, before: &Metadata, after: &Metadata) -> Result<()> {
     require(
         before.dev() == current.dev()
             && before.ino() == current.ino()
-            && before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec(),
+            && crate::store::filesystem::unchanged(before, after),
         format!("package file changed while reading: {}", path.display()),
     )
 }
@@ -398,6 +394,14 @@ fn link_descriptor(file: &File, parent: &File, name: &CString) -> Result<()> {
 }
 
 pub(super) fn move_noreplace(source: &Path, destination: &Path) -> Result<()> {
+    rename_with_flags(source, destination, libc::RENAME_NOREPLACE)
+}
+
+pub(super) fn exchange(source: &Path, destination: &Path) -> Result<()> {
+    rename_with_flags(source, destination, libc::RENAME_EXCHANGE)
+}
+
+fn rename_with_flags(source: &Path, destination: &Path, flags: u32) -> Result<()> {
     let (from, source_name) = parent(source)?;
     let (to, destination_name) = parent(destination)?;
     let source_name = cstring(source_name)?;
@@ -409,7 +413,7 @@ pub(super) fn move_noreplace(source: &Path, destination: &Path) -> Result<()> {
             source_name.as_ptr(),
             to.as_raw_fd(),
             destination_name.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     } != 0
     {
@@ -433,29 +437,6 @@ pub(super) fn link_owned(source: &Path, destination: &Path, expected: &Identity)
     link_descriptor(&source_file, &parent, &name)?;
     parent.sync_all()?;
     require(same(destination, expected)?, "backup file changed")
-}
-
-pub(super) fn exchange(source: &Path, destination: &Path) -> Result<()> {
-    let (from, source_name) = parent(source)?;
-    let (to, destination_name) = parent(destination)?;
-    let source_name = cstring(source_name)?;
-    let destination_name = cstring(destination_name)?;
-    // SAFETY: exchange atomically swaps anchored children; neither namespace entry disappears.
-    if unsafe {
-        libc::renameat2(
-            from.as_raw_fd(),
-            source_name.as_ptr(),
-            to.as_raw_fd(),
-            destination_name.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    from.sync_all()?;
-    to.sync_all()?;
-    Ok(())
 }
 
 pub(super) fn replace(source: &Path, destination: &Path) -> Result<()> {

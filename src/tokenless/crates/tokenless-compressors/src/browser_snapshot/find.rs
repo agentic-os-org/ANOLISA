@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::pw::{ParsedTreeBody, fold_advance, name_continues, parse_find_tree_body};
-use super::{Parsed, is_diff_wrapper};
+use super::{Parsed, is_diff_wrapper, is_find_header_blank_line, is_find_summary_line};
 
 /// Parses a Playwright `browser_find` response, or returns `None` to fail open.
 ///
@@ -12,6 +12,8 @@ use super::{Parsed, is_diff_wrapper};
 /// within each `----`-delimited match block, checks structural section assembly,
 /// and requires unique element references before emitting records; encoding fidelity
 /// is verified afterward by `encode::roundtrip_ok`.
+/// Blank lines can surround the optional summary, which must occupy one
+/// complete `Found … match …:` line.
 pub(crate) fn parse(input: &str) -> Option<Parsed> {
     let mut from = None;
     let mut off = 0;
@@ -23,19 +25,26 @@ pub(crate) fn parse(input: &str) -> Option<Parsed> {
         off += line.len();
     }
     let body_start = from?;
-    let mut aria_start = body_start;
-    let after_result = &input[body_start..];
-    let summary_match = after_result
-        .strip_prefix("Found ")
-        .and_then(|_| after_result.find(":\n"))
-        .filter(|&colon_pos| after_result[..colon_pos].contains(" match"));
-    if let Some(colon_pos) = summary_match {
-        let mut next = colon_pos + 2;
-        while after_result[next..].starts_with('\n') {
-            next += 1;
-        }
-        aria_start = body_start + next;
-    }
+    let skip_blanks = |text: &str| {
+        text.split_inclusive('\n')
+            .take_while(|line| {
+                line.strip_suffix('\n')
+                    .is_some_and(is_find_header_blank_line)
+            })
+            .map(str::len)
+            .sum::<usize>()
+    };
+    let summary_start = body_start + skip_blanks(&input[body_start..]);
+    let summary = input[summary_start..]
+        .split_inclusive('\n')
+        .next()
+        .unwrap_or_default();
+    let aria_start = if summary.strip_suffix('\n').is_some_and(is_find_summary_line) {
+        let summary_end = summary_start + summary.len();
+        summary_end + skip_blanks(&input[summary_end..])
+    } else {
+        summary_start
+    };
     let prefix = input[..aria_start].to_owned();
     let first_non_empty = prefix
         .trim_start_matches('\u{feff}')

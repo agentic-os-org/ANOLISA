@@ -338,6 +338,8 @@ pub enum WsCkptErrorCode {
     CwdScanFailed,
     /// A diff path cannot be represented as UTF-8; fix the filename before retrying.
     UnsupportedWorkspacePath,
+    /// Caller lacks permission (for example peer UID does not own workspace or is not root).
+    PermissionDenied,
 }
 
 /// Opaque identity of one live writable-subvolume generation.
@@ -1322,6 +1324,7 @@ mod tests {
             WsCkptErrorCode::CwdOccupied,
             WsCkptErrorCode::CwdScanFailed,
             WsCkptErrorCode::UnsupportedWorkspacePath,
+            WsCkptErrorCode::PermissionDenied,
         ];
 
         for (idx, code) in codes.iter().enumerate() {

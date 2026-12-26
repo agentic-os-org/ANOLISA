@@ -12,6 +12,21 @@ mod timeouts;
 use super::*;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
+fn git_commit<'a>(options: &[&'a str], message: &'a str) -> Vec<&'a str> {
+    let mut args = vec![
+        "-c",
+        "user.name=AW Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+    ];
+    args.extend_from_slice(options);
+    args.extend(["-qm", message]);
+    args
+}
+
 #[test]
 fn hermes_plugin_checks_launch_revision_before_readiness() {
     let fixture = Fixture::new();
@@ -204,16 +219,14 @@ fn installed_hermes_fixture() -> (Fixture, PathBuf) {
 }
 
 fn command(fixture: &Fixture, profile: &std::path::Path, operation: &str) -> Command {
-    let mut command = fixture.command();
+    let mut command = fixture.agent_command(operation, "hermes");
     command
         .current_dir(profile.parent().unwrap())
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("HOME", profile.parent().unwrap().join("home"))
         .env("PYTHONPATH", &fixture.root)
         .env("TMPDIR", profile.parent().unwrap())
-        .args([operation, "--config"])
-        .arg(fixture.root.join("aw.json"))
-        .args(["--agent", "hermes", "--native-profile"])
+        .arg("--native-profile")
         .arg(profile);
     command
 }
@@ -256,18 +269,7 @@ fn hermes_discovers_metadata_above_the_version_output_limit() {
     assert!(probe.stdout.len() > 4096);
     for args in [
         vec!["init", "-q"],
-        vec![
-            "-c",
-            "user.name=kongche-jbw",
-            "-c",
-            "user.email=kongche.jbw@alibaba-inc.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "fixture",
-        ],
+        git_commit(&["--allow-empty"], "fixture"),
     ] {
         let output = fixture.run({
             let mut command = Command::new("git");

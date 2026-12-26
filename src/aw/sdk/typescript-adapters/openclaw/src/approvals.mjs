@@ -14,16 +14,18 @@ const exec = "openclaw/dist/bash-tools-B2oth0P7.mjs";
 const runtime = "openclaw/dist/bash-tools.exec-runtime-DO1dSeBv.mjs";
 const host = "openclaw/dist/host-S-RnY5QX.mjs";
 const spawnUtils = "openclaw/dist/spawn-utils-BqNqLiIK.mjs";
+const child = "openclaw/dist/child-WoujtRwa.mjs";
+const executionContext = "openclaw/dist/tool-execution-context-C6v2UVPI.mjs";
 const files = {
   [host]: "abdf6d06682f4e658b601d4bd636f4a3771af64980dcc4c23a25b0fdd6ab9b77",
   [spawnUtils]: "bbf0e2fc51e288c5274ba9d7f19e0a872f7ad5ee433f2c11cac4c96d0d62dec5",
   "openclaw/dist/supervisor-Dye57EtO.mjs": "330c799940b1db91a512bd6726f288cf9bdc4e3d60efa3fa5a65a7e5df1dd7fd",
-  "openclaw/dist/child-WoujtRwa.mjs": "4b85e7ac2e0cda0d8a1a2990ce5424d530db78be2eb7ef7d605a22117bf8b085",
+  [child]: "4b85e7ac2e0cda0d8a1a2990ce5424d530db78be2eb7ef7d605a22117bf8b085",
   [runtime]: "9d84be828ba5c7ea565b1b006e52cdcbf58d448d83b576ee0a33c3307868b7c7",
   "openclaw/openclaw.mjs": "4dd36d2ed0cb154456c4a09a951a2e8f2508a5dd6ff2fe0688d4e1c8f773fcb5",
   "openclaw/dist/agent-core-DG5aPUnb.mjs": "96221c65ea8e15d6499ca9f817e5d7629151b42c6d9742000791f2f48f2cebcd",
   "openclaw/dist/agent-tools.before-tool-call-D6M7yTR3.mjs": "d2d7ac072f05c1a816be4e50d9ad32f3205e1d312ae0a2a2fc029218dd67a171",
-  "openclaw/dist/tool-execution-context-C6v2UVPI.mjs": "17e1286b50ee915fa28d5741614a48295994c978e4a64b77ea6b163f674a0082",
+  [executionContext]: "17e1286b50ee915fa28d5741614a48295994c978e4a64b77ea6b163f674a0082",
   "@openclaw/ai/dist/transports.mjs": "038e2c72e79a3e1c9d06e9c5f3a61a13acc297e1026696da24fee634a3bc4abc",
   [model]: "fa04ec26835dcc7afdf1ecb8e89a5d7299222b55cc15a778fcfacfd417123287",
   [exec]: "5c92ef9d8bea5db6a64d2a0b6fecf43c060886e3fddcc80d450472c69974d916",
@@ -192,11 +194,14 @@ export async function installOpenClawExecApprovals(options) {
   if (owner || closed || typeof options.onApprovalRequested !== "function") deny();
   const modules = verifyInstall(realpathSync(process.argv[1]));
   const configured = await loadConfiguration({ ...options, profile, requiresService: true });
-  ({ t: currentCall } = await import(pathToFileURL(join(modules, "openclaw/dist/tool-execution-context-C6v2UVPI.mjs"))));
+  ({ t: currentCall } = await import(pathToFileURL(join(modules, executionContext))));
+  function patch(name, options) {
+    installVerifiedPatch({ ...options, target: "/node_modules/" + name, digest: files[name] });
+  }
   function guardModule(name, hooks, edits) {
     const first = readFileSync(join(modules, name), "utf8").split("\n", 1)[0];
     const header = "import { " + hooks.join(", ") + " } from " + JSON.stringify(import.meta.url) + ";\n";
-    installVerifiedPatch({ target: "/node_modules/" + name, digest: files[name],
+    patch(name, {
       patches: [
         { anchor: first, replacement: header + first },
         ...edits.map(([anchor, guard]) => ({ anchor, replacement: guard + "\n" + anchor })),
@@ -224,17 +229,17 @@ export async function installOpenClawExecApprovals(options) {
   // A service-child relay launches a second child in another process. It has no
   // directory-binding handoff, so only the ordinary shell launcher is admitted.
   const relay = "function prepareServiceChildRelay(params) {";
-  const child = "openclaw/dist/child-WoujtRwa.mjs";
-  installVerifiedPatch({ target: "/node_modules/" + child, digest: files[child], anchor: relay,
+  patch(child, {
+    anchor: relay,
     replacement: relay + '\nif (params.cwd?.awExecDirectory) throw Error("OpenClaw approval requires a direct shell launcher");',
   });
   const brokerArgv = "resolveRuntimeWorkerArgv(spawnBrokerWorkerUrl)";
-  installVerifiedPatch({ target: "/node_modules/" + host, digest: files[host],
+  patch(host, {
     anchor: brokerArgv, replacement: `["--import", ${JSON.stringify(spawnModule)}, ...${brokerArgv}]`,
   });
   const direct = ": spawn(command, args, options);";
   const first = readFileSync(join(modules, spawnUtils), "utf8").split("\n", 1)[0];
-  installVerifiedPatch({ target: "/node_modules/" + spawnUtils, digest: files[spawnUtils],
+  patch(spawnUtils, {
     patches: [
       { anchor: first, replacement: `import { launchExec } from ${JSON.stringify(spawnModule)};\n${first}` },
       { anchor: direct, replacement: ": launchExec(command, args, options);" },
@@ -242,8 +247,7 @@ export async function installOpenClawExecApprovals(options) {
   });
   // Carry the attested identity in the native cwd slot. A launcher without the
   // pinned guard cannot interpret this object as a pathname.
-  installVerifiedPatch({
-    target: "/node_modules/" + runtime, digest: files[runtime],
+  patch(runtime, {
     onPatched({ url }) {
       if (fileURLToPath(url) !== join(modules, runtime)) deny();
       spawnGuardReady = true;

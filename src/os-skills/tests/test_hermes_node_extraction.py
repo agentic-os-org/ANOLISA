@@ -71,6 +71,33 @@ class HermesNodeExtractionTest(unittest.TestCase):
             self.assertEqual(list((commands / "npx").iterdir()), [])
             self.assertTrue((home / ".hermes/node/bin/node").is_file())
 
+    def test_check_node_broken_managed_runtime_preserves_occupied_path_and_path_env(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home, bindir = Path(root), Path(root) / "empty-bin"
+            managed_bin = home / ".hermes/node/bin"
+            bindir.mkdir()
+            managed_bin.mkdir(parents=True)
+            broken_node = managed_bin / "node"
+            broken_node.write_text("#!/bin/sh\necho broken >&2\nexit 127\n", encoding="utf-8")
+            broken_node.chmod(0o755)
+            source = SCRIPT.read_text(encoding="utf-8")
+            check_start, install_start = source.index("check_node() {"), source.index("install_node() {")
+            check_fn = source[check_start : source.index("\n}", check_start) + 2]
+            install_fn = source[install_start : source.index("\n}", install_start) + 2]
+            script = (
+                f"set -e\n{check_fn}\n{install_fn}\n"
+                'DISTRO=linux OS=linux NODE_VERSION=22 HAS_NODE=true HERMES_HOME="$HOME/.hermes"\n'
+                'log_info() { echo "INFO: $1"; }; log_success() { echo "SUCCESS: $1"; }; log_warn() { echo "WARN: $1"; }\n'
+                'check_node\necho "continued=$HAS_NODE"\necho "final_path=$PATH"\n'
+            )
+            result = subprocess.run(["/bin/bash", "-c", script], cwd=home, capture_output=True, text=True, env={"PATH": str(bindir), "HOME": str(home), "LC_ALL": "C"}, timeout=10, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("continued=false", result.stdout)
+            self.assertIn(f"final_path={bindir}", result.stdout)
+            self.assertNotIn(str(managed_bin), result.stdout.split("final_path=", 1)[1])
+            self.assertIn("Keeping existing path", result.stdout)
+            self.assertTrue(broken_node.is_file())
+
     def run_install(
         self,
         home: Path,

@@ -1,7 +1,5 @@
-#[path = "../../tests/support/session_dir.rs"]
-mod session_dir;
 use super::*;
-use session_dir::SessionDir;
+use crate::test_session_dir::SessionDir;
 use std::cell::Cell;
 
 fn start() -> Value {

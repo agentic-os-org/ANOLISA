@@ -835,6 +835,123 @@ fn test_description_truncation_with_stash() {
 }
 
 #[test]
+fn description_limits_with_stash() {
+    use tokenless_ccr::{InMemoryStore, recovery_hashes};
+
+    let schema = |function_len, parameter_len| {
+        json!({
+            "function": {
+                "name": "lookup",
+                "description": "界".repeat(function_len),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "語".repeat(parameter_len)}}
+                }
+            }
+        })
+    };
+
+    for (recovery, lengths) in [
+        (RecoveryMethod::Shell, [(175, 79), (176, 80), (256, 160)]),
+        (
+            RecoveryMethod::tool("tokenless_retrieve").unwrap(),
+            [(159, 63), (160, 64), (256, 160)],
+        ),
+    ] {
+        let store = Arc::new(InMemoryStore::new());
+        let compressor = SchemaCompressor::new()
+            .with_stash_store(store.clone())
+            .with_recovery(recovery.clone());
+
+        for (func_len, param_len) in lengths {
+            let input = schema(func_len, param_len);
+            assert_eq!(compressor.compress(&input), input, "{recovery:?}");
+        }
+        let at_limit = "A".repeat(256);
+        let with_markdown = format!("  {at_limit} `ignored_illustration`\n");
+        assert_eq!(
+            compressor.truncate_description(&with_markdown, 256),
+            at_limit,
+            "{recovery:?}"
+        );
+        assert_eq!(compressor.stash_writes(), 0);
+
+        let input = schema(257, 161);
+        let output = compressor.compress(&input);
+        for (path, limit) in [
+            ("/function/description", 256),
+            ("/function/parameters/properties/query/description", 160),
+        ] {
+            let desc = output.pointer(path).and_then(Value::as_str).unwrap();
+            assert!(desc.chars().count() <= limit, "{recovery:?} {path}");
+            let hashes = recovery_hashes(desc, &recovery);
+            assert_eq!(hashes.len(), 1, "{recovery:?} {path}");
+            assert!(desc.ends_with(&truncation_suffix_for(hashes[0], &recovery)));
+            assert_eq!(
+                store.retrieve(hashes[0]).unwrap().as_deref(),
+                input.pointer(path).and_then(Value::as_str)
+            );
+        }
+        assert_eq!(compressor.stash_writes(), 2);
+    }
+}
+
+#[test]
+fn description_uses_full_limit_after_stash_write_failure() {
+    use tokenless_ccr::StashError;
+
+    struct FailingStore;
+
+    impl StashStore for FailingStore {
+        fn stash(&self, _payload: &str) -> Result<StashWrite, StashError> {
+            Err(StashError::Backend("simulated write failure".into()))
+        }
+
+        fn retrieve(&self, _hash: &str) -> Result<Option<String>, StashError> {
+            Ok(None)
+        }
+
+        fn len(&self) -> usize {
+            0
+        }
+
+        fn evict_expired(&self) -> Result<usize, StashError> {
+            Ok(0)
+        }
+
+        fn delete(&self, _hash: &str, _generation: u64) -> Result<bool, StashError> {
+            Ok(false)
+        }
+    }
+
+    let compressor = SchemaCompressor::new().with_stash_store(Arc::new(FailingStore));
+    assert_eq!(
+        compressor.truncate_description(&"A".repeat(257), 256),
+        "A".repeat(256)
+    );
+    assert_eq!(compressor.stash_writes(), 0);
+    assert_eq!(compressor.stash_errors(), 1);
+}
+
+#[test]
+fn description_limit_too_small_for_stash_suffix() {
+    use tokenless_ccr::{InMemoryStore, truncation_suffix_char_len};
+
+    let store = Arc::new(InMemoryStore::new());
+    let compressor = SchemaCompressor::new().with_stash_store(store);
+    let suffix_len = truncation_suffix_char_len();
+    for limit in [suffix_len - 1, suffix_len] {
+        let at_limit = "A".repeat(limit);
+        assert_eq!(compressor.truncate_description(&at_limit, limit), at_limit);
+        assert_eq!(
+            compressor.truncate_description(&"A".repeat(limit + 1), limit),
+            at_limit
+        );
+    }
+    assert_eq!(compressor.stash_writes(), 0);
+}
+
+#[test]
 fn direct_schema_stash_single_retrieve() {
     // Regression test: direct schema with description > func_desc_max_len must
     // stash exactly once. The retrieved value must be the verbatim original —

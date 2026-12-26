@@ -8,8 +8,7 @@ from unittest.mock import patch
 
 from aw_sdk.profile_source import ProfileSource
 from aw_sdk.sources import LanguageSource
-from test_profile_eval import document, field
-from test_profile_source import load_module, tool_target
+from profile_fixture import document, field, load_module, tool_target
 
 
 async def main(endpoint: str, policy: str, aw: str) -> None:

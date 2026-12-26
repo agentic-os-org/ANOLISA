@@ -159,6 +159,9 @@ jobs:
           if echo "$CHANGED" | grep -q "^src/agent-sec-core/"; then
             AGENT_SEC=true
           fi
+          if echo "$CHANGED" | grep -q '^src/agentsight/src/bpf/vmlinux_x86.h$'; then
+            AGENT_SEC=true
+          fi
           if echo "$CHANGED" | grep -q "^src/agentsight/"; then
             AGENTSIGHT=true
           fi
@@ -310,6 +313,20 @@ jobs:
     runs-on: anolisa-k8s-general-ci-x64
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /scripts/check-component-versions.py
+            /tests/test-check-component-versions.sh
+            Cargo.toml
+            component*.toml*
+            /deprecated/copilot-shell/package.json
+            /src/agent-memory/adapters/**/*.json
+            /src/agent-memory/config/
+            /src/agent-sec-core/openclaw-plugin/package.json
+            /src/os-skills/cosh-extension.json
+            /src/tokenless/adapters/**/*.in
+            /src/ws-ckpt/src/plugins/openclaw/package*.json
+          sparse-checkout-cone-mode: false
 
       - name: Check component version metadata
         run: python3 scripts/check-component-versions.py
@@ -322,6 +339,23 @@ jobs:
     runs-on: anolisa-k8s-general-ci-x64
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /LICENSE
+            /scripts/
+            /tests/test-build*.sh
+            Cargo.toml
+            rust-toolchain.toml
+            component.toml*
+            Makefile
+            /providers/*/capabilities.json
+            /providers/*/packaging/*.mk
+            /src/aw/packaging/*.mk
+            /src/agent-sec-core/LICENSE
+            /src/agent-sec-core/packaging/
+            /src/agent-sec-core/cosh-extension/hooks/
+            /src/agent-sec-core/tests/v2/packaging/
+          sparse-checkout-cone-mode: false
 
       - name: Test build orchestration, prerequisites and runtime preflight
         run: |
@@ -334,6 +368,8 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.agent_sec_core == 'true'
     uses: ./.github/workflows/ci-sec-core.yaml
+    with:
+      run_cgroup_probe: true
     secrets:
       CI_SCCACHE_REDIS_WRITER_PASSWORD: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
 

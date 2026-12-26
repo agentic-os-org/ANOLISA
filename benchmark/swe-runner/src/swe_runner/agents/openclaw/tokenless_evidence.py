@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shlex
+from dataclasses import dataclass
 from pathlib import Path
 
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
@@ -35,8 +38,8 @@ from swe_runner.agents.openclaw.evidence_probes import (
     read_json_lines,
     safe_int,
     string_bool,
+    write_evidence_json,
 )
-from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.run.io.artifacts import RunArtifacts
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,682 @@ _RESPONSE_COMPRESSION_MARKERS = (
     "tokenless: response compression",
     "[tokenless:response",
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_MAX_SAMPLE_LINE_CHARS = 500
+_SHELL_PREFIX_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do"})
+_ENV_VALUE_SHORT_OPTIONS = frozenset({"u", "C", "S", "a"})
+_ENV_VALUE_LONG_OPTIONS = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
+_HEREDOC_DELIMITER_BREAK_CHARS = frozenset({" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"})
+_MAX_PARSE_DEPTH = 64
+
+
+@dataclass(frozen=True)
+class _PendingHeredoc:
+    delimiter: str
+    strip_tabs: bool
+    quoted: bool
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+
+
+def _extract_exec_command(arguments: object) -> str | None:
+    if isinstance(arguments, str):
+        stripped = arguments.strip().lstrip("\ufeff")
+        if not stripped:
+            return None
+        try:
+            arguments = json.loads(stripped)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(arguments, dict):
+        return None
+    command = arguments.get("command")
+    return command if isinstance(command, str) else None
+
+
+def _is_env_assignment(token: str) -> bool:
+    if "=" not in token or token.startswith("="):
+        return False
+    name, _ = token.split("=", 1)
+    return name.isidentifier()
+
+
+def _command_basename(token: str) -> str | None:
+    if not token or token.endswith(("/", "\\")):
+        return None
+    slash = max(token.rfind("/"), token.rfind("\\"))
+    return token[slash + 1 :] if slash >= 0 else token
+
+
+def _is_env_executable(name: str) -> bool:
+    return name == "env" or name.lower() == "env.exe"
+
+
+def _is_rtk_executable(name: str) -> bool:
+    return name == "rtk" or name.lower() == "rtk.exe"
+
+
+def _is_tokenless_executable(name: str) -> bool:
+    return name == "tokenless" or name.lower() == "tokenless.exe"
+
+
+def _skip_env_wrapper(tokens: list[str], idx: int) -> int:
+    """Advance past ``env`` plus its options and environment assignments."""
+    idx += 1
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "--":
+            return idx + 1
+        if token == "-":
+            idx += 1
+            continue
+        if token in _ENV_VALUE_LONG_OPTIONS:
+            idx += 2
+            continue
+        if token.startswith("--"):
+            idx += 1
+            continue
+        if token.startswith("-") and len(token) > 1:
+            option_chars = token[1:]
+            value_idx = next((pos for pos, ch in enumerate(option_chars) if ch in _ENV_VALUE_SHORT_OPTIONS), None)
+            if value_idx is not None and value_idx == len(option_chars) - 1:
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if _is_env_assignment(token):
+            idx += 1
+            continue
+        break
+    return idx
+
+
+def _consume_single_quoted(command: str, start: int) -> int:
+    """Return the index right after a single-quoted span starting at ``start``."""
+    end = command.find("'", start + 1)
+    return len(command) if end == -1 else end + 1
+
+
+def _consume_ansi_c_quoted(command: str, start: int) -> int:
+    """Return the index right after a ``$'...'`` span starting at ``start``."""
+    i = start + 2
+    length = len(command)
+    while i < length:
+        ch = command[i]
+        if ch == "\\":
+            i += 2 if i + 1 < length else 1
+            continue
+        if ch == "'":
+            return i + 1
+        i += 1
+    return length
+
+
+def _parse_heredoc_spec(command: str, start: int) -> tuple[_PendingHeredoc | None, int]:
+    """Parse ``<<`` / ``<<-`` plus its delimiter word starting at ``start``."""
+    length = len(command)
+    strip_tabs = start + 2 < length and command[start + 2] == "-"
+    pos = start + 3 if strip_tabs else start + 2
+
+    while pos < length:
+        if command[pos] in (" ", "\t"):
+            pos += 1
+            continue
+        if command[pos] == "\\" and pos + 1 < length and command[pos + 1] == "\n":
+            pos += 2
+            continue
+        break
+
+    delim_chars: list[str] = []
+    quoted = False
+    saw_token = False
+
+    while pos < length:
+        ch = command[pos]
+        if ch in _HEREDOC_DELIMITER_BREAK_CHARS:
+            break
+        if ch == "\\":
+            if pos + 1 < length and command[pos + 1] == "\n":
+                pos += 2
+                continue
+            saw_token = True
+            quoted = True
+            if pos + 1 < length:
+                delim_chars.append(command[pos + 1])
+                pos += 2
+            else:
+                pos += 1
+            continue
+        saw_token = True
+        if ch == "'":
+            quoted = True
+            pos += 1
+            while pos < length and command[pos] != "'":
+                delim_chars.append(command[pos])
+                pos += 1
+            if pos < length:
+                pos += 1
+            continue
+        if ch == '"':
+            quoted = True
+            pos += 1
+            while pos < length and command[pos] != '"':
+                if command[pos] == "\\" and pos + 1 < length:
+                    nxt = command[pos + 1]
+                    if nxt == "\n":
+                        pos += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        delim_chars.append(nxt)
+                        pos += 2
+                        continue
+                delim_chars.append(command[pos])
+                pos += 1
+            if pos < length:
+                pos += 1
+            continue
+        delim_chars.append(ch)
+        pos += 1
+
+    if not saw_token:
+        return None, pos
+    return _PendingHeredoc(delimiter="".join(delim_chars), strip_tabs=strip_tabs, quoted=quoted), pos
+
+
+def _consume_backtick(
+    command: str,
+    start: int,
+    *,
+    in_double: bool,
+    segments: list[str],
+    depth: int,
+) -> int:
+    """Consume a backtick command substitution starting at ``start``."""
+    length = len(command)
+    i = start + 1
+    inner: list[str] = []
+    escapable = ("$", "`", "\\", '"') if in_double else ("$", "`", "\\")
+    closed = False
+
+    while i < length:
+        ch = command[i]
+        if ch == "\\":
+            if i + 1 < length:
+                nxt = command[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt in escapable:
+                    inner.append(nxt)
+                    i += 2
+                    continue
+            inner.append("\\")
+            i += 1
+            continue
+        if ch == "`":
+            closed = True
+            i += 1
+            break
+        inner.append(ch)
+        i += 1
+
+    if closed and inner and depth < _MAX_PARSE_DEPTH:
+        _scan_shell_segments("".join(inner), 0, stop_on_rparen=False, segments=segments, depth=depth + 1)
+    return i
+
+
+def _consume_double_quoted(
+    command: str,
+    start: int,
+    *,
+    segments: list[str],
+    depth: int,
+) -> tuple[str, int]:
+    """Consume a double-quoted string starting at ``start``, extracting nested expansions."""
+    length = len(command)
+    i = start + 1
+    out: list[str] = ['"']
+    inner_segments: list[str] = []
+    closed = False
+
+    while i < length:
+        ch = command[i]
+        if ch == "\\":
+            if i + 1 < length:
+                nxt = command[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                out.append("\\")
+                out.append(nxt)
+                i += 2
+                continue
+            out.append("\\")
+            i += 1
+            break
+        if ch == '"':
+            out.append('"')
+            closed = True
+            i += 1
+            break
+        if ch == "$" and i + 1 < length and command[i + 1] == "(":
+            i = _consume_dollar_paren(command, i, segments=inner_segments, depth=depth + 1)
+            out.append("_")
+            continue
+        if ch == "`":
+            i = _consume_backtick(command, i, in_double=True, segments=inner_segments, depth=depth + 1)
+            out.append("_")
+            continue
+        out.append(ch)
+        i += 1
+
+    if closed:
+        segments.extend(inner_segments)
+    return "".join(out), i
+
+
+def _try_consume_arithmetic(
+    command: str,
+    start: int,
+    *,
+    segments: list[str],
+    depth: int,
+) -> int | None:
+    """Consume ``$((...))`` arithmetic expansion if closed with ``))``; return ``None`` otherwise."""
+    length = len(command)
+    i = start + 3
+    paren_depth = 1
+    arith_segments: list[str] = []
+
+    while i < length:
+        ch = command[i]
+        if ch == "\\":
+            i += 2 if i + 1 < length else 1
+            continue
+        if ch == "'":
+            i = _consume_single_quoted(command, i)
+            continue
+        if ch == '"':
+            _, i = _consume_double_quoted(command, i, segments=arith_segments, depth=depth + 1)
+            continue
+        if ch == "$" and i + 1 < length and command[i + 1] == "(":
+            i = _consume_dollar_paren(command, i, segments=arith_segments, depth=depth + 1)
+            continue
+        if ch == "`":
+            i = _consume_backtick(command, i, in_double=False, segments=arith_segments, depth=depth + 1)
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                if i + 1 < length and command[i + 1] == ")":
+                    segments.extend(arith_segments)
+                    return i + 2
+                return None
+            i += 1
+            continue
+        i += 1
+    return None
+
+
+def _consume_dollar_paren(
+    command: str,
+    start: int,
+    *,
+    segments: list[str],
+    depth: int,
+) -> int:
+    """Consume ``$(...)`` or ``$((...))`` starting at ``start``."""
+    length = len(command)
+    if depth >= _MAX_PARSE_DEPTH:
+        return length
+    if start + 2 < length and command[start + 2] == "(":
+        arith_end = _try_consume_arithmetic(command, start, segments=segments, depth=depth)
+        if arith_end is not None:
+            return arith_end
+
+    inner_segments: list[str] = []
+    end_idx, closed = _scan_shell_segments(
+        command,
+        start + 2,
+        stop_on_rparen=True,
+        segments=inner_segments,
+        depth=depth + 1,
+    )
+    if closed:
+        segments.extend(inner_segments)
+    return end_idx
+
+
+def _scan_unquoted_heredoc_body(body: str, *, segments: list[str], depth: int) -> None:
+    """Extract only command substitutions from an unquoted heredoc body."""
+    if depth >= _MAX_PARSE_DEPTH:
+        return
+    length = len(body)
+    i = 0
+    while i < length:
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 < length and body[i + 1] in ("$", "`", "\\", "\n"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "$" and i + 1 < length and body[i + 1] == "(":
+            i = _consume_dollar_paren(body, i, segments=segments, depth=depth + 1)
+            continue
+        if ch == "`":
+            i = _consume_backtick(body, i, in_double=False, segments=segments, depth=depth + 1)
+            continue
+        i += 1
+
+
+def _consume_heredoc_body(
+    command: str,
+    start: int,
+    spec: _PendingHeredoc,
+    *,
+    segments: list[str],
+    depth: int,
+) -> int:
+    """Consume one heredoc body starting at ``start`` until its closing delimiter line."""
+    length = len(command)
+    i = start
+    body_chunks: list[str] = []
+
+    while i < length:
+        nl = command.find("\n", i)
+        line_end = nl if nl != -1 else length
+        raw_line = command[i:line_end]
+        i = nl + 1 if nl != -1 else length
+
+        line_no_cr = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        candidate = line_no_cr.lstrip("\t") if spec.strip_tabs else line_no_cr
+        if candidate == spec.delimiter:
+            break
+        if not spec.quoted:
+            body_chunks.append(raw_line)
+            if nl != -1:
+                body_chunks.append("\n")
+
+    if not spec.quoted and body_chunks:
+        _scan_unquoted_heredoc_body("".join(body_chunks), segments=segments, depth=depth + 1)
+    return i
+
+
+def _consume_array_literal(
+    command: str,
+    start: int,
+    *,
+    segments: list[str],
+    depth: int,
+) -> int:
+    """Consume a bash array assignment ``(...)`` starting at ``start``."""
+    length = len(command)
+    i = start + 1
+    paren_depth = 1
+    at_word_start = True
+    inner_segments: list[str] = []
+
+    while i < length and paren_depth > 0:
+        ch = command[i]
+        if ch == "\\":
+            i += 2 if i + 1 < length else 1
+            at_word_start = False
+            continue
+        if ch == "'":
+            i = _consume_single_quoted(command, i)
+            at_word_start = False
+            continue
+        if ch == '"':
+            _, i = _consume_double_quoted(command, i, segments=inner_segments, depth=depth + 1)
+            at_word_start = False
+            continue
+        if ch == "$" and i + 1 < length and command[i + 1] == "'":
+            i = _consume_ansi_c_quoted(command, i)
+            at_word_start = False
+            continue
+        if ch == "$" and i + 1 < length and command[i + 1] == "(":
+            i = _consume_dollar_paren(command, i, segments=inner_segments, depth=depth + 1)
+            at_word_start = False
+            continue
+        if ch == "`":
+            i = _consume_backtick(command, i, in_double=False, segments=inner_segments, depth=depth + 1)
+            at_word_start = False
+            continue
+        if ch == "#" and at_word_start:
+            while i < length and command[i] != "\n":
+                i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            at_word_start = True
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth -= 1
+            at_word_start = False
+            i += 1
+            continue
+        at_word_start = ch in (" ", "\t", "\r", "\n")
+        i += 1
+    if paren_depth == 0:
+        segments.extend(inner_segments)
+    return i
+
+
+def _scan_shell_segments(
+    command: str,
+    start: int,
+    *,
+    stop_on_rparen: bool,
+    segments: list[str],
+    depth: int,
+    pending_heredocs: list[_PendingHeredoc] | None = None,
+) -> tuple[int, bool]:
+    """Scan POSIX shell command text into executable simple-command segments."""
+    if depth >= _MAX_PARSE_DEPTH:
+        return len(command), False
+
+    current: list[str] = []
+    at_word_start = True
+    heredocs = pending_heredocs if pending_heredocs is not None else []
+    i = start
+    length = len(command)
+
+    def _flush() -> None:
+        segment = "".join(current).strip()
+        if segment:
+            segments.append(segment)
+        current.clear()
+
+    while i < length:
+        ch = command[i]
+        if ch == "\\":
+            if i + 1 < length and command[i + 1] == "\n":
+                i += 2
+                continue
+            current.append(ch)
+            if i + 1 < length:
+                current.append(command[i + 1])
+                i += 2
+            else:
+                i += 1
+            at_word_start = False
+            continue
+        if ch == "'":
+            end_idx = _consume_single_quoted(command, i)
+            current.append(command[i:end_idx])
+            i = end_idx
+            at_word_start = False
+            continue
+        if ch == '"':
+            chunk, i = _consume_double_quoted(command, i, segments=segments, depth=depth)
+            current.append(chunk)
+            at_word_start = False
+            continue
+        if ch == "$" and i + 1 < length and command[i + 1] == "'":
+            i = _consume_ansi_c_quoted(command, i)
+            current.append("_")
+            at_word_start = False
+            continue
+        if ch == "$" and i + 1 < length and command[i + 1] == "(":
+            i = _consume_dollar_paren(command, i, segments=segments, depth=depth)
+            current.append("_")
+            at_word_start = False
+            continue
+        if ch == "`":
+            i = _consume_backtick(command, i, in_double=False, segments=segments, depth=depth)
+            current.append("_")
+            at_word_start = False
+            continue
+        if ch == "#" and at_word_start:
+            while i < length and command[i] != "\n":
+                i += 1
+            continue
+        if ch == "<" and i + 1 < length and command[i + 1] == "<":
+            if i + 2 < length and command[i + 2] == "<":
+                current.append("<<<")
+                i += 3
+                at_word_start = True
+                continue
+            spec, i = _parse_heredoc_spec(command, i)
+            if spec is not None:
+                heredocs.append(spec)
+            current.append(" ")
+            at_word_start = True
+            continue
+        if ch == "\n":
+            _flush()
+            at_word_start = True
+            i += 1
+            if heredocs:
+                queued = list(heredocs)
+                heredocs.clear()
+                for spec in queued:
+                    i = _consume_heredoc_body(command, i, spec, segments=segments, depth=depth)
+            continue
+        if ch == ";":
+            _flush()
+            at_word_start = True
+            i += 1
+            continue
+        if ch == ")" and stop_on_rparen:
+            _flush()
+            return i + 1, True
+        if ch == "(":
+            if current and current[-1] == "=":
+                i = _consume_array_literal(command, i, segments=segments, depth=depth)
+                current.append("()")
+                at_word_start = False
+                continue
+            if current and current[-1] in ("<", ">"):
+                inner_segments: list[str] = []
+                end_idx, closed = _scan_shell_segments(
+                    command,
+                    i + 1,
+                    stop_on_rparen=True,
+                    segments=inner_segments,
+                    depth=depth + 1,
+                )
+                if closed:
+                    segments.extend(inner_segments)
+                current.append("_")
+                i = end_idx
+                at_word_start = False
+                continue
+            if at_word_start:
+                _flush()
+                i, _ = _scan_shell_segments(
+                    command,
+                    i + 1,
+                    stop_on_rparen=True,
+                    segments=segments,
+                    depth=depth + 1,
+                    pending_heredocs=heredocs,
+                )
+                at_word_start = True
+                continue
+        if ch == "|":
+            _flush()
+            i += 2 if i + 1 < length and command[i + 1] in ("|", "&") else 1
+            at_word_start = True
+            continue
+        if ch == "&":
+            prev_char = current[-1] if current else ""
+            next_char = command[i + 1] if i + 1 < length else ""
+            if prev_char in (">", "<") or next_char == ">":
+                current.append(ch)
+                at_word_start = False
+                i += 1
+                continue
+            _flush()
+            i += 2 if next_char == "&" else 1
+            at_word_start = True
+            continue
+        if ch in (" ", "\t", "\r"):
+            current.append(ch)
+            at_word_start = True
+            i += 1
+            continue
+
+        current.append(ch)
+        at_word_start = False
+        i += 1
+
+    _flush()
+    return i, False
+
+
+def _split_shell_segments(command: str) -> list[str]:
+    """Split a POSIX shell command into executable simple-command segments."""
+    segments: list[str] = []
+    _scan_shell_segments(command, 0, stop_on_rparen=False, segments=segments, depth=0)
+    return segments
+
+
+def _segment_invokes_rtk(segment: str) -> bool:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+
+    idx = 0
+    while idx < len(tokens) and tokens[idx] in _SHELL_PREFIX_KEYWORDS:
+        idx += 1
+
+    while idx < len(tokens):
+        token = tokens[idx]
+        if _is_env_assignment(token):
+            idx += 1
+            continue
+        base = _command_basename(token)
+        if base is not None and _is_env_executable(base):
+            idx = _skip_env_wrapper(tokens, idx)
+            continue
+        break
+
+    if idx >= len(tokens):
+        return False
+
+    base = _command_basename(tokens[idx])
+    if base is None:
+        return False
+    if _is_rtk_executable(base):
+        return True
+    if _is_tokenless_executable(base):
+        return idx + 1 < len(tokens) and tokens[idx + 1] == "rtk"
+    return False
+
+
+def _is_rtk_command(command: str) -> bool:
+    """Return whether any shell command segment invokes RTK directly or via ``tokenless rtk``."""
+    return any(_segment_invokes_rtk(segment) for segment in _split_shell_segments(command))
 
 
 def _summarize_session_jsonl(path: Path | None) -> dict[str, object]:
@@ -101,36 +780,40 @@ def _summarize_session_jsonl(path: Path | None) -> dict[str, object]:
             if part.get("name") != "exec":
                 continue
             summary["exec_tool_call_count"] = safe_int(summary["exec_tool_call_count"]) + 1
-            arguments = part.get("arguments")
-            command = arguments.get("command") if isinstance(arguments, dict) else None
-            if isinstance(command, str):
-                if command.strip().startswith("rtk "):
+            command = _extract_exec_command(part.get("arguments"))
+            if command is not None:
+                if _is_rtk_command(command):
                     summary["rtk_command_count"] = safe_int(summary["rtk_command_count"]) + 1
                 if len(sample_exec_commands) < 3:
-                    sample_exec_commands.append(command[:500])
+                    sample_exec_commands.append(command[:_MAX_SAMPLE_LINE_CHARS])
 
     summary["sample_exec_commands"] = sample_exec_commands
     return summary
 
 
-def _raw_output_tokenless_summary(raw_output: str) -> dict[str, object]:
-    marker_lines = [line for line in raw_output.splitlines() if any(marker in line for marker in _TOKENLESS_MARKERS)]
+def _raw_output_tokenless_summary(raw_output: str | None) -> dict[str, object]:
+    raw_text = raw_output if isinstance(raw_output, str) else ""
+    cleaned_lines = [_strip_ansi(line) for line in raw_text.splitlines()]
+    cleaned_text = "\n".join(cleaned_lines)
+    marker_lines = [line for line in cleaned_lines if any(marker in line for marker in _TOKENLESS_MARKERS)]
     rtk_rewrite_lines = [
-        line for line in raw_output.splitlines() if any(marker in line for marker in _RTK_REWRITE_MARKERS)
+        line for line in cleaned_lines if any(marker in line for marker in _RTK_REWRITE_MARKERS)
     ]
     response_compression_lines = [
         line
-        for line in raw_output.splitlines()
+        for line in cleaned_lines
         if any(marker in line for marker in _RESPONSE_COMPRESSION_MARKERS)
     ]
     return {
-        "plugin_registered": "[tokenless] OpenClaw plugin registered" in raw_output,
+        "plugin_registered": "[tokenless] OpenClaw plugin registered" in cleaned_text,
         "rtk_rewrite": bool(rtk_rewrite_lines),
         "response_compression": bool(response_compression_lines),
         "marker_line_count": len(marker_lines),
-        "sample_marker_lines": marker_lines[:5],
-        "sample_rtk_rewrite_lines": rtk_rewrite_lines[:3],
-        "sample_response_compression_lines": response_compression_lines[:3],
+        "sample_marker_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in marker_lines[:5]],
+        "sample_rtk_rewrite_lines": [line[:_MAX_SAMPLE_LINE_CHARS] for line in rtk_rewrite_lines[:3]],
+        "sample_response_compression_lines": [
+            line[:_MAX_SAMPLE_LINE_CHARS] for line in response_compression_lines[:3]
+        ],
     }
 
 
@@ -200,10 +883,7 @@ def write_tokenless_evidence(
         "trajectory": trajectory,
     }
 
-    evidence_dir = output_dir / "openclaw-tokenless-evidence"
-    evidence_path = evidence_dir / f"{safe_session_component(instance_id)}.json"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+    evidence_path = write_evidence_json(output_dir, "openclaw-tokenless-evidence", instance_id, evidence)
 
     logger.info(
         "OPENCLAW_TOKENLESS_EVIDENCE instance=%s strong=%s plugin_loaded=%s hook_seen=%s exec_calls=%s file=%s",
@@ -216,7 +896,7 @@ def write_tokenless_evidence(
     )
 
     return {
-        "openclaw_tokenless_evidence_path": str(evidence_path),
+        "openclaw_tokenless_evidence_path": str(evidence_path) if evidence_path is not None else "",
         "openclaw_tokenless_evidence_strong": string_bool(strong),
         "openclaw_tokenless_plugin_loaded": string_bool(plugin_loaded),
         "openclaw_tokenless_hook_seen": string_bool(hook_seen),

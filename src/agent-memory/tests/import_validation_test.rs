@@ -185,6 +185,35 @@ fn import_accepts_real_export_round_trip() {
 }
 
 #[test]
+fn round_trip_preserves_observation_hints_as_text() {
+    let (_src, source) = setup();
+    let (_dst, destination) = setup();
+    let hint = r#"["Rust","CI"]"#;
+    let manual = source.memory_observe("Review", Some(hint), None).unwrap();
+    let auto = source
+        .memory_capture("Deploy", Some("[]"), None)
+        .unwrap()
+        .unwrap();
+    let empty = source.memory_observe("Publish", Some(""), None).unwrap();
+    let lists = "---\nconcepts:\n  - Rust\nfiles:\n  - lib.rs\n---\n";
+    source
+        .write("notes/release.md", &format!("{lists}\nRelease\n"), false)
+        .unwrap();
+
+    let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+    memory_import(&destination, &archive, ImportStrategy::SkipExisting, false).unwrap();
+    for (path, value) in [(manual, hint), (auto, "[]"), (empty, "")] {
+        let restored = destination.read(&path).unwrap();
+        assert!(
+            restored.contains(&format!("\nhint: {value}\n")),
+            "{restored}"
+        );
+    }
+    let restored = destination.read("notes/release.md").unwrap();
+    assert!(restored.starts_with(lists), "{restored}");
+}
+
+#[test]
 fn round_trip_preserves_markdown_between_leading_rules() {
     let (_src, source) = setup();
     let (_dst, destination) = setup();
@@ -406,4 +435,34 @@ fn overwrite_persists_a_private_recoverable_backup() {
         backup.to_str().unwrap()
     );
     assert_eq!(std::fs::read_to_string(backup).unwrap(), saved);
+}
+
+#[test]
+fn overwrite_empty_archive_preserves_existing_memories() {
+    let (_tmp, svc) = setup();
+    svc.write("notes/keep.md", "KEEP-ME", false).unwrap();
+
+    // Reproduce #15903: export with a non-matching category produces a valid
+    // zero-entry archive (total_memories=0, memories=[], tasks=[]).
+    let empty_archive = memory_export(
+        &svc,
+        &ExportFilter {
+            category: Some("no-such-category".into()),
+            ..ExportFilter::default()
+        },
+    )
+    .unwrap();
+
+    for dry_run in [true, false] {
+        let out = memory_import(&svc, &empty_archive, ImportStrategy::Overwrite, dry_run).unwrap();
+        assert!(out.contains("0 imported"), "summary: {out}");
+        assert!(out.contains("0 errors"), "summary: {out}");
+        assert!(out.contains("overwrite skipped"), "summary: {out}");
+        assert!(!out.contains("Backup:"), "unexpected backup: {out}");
+        assert_eq!(
+            svc.read("notes/keep.md").unwrap(),
+            "KEEP-ME",
+            "zero-entry overwrite import must preserve existing memories (dry_run={dry_run})"
+        );
+    }
 }

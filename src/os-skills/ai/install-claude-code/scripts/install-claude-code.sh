@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # =============================================================================
 # install-claude-code.sh
-# Automated Claude Code installer for Alibaba Cloud Linux 4 (Alinux 4)
+# Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu
 #
 # Usage:
-#   bash install-claude-code.sh [--config] [--skip-tokenless]
+#   bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]
 #
 # Options:
-#   --config    Also write DashScope/Qwen configuration to ~/.claude/settings.json
-#               (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
+#   --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json
+#                     (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
 #   --skip-tokenless  Skip tokenless plugin auto-installation
+#   -h, --help        Show this help message and exit
 #
 # Installation priority:
 #   1. Native installer (curl from claude.ai)
 #   2. npm global install (if Node.js 18+ exists)
 #   3. nvm + npm (install Node.js via nvm first, then npm install)
 #
-# Target OS: Alinux 4 (based on RHEL 9 / glibc)
 # =============================================================================
 
 set -euo pipefail
@@ -40,58 +40,225 @@ SKIP_TOKENLESS=false
 # tokenless step still runs, then the script exits non-zero: callers only see
 # the exit code, and "configured" must not be reported for a failed write.
 CONFIG_WRITE_FAILED=false
-for arg in "$@"; do
-  case "$arg" in
-    --config) WRITE_CONFIG=true ;;
-    --skip-tokenless) SKIP_TOKENLESS=true ;;
-    *) warn "Unknown argument: $arg" ;;
-  esac
-done
+
+usage() {
+  printf '%s\n' \
+    'Usage: bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]' \
+    '' \
+    'Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu.' \
+    '' \
+    'Options:' \
+    '  --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json' \
+    '                    (prompts for API key interactively, or uses CLAUDE_API_KEY)' \
+    '  --skip-tokenless  Skip tokenless plugin auto-installation' \
+    '  -h, --help        Show this help message and exit'
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --config)
+        WRITE_CONFIG=true
+        shift
+        ;;
+      --skip-tokenless)
+        SKIP_TOKENLESS=true
+        shift
+        ;;
+      --)
+        shift
+        if [[ $# -gt 0 ]]; then
+          err "Unexpected argument: $1" >&2
+          usage >&2
+          exit 2
+        fi
+        break
+        ;;
+      -*)
+        err "Unknown option: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        err "Unexpected argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+}
 
 # --- Helpers ---
 command_exists() { command -v "$1" &>/dev/null; }
 
+validate_home_dir() {
+  if [ -z "${HOME:-}" ]; then
+    printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+  fi
+  case "$HOME" in
+    /*) ;;
+    *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+  esac
+  if [ ! -d "$HOME" ]; then
+    printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+  fi
+}
+
 node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
-  ver=$(node --version 2>/dev/null | sed 's/v//')
-  local major
-  major=$(echo "$ver" | cut -d. -f1)
-  [[ "$major" -ge 18 ]]
+  ver=$(node --version 2>/dev/null) || return 1
+  ver="${ver#v}"
+  local major="${ver%%.*}"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( 10#$major >= 18 ))
 }
 
 ensure_path() {
   local dir="$1"
+  case "$dir" in
+    /*) ;;
+    *) warn "Refusing to add a non-absolute PATH entry to $HOME/.bashrc"; return 0 ;;
+  esac
+  if printf '%s' "$dir" | grep -q '["$`\\]' || [[ "$dir" == *$'\n'* ]]; then
+    warn "Refusing to add an unsafe PATH entry to $HOME/.bashrc"
+    return 0
+  fi
   if [[ ":$PATH:" != *":$dir:"* ]]; then
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
-    if ! grep -qF "$dir" "$rc" 2>/dev/null; then
-      echo "export PATH=\"$dir:\$PATH\"" >> "$rc"
+    local line="export PATH=\"$dir:\$PATH\""
+    local match_dir="${dir%/}"
+    match_dir="${match_dir:-/}"
+    local escaped_dir path_re
+    escaped_dir="$(printf '%s' "$match_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+    local path_head='^([^#]*[[:space:];&|(])?PATH\+?=([^#;&|=]*["'\'':])?'
+    local path_tail='/?($|\\$|[:;"'\''[:space:]&|)$])'
+    path_re="${path_head}${escaped_dir}${path_tail}"
+    # A PATH entry written as $HOME/..., ${HOME}/..., or an unquoted ~/...
+    # expands to the same directory as the literal path, so recognize those
+    # spellings too. Quoted $HOME or ~ is literal and must not suppress the
+    # export.
+    local home_dir="${HOME%/}"
+    home_dir="${home_dir:-/}"
+    local home_re="" escaped_suffix="" suffix
+    if [[ "$match_dir" == "$home_dir" ]]; then
+      home_re='(\$HOME|\$\{HOME\})'
+    elif [[ "$match_dir" == "$home_dir"/* ]]; then
+      suffix="${match_dir#"$home_dir"}"
+      while [[ "$suffix" == /* ]]; do
+        suffix="${suffix#/}"
+      done
+      escaped_suffix="$(printf '%s' "/$suffix" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
+      home_re='(\$HOME|\$\{HOME\})'"${escaped_suffix}"
+    fi
+    local patterns=("$path_re")
+    if [[ -n "$home_re" ]]; then
+      local home_head="^([^#]*[[:space:];&|(])?PATH\\+?=([^#;&|=']*(\"|:))?"
+      local tilde_head="^([^#]*[[:space:];&|(])?PATH\\+?=([^#;&|=\"'=]*:)?"
+      patterns+=("${home_head}${home_re}${path_tail}")
+      patterns+=("${tilde_head}~${escaped_suffix}${path_tail}")
+    fi
+    # Only an uncommented PATH= assignment containing this exact directory
+    # counts as an existing entry: lookalike paths, unrelated *_PATH variables,
+    # inline comments, or separate commands on the same line must not suppress it.
+    local pattern matched=false
+    for pattern in "${patterns[@]}"; do
+      if grep -qE -- "$pattern" "$rc" 2>/dev/null; then
+        matched=true
+        break
+      fi
+    done
+    if [[ "$matched" == false ]]; then
+      # Appending with `echo >>` glues the export onto a last line that has no
+      # trailing newline (for example an alias), breaking that command and the
+      # PATH update. Read the file as-is to detect the missing newline.
+      local existing=""
+      IFS= read -r -d '' existing 2>/dev/null < "$rc" || true
+      if [[ -n "$existing" && "${existing: -1}" != $'\n' ]]; then
+        if ! printf '\n' 2>/dev/null >> "$rc"; then
+          warn "Could not update $rc — add: $line"
+          return 0
+        fi
+      fi
+      if ! printf '%s\n' "$line" 2>/dev/null >> "$rc"; then
+        warn "Could not update $rc — add: $line"
+        return 0
+      fi
       info "Added $dir to PATH in $rc"
     fi
   fi
 }
 
 # =============================================================================
-# Alinux 4 System Check & Prerequisites
+# System Check & Prerequisites
 # =============================================================================
+_unquote_os_release_value() {
+  local raw="$1"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+    local out="" i=0 len=${#raw} ch next
+    while (( i < len )); do
+      ch="${raw:i:1}"
+      if [[ "$ch" == "\\" && $((i + 1)) -lt len ]]; then
+        next="${raw:i+1:1}"
+        case "$next" in
+          \"|\\|\$|\`) out+="$next"; i=$((i + 2)); continue ;;
+        esac
+      fi
+      out+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$out"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    printf '%s' "${raw:1:${#raw}-2}"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
 check_alinux() {
   info "Checking system environment..."
 
-  if [[ ! -f /etc/os-release ]]; then
-    warn "/etc/os-release not found — cannot verify OS."
+  local os_release_file="/etc/os-release"
+  if [[ ! -f "$os_release_file" || ! -r "$os_release_file" ]]; then
+    warn "$os_release_file not found or unreadable — cannot verify OS."
     return 0
   fi
 
-  local os_id os_version
-  os_id=$(. /etc/os-release && echo "${ID:-unknown}")
-  os_version=$(. /etc/os-release && echo "${VERSION_ID:-0}" | cut -d. -f1)
+  local os_id="unknown" os_version="0"
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      ID)
+        val="$(_unquote_os_release_value "$val")"
+        os_id="${val:-unknown}"
+        ;;
+      VERSION_ID)
+        val="$(_unquote_os_release_value "$val")"
+        os_version="${val:-0}"
+        ;;
+    esac
+  done < "$os_release_file"
+
+  os_version="${os_version%%.*}"
 
   # Alinux 4 reports ID as "alinux" with VERSION_ID starting with "4"
   # Also accept "anolis" (AnolisOS) and generic "rhel"/"centos" 9 as compatible
   case "$os_id" in
     alinux)
-      if [[ "$os_version" -lt 4 ]]; then
+      if [[ ! "$os_version" =~ ^[0-9]+$ ]]; then
+        warn "Detected Alinux with non-numeric VERSION_ID '$os_version' — this script targets Alinux 4+."
+      elif (( 10#$os_version < 4 )); then
         warn "Detected Alinux $os_version — this script targets Alinux 4+."
       else
         ok "Alinux $os_version detected."
@@ -100,38 +267,73 @@ check_alinux() {
     anolis|centos|rhel|rocky|almalinux)
       info "Detected compatible RHEL-family OS: $os_id $os_version"
       ;;
+    debian|ubuntu)
+      info "Detected Debian-family OS: $os_id $os_version"
+      ;;
     *)
-      warn "Detected OS: $os_id $os_version — this script is designed for Alinux 4."
+      warn "Unrecognized OS: $os_id $os_version."
       warn "Continuing anyway, but some steps may not work."
       ;;
   esac
 }
 
 install_sys_deps() {
-  info "Installing system prerequisites via dnf..."
+  info "Checking system prerequisites..."
+  local manager="" pkg status query native_arch=""
+  local pkgs_to_install=() elevate=()
 
-  local pkgs_to_install=()
-
-  command_exists curl  || pkgs_to_install+=(curl)
-  command_exists git   || pkgs_to_install+=(git)
-  command_exists tar   || pkgs_to_install+=(tar)
-  command_exists gzip  || pkgs_to_install+=(gzip)
-
-  # glibc and libstdc++ should already be present on Alinux 4, but ensure
-  rpm -q glibc        &>/dev/null || pkgs_to_install+=(glibc)
-  rpm -q libstdc++    &>/dev/null || pkgs_to_install+=(libstdc++)
+  if command_exists apt-get && command_exists dpkg-query; then
+    manager=apt-get
+    if command_exists dpkg; then
+      native_arch=$(dpkg --print-architecture 2>/dev/null) || native_arch=""
+    fi
+    for pkg in curl git tar gzip libc6 libstdc++6; do
+      # Unqualified Multi-Arch: same queries return one row per architecture.
+      query=$pkg
+      if [[ -n "$native_arch" && ( "$pkg" == libc6 || "$pkg" == libstdc++6 ) ]]; then
+        query="$pkg:$native_arch"
+      fi
+      # A hold changes the requested action, not the installed state.
+      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$query" 2>/dev/null) ||
+         [[ "$status" != "ok installed" ]]; then
+        pkgs_to_install+=("$pkg")
+      fi
+    done
+  elif command_exists rpm; then
+    for pkg in curl git tar gzip; do
+      command_exists "$pkg" || pkgs_to_install+=("$pkg")
+    done
+    for pkg in glibc libstdc++; do
+      rpm -q "$pkg" &>/dev/null || pkgs_to_install+=("$pkg")
+    done
+    if command_exists dnf; then
+      manager=dnf
+    elif command_exists yum; then
+      manager=yum
+    fi
+  else
+    err "Checking prerequisites requires apt-get and dpkg-query, or rpm."
+    return 1
+  fi
 
   if [[ ${#pkgs_to_install[@]} -eq 0 ]]; then
     ok "All system prerequisites already installed."
     return 0
   fi
 
-  info "Installing: ${pkgs_to_install[*]}"
-  if command_exists sudo; then
-    sudo dnf install -y "${pkgs_to_install[@]}"
-  else
-    dnf install -y "${pkgs_to_install[@]}"
+  if [[ -z "$manager" ]]; then
+    err "Install dnf or yum to install: ${pkgs_to_install[*]}"
+    return 1
   fi
+  info "Installing with $manager: ${pkgs_to_install[*]}"
+  if (( EUID != 0 )) && command_exists sudo; then
+    elevate=(sudo)
+  fi
+  if [[ "$manager" == apt-get ]]; then
+    elevate+=(env DEBIAN_FRONTEND=noninteractive)
+    "${elevate[@]}" apt-get update
+  fi
+  "${elevate[@]}" "$manager" install -y "${pkgs_to_install[@]}"
   ok "System prerequisites installed."
 }
 
@@ -178,23 +380,215 @@ try_npm_install() {
     return 1
   fi
 
-  # Fix prefix if needed to avoid EACCES
-  local npm_prefix
-  npm_prefix=$(npm config get prefix 2>/dev/null)
+  # Avoid EACCES under system prefixes without mutating ~/.npmrc or ~/.bashrc before
+  # install succeeds; persisting a custom prefix too early breaks nvm fallback (exit 11).
+  local npm_prefix custom_prefix="$HOME/.npm-global"
+  local use_custom_prefix=false custom_prefix_existed=false npm_install_ok=false
+  npm_prefix=$(npm config get prefix 2>/dev/null || true)
   if [[ "$npm_prefix" == "/usr" || "$npm_prefix" == "/usr/local" ]]; then
-    info "Fixing npm global prefix to avoid permission issues..."
-    mkdir -p "$HOME/.npm-global"
-    npm config set prefix "$HOME/.npm-global"
-    ensure_path "$HOME/.npm-global/bin"
+    info "Using user-local npm prefix ($custom_prefix) to avoid permission issues..."
+    [[ -d "$custom_prefix" ]] && custom_prefix_existed=true
+    mkdir -p "$custom_prefix"
+    use_custom_prefix=true
   fi
 
-  if npm install -g @anthropic-ai/claude-code; then
+  if [[ "$use_custom_prefix" == true ]]; then
+    env -u npm_config_prefix NPM_CONFIG_PREFIX="$custom_prefix" npm install -g @anthropic-ai/claude-code && npm_install_ok=true
+  elif npm install -g @anthropic-ai/claude-code; then
+    npm_install_ok=true
+  fi
+
+  if [[ "$npm_install_ok" == true ]]; then
+    if [[ "$use_custom_prefix" == true ]]; then
+      env -u npm_config_prefix -u NPM_CONFIG_PREFIX npm config set prefix "$custom_prefix" || warn "Failed to persist npm prefix $custom_prefix."
+      ensure_path "$custom_prefix/bin"
+    elif [[ "$npm_prefix" == "$custom_prefix" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+      # A rerun in a non-interactive shell may not have sourced .bashrc.
+      export PATH="$npm_prefix/bin:$PATH"
+    elif [[ -n "$npm_prefix" && "$npm_prefix" != "/" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+      # A user-configured prefix such as ~/.local is not on PATH yet: persist
+      # it so new shells can run the claude binary just installed there.
+      ensure_path "$npm_prefix/bin"
+    fi
     ok "Claude Code installed via npm."
     return 0
   fi
 
+  [[ "$use_custom_prefix" == true && "$custom_prefix_existed" == false ]] && rmdir "$custom_prefix" 2>/dev/null || true
   warn "npm install failed."
   return 1
+}
+
+_resolve_npmrc_target() {
+  local path="$1"
+  local max_hops=40 hops=0 target_dir raw_dir dir base safe_cur raw_link link
+
+  [[ "$path" == *$'\n'* ]] && return 1
+
+  while [[ -L "$path" ]]; do
+    (( hops >= max_hops )) && return 1
+    command_exists readlink || return 2
+    safe_cur="$path"
+    [[ "$safe_cur" == -* ]] && safe_cur="./$safe_cur"
+    raw_link="$(readlink "$safe_cur" 2>/dev/null && printf 'x')" || return 1
+    [[ "$raw_link" == *$'\n'x ]] || return 1
+    link="${raw_link%$'\n'x}"
+    [[ -n "$link" && "$link" != *$'\n'* ]] || return 1
+    if [[ "$link" == /* ]]; then
+      path="$link"
+    else
+      case "$path" in
+        */*) target_dir="${path%/*}"; [[ -z "$target_dir" ]] && target_dir="/" ;;
+        *)   target_dir="." ;;
+      esac
+      raw_dir="$(CDPATH="" cd -P -- "$target_dir" 2>/dev/null && pwd -P && printf 'x')" || return 1
+      [[ "$raw_dir" == *$'\n'x ]] || return 1
+      dir="${raw_dir%$'\n'x}"
+      [[ "$dir" != *$'\n'* ]] || return 1
+      path="${dir%/}/${link}"
+    fi
+    hops=$((hops + 1))
+  done
+
+  [[ "$path" == */ ]] && return 1
+  case "$path" in
+    */*) target_dir="${path%/*}"; [[ -z "$target_dir" ]] && target_dir="/" ;;
+    *)   target_dir="." ;;
+  esac
+  raw_dir="$(CDPATH="" cd -P -- "$target_dir" 2>/dev/null && pwd -P && printf 'x')" || return 1
+  [[ "$raw_dir" == *$'\n'x ]] || return 1
+  dir="${raw_dir%$'\n'x}"
+  [[ "$dir" != *$'\n'* ]] || return 1
+  base="${path##*/}"
+  [[ -n "$base" && "$base" != "." && "$base" != ".." && "$base" != *$'\n'* ]] || return 1
+  printf '%s/%s\n' "${dir%/}" "$base"
+}
+
+clear_nvm_conflicting_npm_prefix() {
+  unset NPM_CONFIG_PREFIX npm_config_prefix
+  local npmrc="${NPM_CONFIG_USERCONFIG:-${npm_config_userconfig:-$HOME/.npmrc}}"
+  [[ -e "$npmrc" || -L "$npmrc" ]] || return 0
+
+  local is_symlink=false
+  [[ -L "$npmrc" ]] && is_symlink=true
+
+  local resolved_target="" resolve_rc=0
+  resolved_target="$(_resolve_npmrc_target "$npmrc")" || resolve_rc=$?
+  if [[ "$resolve_rc" -ne 0 ]] || [[ ! "$npmrc" -ef "$resolved_target" ]]; then
+    warn "Cannot safely resolve $npmrc — leaving it untouched."
+    return 0
+  fi
+  if [[ ! -f "$resolved_target" || -L "$resolved_target" ]]; then
+    warn "$npmrc does not resolve to a regular file — leaving it untouched."
+    return 0
+  fi
+  if [[ ! -r "$resolved_target" ]]; then
+    warn "$resolved_target is not readable — leaving it untouched."
+    return 0
+  fi
+
+  local line val conflicting=false
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*[Pp][Rr][Ee][Ff][Ii][Xx][[:space:]]*=(.*)$ ]]; then
+      val="${BASH_REMATCH[1]}"
+      val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}"; val="${val%\"}"; val="${val#\'}"; val="${val%\'}"
+      if [[ -z "${NVM_DIR:-}" || ( "$val" != "$NVM_DIR"/* && "$val" != "$NVM_DIR" ) ]]; then
+        conflicting=true
+      fi
+    fi
+  done < "$resolved_target"
+  [[ "$conflicting" == true ]] || return 0
+
+  warn "Clearing conflicting npm prefix from $npmrc before running nvm."
+  if [[ "$is_symlink" == false ]] && command_exists npm; then
+    npm config delete prefix 2>/dev/null || true
+    # Re-resolve in case npm removed or replaced the file.
+    if [[ ! -e "$npmrc" && ! -L "$npmrc" ]]; then
+      return 0
+    fi
+    resolve_rc=0
+    resolved_target="$(_resolve_npmrc_target "$npmrc")" || resolve_rc=$?
+    if [[ "$resolve_rc" -ne 0 ]] || [[ ! "$npmrc" -ef "$resolved_target" ]] || [[ ! -f "$resolved_target" || -L "$resolved_target" || ! -r "$resolved_target" ]]; then
+      warn "Cannot safely re-check $npmrc after npm config delete prefix — leaving it untouched."
+      return 0
+    fi
+  fi
+
+  local match_rc=0
+  grep -iEq '^[[:space:]]*prefix[[:space:]]*=' -- "$resolved_target" 2>/dev/null || match_rc=$?
+  if [[ "$match_rc" -ne 0 ]]; then
+    [[ "$match_rc" -eq 1 ]] || warn "Failed to inspect $resolved_target — leaving it untouched."
+    return 0
+  fi
+
+  local target_dir="${resolved_target%/*}"
+  [[ -z "$target_dir" ]] && target_dir="/"
+
+  local tmp_npmrc=""
+  if command_exists mktemp; then
+    tmp_npmrc="$(umask 077 && mktemp "${target_dir%/}/.npmrc.tmp.XXXXXXXXXX" 2>/dev/null)" || {
+      warn "Failed to create temporary file in $target_dir — leaving $resolved_target untouched."
+      return 0
+    }
+  else
+    local attempt candidate
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      candidate="${target_dir%/}/.npmrc.tmp.$$.${RANDOM}.${attempt}"
+      if ( umask 077; set -C; : > "$candidate" ) 2>/dev/null; then
+        tmp_npmrc="$candidate"
+        break
+      fi
+    done
+    if [[ -z "$tmp_npmrc" ]]; then
+      warn "Failed to create temporary file in $target_dir — leaving $resolved_target untouched."
+      return 0
+    fi
+  fi
+
+  local grep_rc=0
+  (
+    umask 077
+    [[ ! -L "$tmp_npmrc" && -f "$tmp_npmrc" ]] || exit 2
+    grep_status=0
+    {
+      grep -iEv '^[[:space:]]*prefix[[:space:]]*=' -- "$resolved_target" || grep_status=$?
+    } >| "$tmp_npmrc" 2>/dev/null || exit 2
+    exit "$grep_status"
+  ) || grep_rc=$?
+  if [[ "$grep_rc" -ne 0 && "$grep_rc" -ne 1 ]]; then
+    rm -f -- "$tmp_npmrc"
+    warn "Failed to filter $resolved_target (grep exited $grep_rc) — leaving it untouched."
+    return 0
+  fi
+
+  if command_exists mv; then
+    if ! mv -f -- "$tmp_npmrc" "$resolved_target" 2>/dev/null; then
+      rm -f -- "$tmp_npmrc"
+      warn "Failed to replace $resolved_target — leaving it untouched."
+      return 0
+    fi
+  elif ! command_exists cat; then
+    rm -f -- "$tmp_npmrc"
+    warn "Failed to update $resolved_target (neither mv nor cat found) — leaving it untouched."
+    return 0
+  else
+    if [[ -L "$resolved_target" || ! -f "$resolved_target" ]]; then
+      rm -f -- "$tmp_npmrc"
+      warn "Failed to update $resolved_target — leaving it untouched."
+      return 0
+    fi
+    local cat_rc=0
+    cat -- "$tmp_npmrc" >| "$resolved_target" 2>/dev/null || cat_rc=$?
+    rm -f -- "$tmp_npmrc"
+    if [[ "$cat_rc" -ne 0 ]]; then
+      warn "Failed to update $resolved_target — check its contents before retrying."
+      return 0
+    fi
+    if command_exists chmod; then
+      chmod 600 "$resolved_target" 2>/dev/null || true
+    fi
+  fi
 }
 
 # =============================================================================
@@ -225,6 +619,10 @@ try_nvm_install() {
       fi
     fi
   fi
+
+  # Clear conflicting npm prefix env vars and user config before sourcing nvm
+  # or switching Node versions so nvm_die_on_prefix (exit 11) does not abort.
+  [[ -s "$NVM_DIR/nvm.sh" ]] && clear_nvm_conflicting_npm_prefix
 
   # Load nvm and select Node.js LTS with nounset temporarily disabled: nvm.sh
   # references unset variables internally and aborts under `set -u`.
@@ -268,6 +666,66 @@ try_nvm_install() {
 # =============================================================================
 # Configuration
 # =============================================================================
+api_key_has_control_chars() {
+  local key="$1"
+  (
+    export LC_ALL=C
+    if [[ "$key" == *[[:cntrl:]]* ]]; then
+      exit 0
+    fi
+    # UTF-8 C1 control characters U+0080..U+009F encode as 0xC2 followed by
+    # 0x80..0x9F. In valid UTF-8, 0xC2 is only ever a 2-byte lead byte, so
+    # scanning for that exact byte pair cannot false-positive on printable UTF-8.
+    rest="$key"
+    while [[ "$rest" == *$'\xc2'* ]]; do
+      rest="${rest#*$'\xc2'}"
+      case "$rest" in
+        $'\x80'*|$'\x81'*|$'\x82'*|$'\x83'*|$'\x84'*|$'\x85'*|$'\x86'*|$'\x87'*|\
+        $'\x88'*|$'\x89'*|$'\x8a'*|$'\x8b'*|$'\x8c'*|$'\x8d'*|$'\x8e'*|$'\x8f'*|\
+        $'\x90'*|$'\x91'*|$'\x92'*|$'\x93'*|$'\x94'*|$'\x95'*|$'\x96'*|$'\x97'*|\
+        $'\x98'*|$'\x99'*|$'\x9a'*|$'\x9b'*|$'\x9c'*|$'\x9d'*|$'\x9e'*|$'\x9f'*)
+          exit 0
+          ;;
+      esac
+    done
+    exit 1
+  )
+}
+
+api_key_is_blank() {
+  local key="$1"
+  (
+    export LC_ALL=C
+    # Strip ASCII whitespace and UTF-8 encodings of Unicode whitespace plus
+    # BOM (U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F,
+    # U+3000, U+FEFF) from the front; if nothing remains, the key is blank.
+    trimmed="$key"
+    while [[ -n "$trimmed" ]]; do
+      case "$trimmed" in
+        [[:space:]]*)
+          trimmed="${trimmed:1}"
+          ;;
+        $'\xc2'$'\xa0'*)
+          trimmed="${trimmed:2}"
+          ;;
+        $'\xe1'$'\x9a'$'\x80'*|\
+        $'\xe2'$'\x80'$'\x80'*|$'\xe2'$'\x80'$'\x81'*|$'\xe2'$'\x80'$'\x82'*|\
+        $'\xe2'$'\x80'$'\x83'*|$'\xe2'$'\x80'$'\x84'*|$'\xe2'$'\x80'$'\x85'*|\
+        $'\xe2'$'\x80'$'\x86'*|$'\xe2'$'\x80'$'\x87'*|$'\xe2'$'\x80'$'\x88'*|\
+        $'\xe2'$'\x80'$'\x89'*|$'\xe2'$'\x80'$'\x8a'*|\
+        $'\xe2'$'\x80'$'\xa8'*|$'\xe2'$'\x80'$'\xa9'*|$'\xe2'$'\x80'$'\xaf'*|\
+        $'\xe2'$'\x81'$'\x9f'*|$'\xe3'$'\x80'$'\x80'*|$'\xef'$'\xbb'$'\xbf'*)
+          trimmed="${trimmed:3}"
+          ;;
+        *)
+          exit 1
+          ;;
+      esac
+    done
+    exit 0
+  )
+}
+
 write_config() {
   local api_key="${CLAUDE_API_KEY:-}"
 
@@ -287,28 +745,53 @@ write_config() {
     return 0
   fi
 
-  mkdir -p "$HOME/.claude"
   local settings_file="$HOME/.claude/settings.json"
+
+  # Reject control characters and whitespace-only keys before creating ~/.claude
+  # or branching on python3: writing either produces a broken ANTHROPIC_AUTH_TOKEN
+  # (invalid HTTP header value or blank token) and would rotate a working config.
+  if api_key_has_control_chars "$api_key"; then
+    CONFIG_WRITE_FAILED=true
+    warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
+    warn "Remove newlines, tabs, or other control characters from the key, then re-run --config."
+    return 0
+  fi
+  if api_key_is_blank "$api_key"; then
+    CONFIG_WRITE_FAILED=true
+    warn "CLAUDE_API_KEY is blank (whitespace-only) — leaving $settings_file untouched."
+    warn "Provide a non-empty API key, then re-run --config."
+    return 0
+  fi
+
+  # A regular file at ~/.claude (or an unwritable HOME) makes mkdir fail;
+  # under `set -e` that used to abort the whole install before the tokenless
+  # step and the final banner. Report it like the other configuration
+  # failures and let the caller finish.
+  if ! mkdir -p "$HOME/.claude" 2>/dev/null; then
+    CONFIG_WRITE_FAILED=true
+    err "$HOME/.claude could not be created (not a usable directory) — leaving the API configuration unwritten."
+    return 0
+  fi
 
   # The four keys go into the document the user already has, not over it: this
   # file carries their permissions, hooks and status line, and "Also write ..."
   # in --help means a merge. Without a JSON parser there is nothing that can
-  # merge, so a host that already has a file keeps it untouched; a fresh host
-  # has nothing to preserve.
+  # merge, so a host with any existing entry (regular file, valid symlink,
+  # directory, or special file) keeps it untouched; only an absent path or
+  # dangling symlink is replaced with a fresh settings document.
   if ! command_exists python3; then
-    if [[ -f "$settings_file" ]]; then
-      warn "python3 not found — leaving $settings_file untouched."
-      warn "Install python3, or merge the four env keys by hand, then re-run --config."
+    if [[ -e "$settings_file" ]]; then
+      CONFIG_WRITE_FAILED=true
+      if [[ -f "$settings_file" ]]; then
+        warn "python3 not found — leaving $settings_file untouched."
+        warn "Install python3, or merge the four env keys by hand, then re-run --config."
+      else
+        warn "$settings_file exists and is not a regular file — leaving it untouched."
+        warn "Remove or replace $settings_file with a regular JSON file, then re-run --config."
+      fi
       return 0
     fi
-    # Nothing to merge into: escape the key so the document stays parseable.
-    # A control character has no hand-written JSON escape here, and writing a
-    # document Claude Code rejects is the defect this script exists to fix.
-    if [[ "$api_key" == *[[:cntrl:]]* ]]; then
-      warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
-      warn "Install python3, or set the key by hand, then re-run --config."
-      return 0
-    fi
+    # Nothing to merge into: escape `"` and `\` so the document stays parseable.
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
     # Stage privately (umask 077 + mktemp) and rename into place so the
@@ -332,13 +815,21 @@ write_config() {
   }
 }
 JSONEOF
-    ) || ! mv -f "$tmp_settings" "$settings_file"; then
+    ); then
       rm -f "$tmp_settings"
       CONFIG_WRITE_FAILED=true
       err "Failed to update $settings_file"
       return 0
     fi
-    ok "Configuration written to $settings_file"
+    # Re-check right before rename so mv -f cannot move the staged secret file
+    # inside a directory or clobber an entry created concurrently.
+    if [[ ! -d "$settings_file" && ! -e "$settings_file" ]] && mv -f "$tmp_settings" "$settings_file"; then
+      ok "Configuration written to $settings_file"
+      return 0
+    fi
+    rm -f "$tmp_settings"
+    CONFIG_WRITE_FAILED=true
+    err "Failed to update $settings_file"
     return 0
   fi
 
@@ -352,16 +843,28 @@ JSONEOF
   local merge_rc=0
   CLAUDE_SETTINGS_API_KEY="$api_key" python3 - "$settings_file" "$backup" <<'PYEOF' || merge_rc=$?
 import json
+import math
 import os
 import stat
 import sys
 import tempfile
+from decimal import Decimal, InvalidOperation
 
 path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
 # The key travels in the environment, not in argv: /proc/<pid>/cmdline is
 # world-readable, while /proc/<pid>/environ is restricted to the same user.
-api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
+# Read raw UTF-8 bytes when available so LC_ALL=C without locale coercion still
+# decodes Unicode whitespace/C1 controls instead of surrogate-escaping them.
+raw_api_key = os.environb.get(b"CLAUDE_SETTINGS_API_KEY") if hasattr(os, "environb") else None
+if raw_api_key is not None:
+    try:
+        api_key = raw_api_key.decode("utf-8")
+    except UnicodeDecodeError:
+        print("CLAUDE_API_KEY is not valid UTF-8", file=sys.stderr)
+        sys.exit(4)
+else:
+    api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
 def publish_backup(staging, target):
@@ -378,7 +881,9 @@ def publish_backup(staging, target):
             candidate = f"{target}.{suffix}"
 
 
-def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
+def write_staged(
+    target, mode, writer, final_mode=0o600, *, is_backup=False, before_replace=None
+):
     target_dir = os.path.dirname(target) or "."
     fd = None
     staging = None
@@ -404,6 +909,8 @@ def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
                 os.chmod(staging, final_mode)
             except OSError:
                 pass
+        if before_replace is not None:
+            before_replace()
         if is_backup and not os.path.islink(target):
             return publish_backup(staging, target)
         os.replace(staging, target)
@@ -422,12 +929,85 @@ def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
                 pass
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(_token):
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(token):
+    # 1e400 is valid JSON, but Python reads it as inf and would save Infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    # The rewrite must not change a number the user wrote, as in setup-mcp and
+    # the OpenClaw installer. Binary 0.1 is inexact, but json.dump writes 0.1
+    # again, so compare the decimal values as written.
+    try:
+        original = Decimal(token)
+    except InvalidOperation:
+        raise ValueError("JSON number would lose precision") from None
+    if original != Decimal(json.dumps(value)):
+        raise ValueError("JSON number would lose precision")
+    return value
+
+
+def _validate_unicode(document):
+    # JSON \uXXXX escapes can decode to lone surrogates even in ASCII input;
+    # walk iteratively so valid deep structures do not hit recursion limits.
+    pending = [document]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("unpaired Unicode surrogate") from None
+
+
 def merge():
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in api_key):
+        print("CLAUDE_API_KEY contains control characters", file=sys.stderr)
+        sys.exit(4)
+    if not api_key or all(ch.isspace() or ch == "\ufeff" for ch in api_key):
+        print("CLAUDE_API_KEY is blank (whitespace-only)", file=sys.stderr)
+        sys.exit(4)
     raw_existing = None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        # An absent path (or a dangling symlink) has nothing to merge into.
+        info = None
+    except OSError as error:
+        print(f"cannot read {path}: {error}", file=sys.stderr)
+        sys.exit(3)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        # open() blocks forever on a FIFO and raises on a directory; refuse
+        # before touching the path, like the no-python3 branch does.
+        print(f"{path} is not a regular file", file=sys.stderr)
+        sys.exit(3)
     try:
         with open(path, "rb") as handle:
             raw_existing = handle.read()
-        document = json.loads(raw_existing.decode("utf-8-sig"))
+        document = json.loads(
+            raw_existing.decode("utf-8-sig"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
+        )
+        _validate_unicode(document)
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
@@ -439,9 +1019,18 @@ def merge():
         print(f"{path} is not a JSON object", file=sys.stderr)
         sys.exit(3)
     env = document.get("env")
-    if not isinstance(env, dict):
+    if env is None:
+        # Missing or null: there is nothing of the user's to lose.
         env = {}
         document["env"] = env
+    elif not isinstance(env, dict):
+        # Replacing it would drop what the user wrote. Name only the type:
+        # the value may be a token.
+        print(
+            f"env in {path} is not a JSON object (got {type(env).__name__})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
     env["ANTHROPIC_BASE_URL"] = "https://dashscope.aliyuncs.com/apps/anthropic"
     env["ANTHROPIC_AUTH_TOKEN"] = api_key
     env["ANTHROPIC_MODEL"] = "qwen3-coder-plus"
@@ -463,20 +1052,31 @@ def merge():
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except FileNotFoundError:
         keep_mode = 0o600
-    if backup and raw_existing is not None:
-        # This backup is our artifact holding the rotated key in cleartext:
-        # stage privately (0600 from creation) and swap atomically so it never
-        # exposes a pre-chmod window or follows a pre-existing symlink.
-        backup_path = write_staged(
-            backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
-        )
-        print(f"Existing settings backed up to {backup_path}")
+
+    def publish_existing_backup():
+        if backup and raw_existing is not None:
+            # This backup is our artifact holding the rotated key in cleartext:
+            # stage privately (0600 from creation) and publish only after the
+            # replacement settings file is fully written and fsynced, so a
+            # failed staging step never leaves a spurious backup behind.
+            backup_path = write_staged(
+                backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
+            )
+            print(f"Existing settings backed up to {backup_path}")
 
     def dump_settings(handle):
-        json.dump(document, handle, indent=2, ensure_ascii=False)
+        json.dump(
+            document, handle, indent=2, ensure_ascii=False, allow_nan=False
+        )
         handle.write("\n")
 
-    write_staged(target, "w", dump_settings, final_mode=keep_mode)
+    write_staged(
+        target,
+        "w",
+        dump_settings,
+        final_mode=keep_mode,
+        before_replace=publish_existing_backup,
+    )
     print(f"merged the DashScope env block into {path}")
 
 
@@ -491,7 +1091,8 @@ PYEOF
 
   case "$merge_rc" in
     0) ok "Configuration written to $settings_file" ;;
-    3) warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
+    3) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
+    4) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — CLAUDE_API_KEY is invalid." ;;
     *) CONFIG_WRITE_FAILED=true; err "Failed to update $settings_file (python3 exited $merge_rc)"; return 0 ;;
   esac
 }
@@ -507,7 +1108,7 @@ find_tokenless_adapter_dir() {
   )
   # Source tree layout relative to this script
   local script_dir
-  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
   candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
 
   for candidate in "${candidates[@]}"; do
@@ -555,9 +1156,12 @@ install_tokenless_plugin() {
 # Main
 # =============================================================================
 main() {
+  parse_args "$@"
+  validate_home_dir
+
   echo ""
   echo "============================================"
-  echo "  Claude Code Installer for Alinux 4"
+  echo "  Claude Code Installer for Linux"
   echo "============================================"
   echo ""
 
@@ -587,6 +1191,7 @@ main() {
   local claude_path
   claude_path=$(command -v claude || true)
   if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+    ensure_path "$HOME/.local/bin"
     claude_path="$HOME/.local/bin/claude"
   fi
   if [[ -n "$claude_path" ]]; then

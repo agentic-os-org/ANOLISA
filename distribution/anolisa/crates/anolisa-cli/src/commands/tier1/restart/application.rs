@@ -416,6 +416,10 @@ fn collect_restart_units(
 /// systemd unit directory. Template units cannot be expanded from package
 /// metadata, so they produce guidance instead of restart targets.
 ///
+/// ANOLISA split RPMs pin their own `<name>-core` payload even when the
+/// recorded compatibility package is empty. Other dependencies (including
+/// systemd itself) can own services unrelated to the requested component.
+///
 /// # Errors
 ///
 /// Returns [`CliError::Runtime`] when the component records no package name,
@@ -433,21 +437,30 @@ pub(super) fn discover_rpm_units<R: CommandRunner>(
         ),
     })?;
 
-    let paths = match query.list_files(package) {
-        Ok(paths) => paths,
-        Err(PackageQueryError::CommandMissing { .. }) => {
-            return Err(rpm_tooling_missing_error(&command));
-        }
-        Err(error) => {
-            return Err(CliError::Runtime {
-                command,
-                reason: format!("could not list files for RPM package '{package}': {error}"),
-            });
-        }
+    let query_error = |pkg: &str, error: PackageQueryError| match error {
+        PackageQueryError::CommandMissing { .. } => rpm_tooling_missing_error(&command),
+        _ => CliError::Runtime {
+            command: command.clone(),
+            reason: format!("could not query RPM package '{pkg}': {error}"),
+        },
     };
+    let mut paths = query
+        .list_files(package)
+        .map_err(|error| query_error(package, error))?;
+    let payload = format!("{package}-core");
+    if query
+        .requires_exact(package, &payload)
+        .map_err(|error| query_error(package, error))?
+    {
+        paths.extend(
+            query
+                .list_files(&payload)
+                .map_err(|error| query_error(&payload, error))?,
+        );
+    }
 
-    let mut units = Vec::new();
     let mut notes = Vec::new();
+    let mut units = Vec::new();
     for (unit, scope) in classify_unit_files(&paths) {
         if is_template_unit(&unit) {
             notes.push(template_guidance(&unit, scope));

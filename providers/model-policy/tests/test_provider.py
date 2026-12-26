@@ -17,44 +17,39 @@ def call(**fields: object) -> dict:
     return json.loads(result.stdout)
 
 
+def invoke(api: str, model: str, effects: list[str]) -> dict:
+    return call(
+        method="invoke",
+        operation="check",
+        config={"allow": {"responses": ["primary"]}},
+        input_digest="a" * 64,
+        allowed_effects=effects,
+        event={
+            "name": "model.before_request",
+            "model_request": {"api": api, "model": model},
+        },
+    )
+
+
 class Policy(unittest.TestCase):
     def test_api_scoped_allowlist_and_fallback(self) -> None:
-        config = {"allow": {"responses": ["primary"]}}
         for api, model, blocked in [
             ("responses", "primary", False),
             ("responses", "fallback", True),
             ("chat-completions", "primary", True),
         ]:
-            reply = call(
-                method="invoke", operation="check", config=config, input_digest="a" * 64,
-                allowed_effects=["observe", "block"],
-                event={"name": "model.before_request", "model_request": {"api": api, "model": model}},
-            )
+            reply = invoke(api, model, ["observe", "block"])
             self.assertEqual(reply["input_digest"], "a" * 64)
             self.assertEqual([item["type"] for item in reply["effects"]], ["block"] if blocked else [])
 
     def test_observe_only_step_still_evaluates_the_allowlist(self) -> None:
-        reply = call(
-            method="invoke", operation="check", config={"allow": {"responses": ["primary"]}},
-            input_digest="a" * 64, allowed_effects=["observe"],
-            event={
-                "name": "model.before_request",
-                "model_request": {"api": "responses", "model": "primary"},
-            },
-        )
+        reply = invoke("responses", "primary", ["observe"])
         self.assertEqual(reply["status"], "ok")
         self.assertEqual(reply["input_digest"], "a" * 64)
         self.assertEqual(reply["effects"], [])
 
     def test_denial_needs_block_admission(self) -> None:
-        reply = call(
-            method="invoke", operation="check", config={"allow": {"responses": ["primary"]}},
-            input_digest="a" * 64, allowed_effects=["observe"],
-            event={
-                "name": "model.before_request",
-                "model_request": {"api": "responses", "model": "fallback"},
-            },
-        )
+        reply = invoke("responses", "fallback", ["observe"])
         self.assertEqual(reply["status"], "error")
         self.assertEqual(reply["error_code"], "model_policy.unsupported")
 

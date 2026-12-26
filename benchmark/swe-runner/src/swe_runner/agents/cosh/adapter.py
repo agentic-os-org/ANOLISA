@@ -16,9 +16,13 @@
 
 import contextlib
 import logging
+import os
+import shutil
 import subprocess
 import threading
 import time
+import unicodedata
+from pathlib import Path
 
 from swe_runner.agents import (
     AgentAdapter,
@@ -28,9 +32,11 @@ from swe_runner.agents import (
     PreparedAgentRun,
     register_agent,
 )
-from swe_runner.common.commands import run_command
+from swe_runner.common.commands import CommandResult, run_command
+from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
 from swe_runner.run.io.artifacts import RunArtifacts
+from swe_runner.run.prompting.prompt_resources import validate_instance_id, validate_prompt_resources
 from swe_runner.run.prompting.prompts import build_prompt
 from swe_runner.run.workspace.docker import DockerManager
 from swe_runner.run.workspace.docker_refs import get_docker_image_name
@@ -41,21 +47,100 @@ logger = logging.getLogger(__name__)
 STEP_LIMIT_EXIT_CODE = 53
 
 
+DEFAULT_MIN_CONTAINER_SLEEP_SECONDS = 7200
+CONTAINER_SLEEP_HEADROOM_SECONDS = 600
+
+
+def _resolve_cosh_executable(cosh_path: str | Path) -> str:
+    """Validate *cosh_path* and expand a leading ``~`` without trimming literal spaces."""
+    if not isinstance(cosh_path, (str, os.PathLike)):
+        raise ValueError(f"cosh_path must be a path string or Path, got {type(cosh_path).__name__}")
+    raw = os.fspath(cosh_path)
+    if not isinstance(raw, str) or not raw.strip() or any(unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ValueError(f"cosh_path must be a non-empty path without control characters: {raw!r}")
+    if raw.startswith("~"):
+        return str(expand_home_path(raw))
+    path = Path(raw)
+    if str(path).startswith("~"):
+        return str(Path.cwd() / path)
+    return raw
+
+
+def _cosh_container_timeout(agent_timeout: int) -> str:
+    """Ensure the background container outlives the configured agent timeout."""
+    budget = max(
+        DEFAULT_MIN_CONTAINER_SLEEP_SECONDS,
+        max(0, int(agent_timeout)) + CONTAINER_SLEEP_HEADROOM_SECONDS,
+    )
+    return f"{budget}s"
+
+
+def _format_nonzero_exit_error(result: CommandResult) -> str:
+    """Build a concise failure diagnostic for a non-zero cosh exit."""
+    detail = result.stderr.strip() or result.stdout.strip()
+    if detail:
+        return f"cosh exited with return code {result.returncode}: {detail}"
+    return f"cosh exited with return code {result.returncode}"
+
+
+def _cosh_exists(cosh_path: str) -> bool:
+    """Return whether the configured cosh executable can be found."""
+    try:
+        if os.path.isfile(cosh_path):
+            return True
+        return shutil.which(cosh_path) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def _work_dir_exists(work_dir: Path) -> bool:
+    """Return whether the working directory exists, treating probe errors as absent."""
+    try:
+        return os.path.isdir(work_dir)
+    except OSError:
+        return False
+
+
+def _is_missing_work_dir(exc: OSError, work_dir: Path, cosh_path: str) -> bool:
+    """Return whether a launch failure came from the working directory."""
+    filename = exc.filename
+    missing_target = Path(filename) if isinstance(filename, (str, os.PathLike)) and filename else None
+    if missing_target == work_dir:
+        return True
+    return _cosh_exists(cosh_path) and not _work_dir_exists(work_dir)
+
+
+def _launch_error(exc: OSError, work_dir: Path, cosh_path: str) -> Exception:
+    """Build the domain error for a cosh launch failure."""
+    if _is_missing_work_dir(exc, work_dir, cosh_path):
+        return FileNotFoundError(f"Agent working directory does not exist: {work_dir}")
+    return AgentNotFoundError(f"'{cosh_path}' not found in PATH")
+
+
 class CoshAdapter(AgentAdapter):
     """Adapter for the cosh CLI tool."""
 
-    def __init__(self, cosh_path: str = "cosh") -> None:
-        self._cosh_path = cosh_path
+    def __init__(self, cosh_path: str | Path = "cosh") -> None:
+        self._cosh_path = _resolve_cosh_executable(cosh_path)
 
     @property
     def name(self) -> str:
         return "cosh"
 
     def prepare(self, instance: SWEInstance, settings: Settings) -> PreparedAgentRun:
+        validate_instance_id(instance.instance_id)
+        validate_prompt_resources(
+            instance.instance_id,
+            use_skill=settings.agent.use_skill,
+            skills_dir=settings.agent.skills_dir,
+            use_per_case_prompt=settings.agent.per_case_prompt,
+            prompts_dir=settings.agent.prompts_dir,
+        )
         image_name = get_docker_image_name(instance)
         docker = DockerManager(
             image_name,
             instance_id=instance.instance_id,
+            container_timeout=_cosh_container_timeout(settings.agent.timeout),
             pull_registry=settings.agent.docker_pull_registry,
         )
         work_dir = docker.start()
@@ -98,9 +183,10 @@ class CoshAdapter(AgentAdapter):
         instance_id = prepared.instance.instance_id
         thread_name = threading.current_thread().name
 
-        cmd = [self._cosh_path, "--yolo", prompt]
+        cmd = [self._cosh_path, "--yolo"]
         if max_turns > 0:
             cmd.extend(["--max-session-turns", str(max_turns)])
+        cmd.append(prompt)
 
         logger.info(
             "COSH_AGENT_START instance=%s thread=%s cwd=%s timeout=%ss max_turns=%s",
@@ -123,8 +209,8 @@ class CoshAdapter(AgentAdapter):
             )
         except subprocess.TimeoutExpired:
             raise AgentTimeoutError(f"Agent timed out after {timeout}s") from None
-        except FileNotFoundError:
-            raise AgentNotFoundError(f"'{self._cosh_path}' not found in PATH") from None
+        except OSError as exc:
+            raise _launch_error(exc, Path(work_dir), self._cosh_path) from None
 
         duration = time.monotonic() - start_time
         raw_output = result.output
@@ -139,11 +225,15 @@ class CoshAdapter(AgentAdapter):
         if result.returncode == STEP_LIMIT_EXIT_CODE:
             raise AgentStepLimitError(f"Agent reached step limit (exit code {STEP_LIMIT_EXIT_CODE})")
 
+        success = result.returncode == 0
+        error = None if success else _format_nonzero_exit_error(result)
+
         return AgentResult(
             raw_output=raw_output,
             patch=None,  # Core extracts patches
-            success=result.returncode == 0,
+            success=success,
             duration_seconds=round(duration, 2),
+            error=error,
         )
 
 
