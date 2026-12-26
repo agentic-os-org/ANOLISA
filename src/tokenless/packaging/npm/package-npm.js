@@ -21,10 +21,12 @@
  * Prerequisites:
  *   - A prebuilt tokenless binary for each selected target
  *   - npm (the architecture-independent OpenClaw adapter is built here)
+ *   - tar (used to inspect the final npm tarballs)
  *
  * Output:
  *   npm/dist/
  *   ├── tokenless/anolisa-tokenless-<version>.tgz
+ *   ├── tokenless-win32-x64/anolisa-tokenless-win32-x64-<version>.tgz
  *   ├── tokenless-linux-x64/anolisa-tokenless-linux-x64-<version>.tgz
  *   ├── tokenless-linux-arm64/anolisa-tokenless-linux-arm64-<version>.tgz
  *   ├── tokenless-darwin-x64/anolisa-tokenless-darwin-x64-<version>.tgz
@@ -50,6 +52,7 @@ import {
 } from 'node:fs';
 import { join, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findTarball, verifyPackedFiles } from './verify-packed-files.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -99,6 +102,10 @@ function wheelFilenameVersion() {
 }
 
 const BINARIES = ['tokenless'];
+
+function packedBinaryName(bin, target) {
+  return bin + (target.binary_os === 'windows' ? '.exe' : '');
+}
 
 // npm registry every generated manifest and publish command is pinned to.
 // The nested dist/* package roots do NOT inherit npm/.npmrc, so without an
@@ -344,7 +351,7 @@ function verifyGlibcBaseline(target, name, path) {
 function collectPrebuiltBinaries(target, binDir) {
   const binaryPaths = {};
   for (const binary of BINARIES) {
-    const path = join(binDir, binary + (target.binary_os === 'windows' ? '.exe' : ''));
+    const path = join(binDir, packedBinaryName(binary, target));
     if (!existsSync(path) || !statSync(path).isFile()) {
       throw new Error(`missing prebuilt ${binary} for ${target.pkg_suffix}: ${path}`);
     }
@@ -368,7 +375,7 @@ function packagePlatform(target, binaryPaths) {
 
   // Copy binaries
   for (const [bin, binPath] of Object.entries(binaryPaths)) {
-    const destination = join(pkgDir, 'bin', bin + (target.binary_os === 'windows' ? '.exe' : ''));
+    const destination = join(pkgDir, 'bin', packedBinaryName(bin, target));
     copyFileSync(binPath, destination);
     chmodSync(destination, 0o755);
   }
@@ -407,6 +414,8 @@ function packagePlatform(target, binaryPaths) {
 
   // Create tarball
   execSync(`npm pack`, { stdio: 'pipe', cwd: pkgDir });
+  const requiredBinaries = BINARIES.map((bin) => `bin/${packedBinaryName(bin, target)}`);
+  verifyPackedFiles(findTarball(pkgDir), requiredBinaries, pkgName, requiredBinaries);
   console.log(`  ✅ ${pkgName}@${version} packaged`);
 
   return pkgDir;
@@ -641,6 +650,13 @@ process.exit(1);
   writeFileSync(join(rootPkgDir, 'package.json'), JSON.stringify(rootPkgJson, null, 2) + '\n');
 
   execSync(`npm pack`, { stdio: 'pipe', cwd: rootPkgDir });
+  const requiredBinaries = BINARIES.map((bin) => `bin/${bin}`);
+  verifyPackedFiles(
+    findTarball(rootPkgDir),
+    [...requiredBinaries, 'scripts/postinstall.js'],
+    'anolisa-tokenless',
+    requiredBinaries,
+  );
   console.log(`  ✅ anolisa-tokenless@${version} packaged`);
 
   return rootPkgDir;

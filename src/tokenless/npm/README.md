@@ -36,9 +36,11 @@ via the `toon-format` library — see `tokenless compress-toon` /
 | Linux (glibc) | aarch64 | `@anolisa/tokenless-linux-arm64` |
 | macOS | x86_64 (Intel) | `@anolisa/tokenless-darwin-x64` |
 | macOS | aarch64 (Apple Silicon) | `@anolisa/tokenless-darwin-arm64` |
-| Windows | x86_64 (MSVC; not yet published) | `@anolisa/tokenless-win32-x64` |
+| Windows | x86_64 (MSVC) | `@anolisa/tokenless-win32-x64` |
 
 The correct platform-specific binaries are automatically installed via `optionalDependencies`.
+Windows x64 is included in the packaging and publishing matrix; check the release
+notes for its publication status in a particular release.
 
 > **glibc only:** the Linux binaries target `*-unknown-linux-gnu` with a
 > pinned minimum baseline of **GLIBC 2.17**, and the Linux platform packages
@@ -142,6 +144,7 @@ make install
 - **just** — build runner for RTK source setup
 - **Git** and **patch** — for the pinned RTK source download
 - **Node.js 22+ and npm** — for the framework plugin build and validation
+- **tar** — for inspecting the final npm tarballs
 
 ## Packaging for npm
 
@@ -149,6 +152,7 @@ The npm packer reads prebuilt native executables from this fixed layout:
 
 ```text
 target/npm-prebuilt/
+├── win32-x64/tokenless.exe
 ├── linux-x64/tokenless
 ├── linux-arm64/tokenless
 ├── darwin-x64/tokenless
@@ -180,10 +184,13 @@ node packaging/npm/package-npm.js --all
 make npm-package-all
 ```
 
-Before copying anything, the packer checks that all three files exist and that
-their ELF or Mach-O architecture matches the selected npm target; it never
-executes cross-target binaries. Prebuilt Linux inputs must retain the documented
-GLIBC 2.17 compatibility baseline.
+Before copying anything, the packer checks that every selected binary exists and
+that its ELF, Mach-O, or PE architecture matches the selected npm target; it
+never executes cross-target binaries. Prebuilt Linux inputs must retain the
+documented GLIBC 2.17 compatibility baseline. After `npm pack`, the packer
+inspects the final tarball and fails if a platform executable or the root
+`scripts/postinstall.js` install script was omitted by the package `files`
+list.
 
 ### Publishing
 
@@ -191,7 +198,7 @@ GLIBC 2.17 compatibility baseline.
 make npm-publish
 ```
 
-This packages all targets, then publishes the four platform packages first
+This packages all five targets, then publishes the five platform packages first
 and the root package last. The registry is pinned to
 `https://registry.npmjs.org/` both in the generated manifests
 (`publishConfig`) and on the publish command line, and already-published
