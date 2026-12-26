@@ -110,6 +110,7 @@ def test_command_labels_alone_exceed_budget(runner: Any, tmp_path: Path) -> None
     [("页" * 2000, 102400), ('"\\\n' * 600, 65536)],
 )
 @pytest.mark.parametrize("trial_override", [False, True])
+@pytest.mark.parametrize("escape_unicode", [False, True])
 def test_echoed_feedback_leaves_room_for_reply(
     runner: Any,
     tmp_path: Path,
@@ -119,6 +120,7 @@ def test_echoed_feedback_leaves_room_for_reply(
     field: str,
     cap: int,
     trial_override: bool,
+    escape_unicode: bool,
 ) -> None:
     key = f"OPENCLAW_MAX_{stream}_BYTES"
     extra = {key: str(cap)} if trial_override else {}
@@ -143,7 +145,7 @@ def test_echoed_feedback_leaves_room_for_reply(
             "payloads": [{"text": reply}],
             "meta": {"finalPromptText": prompts[-1], "systemPromptReport": "x" * 24000},
         }
-        data = json.dumps(result, ensure_ascii=False)
+        data = json.dumps(result, ensure_ascii=escape_unicode)
         assert len(data.encode()) <= cap
         if stream == "STDERR":
             return 0, "log message", data
@@ -152,7 +154,7 @@ def test_echoed_feedback_leaves_room_for_reply(
     monkeypatch.setattr(agent, "_sync_run_openclaw", invoke)
     execute = AsyncMock(return_value=SimpleNamespace(return_code=0, stdout=field, stderr=""))
     context = SimpleNamespace()
-    asyncio.run(agent.run("Collect reports", SimpleNamespace(exec=execute), context))
+    asyncio.run(agent.run("Collect reports 📄", SimpleNamespace(exec=execute), context))
 
     assert len(prompts) == len(batches) + 1
     for prompt, batch in zip(prompts[1:], commands, strict=True):
