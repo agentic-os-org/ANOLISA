@@ -32,17 +32,20 @@ class ClaudeCodeApiKeyValidationTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
         self.bin = self.root / "bin"
-        self.no_py = self.root / "no-python3"
+        self.tools = self.root / "tools"
+        self.python_bin = self.root / "python"
         self.prefix = self.root / "custom-prefix"
-        for directory in (self.home, self.bin, self.no_py, self.prefix / "bin"):
+        for directory in (self.home, self.bin, self.tools, self.prefix / "bin"):
             directory.mkdir(parents=True)
+        self.python_bin.mkdir()
+        (self.python_bin / "python3").symlink_to(sys.executable)
         self.claude_dir = self.home / ".claude"
         self.settings = self.claude_dir / "settings.json"
 
         for tool in REQUIRED_POSIX_TOOLS:
             resolved = shutil.which(tool)
             if resolved:
-                (self.no_py / tool).symlink_to(resolved)
+                (self.tools / tool).symlink_to(resolved)
         for name, body in (
             ("git", "exit 0"), ("tar", "exit 0"), ("gzip", "exit 0"), ("rpm", "exit 0"),
             ("curl", "exit 1"), ("node", "echo v22.0.0"),
@@ -60,13 +63,14 @@ class ClaudeCodeApiKeyValidationTests(unittest.TestCase):
         with_python3: bool = True,
         locale: str = "C",
     ) -> subprocess.CompletedProcess[str]:
+        # An inherited PATH can select the host's apt tools before the rpm stub.
+        path_value = f"{self.bin}:{self.tools}"
         if with_python3:
-            path_value = f"{self.bin}:{os.environ.get('PATH', os.defpath)}"
-            bash_bin = shutil.which("bash") or "bash"
-        else:
-            path_value = f"{self.bin}:{self.no_py}"
-            self.assertIsNone(shutil.which("python3", path=path_value))
-            bash_bin = str(self.no_py / "bash")
+            path_value = f"{self.python_bin}:{path_value}"
+        expected_python = str(self.python_bin / "python3") if with_python3 else None
+        self.assertEqual(shutil.which("python3", path=path_value), expected_python)
+        for tool in ("apt-get", "dpkg-query", "sudo"):
+            self.assertIsNone(shutil.which(tool, path=path_value))
         env = {
             "HOME": str(self.home),
             "PATH": path_value,
@@ -77,7 +81,7 @@ class ClaudeCodeApiKeyValidationTests(unittest.TestCase):
         if api_key is not None:
             env["CLAUDE_API_KEY"] = api_key
         return subprocess.run(
-            [bash_bin, str(INSTALLER), "--config", "--skip-tokenless"],
+            [str(self.tools / "bash"), str(INSTALLER), "--config", "--skip-tokenless"],
             env=env,
             input=stdin_data,
             text=True,
