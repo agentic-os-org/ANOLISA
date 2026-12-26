@@ -226,30 +226,12 @@ gunzip -c /backups/disk_vda_20240315.img.gz \
 sudo lvs
 sudo vgs
 
-# 创建快照（快照大小建议为原始卷的 20%，根据写入频率调整）
-sudo lvcreate -L 5G -s -n root_snap /dev/aliyun_vg/root
-
-# 查看快照状态（snap_percent 显示空间使用率）
-sudo lvs -o +snap_percent
-
-# XFS 快照与原卷 UUID 相同，必须加 nouuid 才能挂载；ext4 不支持此选项
-MOUNT_OPTS=ro
-if [ "$(sudo blkid -o value -s TYPE /dev/aliyun_vg/root_snap)" = "xfs" ]; then
-    MOUNT_OPTS=ro,nouuid
-fi
-
-# 只读挂载快照，挂载成功才创建 tar 备份，避免把空目录当成备份
-sudo mkdir -p /mnt/snap
-sudo mount -o "$MOUNT_OPTS" /dev/aliyun_vg/root_snap /mnt/snap && \
-sudo tar -czf "/backups/system/system_snap_$(date +%Y%m%d).tar.gz" \
-    --exclude=/mnt/snap/proc \
-    --exclude=/mnt/snap/sys \
-    -C /mnt/snap .
-
-# 卸载并删除快照（快照空间写满会失效，用完及时清理）
-sudo umount /mnt/snap
-sudo lvremove -f /dev/aliyun_vg/root_snap
+# 唯一实现见 scripts/lvm_snapshot_backup.sh：创建只读快照、只读挂载并 tar 备份，
+# 退出时清理挂载点和快照，并保留 tar/umount/lvremove 的失败退出码
+sudo bash scripts/lvm_snapshot_backup.sh
 ```
+
+> 脚本按 `blkid` 结果选择挂载选项（XFS 用 `ro,nouuid`，ext4 用 `ro`），挂载失败不会生成空备份；`umount` 失败时保留快照并打印快照路径，`lvremove` 失败时同样打印快照路径，退出码保持为失败命令的退出码。
 
 ---
 
