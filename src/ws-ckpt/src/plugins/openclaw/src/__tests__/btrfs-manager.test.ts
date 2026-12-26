@@ -1029,6 +1029,61 @@ describe("BtrfsManager with mocked executor", () => {
     expect(mgr4.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
   });
 
+  function pendingReads() {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishDiff!: (output: CommandOutput) => void;
+    let finishStatus!: (output: CommandOutput) => void;
+    let failDiff!: (error: Error) => void;
+    let failStatus!: (error: Error) => void;
+    exec.status = vi.fn()
+      .mockResolvedValueOnce(ok())
+      .mockReturnValueOnce(new Promise<CommandOutput>((resolve, reject) => { finishStatus = resolve; failStatus = reject; }))
+      .mockResolvedValueOnce(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    exec.diff = vi.fn().mockReturnValue(new Promise<CommandOutput>((resolve, reject) => { finishDiff = resolve; failDiff = reject; }));
+    return { mgr, finishDiff, finishStatus, failDiff, failStatus };
+  }
+
+  const staleDiff = { success: false, text: "Workspace changed while running diff. Retry with the intended workspace." };
+  const staleStatus = { success: false, daemonRunning: false, message: "Workspace changed while checking status. Retry with the intended workspace." };
+
+  it("discards in-flight diff and status replies after a workspace switch", async () => {
+    const { mgr, finishDiff, finishStatus } = pendingReads();
+    expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+    const diff = mgr.execDiffRaw("base", "tip");
+    const status = mgr.getStatus();
+    expect(await mgr.ensureWorkspace("/ws-b")).toBe(true);
+    finishDiff(ok("stale diff from a"));
+    finishStatus(ok("stale status from a"));
+    expect(await diff).toEqual(staleDiff);
+    expect(await status).toEqual(staleStatus);
+  });
+
+  it("keeps in-flight diff and status replies after a same-path refresh", async () => {
+    const { mgr, finishDiff, finishStatus } = pendingReads();
+    expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+    const diff = mgr.execDiffRaw("base", "tip");
+    const status = mgr.getStatus();
+    expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+    finishDiff(ok("fresh diff"));
+    finishStatus(ok("fresh status"));
+    expect(await diff).toEqual({ success: true, text: "fresh diff" });
+    expect(await status).toEqual({ success: true, daemonRunning: true, message: "fresh status" });
+  });
+
+  it("discards in-flight diff and status errors after a workspace switch", async () => {
+    const { mgr, failDiff, failStatus } = pendingReads();
+    expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+    const diff = mgr.execDiffRaw("base", "tip");
+    const status = mgr.getStatus();
+    expect(await mgr.ensureWorkspace("/ws-b")).toBe(true);
+    failDiff(new Error("old workspace gone"));
+    failStatus(new Error("old workspace gone"));
+    expect(await diff).toEqual(staleDiff);
+    expect(await status).toEqual(staleStatus);
+  });
+
   it("ensureWorkspace binds a registered bare workspace ID without calling init", async () => {
     const mgr = new BtrfsManager(cfg);
     const exec = (mgr as any).executor;
