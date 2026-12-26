@@ -588,6 +588,7 @@ def _convert_guide(html: str) -> str:
         is not None
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
+    has_emphasis_in_alt = "<img" in html and re.search(r'<img\b[^>]*\balt="[^"]*[*_]', html)
     has_scripts = "<sup" in html or "<sub" in html
     # The fast path sees HTML entities, while escape() sees decoded text.
     placeholder = r"(?!br(?:&gt;|>))/?[A-Za-z][A-Za-z0-9-]*"
@@ -596,6 +597,7 @@ def _convert_guide(html: str) -> str:
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
         and not ordered_markup and not has_placeholders
+        and "`" not in html and not has_emphasis_in_alt
     ):
         return markdownify.markdownify(html, **options)
 
@@ -650,9 +652,27 @@ def _convert_guide(html: str) -> str:
                     ),
                     protect_targets=False,
                 )
-            if "<" in text:
-                text = _transform_inline_prose(text, escape_placeholders)
-            return escape(text, parent_tags)
+
+            def literal_prose(part: str) -> str:
+                # Preserve each literal backslash before the escaping backslash.
+                prose = escape(escape_placeholders(part), parent_tags)
+                return re.sub(r"(\\*)`", lambda m: m.group(1) * 2 + r"\`", prose)
+
+            # Preserve code-form arguments such as `<ID>` without treating
+            # unrelated backticks in the same text node as code delimiters.
+            if "<" not in text or "`" not in text:
+                return literal_prose(text)
+            pieces = []
+            cursor = 0
+            for start, end in _protected_inline_spans(text, protect_targets=False):
+                span = text[start:end]
+                if not re.fullmatch(rf"`+<{placeholder}>`+", span):
+                    continue
+                pieces.append(literal_prose(text[cursor:start]))
+                pieces.append(span)
+                cursor = end
+            pieces.append(literal_prose(text[cursor:]))
+            return "".join(pieces)
 
         def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             # A physical newline would split the row. Use the same inline
@@ -701,19 +721,17 @@ def _convert_guide(html: str) -> str:
             body = text if text.endswith("\n") else text + "\n"
             return f"\n\n{fence}{language}\n{body}{fence}\n\n"
 
-        def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
-            # Image descriptions come from attributes, bypassing escape().
+        def convert_img(self, el: Any, text: str, parent_tags: Any) -> str:
+            # Attribute text cannot contain authored HTML code or emphasis.
             if el.get("alt"):
-                el["alt"] = _transform_inline_prose(
-                    el["alt"], _escape_label, protect_targets=False
-                )
+                el["alt"] = re.sub(r"([\\\[\]`*_])", r"\\\1", el["alt"])
             # Inline mode keeps only alt text, losing image-only links as well.
             # A link or paragraph may separate the image from the table cell.
             if el.get("src") and el.find_parent(["td", "th"]):
                 image = super().convert_img(el, text, set())
                 # A pipe in the newly retained URL or title must not split the row.
                 return image.replace("|", r"\|")
-            return super().convert_img(el, text, *args, **kwargs)
+            return super().convert_img(el, text, parent_tags)
 
         def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             return super().convert_td(el, _escape_cell_pipes(text), *args, **kwargs)
