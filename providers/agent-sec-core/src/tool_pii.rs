@@ -1,5 +1,7 @@
 //! Tool-specific PII policy; Adapter projections authorize the replaceable slot.
 
+mod download;
+
 use crate::{
     admitted,
     config::{Config, Mode, OutputMode, Pii, Severity},
@@ -21,35 +23,57 @@ pub(super) fn invoke(
 ) -> Result<serde_json::Map<String, Value>, &'static str> {
     let policy = config.pii.as_ref().ok_or("pii_not_configured")?;
     let event = &request["event"];
-    let (value, source, enforcing, action) =
-        match (request["operation"].as_str(), event["name"].as_str()) {
-            (Some("scan_tool_input"), Some("tool.before")) => (
-                event["tool"].get("input").ok_or("invalid_tool_input")?,
-                Source::ToolInput,
-                policy.input_mode == Mode::Block,
-                "block",
-            ),
-            (Some("scan_tool_output"), Some("tool.after")) => {
-                let enforcing = matches!(
-                    policy.output_mode,
-                    OutputMode::ReplaceResult | OutputMode::Mask
-                );
-                let result = event["tool"].get("result").ok_or("invalid_tool_result")?;
-                (result, Source::ToolOutput, enforcing, "replace_result")
-            }
-            (Some("check_final_tool_output"), Some("security.violation")) => (
-                event["tool"].get("result").ok_or("invalid_tool_result")?,
-                Source::ToolOutput,
-                true,
-                "block",
-            ),
-            _ => return Err("unsupported_operation_event"),
-        };
+    let operation = request["operation"].as_str();
+    let (value, source, enforcing, action) = match (operation, event["name"].as_str()) {
+        (Some("scan_tool_input"), Some("tool.before")) => (
+            event["tool"].get("input").ok_or("invalid_tool_input")?,
+            Source::ToolInput,
+            policy.input_mode == Mode::Block,
+            "block",
+        ),
+        (Some("scan_tool_output"), Some("tool.after")) => {
+            let enforcing = matches!(
+                policy.output_mode,
+                OutputMode::ReplaceResult | OutputMode::Mask
+            );
+            let result = event["tool"].get("result").ok_or("invalid_tool_result")?;
+            (result, Source::ToolOutput, enforcing, "replace_result")
+        }
+        (Some("check_final_tool_output"), Some("security.violation")) => (
+            event["tool"].get("result").ok_or("invalid_tool_result")?,
+            Source::ToolOutput,
+            true,
+            "block",
+        ),
+        _ => return Err("unsupported_operation_event"),
+    };
     if enforcing && !admitted(request, action) {
         return Err("effect_not_admitted");
     }
+    let output = operation == Some("scan_tool_output");
+    if output
+        && event["tool"]["name"]
+            .as_str()
+            .is_some_and(|name| policy.output_exempt_tools.iter().any(|tool| tool == name))
+    {
+        if !admitted(request, "observe") {
+            return Err("effect_not_admitted");
+        }
+        return Ok(crate::effect_fields(request, "observe", "pii_tool_exempt"));
+    }
+    let projection = &event["tool"]["result_projection"];
+    let slot = projection["text"].as_str();
+    let prepared = if output {
+        download::prepare(value, slot, &policy.output_exempt_url_hosts)
+    } else {
+        None
+    };
+    let (value, slot) = match &prepared {
+        Some((result, text)) => (result, text.as_deref().or(slot)),
+        None => (value, slot),
+    };
     let trace = trace_context::from_event(event);
-    let masking = action == "replace_result" && policy.output_mode == OutputMode::Mask;
+    let masking = output && policy.output_mode == OutputMode::Mask;
     let first_ruleset: RefCell<Option<Option<String>>> = RefCell::new(None);
     let scan = |text: &str, redact_output: bool| {
         let budget = remaining()?;
@@ -86,12 +110,10 @@ pub(super) fn invoke(
     }
     let mut effect = json!({"type":effect, "reason_code": if verdict == Verdict::Risk {"pii_risk"} else {"pii_pass"}});
     if verdict == Verdict::Risk && enforcing {
-        let text = if action == "replace_result" {
-            let slot = event["tool"]["result_projection"]["text"]
-                .as_str()
-                .ok_or("unsupported_pii_result")?;
-            if let Some(paths) = event["tool"]["result_projection"].get("text_paths") {
-                paired_replacement(
+        let text = if output {
+            let slot = slot.ok_or("unsupported_pii_result")?;
+            if let Some(paths) = projection.get("text_paths") {
+                let text = paired_replacement(
                     value,
                     slot,
                     paths,
@@ -99,11 +121,22 @@ pub(super) fn invoke(
                     serialized_json_risk,
                     &check,
                     |text| scan(text, true),
-                )?
+                )?;
+                if prepared.is_some() && text != WITHHELD {
+                    download::restore(slot, text)?
+                } else {
+                    text
+                }
             } else {
-                replacement(value, slot, policy, serialized_json_risk, &check, |text| {
-                    scan(text, true)
-                })?
+                replacement(
+                    value,
+                    slot,
+                    policy,
+                    serialized_json_risk,
+                    prepared.is_some(),
+                    &check,
+                    |text| scan(text, true),
+                )?
             }
         } else {
             WITHHELD.into()
@@ -235,6 +268,7 @@ fn replacement(
     slot: &str,
     policy: &Pii,
     serialized_json_risk: bool,
+    shielded: bool,
     check: &impl Fn(&str) -> Result<Verdict, &'static str>,
     redact: impl Fn(&str) -> Result<pii::ScannedText, &'static str>,
 ) -> Result<String, &'static str> {
@@ -260,7 +294,7 @@ fn replacement(
             candidate = None;
         }
     }
-    if let Some(raw) = raw_json.filter(|_| !whole_projection) {
+    let text = if let Some(raw) = raw_json.filter(|_| !whole_projection) {
         // Even the fixed notice retains fields outside this slot.
         let full = full_redaction(
             &raw,
@@ -268,20 +302,33 @@ fn replacement(
             policy.min_severity,
             serialized_json_risk,
         )?;
-        return nested_replacement(result, slot, &raw, full, candidate, check);
-    }
-    let Some(text) = candidate else {
+        nested_replacement(result, slot, &raw, full, candidate, check)?
+    } else if let Some(text) = candidate {
+        text
+    } else {
         return Ok(WITHHELD.into());
     };
     if whole_projection {
-        let Ok(decoded) = aw_provider::view::decode(text.as_bytes()) else {
+        let Ok(mut decoded) = aw_provider::view::decode(text.as_bytes()) else {
             return Ok(WITHHELD.into());
         };
+        // Restoring keys in decoded leaves must preserve the scanned JSON encoding.
+        if shielded {
+            let canonical = decoded.to_string();
+            if canonical != text {
+                return Ok(WITHHELD.into());
+            }
+        }
         if scan_strings(&decoded, check)? == Verdict::Risk
-            || !decoded_redaction_matches(result, &decoded, &redact)?
+            || !verify_decoded_redaction(result, &mut decoded, &redact, shielded)?
         {
             return Ok(WITHHELD.into());
         }
+        if shielded {
+            return Ok(decoded.to_string());
+        }
+    } else if shielded && text != WITHHELD {
+        return download::restore(slot, text);
     }
     Ok(text)
 }
@@ -330,35 +377,41 @@ fn nested_replacement(
     Ok(text)
 }
 
-// The candidate's decoded keys and values have passed. Check each changed
-// string against redaction in its original decoded context.
-fn decoded_redaction_matches(
+// Check changed strings against their decoded redactions. Restore trusted
+// keys in every verified leaf, including links in otherwise unchanged fields.
+fn verify_decoded_redaction(
     original: &Value,
-    candidate: &Value,
+    candidate: &mut Value,
     redact: &impl Fn(&str) -> Result<pii::ScannedText, &'static str>,
+    shielded: bool,
 ) -> Result<bool, &'static str> {
     match (original, candidate) {
-        (Value::String(a), Value::String(b)) if a != b => {
-            return Ok(redact(a)?.redaction().as_deref() == Some(b.as_str()));
+        (Value::String(a), Value::String(b)) => {
+            if a != b && redact(a)?.redaction().as_deref() != Some(b.as_str()) {
+                return Ok(false);
+            }
+            if shielded {
+                *b = download::restore(a, std::mem::take(b))?;
+            }
         }
         (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
             for (before, after) in a.iter().zip(b) {
-                if !decoded_redaction_matches(before, after, redact)? {
+                if !verify_decoded_redaction(before, after, redact, shielded)? {
                     return Ok(false);
                 }
             }
         }
         (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
             for (key, before) in a {
-                let Some(after) = b.get(key) else {
+                let Some(after) = b.get_mut(key) else {
                     return Ok(false);
                 };
-                if !decoded_redaction_matches(before, after, redact)? {
+                if !verify_decoded_redaction(before, after, redact, shielded)? {
                     return Ok(false);
                 }
             }
         }
-        _ => return Ok(original == candidate),
+        (before, after) => return Ok(before == after),
     }
     Ok(true)
 }

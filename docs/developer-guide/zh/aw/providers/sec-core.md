@@ -257,6 +257,7 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
 | `pii.min_severity` | 可选。默认值 `warn` 处理 `warn` 和 `deny` 两档风险。设为 `deny` 时仅由 `deny` 触发处置。 |
+| `pii.output_exempt_tools`, `pii.output_exempt_url_hosts` | 可选的精确工具名和可信主机列表。参见[保留签名下载链接](#保留签名下载链接)。 |
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
 | `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
 | `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
@@ -354,6 +355,35 @@ input.submit:
 将 `sec-core.tool_output_mask` 设为 `enforce`，将 `tokenless.tool_output_compression` 设为 `best_effort`。
 检查 `aw config show` 的输出，确认 `tool.after` 中的 `scan_tool_output` 位于 `post_tool` 之前。
 若脱敏失败，AW 会跳过压缩。若压缩 Provider 发生可恢复的故障，AW 会保留脱敏结果。
+
+### 保留签名下载链接
+
+使用 `aw/v1alpha1` 时，编辑 [aw.tool-pii.yaml](../../../../../providers/agent-sec-core/examples/aw.tool-pii.yaml) 中的 `spec.providers.security.config`。
+在输出步骤保留 `on_error: withhold_result`。若只需保留下载链接，单独使用 `output_exempt_url_hosts`。只列出下载服务可信的主机。
+
+```yaml
+pii:
+  input_mode: block
+  output_mode: mask
+  output_exempt_url_hosts: [downloads.example.com]
+```
+
+例如，`scan_tool_output` 可以完整保留 `https://downloads.example.com/file?token=Synthetic_1234567`，同时遮盖同一行中的其他密钥。若复查仍发现风险，Provider 会扣留整个文本槽。
+Provider 在扫描时仅替换查询参数名。扫描器仍检查参数值、路径及周围文本。
+主机列表适用于此步骤中的所有工具。Provider 不验证签名或文本来源。
+
+- 使用精确的小写 ASCII DNS 名称，至少包含两段，总长最多 253 个字符。每段可使用 1 至 63 个字母、数字或位于段内的连字符。最后一段以字母开头。
+- 使用独立的 `https://host/path?key=value`，以 ASCII 空白字符、双引号或文本边界分隔。使用全角空格（U+3000）或不换行空格（U+00A0）分隔时，链接按常规扫描处理。
+- 只用一个参数，参数名可为 `token`、`access_token` 或 `sig`。路径和非空参数值可使用 ASCII 字母、数字和 `-._~`。路径还可使用 `/`。
+- 其他形式按常规扫描，包括带用户凭据、端口、片段或额外参数的链接。待扫描文本已有 `?~` 时，Provider 跳过参数名替换，按常规扫描处理。脱敏改变带标记的链接或标记序列时，Provider 返回 `unsupported_pii_result`。
+
+仅当工具的**全部输出**都可信时，才在 `pii` 下设置 `output_exempt_tools: [mcp__files__link]`。
+Provider 先检查 `event.tool.name`，再检查主机列表。工具名区分大小写，完全匹配时，Provider 跳过整次输出扫描，返回 `observe` 和原因码 `pii_tool_exempt`。
+即使主机也匹配，此步骤仍原样保留整个结果，包括链接旁的密钥。
+每个名称最多使用 256 个 ASCII 字符，至少包含一个字母或数字。其余字符限于 `_.:-`。
+
+每个列表最多包含 128 项，默认为空。删除两个列表即可恢复常规输出扫描。
+这两个列表仅作用于 `scan_tool_output`。输入和最终输出检查仍然生效。使用 `replace_result` 时，其他命中达到配置阈值就会扣留整个文本槽。
 
 ### 设置 PII 阈值
 
