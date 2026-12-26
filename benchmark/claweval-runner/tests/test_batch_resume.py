@@ -695,6 +695,65 @@ def _patch_batch_env(
     monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", fake_grade)
 
 
+@pytest.mark.parametrize("outcome", ["graded", "missing", "exception"])
+def test_batch_checkpoint_is_resumable_after_wall_clock_moves_backward(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
+) -> None:
+    tasks = tmp_path / "tasks"
+    _make_task_dir(tasks, "T001", "T001")
+    out = tmp_path / "traces"
+    out.mkdir()
+    executed = []
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=executed,
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    monkeypatch.setattr(batch_runner, "make_trace_dir", lambda _: str(out))
+    monkeypatch.setattr(batch_runner, "last_agent_error", lambda: None)
+    monkeypatch.setattr("ce_runner._common._agent_sessions_dir", lambda _: str(tmp_path / "unused"))
+    wall, monotonic = 1000.0, 0.0
+    monkeypatch.setattr(
+        batch_runner,
+        "time",
+        types.SimpleNamespace(time=lambda: wall, monotonic=lambda: monotonic, sleep=lambda _: None),
+    )
+    original_agent = batch_runner.run_agent
+    original_grade = batch_runner.convert_and_grade_sandbox
+
+    def agent(*args, **kwargs):
+        nonlocal wall, monotonic
+        session = original_agent(*args, **kwargs)
+        wall -= 60
+        monotonic += 3.25
+        if outcome == "exception":
+            raise RuntimeError("agent failed")
+        return None if outcome == "missing" else session
+
+    def grade(*args, **kwargs):
+        nonlocal monotonic
+        monotonic += 1.5
+        return original_grade(*args, **kwargs)
+
+    monkeypatch.setattr(batch_runner, "run_agent", agent)
+    monkeypatch.setattr(batch_runner, "convert_and_grade_sandbox", grade)
+    for resume_from in (None, str(out)):
+        batch_runner.run_batch(
+            _make_batch_args(tasks, trials=1, resume_from=resume_from),
+            lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+            lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+            lambda _: {},
+            run_task.discover_tasks,
+        )
+        saved, pending = batch_resume.load_resume_state(out, ["T001"], 1)
+        assert pending == {"T001": []}
+        assert saved[0]["trial"]["wall_time_s"] == (4.75 if outcome == "graded" else 3.25)
+        assert bool(saved[0]["trial"]["error"]) == (outcome != "graded")
+        assert executed == [("T001", 1)]
+
+
 @pytest.mark.parametrize(
     "stage",
     [
