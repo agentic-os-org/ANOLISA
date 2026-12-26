@@ -337,6 +337,14 @@ impl CanonicalRequestPath {
         predicate(&self.decoded) || self.matched.as_deref().is_some_and(predicate)
     }
 
+    fn requires_credential(&self, method: &actix_web::http::Method) -> bool {
+        is_credential_required_path(method, &self.decoded, false)
+            || self
+                .matched
+                .as_deref()
+                .is_some_and(|matched| is_credential_required_path(method, matched, true))
+    }
+
     fn is_api(&self) -> bool {
         self.matches(|path| path == "/api" || path.starts_with("/api/"))
     }
@@ -402,7 +410,11 @@ fn normalize_path(mut path: String) -> String {
 /// `POST /api/optimize/sessions/{session}/{dimension}`). Data-plane writes
 /// (labels, triage, evaluations) stay on the loopback path: they change what
 /// the dashboard shows, not what the host does.
-fn is_credential_required_path(method: &actix_web::http::Method, path: &str) -> bool {
+fn is_credential_required_path(
+    method: &actix_web::http::Method,
+    path: &str,
+    allow_route_template: bool,
+) -> bool {
     if let Some(rest) = path.strip_prefix("/api/ws-ckpt/") {
         // The HEAD probe exposes workspace availability only. The usual
         // authentication rules for reading a trajectory still apply to it.
@@ -410,8 +422,13 @@ fn is_credential_required_path(method: &actix_web::http::Method, path: &str) -> 
         return !(*method == actix_web::http::Method::HEAD
             && matches!(
                 (parts.next(), parts.next(), parts.next(), parts.next()),
-                (Some("session" | "conversation" | "{kind}"), Some(id), Some("snapshots"), None)
-                    if !id.is_empty()
+                (
+                    Some(kind @ ("session" | "conversation" | "trajectory" | "{kind}")),
+                    Some(id),
+                    Some("snapshots"),
+                    None,
+                )
+                    if !id.is_empty() && (kind != "{kind}" || allow_route_template)
             ));
     }
     match *method {
@@ -571,10 +588,7 @@ where
         let llm_preferences = *req.method() == actix_web::http::Method::GET
             && path.matches(|value| value == "/api/preferences")
             && extract_query_param(req.query_string(), "llm").is_some_and(|value| value == "true");
-        if tokenless_query
-            || llm_preferences
-            || path.matches(|value| is_credential_required_path(req.method(), value))
-        {
+        if tokenless_query || llm_preferences || path.requires_credential(req.method()) {
             let authenticated = self.auth.enabled && is_authenticated(&self.auth, &req);
             if authenticated {
                 let fut = self.service.call(req);
