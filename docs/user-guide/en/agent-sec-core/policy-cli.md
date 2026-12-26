@@ -472,7 +472,9 @@ The hook handles these messages locally using Cosh's existing
 `UserPromptSubmit` event. Send `Cancel task update` or `取消更新任务` to
 discard the proposal. Cancellation, expiry, or failed validation keeps the
 active baseline. An empty update keeps the baseline in place. The goal must
-fit in 1,536 UTF-8 bytes and pass local PII screening. The host still applies
+fit in 1,536 UTF-8 bytes and pass local PII screening. If an initial task
+exceeds that limit, the hook reports inactive intent checks and saves no
+partial goal. Submit a shorter task to enable checks. The host still applies
 its permission policy.
 
 #### Pre-action check
@@ -543,8 +545,21 @@ ASC_INTENT_DRIFT_MODE=observe ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_
 ```
 
 The daemon queues an audit after four outcomes, after a write related to
-an earlier tool error, or on `Stop`. Each window contains up to eight calls
-within 20 KiB. When Cosh exits early after a provider error or cancellation,
+an earlier tool error, or on `Stop`. The model receives up to eight detailed
+calls plus earlier path-only reads with a returned receipt. Together they
+must fit in 20 KiB. Calls with newly received outcomes take priority
+even when several tools started together. For example, a task may allow
+reading either of two files but forbid reading both. When reviewing the
+second read, the model can see the path of the first file if the history
+still fits. A returned receipt does not prove success.
+
+The journal holds 32 detailed calls per turn. It can retain up to 96 older
+path-only reads with paths up to 256 bytes each. Missing receipts, omitted
+actions and discarded history leave evidence gaps. In observations,
+`audit_window.prior_reads` lists the earlier reads as pairs of proposal and
+receipt sequence numbers. It omits the paths and is absent when empty.
+
+When Cosh exits early after a provider error or cancellation,
 `Stop` may never arrive. The daemon checks every 250 ms and queues a partial
 audit three seconds after the first unflushed receipt. This can also happen
 during a long turn. Eviction flushes pending work early. A late `Stop` only
@@ -573,9 +588,17 @@ may complete after the relevant tool has already run.
 
 The current local user can query up to 32 recent records. Records contain
 the task revision, completion status and, when applicable, queue and check
-times. A background job has a four-second execution budget. Queue admission
-failure and expired jobs appear as failures. The bounded in-memory history
-is cleared on restart.
+times. The daemon retains up to 16 turns per user and 64 overall, evicting
+stopped turns first within the applicable limit. For up to 512 recent
+evictions it remembers the turn identity and its last sequence
+number. If that turn resumes, the audit reports incomplete history. This
+marker expires on rotation or daemon restart. Four workers can process
+different sessions concurrently. Jobs for the same user, host and session
+run in submission order. Running and queued jobs together are capped at
+16 per user and 32 overall. Jobs expire 30 seconds after admission.
+Execution gets at most four seconds within that deadline. Admission
+failures and expired jobs appear as failures.
+Restarting the daemon clears the bounded in-memory history.
 
 ### Propose for a single hook command
 

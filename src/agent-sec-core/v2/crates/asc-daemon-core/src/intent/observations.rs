@@ -17,6 +17,7 @@ use super::drift::{MODEL, drift_error};
 use super::{IntentService, IntentServiceError};
 use crate::PeerCredentials;
 
+const WORKERS: usize = 4;
 const QUEUE_LIMIT: usize = 32;
 const PEER_PENDING_LIMIT: usize = 16;
 const HISTORY_LIMIT: usize = 128;
@@ -29,17 +30,17 @@ type History = Mutex<HistoryRows>;
 
 #[derive(Clone)]
 pub(super) struct Observer {
-    sender: SyncSender<Job>,
+    senders: Arc<Vec<SyncSender<Job>>>,
     history: Arc<History>,
 }
 
 struct Entry {
+    lane: Option<usize>,
     uid: u32,
     observation: Observation<DriftResult>,
 }
 
 struct Job {
-    id: String,
     work: Work,
     admitted_at: Instant,
 }
@@ -56,7 +57,7 @@ impl IntentService {
             .lock()
             .map_err(|_| IntentServiceError::Unavailable)?;
         if observer.is_none() {
-            *observer = Some(Observer::start(Arc::clone(&self.provider))?);
+            *observer = Some(Observer::start(&self.provider)?);
         }
         observer.clone().ok_or(IntentServiceError::Unavailable)
     }
@@ -145,32 +146,49 @@ impl Observer {
         if let Some(index) = evict_index(&history)? {
             history.remove(index);
         }
-        history.push_back(Entry { uid, observation });
+        history.push_back(Entry {
+            uid,
+            observation,
+            lane: None,
+        });
         Ok(())
     }
 
-    fn start(provider: Arc<dyn ModelProvider>) -> Result<Self, IntentServiceError> {
-        let (sender, receiver) = sync_channel::<Job>(QUEUE_LIMIT - 1);
+    fn start(provider: &Arc<dyn ModelProvider>) -> Result<Self, IntentServiceError> {
         let history = Arc::new(Mutex::new(VecDeque::<Entry>::new()));
-        let work_history = Arc::clone(&history);
-        std::thread::Builder::new()
-            .name("asc-intent-observer".into())
-            .spawn(move || {
-                for job in receiver {
-                    let outcome = job.check(provider.as_ref());
-                    let Ok(mut history) = work_history.lock() else {
-                        return;
-                    };
-                    if let Some(entry) = history
-                        .iter_mut()
-                        .find(|entry| entry.observation.observation_id == job.id)
-                    {
-                        entry.observation.outcome = outcome;
+        let mut senders = Vec::with_capacity(WORKERS);
+        for lane in 0..WORKERS {
+            let (sender, receiver) = sync_channel::<Job>(QUEUE_LIMIT);
+            let work_history = Arc::clone(&history);
+            let provider = Arc::clone(provider);
+            std::thread::Builder::new()
+                .name(format!("asc-intent-observer-{lane}"))
+                .spawn(move || {
+                    for job in receiver {
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job.check(provider.as_ref())
+                            }))
+                            .unwrap_or_else(|_| failed(IntentServiceError::Internal));
+                        let Ok(mut history) = work_history.lock() else {
+                            return;
+                        };
+                        // Each lane consumes in send order. Pending rows cannot be evicted.
+                        if let Some(entry) =
+                            history.iter_mut().find(|entry| entry.lane == Some(lane))
+                        {
+                            entry.lane = None;
+                            entry.observation.outcome = outcome;
+                        }
                     }
-                }
-            })
-            .map_err(|_| IntentServiceError::Unavailable)?;
-        Ok(Self { sender, history })
+                })
+                .map_err(|_| IntentServiceError::Unavailable)?;
+            senders.push(sender);
+        }
+        Ok(Self {
+            senders: Arc::new(senders),
+            history,
+        })
     }
 
     fn enqueue(
@@ -185,21 +203,11 @@ impl Observer {
             .history
             .lock()
             .map_err(|_| IntentServiceError::Unavailable)?;
-        if history
-            .iter()
-            .filter(|entry| {
-                entry.uid == uid && matches!(entry.observation.outcome, ObservationStatus::Pending)
-            })
-            .count()
-            >= PEER_PENDING_LIMIT
-        {
-            return Err(IntentServiceError::ResourceExhausted);
-        }
+        let lane = select_lane(&history, uid, &context)?;
         let evict = evict_index(&history)?;
         let trajectory_check = audit_window.as_ref().map(|_| TrajectoryCheck::Audit);
-        self.sender
+        self.senders[lane]
             .try_send(Job {
-                id: id.clone(),
                 work,
                 admitted_at: Instant::now(),
             })
@@ -213,6 +221,7 @@ impl Observer {
         // Hold the history lock until the record exists, even if the worker finishes immediately.
         history.push_back(Entry {
             uid,
+            lane: Some(lane),
             observation: Observation {
                 observation_id: id,
                 context,
@@ -224,6 +233,35 @@ impl Observer {
         });
         Ok(())
     }
+}
+
+// Preserve session order across single checks and audits. In-flight work counts
+// toward both admission limits, regardless of how many workers are active.
+fn select_lane(
+    history: &HistoryRows,
+    uid: u32,
+    context: &ObservationContext,
+) -> Result<usize, IntentServiceError> {
+    let mut load = [0usize; WORKERS];
+    let mut peer_pending = 0;
+    let mut assigned = None;
+    for entry in history {
+        let Some(lane) = entry.lane else {
+            continue;
+        };
+        load[lane] += 1;
+        if entry.uid == uid {
+            peer_pending += 1;
+            let other = &entry.observation.context;
+            if other.host == context.host && other.session_id == context.session_id {
+                assigned = Some(lane);
+            }
+        }
+    }
+    if peer_pending >= PEER_PENDING_LIMIT || load.iter().sum::<usize>() >= QUEUE_LIMIT {
+        return Err(IntentServiceError::ResourceExhausted);
+    }
+    Ok(assigned.unwrap_or_else(|| (0..WORKERS).min_by_key(|&i| load[i]).unwrap_or(0)))
 }
 
 fn evict_index(history: &HistoryRows) -> Result<Option<usize>, IntentServiceError> {
@@ -293,6 +331,74 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn sessions_overlap_but_same_session_keeps_submission_order_and_global_bound() {
+        let (entered, running) = channel();
+        let (release, resumed) = channel();
+        let service = IntentService::new(
+            Arc::new(SlowRead {
+                entered,
+                release: Mutex::new(resumed),
+            }),
+            "test".into(),
+            || 0,
+        );
+        let enqueue = |uid, session: &str, n| {
+            service.enqueue_observation(
+                PeerCredentials::new(uid, uid, 1),
+                format!("row-{n}"),
+                ObservationContext {
+                    host: "cosh".into(),
+                    session_id: session.into(),
+                    tool_use_id: None,
+                    task_revision: "a".repeat(64),
+                },
+                state("read_file"),
+            )
+        };
+        enqueue(1, "first", 0).unwrap();
+        running.recv_timeout(Duration::from_secs(1)).unwrap();
+        enqueue(1, "first", 1).unwrap();
+        enqueue(2, "second", 2).unwrap();
+        running.recv_timeout(Duration::from_secs(1)).unwrap();
+        for i in 3..QUEUE_LIMIT {
+            enqueue(
+                if i % 2 == 0 { 1 } else { 2 },
+                if i % 2 == 0 { "first" } else { "second" },
+                i,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            enqueue(3, "third", QUEUE_LIMIT),
+            Err(IntentServiceError::ResourceExhausted)
+        );
+        assert!(running.try_recv().is_err());
+        for _ in 0..QUEUE_LIMIT {
+            release.send(()).unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        for uid in [1, 2] {
+            loop {
+                let rows = service
+                    .observations(
+                        PeerCredentials::new(uid, uid, 1),
+                        &ObservationsParams::default(),
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), PEER_PENDING_LIMIT);
+                if rows
+                    .iter()
+                    .all(|row| matches!(row.outcome, ObservationStatus::Complete { .. }))
+                {
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+        }
+    }
 
     struct SlowRead {
         entered: Sender<()>,

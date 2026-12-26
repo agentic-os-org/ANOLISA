@@ -438,6 +438,11 @@ impl DriftHook {
         let snapshot = Snapshot::read(self.host, &event.session_id)?;
         let previous = snapshot.as_ref().and_then(|stored| stored.task.as_ref());
         let explicit = kind != TaskPrompt::Ordinary;
+        if previous.is_none() && goal.len() > TASK_GOAL_BYTES {
+            return Ok(Some(Notice::Observe(format!(
+                "Intent checks inactive. The task exceeds {TASK_GOAL_BYTES} UTF-8 bytes. Submit a shorter task to enable checks."
+            ))));
+        }
         if !task_candidate(goal, explicit) {
             return Ok(None);
         }
