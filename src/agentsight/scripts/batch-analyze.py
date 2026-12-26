@@ -14,6 +14,7 @@ Environment variables (forwarded to analyze binary):
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -183,6 +184,14 @@ def usage_to_metrics(usage) -> dict:
     return metrics
 
 
+def _finite_float(token: str) -> float:
+    """Reject nonstandard constants and exponents that would export as Infinity."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
 def _read_entries(filepath: Path) -> Iterator[dict]:
     """Decode one record at a time so ignored metadata is not retained."""
     with open(filepath, "r", encoding="utf-8-sig", errors="replace") as stream:
@@ -191,7 +200,7 @@ def _read_entries(filepath: Path) -> Iterator[dict]:
             if not line:
                 continue
             try:
-                parsed = json.loads(line)
+                parsed = json.loads(line, parse_float=_finite_float, parse_constant=_finite_float)
             except (json.JSONDecodeError, RecursionError, ValueError):
                 continue
             if isinstance(parsed, dict):
