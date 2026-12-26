@@ -279,14 +279,21 @@ Pod/容器归属来自可信接入链路，不要求普通控制请求重复提�
 | `root_level` | 整数 `1–4095`；与 `cgroup_id` 在同一次观测中取得，不用路径层数推算 |
 | `additional_attributes.kubernetes.pod_uid` | Kubernetes 无挂载登记必填，非零 UUID；不用 Pod 名称替代 |
 | `additional_attributes.kubernetes.container_id` | Kubernetes 无挂载登记必填，`containerd://` 加完整实例 ID；不传短 ID |
+| `additional_attributes.kubernetes.container_name` | 仅具名多卷视图需要，由可信调用方根据实际 Pod 状态独立确认；回包不包含此字段 |
 
-前四个字段是通用必填字段。此登记模式缺少 Kubernetes 扩展属性时返回 `invalid_request`，不降级为目录登记。扩展属性仅用于登记和实例核验，内核执行不读取这些字段。
+前四个字段是通用必填字段。此登记模式缺少 Kubernetes 扩展属性时返回 `invalid_request`，不降级为目录登记。具名视图缺少容器名时，Sight 在登记前返回 `container_name_required`；可信调用方重新确认同一实例后，可补上已验证的容器名重试一次。错误容器名或 Pod UID 会被拒绝。扩展属性仅用于登记和实例核验，内核执行不读取这些字段。
 
 **回包及策略：**可信核验成功后，沿用 §4 的成功封装：`result.Ok.response` 为 `cgroup`，`result.Ok.data.response` 为 `registered`。载荷 `result.Ok.data.data` 返回核验后的通用字段及部署属性，以及 Sight 分配的 `registration_id`、`include_descendants: true` 和非零 `file_view_generation`。绑定状态的 `target` 使用同一目标结构；旧目录登记和旧绑定回包不变。同一仍有效实例重试返回原登记 ID，容器换代必须重新登记。调用方核对回包后，用 `registration_id` 调 §5 的 `apply_cgroup_file_policy`，不重复传目标字段；普通读写显式传 `coverage_mode: "file_syscalls"`。只有查询或提交回包确认实例、策略、模式和代际匹配，且 `state: "enforced"`、`coverage_ready: true`，才标记防护生效。
 
 **身份与换代：**调用方在探针观测前后复核具名 Pod 的 UID 和容器实例；观测不完整或发现换代时不发送。Sight 必须可信核验同内核、同层级的实际业务根及其存活状态，并在激活策略时保证不会绑定到已换代对象；不能仅凭这些字段或 Kubernetes 状态激活。无法可信确认返回 `target_identity_unavailable`，确认目标已换代返回 `target_stale`，不提交新策略。容器重建且新实例具有不同的、经核验且不重叠的根时，可先登记新根并确认新策略生效，再按 §7 用旧 `registration_id`、`binding_id`、`expected_generation` 精确解绑并释放旧登记。旧解绑或释放失败不阻塞新根登记和策略下发，也不会撤销新策略；调用方需继续对账和重试旧清理。最多保留八个根槽位（含历史根），释放登记不立即回收槽位；容量不足仍返回 `capacity_exceeded`。watch 断线或调用方重启时，先重新查询具名 Pod 并核对已有绑定。提交超时先对账，不视为未提交。
 
 **部署侧配置：**在 `AGENTSIGHT_CGROUP_CONFIG` 指定的私有文件中保留 `version: 1` 和 `trusted_uid`，用 `observed_kubernetes` 对象替代 `targets`，两者不得混用。`observed_kubernetes` 包含 `pod_uid`（部署侧可信 Pod UID）、`view`（共享业务文件视图在 Sight 中的绝对路径）、`file_view_generation`（非零整数）。不接受请求指定文件视图，不支持该模式的 `pin_directory` 或整个 sidecar 重启恢复。检查、提交前复核和查询都在 Sight 内完成；探针最多检查 64 个直接子 cgroup，遍历不完整、目标归属无法核验或对象已换代时拒绝。已有规则不按 Kubernetes 字符串拦截。
+
+**多卷文件视图：**可信部署可用 `views` 替代 `view`，并提供 `workload_mounts` 和二选一的目标选择字段：`container_name`（同一 Pod 内的固定业务容器名，允许换代）或 `container_id`（只授权指定实例）。`workload_mounts` 列出业务容器除 `/` 外的实际挂载边界，包括未镜像的挂载。每个 `views` 条目包含业务挂载路径 `business_path`、Sight 侧绝对挂载路径 `local_path`，以及可信部署从业务侧实际使用的卷根独立取得的 `device`（`st_dev`）和 `inode`（`st_ino`）。两端必须挂载同一卷及同一实际子路径；Sight 检查本地根对象与工作负载对象身份一致，且是独立的只读挂载点。策略请求仍只填写业务绝对路径，不填写 sidecar 路径或 FD。
+
+具名配置要求部署侧与容器运行时保证同一 Pod、同一业务容器名在整个 FileView 生命周期内实际卷根、子路径和挂载拓扑不变。受信调用方必须通过可信 Pod 状态确认容器名与目标实例的关联，Sight 不从容器名推导 cgroup 或反向推导挂载。仅该容器实例换代时，SecCore 重新登记新实例和根 cgroup，再下发策略；Sight 持有者和 `file_view_generation` 不变。若实际挂载变更，部署侧应重建 Pod 并完整部署防护；旧视图不跨 Pod 复用。
+
+一份 Binding 可以包含分属多个挂载的目标。Sight 对每个目标在全部业务挂载中按路径组件选择最长前缀；若选中的挂载没有视图，或目录树下还有独立挂载，拒绝整个新策略并保留旧策略。单个目录树不会跨挂载；镜像不可见的文件不会回退到任何本地同名路径。不支持多卷视图的热更换。回退时恢复已有的单 `view` 配置并重启持有者；持有者重启后重新登记并应用策略，不假定旧 Binding 自动恢复。
 
 **验收边界：**本地 Linux 5.10 cgroup v1 在隐藏 Sight 的 cgroupfs、隔离 PID namespace 的条件下，经实际 UDS 登记并验证了业务根及后代读、写、删真实拒绝、非目标放行、目标销毁与重新登记。启动时验证 BPF LSM 的 `file_open` 回调实际触发；这项检查不是 ACS 实机防护验收。`target_registration: true` 仍不区分登记模式；旧服务拒绝新操作或可信核验不可用时，报告不可用，不自动回退到旧登记或 PID 接口。
 

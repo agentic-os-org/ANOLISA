@@ -255,7 +255,7 @@ impl CgroupClient {
 
     fn register(&self, instance: &CgroupIdentity) -> Result<(Target, CgroupRegistration), Failure> {
         let registration = self.fence(instance)?;
-        let operation = match registration {
+        let mut operation = match registration {
             CgroupRegistration::Directory => Operation::RegisterCgroupTarget {
                 kernel_boot_id: &instance.boot_id,
                 hierarchy: instance.hierarchy.into(),
@@ -277,6 +277,7 @@ impl CgroupClient {
                             kubernetes: KubernetesIdentity {
                                 pod_uid: pod_uid.clone(),
                                 container_id: container_id.clone(),
+                                container_name: None,
                             },
                         }),
                     },
@@ -285,7 +286,28 @@ impl CgroupClient {
         };
         // A v5 conflict identifies no owner. Only the retiring Binding may
         // recover its own registration from a verified status.
-        let Reply::Registered(target) = wire::call(&self.socket, &operation)? else {
+        let reply = match wire::call(&self.socket, &operation) {
+            Err(error) if error.code == "AGENTSIGHT_CONTAINER_NAME_REQUIRED" => {
+                let (
+                    Operation::RegisterObservedCgroupTarget {
+                        additional_attributes: Some(attributes),
+                        ..
+                    },
+                    CgroupAttributes::Kubernetes { container_name, .. },
+                ) = (&mut operation, &instance.attributes)
+                else {
+                    return Err(error);
+                };
+                // Only opt in when the server asks; older peers reject unknown fields.
+                if self.fence(instance)? != registration {
+                    return Err(reject("AGENTSIGHT_CGROUP_IDENTITY_CHANGED"));
+                }
+                attributes.kubernetes.container_name = Some(container_name.clone());
+                wire::call(&self.socket, &operation)?
+            }
+            result => result?,
+        };
+        let Reply::Registered(target) = reply else {
             return Err(mismatch());
         };
         Cleanup::validate_target(instance, &target)?;

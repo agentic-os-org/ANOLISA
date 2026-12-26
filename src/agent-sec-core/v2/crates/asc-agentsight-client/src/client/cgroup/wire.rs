@@ -159,6 +159,8 @@ pub(super) struct FileCapabilities {
 pub(super) struct KubernetesIdentity {
     pub pod_uid: String,
     pub container_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -270,6 +272,11 @@ fn remote_error(operation: &Operation<'_>, code: &str) -> Failure {
                 reject
             };
             return classify(Failure::AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE);
+        }
+        "container_name_required"
+            if matches!(operation, Operation::RegisterObservedCgroupTarget { .. }) =>
+        {
+            return reject("AGENTSIGHT_CONTAINER_NAME_REQUIRED");
         }
         // Older enforcers may advertise target_registration but only accept
         // directory-backed targets. Never switch identity sources on rejection.
