@@ -127,12 +127,16 @@ def resolve_text(doc, raw, field, index):
     return text
 
 
-def joined_flags(value, layer, index, field):
+def joined_string_list(value, layer, index, field, default="unknown"):
     if value is None:
-        return "unknown"
+        return default
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ReportError(f"{layer.upper()} 行 {index} 的 {field} 必须是字符串数组")
-    return " + ".join(value) or "unknown"
+    return " + ".join(value) or default
+
+
+def joined_flags(value, layer, index, field):
+    return joined_string_list(value, layer, index, field)
 
 
 def l1(path):
@@ -222,7 +226,9 @@ def l2(path):
             tokenizer="o200k_base",
             disposition=post.get("disposition", "unknown"),
             recovery=post.get("recoverability", "unknown"),
-            mechanism=" + ".join(post.get("applied_operations") or [])
+            mechanism=joined_string_list(
+                post.get("applied_operations"), "l2", index, "applied_operations", ""
+            )
             or entry.get("entry_kind", "ContentRouter"),
             latency_ms=latency(raw.get("latency_s"), 1000),
             facts=facts([raw.get("retention_passed"), raw.get("retention_total")]),
@@ -380,9 +386,11 @@ def l3(path):
                 recovery=joined_flags(details.get("recoverability"), "l3", index, "recoverability")
                 if side == "tokenless"
                 else "unknown",
-                mechanism=" + ".join(details.get("operations") or [])
+                mechanism=joined_string_list(details.get("operations"), "l3", index, "operations", "")
                 if side == "tokenless"
-                else " + ".join(raw.get("headroom_strategies") or []),
+                else joined_string_list(
+                    raw.get("headroom_strategies"), "l3", index, "headroom_strategies", ""
+                ),
                 latency_ms=latency(raw.get(time_key)),
                 facts=facts(raw.get(fact_key)),
             )
