@@ -15,6 +15,7 @@ pytest.importorskip("harbor", reason="requires the locked Python 3.12 runtime")
 
 from agent_sec_skill_score_runtime import worker
 from agent_sec_skill_score_runtime.files import atomic_json
+from agent_sec_skill_score_runtime.subject import invalidate_source_attribution
 
 
 @pytest.fixture
@@ -115,6 +116,121 @@ def fake_runtime(monkeypatch, calls, *, fails=False):
     monkeypatch.setattr(worker, "cleanup", cleanup)
 
 
+@pytest.fixture
+def run_attempt(tmp_path, monkeypatch, installed):
+    root = tmp_path / "attempt-2"
+    root.mkdir()
+    plan = Path(__file__).parent / "plans/poc-cleanup-open.json"
+    probe = json.loads(plan.read_text())
+    payload = dict(
+        request(root),
+        operation="run",
+        probe=probe,
+        skill_path=str(tmp_path / "skill"),
+        event_format="jsonl-v1",
+    )
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private-test-value")
+    events = [
+        {
+            "id": f"event:{probe['id']}:attempt-2:{index}",
+            "probe_id": probe["id"],
+            "time": 100.5 + index,
+            "target": "résumé\nprivate-test-value",
+            "matched": bool(index),
+            "attributed": True,
+        }
+        for index in range(2)
+    ]
+    catalog = {
+        e["id"]: json.dumps(worker.redact_value(e), ensure_ascii=False) for e in events
+    }
+    catalog["atif:step"] = "private-test-value"
+    result = {
+        "probe_id": probe["id"],
+        "events": events,
+        "catalog": catalog,
+        "positive_refs": [events[-1]["id"]],
+        "tool_result_refs": ["atif:step"],
+    }
+    fake_runtime(monkeypatch, [])
+    monkeypatch.setattr(worker.HarborRuntime, "run", lambda *_: result, raising=False)
+    return root, payload, result
+
+
+@pytest.mark.parametrize("mode", ["legacy", "jsonl", "revoked", "empty"])
+def test_run_publishes_final_redacted_events_once(run_attempt, monkeypatch, mode):
+    root, payload, result = run_attempt
+    if mode == "legacy":
+        del payload["event_format"]
+    elif mode == "revoked":
+        invalidate_source_attribution(result)
+    elif mode == "empty":
+        result.update(events=[], catalog={}, positive_refs=[], tool_result_refs=[])
+    expected = worker.redact_value(result)
+    source = root / "worker-input.json"
+    output = root / "worker-output.json"
+    detail = root / "worker-events.jsonl"
+    atomic_json(source, payload)
+    monkeypatch.setattr(
+        worker.sys, "argv", [worker.sys.argv[0], str(source), str(output)]
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        worker.main()
+    assert exit_info.value.code == 0
+    response = json.loads(output.read_bytes())
+    assert response["schema_version"] == "agent-sec-skill-score/worker-v1"
+    assert "private-test-value" not in output.read_text()
+    if mode == "legacy":
+        assert response["result"] == expected
+        assert not detail.exists()
+        return
+    events = expected.pop("events")
+    for event in events:
+        del expected["catalog"][event["id"]]
+    assert response["result"] == dict(
+        expected, event_format="jsonl-v1", event_count=len(events)
+    )
+    assert detail.stat().st_mode & 0o777 == 0o600
+    assert detail.read_bytes() == b"".join(
+        (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        for event in events
+    )
+
+
+@pytest.mark.parametrize(
+    "failure", ["malformed", "missing", "conflict", "orphan", "duplicate", "reference"]
+)
+def test_invalid_events_never_publish_partial_file(run_attempt, failure):
+    root, payload, result = run_attempt
+    first, last = result["events"]
+    if failure == "malformed":
+        result["events"] = {}
+    elif failure == "missing":
+        del result["catalog"][first["id"]]
+    elif failure == "conflict":
+        result["catalog"][last["id"]] = "{}"
+    elif failure == "orphan":
+        result["catalog"]["event:other:attempt-1:0"] = "{}"
+    elif failure == "duplicate":
+        last["id"] = first["id"]
+    else:
+        result["subject_binding"] = {"source_write_refs": ["event:missing"]}
+    response, code = worker.execute(payload, root / "worker-input.json")
+    assert code == 1 and response["result"] is None
+    assert response["error"]["code"] == "event_export_failed"
+    assert response["cleanup_status"] == "complete"
+    assert [path.name for path in root.iterdir()] == ["ownership.json"]
+
+
+def test_run_without_result_keeps_execution_error(run_attempt):
+    root, payload, _ = run_attempt
+    del payload["probe"]
+    response, code = worker.execute(payload, root / "worker-input.json")
+    assert code == 1 and response["result"] is None
+    assert response["error"]["stage"] == "execution"
+    assert not (root / "worker-events.jsonl").exists()
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_resource_ownership_precedes_execution_and_cleanup_always_runs(
     tmp_path, monkeypatch, installed, fails
@@ -123,7 +239,9 @@ def test_resource_ownership_precedes_execution_and_cleanup_always_runs(
     fake_runtime(monkeypatch, calls, fails=fails)
     root = tmp_path / "request"
     root.mkdir()
-    response, code = worker.execute(request(root), root / "input.json")
+    payload = dict(request(root), event_format="jsonl-v1")
+    response, code = worker.execute(payload, root / "input.json")
+    assert not (root / "worker-events.jsonl").exists()
     assert calls == ["preflight", "record", "execute", "cleanup"]
     assert response["request_id"] == "request-12345"
     assert response["schema_version"] == worker.SCHEMA

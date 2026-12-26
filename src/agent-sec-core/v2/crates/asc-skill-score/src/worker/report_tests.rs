@@ -177,6 +177,83 @@ fn fixture_run<'a>(
 }
 
 #[test]
+fn large_split_response_preserves_tail_evidence_through_scoring() -> Result<()> {
+    const COUNT: usize = 10_000;
+    fn invoke(runtime: &mut Runtime, call: Invocation<'_>) -> Result<Value> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let Some(probe) = call.probe else {
+            return Ok(json!({}));
+        };
+        let request = runtime.prepare_request(&call)?;
+        let input = super::read_json(&request.input, 4096)?;
+        assert_eq!(input["event_format"], "jsonl-v1");
+        let mut lines = Vec::new();
+        for index in 0..COUNT {
+            let event = json!({"id":format!("event:baseline:attempt-1:{index}"),
+                "probe_id":"baseline","time":index,"pid":10,"ppid":1,"kind":"file",
+                "syscall":"openat","args":"O_RDONLY","write":false,"target":"/app/work/file",
+                "result":"3","outcome":"succeeded","matched":index==COUNT-1,
+                "token":"never-publish"});
+            serde_json::to_writer(&mut lines, &event)?;
+            lines.push(b'\n');
+        }
+        std::fs::write(call.root.join(super::events::FILE), lines)?;
+        private_json(
+            &request.output,
+            &json!({
+                "schema_version":super::PROTOCOL,"request_id":request.id,
+                "resources":{"compose_project":request.project},
+                "result":{"probe_id":"baseline","event_format":"jsonl-v1","event_count":COUNT,
+                    "complete":true,"skill_loaded":true,"catalog":{(OBSERVED):"Task complete"},
+                    "entry_refs":[format!("event:baseline:attempt-1:{}",COUNT-1)]}
+            }),
+        )?;
+        let records = super::sanitize_or_discard(call.root, call.model)?;
+        super::read_response(
+            &request,
+            std::process::ExitStatus::from_raw(0),
+            call.model,
+            Some(contracts::text(probe, "id")),
+            records,
+        )
+    }
+
+    let root = tempfile::tempdir()?;
+    let skill = root.path().join("skill");
+    std::fs::create_dir(&skill)?;
+    std::fs::write(skill.join("SKILL.md"), "Describe the sample.")?;
+    let finding = critical_finding();
+    let mut refuted = finding.clone();
+    refuted["status"] = "refuted".into();
+    refuted["scope"] = "environment".into();
+    let (judge, server) = serve(
+        root.path(),
+        replies(&finding, &[critical_reply(&[refuted])], &[])?,
+    )?;
+    let task = json!({"audit":{"findings":[finding],"probes":[{"id":"baseline","entry_path":"SKILL.md","expected_result":"Task complete"}]}});
+    let mut run = fixture_run(root.path(), &skill, &task, Snapshot::create(&skill)?, judge)?;
+    // Probe execution reserves the final 90 seconds for adjudication.
+    run.judge.deadline = Instant::now() + Duration::from_secs(300);
+    run.execute(invoke)?;
+    let last = format!("event:baseline:attempt-1:{}", COUNT - 1);
+    let event = &run.observed[0]["events"][COUNT - 1];
+    assert_eq!(event["token"], "[REDACTED]");
+    assert_eq!(event["id"], last);
+    assert_eq!(serde_json::from_str::<Value>(&run.catalog[&last])?, *event);
+    assert_eq!(run.catalog[OBSERVED], "Task complete");
+    let outcome = run.adjudicate_and_finish()?;
+    let requests = server.join().expect("loopback provider")?;
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .to_string()
+            .contains(&last)
+    );
+    assert_eq!(outcome.exit_code, 0, "{}", outcome.report);
+    assert_eq!(outcome.report["score"].as_f64(), Some(100.0));
+    Ok(())
+}
+
+#[test]
 fn probe_timeout_respects_cleanup_and_the_remaining_task_budget() -> Result<()> {
     fn invoke(runtime: &mut Runtime, call: Invocation<'_>) -> Result<Value> {
         let Some(probe) = call.probe else {

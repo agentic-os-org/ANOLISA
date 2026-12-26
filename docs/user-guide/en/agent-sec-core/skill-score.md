@@ -90,6 +90,8 @@ Judge failure lines keep the error code and append a bounded JSON object after `
 
 When `plan` or `run` returns a terminal error, stderr includes a `[skill-score] Command failed: diagnostic=` JSON line with the operation, reason, and OS errno when known. For an installed runtime, the operation identifies manifest parsing, version checks, image receipt verification or local image inspection. Only recognized filenames can appear in this event. For an incomplete probe, `report.execution[]` can include `failure_kind` and a list of recognized `collection_errors`. The existing completion and judgment fields retain their meaning.
 
+With a matching worker, `run` validates execution events individually while retaining the shared evidence budget. Look for `[skill-score] Evidence rejected: diagnostic=` in stderr when a probe loses evidence. The JSON identifies the file role and reason, such as `json_record_limit_exceeded` for one record or `json_request_budget_exceeded` for the remaining request budget. Line, attempt and counts are included when known. A later attempt can succeed. Use the final report to determine completion.
+
 ## Plan and execute
 
 ```sh
@@ -102,6 +104,8 @@ agent-sec-cli skillsec score run \
 ```
 
 `plan` accepts a directory containing `SKILL.md` and creates `agent-sec-skill-score/task-v1`. The content hash covers the complete execution input, including binary files, dependency directories, paths and executable permissions. Symlinks, special files and inputs exceeding the supported bounds are rejected. The model's text coverage is recorded separately. `run` creates and verifies a fresh private snapshot before executing it. Old preview tasks using the partial digest must be replanned; they are not silently upgraded. Preserve the Skill path and content between stages.
+
+`plan` assigns a unique ID to any probe whose evidence references would change during redaction. If `run` reports this conflict in an older task, rerun `plan` to generate a new task file.
 
 `run -` reads stdin. Output files must not exist; evidence directories must be absent or empty. Outputs belong outside the Skill and cannot overlap internal evidence files. Standard output contains one public JSON result, while progress goes to stderr. Use files when a platform truncates command output.
 

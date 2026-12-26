@@ -5,8 +5,10 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from agent_sec_cli.skill_score.contracts import ContractError
 
@@ -72,17 +74,17 @@ def read_file(path: Path, limit: int = FILE_LIMIT) -> bytes:
         os.close(parent)
 
 
-def atomic_json(path: Path, value: Any) -> None:
-    """Publish a private response without opening an attacker-chosen temporary link."""
+@contextmanager
+def atomic_text(path: Path) -> Iterator[TextIO]:
+    """Publish a private file without opening an attacker-chosen temporary link."""
     parent = open_directory(path.parent)
     name = ""
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", dir=path.parent, delete=False
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
         ) as stream:
             name = Path(stream.name).name
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
         os.rename(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -91,6 +93,12 @@ def atomic_json(path: Path, value: Any) -> None:
         if name:
             os.unlink(name, dir_fd=parent)
         os.close(parent)
+
+
+def atomic_json(path: Path, value: Any) -> None:
+    with atomic_text(path) as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
 
 
 def snapshot_tree(

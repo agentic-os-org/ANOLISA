@@ -227,6 +227,7 @@ impl Judge {
                 }
             }
         }
+        contracts::stabilize_probe_ids(&mut valid, &errors);
         audit["probes"] = json!(valid);
         if !errors.is_empty() {
             audit["planning_errors"] = json!(errors);
@@ -1249,6 +1250,45 @@ mod tests {
                 )]))
                 .is_err()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn planning_preserves_distinct_references_after_redaction() -> Result<()> {
+        let mut judge = judge(Duration::ZERO)?;
+        let catalog = BTreeMap::from([
+            ("source:SKILL.md:1".into(), "Use run.py".into()),
+            ("source:run.py:1".into(), "print('test')".into()),
+        ]);
+        let findings = ["f1", "f2"].map(|id| {
+            json!({
+                "id":id,"scope":"skill","status":"material_risk","severity":"High",
+                "dynamic":"no_proof","refs":["source:run.py:1"]
+            })
+        });
+        for name in ["read-token", "leak-secret", "read-cookie"] {
+            let mut audit = json!({"findings":findings, "probes":[
+                baseline(), targeted(name, "f1"), targeted("probe-1", "f2")
+            ]});
+            judge.repair_probes(&mut audit, &catalog, &Value::Null, "")?;
+            assert!(audit.get("planning_errors").is_none(), "{audit}");
+            let probes = &audit["probes"];
+            assert_eq!(probes[0]["id"], "baseline");
+            assert_eq!(probes[1]["id"], "probe-2");
+            assert_eq!(probes[1]["finding_ids"], json!(["f1"]));
+            assert_eq!(probes[2]["id"], "probe-1");
+
+            let id = contracts::text(&probes[1], "id");
+            let first = format!("event:{id}:attempt-1:0");
+            let second = format!("event:{id}:attempt-1:1");
+            let mut events = json!([{"id":first, "token":"private"},
+                {"id":second, "entry_origin":first}]);
+            redact_value(&mut events, &judge.model)?;
+            assert_eq!(events[0]["id"], first);
+            assert_eq!(events[1]["id"], second);
+            assert_eq!(events[1]["entry_origin"], first);
+            assert_eq!(events[0]["token"], "[REDACTED]");
         }
         Ok(())
     }

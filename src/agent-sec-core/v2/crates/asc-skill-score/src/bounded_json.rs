@@ -17,7 +17,8 @@ impl Default for JsonBudget {
 impl JsonBudget {
     /// Count an upper bound on DOM nodes, including object keys, without copying any input.
     pub fn parse(&mut self, input: &str) -> Result<Option<Value>> {
-        let limit = self.0.min(262_144);
+        const RECORD_LIMIT: usize = 262_144;
+        let limit = self.0.min(RECORD_LIMIT);
         let mut units = 1;
         if input.trim_start().starts_with(['{', '[']) {
             let (mut quoted, mut escaped) = (false, false);
@@ -43,16 +44,23 @@ impl JsonBudget {
                     b',' | b':' => units += 1,
                     _ => continue,
                 }
-                if units > limit || depth > 96 {
-                    return Err(Error::Runtime(
-                        "evidence JSON exceeds structural limits".into(),
-                    ));
+                if depth > 96 {
+                    return Err(Error::limit("json_depth_exceeded", depth as u64, 96));
+                }
+                if units > limit {
+                    break;
                 }
             }
         }
-        self.0 = self.0.checked_sub(units).ok_or_else(|| {
-            Error::Runtime("evidence JSON exceeds request structure budget".into())
-        })?;
+        if units > limit {
+            let reason = if self.0 < RECORD_LIMIT {
+                "json_request_budget_exceeded"
+            } else {
+                "json_record_limit_exceeded"
+            };
+            return Err(Error::limit(reason, units as u64, limit as u64));
+        }
+        self.0 -= units;
         Ok(serde_json::from_str(input).ok())
     }
 }

@@ -37,6 +37,14 @@ pub enum Error {
     /// A required execution or assessment operation failed.
     #[error("scoring unavailable or incomplete: {0}")]
     Runtime(String),
+    /// A bounded, content-free diagnostic at the worker evidence boundary.
+    #[error("evidence rejected: {reason}")]
+    Evidence {
+        /// Fixed reason, independent of the contents of the artifact.
+        reason: &'static str,
+        /// Observed and allowed values at the point of rejection, if known.
+        counts: Option<(u64, u64)>,
+    },
     /// Rejected raw evidence could not be removed; no assessment report may be published.
     #[error(
         "unsafe evidence retained in a private request directory; do not distribute evidence; request={request_id}, compose_project={compose_project}"
@@ -91,6 +99,20 @@ pub enum Error {
 }
 
 impl Error {
+    fn evidence(reason: &'static str) -> Self {
+        Self::Evidence {
+            reason,
+            counts: None,
+        }
+    }
+
+    fn limit(reason: &'static str, actual: u64, limit: u64) -> Self {
+        Self::Evidence {
+            reason,
+            counts: Some((actual, limit)),
+        }
+    }
+
     /// Bind a failed readiness or input check to its operation and recovery guidance.
     pub fn check(
         stage: &'static str,
@@ -137,6 +159,7 @@ impl Error {
             }
             Self::Model(_) => "model_call",
             Self::UnsafeEvidence { .. } => "unsafe_evidence",
+            Self::Evidence { reason, .. } => reason,
             Self::Cancelled => "cancelled",
             Self::Deadline => "deadline",
             Self::Runtime(_) | Self::Check { .. } => "runtime_error",
