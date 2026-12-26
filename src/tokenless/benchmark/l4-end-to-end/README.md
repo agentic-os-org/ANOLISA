@@ -188,6 +188,13 @@ Tokenless retrieval-event rows, where available, are recorded separately as
 recovery-tool count reads the current session's SQLite transcript when JSONL is
 absent; missing transcript sources yield null rather than zero.
 
+Proxy captures count matched pairs with missing text on either side in
+`incomparable_tool_results` before deduplication and sampling. Empty strings
+are valid text. Unmatched messages stay in `unpaired_tool_results`.
+For mixed content, only text is compared, so image or audio changes are invisible.
+A missing or non-string value in any text block makes the entire pair
+incomparable even if other blocks contain valid text.
+
 ## Arms and their configuration
 
 Six arms: A is the reference, B is the component under test, and C is the
