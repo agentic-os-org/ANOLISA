@@ -618,6 +618,9 @@ def run_integrity(runs, hosts_map):
             ts(b["started_at"]) - ts(a["ended_at"])
             for (_, a), (_, b) in zip(seq, seq[1:])
         ]
+        min_raw_gap = min(raw_gaps, default=None)
+        has_overlap = min_raw_gap < 0 if min_raw_gap is not None else None
+        min_gap = round(min_raw_gap, 6) if min_raw_gap is not None else None
         gaps = [round(gap) for gap in raw_gaps]
         max_gap = max(gaps) if gaps else None
         out[host] = {
@@ -625,8 +628,10 @@ def run_integrity(runs, hosts_map):
             "arm_order": [a for a, _ in seq],
             "inter_arm_gap_seconds": gaps,
             "max_gap_seconds": max_gap,
+            "min_gap_seconds": min_gap,
+            "has_overlap": has_overlap,
             # With fewer than two arms, there is no gap to judge.
-            "contiguous": min(raw_gaps) >= 0 and max_gap <= 1800
+            "contiguous": (has_overlap is False and max_gap <= 1800)
             if max_gap is not None
             else None,
         }
