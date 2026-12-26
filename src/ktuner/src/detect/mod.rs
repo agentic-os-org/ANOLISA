@@ -697,6 +697,19 @@ fn read_cgroup_memory_limit_kb_at(root: &Path, self_cgroup_path: &Path) -> u64 {
     cgroup_memory_limit_kb_from(root, &self_cgroup)
 }
 
+/// The 0:: membership is relative to the cgroup2 mount. On hybrid systems
+/// that mount sits beside the v1 controller directories. Prefer a native
+/// mount at the root even when it contains a job named `unified`.
+fn cgroup_v2_mount(root: &Path) -> PathBuf {
+    if matches!(root.join("cgroup.controllers").try_exists(), Ok(false)) {
+        let unified = root.join("unified");
+        if unified.join("cgroup.controllers").is_file() {
+            return unified;
+        }
+    }
+    root.to_path_buf()
+}
+
 /// The memory limit that binds a process: the smallest real limit from its
 /// accounting chain, 0 when nothing on that chain limits memory. A legacy v1
 /// parent with hierarchy disabled is outside that accounting chain.
@@ -719,12 +732,13 @@ fn read_cgroup_memory_limit_kb_at(root: &Path, self_cgroup_path: &Path) -> u64 {
 /// a directory that does not exist — the walk would fail on every level and
 /// the approximation below would silently answer instead.
 fn cgroup_memory_limit_kb_from(root: &Path, self_cgroup: &[u8]) -> u64 {
+    let v2 = cgroup_v2_mount(root);
     // cgroup v2: the "0::<path>" line. Preferred over v1, mirroring the
     // root-file order, but only when the chain actually offers memory.max —
     // a hybrid host delegates the memory controller to v1, so the v2 walk
     // finds no file at all and must not answer "no limit" from that.
     if let Some(rel) = cgroup_v2_relative_path(self_cgroup) {
-        if let Some(kb) = chain_min_value(root, &rel, "memory.max", cgroup_v2_limit_kb) {
+        if let Some(kb) = chain_min_value(&v2, &rel, "memory.max", cgroup_v2_limit_kb) {
             return kb;
         }
     }
@@ -743,7 +757,7 @@ fn cgroup_memory_limit_kb_from(root: &Path, self_cgroup: &[u8]) -> u64 {
     // No navigable /proc/self/cgroup (unreadable, or a layout the walks
     // cannot follow): the root files remain the best approximation — the
     // pre-existing behaviour.
-    if let Some(kb) = chain_min_value(root, Path::new("/"), "memory.max", cgroup_v2_limit_kb) {
+    if let Some(kb) = chain_min_value(&v2, Path::new("/"), "memory.max", cgroup_v2_limit_kb) {
         return kb;
     }
     chain_min_value(
@@ -942,8 +956,9 @@ fn cgroup_cpu_limit_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
 }
 
 fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
+    let v2 = cgroup_v2_mount(root);
     if let Some(rel) = cgroup_v2_relative_path(self_cgroup) {
-        if let Some(cores) = cpu_chain_limit(root, &rel, true) {
+        if let Some(cores) = cpu_chain_limit(&v2, &rel, true) {
             return cores;
         }
     }
@@ -971,7 +986,7 @@ fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
         }
     }
     // Preserve the root approximation when membership cannot be followed.
-    if let Some(cores) = cpu_chain_limit(root, Path::new("/"), true) {
+    if let Some(cores) = cpu_chain_limit(&v2, Path::new("/"), true) {
         return cores;
     }
     v1_roots
@@ -1005,15 +1020,16 @@ fn cgroup_cpu_quota_cores_from(root: &Path, self_cgroup: &[u8]) -> u64 {
 /// answered 8. The ancestor walk stays as the fallback for a cgroup whose own
 /// file is absent or empty (an empty mask means "inherit", not "no CPUs").
 fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
+    let v2 = cgroup_v2_mount(root);
     if let Some(rel) = cgroup_v2_relative_path(self_cgroup) {
         // The membership path is absolute-looking and relative to the mount
         // (cgroup_membership_dir strips the leading separators); joining it
         // verbatim would read the host's root instead of the fixture's.
-        let own_dir = root.join(cgroup_membership_dir(&rel));
+        let own_dir = v2.join(cgroup_membership_dir(&rel));
         if let Some(cpus) = own_cpuset_mask(&own_dir, "cpuset.cpus.effective") {
             return cpus;
         }
-        if let Some(cpus) = chain_min_value(root, &rel, "cpuset.cpus.effective", cpuset_mask_cpus) {
+        if let Some(cpus) = chain_min_value(&v2, &rel, "cpuset.cpus.effective", cpuset_mask_cpus) {
             return cpus;
         }
     }
@@ -1035,7 +1051,7 @@ fn cgroup_cpuset_core_count_from(root: &Path, self_cgroup: &[u8]) -> u64 {
     // bounds what the process may use — the container root in the common
     // private-cgroup-namespace case.
     if let Some(cpus) = chain_min_value(
-        root,
+        &v2,
         Path::new("/"),
         "cpuset.cpus.effective",
         cpuset_mask_cpus,
@@ -3170,6 +3186,57 @@ mod tests {
         // keeps seeing exactly the root's value (no limit here).
         assert_eq!(cgroup_memory_limit_kb_from(&root, b"0::/\n"), 0);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hybrid_v2_limits_follow_the_membership_under_unified() {
+        let root = cgroup_tree(&[
+            ("unified/team", "1073741824\n"),
+            ("unified/team/job", "max\n"),
+        ]);
+        let mount = root.join("unified");
+        fs::write(mount.join("cgroup.controllers"), "cpu memory cpuset\n").unwrap();
+        fs::write(mount.join("team/cpu.max"), "200000 100000\n").unwrap();
+        let membership = b"1:pids:/\n0::/team/job\n";
+        assert_eq!(cgroup_memory_limit_kb_from(&root, membership), 1024 * 1024);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+
+        fs::write(mount.join("team/job/cpuset.cpus.effective"), "3\n").unwrap();
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hybrid_v2_cpuset_and_v1_quota_can_both_bind() {
+        let root = cgroup_tree(&[("unified/job", "max\n")]);
+        fs::write(root.join("unified/cgroup.controllers"), "cpuset memory\n").unwrap();
+        let mask = root.join("unified/job/cpuset.cpus.effective");
+        let cpu = root.join("cpu/batch");
+        fs::create_dir_all(&cpu).unwrap();
+        fs::write(cpu.join("cpu.cfs_quota_us"), "200000\n").unwrap();
+        fs::write(cpu.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        let membership = b"3:cpu:/batch\n0::/job\n";
+        fs::write(&mask, "0-3\n").unwrap();
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 2);
+        fs::write(&mask, "1\n").unwrap();
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, membership), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hybrid_v2_mount_is_distinct_from_a_child_named_unified() {
+        let root = cgroup_tree(&[("unified", "1073741824\n")]);
+        let mount = root.join("unified");
+        fs::write(mount.join("cgroup.controllers"), "memory cpu\n").unwrap();
+        fs::write(mount.join("cpu.max"), "100000 100000\n").unwrap();
+        assert_eq!(cgroup_memory_limit_kb_from(&root, b""), 1024 * 1024);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, b""), 1);
+
+        // A native v2 tree can contain an unrelated job with the same name.
+        fs::write(root.join("cgroup.controllers"), "memory cpu\n").unwrap();
+        assert_eq!(cgroup_memory_limit_kb_from(&root, b"0::/\n"), 0);
+        assert_eq!(cgroup_cpu_limit_cores_from(&root, b"0::/\n"), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
