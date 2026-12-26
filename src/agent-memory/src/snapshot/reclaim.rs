@@ -211,12 +211,12 @@ fn reclaim_meta_write_tempfiles(
 /// with restore keeps both checks aligned. A zero-entry archive is valid:
 /// `create_tarball` legitimately produces one for an empty mount, and
 /// its truncated sidecar is worth repairing.
-fn archive_is_valid(reader: impl Read) -> io::Result<bool> {
+fn archive_is_valid(reader: impl Read, meta_dir_name: &str) -> io::Result<bool> {
     use flate2::read::GzDecoder;
 
     let mut gz = GzDecoder::new(reader);
     let mut tar = ::tar::Archive::new(&mut gz);
-    let mut gate = super::tar::EntryGate::new();
+    let mut gate = super::tar::EntryGate::new(meta_dir_name);
     match tar.entries() {
         Ok(entries) => {
             for entry in entries {
@@ -476,7 +476,9 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 // A parseable sidecar cannot establish archive integrity.
                 // Validate before keeping or repairing either kind of pair.
                 let valid = crate::safe_fs::open_read(mount.root_fd.as_fd(), &archive_rel)
-                    .and_then(|file| archive_is_valid(file).map_err(MemoryError::Io));
+                    .and_then(|file| {
+                        archive_is_valid(file, mount.meta_dir_name()).map_err(MemoryError::Io)
+                    });
                 let valid = match valid {
                     Ok(valid) => valid,
                     Err(error) => {
@@ -784,7 +786,7 @@ mod tests {
         tar.append_data(&mut header, "notes.md", &b"backup\n"[..])
             .unwrap();
         let bytes = tar.into_inner().unwrap().finish().unwrap();
-        assert!(archive_is_valid(io::Cursor::new(&bytes)).unwrap());
+        assert!(archive_is_valid(io::Cursor::new(&bytes), ".anolisa").unwrap());
 
         let dir = tempfile::tempdir().unwrap();
         for offset in [0, bytes.len() / 2, bytes.len() - 8] {
@@ -792,8 +794,21 @@ mod tests {
             // prefix to exercise failures at open-stream, payload and trailer.
             let reader =
                 io::Cursor::new(&bytes[..offset]).chain(std::fs::File::open(dir.path()).unwrap());
-            let error = archive_is_valid(reader).unwrap_err();
+            let error = archive_is_valid(reader, ".anolisa").unwrap_err();
             assert_eq!(error.raw_os_error(), Some(nix::libc::EISDIR), "{offset}");
         }
+    }
+
+    #[test]
+    fn archive_validation_rejects_reserved_meta_directory_entries() {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = ::tar::Builder::new(gz);
+        let mut header = ::tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o600);
+        tar.append_data(&mut header, ".anolisa/evil.json", &b"data"[..])
+            .unwrap();
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        assert!(!archive_is_valid(io::Cursor::new(&bytes), ".anolisa").unwrap());
     }
 }
