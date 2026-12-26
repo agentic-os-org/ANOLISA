@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import tomllib
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_catalog import check_payload, read_catalog, release_manifest
@@ -105,7 +105,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
             source_file = os.path.join(source_bytes, raw_name)
             if not os.path.isfile(source_file) or os.path.islink(source_file):
                 raise ValueError(f"skill payload must be a regular file: {path}")
-            relative = Path(raw_name[len(directory_prefix):].decode("utf-8"))
+            relative = PurePosixPath(decode_git_path(raw_name[len(directory_prefix):])).as_posix()
             destination = f"share/anolisa/skills/{directory.name}/{relative}"
             if destination in files:
                 raise ValueError(f"duplicate package path: {destination}")
@@ -116,7 +116,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
     archive = output / archive_name
     directories = {"."}
     for name in files:
-        directories.update(str(parent) for parent in Path(name).parents)
+        directories.update(str(parent) for parent in PurePosixPath(name).parents)
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         staged = Path(temporary) / archive_name
         with staged.open("wb") as raw, gzip.GzipFile(
