@@ -470,13 +470,20 @@ pub(super) async fn savings_rows(
     ),
     HttpResponse,
 > {
+    // QueryClient::fetch_tools rejects empty or >1024-byte ids with QueryError::Invalid;
+    // ignore unqueryable ids from genai_events so one malformed call id does not 502 the page.
+    let valid_ids: Vec<String> = ids
+        .iter()
+        .copied()
+        .filter(|id| !id.is_empty() && id.len() <= 1024)
+        .map(str::to_owned)
+        .collect();
     if let Some(client) = client {
         let Some(store) = data.genai_store.clone() else {
             return Err(HttpResponse::ServiceUnavailable().finish());
         };
-        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
         let result = web::block(move || {
-            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let ids: Vec<&str> = valid_ids.iter().map(String::as_str).collect();
             let records = client.fetch_tools(&ids)?;
             store
                 .save_tokenless_records(&client.endpoint, &records)
@@ -498,10 +505,11 @@ pub(super) async fn savings_rows(
     let store = crate::storage::sqlite::TokenlessStatsStore::open_if_exists(
         &crate::storage::sqlite::tokenless::default_stats_path(),
     );
+    let valid_refs: Vec<&str> = valid_ids.iter().map(String::as_str).collect();
     Ok((
         store.is_some(),
         store
-            .map(|store| store.get_stats_by_tool_use_ids_in_window(ids, start_ns, end_ns))
+            .map(|store| store.get_stats_by_tool_use_ids_in_window(&valid_refs, start_ns, end_ns))
             .unwrap_or_default(),
     ))
 }
