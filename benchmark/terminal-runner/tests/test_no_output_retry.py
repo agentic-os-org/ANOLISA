@@ -252,6 +252,7 @@ def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
     [
         ("", ""),
         ('{"payloads": []}', ""),
+        ('[{"payloads":[{"text":"TASK_COMPLETE"}]}]', ""),
         ('{"payloads": [null, {}]}', ""),
         ('{"payloads": [{"text": "  "}, {"text": null}]}', ""),
         ('{"payloads": [{"content": []}]}', ""),
@@ -663,6 +664,29 @@ def test_json_warning_does_not_hide_agent_reply(runner: Any, mode: str) -> None:
     assert len(result["harbor_executions"]) == 1
     assert len(commands) == 2
     assert commands[1][commands[1].index("--session-id") + 1] == "fixture-session"
+
+
+@pytest.mark.parametrize("on_stderr", [True, False])
+@pytest.mark.parametrize(
+    "history",
+    [{"payloads": [{"text": "TASK_COMPLETE"}]}, {"meta": {"aborted": True}}],
+)
+def test_array_history_cannot_end_the_current_turn(
+    runner: Any, history: dict[str, Any], on_stderr: bool
+) -> None:
+    log = "[debug] " + json.dumps([history], indent=2)
+    _, reply, _ = _reply("```bash\nprintf second\n```")
+    turn = (0, log, reply) if on_stderr else (0, f"{log}\n[info] {reply}", "")
+    result, calls = _run_loop(runner, [
+        _reply("```bash\nprintf first\n```"),
+        turn,
+        _reply("TASK_COMPLETE"),
+    ])
+    assert result["returncode"] == 0
+    assert len(calls) == 3
+    assert [item["command"] for item in result["harbor_executions"]] == [
+        "printf first", "printf second",
+    ]
 
 
 def test_json_warning_on_retry_still_recovers_reply_and_session(runner: Any) -> None:
