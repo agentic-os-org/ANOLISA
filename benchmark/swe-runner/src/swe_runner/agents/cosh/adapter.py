@@ -35,6 +35,7 @@ from swe_runner.agents import (
 from swe_runner.common.commands import CommandResult, run_command
 from swe_runner.common.dataset_registry import expand_home_path
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
+from swe_runner.common.path_validation import NonDirectoryPathError
 from swe_runner.run.io.artifacts import RunArtifacts
 from swe_runner.run.prompting.prompt_resources import validate_instance_id, validate_prompt_resources
 from swe_runner.run.prompting.prompts import build_prompt
@@ -110,9 +111,9 @@ def _is_missing_work_dir(exc: OSError, work_dir: Path, cosh_path: str) -> bool:
     return _cosh_exists(cosh_path) and not _work_dir_exists(work_dir)
 
 
-def _launch_error(exc: OSError, work_dir: Path, cosh_path: str) -> Exception:
+def _launch_error(exc: OSError | NonDirectoryPathError, work_dir: Path, cosh_path: str) -> Exception:
     """Build the domain error for a cosh launch failure."""
-    if _is_missing_work_dir(exc, work_dir, cosh_path):
+    if isinstance(exc, NonDirectoryPathError) or _is_missing_work_dir(exc, work_dir, cosh_path):
         return FileNotFoundError(f"Agent working directory does not exist: {work_dir}")
     return AgentNotFoundError(f"'{cosh_path}' not found in PATH")
 
@@ -209,7 +210,7 @@ class CoshAdapter(AgentAdapter):
             )
         except subprocess.TimeoutExpired:
             raise AgentTimeoutError(f"Agent timed out after {timeout}s") from None
-        except OSError as exc:
+        except (OSError, NonDirectoryPathError) as exc:
             raise _launch_error(exc, Path(work_dir), self._cosh_path) from None
 
         duration = time.monotonic() - start_time
