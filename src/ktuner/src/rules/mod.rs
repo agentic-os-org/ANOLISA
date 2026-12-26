@@ -2,6 +2,10 @@ use crate::detect::{
     detect_disk_type, read_sysctl_i64, read_sysctl_u64, DiskInfo, DiskType, SystemInfo,
 };
 use crate::profile::WorkloadType;
+use crate::services::{
+    has_busy_poll_service, has_database_service, has_memory_resident_service,
+    has_thp_latency_sensitive_service,
+};
 use anyhow::Result;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -577,34 +581,7 @@ fn eval_thp(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
     // vfs_cache_pressure list names them (opensearch was swept in with
     // zookeeper/consul); their heaps see the same khugepaged collapse/split
     // stalls as the caches and databases above.
-    let is_latency_sensitive = info.has_process("redis-server")
-        // Valkey is the Linux Foundation's fork of Redis 7.2.4 - a drop-in
-        // `valkey-server` binary with the same event-loop, memory-resident
-        // cache workload, so the redis-server gates must count it too.
-        || info.has_process("valkey-server")
-        || info.has_process("memcached")
-        || info.has_process("postgres")
-        || info.has_process("mysqld")
-        // MariaDB 10.4+ runs as mariadbd — the same OLTP database as mysqld.
-        || info.has_process("mariadbd")
-        || info.has_process("clickhouse")
-        || info.has_process("oracle")
-        || info.has_process("etcd")
-        // TiDB is an OLTP database and TiKV its distributed KV store; both are
-        // services the engine already detects and classifies as IoLatency.
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server")
-        // ZooKeeper and Consul are the coordination-KV classmates of etcd
-        // `classify` groups with it.
-        || info.has_process("zookeeper")
-        || info.has_process("consul")
-        // The classifier's search workloads (has_search): the same
-        // memory-resident shape as the caches and databases above.
-        || info.has_process("elasticsearch")
-        || info.has_process("opensearch")
-        // Solr is the third Lucene-based search server of the class; the
-        // runtime marker table resolves its daemon to `solr`.
-        || info.has_process("solr");
+    let is_latency_sensitive = has_thp_latency_sensitive_service(info);
 
     if is_latency_sensitive && info.sysctl.thp_enabled == "always" {
         recs.push(Recommendation {
@@ -2326,47 +2303,7 @@ fn eval_vfs_cache_pressure(info: &SystemInfo, recs: &mut Vec<Recommendation>) ->
     if !info.param_exists(path) {
         return 1;
     }
-    let is_db_or_cache = info.has_process("postgres")
-        || info.has_process("mysqld")
-        || info.has_process("mariadbd")
-        || info.has_process("mongod")
-        || info.has_process("clickhouse")
-        || info.has_process("redis-server")
-        // Valkey is the Linux Foundation's fork of Redis 7.2.4 - a drop-in
-        // `valkey-server` binary with the same event-loop, memory-resident
-        // cache workload, so the redis-server gates must count it too.
-        || info.has_process("valkey-server")
-        || info.has_process("memcached")
-        || info.has_process("etcd")
-        // ZooKeeper and Consul are the in-memory coordination-KV classmates of
-        // etcd `classify` groups with it (the runtime marker table resolves
-        // org.apache.zookeeper to the `zookeeper` service), and OpenSearch is
-        // the same Lucene-based search workload as the Elasticsearch entry
-        // below (classify's has_search covers both). The sibling gates that
-        // were swept for their equivalents (0b55cba16, c2d7f5eb5, d7e861c8d)
-        // advise those hosts; this list stayed silent for them.
-        || info.has_process("zookeeper")
-        || info.has_process("consul")
-        || info.has_process("elasticsearch")
-        || info.has_process("opensearch")
-        // Solr is the third search server of the class the two above stand
-        // for; the marker table resolves its daemon cmdline to `solr`.
-        || info.has_process("solr")
-        // TiDB is the classifier's OLTP database and TiKV its distributed KV
-        // store (`classify`'s has_db -> IoLatency); the sibling rules that
-        // take that verdict (eval_swappiness, eval_dirty_ratio) already
-        // advise those hosts, while this list - the only place the VFS cache
-        // advice is gated - stayed silent and left them on the default
-        // reclaim pressure.
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server")
-        // oracle is the last OLTP database the sibling gates count that this
-        // list skipped: the THP, read-ahead and NUMA gates count it, and
-        // swappiness and the dirty ratios take the IoLatency verdict the
-        // classifier already gives an Oracle-only host. A buffer-cache
-        // pressure is the shape this rule is written for, so the host stayed
-        // on the default while every sibling database was advised.
-        || info.has_process("oracle");
+    let is_db_or_cache = has_memory_resident_service(info);
     if !is_db_or_cache {
         return 1;
     }
@@ -2560,23 +2497,7 @@ fn eval_read_ahead_kb(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usiz
         // ahead on a cache miss, so its catch-up reads are sequential.
         || info.has_process("bookkeeper");
 
-    let is_db = info.has_process("postgres")
-        || info.has_process("mysqld")
-        // MariaDB 10.4+ runs as mariadbd — the same OLTP database as mysqld.
-        || info.has_process("mariadbd")
-        || info.has_process("mongod")
-        || info.has_process("clickhouse")
-        // oracle is the one OLTP database is_database_present already counts;
-        // its random-IO-dominated access pattern is the same reason the
-        // window shrinks for the sibling databases.
-        || info.has_process("oracle")
-        // TiDB is the classifier's OLTP database and TiKV its distributed KV
-        // store (`classify`'s has_db -> IoLatency): the two remaining members
-        // of the database class this hand-rolled list skipped, so their disks
-        // kept the default window while the sibling gates that take the
-        // classification already sized their other knobs.
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server");
+    let is_db = has_database_service(info);
 
     for disk in &info.disks {
         // The window this rule resizes belongs to the device a filesystem is
@@ -2882,24 +2803,7 @@ fn eval_numa_balancing_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, pat
     if info.numa_nodes <= 1 {
         return 1;
     }
-    let is_db = info.has_process("postgres")
-        || info.has_process("mysqld")
-        // MariaDB 10.4+ runs as mariadbd — the same OLTP database as mysqld.
-        || info.has_process("mariadbd")
-        || info.has_process("mongod")
-        || info.has_process("clickhouse")
-        // oracle is the one OLTP database is_database_present already counts;
-        // Oracle 12.2+ disables automatic NUMA balancing itself at instance
-        // startup (MOS 2060885.1) — the kernel's migration hinting faults on
-        // SGA pages are exactly the stalls =0 heads off.
-        || info.has_process("oracle")
-        // TiDB is the classifier's OLTP database and TiKV its distributed KV
-        // store (`classify`'s has_db -> IoLatency); both were still missing
-        // from this hand-rolled list, so a TiDB or TiKV host kept the
-        // kernel's page-migration hinting on while the sibling gates that
-        // take the classification already sized its other knobs.
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server");
+    let is_db = has_database_service(info);
     if !is_db {
         return 1;
     }
@@ -4432,54 +4336,7 @@ fn eval_busy_poll(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> usize {
 /// request path — the gate busy_poll and its twin busy_read share, so the two
 /// lists cannot drift apart.
 fn runs_busy_polling_service(info: &SystemInfo) -> bool {
-    info.has_process("redis-server")
-        // Valkey is the Linux Foundation's fork of Redis 7.2.4 - a drop-in
-        // `valkey-server` binary with the same event-loop, memory-resident
-        // cache workload, so the redis-server gates must count it too.
-        || info.has_process("valkey-server")
-        || info.has_process("memcached")
-        // The rest of the classification's cache class (has_cache: etcd,
-        // zookeeper, consul) and its whole search class (has_search:
-        // elasticsearch, opensearch): the same in-memory coordination-KV and
-        // Lucene-shaped latency workloads redis and memcached stand for, and
-        // every sibling gate (the THP and vfs_cache_pressure lists,
-        // swappiness through the classification) counts them - this pair
-        // stayed silent for them.
-        || info.has_process("etcd")
-        || info.has_process("zookeeper")
-        || info.has_process("consul")
-        || info.has_process("elasticsearch")
-        || info.has_process("opensearch")
-        || info.has_process("solr")
-        || info.has_process("nginx")
-        // The rest of the classifier's web/proxy class (has_web: httpd,
-        // apache2, envoy, haproxy, caddy). A per-connection request-path
-        // round-trip is the shape nginx is listed for, and the feature's
-        // intended consumer documents it: HAProxy's own `busy-polling` option
-        // is a performance tuning knob for the same request path.
-        || info.has_process("httpd")
-        || info.has_process("apache2")
-        || info.has_process("envoy")
-        || info.has_process("haproxy")
-        || info.has_process("caddy")
-        || info.has_process("postgres")
-        || info.has_process("mysqld")
-        // MariaDB 10.4+ runs as mariadbd — the same OLTP database as mysqld.
-        || info.has_process("mariadbd")
-        || info.has_process("mongod")
-        || info.has_process("clickhouse")
-        // TiDB is the classifier's OLTP database and TiKV its distributed KV
-        // store (`classify`'s has_db -> IoLatency); a TiDB host's per-query
-        // round-trip to its region store is the request-path shape this gate
-        // lists, and both names were still missing from it.
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server")
-        // oracle is the other OLTP database every sibling latency gate counts
-        // (the THP gate, swappiness and the dirty ratios through the
-        // classification, the read-ahead and NUMA gates), and its
-        // client-protocol round-trip is the same synchronous request-path
-        // shape this pair of rules exists for.
-        || info.has_process("oracle")
+    has_busy_poll_service(info)
 }
 
 /// Path-injectable form of [`eval_busy_poll`] (the `eval_*_at` idiom) so the
@@ -12040,25 +11897,7 @@ fn eval_overcommit_ratio_at(
 /// class #4100 removed from `has_process` (etcdctl satisfied "etcd"), left
 /// behind at this direct-iteration site.
 fn is_database_present(info: &SystemInfo) -> bool {
-    info.has_process("postgres")
-        || info.has_process("mysqld")
-        // MariaDB 10.4+ runs as mariadbd — the same OLTP database.
-        || info.has_process("mariadbd")
-        || info.has_process("oracle")
-        // MongoDB and ClickHouse are databases in every sibling gate
-        // (eval_swappiness, eval_thp, eval_dirty_ratio, eval_readahead)
-        // but were missing from this shared memory-oriented predicate.
-        || info.has_process("mongod")
-        || info.has_process("clickhouse")
-        // TiDB is the classifier's OLTP database and TiKV its distributed KV
-        // store (`classify`'s has_db -> IoLatency), and the sibling rule lists
-        // count both since the sweep of 095903d24 and its three twins. This
-        // list is the last one that skipped them, and it is the only way into
-        // the huge-page, SysV IPC and overcommit rules -- none of which take
-        // the classification -- so a TiDB-only host kept those knobs at their
-        // defaults while a mongod or clickhouse host was sized.
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server")
+    has_database_service(info)
 }
 
 /// Pure core of the `vm.overcommit_ratio` rule: a strict-mode

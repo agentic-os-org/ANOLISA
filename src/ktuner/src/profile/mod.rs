@@ -1,4 +1,7 @@
 use crate::detect::SystemInfo;
+use crate::services::{
+    has_cache_service, has_database_service, has_search_service, has_web_service,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkloadType {
@@ -34,54 +37,12 @@ impl WorkloadType {
 }
 
 pub fn classify(info: &SystemInfo) -> WorkloadType {
-    // Process-based heuristics
-    let has_db = info.has_process("postgres")
-        || info.has_process("mysqld")
-        // MariaDB 10.4+ runs as mariadbd; the same OLTP workload as MySQL.
-        || info.has_process("mariadbd")
-        // TiDB is an OLTP database and TiKV its distributed KV store — both
-        // are services the engine already detects (KNOWN_SERVICES); the
-        // io-latency profile is defined as "OLTP databases, KV stores".
-        || info.has_process("tidb-server")
-        || info.has_process("tikv-server")
-        || info.has_process("mongod")
-        || info.has_process("clickhouse")
-        // oracle is the one OLTP database the canonical predicate already
-        // counts (is_database_present); the THP rule counted it in 64bd828e0.
-        // An Oracle-only host is an io-latency workload, not mixed.
-        || info.has_process("oracle");
-    let has_cache = info.has_process("redis-server")
-        // Valkey is the Linux Foundation's fork of Redis 7.2.4 - a drop-in
-        // `valkey-server` binary with the same event-loop, memory-resident
-        // cache workload, so the cache class must count it too.
-        || info.has_process("valkey-server")
-        || info.has_process("memcached")
-        || info.has_process("etcd")
-        // ZooKeeper and Consul are the same in-memory coordination-KV class
-        // as etcd; the runtime marker table already resolves
-        // org.apache.zookeeper to the "zookeeper" service.
-        || info.has_process("zookeeper")
-        || info.has_process("consul");
-    let has_web = info.has_process("nginx")
-        || info.has_process("httpd")
-        // Debian/Ubuntu/SUSE run the Apache binary as `apache2`; RHEL and
-        // the httpd name cover the same server. Without this branch every
-        // Debian Apache host classified as mixed, not network-intensive.
-        || info.has_process("apache2")
-        || info.has_process("envoy")
-        || info.has_process("haproxy")
-        || info.has_process("caddy");
+    // Process-based heuristics shared with the rule layer via `crate::services`.
+    let has_db = has_database_service(info);
+    let has_cache = has_cache_service(info);
+    let has_web = has_web_service(info);
     let has_java = info.has_process("java");
-    let has_search = info.has_process("elasticsearch")
-        || info.has_process("opensearch")
-        // Apache Solr is the same Lucene-based, JVM-resident search workload as
-        // the two above: the runtime marker table resolves its daemon command
-        // line to the `solr` service and the report lists it, while the class
-        // lists that size a search host - this one and the three hand-rolled
-        // copies of it in the rule layer - skipped it, so a Solr host kept the
-        // stock swappiness, dirty limits, THP policy, vfs_cache_pressure and
-        // busy-poll values its Elasticsearch sibling is advised on.
-        || info.has_process("solr");
+    let has_search = has_search_service(info);
     let has_streaming = info.has_process("kafka")
         || info.has_process("flink")
         || info.has_process("spark")
