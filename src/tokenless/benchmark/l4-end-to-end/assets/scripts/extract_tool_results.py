@@ -13,6 +13,8 @@ Two sources, one output shape:
   `tool_call_id` that appears once in each list. Equal-length tool message
   lists with no ids on either side are paired by position. The proxy capture
   counts unpaired original tool-message occurrences before thinning.
+  The summary also counts proxy records skipped for unusable timestamps
+  and records that predate the capture window.
 
 Only results the side actually changed are kept, deduplicated (a conversation
 resends earlier tool results on every turn) and thinned evenly to `--max-rows`.
@@ -36,6 +38,7 @@ import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 INSTANCE = re.compile(
     r"([A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+?-\d+)(?:-[0-9a-f]{8})?(?![0-9])"
@@ -229,11 +232,20 @@ def pair_tool_results(
     return changed, len(original) - len(pairs)
 
 
+class ProxyCounts(NamedTuple):
+    unpaired: int
+    unusable_timestamps: int
+    before_window: int
+
+
 def from_proxy_log(
     path: Path, since: datetime.datetime, arm: str, attribution: Attribution
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], ProxyCounts]:
+    """Count skipped proxy records independently of tool-message pairing."""
     out = []
     unpaired = 0
+    unusable_timestamps = 0
+    before_window = 0
     for line in path.read_text(errors="replace").splitlines():
         try:
             entry = json.loads(line)
@@ -243,14 +255,17 @@ def from_proxy_log(
             continue
         stamp = entry.get("timestamp")
         if not isinstance(stamp, str):
+            unusable_timestamps += 1
             continue
         try:
             when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
         except ValueError:
+            unusable_timestamps += 1
             continue
         if when.tzinfo is None:
             when = when.replace(tzinfo=datetime.timezone.utc)
         if when < since:
+            before_window += 1
             continue
         before = entry.get("request_messages") or []
         after = entry.get("compressed_messages") or []
@@ -280,7 +295,7 @@ def from_proxy_log(
                     "recovery_observation": "unobservable",
                 }
             )
-    return out, unpaired
+    return out, ProxyCounts(unpaired, unusable_timestamps, before_window)
 
 
 def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
@@ -333,7 +348,7 @@ def main() -> int:
             if line.strip()
         ]
     attribution = Attribution(known, args.profiles_dir)
-    unpaired = None
+    proxy_counts = None
     if args.stats_db:
         if not args.stats_db.exists():
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
@@ -346,7 +361,9 @@ def main() -> int:
         if not args.proxy_log.exists():
             print(f"[capture] arm {args.arm}: no proxy log at {args.proxy_log}")
             return 1
-        rows, unpaired = from_proxy_log(args.proxy_log, since, args.arm, attribution)
+        rows, proxy_counts = from_proxy_log(
+            args.proxy_log, since, args.arm, attribution
+        )
         origin = "headroom proxy --log-messages (request_messages/compressed_messages)"
     kept = thin(rows, args.max_rows, args.min_chars)
     capture = {
@@ -357,16 +374,23 @@ def main() -> int:
         "changed_results": len(rows),
         "rows": kept,
     }
-    pairing_note = ""
-    if unpaired is not None:
-        capture["unpaired_tool_results"] = unpaired
-        pairing_note = f", {unpaired} original tool results unpaired"
+    proxy_note = ""
+    if proxy_counts is not None:
+        capture["unpaired_tool_results"] = proxy_counts.unpaired
+        proxy_note = f", {proxy_counts.unpaired} original tool results unpaired"
+        for count, reason in (
+            (proxy_counts.unusable_timestamps, "without a usable timestamp"),
+            (proxy_counts.before_window, "before the capture window"),
+        ):
+            if count:
+                noun = "record" if count == 1 else "records"
+                proxy_note += f", skipped {count} proxy {noun} {reason}"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(capture, ensure_ascii=False, indent=1) + "\n")
     unattributed = sum(1 for row in kept if row["instance"] == "unknown")
     print(
         f"[capture] arm {args.arm}: {len(rows)} changed tool results, {len(kept)} kept "
-        f"({unattributed} without an instance){pairing_note} -> {args.output}"
+        f"({unattributed} without an instance){proxy_note} -> {args.output}"
     )
     return 0
 
