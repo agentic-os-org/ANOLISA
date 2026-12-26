@@ -968,6 +968,8 @@ trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整�
 `trace_end_turns`，终端会同时显示记录的轮数和实际消息数。
 同一条试验的轮数和 Token 总数都不符时，汇总项 `trace_end_mismatch`
 也只计一次。
+如果归档中出现第二个会话头，即使两者的 ID 相同，脚本也会将该 trial 标为
+`insufficient_evidence`。CSV 仍保留当前分支的计数，供排查使用。
 如果会话或轨迹中的 JSON 对象超出 Python 的嵌套深度或整数位数限制，
 脚本会报告文件名和行号，并将该 trial 标为 `insufficient_evidence`。
 CSV 仍保留可读记录的计数。
