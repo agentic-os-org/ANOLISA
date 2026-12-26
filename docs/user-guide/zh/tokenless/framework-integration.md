@@ -705,6 +705,10 @@ anolisa adapter enable tokenless opencode
 已不可用，请用 `readlink` 检查 `plugins/tokenless.js`，仅手动移除确认过的旧符号链接，
 保留无关文件和目录。
 
+Bundle 中的 OpenCode 脚本会先把相对的 `ANOLISA_ADAPTER_DIR` 解析为物理绝对路径，再创建链接。
+对脚本自己管理的悬空链接，重新运行 `scripts/install.sh` 即可修复。Bundle 被移走或删除后，
+在原目录用原来的相对值运行 `uninstall.sh` 仍能删除链接，前提是该路径经过的目录符号链接还在。
+
 若要恢复独立脚本管理，请先完成 `anolisa adapter disable tokenless opencode`，包括所有
 待恢复的操作。清理成功前应保留错误中报告的恢复目录；独立脚本不会恢复 ANOLISA 的 receipt
 或 journal。之后再运行 `make opencode-install` 或 Bundle 中的 `scripts/install.sh`。

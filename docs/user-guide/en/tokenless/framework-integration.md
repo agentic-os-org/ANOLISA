@@ -833,6 +833,12 @@ in place and exits 0 with a warning; check that the link was removed before enab
 original bundle is unavailable, inspect `plugins/tokenless.js` with `readlink` and manually
 remove only the confirmed stale symlink; preserve unrelated files and directories.
 
+The bundled OpenCode scripts resolve a relative `ANOLISA_ADAPTER_DIR` to its physical absolute
+path before linking. Running `scripts/install.sh` again repairs a dangling link that the scripts
+own. After the bundle has been moved or removed, `uninstall.sh` still removes the link when it is
+run from the same directory with the same relative value, as long as any directory symlinks in
+that path remain.
+
 To return to standalone management, first complete `anolisa adapter disable tokenless opencode`,
 including any pending recovery. Keep reported recovery directories until cleanup succeeds;
 standalone scripts do not recover ANOLISA receipts or journals. Then rerun
