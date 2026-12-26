@@ -747,9 +747,25 @@ def _escape_cell_pipes(text: str) -> str:
 
     GFM treats "|" as a cell separator even inside a code span, so text such
     as `/mode approval [recommend|auto|trust]` added extra cells and shifted
-    the whole table. A pipe that is already escaped (an odd number of
-    preceding backslashes, as convert_img produces) is left untouched.
+    the whole table. Inside code every input backslash is literal. Give
+    the table parser its own escape so it cannot consume one from the code.
     """
+    if "|" not in text:
+        return text
+    parts = []
+    cursor = 0
+    for start, end in _protected_inline_spans(text):
+        if text[start] != "`":  # Link targets use the normal escaping rules.
+            continue
+        parts.append(_escape_prose_pipes(text[cursor:start]))
+        parts.append(text[start:end].replace("|", r"\|"))
+        cursor = end
+    parts.append(_escape_prose_pipes(text[cursor:]))
+    return "".join(parts)
+
+
+def _escape_prose_pipes(text: str) -> str:
+    """Keep existing escapes such as those added by convert_img."""
     pieces = []
     for index, character in enumerate(text):
         if character == "|" and _trailing_backslashes(text, index) % 2 == 0:
