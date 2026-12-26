@@ -35,7 +35,7 @@ def read_catalog(source: Path) -> List[Path]:
     """Read the release list and verify every entry names a real Skill."""
     result = []
     names = set()
-    for line in (source / CATALOG).read_text(encoding="utf-8").splitlines():
+    for line in (source / CATALOG).read_text(encoding="utf-8-sig").splitlines():
         item = line.split("#", 1)[0].strip()
         if not item:
             continue
@@ -167,7 +167,7 @@ def main() -> None:
             for path in released:
                 print(f"./{path.as_posix()}/SKILL.md")
         elif args.action == "manifest":
-            text = (args.source / "component.toml").read_text(encoding="utf-8")
+            text = (args.source / "component.toml").read_text(encoding="utf-8-sig")
             args.output.write_text(release_manifest(text, released), encoding="utf-8")
         else:
             check_payload(args.source, released)
