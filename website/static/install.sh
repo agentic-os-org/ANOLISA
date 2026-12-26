@@ -326,7 +326,8 @@ resolve_stable_release() {
 }
 
 sha256_verify() {
-  local file="$1" expected="$2"
+  local file="$1" expected
+  expected="$(printf '%s' "$2" | LC_ALL=C tr 'A-F' 'a-f')"
   local actual
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$file" | awk '{print $1}')"
@@ -635,6 +636,7 @@ main() {
     expected_sha="$ARTIFACT_SHA256"
     label="$RESOLVED_VERSION"
   else
+    RESOLVED_VERSION="$VERSION"
     artifact="anolisa-cli-${VERSION}-${TARGET}.tar.gz"
     release_dir="$VERSION"
     label="$VERSION"
@@ -652,16 +654,25 @@ main() {
   fi
 
   log "verifying checksum"
-  if [ -n "$expected_sha" ]; then
-    sha256_verify "${TMPDIR_INSTALL}/${artifact}" "$expected_sha"
-  elif expected_sha="$(
-    curl -fsSL --connect-timeout 15 --max-time 60 "$sha_url" 2>/dev/null |
-      awk '{print $1}'
-  )"; then
-    sha256_verify "${TMPDIR_INSTALL}/${artifact}" "$expected_sha"
-  else
-    warn "checksum file not available, skipping verification"
+  if [ -z "$expected_sha" ]; then
+    local sha_content
+    if ! sha_content="$(
+      curl -fsSL --connect-timeout 15 --max-time 60 "$sha_url"
+    )"; then
+      err "failed to download checksum file from ${sha_url}"
+    fi
+    expected_sha="$(printf '%s\n' "$sha_content" | awk 'NF {print $1; exit}')"
+    if [ "${#expected_sha}" -ne 64 ]; then
+      err "invalid SHA256 digest in checksum file from ${sha_url}"
+    fi
+    case "$expected_sha" in
+      *[!0-9a-fA-F]*)
+        err "invalid SHA256 digest in checksum file from ${sha_url}"
+        ;;
+    esac
   fi
+  expected_sha="$(printf '%s' "$expected_sha" | LC_ALL=C tr 'A-F' 'a-f')"
+  sha256_verify "${TMPDIR_INSTALL}/${artifact}" "$expected_sha"
   VERIFIED_ARCHIVE="${TMPDIR_INSTALL}/${artifact}"
   VERIFIED_ARCHIVE_SHA256="$expected_sha"
 
@@ -703,7 +714,11 @@ main() {
   fi
   if [ -n "$RESOLVED_VERSION" ] &&
     [ "$installed_version" != "anolisa ${RESOLVED_VERSION}" ]; then
-    err "downloaded binary version does not match release manifest"
+    if [ "$VERSION" = "stable" ]; then
+      err "downloaded binary version does not match release manifest"
+    else
+      err "downloaded binary version does not match requested version (${RESOLVED_VERSION}): ${installed_version}"
+    fi
   fi
 
   if [ -e "${TMPDIR_INSTALL}/share/anolisa" ] ||

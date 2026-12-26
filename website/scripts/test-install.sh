@@ -68,8 +68,22 @@ done
 printf '%s\n' "$url" >>"${ANOLISA_TEST_SHA_FILE}.urls"
 
 if [ -z "$output" ]; then
+  [ "${ANOLISA_TEST_SHA_MISSING:-0}" != 1 ] || exit 22
+  if [ "${ANOLISA_TEST_SHA_EMPTY:-0}" = 1 ]; then
+    exit 0
+  fi
+  if [ "${ANOLISA_TEST_SHA_INVALID:-0}" = 1 ]; then
+    printf 'not-a-valid-sha256  artifact\n'
+    exit 0
+  fi
   test -s "$ANOLISA_TEST_SHA_FILE"
-  printf '%s  artifact\n' "$(cat "$ANOLISA_TEST_SHA_FILE")"
+  digest="$(cat "$ANOLISA_TEST_SHA_FILE")"
+  if [ "${ANOLISA_TEST_BAD_CHECKSUM:-0}" = 1 ]; then
+    digest="$(printf '%064d' 0)"
+  elif [ "${ANOLISA_TEST_UPPER_CHECKSUM:-0}" = 1 ]; then
+    digest="$(printf '%s' "$digest" | LC_ALL=C tr 'a-f' 'A-F')"
+  fi
+  printf '%s  artifact\n' "$digest"
   exit 0
 fi
 
@@ -142,7 +156,7 @@ if [ "${output##*/}" = release-manifest.toml ]; then
   fi
   cat >"$output" <<MANIFEST
 schema_version = 1
-version = "$ANOLISA_TEST_VERSION"
+version = "${ANOLISA_TEST_MANIFEST_VERSION:-$ANOLISA_TEST_VERSION}"
 [[artifacts]]
 os = "macos"
 arch = "${ANOLISA_TEST_MANIFEST_ARCH:-x86_64}"
@@ -593,6 +607,67 @@ for failure in missing-platform checksum download; do
   fi
   unset ANOLISA_TEST_MANIFEST_ARCH ANOLISA_TEST_BAD_CHECKSUM ANOLISA_TEST_DOWNLOAD_FAIL
 done
+
+for failure in missing-checksum empty-checksum invalid-checksum bad-checksum version-mismatch; do
+  name="pinned-$failure"
+  existing="${TEST_ROOT}/${name}/install/anolisa"
+  make_cli "$existing" "$OLD_CLI_VERSION"
+  case "$failure" in
+    missing-checksum)
+      export ANOLISA_TEST_SHA_MISSING=1
+      expected='failed to download checksum file'
+      ;;
+    empty-checksum)
+      export ANOLISA_TEST_SHA_EMPTY=1
+      expected='invalid SHA256 digest in checksum file'
+      ;;
+    invalid-checksum)
+      export ANOLISA_TEST_SHA_INVALID=1
+      expected='invalid SHA256 digest in checksum file'
+      ;;
+    bad-checksum)
+      export ANOLISA_TEST_BAD_CHECKSUM=1
+      expected='sha256 mismatch'
+      ;;
+    version-mismatch)
+      export ANOLISA_TEST_REQUEST_VERSION=9.9.9
+      expected='downloaded binary version does not match requested version'
+      ;;
+  esac
+  ANOLISA_TEST_OS=Linux ANOLISA_TEST_ARCH=x86_64 \
+    ANOLISA_TEST_LAYOUT=packaged ANOLISA_TEST_WORKER=1 \
+    run_install_case "$name" "$BASE_PATH" \
+      --cosh-ng --backend raw --install-mode user
+  test "$LAST_STATUS" -ne 0 || fail "$name unexpectedly succeeded"
+  assert_contains "${TEST_ROOT}/${name}/stderr" "$expected" "$name"
+  assert_not_contains "${TEST_ROOT}/${name}/stdout" "done" "$name"
+  test "$("$existing" --version)" = "anolisa $OLD_CLI_VERSION"
+  test ! -e "${TEST_ROOT}/${name}/install/anolisa-telemetry"
+  test ! -e "${TEST_ROOT}/${name}/share/anolisa"
+  test ! -e "${TEST_ROOT}/${name}/commands.log"
+  unset ANOLISA_TEST_SHA_MISSING ANOLISA_TEST_SHA_EMPTY \
+    ANOLISA_TEST_SHA_INVALID ANOLISA_TEST_BAD_CHECKSUM \
+    ANOLISA_TEST_REQUEST_VERSION
+done
+
+name=stable-version-mismatch
+existing="${TEST_ROOT}/${name}/install/anolisa"
+make_cli "$existing" "$OLD_CLI_VERSION"
+ANOLISA_TEST_ARCH=x86_64 ANOLISA_TEST_REQUEST_VERSION=stable \
+  ANOLISA_TEST_MANIFEST_VERSION=9.9.9 \
+  run_install_case "$name" "$BASE_PATH" \
+    --cosh-ng --backend raw --install-mode user
+test "$LAST_STATUS" -ne 0 || fail "$name unexpectedly succeeded"
+assert_contains "${TEST_ROOT}/${name}/stderr" \
+  "downloaded binary version does not match release manifest" "$name"
+assert_not_contains "${TEST_ROOT}/${name}/stdout" "done" "$name"
+test "$("$existing" --version)" = "anolisa $OLD_CLI_VERSION"
+test ! -e "${TEST_ROOT}/${name}/commands.log"
+
+ANOLISA_TEST_OS=Linux ANOLISA_TEST_ARCH=x86_64 ANOLISA_TEST_UPPER_CHECKSUM=1 \
+  run_case pinned-uppercase-checksum \
+  "--install-mode system install cosh-ng --backend raw" \
+  --cosh-ng --install-mode=system
 
 assert_shadow_reported() {
   local name="$1" active_path="$2" active_version="$3"
