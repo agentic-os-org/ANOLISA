@@ -23,6 +23,11 @@ impl Request {
 pub struct Description(pub(crate) Value);
 
 impl Description {
+    /// Whether this Provider accepts terminal tool approval notifications.
+    pub fn approval_release(&self) -> bool {
+        self.0["approval_release"] == true
+    }
+
     /// Borrows the checked description response, including its operations.
     pub fn as_value(&self) -> &Value {
         &self.0
@@ -443,6 +448,18 @@ impl Protocol {
                     }
                 }
                 Ok(Reply::Description(Description(value)))
+            }
+            Some("approval_release") => {
+                // The release has no decision or effect authority. Only the three
+                // mandatory envelope fields can appear in its successful reply.
+                if !value.as_object().is_some_and(|ack| ack.len() == 3) {
+                    return Err(Error::Invalid("unexpected release response payload"));
+                }
+                Ok(Reply::Invocation(Outcome {
+                    value,
+                    interactive: false,
+                    replacement_json: None,
+                }))
             }
             Some("validate_config") => {
                 if value.get("operations").is_some() || value.get("input_digest").is_some() {

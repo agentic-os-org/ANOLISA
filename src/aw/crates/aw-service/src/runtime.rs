@@ -45,6 +45,8 @@ mod submissions;
 
 use crate::MAX_STEPS_PER_BINDING as MAX_STEPS;
 
+const CLEANUP_UNCONFIRMED: &str = "instance_cleanup_unconfirmed";
+
 struct Instance {
     run: Option<crate::RunOutcome>,
     managed_process: Option<process::Process>,
@@ -54,6 +56,9 @@ struct Instance {
     reload: Option<policy::Reload>,
     policy_update: Arc<Mutex<()>>,
     release: Arc<Mutex<()>>,
+    approval_cleanup_unconfirmed: Arc<AtomicBool>,
+    // A failed release can also be due to a child. Stop automatic retries for both.
+    maintenance_blocked: bool,
     host: Arc<Host>,
     routes: Option<Arc<aw_core::routes::PreparedRoutes>>,
     closing: bool,

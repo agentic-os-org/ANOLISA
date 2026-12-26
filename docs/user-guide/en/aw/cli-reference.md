@@ -289,6 +289,9 @@ To use a socket directly, pass `--socket ABS_PATH` without `--config` or `--bind
 
 Both commands return JSON without starting a service. Exit all sharing Agents before calling `aw service stop`. See [Routine operations](operations.md).
 
+In the output of `aw service status`, `result.approval_release_audit_gaps` counts approval release notifications with incomplete audit records since the service started.
+If the count increases, check the available space and write permissions in the audit directory. `result.audit_healthy` reports the health of the primary audit separately.
+
 ### `aw update`
 
 | Argument | Required / default | Meaning |

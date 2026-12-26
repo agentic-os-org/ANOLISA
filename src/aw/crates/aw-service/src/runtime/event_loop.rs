@@ -39,7 +39,7 @@ impl Runtime {
         let mut close = None;
         let mut claimed = BTreeSet::new();
         let mut panicked = false;
-        let mut approval_skip = None;
+        let mut retirement = super::approval::Retirement::default();
         let completed_steps = AtomicU64::new(0);
         let final_reply = Mutex::new(None);
         let completed_mask = AtomicU64::new(0);
@@ -157,7 +157,7 @@ impl Runtime {
                             &raw,
                             &cwd,
                             event,
-                            &mut approval_skip,
+                            &mut retirement,
                         );
                         let result = result.and_then(|mut result| {
                             if callbacks_done && result["decision"] == "allow_once" {
@@ -183,7 +183,7 @@ impl Runtime {
                         if was_held && !holding() {
                             if result.is_err() {
                                 cancelled.store(true, Ordering::Release);
-                                approval_skip = Some("approval_cancelled");
+                                retirement.cancel();
                             }
                             if automatic && callbacks_done {
                                 *final_reply.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -250,7 +250,7 @@ impl Runtime {
                                     self.begin_approval(
                                         key,
                                         original,
-                                        &metadata,
+                                        (&metadata, None),
                                         None,
                                         approval_timeout.unwrap_or_default(),
                                         execution,
@@ -312,16 +312,11 @@ impl Runtime {
                             completed_mask.fetch_or(bit, Ordering::Release);
                             deliver(reply, Err(self.overload("call_limit")));
                         };
-                        if self
-                            .calls
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                                (n < self.limits.calls as u64).then_some(n + 1)
-                            })
-                            .is_err()
-                        {
+                        // A failed spawn drops the closure, returning its slot before delivery.
+                        let Some(call) = CallGuard::reserve(&self.calls, self.limits.calls) else {
                             overload(reply);
                             continue;
-                        }
+                        };
                         let deliver = &deliver;
                         let completed_mask = &completed_mask;
                         let rewrite = &rewrite;
@@ -329,8 +324,6 @@ impl Runtime {
                         let approval_denied = &approval_denied;
                         let permission_metadata = &permission_metadata;
                         let terminal_rewrite = index > 0 && replaces_input;
-                        // A failed spawn drops the closure, returning its slot before delivery.
-                        let call = CallGuard(&self.calls);
                         let worker_reply = reply.clone();
                         let child = self.spawn_call(scope, move || {
                             let result = (|| {
@@ -472,10 +465,8 @@ impl Runtime {
             } else {
                 "cancelled"
             };
-            match self.discard_approval(key) {
-                Ok(Some(reason)) => approval_skip = Some(reason),
-                Ok(None) => {}
-                Err(_) => self.stopped.store(true, Ordering::Release),
+            if self.discard_approval(key, &mut retirement).is_err() {
+                self.stopped.store(true, Ordering::Release);
             }
             let completed = self.retire_event(
                 (key, instance_id),
@@ -485,6 +476,9 @@ impl Runtime {
                 automatic,
                 execution,
             );
+            // A poll can queue after cancellation but before retirement removes
+            // the event. Disconnect its reply channel before any cleanup I/O.
+            drop(receiver);
             if panicked {
                 self.stopped.store(true, Ordering::Release);
             }
@@ -508,7 +502,7 @@ impl Runtime {
                 let _ = worker.join();
             } else if has_shadows {
                 drop(reservation);
-                let reason = if let Some(reason) = approval_skip {
+                let reason = if let Some(reason) = retirement.skip_reason() {
                     reason
                 } else if Instant::now() >= event.deadline() {
                     "event_budget"
@@ -526,6 +520,9 @@ impl Runtime {
                         .collect(),
                 );
             }
+            // All native replies are published and both registries are unlocked.
+            // The Service already joins this worker on shutdown.
+            retirement.notify(self);
         });
     }
 
@@ -546,7 +543,19 @@ impl Runtime {
     }
 }
 
-struct CallGuard<'a>(&'a AtomicU64);
+pub(super) struct CallGuard<'a>(&'a AtomicU64);
+
+impl<'a> CallGuard<'a> {
+    pub(super) fn reserve(counter: &'a AtomicU64, limit: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit as u64).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+
 impl Drop for CallGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
