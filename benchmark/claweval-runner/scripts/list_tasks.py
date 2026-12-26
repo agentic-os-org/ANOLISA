@@ -269,6 +269,18 @@ def print_grouped(tasks: list[dict]):
     print(f"{'='*60}\n")
 
 
+def _validate_machine_output_names(tasks: list[dict]) -> None:
+    """Reject directory names that cannot be emitted as a UTF-8 task list."""
+    for task in tasks:
+        name = task["directory_name"]
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError(
+                f"cannot represent directory {name!r} as UTF-8: {error.reason}"
+            ) from None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="List and group claw-eval tasks by prefix and difficulty",
@@ -295,11 +307,19 @@ def main() -> None:
     if args.format in ("json", "names") and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.format == "json":
+        try:
+            _validate_machine_output_names(tasks)
+        except ValueError as error:
+            parser.error(str(error))
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return
     if args.format == "names":
         # Batch reads one stripped name per line. Validate the entire selection
         # before emitting anything that could select a different set of tasks.
+        try:
+            _validate_machine_output_names(tasks)
+        except ValueError as error:
+            parser.error(str(error))
         for index, task in enumerate(tasks):
             name = task["directory_name"]
             # Batch opens --tasks-file with utf-8-sig, consuming a leading BOM.
