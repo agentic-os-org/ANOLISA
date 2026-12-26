@@ -310,7 +310,11 @@ unexpected argument).
 
 Use the directory only after a successful query. If `redis-cli` exits
 non-zero after printing a path, the helper discards it and the command
-above skips `df`.
+above skips `df`. Warning lines before an authentication or `CONFIG`
+error on stdout or stderr (such as `Warning: AUTH failed`) still resolve
+to exit `3` or `4`, and IPv6 unspecified or `localhost.` targets (`::`,
+`::ffff:0.0.0.0`, `localhost.`) are recognized as local rather than
+remote (`6`).
 
 Reading it:
 
