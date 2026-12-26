@@ -282,6 +282,17 @@ class TransportValidationTests(unittest.TestCase):
             "http://127.0.65536/private",
             "http://4294967296/private",
             "http://" + "9" * 5000 + "/private",
+            "http://１２７.０.０.２５６/private",
+            "http://127.0.0.２５６/private",
+            "http://１.２.３.４.５/private",
+            "http://０x１００００００００/private",
+            "http://𝟏𝟐𝟕.𝟎.𝟎.𝟐𝟓𝟔/private",
+            "http://¹²⁷.⁰.⁰.²⁵⁶/private",
+            "http://₁₂₇.₀.₀.₂₅₆/private",
+            "http://127.0.0.256。/private",
+            "http://.１２７.０.０.２５６/private",
+            "http://127..０.２５６/private",
+            "http://" + "１" * 64 + "/private",
         ):
             for field in ("httpUrl", "url"):
                 servers = {"good": {"command": "node"}, "demo": {field: address}}
@@ -339,6 +350,12 @@ class TransportValidationTests(unittest.TestCase):
             "http://192.168.1.300$SUFFIX/mcp",
             "http://[fe80::${LAST}]:8080/mcp",
             "http://192\u3002168.300/mcp",
+            "http://１２７.０.０.１/mcp",
+            "http://１２７.１/mcp",
+            "http://①②③④/mcp",
+            "http://example。com/mcp",
+            "http://１２７.０.０.１。/mcp",
+            "http://" + "１" * 64 + ".com/mcp",
         )
         servers = {
             f"{field}-{index}": {field: address}
