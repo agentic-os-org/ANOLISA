@@ -291,6 +291,13 @@ def find_dropped_provider_model_refs(existing, config, merged):
             if isinstance(fallbacks, list):
                 agent_models.update(ref for ref in fallbacks if isinstance(ref, str))
 
+    def add_agent_models(agent: dict) -> None:
+        add_selection(agent.get("model"))
+        add_selection(agent.get("utilityModel"))
+        decision = agent.get("decisionModel")
+        if isinstance(decision, str):
+            agent_models.add(decision)
+
     if isinstance(merged, dict):
         agents = merged.get("agents")
         defaults = agents.get("defaults") if isinstance(agents, dict) else None
@@ -298,12 +305,18 @@ def find_dropped_provider_model_refs(existing, config, merged):
         if isinstance(models, dict):
             agent_models.update(models)
         if isinstance(defaults, dict):
-            add_selection(defaults.get("model"))
+            add_agent_models(defaults)
+            add_selection(defaults.get("imageModel"))
+            add_selection(defaults.get("pdfModel"))
+            media = defaults.get("mediaModels")
+            if isinstance(media, dict):
+                for kind in ("image", "music", "video"):
+                    add_selection(media.get(kind))
         entries = agents.get("entries") if isinstance(agents, dict) else None
         if isinstance(entries, dict):
             for agent in entries.values():
                 if isinstance(agent, dict):
-                    add_selection(agent.get("model"))
+                    add_agent_models(agent)
 
     existing_providers = providers(existing)
     merged_providers = providers(merged)
