@@ -526,6 +526,9 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
             "node -r openclaw /tmp/server.js",
             "node -e 'require(\"http\").createServer().listen(18789)' openclaw",
             "node /tmp/node_modules/openclaw/../../../tmp/server.js",
+            "node --permission --allow-fs-read /usr/local/bin/openclaw /tmp/server.js",
+            "node --watch-path /usr/local/bin/openclaw /tmp/server.js",
+            "node --test /usr/local/bin/openclaw",
             "/usr/bin/env -C /home/user/.openclaw python3 -m http.server 18789",
         ]
         for command in non_openclaw_commands:
@@ -561,11 +564,74 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
             "node /usr/lib/node_modules/@openclaw/gateway/dist/cli.js --port 18789",
             "/usr/bin/env NODE_ENV=production node /usr/local/bin/openclaw gateway",
             "/usr/bin/env -S 'node /usr/local/bin/openclaw gateway'",
+            "/usr/bin/env --split-string='node /usr/lib/node_modules/openclaw/dist/index.js gateway'",
+            "/usr/bin/env -S'node /usr/lib/node_modules/openclaw/dist/index.js gateway'",
+            "node --disable-warning DEP0005 /usr/local/bin/openclaw gateway",
+            "node --experimental-default-type module /usr/local/bin/openclaw gateway",
+            "node --inspect-port 9229 /usr/local/bin/openclaw gateway",
+            "node --watch-path /tmp /usr/local/bin/openclaw gateway",
+            "node --v8-pool-size 4 /usr/local/bin/openclaw gateway",
+            "node --secure-heap 2 /usr/local/bin/openclaw gateway",
+            "node --trace-event-categories v8 /usr/local/bin/openclaw gateway",
+            "node --test-reporter spec /usr/local/bin/openclaw gateway",
+            "node --experimental-config-file /tmp/openclaw.json /usr/local/bin/openclaw gateway",
+            "node --allow-fs-read /tmp /usr/local/bin/openclaw gateway",
+            "node --localstorage-file /tmp/openclaw-localstorage /usr/local/bin/openclaw gateway",
             "openclaw gateway --label it's",
         ]
         for command in openclaw_commands:
             with self.subTest(command=command):
                 self.assertTrue(self.module.is_openclaw_listener_command(command))
+
+    def test_node_value_options_and_scriptless_modes_are_classified(self) -> None:
+        openclaw_commands = [
+            "node --debug-port 9229 /usr/local/bin/openclaw gateway",
+            "node --inspect-port=9229 /usr/local/bin/openclaw gateway",
+            "node --allow-fs-write /tmp /usr/local/bin/openclaw gateway",
+            "node --disable-warning=DEP0005 /usr/local/bin/openclaw gateway",
+            "node --cpu-prof-dir /tmp /usr/local/bin/openclaw gateway",
+            "node --heap-prof-dir /tmp /usr/local/bin/openclaw gateway",
+            "node --tls-keylog /tmp/keys.log /usr/local/bin/openclaw gateway",
+            "node --trace-event-file-pattern /tmp/trace.log /usr/local/bin/openclaw gateway",
+            "node --test-concurrency 2 /usr/local/bin/openclaw gateway",
+            "node --test-name-pattern gateway /usr/local/bin/openclaw gateway",
+            "node --test-skip-pattern slow /usr/local/bin/openclaw gateway",
+            "node --test-timeout 60000 /usr/local/bin/openclaw gateway",
+            "node --test-isolation process /usr/local/bin/openclaw gateway",
+            "node --test-coverage-lines 80 /usr/local/bin/openclaw gateway",
+            "node --test-shard 1/2 /usr/local/bin/openclaw gateway",
+            "node --test-reporter-destination /tmp/report.log /usr/local/bin/openclaw gateway",
+            "node --conditions node /usr/local/bin/openclaw gateway",
+            "node --max-http-header-size 32768 /usr/local/bin/openclaw gateway",
+            "node --redirect-warnings /tmp/warn.log /usr/local/bin/openclaw gateway",
+            "node --report-dir /tmp /usr/local/bin/openclaw gateway",
+            "/usr/bin/env --split-string 'node /usr/local/bin/openclaw gateway'",
+            "/usr/bin/env --split-string='NODE_ENV=production node /usr/local/bin/openclaw gateway'",
+            "/usr/bin/env -S'node /usr/lib/node_modules/openclaw/dist/index.js gateway --port 18789'",
+        ]
+        non_openclaw_commands = [
+            "node --run /usr/local/bin/openclaw",
+            "node --run=gateway",
+            "node --test /usr/local/bin/openclaw",
+            "node --build-snapshot /usr/local/bin/openclaw",
+            "node --build-snapshot-config /tmp/cfg /usr/local/bin/openclaw",
+            "node --experimental-sea-config /tmp/cfg /usr/local/bin/openclaw",
+            "node --permission --allow-fs-read /usr/local/bin/openclaw /tmp/server.js",
+            "node --watch-path /usr/local/bin/openclaw /tmp/server.js",
+            "node --watch-path=/usr/local/bin/openclaw /tmp/server.js",
+            "node --eval=/usr/local/bin/openclaw",
+            "/usr/bin/env --split-string='node /tmp/server.js'",
+            "/usr/bin/env -S'node /tmp/server.js'",
+        ]
+        for expected, commands in (
+            (True, openclaw_commands),
+            (False, non_openclaw_commands),
+        ):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertIs(
+                        self.module.is_openclaw_listener_command(command), expected
+                    )
 
 
 if __name__ == "__main__":
