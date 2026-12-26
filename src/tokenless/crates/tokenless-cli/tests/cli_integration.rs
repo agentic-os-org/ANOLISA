@@ -9044,21 +9044,23 @@ fn summary_preserves_strict_retrieve_errors_for_complete_windows() {
             .record(&scope_record(CompressionMode::Active))
             .unwrap();
     }
-    // A synthetic aggregate overflow exercises the existing strict CLI policy.
-    for cost in [i64::MAX, 1] {
-        recorder
-            .record_retrieve_event(
-                "0123456789abcdef01234567",
-                "hit",
-                "cli",
-                Some(cost),
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-    }
+    // Corrupt retrieve payload_tokens to exercise the existing strict CLI policy.
+    recorder
+        .record_retrieve_event(
+            "0123456789abcdef01234567",
+            "hit",
+            "cli",
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    rusqlite::Connection::open(temp.path().join("stats.db"))
+        .unwrap()
+        .execute("UPDATE retrieve_events SET payload_tokens = 'corrupt'", [])
+        .unwrap();
     let partial: serde_json::Value =
         serde_json::from_str(&scope_summary(temp.path(), Some(1), true)).unwrap();
     assert!(partial["attribution"].get("net_savings_tokens").is_none());
@@ -9369,4 +9371,179 @@ fn rtk_stats_db_is_owner_only_under_permissive_umask_and_hardens_existing() {
         0o644,
         "symlinked sidecar target must not be modified"
     );
+}
+
+#[test]
+fn summary_aggregates_retrieve_hits_above_i64_max() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&db_path).unwrap();
+    for cost in [i64::MAX, 1] {
+        recorder
+            .record_retrieve_event(
+                "0123456789abcdef01234567",
+                "hit",
+                "cli",
+                Some(cost),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let output = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env("TOKENLESS_STATS_DB", &db_path)
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["attribution"]["retrieve_hits"], 2);
+    assert_eq!(
+        report["attribution"]["retrieved_tokens"],
+        9_223_372_036_854_775_808u64
+    );
+}
+
+#[test]
+fn summary_preserves_gross_and_net_difference_above_u64_max() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&db_path).unwrap();
+    let record = StatsRecord::new(
+        OperationType::CompressResponse,
+        "p2-2-test".into(),
+        100,
+        i64::MAX as usize,
+        100,
+        (i64::MAX - 100) as usize,
+    );
+    for _ in 0..3 {
+        recorder.record(&record).unwrap();
+    }
+    recorder
+        .record_retrieve_event(
+            "0123456789abcdef01234567",
+            "hit",
+            "cli",
+            Some(200),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let json_out = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env("TOKENLESS_STATS_DB", &db_path)
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["total"]["tokens_saved"], 300);
+    assert_eq!(report["attribution"]["gross_savings_tokens"], 300);
+    assert_eq!(report["attribution"]["retrieved_tokens"], 200);
+    assert_eq!(report["attribution"]["net_savings_tokens"], 100);
+
+    let text_out = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env("TOKENLESS_STATS_DB", &db_path)
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary"])
+        .output()
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("Gross Savings:  300 tokens"), "{text}");
+    assert!(text.contains("Retrieved:      200 tokens"), "{text}");
+    assert!(text.contains("Net Savings:    100 tokens"), "{text}");
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn summary_cancels_equal_gross_and_retrieved_above_u64_max() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&db_path).unwrap();
+    let record = StatsRecord::new(
+        OperationType::CompressResponse,
+        "p2-3-test".into(),
+        100,
+        i64::MAX as usize,
+        0,
+        0,
+    );
+    for _ in 0..3 {
+        recorder.record(&record).unwrap();
+        recorder
+            .record_retrieve_event(
+                "0123456789abcdef01234567",
+                "hit",
+                "cli",
+                Some(i64::MAX),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    let json_out = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env("TOKENLESS_STATS_DB", &db_path)
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["attribution"]["gross_savings_tokens"], u64::MAX);
+    assert_eq!(report["attribution"]["retrieved_tokens"], u64::MAX);
+    assert_eq!(report["attribution"]["net_savings_tokens"], 0);
+
+    let text_out = tokenless_bin()
+        .env("TOKENLESS_DATA_DIR", temp.path())
+        .env("TOKENLESS_STATS_DB", &db_path)
+        .env_remove("TOKENLESS_STASH_DB")
+        .args(["stats", "summary"])
+        .output()
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        text.contains("Gross Savings:  18,446,744,073,709,551,615 tokens"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Retrieved:      18,446,744,073,709,551,615 tokens"),
+        "{text}"
+    );
+    assert!(text.contains("Net Savings:    0 tokens"), "{text}");
 }

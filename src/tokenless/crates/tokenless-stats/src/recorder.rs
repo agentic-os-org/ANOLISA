@@ -1898,30 +1898,26 @@ impl StatsRecorder {
     }
 
     fn read_retrieve_totals(conn: &Connection) -> StatsResult<RetrieveTotals> {
-        let mut stmt = conn.prepare(
-            "SELECT outcome, COUNT(*), COALESCE(SUM(payload_tokens), 0)
-             FROM retrieve_events GROUP BY outcome",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT outcome, COALESCE(payload_tokens, 0) FROM retrieve_events")?;
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
         let mut totals = RetrieveTotals::default();
+        let mut hit_tokens: i128 = 0;
         for row in rows {
-            let (outcome, count, tokens) = row?;
+            let (outcome, tokens) = row?;
             match outcome.as_str() {
                 "hit" => {
-                    totals.hits = count as u64;
-                    totals.retrieved_tokens = tokens as u64;
+                    totals.hits = totals.hits.saturating_add(1);
+                    hit_tokens = hit_tokens.saturating_add(i128::from(tokens));
                 }
-                "miss" => totals.misses = count as u64,
-                "error" => totals.errors = count as u64,
+                "miss" => totals.misses = totals.misses.saturating_add(1),
+                "error" => totals.errors = totals.errors.saturating_add(1),
                 _ => {}
             }
         }
+        totals.retrieved_tokens = u128::try_from(hit_tokens).unwrap_or(0);
         Ok(totals)
     }
 
@@ -1985,14 +1981,30 @@ impl StatsRecorder {
     }
 }
 
+fn serialize_clamped_u64<S: serde::Serializer>(
+    value: &u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(u64::try_from(*value).unwrap_or(u64::MAX))
+}
+
 /// Whole-table aggregates over `retrieve_events` (roadmap §4.6 report).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RetrieveTotals {
     pub hits: u64,
     pub misses: u64,
     pub errors: u64,
-    /// Sum of `payload_tokens` over hits: tokens read back out of the stash.
-    pub retrieved_tokens: u64,
+    /// Exact non-negative sum of `payload_tokens` over hits: tokens read back
+    /// out of the stash. Serialized clamped to `u64::MAX`.
+    #[serde(serialize_with = "serialize_clamped_u64")]
+    pub retrieved_tokens: u128,
+}
+
+impl RetrieveTotals {
+    /// Retrieved token total clamped to `u64::MAX` for display and JSON output.
+    pub fn retrieved_tokens_clamped(&self) -> u64 {
+        u64::try_from(self.retrieved_tokens).unwrap_or(u64::MAX)
+    }
 }
 
 /// Summary statistics
@@ -2070,14 +2082,21 @@ impl StatsSummary {
         let mut summary = Self::default();
 
         for record in records {
-            summary.total_records += 1;
-            summary.total_before_chars += record.before_chars;
-            summary.total_after_chars += record.after_chars;
-            summary.total_before_tokens += record.before_tokens;
-            summary.total_after_tokens += record.after_tokens;
+            summary.add_record(record);
         }
 
         summary
+    }
+
+    /// Apply the same saturation rules to overall and per-operation totals.
+    pub(crate) fn add_record(&mut self, record: &StatsRecord) {
+        self.total_records = self.total_records.saturating_add(1);
+        self.total_before_chars = self.total_before_chars.saturating_add(record.before_chars);
+        self.total_after_chars = self.total_after_chars.saturating_add(record.after_chars);
+        self.total_before_tokens = self
+            .total_before_tokens
+            .saturating_add(record.before_tokens);
+        self.total_after_tokens = self.total_after_tokens.saturating_add(record.after_tokens);
     }
 }
 
