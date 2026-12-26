@@ -720,6 +720,10 @@ Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
 an entry has no usable timestamp; explicit analysis time bounds remain validated.
 
+Per-step and session cost fields use recorded scalar costs or OpenClaw's
+structured `usage.cost.total`. Missing totals stay unknown; component costs
+are not recomputed because a recorded total may reflect provider billing.
+
 Analyze existing traces:
 
 ```bash
