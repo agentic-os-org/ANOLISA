@@ -69,6 +69,7 @@ REPO_DIR = SCRIPT_DIR.parent
 
 sys.path.insert(0, str(SCRIPT_DIR))
 from report_configuration import resolve_report_configuration  # noqa: E402
+from report_formatting import unique_batch_fields
 
 FAILURE_CATEGORIES = [
     "search_unavailable",    # Web search returns empty; web_fetch returns 404/403/DNS
@@ -261,7 +262,7 @@ def parse_classification(text: str) -> dict:
     if not text:
         raise ValueError("empty classification")
     fence = re.fullmatch(r"```(?:[ \t]*[\w+-]+)?\s*(.*?)\s*```", text, re.DOTALL)
-    result = json.loads(fence.group(1) if fence else text)
+    result = json.loads(fence.group(1) if fence else text, object_pairs_hook=unique_batch_fields)
     if not _valid_classification(result):
         raise ValueError("invalid failure classification")
     return {"category": result["category"], "key_reason_zh": result["key_reason_zh"].strip()}

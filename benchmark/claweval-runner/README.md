@@ -1192,6 +1192,11 @@ values, also produce a trial error instead of letting the last value win.
 Separate `grading_result` events with matching `trace_id` values still use the
 last verdict.
 
+Both commands treat a classifier reply with repeated JSON fields as a
+classification error. The trial keeps its grade. The disputed category
+stays out of the failure distribution, and the next analysis retries
+classification for that trial.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
