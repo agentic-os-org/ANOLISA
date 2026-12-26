@@ -919,7 +919,7 @@ output/
 |---|---|
 | `run/preds.json` | SWE-bench evaluation 可读取的预测文件 |
 | `run/results/*.json` | 单实例运行摘要，成功失败都会写入 |
-| `run/run_metadata.json` | 本次 run 的时间、agent、worker、实例和 metadata mapping |
+| `run/run_metadata.json` | 本次 run 的时间、agent、worker、实例和 collector metadata mapping（见下文） |
 | `run/input-manifests/*/input_manifest.json` | 单实例输入快照，包含数据集行、settings、prompt hash、资源文件记录和 runner 信息 |
 
 manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256。不同 ID 即使规范化显示名
@@ -935,6 +935,15 @@ manifest 目录包含有界的可读前缀和原始实例 ID 的完整 SHA-256�
 | `analyze-traces/trace_summary.csv` | 每个实例的汇总指标 |
 | `analyze-traces/trace_model_summary.csv` | 按模型汇总的 Token 预算与用例覆盖范围 |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | 更细的 trace、工具调用和 token 指标 |
+
+`run/run_metadata.json` 始终保留 13 个 `RUN_METADATA_CORE_KEYS`（`started_at_ns`、
+`ended_at_ns`、`started_at`、`ended_at`、`agent_name`、`agent_names`、
+`workers`、`instance_ids`、`instance_count`、`attempt_count`、`succeeded`、
+`failed`、`run_count`）作为权威字段。如果 metadata collector 输出了与上述保留键
+冲突的顶层键，`swe-runner` 会忽略该 collector mapping，并在 `run/swe-runner.run.log`
+中记录 `RUN_METADATA_RESERVED_KEY_IGNORED` 告警（如
+`RUN_METADATA_RESERVED_KEY_IGNORED key=<name>`）。空白或非字符串的顶层映射键、
+空白或非字符串的映射条目以及空映射在首次写入与合并运行时都会被忽略。
 
 ## 项目结构
 

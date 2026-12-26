@@ -9,6 +9,14 @@ Collectors must return `CollectedMetadata`. A collector that mutates its input
 or returns another type raises `TypeError` before result summaries or run
 metadata are written.
 
+`run_metadata.json` keeps all 13 `RUN_METADATA_CORE_KEYS` (`started_at_ns`,
+`ended_at_ns`, `started_at`, `ended_at`, `agent_name`, `agent_names`,
+`workers`, `instance_ids`, `instance_count`, `attempt_count`, `succeeded`,
+`failed`, `run_count`) authoritative: collector `run_metadata_mappings`
+entries using a reserved core key are ignored with a
+`RUN_METADATA_RESERVED_KEY_IGNORED` warning, and blank or non-string mapping
+entries are omitted.
+
 # SWE-bench Runner Batch Progress
 
 Batch progress renders each instance ID literally: Rich markup and emoji
