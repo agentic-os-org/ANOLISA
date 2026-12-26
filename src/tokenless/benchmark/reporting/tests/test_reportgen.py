@@ -88,6 +88,58 @@ def test_declared_hash_cannot_override_verified_text(tmp_path, field):
         l2(path)
 
 
+def component_domain_document(algorithm="blake3", payload="cee587d5c2032247ab14ac54", output="24c0a21351befc65dad46526"):
+    document = {
+        "schema_version": 2,
+        "headline_tokenizer": "o200k_base",
+        "component_domains": {
+            "schema_version": 1,
+            "payload_hash_algorithm": algorithm,
+            "rows": [
+                {
+                    "sample_id": "json-pretty",
+                    "domain": "json",
+                    "mode": "default/no-recovery",
+                    "payload_hash": payload,
+                    "output_hash": output,
+                    "tokenizer": "o200k_base",
+                    "tokens_before": 6142,
+                    "tokens_after": 4545,
+                }
+            ],
+        },
+    }
+    if algorithm is None:
+        del document["component_domains"]["payload_hash_algorithm"]
+    return document
+
+
+def test_l1_component_domain_blake3_rows_generate_reports(tmp_path):
+    path = save(tmp_path / "component-domains.json", component_domain_document())
+    row = l1(path)[0]
+    assert row.input_hash == "cee587d5c2032247ab14ac54"
+    assert row.output_hash == "24c0a21351befc65dad46526"
+    output = tmp_path / "reports"
+    assert main(["--l1", str(path), "--out", str(output)]) == 0
+    assert (output / "tokenless-report_zh.md").is_file()
+    assert (output / "comparison-report_zh.md").is_file()
+
+
+@pytest.mark.parametrize(
+    "algorithm,payload,output",
+    [
+        (None, "cee587d5c2032247ab14ac54", "24c0a21351befc65dad46526"),
+        ("blake3", "a" * 64, "24c0a21351befc65dad46526"),
+        ("blake3", "cee587d5c2032247ab14ac54", "b" * 64),
+        ("blake3", "g" * 24, "24c0a21351befc65dad46526"),
+    ],
+)
+def test_l1_component_domain_rejects_mismatched_hash_formats(tmp_path, algorithm, payload, output):
+    path = save(tmp_path / "component-domains.json", component_domain_document(algorithm, payload, output))
+    with pytest.raises(ReportError, match="指纹"):
+        l1(path)
+
+
 @pytest.mark.parametrize("name", ["tokenless-report_zh.md", "comparison-report_zh.md"])
 def test_output_file_never_overwrites_source_json(tmp_path, name):
     source = data(tmp_path)["l1"]
