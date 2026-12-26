@@ -87,6 +87,11 @@ sudo ktuner rollback --category net   # restore only the recorded entries of thi
 sudo ktuner rollback --list --category net   # preview that same set
 ```
 
+`ktuner check` uses running processes to identify `services` and classify the
+`workload`. A process that has exited and is waiting for its parent to collect
+its exit status no longer triggers service-specific recommendations. A process
+with live worker threads still counts even if its main thread has exited.
+
 `sudo ktuner fix <param> --dry-run` previews that one write in the same shape
 as `tune --dry-run` (`dry_run`, `status`, `blocked`, `would_apply`,
 `would_skip`, plus `would_clear` on either preview when a write zeroes a
