@@ -11,6 +11,7 @@ const {
   OBSERVABILITY_PATH,
   defaultPath,
   pathAllowed,
+  savingsRouteKey,
 } = require(process.env.AGENTSIGHT_NAVIGATION_BUILD);
 
 const readSource = (relativePath) => readFileSync(join(process.cwd(), relativePath), 'utf8');
@@ -102,6 +103,20 @@ test('the nav model covers every capability the dashboard advertises', () => {
   assert.equal(NAV_ROUTES.length, EVERY_CAPABILITY.length);
   assert.equal(new Set(NAV_ROUTES.map((route) => route.capability)).size, EVERY_CAPABILITY.length);
   assert.equal(new Set(NAV_ROUTES.map((route) => route.path)).size, NAV_ROUTES.length);
+});
+
+test('a new savings link resets the query snapshot even on the same route', () => {
+  const query = '?session_id=A&start=100&end=200&agent=alpha';
+  const key = savingsRouteKey(query);
+  for (const [name, value] of Object.entries({ session_id: 'B', start: '110', end: '210', agent: 'beta' })) {
+    const params = new URLSearchParams(query);
+    params.set(name, value);
+    assert.notEqual(savingsRouteKey(params.toString()), key, name);
+  }
+  assert.notEqual(savingsRouteKey(''), key);
+  // Equivalent links should keep the user's current selection for CSV export.
+  assert.equal(savingsRouteKey('?agent=alpha&end=200&start=100&session_id=A&extra=1'), key);
+  assert.match(readSource('src/App.tsx'), /<TokenSavingsPage key=\{savingsRouteKey\(location\.search\)\}/);
 });
 
 // ── Wiring (the pure functions above cannot see the router) ──────────────────

@@ -60,6 +60,13 @@ export const NAV_ROUTES: readonly NavRoute[] = [
 /** Every capability the dashboard has a page for, in navigation order. */
 export const ALL_CAPABILITIES: readonly AppCapability[] = NAV_ROUTES.map((route) => route.capability);
 
+/** Token Savings reads its query and expanded row on mount. Only a change to
+ * those inputs should discard the loaded rows and their CSV selection. */
+export function savingsRouteKey(search: string): string {
+  const params = new URLSearchParams(search);
+  return JSON.stringify(['session_id', 'start', 'end', 'agent'].map(name => params.get(name)));
+}
+
 /** The nav entry serving `pathname`, or undefined when none owns it. */
 function routeFor(pathname: string): NavRoute | undefined {
   return NAV_ROUTES.find(
