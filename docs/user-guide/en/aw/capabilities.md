@@ -27,7 +27,7 @@ Key integration contracts:
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `compact.before` / `observe` | `input.submit` / `observe` | `input.submit` / `block` | `model.before_request` / `observe` | `model.before_request` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
@@ -36,7 +36,7 @@ Key integration contracts:
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
 > `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
@@ -66,6 +66,7 @@ General Hook rules:
 
 Adapter-specific Hook notes:
 
+- **`model.before_request`** checks the selected model and the SHA-256 digest of each buffered JSON send. The [AgentScope 2.0.6 factory](../../../developer-guide/en/aw/agents/agentscope.md#check-chat-completions-before-sending) and [QwenPaw 2.2.2.post1 resident App](../../../developer-guide/en/aw/agents/qwenpaw.md#check-model-requests) cover main Chat Completions replies, retries and fallback. Direct calls and background summaries are outside this scope. The [controlled Codex Responses gateway](../../../developer-guide/en/aw/agents/codex.md#check-responses-before-dispatch) requires an application-owned SDK session. The Codex CLI row excludes this optional gateway.
 - **Codex (`0.163.0`, `0.166.0`)**: Verified for ordinary model-visible text replacement via `PostToolUse` when Code Mode is disabled, no peer `PostToolUse` Hooks exist, and (`0.166.0`) a static direct-tool model catalog is configured. Prior capture, telemetry, and Hook failures are outside this scope. Required `tool.before` rejects peer `PreToolUse` Hooks (which could rewrite arguments after AW checks them). Local `app-server` stdio keeps the same effects when thread/turn `cwd` and config stay unchanged; `0.166.0` gateway enforces fresh fixed-cwd threads, adds a separate model-egress credential check, and supports [late worker attachment](../../../developer-guide/en/aw/agents/codex.md#attach-after-app-server-initialization). Shell and MCP notifications can still carry raw output. See the [Codex guide](../../../developer-guide/en/aw/agents/codex.md).
 - **`input.submit` across Adapters**: Supported for `observe` and `block` before model dispatch in ordinary resident Qoder SDK and QwenPaw, Claude SDK foreground/resident factories, Pi workers, AgentScope 2.0.6 (`reply` / `reply_stream`; see [input contract](../../../developer-guide/en/aw/agents/agentscope.md#check-user-input-before-a-reply)), DeepSeek Harness headless turns, and local Codex CLI headless turns. Claude accepts strings or one async text message and closes rejected/cancelled inputs before reuse. Pi requires `runWorker` and literal interactive text (rejecting media, `input`/`context`/`before_provider_request` handlers, expanded slash commands, queued ingress, and direct user/request rewrites). DeepSeek rejects non-text submissions when enabled (Web/SDK/ACP paths await native acceptance). Restricted reloadable modes and unsupported Adapters reject `input.submit`. See [submission checks](security.md#check-user-submissions).
 - **Tool PII (`Qoder SDK` / `QwenPaw`)**: Verified on Qoder SDK `1.0.56` / Worker `1.1.78` ordinary resident Queries and QwenPaw `2.2.2.post1` / AgentScope `2.0.10` App replies. Input checks run before dispatch; output checks replace one authorized text slot and withhold delivery on required failure. QwenPaw buffers selected tool streams before SSE/model delivery. Qoder SDK `--reloadable` rejects result replacement. Multi-block/media, managed MCP, and background PII require separate acceptance. See [PII setup](security.md#check-tool-pii-with-qoder-sdk-or-qwenpaw) and [native cases](../../../../contribute/en/aw/testing.md#tool-pii-acceptance).
@@ -80,7 +81,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
@@ -89,7 +90,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 | `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | × | o | × | × |
-| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | o b | × |
 <!-- aw-hook-coverage:end -->
 
@@ -141,7 +142,7 @@ Public Provider Hook status (see the matrix above for per-Adapter effects):
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in lifecycle entries above; block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in lifecycle entries above |
-| `model.before_request` | `observe` and `block` in explicit `sdk/application` senders; built-in Adapters awaiting verification |
+| `model.before_request` | `observe` and `block` for the AgentScope and QwenPaw entries above and explicit `sdk/application` senders |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness `0.2.1-rc.5`; experimental for verified OpenClaw `2026.9.5`–`2026.9.7` Gateway with explicit OpenAI-completions (`observe` and `block`) |

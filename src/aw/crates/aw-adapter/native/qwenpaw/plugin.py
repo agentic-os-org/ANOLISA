@@ -82,7 +82,9 @@ def validate_hooks(config: dict[str, Any]) -> None:
     for hook in config["hooks"]:
         if not isinstance(hook, dict):
             raise ValueError("AW Hook route must be an object")
-        if hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "compact.before"}:
+        if hook.get("event") not in {
+            "session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "model.before_request", "compact.before",
+        }:
             raise ValueError("Unsupported AW native event")
         if not isinstance(hook.get("step"), str) or not hook["step"]:
             raise ValueError("AW step must be a nonempty string")
@@ -94,6 +96,14 @@ def validate_hooks(config: dict[str, Any]) -> None:
             raise ValueError("AW result replacement must be boolean")
         if hook.get("replace_result", False) and hook["event"] != "tool.after":
             raise ValueError("AW result replacement requires tool.after")
+
+
+def validate_model_stack(config, denied=ValueError):
+    if any(hook["event"] == "model.before_request" for hook in config["hooks"]):
+        from .version import verified_model_stack
+
+        if not verified_model_stack():
+            raise denied("AW requires the verified QwenPaw model stack")
 
 
 class CallbackFailure(RuntimeError):
@@ -422,6 +432,9 @@ class AwPlugin:
             if not isinstance(config.get(key), str) or not config[key]:
                 raise ValueError(f"AW plugin configuration requires {key}")
         validate_hooks(config)
+        validate_model_stack(config)
+        if not config.get("resident") and any(h["event"] == "model.before_request" for h in config["hooks"]):
+            raise ValueError("AW model checks require resident App replies")
         if config.get("resident"):
             if config.get("reloadable"):
                 raise RuntimeError("AW resident task scopes require a non-reloadable QwenPaw binding")

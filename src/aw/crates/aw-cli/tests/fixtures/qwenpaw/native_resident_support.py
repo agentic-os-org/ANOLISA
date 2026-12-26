@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[5]
 NATIVE = ROOT / "crates/aw-adapter/native"
 SPEC = importlib.util.spec_from_file_location(
     "aw_resident_test", NATIVE / "qwenpaw/plugin.py",
-    submodule_search_locations=[str(NATIVE / "qwenpaw")],
+    submodule_search_locations=[str(NATIVE / "qwenpaw"), str(NATIVE / "agentscope")],
 )
 PLUGIN = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PLUGIN

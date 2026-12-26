@@ -17,23 +17,28 @@ use std::{
 #[derive(serde::Deserialize)]
 #[serde(tag = "entry", rename_all = "lowercase", deny_unknown_fields)]
 enum ConsoleProbe {
-    Managed { version: Option<String> },
+    Managed {
+        version: Option<String>,
+        model_stack: bool,
+    },
     Custom,
 }
 
 pub(super) fn inspect(
     command: &CommandSpec,
     cancelled: &AtomicBool,
-) -> Result<(String, Option<String>)> {
+) -> Result<(String, Option<String>, bool)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut managed_interpreter = None;
     if let Some((interpreter, source)) = candidate_interpreter(&command.program) {
-        if let ConsoleProbe::Managed { version } =
-            probe_console(command, &interpreter, source, deadline, cancelled)?
+        if let ConsoleProbe::Managed {
+            version,
+            model_stack,
+        } = probe_console(command, &interpreter, source, deadline, cancelled)?
         {
             managed_interpreter = Some(interpreter);
             if let Some(version) = version {
-                return Ok((version, managed_interpreter));
+                return Ok((version, managed_interpreter, model_stack));
             }
         }
     }
@@ -42,7 +47,7 @@ pub(super) fn inspect(
         &["--version".into()],
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    Ok((version, managed_interpreter))
+    Ok((version, managed_interpreter, false))
 }
 
 fn probe_console(
@@ -277,8 +282,60 @@ if __name__ == '__main__':
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
                 inspect(&command, &AtomicBool::new(false)).unwrap(),
-                ("QwenPaw, version 2.1.1b3".into(), Some(expected))
+                ("QwenPaw, version 2.1.1b3".into(), Some(expected), false)
             );
+        }
+    }
+
+    #[test]
+    fn model_capability_requires_all_installed_versions_without_importing_packages() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        lightweight_package(root, "__version__ = '2.2.2.post1'");
+        // Keep globally installed distributions out of missing-package cases.
+        let interpreter = root.join("isolated");
+        fs::write(
+            &interpreter,
+            format!("#!/bin/sh\nexec \"{}\" -S \"$@\"\n", python().display()),
+        )
+        .unwrap();
+        fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = root.join("console");
+        fs::write(&program, format!("#!{}\n{ENTRY}\n", interpreter.display())).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let command = CommandSpec {
+            program,
+            args: vec!["app".into()],
+            cwd: root.into(),
+            environment: BTreeMap::from([("PYTHONPATH".into(), root.into())]),
+        };
+        let verified = || inspect(&command, &AtomicBool::new(false)).unwrap().2;
+        let pins = [
+            ("qwenpaw", "2.2.2.post1"),
+            ("agentscope", "2.0.10"),
+            ("openai", "2.33.0"),
+            ("httpx", "0.29.0"),
+        ];
+        for (name, version) in pins {
+            let info = root.join(format!("{name}-{version}.dist-info"));
+            fs::create_dir(&info).unwrap();
+            fs::write(
+                info.join("METADATA"),
+                format!("Name: {name}\nVersion: {version}\n"),
+            )
+            .unwrap();
+        }
+        assert!(verified());
+        for (name, version) in pins {
+            let info = root.join(format!("{name}-{version}.dist-info"));
+            let path = info.join("METADATA");
+            let metadata = fs::read(&path).unwrap();
+            fs::write(&path, format!("Name: {name}\nVersion: 0\n")).unwrap();
+            assert!(!verified(), "{name}");
+            fs::remove_dir_all(&info).unwrap();
+            assert!(!verified(), "missing {name}");
+            fs::create_dir(info).unwrap();
+            fs::write(path, metadata).unwrap();
         }
     }
 
@@ -442,7 +499,7 @@ esac
             fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
                 inspect(&command, &AtomicBool::new(false)).unwrap(),
-                ("QwenPaw, version 2.2.2.post1".into(), None)
+                ("QwenPaw, version 2.2.2.post1".into(), None, false)
             );
         }
     }
@@ -535,7 +592,8 @@ esac
             inspect(&command, &cancelled).unwrap(),
             (
                 "QwenPaw, version 2.2.0".into(),
-                Some(python_path.to_owned())
+                Some(python_path.to_owned()),
+                false
             )
         );
         let encoded_marker = directory.path().join("encoded-entry-ran");
@@ -549,7 +607,7 @@ esac
         .unwrap();
         assert_eq!(
             inspect(&command, &cancelled).unwrap(),
-            ("QwenPaw, version 2.2.0".into(), None)
+            ("QwenPaw, version 2.2.0".into(), None, false)
         );
         assert!(!encoded_marker.exists());
         let execution = std::process::Command::new(python_path)
@@ -573,7 +631,7 @@ esac
         assert!(candidate_interpreter(&program).is_none());
         assert_eq!(
             inspect(&command, &cancelled).unwrap(),
-            ("QwenPaw, version 2.2.2.post1".into(), None)
+            ("QwenPaw, version 2.2.2.post1".into(), None, false)
         );
         for shell in ["/bin/bash", "/bin/sh", "/bin/dash", "/bin/zsh", "/bin/ksh"]
             .into_iter()
@@ -586,21 +644,21 @@ esac
             .unwrap();
             assert_eq!(
                 inspect(&command, &cancelled).unwrap(),
-                ("QwenPaw, version 2.2.2.post1".into(), None)
+                ("QwenPaw, version 2.2.2.post1".into(), None, false)
             );
         }
         let marker = directory.path().join("custom-entry-ran");
         fs::write(&program, format!("#!{python_path}\nfrom pathlib import Path\nPath({:?}).touch()\nprint('QwenPaw, version 9.1.0')\n", marker)).unwrap();
         assert_eq!(
             inspect(&command, &cancelled).unwrap(),
-            ("QwenPaw, version 9.1.0".into(), None)
+            ("QwenPaw, version 9.1.0".into(), None, false)
         );
         assert!(candidate_interpreter(&program).is_none());
         assert!(marker.exists());
         fs::write(&program, "#!/bin/sh\nprintf 'QwenPaw, version 9.0.0\\n'\n").unwrap();
         assert_eq!(
             inspect(&command, &cancelled).unwrap(),
-            ("QwenPaw, version 9.0.0".into(), None)
+            ("QwenPaw, version 9.0.0".into(), None, false)
         );
         fs::write(&program, format!("#!/usr/bin/env python3\n{ENTRY}\n")).unwrap();
         assert!(candidate_interpreter(&program).is_none());

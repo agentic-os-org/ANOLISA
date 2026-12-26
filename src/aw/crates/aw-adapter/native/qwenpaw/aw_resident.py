@@ -19,7 +19,7 @@ from agentscope.tool import ToolResponse, _toolkit
 
 from .aw_private import clear_execution, current_execution, public_execution, validate_execution
 from .aw_scope import Scope
-from .aw_submission import SubmissionDenied, check_submission, observe_compaction, observe_turn_stop
+from .aw_submission import SubmissionDenied, check_submission, model_boundary, observe_compaction, observe_turn_stop
 from .aw_skill import skill_context
 from .plugin import enforces_tool, final_chunk, holds_output, unavailable_tool, withheld_response
 
@@ -329,11 +329,12 @@ class ResidentMiddleware(MiddlewareBase):
             await settle(self.acquire_lease(), stage="lease_acquire")
             if self.root_config.get("resident_policy_reload"):
                 await self.scope.open(cwd, self.lease.hook_environment, acknowledge=False)
-                from .plugin import validate_hooks
+                from .plugin import validate_hooks, validate_model_stack
                 policy = await self.scope.policy()
                 if not isinstance(policy, dict) or not isinstance(policy.get("policy_revision"), str) or not re.fullmatch(r"[a-f0-9]{64}", policy["policy_revision"]):
                     raise ResidentFailure("AW resident policy handoff is malformed")
                 validate_hooks(policy)
+                validate_model_stack(policy, SubmissionDenied)
                 # Keep launch identity and executable fields outside the snapshot.
                 self.config = {**self.root_config, "policy_revision": policy["policy_revision"],
                                "hooks": json.loads(json.dumps(policy["hooks"]))}
@@ -347,16 +348,17 @@ class ResidentMiddleware(MiddlewareBase):
             )
             await check_submission(self, input_kwargs)
             self.check()
-            stream = next_handler(**input_kwargs)
-            while True:
-                self.reply_task = asyncio.current_task()
-                try:
-                    value = await anext(stream)
-                except StopAsyncIteration:
-                    break
-                self.check()
-                await observe_turn_stop(self, value)
-                yield value
+            with model_boundary(self):
+                stream = next_handler(**input_kwargs)
+                while True:
+                    self.reply_task = asyncio.current_task()
+                    try:
+                        value = await anext(stream)
+                    except StopAsyncIteration:
+                        break
+                    self.check()
+                    await observe_turn_stop(self, value)
+                    yield value
         except SubmissionDenied:
             raise
         except BaseException:

@@ -19,6 +19,13 @@ class ScopeTransportFailure(RuntimeError):
     """Bounded payload or pipe failures, distinct from scope ownership failures."""
 
 
+def _remaining(deadline: float) -> float:
+    left = deadline - asyncio.get_running_loop().time()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
 async def exchange(
     config: dict[str, Any],
     action: str,
@@ -28,6 +35,9 @@ async def exchange(
     environment: dict[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Keep service RPC and binding serialization inside AW's CLI boundary."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    if timeout <= 0:
+        raise TimeoutError
     try:
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     except (TypeError, ValueError) as error:
@@ -48,14 +58,15 @@ async def exchange(
         args += ["--event", hook["event"], "--step", hook["step"], "--on-error", hook["on_error"]]
         if hook.get("close_event"):
             args += ["--close-event", "true"]
-    process = await asyncio.create_subprocess_exec(
+    left = _remaining(deadline)
+    process = await asyncio.wait_for(asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
         env=environment,
-    )
+    ), left)
 
     async def read(stream: asyncio.StreamReader, limit: int) -> bytes:
         result = bytearray()
@@ -81,7 +92,7 @@ async def exchange(
     ]
     joined = asyncio.gather(*jobs)
     try:
-        stdout, stderr, _, code = await asyncio.wait_for(joined, timeout)
+        stdout, stderr, _, code = await asyncio.wait_for(joined, _remaining(deadline))
     except BaseException:
         if process.returncode is None:
             try:
@@ -151,8 +162,10 @@ class Scope:
                 self.invalidate(error)
                 raise
 
-    async def _checked_command(self, action: str, value: Any, failure: str) -> bytes:
-        code, stdout = await command(self.config, action, value, 6)
+    async def _checked_command(
+        self, action: str, value: Any, failure: str, timeout: float = 6,
+    ) -> bytes:
+        code, stdout = await command(self.config, action, value, timeout)
         if code:
             raise RuntimeError(failure)
         return stdout
@@ -260,27 +273,38 @@ class Scope:
 
         self.monitor = asyncio.create_task(monitor())
 
-    async def validate(self) -> None:
+    async def validate(self, deadline: float | None = None) -> None:
         """Recheck native seams and the service generation before a covered dispatch."""
-        if self.policy_revision is None:
-            self.check()
-            return
         failure = None
         try:
             self.check()
         except Exception as error:
+            if deadline is not None:
+                self.invalidate(error)
+                raise RuntimeError("AW scope bridge validity failed") from error
+            if self.policy_revision is None:
+                raise
             failure = error
+        if self.policy_revision is None:
+            return
+        timeout = 6 if deadline is None else min(6, _remaining(deadline))
         try:
             await self._checked_command("check", {
                 "scope": self.handle, "policy_revision": self.policy_revision,
                 "valid": failure is None,
-            }, "AW scope bridge validity failed")
+            }, "AW scope bridge validity failed", timeout)
             if failure is not None:
                 raise failure
             self.check()
         except BaseException as error:
+            # Expiry of a shorter send budget is local to this model step.
+            if (deadline is not None and timeout < 6 and isinstance(error, TimeoutError)
+                    and not self.failed and asyncio.get_running_loop().time() >= deadline):
+                raise
             if not self.closed:
                 self.invalidate(error)
+            if deadline is not None and isinstance(error, Exception):
+                raise RuntimeError("AW scope bridge validity failed") from error
             raise
 
     async def next_submission(self) -> str:
@@ -301,9 +325,11 @@ class Scope:
 
     async def invoke_native(
         self, hook: dict[str, Any], payload: dict[str, Any],
+        timeout: float | None = None,
     ) -> tuple[int, bytes, bytes]:
         """Retain native denial text separately from structured stdout directives."""
-        await self.validate()
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        await self.validate(deadline)
         try:
             native_input = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as error:
@@ -315,7 +341,7 @@ class Scope:
                 "scope": self.handle,
                 "native_input": native_input,
             },
-            (hook["budget_ms"] + 3000) / 1000,
+            (hook["budget_ms"] + 3000) / 1000 if deadline is None else _remaining(deadline),
             hook,
             self.environment,
         )

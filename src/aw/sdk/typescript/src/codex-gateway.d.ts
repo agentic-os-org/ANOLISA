@@ -26,3 +26,17 @@ export function forwardCodexResponses<T>(
   forward: (request: Record<string, unknown>, counts: { scanned: number; changed: number }) => T,
   options?: { allowImageOutput?: boolean },
 ): T;
+
+/**
+ * Bind one logical inference to an admitted SDK session. Pass the authenticated
+ * thread ID on each attempt. Forward the supplied UTF-8 body exactly once.
+ */
+export function createCodexResponsesSender(
+  session: import("./sources.js").SourceSession,
+  options?: { turnId?: string; signal?: AbortSignal },
+): <T>(
+  request: Record<string, unknown>,
+  redactText: (text: string) => string,
+  forward: (body: string, counts: { scanned: number; changed: number }) => T,
+  options: { threadId: string; allowImageOutput?: boolean },
+) => Promise<Awaited<T>>;

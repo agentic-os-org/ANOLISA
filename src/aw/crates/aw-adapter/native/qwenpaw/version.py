@@ -10,7 +10,10 @@ def write_result():
         except (OSError, ImportError, SyntaxError, ValueError):
             # A dynamic version still permits the recognized managed console launch.
             version = None
-        result = {"entry": "managed", "version": version}
+        result = {
+            "entry": "managed", "version": version,
+            "model_stack": version == "QwenPaw, version 2.2.2.post1" and verified_model_stack(),
+        }
 
     with open(sys.argv[3], "w", encoding="utf-8") as stream:
         json.dump(result, stream)
@@ -81,8 +84,20 @@ def installed_version(console):
     return "QwenPaw, version " + tree.body[0].value.value
 
 
-try:
-    write_result()
-except Exception:
-    # EX_SOFTWARE identifies a Python probe failure even if the FIFO is unwritable.
-    raise SystemExit(70)
+def verified_model_stack():
+    """Use the same metadata checks in the console probe and the running App."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return (version("qwenpaw") == "2.2.2.post1" and version("agentscope") == "2.0.10"
+                and version("openai") == "2.33.0" and version("httpx") == "0.29.0")
+    except (PackageNotFoundError, OSError, ValueError):
+        return False
+
+
+if __name__ == "__main__":
+    try:
+        write_result()
+    except Exception:
+        # EX_SOFTWARE identifies a Python probe failure even if the FIFO is unwritable.
+        raise SystemExit(70)

@@ -147,6 +147,27 @@ except SubmissionDenied as error:
 - **严格工具后扣留**：`tool.after` 配置 `on_error: withhold_result` 时，AW 抑制中间工具分片，
   待全部检查和清理完成后向 `reply_stream` 和模型交付受检终稿或扣留占位结果。
 
+## 在发送前检查 Chat Completions
+
+要检查 `reply` 和 `reply_stream` 的主回复推理，请使用上面的工厂和
+`agentscope==2.0.6`、`openai==3.46.0`、`httpx2==2.17.0`。主模型和备用模型均需使用
+原生 `OpenAIChatModel` 和默认异步客户端。该入口覆盖流式和非流式请求，暂不支持
+自定义 HTTP 客户端、认证 Hook 和重定向。自动压缩摘要和直接模型调用不经过主回复推理入口。
+
+为 `model.before_request` 配置 Provider。例如，使用[模型白名单](../../../../../providers/model-policy/README_zh.md)
+示例，在 `config` 中设置 `{"allow":{"chat-completions":["primary"]}}`，将
+`primary` 换成允许使用的准确模型名。要强制检查，请启用具有 `block` 能力且设置了
+`on_error: block` 的步骤，或使用示例的 `admission: enforce`。采用 `report` 时，
+AW 报告 Provider 或回调故障后，会在 Scope 有效且尚有剩余时间时执行后续步骤。
+一次发送的所有回调共用一个截止时间。超时后，AW 直接按剩余步骤的 `on_error` 处理，
+停止启动新回调。强制检查失败会停止发送。
+
+AW 按最终模型名和序列化请求体的 SHA-256 摘要逐次检查发送，包括 SDK 重试和备用模型。
+同一次推理沿用请求 ID，尝试编号递增。拒绝时，工厂在本次发送前抛出
+`aw_submission.ModelRequestDenied`，停止后续重试和备用模型调用。检查期间取消会停止本次发送。
+按 AgentScope 默认设置，回复以 `interrupted` 结束，同一任务可以继续发起新回复。
+空闲时更新策略后，新建和已有 Agent 均按每轮确认的策略执行。移除该路由即可恢复原生发送。
+
 ## 任务私有工具凭据
 
 向 `AwBridge.create_agent` 传入 `execution_factory`，每次回复获取一份租约（未配 `input.submit` 也生效），

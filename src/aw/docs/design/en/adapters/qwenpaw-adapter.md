@@ -71,6 +71,21 @@ calls release their ledger entries; the historical 512-call accumulation limit
 applies only to the legacy reloadable path. Active saturation rejects new work;
 a later call can enter after existing work drains.
 
+## Model dispatch
+
+A selected resident reply temporarily wraps that Agent's `_call_model` and
+appends the final `on_model_call` middleware. The shared AgentScope transport
+binds each buffered Chat Completions POST to one inference. The reply's
+acknowledged Scope runs the ordered `model.before_request` steps against the
+body digest and request metadata before dispatching the same request.
+The App factory wraps the OpenAI model in token recording and retry layers,
+with an optional fallback chain. The middleware copies those layers for each
+inference and binds a checked client to each OpenAI leaf. Clients remain
+available until stream consumption ends so native stream retries and
+fallback sends go through the same checks. A refusal stops both paths.
+The reply restores its original bindings on completion, denial or
+cancellation. See the [verified stack and limits](../../../../../../docs/developer-guide/en/aw/agents/qwenpaw.md#check-model-requests).
+
 ## Native results and cancellation
 
 Before Hooks run in configuration order. After Hooks run in reverse registration
