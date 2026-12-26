@@ -127,6 +127,10 @@ Profile 门控（basic/advanced/expert）按部署形态控制工具可见性。
 - Node.js ≥ 20 与 npm（源码构建 —— 打包内置的 OpenClaw adapter）
 - 可选：用于向量检索的 embedding 提供方（OpenAI 或 Ollama）
 
+从源码暂存安装文件时，请将 `DESTDIR` 设为实际目录。
+打包预检会拒绝目标路径和已有目标目录树中的符号链接及 Windows 重解析点
+（包括目录联接）。使用 Python 3.11 运行预检脚本时也会执行此检查。
+
 ## GitHub 构建产物
 
 Release（`memory/v<版本>`）和手动 Preview 使用固定 Cross 配置生成 Linux x86_64、ARM64

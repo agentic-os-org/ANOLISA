@@ -151,6 +151,11 @@ refuses to load with it.
 - Node.js ≥ 20 and npm (for source build — bundles the OpenClaw adapter)
 - Optional: embedding provider (OpenAI or Ollama) for vector search
 
+When staging a source install, use a real directory for `DESTDIR`.
+The packaging preflight rejects symbolic links and Windows reparse points
+(including junctions) in destination paths and inside existing target trees.
+This check also applies when running the helper on Python 3.11.
+
 ## GitHub build artifacts
 
 Release (`memory/v<version>`) and manual Preview builds produce Linux x86_64 and
