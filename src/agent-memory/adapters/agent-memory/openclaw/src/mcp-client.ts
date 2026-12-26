@@ -290,15 +290,25 @@ export class McpStdioClient {
       env,
       detached: false,
     });
+    this.attachChildListeners(child);
+  }
+
+  private attachChildListeners(child: ChildProcess): void {
     this.proc = child;
 
     // A failed write also emits an independent error on the pipe. The
     // write callback rejects the caller, but cannot consume this event.
     // Reap a worker that can no longer accept requests without replaying
     // calls that may already have taken effect.
-    child.stdin.on("error", () => {
-      if (this.proc !== child || this.deliberateStop) return;
-      void this.stop().catch((err) => {
+    child.stdin?.on("error", () => {
+      if (
+        this.proc !== child ||
+        this.deliberateStops.has(child) ||
+        this.stoppingChild === child
+      ) {
+        return;
+      }
+      void this.terminateCurrent(false).catch((err) => {
         console.error("[agent-memory] failed to stop worker after stdin error", err);
       });
     });
@@ -325,7 +335,7 @@ export class McpStdioClient {
     });
 
     child.on("exit", (code, signal) => {
-      if (this.proc === child) this.handleExit(code, signal);
+      if (this.proc === child) this.handleExit(child, code, signal);
     });
 
     child.on("error", (err) => {
@@ -556,7 +566,7 @@ export class McpStdioClient {
 
   /** Handle child process exit: reject all pending calls. The next
    * `ensureStarted()` will respawn unless we've crossed the cap. */
-  private handleExit(code: number | null, signal: string | null): void {
+  private handleExit(child: ChildProcess, code: number | null, signal: string | null): void {
     this.initialized = false;
     this.proc = null;
     this.flushStderr();
@@ -567,8 +577,9 @@ export class McpStdioClient {
     );
 
     // Count this as a crash if the exit was unexpected. SIGTERM /
-    // SIGKILL from `stop()` are deliberate and don't count.
-    if (!this.deliberateStop) {
+    // SIGKILL from `stop()` are deliberate and don't count; teardown
+    // triggered by a broken stdin pipe is not deliberate and must count.
+    if (!this.deliberateStops.delete(child)) {
       this.respawnAttempts++;
       if (this.respawnAttempts >= MAX_RESPAWN_ATTEMPTS) {
         this.giveUp = true;
@@ -581,7 +592,6 @@ export class McpStdioClient {
         );
       }
     }
-    this.deliberateStop = false;
   }
 
   private handleError(err: Error): void {
@@ -592,7 +602,8 @@ export class McpStdioClient {
     this.rejectPendingCalls(`agent-memory process error: ${err.message}`);
   }
 
-  private deliberateStop = false;
+  private deliberateStops = new WeakSet<ChildProcess>();
+  private stoppingChild: ChildProcess | null = null;
 
   /** Permanently retire this plugin instance and shut down its worker. */
   async dispose(): Promise<void> {
@@ -604,24 +615,34 @@ export class McpStdioClient {
 
   /** Gracefully shut down the worker, allowing a later startup retry. */
   async stop(): Promise<void> {
+    await this.terminateCurrent(true);
+  }
+
+  private async terminateCurrent(deliberate: boolean): Promise<void> {
+    const child = this.proc;
+    if (deliberate && child) {
+      this.deliberateStops.add(child);
+    }
     if (this.stoppingPromise) {
       return this.stoppingPromise;
     }
-    const child = this.proc;
-    if (!child) {
+    if (!child || this.stoppingChild === child) {
       return;
     }
-    this.stoppingPromise = this.stopWorker(child);
+    this.stoppingChild = child;
     try {
+      this.stoppingPromise = this.stopWorker(child);
       await this.stoppingPromise;
     } finally {
       this.stoppingPromise = null;
+      if (this.stoppingChild === child) {
+        this.stoppingChild = null;
+      }
     }
   }
 
   private async stopWorker(child: ChildProcess): Promise<void> {
     this.initialized = false;
-    this.deliberateStop = true;
 
     try {
       await new Promise<void>((resolve, reject) => {

@@ -13,8 +13,9 @@
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpStdioClient, buildChildEnv, resolveMcpToolName } from "../../src/mcp-client.js";
@@ -906,6 +907,120 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       assert.equal(timers.size, 0, "terminal paths release request timers");
     });
   }
+
+  it("counts stdin EPIPE teardown toward the respawn circuit breaker", async () => {
+    const client = new McpStdioClient(cfg);
+    let spawned = 0;
+
+    type MockChild = EventEmitter & {
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      killed: boolean;
+      stdin: PassThrough;
+      stdout: PassThrough;
+      stderr: PassThrough;
+      kill: (signal?: NodeJS.Signals | number) => boolean;
+    };
+
+    function createEpipeChild(): ChildProcess {
+      spawned++;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const child = Object.assign(new EventEmitter(), {
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        killed: false,
+        stdin,
+        stdout,
+        stderr,
+        kill(signal?: NodeJS.Signals | number): boolean {
+          child.killed = true;
+          child.signalCode = typeof signal === "string" ? signal : "SIGTERM";
+          queueMicrotask(() => child.emit("exit", null, child.signalCode));
+          return true;
+        },
+      }) as MockChild;
+      stdin.write = ((_chunk: unknown, cb?: (err?: Error | null) => void) => {
+        const err = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+        queueMicrotask(() => {
+          stdin.emit("error", err);
+          if (typeof cb === "function") cb(err);
+        });
+        return false;
+      }) as unknown as typeof stdin.write;
+      return child as unknown as ChildProcess;
+    }
+
+    (client as unknown as { spawnProcess: () => void }).spawnProcess = () => {
+      const child = createEpipeChild();
+      (client as unknown as { attachChildListeners: (c: ChildProcess) => void })
+        .attachChildListeners(child);
+    };
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await assert.rejects(
+        client.callTool("memory_get_context", {}),
+        /Failed to write to agent-memory stdin: write EPIPE/,
+      );
+      // Let the async EPIPE teardown complete and deliver the exit event.
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      assert.equal(Reflect.get(client, "respawnAttempts"), attempt);
+    }
+
+    assert.equal(spawned, 3);
+    assert.equal(Reflect.get(client, "giveUp"), true);
+    await assert.rejects(
+      client.callTool("memory_get_context", {}),
+      /gave up after 3 respawn attempts/,
+    );
+    assert.equal(spawned, 3, "circuit breaker must stop respawning after 3 EPIPE failures");
+  });
+
+  it("does not leak deliberate stop state from a failed stop onto a new worker", async () => {
+    const client = new McpStdioClient(cfg);
+
+    const makeMockChild = (failKill: boolean): ChildProcess => {
+      const child = Object.assign(new EventEmitter(), {
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        killed: false,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill(): boolean {
+          if (failKill) throw new Error("EPERM kill failed");
+          child.killed = true;
+          child.signalCode = "SIGTERM";
+          queueMicrotask(() => child.emit("exit", null, "SIGTERM"));
+          return true;
+        },
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const child1 = makeMockChild(true);
+    Reflect.set(client, "proc", child1);
+    await assert.rejects(client.stop(), /EPERM kill failed/);
+
+    // Replace with a fresh worker; an unexpected crash must still be counted.
+    const child2 = makeMockChild(false);
+    Reflect.set(client, "proc", child2);
+    Reflect.set(client, "initialized", true);
+    (
+      client as unknown as {
+        handleExit: (c: ChildProcess, code: number | null, signal: string | null) => void;
+      }
+    ).handleExit(child2, 1, null);
+    assert.equal(Reflect.get(client, "respawnAttempts"), 1);
+
+    // Explicit stop on a third worker must still NOT increment respawnAttempts.
+    const child3 = makeMockChild(false);
+    (client as unknown as { attachChildListeners: (c: ChildProcess) => void })
+      .attachChildListeners(child3);
+    await client.stop();
+    assert.equal(Reflect.get(client, "respawnAttempts"), 1);
+  });
 
   it("callTool rejects with a real error when the binary cannot spawn", async () => {
     const client = new McpStdioClient(cfg);
