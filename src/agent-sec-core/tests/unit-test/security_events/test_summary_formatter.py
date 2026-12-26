@@ -1888,3 +1888,130 @@ class TestPiiScanSummary:
         assert "--- PII Scan ---" in output
         assert "Verdict breakdown: deny: 1" in output
         assert "Finding types: api_key: 1" in output
+
+
+def test_format_summary_survives_null_and_unhashable_labels() -> None:
+    """None or unhashable verdicts/statuses must not break sorting or formatting."""
+    from datetime import datetime, timezone
+    from agent_sec_cli.security_events.schema import SecurityEvent
+    from agent_sec_cli.security_events.summary_formatter import format_summary
+
+    ts = datetime.now(timezone.utc).isoformat()
+    events = [
+        SecurityEvent(
+            category="code_scan",
+            event_type="code_scan",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"verdict": None}},
+        ),
+        SecurityEvent(
+            category="code_scan",
+            event_type="code_scan",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"verdict": ["pass"]}},
+        ),
+        SecurityEvent(
+            category="prompt_scan",
+            event_type="prompt_scan",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"verdict": "warn", "threat_type": None}},
+        ),
+        SecurityEvent(
+            category="prompt_scan",
+            event_type="prompt_scan",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"verdict": None}},
+        ),
+        SecurityEvent(
+            category="pii_scan",
+            event_type="pii_scan",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"verdict": None}},
+        ),
+        SecurityEvent(
+            category="skill_ledger",
+            event_type="skill_ledger",
+            result="succeeded",
+            timestamp=ts,
+            details={
+                "request": {"skill_dir": "/tmp/a"},
+                "result": {"command": "check", "status": None},
+            },
+        ),
+        SecurityEvent(
+            category="skill_ledger",
+            event_type="skill_ledger",
+            result="succeeded",
+            timestamp=ts,
+            details={
+                "request": {"skill_dir": ["bad-dir"]},
+                "result": {"command": "check", "status": "pass"},
+            },
+        ),
+    ]
+    out = format_summary(events, "last 24 hours")
+    assert "Code Scanning" in out
+    assert "Prompt Scan" in out
+    assert "PII Scan" in out
+    assert "Skill Ledger" in out
+
+
+def test_format_summary_survives_null_hardening_and_verify_counts() -> None:
+    """Null passed/failed/fixed counters must not raise TypeError."""
+    from datetime import datetime, timezone
+    from agent_sec_cli.security_events.schema import SecurityEvent
+    from agent_sec_cli.security_events.summary_formatter import format_summary
+
+    ts = datetime.now(timezone.utc).isoformat()
+    events = [
+        SecurityEvent(
+            category="hardening",
+            event_type="hardening",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"mode": "scan", "passed": None, "total": 4}},
+        ),
+        SecurityEvent(
+            category="hardening",
+            event_type="hardening",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"mode": "reinforce", "fixed": None, "total": 4}},
+        ),
+        SecurityEvent(
+            category="asset_verify",
+            event_type="asset_verify",
+            result="succeeded",
+            timestamp=ts,
+            details={"result": {"outcome": "verified", "passed": None, "failed": None}},
+        ),
+    ]
+    out = format_summary(events, "last 24 hours")
+    assert "0/4 rules passed" in out
+    assert "0 checked, 0 passed, 0 failed" in out
+
+
+def test_time_since_last_event_handles_naive_utc_timestamp() -> None:
+    """Naive ISO timestamps must be treated as UTC instead of returning unknown."""
+    from datetime import datetime, timedelta, timezone
+    from agent_sec_cli.security_events.schema import SecurityEvent
+    from agent_sec_cli.security_events.summary_formatter import _time_since_last_event
+
+    naive_ts = (
+        (datetime.now(timezone.utc) - timedelta(minutes=5, seconds=10))
+        .replace(tzinfo=None)
+        .isoformat()
+    )
+    event = SecurityEvent.model_construct(
+        category="code_scan",
+        event_type="code_scan",
+        result="succeeded",
+        timestamp=naive_ts,
+        details={},
+    )
+    assert _time_since_last_event(event) == "5 min ago"
