@@ -326,6 +326,24 @@ def test_table_rendering_matches_existing_bytes(entrypoint: ModuleType) -> None:
     assert entrypoint.render_table(rows) == expected
 
 
+def test_table_pads_by_display_columns(entrypoint: ModuleType) -> None:
+    rows = [["Task", "State"], ["查天气", "完成！"], ["Cafe\u0301", "OK"]]
+    border = "+--------+--------+"
+    assert entrypoint.render_table(rows).split("\n") == [
+        border,
+        "| Task   | State  |",
+        border,
+        "| 查天气 | 完成！ |",
+        border,
+        "| Cafe\u0301   | OK     |",
+        border,
+    ]
+    assert (
+        entrypoint.render_csv(rows)
+        == "Task,State\r\n查天气,完成！\r\nCafe\u0301,OK\r\n"
+    )
+
+
 def test_csv_rendering_preserves_quoting_and_newlines(entrypoint: ModuleType) -> None:
     rows = [["Task", "Reason"], ["T001", 'comma, quote" and\n新行']]
     assert (

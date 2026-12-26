@@ -19,6 +19,7 @@ import io
 import ntpath
 import os
 import sys
+import unicodedata
 from typing import Any
 
 
@@ -356,11 +357,22 @@ def build_table(
     return rows
 
 
+def _display_width(text: str) -> int:
+    """Estimate terminal columns for ordinary single-line report text."""
+    if text.isascii():
+        return len(text)
+    return sum(
+        2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        for char in text
+        if unicodedata.category(char) not in ("Mn", "Me")
+    )
+
+
 def col_widths(rows: list[list[str]]) -> list[int]:
     widths = [0] * len(rows[0])
     for row in rows:
         for i, cell in enumerate(row):
-            widths[i] = max(widths[i], len(str(cell)))
+            widths[i] = max(widths[i], _display_width(str(cell)))
     return widths
 
 
@@ -369,11 +381,12 @@ def render_table(rows: list[list[str]]) -> str:
     sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
 
     def format_row(row: list[str]) -> str:
-        return (
-            "|"
-            + "|".join(f" {str(cell):<{widths[i]}} " for i, cell in enumerate(row))
-            + "|"
-        )
+        cells = []
+        for i, cell in enumerate(row):
+            text = str(cell)
+            padding = " " * (widths[i] - _display_width(text))
+            cells.append(f" {text}{padding} ")
+        return "|" + "|".join(cells) + "|"
 
     lines = [sep, format_row(rows[0]), sep]
     for row in rows[1:]:
