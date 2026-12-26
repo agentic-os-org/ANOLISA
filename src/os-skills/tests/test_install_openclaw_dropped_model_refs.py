@@ -150,6 +150,51 @@ class DroppedModelRefsTestCase(unittest.TestCase):
                 self.assertNotIn("lab-x", self.provider_model_ids(merged))
                 self.assertEqual(merged["agents"]["entries"], entries)
 
+    def test_rerun_checks_tool_models_without_catalog_entries(self):
+        ref = "bailian/lab-x"
+        self.apply("--extra-model", "lab-x")
+        data = self.read_config()
+        data["agents"]["defaults"]["models"].pop(ref)
+        initial = json.dumps(data)
+        for key, selection in (
+            ("imageModel", ref),
+            ("pdfModel", {"primary": "bailian/glm-5", "fallbacks": [ref]}),
+            ("mediaModels", {"image": {"primary": ref}, "video": {"primary": ref}}),
+            ("utilityModel", {"primary": ref}),
+            ("decisionModel", ref),
+            ("entries", {"research": {"utilityModel": ref}}),
+            ("entries", {"review": {"decisionModel": ref}}),
+        ):
+            with self.subTest(key=key, selection=selection):
+                data = json.loads(initial)
+                agents = data["agents"]
+                target = agents if key == "entries" else agents["defaults"]
+                target[key] = selection
+                self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+                output = self.apply()
+
+                self.assertEqual(output.count(ref), 1)
+                self.assertIn("--extra-model", output)
+                merged = self.read_config()
+                self.assertNotIn("lab-x", self.provider_model_ids(merged))
+                agents = merged["agents"]
+                target = agents if key == "entries" else agents["defaults"]
+                self.assertEqual(target[key], selection)
+
+    def test_rerun_ignores_non_selection_fields(self):
+        self.apply("--extra-model", "lab-x")
+        data = self.read_config()
+        defaults = data["agents"]["defaults"]
+        ref = "bailian/lab-x"
+        defaults["models"].pop(ref)
+        defaults["mediaModels"] = {"metadata": ref, "music": {"label": ref}}
+        defaults["decisionModel"] = {"primary": ref}
+        defaults["imageModel"] = {"fallbacks": ref}
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+        self.assertNotIn(ref, self.apply())
+
     def test_helper_returns_sorted_dropped_refs(self):
         existing = {
             "models": {
