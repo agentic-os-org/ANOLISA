@@ -14,7 +14,15 @@ REQUIRED = {
 
 
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
-    text = path.read_text(encoding="utf-8")
+    try:
+        if path.is_symlink():
+            return [f"{path.name}: symlink not allowed"]
+        if not path.is_file():
+            return [f"{path.name}: not a regular file"]
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"{path.name}: cannot read UTF-8 reference: {exc}"]
+
     errors = []
     for pattern in forbidden:
         if pattern in text:
@@ -26,10 +34,17 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
 
 
 def validate(reference_dir: Path = REFERENCE_DIR) -> list[str]:
-    files = sorted(reference_dir.glob("*.md"))
+    try:
+        if reference_dir.is_symlink():
+            return ["reference directory: symlink not allowed"]
+        files = sorted(p for p in reference_dir.iterdir() if p.match("*.md"))
+    except OSError as exc:
+        return [f"cannot list reference directory: {exc}"]
+
     if not files:
         return ["no reference markdown files found"]
-    errors = []
+    missing = REQUIRED.keys() - {path.name for path in files}
+    errors = [f"missing required file: {name}" for name in sorted(missing)]
     for path in files:
         errors.extend(check_file(path, FORBIDDEN, REQUIRED.get(path.name, ())))
     return errors

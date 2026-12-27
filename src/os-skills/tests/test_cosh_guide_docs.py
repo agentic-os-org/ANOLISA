@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -61,6 +63,50 @@ class TestCoshGuideDocs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             errors = self.validator.validate(Path(tmp))
         self.assertEqual(errors, ["no reference markdown files found"])
+
+    def test_other_markdown_cannot_replace_a_required_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / "commands.md").write_text("commands", encoding="utf-8")
+            errors = self.validator.validate(refs)
+        self.assertIn("missing required file: features.md", errors)
+
+    def test_reports_bad_encoding_and_keeps_checking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            (refs / "commands.md").write_bytes(b"\xff")
+            (refs / "features.md").write_text("coplit-shell", encoding="utf-8")
+            errors = self.validator.validate(refs)
+        joined = "\n".join(errors)
+        self.assertIn("commands.md: cannot read", joined)
+        self.assertIn("features.md: forbidden pattern", joined)
+
+    def test_reports_io_errors(self) -> None:
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            self.assertIn("cannot list", "\n".join(self.validator.validate()))
+        with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            errors = self.validator.validate()
+        self.assertIn("features.md: cannot read", "\n".join(errors))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
+    def test_rejects_symlinked_files_and_reference_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            refs = root / "refs"
+            refs.mkdir()
+            real = root / "real"
+            real.mkdir()
+            target = real / "features.md"
+            target.write_text("~/.copilot-shell/locales/es.js", encoding="utf-8")
+            (refs / "features.md").symlink_to(target)
+            errors = self.validator.validate(refs)
+            self.assertIn("features.md: symlink", "\n".join(errors))
+
+            linked = root / "linked"
+            linked.symlink_to(real, target_is_directory=True)
+            self.assertEqual(self.validator.validate(real), [])
+            errors = self.validator.validate(linked)
+            self.assertIn("reference directory: symlink", "\n".join(errors))
 
     def test_main_returns_zero_for_repository_references(self) -> None:
         self.assertEqual(self.validator.main(), 0)
