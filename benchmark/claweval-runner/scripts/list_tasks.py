@@ -175,6 +175,12 @@ def _matches_tag(path: Path, tag: str) -> bool:
         raise RuntimeError("Tag filtering requires PyYAML; install the ce-runner dependencies") from None
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except RecursionError:
+        print(
+            f"WARNING: cannot read tags from {path}: YAML nesting exceeds the decoder limit",
+            file=sys.stderr,
+        )
+        return False
     except (OSError, UnicodeError, yaml.YAMLError) as error:
         print(f"WARNING: cannot read tags from {path}: {error}", file=sys.stderr)
         return False
