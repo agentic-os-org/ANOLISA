@@ -1381,6 +1381,10 @@ built-in `sum` for summaries without this field.
 
 With `"trial_score_sum": "fsum"`, the analyzer also checks each task's
 reported `avg_score` and `avg_passed` against its own non-error trials.
+If a task has trial rows and every trial reports an error, the runner
+records `avg_score` as `0.0` and `avg_passed` as `false`. The analyzer
+rejects a conflicting value before export.
+
 The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
 check the other tasks.

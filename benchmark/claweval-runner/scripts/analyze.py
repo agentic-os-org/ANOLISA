@@ -328,17 +328,16 @@ def load_reports(report_dir: str) -> dict:
 def _check_task_grades(data: list) -> None:
     """A correct batch mean can conceal grades attached to the wrong tasks."""
     for task in data:
-        scores = [
-            trial.get("task_score")
-            for trial in task.get("trials", [])
-            if not trial.get("error")
-        ]
-        if not scores or any(type(score) not in (int, float) for score in scores):
+        trials = task.get("trials")
+        if not trials:
+            continue
+        scores = [trial.get("task_score") for trial in trials if not trial.get("error")]
+        if any(type(score) not in (int, float) for score in scores):
             continue  # Other tasks may still have complete evidence.
-        # Match aggregate_trials: compare the rounded mean, not the raw
-        # value or the number of successful trials, with the pass threshold.
+        # aggregate_trials uses zero when every trial errored and otherwise
+        # applies the pass threshold to the rounded mean.
         try:
-            expected = round(math.fsum(scores) / len(scores), 4)
+            expected = round(math.fsum(scores) / len(scores), 4) if scores else 0.0
         except OverflowError as exc:
             raise ValueError(f"invalid task scores for {task['task_id']!r}") from exc
         average = task.get("avg_score")
