@@ -89,6 +89,9 @@ def _load_event_json(event_json: object) -> dict[str, object] | None:
     whole usage report.
     """
     try:
+        # json.loads handles the UTF-8 BOM for SQLite BLOBs but rejects it in TEXT.
+        if isinstance(event_json, str):
+            event_json = event_json.removeprefix("\ufeff")
         event = json.loads(event_json, object_pairs_hook=_event_fields)
     except (TypeError, ValueError, RecursionError):
         return None
