@@ -341,6 +341,29 @@ def test_blank_text_keeps_payload_tool_call(runner: Any, call: dict[str, Any]) -
     assert [item["command"] for item in result["harbor_executions"]] == ["printf ok"]
 
 
+@pytest.mark.parametrize("layout", ["payloads", "toolCalls", "tool_calls"])
+def test_blank_outer_name_keeps_the_nested_function(runner: Any, layout: str) -> None:
+    call = {
+        "type": "function",
+        "name": " \t",
+        "arguments": {"command": "printf placeholder"},
+        "function": {"name": "exec", "arguments": '{"command":"printf nested"}'},
+    }
+    if layout == "payloads":
+        reply = {"payloads": [{"content": [call]}]}
+    else:
+        reply = {"meta": {layout: [call]}}
+    result, _ = _run_loop(runner, [(0, json.dumps(reply), ""), _reply("TASK_COMPLETE")])
+    assert result["returncode"] == 0
+    assert [item["command"] for item in result["harbor_executions"]] == ["printf nested"]
+
+
+def test_nonblank_outer_name_keeps_precedence(runner: Any) -> None:
+    call = {"name": "read", "function": {"name": "exec", "arguments": {"command": "printf nested"}}}
+    reply = {"meta": {"tool_calls": [call]}}
+    assert runner.OpenClawExternalAgent._extract_toolcall_commands(reply) == []
+
+
 @pytest.mark.parametrize("call", [{"name": "read"}, {"function": {"name": "read"}}])
 def test_named_tool_metadata_counts_without_text(
     runner: Any, call: dict[str, Any]
