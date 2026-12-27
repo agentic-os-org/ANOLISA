@@ -79,10 +79,15 @@ cd /root/upstream-kernel
 KERNEL_VER=$(curl -sL https://kernel.org/ | grep -o 'linux-[0-9.]*\.tar\.xz' | head -1 | sed 's/linux-//;s/\.tar\.xz//')
 echo "Latest kernel: $KERNEL_VER"
 
-# 下载源码
-wget https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VER}.tar.xz
-tar -xf linux-${KERNEL_VER}.tar.xz
-cd linux-${KERNEL_VER}
+# 下载源码（按主版本号推导目录；主线 -rc 版本从 git.kernel.org/torvalds/t/ 下载 .tar.gz）
+MAJOR_VER="${KERNEL_VER%%.*}"
+wget "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR_VER}.x/linux-${KERNEL_VER}.tar.xz"
+tar -xf "linux-${KERNEL_VER}.tar.xz"
+cd "linux-${KERNEL_VER}"
+
+# 如需测试主线候选版本（例如 6.13-rc1），可使用脚本或手动下载 .tar.gz 快照：
+# sudo ./scripts/build-kernel.sh upstream 6.13-rc1 8 defconfig
+# wget https://git.kernel.org/torvalds/t/linux-6.13-rc1.tar.gz && tar -xf linux-6.13-rc1.tar.gz
 ```
 
 ### 3. 配置内核

@@ -219,6 +219,8 @@ class TestBuildKernelScript(unittest.TestCase):
             ("srpm", "-bad"),
             ("srpm", "6.6.102*"),
             ("upstream", "../evil"),
+            ("upstream", "6.13.1-rc1"),
+            ("upstream", "6.13-rc0"),
         ):
             with self.subTest(method=method, version=bad_version), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
