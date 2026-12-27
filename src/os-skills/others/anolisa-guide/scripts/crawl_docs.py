@@ -757,6 +757,22 @@ def _escape_label(text: str) -> str:
     return re.sub(r"([\\\[\]`])", r"\\\1", text)
 
 
+def _code_fence(text: str) -> str:
+    """Use at least three backticks and outgrow every run in the example."""
+    if "```" not in text:
+        return "```"
+    return "`" * (1 + max(map(len, re.findall(r"`+", text))))
+
+
+def _table_code_line(line: str) -> str:
+    if not line:
+        return ""
+    fence = _code_fence(line)
+    # CommonMark removes one space on each side, except in all-space spans.
+    padding = " " if line.strip(" ") else ""
+    return f"{fence}{padding}{line}{padding}{fence}"
+
+
 def _fence_language(pre: Any) -> str:
     """Prefer the code's language, falling back to the guide's pre class."""
     # Table cells flatten newlines, so a fence label would become literal code.
@@ -943,35 +959,16 @@ def _convert_guide(html: str) -> str:
         convert_sub = convert_sup
 
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
-            in_cell = el.find_parent(["td", "th"]) is not None
-            body = text.strip("\n")
-            if in_cell and "\n" in body:
-                # markdownify's convert_td flattens every newline to a space.
-                # Keep each code line in its own inline span, separated by
-                # literal br tags, so the boundary survives the table row.
-                parts = []
-                for line in body.split("\n"):
-                    if not line:
-                        parts.append("")
-                    elif "```" in line:
-                        fence = "`" * (
-                            1 + max(map(len, re.findall(r"`+", line)))
-                        )
-                        parts.append(f"{fence} {line} {fence}")
-                    else:
-                        parts.append(
-                            super().convert_pre(
-                                el, line, *args, **kwargs
-                            ).strip()
-                        )
-                return "<br>".join(parts)
-            if not text or (in_cell and "```" not in text):
+            if el.find_parent(["td", "th"]):
+                # Cell rendering flattens newlines. Protect each line before
+                # markdownify can trim an escaped space from a command.
+                lines = text.strip("\n").split("\n")
+                spans = "<br>".join(_table_code_line(line) for line in lines)
+                # Separate neighboring backtick runs even for an empty block.
+                return f"\n\n{spans}\n\n"
+            if not text:
                 return super().convert_pre(el, text, *args, **kwargs)
-            # markdownify strips final spaces, which can turn an escaped space
-            # into a shell line continuation. Keep block text verbatim.
-            fence = "```"
-            if fence in text:
-                fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
+            fence = _code_fence(text)
             language = _fence_language(el)
             # Only add the newline needed to put the closing fence on its own line.
             body = text if text.endswith("\n") else text + "\n"
