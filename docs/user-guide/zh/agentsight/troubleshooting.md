@@ -156,7 +156,10 @@ sudo cat /sys/fs/cgroup/system.slice/agentsight.service/memory.current
 ## macOS 的限制
 
 只有 `trace`（扫描本地 JSONL 会话的轨迹采集）和 `serve`。没有 eBPF，因此 Token、审计、中断、discover 类
-命令都不可用，`--db` / `--config` 也仅 Linux 可用。
+命令都不可用。`serve --db` 仅 Linux 可用。
+
+如果更换存储目录后看不到轨迹，请检查 `trace` 和 `serve` 是否都通过 `--config` 指定了
+[同一份配置文件](deployment.md#macos)。
 
 ## 输出语言看起来不统一
 

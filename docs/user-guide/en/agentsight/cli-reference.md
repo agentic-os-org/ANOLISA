@@ -2,9 +2,9 @@
 
 [中文版](../../zh/agentsight/cli-reference.md)
 
-All flags on this page are taken from `agentsight 0.13.0 --help` on Linux. The sample output keeps
-the real layout, but every identifier is a placeholder and every count is a round number — none of
-it is a real capture.
+Unless otherwise noted, this page describes Linux. The help excerpts come from
+`agentsight 0.13.0 --help` on Linux. Sample output preserves the layout but uses placeholder
+identifiers and round numbers throughout.
 
 ## Conventions
 
@@ -15,7 +15,7 @@ it is a real capture.
 | Data location | Fixed at `/var/log/sysak/.agentsight`. `serve`, `dashboard`, `skill-metrics`, `audit`, `metrics`, `summary`, `interruption`, `token`, and `cache` accept `--db` to point at a different database file. |
 | Machine output | `--json` is available on `discover`, `token`, `cache`, `metrics`, `audit`, `summary`, `interruption *`, and `skill-metrics *`. |
 | Output language | `summary`, `metrics`, `cache`, and `interruption` print English; `discover` and `token` print Chinese regardless of locale. Use `--json` for stable, language-neutral text. |
-| Platform | On macOS only `trace` (trajectory collector) and `serve` exist. |
+| Platform | On [macOS](deployment.md#macos), only `trace` and `serve` are available. Both accept `--config` with no default file. `serve --db` is Linux-only. |
 | Sample IDs | Session, conversation, trace, and interruption IDs in the examples are placeholders — substitute the ones from your own output. |
 
 ```

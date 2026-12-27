@@ -2,15 +2,19 @@
 
 [English](../../en/agentsight/configuration.md)
 
-AgentSight 只读一个 JSON 文件：`/etc/agentsight/config.json`（可用 `--config` 覆盖）。它决定哪些进程
-被追踪、哪些功能开启、流水线最多占用多少内存。源码里的参考副本是
-`src/agentsight/agentsight.json`。
+在 Linux 上，AgentSight 默认读取 `/etc/agentsight/config.json`，可用 `--config` 指定其他文件。
+配置文件决定追踪哪些进程、开启哪些功能，以及流水线最多能占用多少内存。
+
+在 [macOS](deployment.md#macos) 上，`trace` 和 `serve` 仅在传入 `--config` 时读取配置文件。
+两个命令都根据 `storage.base_path` 定位 `trajectories.db`。`trace` 还会读取
+`storage.trajectories` 中的轨迹保留天数和数据库容量上限。
 
 ## 修改前必须知道的两件事
 
-1. **你的文件是「替换」内置默认规则，而不是「追加」。** 如果 `cmdline.allow` 里漏了某条规则，对应
-   Agent 就不再被发现。请始终从随包发布的文件出发，在它基础上增加。
-2. **改完用 reload，不用 restart。** 执行 `sudo systemctl reload agentsight.service`，守护脚本会重启
+1. **在两个平台上，配置文件中的规则都会整体替换内置规则。** 建议先复制
+   `src/agentsight/agentsight.json`，再修改副本。在 Linux 上，如果 `cmdline.allow` 中缺少某条规则，
+   AgentSight 就无法发现对应的 Agent。
+2. **修改后重新加载 Linux 服务。** 执行 `sudo systemctl reload agentsight.service`，守护脚本会重启
    两个工作进程以重新读取配置，几秒内恢复采集。
 
 ## 文件结构
@@ -231,7 +235,7 @@ Qoder CLI 规则覆盖原生、带版本号的二进制和 Node 启动器，其�
 Linux 追踪需要 root 或文档规定的 BPF capabilities。协议支持范围为编码的
 HTTP/SSE 聊天端点，不代表覆盖全部 Qoder 产品或传输协议。
 
-添加自己的 Agent，追加规则后 reload：
+在 Linux 上，为自己的 Agent 追加规则后，重新加载服务。
 
 ```json
 { "rule": ["*python*", "*my_agent*"], "agent_name": "MyAgent" }
@@ -342,6 +346,8 @@ schema v4 把所有存储策略的按写入次数检查统一改为 `check_inter
 启用指标导出时，`0` 等无效间隔会导致启动失败。
 
 ## 改完怎么验证
+
+本节命令用于检查 Linux 服务。
 
 ```bash
 sudo systemctl reload agentsight.service
