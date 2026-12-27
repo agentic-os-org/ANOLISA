@@ -96,7 +96,7 @@ docker info 2>&1 | head -40
 # Check the API used by the client as well as the server's maximum.
 docker version --format 'engine={{.Server.Version}} client={{.Client.APIVersion}} server={{.Server.APIVersion}}'
 # Storage driver and data-root location - required context for disk work
-# (empty output here means no socket access - re-run with sudo before disk work)
+# Stop disk checks on a failed lookup or missing data-root. Verify the daemon first.
 docker info --format '{{.Driver}} {{.DockerRootDir}}'
 # Compose availability (v2 is a docker subcommand, v1 a standalone binary)
 docker compose version 2>/dev/null || docker-compose --version 2>/dev/null
@@ -271,8 +271,8 @@ Key points:
 | Container exits immediately | `docker inspect` `.State.ExitCode` + logs | Fix per exit code; 137 means OOM first |
 | Restart loop | `.RestartCount` + logs | Find the crash cause in logs; check OOMKilled |
 | Health check never passes | `{{json .State.Health}}` log array | Fix probe command / interval / listen address |
-| Disk full under the docker data-root | `sudo docker info --format '{{.DockerRootDir}}'` + `sudo df -h <data-root>` | Follow the cleanup flow - one category at a time, never `prune -a --volumes` blindly |
-| Container log fills the disk | `DATA_ROOT=$(sudo docker info --format '{{.DockerRootDir}}'); sudo sh -c "du -sh '$DATA_ROOT'/containers/*/*-json.log \| sort -h \| tail"` (the glob must expand inside the privileged shell) | With user confirmation: `sudo truncate -s 0 <file>` - never `rm` (it orphans the fd until the container restarts); log rotation config is a daemon topic (out of scope here) |
+| Disk full under the Docker data-root | Check `docker system df` and [local filesystem usage](references/diagnostics-quickref.md#disk-and-log-footprint) | Follow the cleanup flow one category at a time |
+| Container log fills the disk | Check [JSON log sizes](references/diagnostics-quickref.md#disk-and-log-footprint) and `docker logs --tail 100 <c>` | Report the container and size. Do not truncate or remove daemon-managed logs. Discuss rotation with the operator. |
 | `permission denied ... docker.sock` | `docker info` | Report the permission gap to the user with the exact command and its root-equivalent impact; do not auto-add the user to the docker group; use a one-off `sudo docker` only |
 | Port already in use | `ss -ltnp \| grep <port>` | Find the occupying process; change the mapping or stop the old one |
 
@@ -296,8 +296,8 @@ Show the user the impact and obtain explicit confirmation before any of:
    (persistent root-equivalent access; needs re-login to take effect)
 6. Host-namespace container options such as `--pid=host` +
    `--cap-add=SYS_PTRACE` (same exposure class as `--privileged`)
-7. Truncating or deleting container log files on disk (use
-   `sudo truncate -s 0 <file>`, never `rm`)
+7. Recreating containers to apply new log rotation settings (plan for
+   downtime and preservation of data first)
 
 For each confirmation provide: the list of affected objects, how to roll
 back, and a less destructive alternative. Until the user agrees, run
