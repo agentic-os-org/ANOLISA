@@ -273,34 +273,36 @@ logrotate --force /etc/logrotate.d/myapp
 
 ### 监控进程
 
+先查看负载和候选进程。以 nginx 为例，主进程和工作进程可能同名，按 PID 和父进程号（PPID）区分。
+
 ```bash
-# 概览:CPU、内存、平均负载
-top -b -n 1 -o %CPU | head -20       # 批处理模式,按 CPU 排序
-htop                                   # 交互式、彩色、树状视图
-
-# 查找进程在做什么
-pid=$(pgrep -x nginx | head -1)
-
-# 打开的文件和网络连接
-lsof -p "$pid"                        # 所有打开的文件
-lsof -p "$pid" -i                     # 仅网络连接
-lsof -i :8080                         # 哪个进程拥有 8080 端口
-
-# 系统调用(strace) - 当进程行为异常时使用
-strace -p "$pid" -f -e trace=network  # 仅网络系统调用
-strace -p "$pid" -f -c                # 计算系统调用频率(摘要)
-strace -c cmd arg                     # 分析新命令的系统调用
-
-# 内存检查
-cat /proc/"$pid"/status | grep -E 'Vm|Threads'
-cat /proc/"$pid"/smaps_rollup          # 详细的内存分解
-
-# 检查僵尸/失效进程
-ps aux | awk '$8 == "Z" {print}'
-
-# 终止进程树(包括所有子进程)
-kill -TERM -"$(ps -o pgid= -p "$pid" | tr -d ' ')"
+top -b -n 1 -o %CPU | head -20
+ps -C nginx -o pid,ppid,pgid,stat,comm
 ```
+
+将 Bash 变量 `pid` 设为已核对的进程号。`lsof` 默认合并各筛选条件的结果，用 `-a` 才能只查看该进程的网络套接字。
+
+```bash
+if [[ ${pid:-} =~ ^[1-9][0-9]*$ ]] && ps -p "$pid" -o pid,ppid,pgid,stat,comm; then
+    lsof -p "$pid"                  # 该进程打开的文件
+    lsof -nP -a -p "$pid" -i        # 该进程的网络套接字
+    grep -E '^(Vm|Threads)' "/proc/$pid/status"
+    cat "/proc/$pid/smaps_rollup"   # 详细的内存分解
+else
+    echo "请重新核对目标 PID" >&2
+fi
+```
+
+需要交互查看时可用 `htop`。如需跟踪系统调用，先确认权限和对业务的影响，再单独运行 `strace -p "$pid" -f -e trace=network` 或 `strace -p "$pid" -f -c`。分析新命令可用 `strace -c cmd arg`。
+
+以下两项检查面向全机。`STAT` 的首字符表示进程状态，`Zs` 和 `Z+` 也表示僵尸进程。通过 PPID 查找尚未回收子进程的父进程。
+
+```bash
+lsof -nP -iTCP:8080 -sTCP:LISTEN    # 监听 TCP 8080 的进程
+ps -eo pid=,ppid=,stat=,comm= | awk '$3 ~ /^Z/'
+```
+
+进程组号（PGID）和父子关系是两个概念。向整个进程组发送信号可能影响同组的其他进程，也会漏掉已另建组的子进程。若要停止由 systemd 管理的服务，请先核对服务单元和影响范围，获得确认后再操作。
 
 ### 软件包管理 (yum)
 
