@@ -126,9 +126,19 @@ esac""",
         )
         self.assertNotIn("yum", proc.stdout)
 
+    def _dpkg_status_file(self) -> Path:
+        admindir = self.root / "dpkg-admin"
+        # dpkg-query 1.19 scans updates/ even for a read-only query.
+        (admindir / "updates").mkdir(parents=True)
+        self.stub(
+            "dpkg-query",
+            f'exec "{shutil.which("dpkg-query")}" --admindir="{admindir}" "$@"',
+        )
+        return admindir / "status"
+
     @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
     def test_held_kernel_headers_are_installed(self) -> None:
-        with (self.root / "status").open("w", encoding="utf-8") as status:
+        with self._dpkg_status_file().open("w", encoding="utf-8") as status:
             for package in sorted(DEB_COMMON | {f"linux-headers-{KERNEL}"}):
                 selection = "install" if package in DEB_COMMON else "hold"
                 status.write(
@@ -136,10 +146,6 @@ esac""",
                     "Architecture: all\nVersion: 1\nMaintainer: Test <test@example.org>\n"
                     "Description: test dependency\n\n"
                 )
-        self.stub(
-            "dpkg-query",
-            f'exec "{shutil.which("dpkg-query")}" --admindir="$PWD" "$@"',
-        )
         proc = self.run_script("check-env.sh")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("(missing)", proc.stdout)
@@ -152,7 +158,7 @@ esac""",
             "libncurses-dev": [("amd64", "deinstall ok config-files"),
                                ("i386", "install ok installed")],
         }
-        with (self.root / "status").open("w", encoding="utf-8") as status:
+        with self._dpkg_status_file().open("w", encoding="utf-8") as status:
             for package in sorted(DEB_COMMON | {f"linux-headers-{KERNEL}"}):
                 for arch, state in entries.get(package, [("all", "install ok installed")]):
                     multiarch = "Multi-Arch: same\n" if arch != "all" else ""
@@ -162,10 +168,6 @@ esac""",
                         "Version: 1\nMaintainer: Test <test@example.org>\n"
                         "Description: test dependency\n\n"
                     )
-        self.stub(
-            "dpkg-query",
-            f'exec "{shutil.which("dpkg-query")}" --admindir="$PWD" "$@"',
-        )
 
         proc = self.run_script("check-env.sh")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)

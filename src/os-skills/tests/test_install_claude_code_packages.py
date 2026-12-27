@@ -69,7 +69,8 @@ echo 'ok installed'""",
 
     def _write_dpkg_status(self, statuses: dict[str, str]) -> Path:
         admindir = self.home / "dpkg-admin"
-        admindir.mkdir(exist_ok=True)
+        # dpkg-query 1.19 scans updates/ even for a read-only query.
+        (admindir / "updates").mkdir(parents=True, exist_ok=True)
         with (admindir / "status").open("w", encoding="utf-8") as status_file:
             for package, status_line in sorted(statuses.items()):
                 status_file.write(
