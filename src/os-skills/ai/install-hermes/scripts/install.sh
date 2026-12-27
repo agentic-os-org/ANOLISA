@@ -697,17 +697,21 @@ install_node() {
 
     # Resolve the latest v22.x.x tarball name from the index page
     local index_url="https://nodejs.org/dist/latest-v${NODE_VERSION}.x/"
-    local tarball_name
-    tarball_name=$(curl -fsSL "$index_url" \
-        | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.xz" \
-        | head -1)
-
-    # Fallback to .tar.gz if .tar.xz not available
-    if [ -z "$tarball_name" ]; then
-        tarball_name=$(curl -fsSL "$index_url" \
-            | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.gz" \
-            | head -1)
+    local index_html suffix pattern tarball_name=""
+    if ! index_html=$(curl -fsSL "$index_url"); then
+        log_warn "Could not fetch the Node.js download index. Skipping optional Node.js installation."
+        HAS_NODE=false
+        return 0
     fi
+
+    # A missing xz entry is a normal fallback, even under set -eo pipefail.
+    for suffix in xz gz; do
+        pattern="node-v${NODE_VERSION}[.][0-9]+[.][0-9]+-${node_os}-${node_arch}[.]tar[.]$suffix"
+        if [[ "$index_html" =~ $pattern ]]; then
+            tarball_name="${BASH_REMATCH[0]}"
+            break
+        fi
+    done
 
     if [ -z "$tarball_name" ]; then
         log_warn "Could not find Node.js $NODE_VERSION binary for $node_os-$node_arch"
@@ -718,7 +722,11 @@ install_node() {
 
     local download_url="${index_url}${tarball_name}"
     local tmp_dir
-    tmp_dir=$(mktemp -d)
+    if ! tmp_dir=$(mktemp -d); then
+        log_warn "Could not create a temporary directory. Skipping optional Node.js installation."
+        HAS_NODE=false
+        return 0
+    fi
 
     log_info "Downloading $tarball_name..."
     if ! curl -fsSL "$download_url" -o "$tmp_dir/$tarball_name"; then
