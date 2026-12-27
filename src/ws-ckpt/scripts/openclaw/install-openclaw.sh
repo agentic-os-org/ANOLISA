@@ -11,7 +11,6 @@ OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
 OPENCLAW_HOME="${OPENCLAW_HOME%/}"
-OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 SKILL_DST="${OPENCLAW_STATE_DIR%/}/skills/ws-ckpt"
 OPENCLAW_CONFIG="${OPENCLAW_CONFIG_PATH:-${OPENCLAW_STATE_DIR}/openclaw.json}"
@@ -20,8 +19,10 @@ if [[ "$OPENCLAW_CONFIG" == "~" || "$OPENCLAW_CONFIG" == "~/"* ]]; then
 fi
 
 # 1. Check OpenClaw compatibility before any mutation. Dry-run should not require the CLI.
-if [ "$DRY_RUN" != "1" ]; then
-    if ! command -v "$OPENCLAW_BIN" &>/dev/null; then
+if [ "$DRY_RUN" = "1" ]; then
+    OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
+else
+    if ! OPENCLAW_BIN="$(find_cli openclaw "$OPENCLAW_STATE_DIR" "${OPENCLAW_BIN:-}")"; then
         echo "ERROR: openclaw is not installed, please install openclaw first"
         exit 1
     fi
