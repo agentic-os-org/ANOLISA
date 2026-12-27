@@ -135,11 +135,11 @@ make olddefconfig
 ARCH=$(uname -m)
 JOBS=$(nproc)  # 使用所有 CPU 核心
 
-# 启用 ccache 加速（可选，可提升 5-10 倍二次编译速度）
+# 启用 ccache 加速（Kbuild 顶层 Makefile 会覆盖环境变量 CC，需在 make 命令行传入）
+MAKE_CC_ARGS=()
 if command -v ccache &>/dev/null; then
-    export CC="ccache gcc"
-    export CXX="ccache g++"
-    echo "Ccache enabled"
+    MAKE_CC_ARGS=("CC=ccache ${CROSS_COMPILE:-}gcc")
+    echo "Ccache enabled (${MAKE_CC_ARGS[0]})"
 fi
 
 # 根据架构设置编译目标
@@ -150,18 +150,18 @@ else
 fi
 
 # 开始编译（后台运行，日志保存到 /tmp/upstream-kernel-build.log）
-make -j$JOBS $IMAGE_TARGET 2>&1 | tee /tmp/upstream-kernel-build.log &
+make "${MAKE_CC_ARGS[@]}" -j"$JOBS" "$IMAGE_TARGET" 2>&1 | tee /tmp/upstream-kernel-build.log &
 echo "Build started, monitor: tail -f /tmp/upstream-kernel-build.log"
 
 # 或前台编译（可见实时进度）
-make -j$JOBS $IMAGE_TARGET
+make "${MAKE_CC_ARGS[@]}" -j"$JOBS" "$IMAGE_TARGET"
 ```
 
 ### 5. 编译模块
 
 ```bash
 # 编译内核模块
-make -j$JOBS modules 2>&1 | tee -a /tmp/upstream-kernel-build.log
+make "${MAKE_CC_ARGS[@]}" -j"$JOBS" modules 2>&1 | tee -a /tmp/upstream-kernel-build.log
 ```
 
 **编译产物：**
@@ -315,10 +315,9 @@ dmesg | tail -20
 # 安装
 sudo yum install ccache
 
-# 配置 ~/.bashrc
+# 配置缓存目录并在 make 命令行传入 CC（Kbuild 会覆盖环境变量 CC）
 export CCACHE_DIR=$HOME/.ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
+make CC="ccache gcc" -j"$(nproc)"
 
 # 查看统计
 ccache --stats
