@@ -3240,6 +3240,8 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
     ).props.onClick();
   } else if (mutation === 'query_changed') {
     input.props.onChange({ target: { value: 'find something else' } });
+  } else if (mutation === 'query_whitespace') {
+    input.props.onChange({ target: { value: '  find the widget  ' } });
   } else {
     findElement(
       r.element,
@@ -3282,6 +3284,7 @@ for (const mutation of [
   'agent_same_candidates',
   'source_same_candidates',
   'range_same_candidates',
+  'query_whitespace',
 ]) {
   for (const outcome of ['success', 'empty', 'failure', 'pending', 'unconfigured']) {
     test(`agent sessions: ${mutation} preserves ${outcome} ranking ownership`, async () => {
@@ -3310,6 +3313,15 @@ for (const mutation of [
     });
   }
 }
+
+test('agent sessions: changing the search terms still issues a fresh ranking request', async () => {
+  const result = await semanticFilterScenario('query_changed', 'success');
+  assert.equal(result.requests, 2, 'a changed normalized query must re-rank');
+  assert.equal(result.pending_timers, 0, 'the second request settles after its debounce');
+  assert.equal(result.semantic_loading, false);
+  assert.deepEqual(result.matches, ['session-0']);
+  assert.equal(result.semantic_error, false);
+});
 
 test('agent sessions: changed filters cancel the superseded ranking', async () => {
   const result = await semanticFilterScenario('source_changed_candidates', 'pending');
