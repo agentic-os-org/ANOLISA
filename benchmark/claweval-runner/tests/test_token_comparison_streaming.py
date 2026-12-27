@@ -700,3 +700,122 @@ def test_cli_marks_spliced_trace_pair_as_insufficient_evidence(tmp_path: Path) -
         ("a-spliced", "insufficient_evidence", "1", "3", "2"),
         ("b-clean", "ok", "1", "3", "2"),
     ]
+
+
+def _turn_report(
+    tmp_path: Path, session: list[dict], trace: list[dict], *flags: str
+) -> tuple[str, dict[str, str]]:
+    run = tmp_path / "run"
+    sessions = run / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    for path, records in (
+        (sessions / "trial.session.jsonl", session),
+        (run / "trial.jsonl", trace),
+    ):
+        path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    report = tmp_path / "report.csv"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            str(SCRIPT),
+            "--root",
+            str(tmp_path),
+            "--csv",
+            str(report),
+            *flags,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "private text" not in result.stdout + result.stderr + report.read_text()
+    with report.open(encoding="utf-8", newline="") as stream:
+        (row,) = csv.DictReader(stream)
+    return result.stdout, row
+
+
+def _turn(counts: tuple[int, int], *, trace: bool = False) -> dict:
+    row = _record("trace_totals" if trace else "session_totals", "private text")
+    row["type"] = "message"
+    i, o = counts
+    if trace:
+        row["usage"] = {"input_tokens": i, "output_tokens": o}
+    else:
+        row["message"]["usage"] = {"input": i, "output": o}
+    return row
+
+
+@pytest.mark.parametrize("changed", [((50, 1), (11, 3)), ((12, 2), (49, 2))])
+def test_per_turn_detects_canceling_differences(
+    tmp_path: Path, changed: tuple[tuple[int, int], tuple[int, int]]
+) -> None:
+    session = [_turn(pair) for pair in ((0, 0), (11, 3), (50, 1))]
+    trace = [_turn(pair, trace=True) for pair in ((0, 0), *changed)]
+    summary, row = _turn_report(tmp_path, session, trace)
+    assert row["status"] == "ok"
+    assert "turn_usage_mismatch" not in summary
+    assert "mismatched_turns" not in row
+
+    output, row = _turn_report(tmp_path, session, trace, "--per-turn")
+    assert row["status"] == "turn_usage"
+    assert "turn_usage_mismatch: 1" in output and "matched: 0" in output
+    for key, value in (
+        ("mismatched_turns", 2),
+        ("first_mismatch_turn", 2),
+        ("first_session_input", 11),
+        ("first_session_output", 3),
+        ("first_trace_input", changed[0][0]),
+        ("first_trace_output", changed[0][1]),
+    ):
+        assert row[key] == str(value)
+        assert f"{key}={value}" in output
+
+
+@pytest.mark.parametrize("order", ["timed", "gap", "tie", "envelope"])
+def test_per_turn_orders_only_the_active_dialogue(tmp_path: Path, order: str) -> None:
+    later, earlier = (7, 3), (0, 5)
+    session = [
+        {"type": "message", "message": {"role": "user", "timestamp": 1}},
+        _turn(later),
+        {"type": "message", "message": {"role": "user"}},
+        _turn(earlier),
+    ]
+    for i, row in enumerate(session):
+        row.update(id=str(i), parentId=str(i - 1) if i else None)
+    # An undated prompt on an abandoned branch does not affect ordering.
+    session[-1]["parentId"] = "1"
+    session[1]["message"]["timestamp"] = 2000
+    session[-1]["message"]["timestamp"] = 1000
+    if order == "gap":
+        session.append(
+            {"type": "message", "id": "4", "parentId": "3", "message": {"role": "user"}}
+        )
+    elif order == "tie":
+        session[-1]["message"]["timestamp"] = 2000
+    elif order == "envelope":
+        session[1]["timestamp"] = "2026-01-01T00:00:00.0000001Z"
+        session[-1]["timestamp"] = "2026-01-01T08:00:00.0000002+08:00"
+    # Metadata is outside the dialogue, even when it carries a message.
+    session.insert(0, {"type": "session", "message": {"role": "user"}})
+    ordered = (earlier, later) if order == "timed" else (later, earlier)
+    trace = [_turn(pair, trace=True) for pair in ordered]
+    output, row = _turn_report(tmp_path, session, trace, "--per-turn", "--detail")
+    assert row["status"] == "ok" and row["mismatched_turns"] == "0"
+    assert "mismatched_turns=0" in output
+    assert row["first_mismatch_turn"] == ""
+
+
+@pytest.mark.parametrize("missing", ["usage", "assistant"])
+def test_per_turn_leaves_unaligned_counts_blank(tmp_path: Path, missing: str) -> None:
+    session = [_turn((2, 1)), _turn((0, 0))]
+    trace = [_turn((0, 0), trace=True), _turn((2, 1), trace=True)]
+    if missing == "usage":
+        del trace[0]["usage"]["input_tokens"]
+        expected = "insufficient_evidence"
+    else:
+        session.pop()
+        expected = "assistants"
+    _, row = _turn_report(tmp_path, session, trace, "--per-turn")
+    assert row["status"] == expected
+    assert row["mismatched_turns"] == row["first_mismatch_turn"] == ""

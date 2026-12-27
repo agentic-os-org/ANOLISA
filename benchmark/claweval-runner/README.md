@@ -1118,6 +1118,21 @@ If a trace contains several `trace_end` records, the audit checks every
 supplied count. Repeating a correct count is harmless. A later record
 cannot hide an invalid count or a mismatch with the message totals.
 
+To catch usage assigned to the wrong assistant reply even when totals
+match, run `python scripts/compare_session_trace_tokens.py --per-turn --detail`
+from `benchmark/claweval-runner`. The audit compares the active session
+branch in converter order against the saved trace in file order. If any
+user or assistant message lacks a usable timestamp, the session also
+uses file order.
+
+The `turn_usage_mismatch` summary counts trials with a `turn_usage`
+discrepancy. Each comparable row gives `mismatched_turns`. For the first
+difference it reports the assistant turn number (starting at 1) and both
+input/output pairs. The same six fields are appended to `--csv`.
+Missing files, incomplete usage or unequal assistant counts leave the
+fields blank. Omitting `--per-turn` keeps the original totals report.
+The option does not change exit codes.
+
 If a batch keeps the worker's original copy after the second archive copy
 fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
 uses its relative paths to match otherwise unpaired files for the same task
