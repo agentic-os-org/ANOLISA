@@ -75,6 +75,56 @@ class TestCrawlDocsNestedFences(unittest.TestCase):
                 )
                 self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_fences_follow_the_list_content_column(self) -> None:
+        cases = [
+            ("10. Install", "    ", ""),
+            ("  12) Install", "      ", ""),
+            ("-   Install", "    ", ""),
+            ("- Parent\n  - Install", "    ", ""),
+            ("- Parent\n  12. Install", "      ", ""),
+            ("> 10. Install", ">     ", ">"),
+            ("10. > Install", "    > ", "    >"),
+        ]
+        for item, indent, blank in cases:
+            with self.subTest(item=item):
+                block = (
+                    f"{item}\n{blank}\n{indent}Example\n{blank}\n"
+                    f"{indent}~~~sh\n{indent}echo '[keep ](x)'\n"
+                    f"{blank}\n{blank}\n{blank}\n{indent}echo done\n{indent}~~~"
+                )
+                result = self.crawl_docs.post_process_markdown(
+                    block + "\n\n11. [trim ](y)\n\n## **Next**  step"
+                )
+                self.assertEqual(result, block + "\n\n11. [trim](y)\n\n## Next step")
+
+    def test_fence_indent_is_relative_only_while_the_item_is_active(self) -> None:
+        block = (
+            "10. Setup\n\n       ```sh\n        ```\n"
+            "    [keep ](code)\n    ```"
+        )
+        tail = "\n\nOutside\n\n    ```\n[trim ](prose)"
+        self.assertEqual(
+            self.crawl_docs.post_process_markdown(block + tail),
+            block + tail.replace("[trim ]", "[trim]"),
+        )
+
+    def test_list_fence_ends_with_its_container(self) -> None:
+        block = "10. Setup\n\n    ~~~sh\n    [keep ](a)"
+        self.assertEqual(
+            self.crawl_docs.post_process_markdown(block + "\n11. [trim ](b)"),
+            block + "\n11. [trim](b)",
+        )
+
+    def test_nested_item_can_end_before_a_parent_fence(self) -> None:
+        block = (
+            "10. Parent\n    - Child\n\n    ~~~\n    [keep ](a)\n    ~~~\n"
+            "\n    ~~~\n    [keep ](b)\n    ~~~"
+        )
+        self.assertEqual(
+            self.crawl_docs.post_process_markdown(block + "\n\n[trim ](c)"),
+            block + "\n\n[trim](c)",
+        )
+
     def test_top_level_fence_keeps_container_like_lines_as_code(self) -> None:
         for inner in ("> ```", "- ```"):
             with self.subTest(inner=inner):
@@ -109,6 +159,10 @@ class TestCrawlDocsNestedFences(unittest.TestCase):
             (
                 "<ul><li><pre><code>echo '[keep ](https://example.com/code)'\n</code></pre></li></ul>",
                 "- ```\n  echo '[keep ](https://example.com/code)'\n  ```",
+            ),
+            (
+                '<ol start="10"><li>Install<pre><code>[keep ](url)\n\n\n\ndone\n</code></pre></li></ol>',
+                "10. Install\n\n    ```\n    [keep ](url)\n\n\n\n    done\n    ```",
             ),
         ]
         for body, expected_block in cases:
