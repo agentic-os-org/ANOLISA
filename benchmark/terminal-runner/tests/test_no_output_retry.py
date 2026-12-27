@@ -302,11 +302,15 @@ def test_empty_payloads_preserve_explicit_failure(
         {"payloads": [{"content": [{"type": "toolCall"}]}]},
         {"payloads": [{"content": [{"type": "thinking", "text": "still working"}]}]},
         {"payloads": [{"content": [{"type": "toolResult", "text": "done"}]}]},
+        {
+            "payloads": [{"isError": True, "text": "retry failed"}],
+            "meta": {"finalAssistantVisibleText": "retry failed"},
+        },
         {"meta": {"toolCalls": [{"id": "c1", "name": None}]}},
         {"meta": {"tool_calls": [{"id": "c1", "function": {}}]}},
     ],
 )
-def test_empty_envelope_does_not_hide_stderr_abort(
+def test_unusable_envelope_does_not_hide_stderr_abort(
     runner: Any, envelope: dict[str, Any]
 ) -> None:
     abort = {"meta": {"aborted": True}}
@@ -602,7 +606,20 @@ def test_quoted_hang_reason_on_retry_keeps_stderr_reply(runner: Any) -> None:
     assert len(result["harbor_executions"]) == 1
 
 
-def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
+def test_diagnostic_does_not_hide_a_later_reply_on_the_same_stream(runner: Any) -> None:
+    warning = {"payloads": [{"isError": True, "text": "TASK_COMPLETE"}]}
+    _, reply, _ = _reply("```bash\nprintf ok\n```")
+    result, calls = _run_loop(
+        runner,
+        [(0, json.dumps(warning) + "\n" + reply, ""), _reply("TASK_COMPLETE")],
+    )
+    assert [row["command"] for row in result["harbor_executions"]] == ["printf ok"]
+    assert calls[1][calls[1].index("--session-id") + 1] == "fixture-session"
+    assert result["returncode"] == 0
+
+
+@pytest.mark.parametrize("stderr", ["", '{"meta":{"agentMeta":{}}}'])
+def test_commandless_warning_can_still_reprompt(runner: Any, stderr: str) -> None:
     warning = {
         "meta": {"aborted": False, "stopReason": "stop", "error": None},
         "payloads": [{"isError": True, "text": "A tool was unavailable"}],
@@ -610,7 +627,7 @@ def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
     result, commands = _run_loop(
         runner,
         [
-            (0, json.dumps(warning), ""),
+            (0, json.dumps(warning), stderr),
             _reply("```bash\nprintf ok\n```"),
             _reply("TASK_COMPLETE"),
         ],

@@ -219,6 +219,13 @@ stderr. A tool call in a payload, `meta.toolCalls` or `meta.tool_calls`
 counts without text if it has a nonblank `name` or `function.name`.
 A call ID or arguments alone do not count as a reply.
 
+When OpenClaw emits several JSON objects, the runner takes the first
+explicit failure or usable reply, checking stdout before stderr. A message
+containing only `isError: true` payloads cannot hide an abort or a later
+reply, even if metadata repeats the diagnostic. If the only response is
+an `isError: true` payload with text, the no-output guard still treats it
+as a reply and does not retry the same prompt.
+
 A zero CLI exit code does not guarantee a successful turn. The external agent
 fails the trial if the reply sets `meta.aborted` to `true`, reports `error`,
 `aborted` or `length` in `meta.stopReason`, or supplies a nonempty `meta.error.kind`
