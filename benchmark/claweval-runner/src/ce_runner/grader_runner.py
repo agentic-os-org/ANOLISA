@@ -563,12 +563,13 @@ def _track_completions(judge: _TrialJudge | None, grader: Any):
                 judge.reply_error = "incomplete reply"
             elif choices:
                 judge.reply_error = _prepare_judge_score(choices[0])
-        elif incomplete:
-            # Direct client calls have no enclosing retry boundary.
+        elif incomplete and not expected:
+            # Only the email classifiers have a known direct retry loop.
             judge.failed_method = "chat.completions.create"
         elif expected:
-            if not _has_email_labels(choices, grader):
-                # The grader retries parse failures before falling back to zero.
+            # A truncated object can trigger a parse retry. Never count the
+            # incomplete reply itself, even if it contains all the labels.
+            if incomplete or not _has_email_labels(choices, grader):
                 remember_failure(args, kwargs)
             else:
                 # Email graders bypass evaluate* and its call log. Record the

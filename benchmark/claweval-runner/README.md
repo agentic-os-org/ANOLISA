@@ -782,9 +782,10 @@ examples and metadata do not supply labels. An array of classifications
 or a second verdict for a requested ID leaves the previous grade intact.
 The same applies to repeated IDs, unknown categories, missing labels, unreadable
 replies and outages. An explicit `unmentioned` or `未提及` label is valid.
-An immediate retry of the same request can recover. A different prompt
-cannot supply the missing classification. A complete classification with
-every category wrong still counts as a real zero.
+If a truncated or filtered reply cannot be parsed, the email grader can
+retry the same request immediately. Only a complete retry supplies labels.
+A different prompt cannot supply the missing classification. A complete
+classification with every category wrong still counts as a real zero.
 
 A completed email classification adds one entry to `grading_result.judge_calls`
 with the method, model ID and timestamp. This keeps the grade intact if you

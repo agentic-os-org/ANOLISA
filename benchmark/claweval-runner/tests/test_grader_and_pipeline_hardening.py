@@ -1086,6 +1086,11 @@ def test_direct_judge_outage(
             ['{"a":"spam","a":"FYI","b":"spam"}', '{"a":"spam","b":"FYI"}'],
             False,
         ),
+        ([("length", '{"a":'), '{"a":"spam","b":"FYI"}'], False),
+        ([("content_filter", '{"a":'), '{"a":"FYI","b":"spam"}'], False),
+        ([("length", '{"a":"spam","b":"FYI"}')], True),
+        ([("content_filter", '{"a":"spam","b":"FYI"}')], True),
+        ([("length", '{"a":'), '{"a":"spam"}'], True),
         (["not JSON", "not JSON"], True),
         (["not JSON", '```json\n{"a":"spam","b":"FYI"}\n```'], False),
         (['{"a":"unmentioned","b":"unmentioned"}'], False),
@@ -1095,7 +1100,7 @@ def test_email_judge_must_return_classifications(
     grader_env: SimpleNamespace,
     sample_trace: Path,
     monkeypatch: pytest.MonkeyPatch,
-    replies: list[str | None],
+    replies: list[str | None | tuple[str, str]],
     reject: bool,
 ) -> None:
     module = grader_env.module
@@ -1104,9 +1109,10 @@ def test_email_judge_must_return_classifications(
     responses = iter(replies)
 
     def create(**kwargs: Any) -> SimpleNamespace:
-        content = next(responses)
+        reply = next(responses)
+        reason, content = reply if isinstance(reply, tuple) else ("stop", reply)
         choice = SimpleNamespace(
-            finish_reason="stop", message=SimpleNamespace(content=content)
+            finish_reason=reason, message=SimpleNamespace(content=content)
         )
         return SimpleNamespace(choices=[choice])
 
