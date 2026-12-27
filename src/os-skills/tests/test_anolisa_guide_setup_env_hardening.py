@@ -487,6 +487,72 @@ class TestSetupEnvHardening(unittest.TestCase):
         ):
             mod.release_dir_lock(42)
 
+    def test_acquire_dir_lock_moves_low_fd_above_stdio(self) -> None:
+        mod = _load_setup_env()
+        flocked: list[int] = []
+        closed: list[int] = []
+        fake_fcntl = SimpleNamespace(
+            LOCK_EX=2,
+            LOCK_NB=4,
+            F_DUPFD=0,
+            F_DUPFD_CLOEXEC=1030,
+            fcntl=mock.Mock(return_value=7),
+            flock=mock.Mock(side_effect=lambda fd, op: flocked.append(fd)),
+        )
+        with (
+            mock.patch.object(mod, "fcntl", fake_fcntl),
+            mock.patch.object(mod.os, "open", return_value=0),
+            mock.patch.object(mod.os, "close", side_effect=closed.append),
+        ):
+            fd, waited = mod.acquire_dir_lock(self.user_cache, timeout=0.1)
+        self.assertEqual(fd, 7)
+        self.assertFalse(waited)
+        fake_fcntl.fcntl.assert_called_once_with(0, 1030, 3)
+        self.assertEqual(closed, [0])
+        self.assertEqual(flocked, [7])
+
+    def test_subprocess_helpers_use_devnull_stdin(self) -> None:
+        mod = _load_setup_env()
+        _make_fake_venv(self.venv_dir)
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        with (
+            mock.patch.object(mod, "USER_CACHE_DIR", self.user_cache),
+            mock.patch.object(mod, "VENV_DIR", self.venv_dir),
+            mock.patch.object(mod, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(mod.subprocess, "run", return_value=ok) as run_mock,
+        ):
+            self.assertTrue(mod.check_venv())
+            self.assertTrue(mod.create_venv())
+            self.assertTrue(mod.install_dependencies())
+        self.assertEqual(run_mock.call_count, 3)
+        for call in run_mock.call_args_list:
+            self.assertEqual(call.kwargs.get("stdin"), subprocess.DEVNULL)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX fd semantics required")
+    def test_acquire_dir_lock_with_closed_stdin_returns_fd_above_stdio(self) -> None:
+        code = (
+            "import importlib.util, os, pathlib, sys\n"
+            "os.close(0)\n"
+            "spec = importlib.util.spec_from_file_location('se', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "fd, _ = mod.acquire_dir_lock(pathlib.Path(sys.argv[2]), timeout=1.0)\n"
+            "try:\n"
+            "    print(fd)\n"
+            "finally:\n"
+            "    mod.release_dir_lock(fd)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code, str(SCRIPT), str(self.user_cache)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lock_fd = int(proc.stdout.strip())
+        self.assertGreaterEqual(lock_fd, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
