@@ -13,7 +13,7 @@ MODULES = ("char_device", "hello_module", "proc_module", "param_module")
 
 @unittest.skipUnless(os.name == "posix", "POSIX shell is required")
 class MissingKernelDirTest(unittest.TestCase):
-    def run_target(self, module, target):
+    def run_target(self, module, *targets):
         make_bin = shutil.which("make")
         if make_bin is None:
             self.skipTest("make is not available")
@@ -39,7 +39,7 @@ class MissingKernelDirTest(unittest.TestCase):
                     "-f",
                     str(EXAMPLES_DIR / module / "Makefile"),
                     f"KERNEL_DIR={root / 'missing-kernel-build'}",
-                    target,
+                    *targets,
                 ],
                 cwd=root,
                 env=env,
@@ -68,6 +68,16 @@ class MissingKernelDirTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0, output)
                     self.assertIn("Kernel build directory not found", output)
                     self.assertIn("Please run: sudo yum install kernel-devel", output)
+
+    def test_parallel_build_targets_order_check_deps_before_modules(self):
+        for module in MODULES:
+            for args in (("-j2",), ("-j2", "all"), ("-j2", "rebuild")):
+                with self.subTest(module=module, args=args):
+                    result = self.run_target(module, *args)
+                    output = result.stdout + result.stderr
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn("Kernel build directory not found", output)
+                    self.assertNotIn("No such file or directory", output)
 
 
 if __name__ == "__main__":
