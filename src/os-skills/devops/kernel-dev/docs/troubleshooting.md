@@ -247,6 +247,21 @@ scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 make olddefconfig
 ```
 
+### Issue 12: `menuconfig` Fails or Garbles Terminal Output
+
+**Error:**
+```
+menuconfig requires an interactive terminal (TTY on stdin and stdout); use defconfig, tinyconfig, or current for non-interactive builds
+```
+
+**Cause:** Linux Kconfig's `make menuconfig` (`mconf`/ncurses) requires a real interactive terminal on both stdin and stdout. Piping stdout through `tee` or running without a TTY breaks ncurses screen sizing and dumps raw escape codes into the build log.
+
+**Solution:** Run `build-kernel.sh upstream <version> <jobs> menuconfig` directly in an interactive terminal (for SSH, allocate a PTY with `ssh -t`) without piping stdout. For CI or non-interactive scripts, use a non-interactive config target instead:
+```bash
+sudo ./scripts/build-kernel.sh upstream 6.12.9 4 defconfig
+# or: tinyconfig / current
+```
+
 ## Performance Comparison
 
 | Method | Time (8 cores) | Time (4 cores) | Disk Usage |
