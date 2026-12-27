@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2026 Alibaba Cloud
 # Licensed under the Apache License, Version 2.0.
-"""Quantify run-to-run reproducibility across repeats of the same greedy sweep.
+"""Quantify run-to-run reproducibility across repeated sweeps.
 
-The repeats were executed at the runner's default temperature, which is
-``temperature=0``. Nothing here is a sampling error bar: at greedy decoding the
-seed is inert, so what varies between repeats is server-side nondeterminism plus
-the agent's own reaction to it (tool ordering, retries, wall-clock). That makes
-this the right tool to answer "how stable is a single L4 number", and the wrong
-tool to answer "what is the variance of the model".
+Only label the comparison greedy if every contributing sweep records a zero
+temperature. Otherwise the observed spread can also reflect sampling or
+configuration changes.
 
 For every arm and every instance measured in two or more repeats it reports the
 spread of prompt tokens and requests as a coefficient of variation, plus how often
@@ -93,6 +90,7 @@ def read_cell(runs, hdir, repeat, arm):
         return None
     completed, active = False, False
     in_arm = failed = flagged = False
+    temperature = None
     excluded = set()
     with open(summary_path, encoding="utf-8") as summary:
         for line in summary:
@@ -100,6 +98,10 @@ def read_cell(runs, hdir, repeat, arm):
             if start:
                 active = arm in start.group(1).split(",")
                 if active:
+                    # Retries can change the temperature for just one arm.
+                    # Legacy "unset" headers do not record a numeric value.
+                    fields = re.findall(r"(?:^|\s)temperature=(\S*)", line)
+                    temperature = fields[0] if len(fields) == 1 else None
                     completed = in_arm = failed = False
                     excluded.clear()
             elif active and line.startswith("[sweep] --- arm "):
@@ -145,8 +147,19 @@ def read_cell(runs, hdir, repeat, arm):
             "requests": tok.get("requests"),
             "ok": bool(res.get("success")) and bool(res.get("patch_produced")),
             "duration": res.get("duration_seconds"),
+            "temperature": temperature,
         }
     return out
+
+
+def is_greedy(temperature: str | None) -> bool:
+    # Match the runner's float parsing, including .0, +0 and 0e0.
+    if temperature is None:
+        return False
+    try:
+        return float(temperature) == 0
+    except ValueError:
+        return False
 
 
 def cv(values):
@@ -228,6 +241,7 @@ def main():
     )
 
     per_arm, coverage, excluded_cells = {}, {}, []
+    temperatures = set()
     for arm in arms:
         series, present = [], {}
         for host, hdir in hosts_map.items():
@@ -255,13 +269,16 @@ def main():
                 obs = [cells[r][iid] for r in sorted(cells)]
                 if len(obs) >= 2:
                     series.append(obs)
+                    temperatures.update(v["temperature"] for v in obs)
         coverage[arm] = present
         per_arm[arm] = summarise(series) if series else {"instances_compared": 0}
 
+    method = "per-instance spread across observed repeats"
+    if temperatures and all(is_greedy(t) for t in temperatures):
+        method += " with recorded greedy decoding (temp=0)"
+
     doc = {
-        "method": "per-instance spread across repeats of the same greedy (temp=0) "
-        "sweep; measures reproducibility and server-side nondeterminism, "
-        "NOT sampling variance -- the seed is inert at temperature 0",
+        "method": method,
         "excluded_cells": excluded_cells,
         "repeats_requested": repeats,
         "repeats_present_by_arm_host": coverage,

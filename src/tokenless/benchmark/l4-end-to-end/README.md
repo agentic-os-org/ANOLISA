@@ -459,6 +459,12 @@ non-determinism. Measuring run-to-run variance requires raising `--temperature`,
 and `--seed` must then vary across repeats or a provider that honours it will
 return identical samples anyway.
 
+The sweep summary records the effective temperature, including the default
+of zero when `L4_TEMPERATURE` is empty or absent. The reproducibility report
+labels a comparison greedy only when every contributing attempt records a
+numeric zero. Older summaries with `temperature=unset` still contribute to
+the statistics, but the report leaves the decoding method unspecified.
+
 **Comparisons are paired, and the pairing is the point.** Every arm runs the same
 instance set, so per-instance difficulty cancels. Interval estimates must use a
 paired method (e.g. McNemar for solve rate); a two-independent-proportions
