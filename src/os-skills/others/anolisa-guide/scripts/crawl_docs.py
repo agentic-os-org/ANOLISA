@@ -1672,6 +1672,13 @@ def main(argv=None):
             if lock_fd is None:
                 print(f"错误: 输出目录正被其他爬取进程占用: {reference_dir}", file=sys.stderr)
                 return 1
+            if 0 <= lock_fd <= 2:
+                # A closed stdio descriptor lets os.open() hand out fd 0/1/2.
+                import fcntl
+
+                new_fd = fcntl.fcntl(lock_fd, fcntl.F_DUPFD, 3)
+                os.close(lock_fd)
+                lock_fd = new_fd
             owns_lock = True
     except OSError as e:
         print(f"错误: 无法锁定输出目录 {reference_dir}: {e}", file=sys.stderr)
