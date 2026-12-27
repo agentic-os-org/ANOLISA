@@ -39,6 +39,11 @@ def _validate_log_suffix(suffix: str) -> str:
     return suffix
 
 
+def log_filename(suffix: str | None) -> str:
+    """Return the filename shared by log preflight and setup."""
+    return "swe-runner.log" if suffix is None else f"swe-runner.{_validate_log_suffix(suffix)}.log"
+
+
 def setup_logging(output_dir: Path | str, verbose: bool = False, suffix: str | None = None) -> None:
     """Configure file-only logging for the application.
 
@@ -48,8 +53,7 @@ def setup_logging(output_dir: Path | str, verbose: bool = False, suffix: str | N
         suffix: Optional command suffix for the log filename.
     """
     resolved_dir = resolve_directory_path(output_dir, label="output_dir")
-    log_name = "swe-runner.log" if suffix is None else f"swe-runner.{_validate_log_suffix(suffix)}.log"
-    log_file = resolve_file_path(resolved_dir / log_name, label="log_file")
+    log_file = resolve_file_path(resolved_dir / log_filename(suffix), label="log_file")
     resolved_dir.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()

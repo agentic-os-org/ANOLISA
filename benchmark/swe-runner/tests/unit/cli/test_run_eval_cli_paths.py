@@ -121,6 +121,38 @@ def test_run_and_evaluate_reject_target_mismatches_and_bad_home(tmp_path: Path, 
             assert res.exit_code == 1 and f"Invalid {flag}:" in res.output and "cannot expand home directory" in res.output
 
 
+@pytest.mark.parametrize("target", ["direct", "predictions", "subset"])
+def test_evaluate_preserves_inputs_that_alias_log(tmp_path: Path, target: str) -> None:
+    log = tmp_path / "evaluate" / "swe-runner.evaluate.log"
+    preds = log if target == "direct" else tmp_path / "preds.json"
+    _write_preds(preds)
+    dataset = tmp_path / "data.jsonl"
+    dataset.write_text('{"instance_id": "i1"}\n', encoding="utf-8")
+    if target != "direct":
+        log.parent.mkdir()
+        log.hardlink_to(dataset if target == "subset" else preds)
+    before = log.read_bytes()
+    args = ["evaluate", "--output", str(tmp_path), "--predictions", str(preds), "--subset", str(dataset)]
+    result = _invoke_guarded(args)
+    assert result.exit_code == 1
+    assert "swe-runner.evaluate.log" in result.output
+    assert ("--subset" if target == "subset" else "--predictions") in result.output
+    assert log.read_bytes() == before
+
+
+def test_evaluate_allows_a_separate_existing_log(tmp_path: Path) -> None:
+    log = tmp_path / "evaluate" / "swe-runner.evaluate.log"
+    log.parent.mkdir()
+    log.write_text("previous run\n", encoding="utf-8")
+    preds = tmp_path / "preds.json"
+    _write_preds(preds)
+    with patch("swe_runner.cli_commands.setup_logging") as setup, patch("swe_runner.cli_commands.run_patch_evaluation") as ev:
+        result = runner.invoke(app, ["evaluate", "--output", str(tmp_path), "--predictions", str(preds)])
+    assert result.exit_code == 0
+    setup.assert_called_once()
+    ev.assert_called_once()
+
+
 def test_run_evaluate_preserve_dot_tilde_spaces_and_models_reject_cc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, cwd_tilde, blocker = tmp_path / "home", tmp_path / "~", tmp_path / "blocker"
     home.mkdir()
