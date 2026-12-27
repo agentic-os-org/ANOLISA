@@ -1011,7 +1011,10 @@ Token 数为负数时，有效的输出 Token 数仍参与输出均值计算。�
 这些统计依据命令文本，无法证明测试通过。
 
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
-tokenizer 标记按普通文本计数。
+tokenizer 标记按普通文本计数。只有选中会话的工具输出需要分词。离线运行前，
+用同一用户在运行器环境中执行
+`python -c 'import tiktoken; tiktoken.get_encoding("cl100k_base")'`
+即可预先缓存词表。
 
 Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、符号链接环或路径解析失败、
 无效 JSON、嵌套层数过深的 trace JSON 及非对象根节点会作为分析错误报告，并包含对应路径。
