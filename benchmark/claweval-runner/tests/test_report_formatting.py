@@ -207,6 +207,109 @@ def test_archive_paths_retain_failure_evidence(
         assert result["tasks"][0]["trials"][0]["failure_reason"] == "timeout"
 
 
+@pytest.mark.parametrize("entrypoint", ["analyze", "summarize_results"], indirect=True)
+def test_trial_id_mismatch_does_not_attach_saved_failure(entrypoint: ModuleType) -> None:
+    data = [
+        {
+            "task_id": "T001",
+            "trials": [
+                {
+                    "trace": "T001_clock_a1b2c3d4.jsonl",
+                    "passed": False,
+                    "task_score": 0.25,
+                }
+            ],
+        }
+    ]
+    reports = {
+        "T001_clock_a1b2c3d4.jsonl": {
+            "task_id": "T001",
+            "trial_id": "feedbeef",
+            "status": "fail",
+            "task_score": 0.25,
+            "failure_classification": {
+                "category": "tool_error",
+                "key_reason_zh": "diagnosis from another trial",
+            },
+        }
+    }
+    builder = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = builder(data, reports)
+    assert rows[1][-1] == "N/A"
+    reports["T001_clock_a1b2c3d4.jsonl"]["trial_id"] = "a1b2c3d4"
+    rows = builder(data, reports)
+    assert rows[1][-1] == "tool_error | diagnosis from another trial"
+
+
+@pytest.mark.parametrize("report_variant", ["matching", "legacy"])
+def test_structured_report_counts_matching_and_legacy_diagnostics(
+    report_variant: str,
+) -> None:
+    path = Path(__file__).parents[1] / "scripts" / "analyze.py"
+    spec = importlib.util.spec_from_file_location("analyze_for_report_matching", path)
+    assert spec and spec.loader
+    analyze = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyze)
+    data = [{
+        "task_id": "T001",
+        "trials": [{
+            "trace": "T001_clock_a1b2c3d4.jsonl",
+            "passed": False,
+            "task_score": 0.25,
+        }],
+    }]
+    report = {
+        "task_id": "T001",
+        "status": "fail",
+        "task_score": 0.25,
+        "failure_classification": {"category": "tool_error", "key_reason_zh": "timeout"},
+    }
+    if report_variant == "matching":
+        report["trial_id"] = "a1b2c3d4"
+    result = analyze.build_structured_data(
+        data, {"T001_clock_a1b2c3d4.jsonl": report}, "archived"
+    )
+    assert result["failure_distribution"] == {"tool_error": 1}
+    assert result["tasks"][0]["trials"][0]["failure_category"] == "tool_error"
+
+
+def test_structured_report_ignores_mismatched_trial_diagnostic() -> None:
+    path = Path(__file__).parents[1] / "scripts" / "analyze.py"
+    spec = importlib.util.spec_from_file_location("analyze_for_report_mismatch", path)
+    assert spec and spec.loader
+    analyze = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyze)
+    data = [{
+        "task_id": "T001",
+        "trials": [{
+            "trace": "T001_clock_a1b2c3d4.jsonl",
+            "passed": False,
+            "task_score": 0.25,
+        }],
+    }]
+    result = analyze.build_structured_data(
+        data,
+        {
+            "T001_clock_a1b2c3d4.jsonl": {
+                "task_id": "T001",
+                "trial_id": "feedbeef",
+                "status": "fail",
+                "task_score": 0.25,
+                "failure_classification": {
+                    "category": "tool_error",
+                    "key_reason_zh": "foreign trial",
+                },
+            }
+        },
+        "archived",
+    )
+    trial = result["tasks"][0]["trials"][0]
+    assert result["failure_distribution"] == {}
+    assert "failure_category" not in trial
+    assert trial["task_score"] == 0.25
+    assert trial["passed"] is False
+
+
 @pytest.mark.parametrize("with_reports", [False, True])
 def test_trial_rows_keep_order_and_summary_cells(
     entrypoint: ModuleType, with_reports: bool
