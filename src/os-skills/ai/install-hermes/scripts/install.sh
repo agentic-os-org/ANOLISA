@@ -1277,6 +1277,26 @@ setup_venv() {
 
 install_deps() {
     local pending="$INSTALL_DIR/venv/.hermes-deps-pending"
+    local recorded="$INSTALL_DIR/venv/.hermes-deps-inputs"
+    local input_ids="" staged=""
+    # The update compares commits before restoring local changes. Check the
+    # actual files as well, including reversions of earlier local edits.
+    if [ "$USE_VENV" = true ] && [ -f "$INSTALL_DIR/pyproject.toml" ]; then
+        local inputs=(pyproject.toml)
+        if [ "$DISTRO" = termux ] && [ -f "$INSTALL_DIR/constraints-termux.txt" ]; then
+            inputs+=(constraints-termux.txt)
+        fi
+        if ! input_ids=$(git -C "$INSTALL_DIR" hash-object --no-filters -- "${inputs[@]}"); then
+            input_ids=""
+            VENV_REFRESH_REQUIRED=true
+        elif [ -f "$recorded" ] && [ ! -L "$recorded" ]; then
+            [[ "$(<"$recorded")" == "$input_ids" ]] || VENV_REFRESH_REQUIRED=true
+        elif ! git -C "$INSTALL_DIR" diff --quiet HEAD -- "${inputs[@]}"; then
+            # Older healthy installations have no record. Keep their fast
+            # path unless the working copy differs from the checked-out tree.
+            VENV_REFRESH_REQUIRED=true
+        fi
+    fi
     # pip check sees installed metadata, not new requirements or missing extras.
     # Termux uses its own dependency set regardless of --full.
     if [ "$VENV_DEPS_OK" = true ] && [ "$VENV_REFRESH_REQUIRED" = false ] && [ ! -d "$pending" ] &&
@@ -1286,6 +1306,14 @@ install_deps() {
     fi
 
     install_python_packages
+    if [ -n "$input_ids" ]; then
+        if [ -L "$recorded" ] || { [ -e "$recorded" ] && [ ! -f "$recorded" ]; } ||
+           ! staged=$(mktemp "$recorded.XXXXXXXX") ||
+           ! printf '%s\n' "$input_ids" > "$staged" || ! mv -f "$staged" "$recorded"; then
+            [ -z "$staged" ] || rm -f "$staged" || true
+            log_warn "Could not record the installed dependency inputs at $recorded"
+        fi
+    fi
     if [ "$USE_VENV" = true ] && [ -d "$pending" ]; then
         rmdir "$pending"
     fi
