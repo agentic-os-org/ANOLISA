@@ -47,6 +47,12 @@ WORK_DIR="${WORK_DIR:-/root/upstream-kernel}"
 LOG_FILE="${LOG_FILE:-/root/kernel-build.log}"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
+# Keep path overrides anchored to the caller when builds enter SPECS or
+# the source tree. The validated log must be the one tee and status use.
+[[ "$OUTPUT_DIR" = /* ]] || OUTPUT_DIR="$PWD/$OUTPUT_DIR"
+[[ "$WORK_DIR" = /* ]] || WORK_DIR="$PWD/$WORK_DIR"
+[[ "$LOG_FILE" = /* ]] || LOG_FILE="$PWD/$LOG_FILE"
+
 # Color output functions
 info() { echo -e "${BLUE}[INFO]${NC} $1"; }
 success() { echo -e "${GREEN}[✓]${NC} $1"; }
@@ -600,6 +606,7 @@ Examples:
   $0 status                               # Show build progress
 
 Output:
+  Relative OUTPUT_DIR, WORK_DIR and LOG_FILE paths start at the invocation directory.
   SRPM builds:    $OUTPUT_DIR/RPMS/x86_64/
   Upstream builds: $WORK_DIR/linux-*/arch/*/boot/
   Build logs:     $LOG_FILE

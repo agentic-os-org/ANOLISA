@@ -65,6 +65,8 @@ SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_m
 `build-kernel.sh upstream` 对稳定/正式版本（`X.Y` / `X.Y.Z`）从 `cdn.kernel.org/pub/linux/kernel/v<major>.x/` 下载 `.tar.xz`，对主线候选版本（`X.Y-rcN`，`N >= 1`）从 `git.kernel.org/torvalds/t/` 下载 `.tar.gz` 快照并复用对应缓存压缩包。
 安装内核（`./scripts/build-kernel.sh install <srpm|upstream> [version]`）时，脚本会自动选择系统已安装的 GRUB 更新命令（Alinux4/RPM 使用 `grub2-mkconfig -o /boot/grub2/grub.cfg`，Debian/Ubuntu 使用 `update-grub` 或 `grub-mkconfig -o /boot/grub/grub.cfg`），若均不存在则报错退出；构建与安装路径支持通过 `OUTPUT_DIR`、`WORK_DIR` 和 `LOG_FILE` 环境变量覆盖。
 
+这三个变量的相对路径以启动脚本时所在的目录为准。请提前创建日志的父目录。例如，指定 `LOG_FILE=./build.log` 后，在同一目录用相同设置运行 `./scripts/build-kernel.sh status` 即可查看日志。
+
 ```bash
 # 从 kernel.org 编译上游内核
 sudo ./scripts/build-kernel.sh upstream latest 8 defconfig
