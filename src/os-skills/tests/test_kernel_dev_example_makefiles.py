@@ -19,12 +19,13 @@ WORKFLOWS = (
 
 
 class KernelDevExampleMakefilesTest(unittest.TestCase):
-    def run_makefile(
+    def run_makefile_raw(
         self,
         module: str,
         *make_args: str,
         initially_loaded: bool = False,
-    ) -> list[str]:
+        rmmod_rc: int = 0,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         make_bin = shutil.which("make")
         if make_bin is None:
             self.skipTest("make is not available")
@@ -59,7 +60,10 @@ class KernelDevExampleMakefilesTest(unittest.TestCase):
                 f"  : > '{loaded_flag}'\n"
                 f'elif [ "$cmd" = "rmmod" ]; then\n'
                 f"  printf 'rmmod\\n' >> '{trace}'\n"
-                f"  rm -f '{loaded_flag}'\n"
+                f"  if [ {rmmod_rc} -eq 0 ]; then\n"
+                f"    rm -f '{loaded_flag}'\n"
+                f"  fi\n"
+                f"  exit {rmmod_rc}\n"
                 f"fi\n"
                 "exit 0\n",
                 encoding="utf-8",
@@ -103,10 +107,21 @@ class KernelDevExampleMakefilesTest(unittest.TestCase):
                 timeout=15,
                 check=False,
             )
-            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             if not trace.exists():
-                return []
-            return trace.read_text(encoding="utf-8").splitlines()
+                return result, []
+            return result, trace.read_text(encoding="utf-8").splitlines()
+
+    def run_makefile(
+        self,
+        module: str,
+        *make_args: str,
+        initially_loaded: bool = False,
+    ) -> list[str]:
+        result, trace = self.run_makefile_raw(
+            module, *make_args, initially_loaded=initially_loaded
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        return trace
 
     def test_serial_workflows_run_post_unload_status(self) -> None:
         for module, target, expected in WORKFLOWS:
@@ -135,6 +150,57 @@ class KernelDevExampleMakefilesTest(unittest.TestCase):
                 self.assertEqual(self.run_makefile(module, "unload", initially_loaded=True), ["rmmod"])
                 self.assertEqual(self.run_makefile(module, "status", initially_loaded=True), ["status:loaded"])
                 self.assertEqual(self.run_makefile(module, "status", initially_loaded=False), ["status:unloaded"])
+
+    def test_workflows_fail_when_rmmod_fails_and_module_stays_loaded(self) -> None:
+        for module, target, _ in WORKFLOWS:
+            with self.subTest(module=module, target=target):
+                result, trace = self.run_makefile_raw(
+                    module,
+                    target,
+                    initially_loaded=(target == "unload-test"),
+                    rmmod_rc=1,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Module is loaded", result.stdout)
+                self.assertIn("still loaded after unload", result.stderr)
+                self.assertEqual(trace[-1], "rmmod")
+
+    def test_standalone_status_after_unload_fails_when_loaded(self) -> None:
+        for module, _, _ in WORKFLOWS:
+            with self.subTest(module=module):
+                result, trace = self.run_makefile_raw(
+                    module,
+                    "status-after-unload",
+                    initially_loaded=True,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Module is loaded", result.stdout)
+                self.assertIn("still loaded after unload", result.stderr)
+                self.assertEqual(trace, [])
+
+    def test_standalone_status_after_unload_succeeds_when_unloaded(self) -> None:
+        for module, _, _ in WORKFLOWS:
+            with self.subTest(module=module):
+                result, trace = self.run_makefile_raw(
+                    module,
+                    "status-after-unload",
+                    initially_loaded=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Module is not loaded", result.stdout)
+                self.assertEqual(trace, ["status:unloaded"])
+
+    def test_unload_stays_idempotent_when_rmmod_fails(self) -> None:
+        for module, _, _ in WORKFLOWS:
+            with self.subTest(module=module):
+                result, trace = self.run_makefile_raw(
+                    module,
+                    "unload",
+                    initially_loaded=True,
+                    rmmod_rc=1,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(trace, ["rmmod"])
 
 
 if __name__ == "__main__":

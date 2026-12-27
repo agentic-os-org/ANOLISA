@@ -646,6 +646,8 @@ git commit -m "Initial kernel module"
 | `scripts/verify-env.sh` | 全面验证环境（含测试编译，支持 Alinux4/Debian/Ubuntu） |
 | `scripts/test-module.sh` | 自动化测试内核模块（按示例 `DEVICE_NAME`/`PROC_NAME` 解析 `/dev`、`/proc` 条目，缺失时失败） |
 
+**示例 Makefile 卸载校验：** `make test`（hello_module/param_module）与 `make unload-test`（proc_module/char_device）在 `rmmod` 失败、模块仍加载时以非 0 退出；单独 `make unload` 保持幂等。
+
 **build-kernel.sh 用法：**
 ```bash
 # Upstream 方法（推荐，快速）
