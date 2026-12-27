@@ -1158,7 +1158,11 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 的通过判定。对于没有该字段的旧汇总，分析脚本沿用内置的 `sum`。
 
 汇总标有 `"trial_score_sum": "fsum"` 时，分析脚本还会根据每个任务自身的
-有效试验核对已记录的 `avg_score` 和 `avg_passed`。运行器先将均分舍入到
+有效试验核对已记录的 `avg_score` 和 `avg_passed`。如果任务有试验记录且所有试验都报错，
+运行器会将 `avg_score` 记为 `0.0`，将 `avg_passed` 记为 `false`。
+其中任一值不符时，分析脚本会在导出前报错。
+
+运行器先将有效试验的均分舍入到
 小数点后四位，再按 0.75 的阈值判定是否通过。个别任务缺少分数明细时，
 其他任务仍会接受核对。
 

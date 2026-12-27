@@ -114,6 +114,29 @@ def test_task_verdict_uses_rounded_valid_scores_even_in_a_partial_batch(
     _check(tmp_path, module, data, summary)
 
 
+@pytest.mark.parametrize(("field", "stale"), [("avg_score", 1.0), ("avg_passed", True)])
+def test_all_errored_trials_rule_out_a_passing_grade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, stale: float | bool
+) -> None:
+    module = _analyze(monkeypatch)
+    task = {
+        "task_id": "failed",
+        "trials": [{"error": "timeout"}, {"error": "offline", "task_score": 1.0}],
+        "avg_score": 0.0,
+        "avg_passed": False,
+    }
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    _check(tmp_path, module, [task], summary)
+
+    task[field] = stale
+    with pytest.raises(ValueError, match=f"{field}.*task 'failed'"):
+        _check(tmp_path, module, [task], summary)
+
+    # Without trial rows or the runner's scoring convention, the grade is unknown.
+    _check(tmp_path, module, [dict(task, trials=[])], summary)
+    _check(tmp_path, module, [task], {"trials_per_task": 2})
+
+
 @pytest.mark.parametrize("keep_first", [True, False])
 def test_pass_counts_cannot_restore_an_archived_task_mean(
     tmp_path, monkeypatch, keep_first
