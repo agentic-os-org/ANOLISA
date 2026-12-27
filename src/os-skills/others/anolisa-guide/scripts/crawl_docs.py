@@ -532,13 +532,37 @@ def _normalize_inline_code(body: Any) -> None:
                     parents.append(child)
 
 
-def _link_base(soup, page_url):
+def _has_empty_query(reference: str) -> bool:
+    """Only the first question mark before the fragment starts a query."""
+    before_fragment = reference.partition("#")[0]
+    _, delimiter, query = before_fragment.partition("?")
+    return delimiter == "?" and not query
+
+
+def _resolve_doc_reference(base: str, reference: str) -> str:
+    """Resolve an HTML reference while preserving an explicit empty query."""
+    resolved = urljoin(base, reference)
+    # Older urljoin versions treat '?' like a missing query and may inherit
+    # the page's filters. A fragment alone inherits even an empty query.
+    query_source = base if reference.startswith("#") else reference
+    if not _has_empty_query(query_source):
+        return resolved
+
+    # Keep the joined path and fragment. Replace the whole query so that
+    # versions which already preserve '?' do not get a second delimiter.
+    resource, _, fragment = resolved.partition("#")
+    path = resource.partition("?")[0]
+    suffix = f"#{fragment}" if "#" in reference else ""
+    return f"{path}?{suffix}"
+
+
+def _link_base(soup: Any, page_url: str) -> str:
     """Return the URL that relative targets in the served document refer to."""
     # As in browsers, only the first base with an href counts, even if unusable.
     hrefs = [tag.get("href") for tag in soup.find_all("base")]
     href = next((href for href in hrefs if href is not None), "")
     try:
-        base = urljoin(page_url, href.strip())
+        base = _resolve_doc_reference(page_url, href.strip())
     except ValueError:
         return page_url
     return base if base.startswith(("http://", "https://")) else page_url
@@ -629,6 +653,19 @@ def _escape_literal_references(text: str) -> str:
     return re.sub(r"&(?=[A-Za-z0-9#]+;)", "&amp;", text)
 
 
+def _markdown_destination(url: str) -> str:
+    """Escape a resolved URL only after all HTML references have been joined."""
+    url = url.replace(" ", "%20").replace("\\", "%5C")
+    # HTML parsing already decoded the attribute. A literal &copy;
+    # in the URL must survive Markdown's own entity decoding.
+    url = _escape_literal_references(url)
+    # In Markdown's <...> form, parentheses are literal even when unpaired.
+    # Encode angle brackets so they cannot terminate the destination early.
+    if "(" in url or ")" in url:
+        return f"<{url.replace('<', '%3C').replace('>', '%3E')}>"
+    return url
+
+
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     _load_crawl_dependencies()
@@ -690,18 +727,11 @@ def extract_markdown(html, url, final_url=None):
             if not target:
                 continue
             try:
-                resolved = urljoin(link_base, target).replace(" ", "%20").replace("\\", "%5C")
+                resolved = _resolve_doc_reference(link_base, target)
             except ValueError:
                 # Keep malformed source targets rather than aborting the page.
                 continue
-            # HTML parsing already decoded the attribute. A literal &copy;
-            # in the URL must survive Markdown's own entity decoding.
-            resolved = _escape_literal_references(resolved)
-            # In Markdown's <...> form, parentheses are literal even when unpaired.
-            # Encode angle brackets so they cannot terminate the destination early.
-            if "(" in resolved or ")" in resolved:
-                resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
-            tag[attribute] = resolved
+            tag[attribute] = _markdown_destination(resolved)
             link_title = tag.get("title")
             if isinstance(link_title, str):
                 tag["title"] = _sanitize_link_title(link_title)
