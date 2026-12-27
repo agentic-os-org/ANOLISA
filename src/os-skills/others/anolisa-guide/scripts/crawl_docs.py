@@ -600,24 +600,26 @@ def _mark_task_items(body: Any) -> None:
         control.replace_with("[x] " if "checked" in control.attrs else "[ ] ")
 
 
+def _plain_title_line(text: str, *, strip_site_suffix: bool = False) -> str:
+    """Collapse title whitespace without interpreting inline punctuation."""
+    line = re.sub(r"\s+", " ", text)
+    if strip_site_suffix:
+        # Split before trimming so a suffix-only <title> has an empty prefix.
+        # The same spaced hyphen in an authored <h1> belongs to the title.
+        line = line.partition(" - ")[0]
+    return line.strip()
+
+
 def _extract_document_title(soup: Any) -> str:
     """Return a single-line non-empty page title from <h1>, <title>, or default."""
     for heading in soup.find_all('h1'):
-        # <h1> is the authored heading: keep spaced hyphens and the spaces
-        # around inline elements such as <code>.
-        title = re.sub(r'\s+', ' ', heading.get_text()).strip()
+        title = _plain_title_line(heading.get_text())
         if title:
             return title
 
     title_tag = soup.find('title')
     if title_tag is not None:
-        title = re.sub(r'\s+', ' ', title_tag.get_text())
-        # 清理标题中的网页后缀
-        if ' - ' in title:
-            title = title.split(' - ')[0]
-        if 'Alibaba Cloud Linux' in title:
-            title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '')
-        title = title.strip()
+        title = _plain_title_line(title_tag.get_text(), strip_site_suffix=True)
         if title:
             return title
 
@@ -1376,20 +1378,41 @@ def _write_text_atomic(output_path, content):
             pass
         raise
 
+
+def _escape_heading_literal(text: str) -> str:
+    """Keep decoded page text literal through Markdown's inline parser."""
+    # HTML parsing has already decoded the title. Protect both <PATH> and
+    # literal entity spellings such as &copy; from a second interpretation.
+    escaped = escape_html(text, quote=False)
+    # Quote backslashes, brackets and backticks before adding escapes for
+    # emphasis and strikethrough. The body's heading cleanup drops literal **.
+    return re.sub(r"([*_~])", r"\\\1", _escape_label(escaped))
+
+
+def _format_cache_heading(title: object) -> str:
+    """Serialize one ATX heading without changing the plain summary title."""
+    line = _plain_title_line(title) if isinstance(title, str) else ""
+    if not line:
+        raise ValueError("Markdown title is empty")
+
+    heading = "# " + _escape_heading_literal(line)
+    # Only a space-separated final run of hashes can close an ATX heading.
+    # Escaping its first hash also handles an all-hash title and leaves C# alone.
+    return re.sub(r" (#+)$", r" \\\1", heading)
+
+
 def save_markdown_file(data, output_path):
     """保存为 Markdown 文件"""
     if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
         raise ValueError("Markdown content is empty")
-    title = data.get('title')
-    if not isinstance(title, str) or not title.strip():
-        raise ValueError("Markdown title is empty")
+    heading = _format_cache_heading(data.get("title"))
 
     # Keep the offset: hosts and containers in other zones may read this cache.
     # Starting from UTC also keeps a repeated daylight-saving hour unambiguous.
     crawl_time = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     
     # 构建文件内容
-    file_content = f"""# {data['title']}
+    file_content = f"""{heading}
 
 > **爬取时间**: {crawl_time}
 > **原文链接**: {data['full_url']}
