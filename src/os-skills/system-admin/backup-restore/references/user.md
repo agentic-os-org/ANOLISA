@@ -32,19 +32,30 @@ sudo yum install -y rsync gnupg2
 ### 方法一：完整家目录归档
 
 ```bash
+set -euo pipefail
+USER="${USER:-$(id -un)}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 DEST="/backups/user"
+BACKUP_FILE="${DEST}/home_${USER}_${TIMESTAMP}.tar.gz"
 mkdir -p "$DEST"
 
+# 归档含 SSH/GPG 密钥：先写入仅当前用户可读的临时文件，tar 成功后再原子重命名
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.home_${USER}_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+
 # 排除缓存、回收站、下载目录（按需调整）
-tar -czf "${DEST}/home_${USER}_${TIMESTAMP}.tar.gz" \
+tar -czf "$TMP_BACKUP" \
     --exclude="$HOME/.cache" \
     --exclude="$HOME/.local/share/Trash" \
     --exclude="$HOME/Downloads" \
     "$HOME"
 
-echo "用户备份完成：${DEST}/home_${USER}_${TIMESTAMP}.tar.gz"
-echo "文件大小：$(du -sh "${DEST}/home_${USER}_${TIMESTAMP}.tar.gz" | cut -f1)"
+mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
+
+echo "用户备份完成：$BACKUP_FILE"
+echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 ```
 
 ### 方法二：仅备份 dotfiles（轻量）
@@ -52,13 +63,19 @@ echo "文件大小：$(du -sh "${DEST}/home_${USER}_${TIMESTAMP}.tar.gz" | cut -
 适合：快速保存 Shell 配置和工具设置
 
 ```bash
+set -euo pipefail
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 DEST="/backups/dotfiles"
+BACKUP_FILE="${DEST}/dotfiles_${TIMESTAMP}.tar.gz"
 mkdir -p "$DEST"
+
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.dotfiles_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
 # --ignore-failed-read 会忽略不存在的文件
 # -C "$HOME" 让归档只含相对路径，换用户名或换机器也能直接恢复
-tar -czf "${DEST}/dotfiles_${TIMESTAMP}.tar.gz" \
+tar -czf "$TMP_BACKUP" \
     --ignore-failed-read \
     -C "$HOME" \
     .bashrc \
@@ -72,7 +89,10 @@ tar -czf "${DEST}/dotfiles_${TIMESTAMP}.tar.gz" \
     .config/htop/ \
     2>/dev/null
 
-echo "dotfiles 备份完成：${DEST}/dotfiles_${TIMESTAMP}.tar.gz"
+mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
+
+echo "dotfiles 备份完成：$BACKUP_FILE"
 ```
 
 ### 方法三：SSH 密钥备份
@@ -255,8 +275,6 @@ verify_archive() {
 }
 
 rotate_backups() {
-    verify_archive "$BACKUP_FILE" \
-        || fail "$?" "归档校验失败，已保留旧备份（$BACKUP_FILE）"
     find "$DEST" -name "home_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete \
         || fail "$?" "清理旧备份失败（$DEST）"
 }
@@ -268,12 +286,22 @@ BACKUP_FILE="${DEST}/home_${USER}_${TIMESTAMP}.tar.gz"
 
 mkdir -p "$DEST"
 
-tar -czf "$BACKUP_FILE" \
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.home_${USER}_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+
+tar -czf "$TMP_BACKUP" \
     --exclude="$HOME/.cache" \
     --exclude="$HOME/.local/share/Trash" \
     --exclude="$HOME/Downloads" \
     "$HOME" \
     || fail "$?" "创建归档失败（$BACKUP_FILE）"
+
+verify_archive "$TMP_BACKUP" \
+    || fail "$?" "归档校验失败，已保留旧备份（$BACKUP_FILE）"
+
+mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
 
 rotate_backups
 echo "[OK] 用户备份成功：$(du -sh "$BACKUP_FILE" | cut -f1)"
