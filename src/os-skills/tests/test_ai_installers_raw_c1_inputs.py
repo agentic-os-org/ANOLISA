@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLAUDE_SCRIPT = ROOT / "ai/install-claude-code/scripts/install-claude-code.sh"
+HERMES_SCRIPT = ROOT / "ai/install-hermes/scripts/install.sh"
 QWENPAW_SCRIPT = ROOT / "ai/install-qwenpaw/scripts/setup.sh"
 OPENCLAW_SCRIPT = ROOT / "ai/install-openclaw/scripts/install_openclaw.py"
 BASH = shutil.which("bash")
@@ -21,8 +22,7 @@ ENV_BIN = shutil.which("env")
 HOME_ERROR = "HOME must not contain control characters"
 RAW_C1 = (b"\x80", b"\x85", b"\x9f")
 POSIX_TOOLS = (
-    "bash", "cat", "chmod", "cp", "cut", "date", "dirname", "env", "grep", "id",
-    "ln", "mkdir", "mktemp", "mv", "pwd", "rm", "sed", "sh", "sleep", "tr", "uname", "which",
+    "bash", "cat", "chmod", "cp", "cut", "date", "dirname", "env", "grep", "id", "ln", "mkdir", "mktemp", "mv", "pwd", "rm", "sed", "sh", "sleep", "tr", "uname", "which",
 )
 
 
@@ -33,8 +33,7 @@ def _write_exec(path: Path, body: str) -> None:
 
 def _write_canary_bin(bin_dir: Path, marker: Path) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("apt-get", "dpkg-query", "dnf", "yum", "rpm", "curl", "wget",
-                 "git", "uv", "uname", "node", "npm", "qwenpaw", "sleep", "python3"):
+    for name in ("apt-get", "dpkg-query", "dnf", "yum", "rpm", "curl", "wget", "git", "uv", "uname", "node", "npm", "qwenpaw", "sleep", "python3"):
         _write_exec(bin_dir / name, f'#!/bin/sh\necho "{name} $*" >> "{marker}"\nexit 99\n')
 
 
@@ -52,29 +51,22 @@ def _raw_home(root: Path, suffix: bytes) -> str:
     return os.fsdecode(raw)
 
 
-def _run_bash(script: Path, args: list[str], home: str, path_env: str, cwd: Path):
+def _run_bash(script: Path, args: list[str], home: str, path_env: str, cwd: Path, extra_env: dict | None = None):
     assert BASH is not None
+    env = {"PATH": path_env, "LC_ALL": "C", "HOME": home}
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
-        [BASH, str(script), *args],
-        cwd=cwd,
-        env={"PATH": path_env, "LC_ALL": "C", "HOME": home},
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
+        [BASH, str(script), *args], cwd=cwd, env=env,
+        capture_output=True, text=True, timeout=20, check=False,
     )
 
 
 def _run_openclaw(home: str, cwd: Path):
     return subprocess.run(
-        [sys.executable, "-I", "-B", str(OPENCLAW_SCRIPT),
-         "--precheck-only", "--no-install-node", "--skip-gateway"],
-        cwd=str(cwd),
-        env={"PATH": os.defpath, "LC_ALL": "C", "HOME": home},
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
+        [sys.executable, "-I", "-B", str(OPENCLAW_SCRIPT), "--precheck-only", "--no-install-node", "--skip-gateway"],
+        cwd=str(cwd), env={"PATH": os.defpath, "LC_ALL": "C", "HOME": home},
+        capture_output=True, text=True, timeout=20, check=False,
     )
 
 
@@ -90,13 +82,14 @@ class RawC1InstallerInputTests(unittest.TestCase):
                 marker, bin_dir = root / f"marker-{raw.hex()}", root / f"bin-{raw.hex()}"
                 _write_canary_bin(bin_dir, marker)
                 path_env = f"{bin_dir}:{tools_dir}"
-                for label, script, args in (
-                    ("claude-code", CLAUDE_SCRIPT, []),
-                    ("qwenpaw", QWENPAW_SCRIPT, ["sk-fixture", "fixture-id", "fixture-secret"]),
+                for label, script, args, extra in (
+                    ("claude-code", CLAUDE_SCRIPT, [], None),
+                    ("hermes", HERMES_SCRIPT, [], {"HERMES_HOME": str(root / "hermes-home"), "HERMES_INSTALL_DIR": str(root / "hermes-agent")}),
+                    ("qwenpaw", QWENPAW_SCRIPT, ["sk-fixture", "fixture-id", "fixture-secret"], None),
                 ):
                     with self.subTest(installer=label, raw=raw.hex()):
                         marker.unlink(missing_ok=True)
-                        res = _run_bash(script, args, home, path_env, root)
+                        res = _run_bash(script, args, home, path_env, root, extra)
                         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                         self.assertEqual(res.stdout, "", res.stdout)
                         self.assertIn(HOME_ERROR, res.stderr)
@@ -120,6 +113,7 @@ class RawC1InstallerInputTests(unittest.TestCase):
                 path_env = f"{bin_dir}:{tools_dir}"
                 for label, script, args in (
                     ("claude-code", CLAUDE_SCRIPT, []),
+                    ("hermes", HERMES_SCRIPT, []),
                     ("qwenpaw", QWENPAW_SCRIPT, ["sk-fixture", "fixture-id", "fixture-secret"]),
                 ):
                     with self.subTest(installer=label, home=name):
