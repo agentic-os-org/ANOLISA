@@ -113,6 +113,63 @@ def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):
     _check(tmp_path, module, [{"task_id": "A"}], summary)
 
 
+@pytest.mark.parametrize(
+    ("trials", "metric", "impossible", "allowed"),
+    [
+        (1, "pass_at_1", 1, 0),
+        (2, "pass_hat_2", 1, 0),
+        (2, "mean_pass_at_1", 1.0, 0.5),
+    ],
+)
+def test_archived_error_rules_out_a_perfect_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trials: int,
+    metric: str,
+    impossible: float,
+    allowed: float,
+) -> None:
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A"}]
+    summary = {"trials_per_task": trials, "errored": 1}
+    with pytest.raises(ValueError, match=metric):
+        _check(tmp_path, module, data, {**summary, metric: impossible})
+    _check(tmp_path, module, data, {**summary, metric: allowed})
+    _check(tmp_path, module, data, {"trials_per_task": trials, metric: impossible})
+
+
+def test_only_unaccounted_errors_limit_archived_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _analyze(monkeypatch)
+    data = [
+        {"task_id": "A", "trials": [{"error": "timeout"}, {"error": "reset"}]},
+        {"task_id": "B", "trials": []},
+        {"task_id": "C"},
+    ]
+    # A accounts for one errored task. B or C can still pass one trial.
+    summary = {
+        "trials_per_task": 2,
+        "errored": 2,
+        "pass_at_2": 2,
+        "mean_pass_at_1": 0.5,
+    }
+    _check(tmp_path, module, data, dict(summary, pass_hat_2=1))
+    with pytest.raises(ValueError, match="pass_hat_2"):
+        _check(
+            tmp_path, module, data, dict(summary, pass_hat_2=2, mean_pass_at_1=4 / 6)
+        )
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, dict(summary, mean_pass_at_1=4 / 6))
+    _check(
+        tmp_path,
+        module,
+        data,
+        dict(summary, errored=1, pass_hat_2=2, mean_pass_at_1=4 / 6),
+    )
+
+
 @pytest.mark.parametrize("tasks", [1, 2])
 def test_task_only_mean_can_round_past_a_pass_bound(tmp_path, monkeypatch, tasks):
     module = _analyze(monkeypatch)

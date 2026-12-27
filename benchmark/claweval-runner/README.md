@@ -1336,6 +1336,12 @@ the same tasks. For example, if one task has both a pass and a failure,
 `pass_at_2` must exceed `pass_hat_2` by at least one. Any reported count
 also constrains the possible mean for the remaining unknown trials.
 
+If some tasks have no trial rows, the analyzer still uses the summary's
+`errored` count. Each errored task must have at least one attempt that
+did not pass. For example, if the only task had an error in two attempts,
+`pass_at_2` can be 1, but `pass_hat_2` must be 0 and `mean_pass_at_1` cannot
+exceed 0.5. Without `errored`, missing trial rows remain undecided.
+
 For a nonempty batch with N trials per task, the analyzer checks
 `mean_pass_at_1` against the nearest whole number of passes allowed by
 the recorded trials and counters. It allows floating-point rounding at

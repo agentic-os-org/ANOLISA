@@ -476,14 +476,20 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             sum(not t.get("error") and t.get("passed") is not False for t in group)
             for group in groups
         ]
+        # Each errored task not accounted for by the retained trials lost
+        # at least one attempt. Tasks without trial rows are interchangeable.
+        missing_errors = summary.get("errored", errors) - errors
+        minimum.extend([0] * missing)
+        maximum.extend([k - 1] * missing_errors)
+        maximum.extend([k] * (missing - missing_errors))
         pass_at_key = f"pass_at_{k}"
         pass_hat_key = f"pass_hat_{k}"
         check(
             pass_at_key,
             sum(n > 0 for n in minimum),
-            sum(n > 0 for n in maximum) + missing,
+            sum(n > 0 for n in maximum),
         )
-        check(pass_hat_key, minimum.count(k), maximum.count(k) + missing)
+        check(pass_hat_key, minimum.count(k), maximum.count(k))
         implied_min = implied_max = None
         any_passed = summary.get(pass_at_key)
         all_passed = summary.get(pass_hat_key)
@@ -499,7 +505,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
                     f"{pass_at_key} and {pass_hat_key} disagree with batch_results.json"
                 )
         if any_passed is not None or all_passed is not None:
-            bounds = list(zip(minimum, maximum, strict=True)) + [(0, k)] * missing
+            bounds = list(zip(minimum, maximum, strict=True))
             implied_min = _minimum_passes(bounds, k, any_passed, all_passed)
             # Maximize passes by minimizing failures. A task with at least
             # one failure is precisely a task that did not pass every trial.
@@ -511,7 +517,7 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             )
         if len(data):
             _check_runner_means(
-                summary, groups, sum(minimum), sum(maximum) + missing * k,
+                summary, groups, sum(minimum), sum(maximum),
                 len(data) * k, implied_min=implied_min, implied_max=implied_max,
             )
         if groups and len(groups) == len(data):
