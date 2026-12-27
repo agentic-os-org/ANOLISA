@@ -236,9 +236,13 @@ def test_empty_machine_inventory_has_no_human_message(
 
 
 @pytest.mark.parametrize(
-    "name", [" T002", "T002 ", "T001\nT002", "T001\rT002"]
+    "name",
+    [
+        " T002", "T002 ", "T001\nT002", "T001\rT002",
+        "T001 part\t2", "T001\x7fpart", "T: review", r"T001\part",
+    ],
 )
-def test_names_rejects_lossy_selectors_before_writing(
+def test_names_rejects_unusable_selectors_before_writing(
     name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     rows = [{"directory_name": "T000"}, {"directory_name": name}]
@@ -277,12 +281,12 @@ def test_first_selected_name_must_survive_batch_bom_decoding(tmp_path: Path) -> 
     assert json.loads(metadata)[0]["directory_name"] == "\ufeffT001"
 
 
-def test_names_keeps_internal_spaces_and_tabs(monkeypatch, capsys) -> None:
-    rows = [{"directory_name": "T001 part\t2"}]
+def test_names_keeps_internal_spaces_and_non_drive_colons(monkeypatch, capsys) -> None:
+    rows = [{"directory_name": "T001 part 2"}, {"directory_name": "T002: review"}]
     monkeypatch.setattr(MODULE, "scan_tasks", lambda **kwargs: rows)
     monkeypatch.setattr(sys, "argv", ["list_tasks.py", "--format", "names"])
     MODULE.main()
-    assert capsys.readouterr().out == "T001 part\t2\n"
+    assert capsys.readouterr().out == "T001 part 2\nT002: review\n"
 
 
 @pytest.mark.parametrize("format_name", ["json", "names"])

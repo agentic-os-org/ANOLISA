@@ -1143,7 +1143,9 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。
 `task.yaml` 顶层字段可以统一缩进，嵌套的同名字段不会覆盖清单中的任务元数据。
 JSON 包含任务元数据与 `directory_name`。names 模式输出可供 `--tasks-file` 使用的精确
-目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。空筛选结果输出 `[]` JSON
+目录名，即使 YAML 中的 `task_id` 与目录名不同也能正确选择。batch 会拒绝包含 ASCII
+控制字符（包括制表符）、反斜杠或以 `T:` 等盘符开头的目录名。遇到这些名称时，names
+模式在输出任何行之前以状态码 2 退出。可使用 JSON 查看原始目录名。空筛选结果输出 `[]` JSON
 或空的名称流。两种机器格式均输出 UTF-8，即使控制台的默认编码无法表示任务名称。
 `scripts/list_tasks.py` 与 `scripts/task_index_map.py` 的 `--tasks-dir` 仅在主目录可用、非空且无控制字符时展开开头的 `~`
 （保留非空路径中的字面空格并将 `./~/...` 锚定到当前目录），遇到空白、含 NUL 字节或 Unicode `Cc` 控制字符的路径时以状态码 2 退出，不再静默扫描当前工作目录，同时拒绝非目录目标及非目录父路径；`scripts/task_index_map.py` 同时以状态码 2 拒绝空白 `--prefix`，
