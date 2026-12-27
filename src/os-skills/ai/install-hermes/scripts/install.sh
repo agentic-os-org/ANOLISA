@@ -1714,7 +1714,7 @@ _replace_env_file() {
     local dst="$2"
     local py=""
 
-    if [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+    if [ "${USE_VENV:-true}" = true ] && [ -x "$INSTALL_DIR/venv/bin/python" ]; then
         py="$INSTALL_DIR/venv/bin/python"
     elif [ -n "${PYTHON_PATH:-}" ] && [ -x "$PYTHON_PATH" ]; then
         py="$PYTHON_PATH"
