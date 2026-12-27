@@ -564,7 +564,8 @@ goes to the task grader.
 
 M089, M092, M095 and M098 also need the PNGs listed in
 `sandbox_grader_files`. The runner captures them after the agent finishes.
-If a reference is missing, grading stops and preserves any previous score.
+If a reference is missing, truncated or has a bad PNG chunk checksum,
+grading stops before contacting the judge and preserves any previous score.
 Retry the trial if the old snapshot lacks these images. Missing agent
 outputs still go to the task grader.
 
@@ -584,7 +585,8 @@ task lists. Grading uses the final FFmpeg count and ignores leftover
 frames from earlier previews. A confirmed missing or invalid input
 supplies no sample frames. Other FFmpeg failures, including output
 write errors, stop grading and keep the previous score. The same
-applies if a successful run lacks a final count or a reported PNG.
+applies if a successful run lacks a final count, or a reported PNG is
+missing, truncated or has a bad chunk checksum.
 Check the command output in `env_snapshot.json` and retry the trial,
 or regrade from a complete snapshot. The saved files are unchanged.
 
