@@ -56,6 +56,16 @@ class OpenClawBaseUrlHostTests(unittest.TestCase):
             "https://[::1%eth0]:8443/apps/anthropic",
             "https://gwuser:s3cr3tpass@[fe80::1%25eth0]:8443/apps/anthropic",
             "https://gwuser:s3cr3tpass@<your-host>/apps/anthropic",
+            "https://exa\uff3bmple.invalid/apps/anthropic",
+            "https://exa\uff3cmple.invalid/apps/anthropic",
+            "https://exa\uff3dmple.invalid/apps/anthropic",
+            "https://exa\uff3emple.invalid/apps/anthropic",
+            "https://exa\uff5cmple.invalid/apps/anthropic",
+            "https://exa\uff1cmple.invalid/apps/anthropic",
+            "https://exa\uff1emple.invalid/apps/anthropic",
+            "https://exa\uff05mple.invalid/apps/anthropic",
+            "https://exa\ufe64mple.invalid/apps/anthropic",
+            "https://exa%EF%BC%BBmple.invalid/apps/anthropic",
         )
         for bad_url in bad_urls:
             with self.subTest(bad_url=bad_url):
@@ -78,6 +88,9 @@ class OpenClawBaseUrlHostTests(unittest.TestCase):
             "https://[::1]:8443/apps/anthropic",
             "http://[2001:db8::1]/apps/anthropic",
             "https://[::ffff:192.168.1.10]:8443/apps/anthropic",
+            "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/apps/anthropic",
+            "https://example\u3002invalid/apps/anthropic",
+            "https://ex\u00e4mple.invalid/apps/anthropic",
         )
         for valid_url in valid_urls:
             with self.subTest(valid_url=valid_url):
@@ -103,6 +116,7 @@ class OpenClawBaseUrlHostTests(unittest.TestCase):
                 ("--skip-preflight", "--base-url", "https://example%20host/apps/anthropic"),
                 ("--skip-preflight", "--base-url", "https://[fe80::1%25eth0]:8443/apps/anthropic"),
                 ("--provider-api", "openai-completions", "--base-url", "https://bad^host/v1"),
+                ("--skip-preflight", "--base-url", "https://exa\uff3bmple.invalid/apps/anthropic"),
             )
             for extra_flags in cases:
                 with self.subTest(extra_flags=extra_flags):
