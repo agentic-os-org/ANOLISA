@@ -98,24 +98,27 @@ if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
 fi
 BUILD_DIR_MISSING=false
-if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
-    REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
-    echo -e "  ${GREEN}✓${NC} $BUILD_DIR -> $REAL_PATH"
+if [[ "$BUILD_DIR" == *$'\n'* ]]; then
+    printf '  %b✗%b Kernel build directory path must not contain newlines\n' "$RED" "$NC"
+    BUILD_DIR_MISSING=true
+elif [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
+    REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
+    printf '  %b✓%b %s -> %s\n' "$GREEN" "$NC" "$BUILD_DIR" "$REAL_PATH"
 else
     if [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (not accessible)"
+        printf '  %b✗%b %s (not accessible)\n' "$RED" "$NC" "$BUILD_DIR"
     elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (broken Makefile symlink)"
+        printf '  %b✗%b %s (broken Makefile symlink)\n' "$RED" "$NC" "$BUILD_DIR"
     elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (Makefile is not readable)"
+        printf '  %b✗%b %s (Makefile is not readable)\n' "$RED" "$NC" "$BUILD_DIR"
     elif [ -d "$BUILD_DIR" ]; then
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (incomplete: missing Makefile)"
+        printf '  %b✗%b %s (incomplete: missing Makefile)\n' "$RED" "$NC" "$BUILD_DIR"
     elif [ -L "$BUILD_DIR" ]; then
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (broken or non-directory link)"
+        printf '  %b✗%b %s (broken or non-directory link)\n' "$RED" "$NC" "$BUILD_DIR"
     elif [ -e "$BUILD_DIR" ]; then
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (not a directory)"
+        printf '  %b✗%b %s (not a directory)\n' "$RED" "$NC" "$BUILD_DIR"
     else
-        echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
+        printf '  %b✗%b %s (not found)\n' "$RED" "$NC" "$BUILD_DIR"
     fi
     # Keep the build directory out of the package manager arguments.
     BUILD_DIR_MISSING=true

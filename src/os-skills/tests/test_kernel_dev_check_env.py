@@ -61,6 +61,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         unprivileged: bool = False,
         missing: str | tuple[str, ...] | None = None,
         gcc_body: str | None = None,
+        kernel_build_dir: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         run_kwargs: dict = {}
         if unprivileged:
@@ -113,6 +114,8 @@ class TestCheckEnvBuildDir(unittest.TestCase):
             for tool in ("bash", "dirname", "grep", "cut", "head", "readlink"):
                 (fake_bin / tool).symlink_to(shutil.which(tool))
             env["PATH"] = str(fake_bin)
+            if kernel_build_dir is not None:
+                env["KERNEL_BUILD_DIR"] = kernel_build_dir
             bash = shutil.which("bash") or "bash"
             try:
                 return subprocess.run(
@@ -120,6 +123,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     env=env,
+                    cwd=str(root),
                     **run_kwargs,
                 )
             finally:
@@ -383,6 +387,44 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("gcc (fake) 12.0", proc.stdout)
         self.assertIn("All dependencies are installed!", proc.stdout)
+
+    def test_option_like_kernel_build_dir_resolves_as_a_path(self) -> None:
+        seen: dict = {}
+
+        def setup(root: Path, _build: Path) -> None:
+            build = root / "--help"
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+            seen["root"] = root
+
+        proc = self._run_check_env(setup, kernel_build_dir="--help")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"--help -> {seen['root']}/--help", proc.stdout)
+        self.assertNotIn("Usage: readlink", proc.stdout)
+
+    def test_newline_kernel_build_dir_is_rejected(self) -> None:
+        def setup(root: Path, _build: Path) -> None:
+            build = root / "bad\nbuild"
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(setup, kernel_build_dir="bad\nbuild")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    def test_backslash_kernel_build_dir_is_printed_literally(self) -> None:
+        seen: dict = {}
+
+        def setup(root: Path, _build: Path) -> None:
+            build = root / r"build\ndir"
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+            seen["root"] = root
+
+        proc = self._run_check_env(setup, kernel_build_dir=r"build\ndir")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"build\\ndir -> {seen['root']}/build\\ndir", proc.stdout)
 
 
 if __name__ == "__main__":

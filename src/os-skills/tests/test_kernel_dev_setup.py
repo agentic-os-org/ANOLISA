@@ -157,6 +157,7 @@ def run_setup(
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
     pkg_managers: tuple[str, ...] = ("yum",),
+    kernel_build_dir: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the redirected setup.sh with PATH limited to the mock bin dir."""
     bindir = build_env(
@@ -177,6 +178,8 @@ def run_setup(
         "COMMON_INSTALL_STATUS": str(common_install_status),
         "KERNEL_INSTALL_STATUS": str(kernel_install_status),
     }
+    if kernel_build_dir is not None:
+        env["KERNEL_BUILD_DIR"] = kernel_build_dir
     return subprocess.run(
         [bash, str(script)],
         cwd=str(root),
@@ -526,6 +529,52 @@ class TestKernelDevSetup(unittest.TestCase):
             )
         self.assertEqual(proc_broken.returncode, 1)
         self.assertIn("dnf reinstall -y gcc", proc_broken.stderr)
+
+    def test_option_like_kernel_build_dir_resolves_as_a_path(self) -> None:
+        """A relative KERNEL_BUILD_DIR such as --help must not reach readlink as an option."""
+        for name in ("--help", "--version"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                build = root / name
+                build.mkdir()
+                (build / "Makefile").write_text("# stub kernel build tree\n")
+                proc = run_setup(
+                    root, with_gcc=True, bash=self.bash, kernel_build_dir=name
+                )
+                output = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 0, output)
+                self.assertIn(f"Kernel build directory: {build}", proc.stdout)
+                self.assertNotIn("Usage: readlink", proc.stdout)
+                self.assertIn("Setup Complete!", proc.stdout)
+
+    def test_newline_kernel_build_dir_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = "bad\nbuild"
+            build = root / name
+            build.mkdir()
+            (build / "Makefile").write_text("# stub kernel build tree\n")
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, kernel_build_dir=name
+            )
+            output = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, output)
+            self.assertIn("must not contain newlines", proc.stderr)
+            self.assertNotIn("Setup Complete!", proc.stdout)
+
+    def test_backslash_kernel_build_dir_is_printed_literally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = r"build\ndir"
+            build = root / name
+            build.mkdir()
+            (build / "Makefile").write_text("# stub kernel build tree\n")
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, kernel_build_dir=name
+            )
+            output = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn(f"Kernel build directory: {build}", proc.stdout)
 
 
 if __name__ == "__main__":
