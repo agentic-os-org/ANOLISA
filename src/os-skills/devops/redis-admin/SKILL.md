@@ -306,7 +306,8 @@ unexpected, `6` means the connection targets a remote host - the dir is
 printed, but `df -h` must run on that host, not on the client, and `64`
 means the arguments were rejected before running `redis-cli` (password
 flags such as `-a`/`--pass`/`--askpass`, an unsupported URI scheme, or an
-unexpected argument).
+unexpected argument). URI schemes are matched case-insensitively, so
+`REDIS://` and `Rediss://` are accepted like `redis://` and `rediss://`.
 
 Use the directory only after a successful query. If `redis-cli` exits
 non-zero after printing a path, the helper discards it and the command
