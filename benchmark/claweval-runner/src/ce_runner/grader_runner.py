@@ -561,6 +561,15 @@ def _publish_graded_trace(
 
 # The pinned get endpoints report a missing record under HTTP 200. Graders
 # count successful reads and recovery by status alone, even on regrades.
+def _response_object(body: Any) -> dict | None:
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            return None
+    return body if isinstance(body, dict) else None
+
+
 _LOOKUP_RESOURCES = {
     "calendar_get_event": "Event",
     "config_get_integration": "Integration",
@@ -581,16 +590,25 @@ _LOOKUP_RESOURCES = {
 def _grading_dispatch(dispatch: Any) -> Any:
     """Expose mock outcomes to graders without changing recorded HTTP data."""
     tool = getattr(dispatch, "tool_name", None)
+    if tool in ("calendar_list_events", "calendar_get_user_events"):
+        request = dispatch.request_body
+        date = request.get("date") if isinstance(request, dict) else None
+        if (
+            dispatch.response_status == 200
+            and isinstance(date, str)
+            and _response_object(dispatch.response_body)
+            == {"error": f"Invalid date format: {date}"}
+        ):
+            graded = copy(dispatch)
+            graded.response_status = 400
+            return graded
+        return dispatch
+
     resource = _LOOKUP_RESOURCES.get(tool)
     if resource is None and tool != "web_fetch":
         return dispatch
-    body = dispatch.response_body
-    if isinstance(body, str):
-        try:
-            body = json.loads(body)
-        except (ValueError, RecursionError):
-            return dispatch
-    if not isinstance(body, dict):
+    body = _response_object(dispatch.response_body)
+    if body is None:
         return dispatch
 
     if resource is not None:

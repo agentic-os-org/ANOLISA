@@ -876,6 +876,11 @@ For `web_fetch`, grading and regrading also read the page's `status_code`
 from the JSON result text. A missing page no longer earns credit for a
 successful fetch. The trace keeps the original text and HTTP status.
 
+For `calendar_list_events` and `calendar_get_user_events`, the mock expects
+a date such as `2026-03-02`. A rejected timestamp can still return HTTP 200.
+Grading and regrading count an exact date rejection as a failed check.
+An empty calendar and a successful retry still count as successful reads.
+
 Declared task services start even when `health_check` is omitted or empty.
 Without a health URL, readiness is not probed; include one when the evaluation
 must wait for service readiness. Services with a health URL retain health-based reuse.

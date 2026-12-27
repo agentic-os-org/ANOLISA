@@ -212,6 +212,48 @@ def test_missing_record_does_not_earn_read_credit(
     assert attempts[1] is found
 
 
+@pytest.mark.parametrize("tool", ["calendar_list_events", "calendar_get_user_events"])
+@pytest.mark.parametrize("as_text", [True, False])
+def test_calendar_date_rejection_is_not_availability(
+    grader_env, sample_trace, monkeypatch, tool, as_text
+):
+    module = grader_env.module
+    date = "2026-03-02T00:00:00Z"
+
+    def call(day, body, status=200):
+        request = {"date": day}
+        if tool == "calendar_get_user_events":
+            request["user"] = "Mike"
+        return SimpleNamespace(
+            tool_name=tool,
+            request_body=request,
+            response_status=status,
+            response_body=json.dumps(body) if as_text else body,
+        )
+
+    error = {"error": f"Invalid date format: {date}"}
+    rejected = call(date, error)
+    retry = call("2026-03-02", {"events": []})
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [rejected, retry], media, end, audit),
+    )
+    module.grade_trace(str(sample_trace), "task.yaml")
+    failed, recovered = grader_env.grade_calls[0]["dispatches"]
+    assert failed.response_status == 400
+    assert rejected.response_status == 200
+    assert recovered is retry
+
+    for other in (
+        call("2026-03-02", error),
+        call(date, {**error, "events": []}),
+        call(date, error, 503),
+    ):
+        assert module._grading_dispatch(other) is other
+
+
 def test_unrelated_errors_keep_their_recorded_status(
     grader_env: SimpleNamespace,
 ) -> None:
