@@ -1,16 +1,6 @@
 use anyhow::{Context, Result};
 use std::time::Instant;
 
-/// Removes the wrapped path when dropped, so a mid-run write/sync failure
-/// cannot leak the bench temp file. Unlink-while-open is fine on Linux: the
-/// kernel keeps the inode alive until the file handle closes.
-struct RemoveOnDrop<'a>(&'a str);
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        std::fs::remove_file(self.0).ok();
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct BenchResult {
     pub name: String,
@@ -251,37 +241,34 @@ fn bench_mem_latency() -> Result<BenchResult> {
     })
 }
 
-/// Scratch file path for an IO benchmark, unique to this process.
-///
-/// The cleanup guard is already in place; what the name has to add is that two
-/// concurrent `ktuner bench` runs do not share a path. With a fixed name they
-/// open the same file with `truncate(true)` and both report throughput numbers
-/// measured while the other process was rewriting the file underneath them.
-/// `bench_io_dir` prefers the current working directory, so the collision is
-/// between two shells in the same project rather than an exotic setup.
+/// Keep concurrent benchmark processes from claiming the same scratch name.
 fn bench_io_path(dir: &str, name: &str) -> String {
     format!("{dir}/.{name}.{}", std::process::id())
 }
 
-fn bench_io_latency() -> Result<BenchResult> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
+/// SIGXFSZ can terminate the process before a cleanup guard runs. Unlink
+/// the new file before the first write so closing the last descriptor
+/// reclaims it even on that path.
+fn open_scratch(path: &str, flags: i32) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let path = bench_io_path(&bench_io_dir(), "ktuner_io_bench");
-    let path = path.as_str();
-    let iterations = 1000u64;
-
-    let mut file = OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(libc::O_SYNC)
+        .custom_flags(flags)
         .open(path)
         .with_context(|| format!("create benchmark scratch file {path}"))?;
+    std::fs::remove_file(path).with_context(|| format!("unlink benchmark scratch file {path}"))?;
+    Ok(file)
+}
 
+fn bench_io_latency() -> Result<BenchResult> {
+    use std::io::Write;
+
+    let path = bench_io_path(&bench_io_dir(), "ktuner_io_bench");
+    let mut file = open_scratch(&path, libc::O_SYNC)?;
+    let iterations = 1000u64;
     let data = [0u8; 4096];
-
-    let _cleanup = RemoveOnDrop(path);
 
     // Warm up
     file.write_all(&data)?;
@@ -291,8 +278,6 @@ fn bench_io_latency() -> Result<BenchResult> {
         file.write_all(&data)?;
     }
     let elapsed = start.elapsed();
-
-    drop(_cleanup);
 
     let us_per_write = elapsed.as_micros() as f64 / iterations as f64;
 
@@ -304,24 +289,16 @@ fn bench_io_latency() -> Result<BenchResult> {
 }
 
 fn bench_io_throughput() -> Result<BenchResult> {
-    use std::fs::OpenOptions;
     use std::io::Write;
 
     let path = bench_io_path(&bench_io_dir(), "ktuner_io_tput_bench");
-    let path = path.as_str();
     let block_size = 1024 * 1024; // 1MB blocks
     let total_size = 128 * 1024 * 1024; // 128MB total
     let blocks = total_size / block_size;
 
     let data = vec![0u8; block_size];
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("create benchmark scratch file {path}"))?;
-
-    let _cleanup = RemoveOnDrop(path);
+    let mut file = open_scratch(&path, 0)?;
 
     let start = Instant::now();
     for _ in 0..blocks {
@@ -329,8 +306,6 @@ fn bench_io_throughput() -> Result<BenchResult> {
     }
     file.sync_all()?;
     let elapsed = start.elapsed();
-
-    drop(_cleanup);
 
     Ok(io_throughput_result(total_size as u64, elapsed))
 }
@@ -401,15 +376,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remove_on_drop_guard_removes_the_file() {
-        let path =
-            std::env::temp_dir().join(format!("ktuner-bench-guard-{}.tmp", std::process::id()));
-        std::fs::write(&path, b"x").expect("write guard test file");
-        {
-            let _guard = RemoveOnDrop(path.to_str().expect("utf-8 temp path"));
-            assert!(path.exists(), "file must exist while the guard is live");
-        }
-        assert!(!path.exists(), "guard must remove the file on drop");
+    fn scratch_is_unlinked_before_writes_and_stays_usable() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        let path = std::env::temp_dir().join(format!("ktuner-bench-{}.tmp", std::process::id()));
+        let mut file = open_scratch(path.to_str().unwrap(), 0).unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 0);
+        assert!(!path.exists());
+        file.write_all(b"data").unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 4);
     }
 
     #[test]
