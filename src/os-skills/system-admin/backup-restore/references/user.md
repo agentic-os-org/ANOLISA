@@ -180,22 +180,39 @@ SSH 目标（例如 `backup_user@backup.example.org`）。家目录可能包含�
 
 ## 软件包列表备份
 
-重装系统后可一键恢复所有已安装软件：
+在使用 DNF 4 的系统上，保留已安装的软件包版本供核对，另存一份用于重装的包名和架构。
+`dnf history userinstalled` 的输出含版本和发行号，仓库更新后可能找不到旧版本。
+`repoquery --userinstalled` 也会列出通过软件组等方式安装的包。
 
 ```bash
-# 导出当前已安装的软件包列表
-yum list installed > /backups/user/packages_$(date +%Y%m%d).txt
+(
+    set -euo pipefail
+    umask 077
+    dest=/backups/user
+    mkdir -p "$dest"
+    stamp=$(date +%Y%m%d)
+    tmp=$(mktemp -d "$dest/.packages.XXXXXX")
+    trap 'rm -f -- "$tmp/list" "$tmp/specs"; rmdir -- "$tmp"' EXIT
 
-# 仅导出手动安装的包（不含自动依赖，更精简）
-yum history userinstalled > /backups/user/packages_manual_$(date +%Y%m%d).txt
+    # 两次查询都成功后再替换旧清单。恢复清单每行一个「包名.架构」。
+    dnf list installed > "$tmp/list"
+    dnf -q repoquery --userinstalled --qf '%{name}.%{arch}' | LC_ALL=C sort -u > "$tmp/specs"
+    mv -T -- "$tmp/list" "$dest/packages_$stamp.txt"
+    mv -T -- "$tmp/specs" "$dest/package_specs_$stamp.txt"
+)
 ```
 
-恢复软件包：
+恢复时请选用实际备份日期的 `package_specs_*.txt`，先核对清单、系统架构和已启用的仓库。
+旧的 `packages_manual_*.txt` 含表头和版本号，不能直接代入。确认 DNF 列出的版本和依赖后再安装。
 
 ```bash
-# 从手动安装列表批量安装
-awk 'NR>1 {print $1}' /backups/user/packages_manual_20240315.txt \
-    | xargs sudo yum install -y
+(
+    set -eu
+    mapfile -t packages < /backups/user/package_specs_20240315.txt
+    if (( ${#packages[@]} )); then
+        sudo dnf --setopt=assumeyes=False install -- "${packages[@]}"
+    fi
+)
 ```
 
 ---
