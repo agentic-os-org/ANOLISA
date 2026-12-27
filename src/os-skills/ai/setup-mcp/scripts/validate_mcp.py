@@ -961,11 +961,11 @@ def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
         if (
             not isinstance(name, str)
             or not name.strip()
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+            or _has_ascii_control_chars(name)
         ):
             print(
                 f"ERROR: [{name!r}] server name must be a non-empty string "
-                "without ASCII control characters",
+                "without control characters",
                 file=sys.stderr,
             )
             ok = False
