@@ -176,9 +176,12 @@ def sample_trace(tmp_path: Path) -> Path:
         ("notes_get", "note_id", "Note"),
         ("gmail_get_message", "message_id", "Message"),
         ("inventory_get_item", "product_id", "Product"),
+        ("helpdesk_update_ticket", "ticket_id", "Ticket"),
+        ("todo_update_task", "task_id", "Task"),
+        ("scheduler_job_history", "job_id", "Job"),
     ],
 )
-def test_missing_record_does_not_earn_read_credit(
+def test_missing_record_does_not_earn_success_credit(
     grader_env: SimpleNamespace,
     sample_trace: Path,
     monkeypatch: pytest.MonkeyPatch,

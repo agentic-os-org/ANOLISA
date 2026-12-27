@@ -791,6 +791,9 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
 就被判定为调用失败。
+调用 `helpdesk_update_ticket`、`todo_update_task` 或 `scheduler_job_history`
+时，即使请求的 ID 不存在，模拟服务也可能返回 HTTP 200。如果响应仅含与该 ID
+匹配的记录不存在错误，评分时会将这次调用计为失败。可对保存的轨迹重新评分以更正旧分数。
 对于 `gmail_get_message`、`notes_get` 等查询，如果固定版本的模拟服务
 只返回与请求 ID 完全匹配的记录不存在错误，首次评分和重新评分都会把
 这次查询计为失败。后续查询成功仍可获得恢复分。轨迹保留原始 HTTP 响应。
