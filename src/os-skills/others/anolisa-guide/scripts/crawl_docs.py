@@ -514,6 +514,9 @@ def _normalize_inline_code(body: Any) -> None:
     while parents:
         previous = None
         for child in list(parents.pop().children):
+            # markdownify omits comments, so their neighbors still touch.
+            if type(child).__name__ == "Comment":
+                continue
             name = getattr(child, "name", None)
             if name in inline:
                 if name == "code" and previous is not None and previous.name == "code":

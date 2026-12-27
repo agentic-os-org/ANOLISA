@@ -113,6 +113,37 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertIn("Keep `foo` `bar` separate.", saved)
         self.assertIn("firstsecond", saved)
 
+    def test_comments_do_not_insert_backticks_in_cached_commands(self) -> None:
+        saved = self._saved(
+            "<p>Run <code>python -m pip --</code><!-- --><code>version</code>.</p>"
+            '<p><a href="/flags"><code>--</code><!-- split --><code>help</code></a></p>'
+            "<table><tr><th>Flag</th></tr><tr><td>"
+            "<code>--output=</code><!-- a --><!-- b --><code>json</code></td></tr></table>"
+            "<p>Press <kbd>Ctrl</kbd><!-- key --><kbd>K</kbd>.</p>"
+            "<p><samp>Ready?</samp><!-- prompt --><kbd>Y</kbd></p>"
+            "<p>Keep <code>one</code><!-- gap --> <code>two</code> separate.</p>"
+        )
+        self.assertIn("Run `python -m pip --version`.", saved)
+        self.assertIn("[`--help`](", saved)
+        self.assertIn("`--output=json`", saved)
+        self.assertIn("Press `Ctrl` `K`.", saved)
+        self.assertIn("`Ready?` `Y`", saved)
+        self.assertIn("Keep `one` `two` separate.", saved)
+
+    def test_only_comments_are_skipped_between_inline_fragments(self) -> None:
+        soup = self.crawl_docs.BeautifulSoup(
+            "<p><code>a</code><!-- keep --><code>b</code><span>+</span>"
+            "<code>c</code><![CDATA[x]]><code>d</code><?pi?><code>e</code></p>"
+            "<pre><code>f</code><!-- keep --><code>g</code></pre>",
+            "html.parser",
+        )
+        self.crawl_docs._normalize_inline_code(soup)
+        self.assertEqual(
+            [tag.get_text() for tag in soup.find_all("code")],
+            ["ab", "c", "d", "e", "f", "g"],
+        )
+        self.assertEqual(str(soup).count("<!-- keep -->"), 2)
+
     def test_cached_keys_render_as_separate_spans(self) -> None:
         saved = self._saved(
             "<p>Press <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd>.</p>"
