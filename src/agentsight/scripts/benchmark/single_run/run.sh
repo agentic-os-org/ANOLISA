@@ -46,6 +46,28 @@ usage() {
     echo "capture source: --db PATH or --ffi-events PATH (mutually exclusive)"
 }
 
+# Per-run artifacts must come from this invocation, not a reused output dir.
+clear_stale_run_artifacts() {
+    local output_dir="$1"
+    rm -f "$output_dir/safety-stop.json" \
+        "$output_dir/report.json" \
+        "$output_dir/metrics.csv"
+}
+
+append_report_artifacts() {
+    local output_dir="$1"
+    if [[ -f "$output_dir/metrics.csv" ]]; then
+        REPORT_ARGS+=(--metrics "$output_dir/metrics.csv")
+    fi
+    if [[ -f "$output_dir/report.json" ]]; then
+        REPORT_ARGS+=(--validation-report "$output_dir/report.json")
+    fi
+    if [[ -n "$AGENTS" && -f "$output_dir/agent-summary.json" ]]; then
+        REPORT_ARGS+=(--agent-summary "$output_dir/agent-summary.json")
+    fi
+    return 0
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --userspace) USERSPACE=1; shift ;;
@@ -128,9 +150,10 @@ if [[ -n "$AGENTS" && -e "$OUTPUT_DIR/agents" ]]; then
     exit 2
 fi
 mkdir -p "$OUTPUT_DIR"
-# The collector writes this marker only on a violation, so a leftover file from
-# a previous run would fail a healthy rerun; clear it before the load starts.
-rm -f "$OUTPUT_DIR/safety-stop.json"
+# The collector writes safety-stop.json only on a violation, and report.json /
+# metrics.csv are per-run outputs; clear leftovers from a previous run so a
+# healthy rerun is neither failed nor credited with stale artifacts.
+clear_stale_run_artifacts "$OUTPUT_DIR"
 RESULTS_ROOT="${RESULTS_ROOT:-$OUTPUT_DIR}"
 if [[ ! -d "$RESULTS_ROOT" ]]; then
     echo "results root does not exist: $RESULTS_ROOT" >&2
@@ -348,9 +371,7 @@ fi
 REPORT_ARGS=(--output "$OUTPUT_DIR/benchmark-report.md" --summary-output "$OUTPUT_DIR/run-summary.json" --protocol "$PROTOCOL" --qps "$QPS" --duration "$DURATION")
 [[ -n "$LOAD_RESULTS" ]] && REPORT_ARGS+=(--load-results "$LOAD_RESULTS")
 [[ -n "$LOAD_LOG" ]] && REPORT_ARGS+=(--load-log "$LOAD_LOG")
-[[ -f "$OUTPUT_DIR/metrics.csv" ]] && REPORT_ARGS+=(--metrics "$OUTPUT_DIR/metrics.csv")
-[[ -f "$OUTPUT_DIR/report.json" ]] && REPORT_ARGS+=(--validation-report "$OUTPUT_DIR/report.json")
-[[ -n "$AGENTS" && -f "$OUTPUT_DIR/agent-summary.json" ]] && REPORT_ARGS+=(--agent-summary "$OUTPUT_DIR/agent-summary.json")
+append_report_artifacts "$OUTPUT_DIR"
 "$PYTHON_BIN" "$SCRIPT_DIR/render_report.py" "${REPORT_ARGS[@]}"
 echo "benchmark artifacts: $OUTPUT_DIR"
 [[ "$LOAD_STATUS" -eq 0 ]] || exit "$LOAD_STATUS"

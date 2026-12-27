@@ -1372,7 +1372,11 @@ def test_runner_shell_contract_is_valid() -> None:
     assert 'gzip -1 <"$K6_PIPE"' in runner_text
     assert 'BENCHMARK_MAX_VUS="$MAX_K6_VUS"' in runner_text
     assert '--safety-output "$OUTPUT_DIR/safety-stop.json"' in runner_text
-    marker_cleanup = runner_text.index('rm -f "$OUTPUT_DIR/safety-stop.json"')
+    helper_start = runner_text.index("clear_stale_run_artifacts() {")
+    helper_body = runner_text[helper_start : runner_text.index("}", helper_start)]
+    for artifact in ("safety-stop.json", "report.json", "metrics.csv"):
+        assert artifact in helper_body
+    marker_cleanup = runner_text.index('clear_stale_run_artifacts "$OUTPUT_DIR"')
     assert marker_cleanup < runner_text.index("collect_metrics.py")
     assert marker_cleanup < runner_text.index('wait "$LOAD_PID"')
     assert runner_text.index("VALIDATOR_PID=$!") < runner_text.index("k6 run")
