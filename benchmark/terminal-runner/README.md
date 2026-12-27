@@ -158,7 +158,9 @@ older records without a `message.role` field. It skips malformed records
 and messages with any other role without changing totals or input deltas.
 If a JSON object repeats a field used to identify a round or count tokens,
 the runner skips that record. A later valid record with the same event ID
-can still count.
+can still count. Repeated nonblank event IDs count only once. Missing,
+empty or whitespace-only IDs do not identify a replay, so each such round
+counts independently.
 Each round needs a positive whole number for `totalTokens`. When present,
 `input` and `output` must be non-negative whole numbers. Missing counts default
 to zero. Totals sum input and output across accepted rounds, and input deltas

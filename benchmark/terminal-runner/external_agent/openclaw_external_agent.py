@@ -659,7 +659,7 @@ def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
     event_id = event.get("id")
     if event_id is _DUPLICATE_FIELD:
         return None
-    if not isinstance(event_id, str) or not event_id:
+    if not isinstance(event_id, str) or not event_id.strip():
         event_id = None
     return inp, out, event_id
 
