@@ -55,6 +55,10 @@ echo '%s'
 echo 'Copyright (C) 2022 Free Software Foundation, Inc.'
 """ % GCC_VERSION_LINE
 
+MAKE_STUB = """#!/bin/sh
+echo 'GNU Make 4.3'
+"""
+
 
 def build_env(
     root: Path,
@@ -62,6 +66,8 @@ def build_env(
     *,
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
+    make_stub: str = MAKE_STUB,
+    with_make: bool = True,
     pkg_managers: tuple[str, ...] = ("yum",),
 ) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
@@ -73,6 +79,8 @@ def build_env(
         ("sudo", SUDO_STUB),
         *((mgr, PKG_MGR_STUB) for mgr in pkg_managers),
     ]
+    if with_make:
+        stubs.append(("make", make_stub))
     for name, body in stubs:
         stub = bindir / name
         stub.write_text(body)
@@ -156,6 +164,8 @@ def run_setup(
     kernel_install_status: int = 0,
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
+    make_stub: str = MAKE_STUB,
+    with_make: bool = True,
     pkg_managers: tuple[str, ...] = ("yum",),
     kernel_build_dir: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -165,6 +175,8 @@ def run_setup(
         with_gcc,
         build_dir_mode=build_dir_mode,
         gcc_stub=gcc_stub,
+        make_stub=make_stub,
+        with_make=with_make,
         pkg_managers=pkg_managers,
     )
     script = redirected_script(root)
@@ -466,6 +478,42 @@ class TestKernelDevSetup(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, output)
                 self.assertIn("gcc --version failed", proc.stderr)
                 self.assertNotIn("Setup Complete", output)
+
+    def test_old_make_fails_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                make_stub="#!/bin/sh\necho 'GNU Make 3.82'\n",
+            )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("Make >= 4.0 required", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_failing_make_probe_fails_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                make_stub="#!/bin/sh\nexit 127\n",
+            )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("make --version failed", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_missing_make_fails_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp), with_gcc=True, bash=self.bash, with_make=False
+            )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("make not found", output)
+        self.assertNotIn("Setup Complete", output)
 
     def test_dnf_only_host_completes_setup(self) -> None:
         """A host providing dnf without yum must complete setup using dnf."""

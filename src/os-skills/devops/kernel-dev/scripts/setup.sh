@@ -179,6 +179,27 @@ else
     echo "  Install gcc manually ($PKG_MGR install -y gcc) and re-run this script."
     exit 1
 fi
+
+if command -v make &>/dev/null; then
+    make_banner='^(GNU )?Make[[:space:]]+([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    if ! MAKE_VERSION=$(version_line make); then
+        echo -e "  ${RED}✗${NC} make --version failed" >&2
+        echo "  The make binary is present but could not be executed." >&2
+        echo "  Reinstall make ($(reinstall_package_command make)) and re-run this script." >&2
+        exit 1
+    fi
+    if ! [[ $MAKE_VERSION =~ $make_banner ]] || [ "${BASH_REMATCH[2]}" -lt 4 ]; then
+        echo "  Make >= 4.0 required: $MAKE_VERSION" >&2
+        echo "  Select a supported make on PATH and re-run this script." >&2
+        exit 1
+    fi
+    echo -e "  ${GREEN}✓${NC} Make: $MAKE_VERSION"
+else
+    echo -e "  ${RED}✗${NC} make not found"
+    echo "  The package installation above may have failed to install make."
+    echo "  Install make manually ($PKG_MGR install -y make) and re-run this script."
+    exit 1
+fi
 echo ""
 
 # Summary

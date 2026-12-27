@@ -47,6 +47,7 @@ def _prepare_env(
     all_stubs = {
         "uname": f'#!/bin/sh\n[ "$1" = "-m" ] && echo x86_64 || echo {kernel_ver}\n',
         "sudo": '#!/bin/sh\nexec "$@"\n',
+        "make": '#!/bin/sh\necho "GNU Make 4.3"\n',
         **stubs,
     }
     if with_gcc:
@@ -188,6 +189,22 @@ class KernelDevSetupDebianTests(unittest.TestCase):
             proc_broken = _run_setup(self.bash, root, env)
         self.assertEqual(proc_broken.returncode, 1, proc_broken.stdout + proc_broken.stderr)
         self.assertIn("dnf reinstall -y gcc", proc_broken.stderr)
+
+    def test_debian_old_make_fails_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env, _ = _prepare_env(
+                root, DEB_KERNEL, 'ID=ubuntu\nPRETTY_NAME="Ubuntu 24.04 LTS"\n',
+                {
+                    "apt-get": MANAGER_STUB,
+                    "dpkg-query": "#!/bin/sh\nexit 0\n",
+                    "make": '#!/bin/sh\necho "GNU Make 3.82"\n',
+                },
+            )
+            proc = _run_setup(self.bash, root, env, stdin_text="y\n")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Make >= 4.0 required", proc.stderr)
+        self.assertNotIn("Setup Complete", proc.stdout)
 
     def test_missing_package_manager_aborts_before_installing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
