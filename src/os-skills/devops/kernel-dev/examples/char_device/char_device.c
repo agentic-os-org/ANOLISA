@@ -98,6 +98,17 @@ static ssize_t chardev_read(struct file *file, char __user *buf, size_t count, l
     return (ssize_t)bytes_to_read;
 }
 
+/* Replace the stored message and restart reads at its beginning. */
+static void chardev_replace_message(const char *data, size_t length, loff_t *offset)
+{
+    if (length > 0) {
+        memcpy(message_buffer, data, length);
+    }
+    message_buffer[length] = '\0';
+    message_size = length;
+    *offset = 0;
+}
+
 /* Write function */
 static ssize_t chardev_write(struct file *file, const char __user *buf, size_t count, loff_t *offset)
 {
@@ -119,11 +130,7 @@ static ssize_t chardev_write(struct file *file, const char __user *buf, size_t c
         return -ERESTARTSYS;
     }
 
-    if (bytes_to_write > 0) {
-        memcpy(message_buffer, tmp, bytes_to_write);
-    }
-    message_buffer[bytes_to_write] = '\0';
-    message_size = bytes_to_write;
+    chardev_replace_message(tmp, bytes_to_write, offset);
     mutex_unlock(&message_lock);
 
     printk(KERN_INFO "char_device: Received %zu bytes from user\n", bytes_to_write);
