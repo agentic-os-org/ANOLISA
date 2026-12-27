@@ -248,6 +248,59 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         self.assertIn("<td><code>echo 1</code><br><code>echo 2</code></td>", rendered)
         self.assertNotIn("<code>echo 1 echo 2</code>", rendered)
 
+    def test_table_pre_keeps_command_padding(self) -> None:
+        command = "printf '%s' tail\\ "
+        for suffix in ("", "\n", "<br>"):
+            with self.subTest(suffix=suffix):
+                content = self._saved(
+                    "<table><tr><th>Command</th><th>Result</th></tr>"
+                    f'<tr><td><pre><code class="language-sh">{command}{suffix}</code></pre></td>'
+                    "<td>ok</td></tr></table>"
+                )
+                self.assertIn(f"| ``` {command} ``` | ok |", content.splitlines())
+
+    def test_rendered_table_code_preserves_each_line(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        markdown = MarkdownIt("commonmark").enable("table")
+        content = self._saved(
+            "<table><tr><th><pre>  input  </pre></th><th>Result</th></tr>"
+            "<tr><td><pre>printf '%s' tail\\ <br>  next\t\n\n"
+            "  \n``` a|b  </pre></td><td>ok</td></tr></table>"
+        )
+        rendered = markdown.render(content)
+        self.assertIn("<th><code>  input  </code></th>", rendered)
+        self.assertIn(
+            "<td><code>printf '%s' tail\\ </code><br><code>  next\t</code><br><br>"
+            "<code>  </code><br><code>``` a|b  </code></td>",
+            rendered,
+        )
+        self.assertEqual(rendered.count("<td>"), 2)
+        self.assertIn("<td>ok</td>", rendered)
+
+    def test_table_pre_does_not_merge_neighboring_commands(self) -> None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+        markdown = MarkdownIt("commonmark").enable("table")
+        for block, lines in (("one\ntwo ", ["one", "two "]), ("\n", []), ("", [])):
+            with self.subTest(block=block):
+                saved = self._saved(
+                    "<table><tr><th>Steps</th></tr><tr><td>"
+                    f"<code>before</code><pre>{block}</pre><code>after</code>"
+                    "</td></tr></table>"
+                )
+                commands = [
+                    child.content
+                    for token in markdown.parse(saved)
+                    for child in token.children or []
+                    if child.type == "code_inline"
+                ]
+                self.assertEqual(commands, ["before", *lines, "after"])
+
     def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
         content = self._saved(
             "<p>note<br>line</p>"
