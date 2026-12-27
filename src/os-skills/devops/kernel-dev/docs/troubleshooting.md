@@ -232,6 +232,22 @@ make -j8 bzImage
 make M=drivers/net -j8
 ```
 
+### Issue 11: Missing Distribution Certificate Keys (Upstream Current Config)
+
+**Error:**
+```
+make[1]: *** No rule to make target 'debian/canonical-certs.pem', needed by 'certs/x509_certificate_list'.  Stop.
+```
+
+**Cause:** `/boot/config-$(uname -r)` from a distribution kernel often points `CONFIG_SYSTEM_TRUSTED_KEYS` or `CONFIG_SYSTEM_REVOCATION_KEYS` to vendor PEM files that do not exist in an upstream kernel.org source tree.
+
+**Solution:** Clear the missing certificate paths before `make olddefconfig` (or use `./scripts/build-kernel.sh upstream <version> <jobs> current`, which clears missing paths automatically):
+```bash
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
+make olddefconfig
+```
+
 ## Performance Comparison
 
 | Method | Time (8 cores) | Time (4 cores) | Disk Usage |

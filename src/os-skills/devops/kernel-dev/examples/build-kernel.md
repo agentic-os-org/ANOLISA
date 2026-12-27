@@ -99,6 +99,9 @@ echo "Architecture: $ARCH"
 
 # 方式 1: 使用当前内核配置（推荐，保留硬件优化）
 cp /boot/config-$(uname -r) .config
+# 清空上游源码树中不存在的发行版证书路径，避免 certs/x509_* 编译失败
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 make olddefconfig
 
 # 方式 2: 使用默认配置

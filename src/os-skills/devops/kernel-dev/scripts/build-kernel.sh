@@ -46,12 +46,14 @@ OUTPUT_DIR="${OUTPUT_DIR:-/root/rpmbuild}"
 WORK_DIR="${WORK_DIR:-/root/upstream-kernel}"
 LOG_FILE="${LOG_FILE:-/root/kernel-build.log}"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+BOOT_CONFIG_DIR="${BOOT_CONFIG_DIR:-/boot}"
 
 # Keep path overrides anchored to the caller when builds enter SPECS or
 # the source tree. The validated log must be the one tee and status use.
 [[ "$OUTPUT_DIR" = /* ]] || OUTPUT_DIR="$PWD/$OUTPUT_DIR"
 [[ "$WORK_DIR" = /* ]] || WORK_DIR="$PWD/$WORK_DIR"
 [[ "$LOG_FILE" = /* ]] || LOG_FILE="$PWD/$LOG_FILE"
+[[ "$BOOT_CONFIG_DIR" = /* ]] || BOOT_CONFIG_DIR="$PWD/$BOOT_CONFIG_DIR"
 
 # Color output functions
 info() { echo -e "${BLUE}[INFO]${NC} $1"; }
@@ -386,6 +388,38 @@ prepare_upstream_source() (
     fi
 )
 
+# Distro configs from /boot/config-* often reference vendor PEM files (such as
+# debian/canonical-certs.pem or certs/rhel.pem) absent from upstream tarballs.
+# Clear only non-empty paths that do not exist so Kbuild does not fail at certs/.
+clear_missing_cert_keys() {
+    local config_file="${1:-.config}"
+    local key raw value tmp_cfg
+    for key in CONFIG_SYSTEM_TRUSTED_KEYS CONFIG_SYSTEM_REVOCATION_KEYS; do
+        raw=$(awk -v k="$key" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { print v }' "$config_file")
+        raw="${raw%$'\r'}"
+        if [[ "$raw" == \"*\" ]]; then
+            value="${raw#\"}"
+            value="${value%\"}"
+        else
+            value="$raw"
+        fi
+        [ -n "$value" ] || continue
+        if [ ! -f "$value" ]; then
+            warn "Clearing missing certificate path for $key: $value"
+            if [ -f scripts/config ]; then
+                bash scripts/config --file "$config_file" --set-str "$key" ""
+            else
+                tmp_cfg=$(mktemp "${config_file}.tmp.XXXXXX")
+                if ! awk -v k="$key" 'index($0, k "=") == 1 { print k "=\"\""; next } { print }' "$config_file" > "$tmp_cfg"; then
+                    rm -f -- "$tmp_cfg"
+                    return 1
+                fi
+                mv -f -- "$tmp_cfg" "$config_file"
+            fi
+        fi
+    done
+}
+
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
@@ -437,8 +471,10 @@ build_upstream() {
             make ${make_cc_args[@]+"${make_cc_args[@]}"} menuconfig 2>&1 | tee -a "$LOG_FILE"
             ;;
         current)
-            if [ -f "/boot/config-$KERNEL_VER" ]; then
-                cp "/boot/config-$KERNEL_VER" .config
+            local current_config="$BOOT_CONFIG_DIR/config-$KERNEL_VER"
+            if [ -f "$current_config" ]; then
+                cp "$current_config" .config
+                clear_missing_cert_keys .config
                 make ${make_cc_args[@]+"${make_cc_args[@]}"} olddefconfig 2>&1 | tee -a "$LOG_FILE"
             else
                 warn "Current config not found, falling back to defconfig"
@@ -608,7 +644,7 @@ Examples:
   $0 status                               # Show build progress
 
 Output:
-  Relative OUTPUT_DIR, WORK_DIR and LOG_FILE paths start at the invocation directory.
+  Relative OUTPUT_DIR, WORK_DIR, LOG_FILE and BOOT_CONFIG_DIR paths start at the invocation directory.
   SRPM builds:    $OUTPUT_DIR/RPMS/x86_64/
   Upstream builds: $WORK_DIR/linux-*/arch/*/boot/
   Build logs:     $LOG_FILE
