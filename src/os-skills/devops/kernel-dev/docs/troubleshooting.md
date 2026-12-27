@@ -43,9 +43,9 @@ sudo yum install -y perl-Data-Dumper
 # Or install all recommended dependencies
 sudo yum install -y \
   gcc gcc-c++ make binutils \
-  flex bison libelf-devel openssl-devel ncurses-devel \
-  pahole perl perl-devel python3 python3-devel \
-  git ccache dwarves wget curl kmod \
+  flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
+  dwarves perl perl-devel python3 python3-devel \
+  git wget curl kmod \
   rpm-build rpmdevtools yum-utils asciidoc
 ```
 
@@ -207,9 +207,8 @@ sudo yum install dwarves
 
 **Solutions:**
 
-1. **Enable ccache:**
+1. **Enable ccache (optional; not available in Alinux4 repositories — only `ccache-swig` exists, which installs `/usr/bin/ccache-swig`, not `/usr/bin/ccache`; use only if installed separately):**
 ```bash
-sudo yum install ccache
 make CC="ccache gcc" -j"$(nproc)" bzImage
 make CC="ccache gcc" -j"$(nproc)" modules
 ```
@@ -230,6 +229,22 @@ make -j8 bzImage
 ```bash
 # Build specific subsystem only
 make M=drivers/net -j8
+```
+
+### Issue 11: Missing Distribution Certificate Keys (Upstream Current Config)
+
+**Error:**
+```
+make[1]: *** No rule to make target 'debian/canonical-certs.pem', needed by 'certs/x509_certificate_list'.  Stop.
+```
+
+**Cause:** `/boot/config-$(uname -r)` from a distribution kernel often points `CONFIG_SYSTEM_TRUSTED_KEYS` or `CONFIG_SYSTEM_REVOCATION_KEYS` to vendor PEM files that do not exist in an upstream kernel.org source tree.
+
+**Solution:** Clear the missing certificate paths before `make olddefconfig` (or use `./scripts/build-kernel.sh upstream <version> <jobs> current`, which clears missing paths automatically):
+```bash
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
+make olddefconfig
 ```
 
 ## Performance Comparison

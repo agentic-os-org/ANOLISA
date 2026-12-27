@@ -10,9 +10,7 @@ ccache（Compiler Cache）可以缓存编译结果，显著加快重复编译速
 
 ### 安装 ccache
 
-```bash
-sudo yum install ccache
-```
+> 注意：ccache 为可选工具，Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）。仅在已单独安装 ccache 时使用本指南的配置。
 
 ### 配置 ccache
 
@@ -207,8 +205,10 @@ make olddefconfig
 ### 精简内核配置
 
 ```bash
-# 基于当前配置
+# 基于当前配置（清空上游源码树中不存在的发行版证书路径）
 cp /boot/config-$(uname -r) .config
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 
 # 只启用必要选项
 scripts/config --disable CONFIG_DEBUG_INFO
@@ -263,8 +263,7 @@ make CC="distcc gcc" -j8
 ### 开发环境推荐
 
 ```bash
-# 1. 安装 ccache
-sudo yum install ccache
+# 1. ccache 为可选工具，Alinux4 仓库不提供 ccache 包（仅有 ccache-swig，安装的是 /usr/bin/ccache-swig，而非 /usr/bin/ccache）；仅在已单独安装 ccache 时继续
 
 # 2. 配置 ~/.bashrc（将 /usr/lib/ccache 前置到 PATH 以拦截 gcc）
 cat >> ~/.bashrc << 'EOF'

@@ -307,7 +307,12 @@ esac""",
                         install.startswith(f"{manager} default install -y ")
                     )
                     self.assertIn("gcc-c++", install)
-                    self.assertIn("libelf-devel", install)
+                    tokens = install.split()
+                    self.assertIn("elfutils-libelf-devel", tokens)
+                    self.assertIn("dwarves", tokens)
+                    self.assertNotIn("libelf-devel", tokens)
+                    self.assertNotIn("pahole", tokens)
+                    self.assertNotIn("ccache", tokens)
                     if script == "install-deps.sh":
                         self.assertEqual(
                             rest,

@@ -62,9 +62,9 @@ sudo ./scripts/build-kernel.sh install upstream
 sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison \
-  libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 python3-devel \
-  git ccache dwarves wget curl kmod \
+  elfutils-libelf-devel openssl-devel ncurses-devel \
+  dwarves perl python3 python3-devel \
+  git wget curl kmod \
   rpm-build rpmdevtools
 
 # 创建编译目录
@@ -99,6 +99,9 @@ echo "Architecture: $ARCH"
 
 # 方式 1: 使用当前内核配置（推荐，保留硬件优化）
 cp /boot/config-$(uname -r) .config
+# 清空上游源码树中不存在的发行版证书路径，避免 certs/x509_* 编译失败
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 make olddefconfig
 
 # 方式 2: 使用默认配置
@@ -181,8 +184,8 @@ make "${MAKE_CC_ARGS[@]}" -j"$JOBS" modules 2>&1 | tee -a /tmp/upstream-kernel-b
 # 安装依赖和 RPM 构建工具
 sudo yum install -y \
   gcc gcc-c++ make binutils \
-  flex bison libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 git ccache dwarves \
+  flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
+  dwarves perl python3 git \
   rpm-build rpmdevtools yum-utils
 
 # 创建 RPM 构建目录
@@ -311,10 +314,9 @@ dmesg | tail -20
 
 ### 1. 使用 Ccache 加速
 
-```bash
-# 安装
-sudo yum install ccache
+> 注意：ccache 为可选工具，Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）；仅在已单独安装 ccache 时使用以下配置。
 
+```bash
 # 配置缓存目录并在 make 命令行传入 CC（Kbuild 会覆盖环境变量 CC）
 export CCACHE_DIR=$HOME/.ccache
 make CC="ccache gcc" -j"$(nproc)"
@@ -370,7 +372,7 @@ sudo swapon /swapfile
 
 ```bash
 # 1. 缺少依赖
-sudo yum install gcc make flex bison libelf-devel ncurses-devel
+sudo yum install gcc make flex bison elfutils-libelf-devel ncurses-devel
 
 # 2. 内存不足
 free -h

@@ -49,7 +49,7 @@ class HermesDependencyRefreshTest(unittest.TestCase):
         python.write_text(
             "#!/bin/sh\n"
             'case "$*" in\n'
-            '  "-c import hermes_cli"|"-m pip check") exit 0 ;;\n'
+            '  "-I -c import hermes_cli"|"-I -m pip check") exit 0 ;;\n'
             '  "-m pip install -e "*) echo "$4 $5 $6 $7" >> "$CALLS" ;;\n'
             '  "-m pip install --upgrade "*)\n'
             '    [ -n "${UPGRADE_CALLS:-}" ] && echo "$*" >> "$UPGRADE_CALLS"\n'

@@ -63,7 +63,7 @@ SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_m
 如果 spec 自行指定并行数，则以 spec 的设置为准。
 
 `build-kernel.sh` 会单独安装编译工具。软件包索引更新或依赖安装失败时，脚本退出并跳过编译。
-`build-kernel.sh upstream` 对稳定/正式版本（`X.Y` / `X.Y.Z`）从 `cdn.kernel.org/pub/linux/kernel/v<major>.x/` 下载 `.tar.xz`，对主线候选版本（`X.Y-rcN`，`N >= 1`）从 `git.kernel.org/torvalds/t/` 下载 `.tar.gz` 快照并复用对应缓存压缩包；检测到 `ccache` 时会在 `make` 命令行传入 `CC="ccache ${CROSS_COMPILE:-}gcc"`（避免 Kbuild 顶层 `Makefile` 覆盖环境变量 `CC`）。
+`build-kernel.sh upstream` 对稳定/正式版本（`X.Y` / `X.Y.Z`）从 `cdn.kernel.org/pub/linux/kernel/v<major>.x/` 下载 `.tar.xz`，对主线候选版本（`X.Y-rcN`，`N >= 1`）从 `git.kernel.org/torvalds/t/` 下载 `.tar.gz` 快照并复用对应缓存压缩包；检测到 `ccache` 时会在 `make` 命令行传入 `CC="ccache ${CROSS_COMPILE:-}gcc"`（避免 Kbuild 顶层 `Makefile` 覆盖环境变量 `CC`）；使用 `current` 配置复用 `$BOOT_CONFIG_DIR/config-$(uname -r)`（默认 `/boot`）时，会自动清空上游源码树中不存在的 `CONFIG_SYSTEM_TRUSTED_KEYS` 和 `CONFIG_SYSTEM_REVOCATION_KEYS` 发行版证书路径，同时保留实际存在的证书文件。
 安装内核（`./scripts/build-kernel.sh install <srpm|upstream> [version]`）时，脚本会自动选择系统已安装的 GRUB 更新命令（Alinux4/RPM 使用 `grub2-mkconfig -o /boot/grub2/grub.cfg`，Debian/Ubuntu 使用 `update-grub` 或 `grub-mkconfig -o /boot/grub/grub.cfg`），若均不存在则报错退出；构建与安装路径支持通过 `OUTPUT_DIR`、`WORK_DIR` 和 `LOG_FILE` 环境变量覆盖。
 
 这三个变量的相对路径以启动脚本时所在的目录为准。请提前创建日志的父目录。例如，指定 `LOG_FILE=./build.log` 后，在同一目录用相同设置运行 `./scripts/build-kernel.sh status` 即可查看日志。
@@ -186,9 +186,9 @@ esac
 sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison \
-  libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 python3-devel \
-  git ccache dwarves wget curl kmod
+  elfutils-libelf-devel openssl-devel ncurses-devel \
+  perl python3 python3-devel \
+  git dwarves wget curl kmod
 ```
 
 **依赖包说明：**
@@ -199,13 +199,13 @@ sudo yum install -y \
 | make | 构建工具 | ✓ | 通用 |
 | binutils | 二进制工具 | ✓ | 通用 |
 | flex, bison | 词法/语法分析器 | ✓ | 通用 |
-| libelf-devel | ELF 文件处理 | ✓ | 通用 |
+| elfutils-libelf-devel | ELF 文件处理 | ✓ | 通用 |
 | openssl-devel | SSL/TLS 库 | ✓ | 通用 |
 | ncurses-devel | 终端 UI 库 | ✓ | 通用 |
-| pahole | DWARF 调试工具 | ✓ | 通用 |
+| dwarves (pahole) | DWARF 调试工具 | ✓ | 通用 |
 | kmod | 内核模块工具 | ✓ | 通用 |
 | git | 版本控制 | ○ | 通用 |
-| ccache | 编译加速 | ○ | 通用 |
+| ccache | 编译加速（Alinux4 仓库未提供，可选） | ○ | 通用 |
 
 > **注意**：yum 仓库的 baseurl 中架构路径不同：
 > - x86_64: `https://mirrors.aliyun.com/alinux/4/updates/x86_64/os/`
@@ -215,7 +215,7 @@ sudo yum install -y \
 
 ```bash
 echo "当前架构: $(uname -m)"
-for pkg in gcc make flex bison libelf-devel openssl-devel ncurses-devel pahole perl python3 kmod; do
+for pkg in gcc make flex bison elfutils-libelf-devel openssl-devel ncurses-devel dwarves perl python3 kmod; do
     if rpm -q $pkg &>/dev/null; then
         echo "[✓] $pkg 已安装"
     else
@@ -580,8 +580,7 @@ sudo rmmod test_mod  # 无报错
 ### 1. 在 Alinux4 上使用 ccache 加速编译
 
 ```bash
-# 安装
-sudo yum install ccache
+# Alinux4 仓库未提供 ccache；如已自行安装，可继续配置
 
 # 配置缓存目录并在 make 命令行传入 CC（Kbuild 会覆盖环境变量 CC）
 export CCACHE_DIR=$HOME/.ccache
@@ -601,8 +600,10 @@ ccache --stats
 # 备份当前配置
 cp /boot/config-$(uname -r) ~/kernel-configs/my-config
 
-# 恢复配置
+# 恢复配置（用于上游内核源码树时先清空不存在的发行版证书路径）
 cp ~/kernel-configs/my-config /usr/src/kernels/linux-*/.config
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 make olddefconfig
 ```
 

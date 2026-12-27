@@ -52,7 +52,7 @@ install_deps
             python.write_text(
                 "#!/bin/sh\n"
                 'case "$*" in\n'
-                '  "-c import hermes_cli"|"-m pip check") exit 0 ;;\n'
+                '  "-I -c import hermes_cli"|"-I -m pip check") exit 0 ;;\n'
                 '  "-m pip install --upgrade "*) echo "UPGRADE: $*"; exit "$UPGRADE_RC" ;;\n'
                 '  "-m pip install -e "*) echo "PIP: $*"; exit 0 ;;\n'
                 "  *) exit 10 ;;\n"
