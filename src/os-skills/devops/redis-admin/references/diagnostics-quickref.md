@@ -75,7 +75,7 @@ run `MONITOR`.
 | Command | Purpose |
 |---------|---------|
 | `redis-cli --raw INFO replication` | Role, connected replicas with offset/lag (on primary) or master link status (on replica) |
-| `redis-cli --raw INFO replication \| grep -E '^role\|master_link_status\|master_last_io_seconds_ago'` | Quick replica-side link check |
+| `redis-cli --raw INFO replication \| grep -E '^role\|master_link_status\|master_last_io_seconds_ago\|master_link_down_since_seconds\|master_sync_in_progress'` | Replica link and sync state. When down, use a nonnegative `master_link_down_since_seconds` for duration. Last I/O can stay at `-1`. |
 | `redis-cli -p 26379 --raw SENTINEL masters \| head -40` | Sentinel's view of monitored masters (observation only) |
 | `redis-cli -p 26379 --raw SENTINEL replicas <name> \| head -40` | Sentinel's view of replicas under a master |
 | `redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name <name>` | Current promoted master address per Sentinel |
