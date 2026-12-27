@@ -470,9 +470,9 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     return None
 
 
-def _literal_cat_heredocs(line: str) -> list[tuple[str, bool, bool]] | None:
-    """Return quoted heredoc specs when ``line`` starts a literal ``cat`` command."""
-    specs: list[tuple[str, bool, bool]] = []
+def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
+    """Return heredoc delimiters and whether each belongs to a literal ``cat``."""
+    specs: list[tuple[str, bool, bool, bool]] = []
     quote: str | None = None
     segment_start = 0
     i = 0
@@ -502,8 +502,6 @@ def _literal_cat_heredocs(line: str) -> list[tuple[str, bool, bool]] | None:
             and not (i > 0 and line[i - 1] in "<>")
             and not (ch == "&" and i + 1 < len(line) and line[i + 1] == ">")
         ):
-            if specs:
-                break
             i += 2 if i + 1 < len(line) and line[i + 1] == ch else 1
             segment_start = i
             continue
@@ -513,9 +511,7 @@ def _literal_cat_heredocs(line: str) -> list[tuple[str, bool, bool]] | None:
         if not line.startswith("<<", i):
             i += 1
             continue
-        if not re.match(r"^\s*(?:[^\s]*/)?cat(?:\s|$)", line[segment_start:i]):
-            i += 2
-            continue
+        is_cat = bool(re.match(r"^\s*(?:[^\s]*/)?cat(?:\s|$)", line[segment_start:i]))
         start = i
         strip_tabs = i + 2 < len(line) and line[i + 2] == "-"
         pos = i + 3 if strip_tabs else i + 2
@@ -541,11 +537,9 @@ def _literal_cat_heredocs(line: str) -> list[tuple[str, bool, bool]] | None:
                 pos += 1
         if not delimiter:
             return None
-        specs.append(("".join(delimiter), strip_tabs, quoted))
+        specs.append(("".join(delimiter), strip_tabs, quoted, is_cat))
         i = max(pos, start + 2)
-    if not specs:
-        return None
-    return specs
+    return specs or None
 
 
 def _strip_literal_cat_heredocs(command: str) -> str:
@@ -553,31 +547,35 @@ def _strip_literal_cat_heredocs(command: str) -> str:
     lines = command.splitlines(keepends=True)
     index = 0
     while index < len(lines):
-        line = lines[index]
-        specs = _literal_cat_heredocs(line)
-        if specs is None or not all(spec[2] for spec in specs):
+        specs = _heredoc_specs(lines[index])
+        if specs is None:
             index += 1
             continue
         body_index = index + 1
+        removals: list[tuple[int, int]] = []
         complete = True
-        for delimiter, strip_tabs, _ in specs:
+        for delimiter, strip_tabs, quoted, is_cat in specs:
+            body_start = body_index
             while body_index < len(lines):
                 candidate = lines[body_index].rstrip("\r\n")
                 if strip_tabs:
                     candidate = candidate.lstrip("\t")
                 if candidate == delimiter:
-                    body_index += 1
                     break
                 body_index += 1
             else:
                 complete = False
                 break
+            if is_cat and quoted:
+                removals.append((body_start, body_index))
+            body_index += 1
         if not complete:
             index += 1
             continue
-        for body_line in range(index + 1, body_index):
-            lines[body_line] = ""
-        index = body_index
+        for body_start, body_end in removals:
+            for body_line in range(body_start, body_end):
+                lines[body_line] = ""
+        index += 1
     return "".join(lines)
 
 
