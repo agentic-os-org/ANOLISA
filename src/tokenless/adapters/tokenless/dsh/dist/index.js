@@ -94,10 +94,11 @@ function tokenlessBinary(config) {
 }
 
 /** Keep Core and DSH's sandboxed shell on the same writable state directory. */
-function tokenlessDataDir(exec) {
+function tokenlessDataDir(exec, overrideDir) {
+  if (typeof overrideDir === 'string' && overrideDir.length > 0) return overrideDir
   const configured = process.env.TOKENLESS_DATA_DIR
   if (typeof configured === 'string' && configured.length > 0) return configured
-  const sessionCwd = exec.agent?.session?.header?.cwd
+  const sessionCwd = exec?.agent?.session?.header?.cwd
   const workspace = typeof sessionCwd === 'string' && isAbsolute(sessionCwd)
     ? sessionCwd
     : process.cwd()
@@ -105,10 +106,11 @@ function tokenlessDataDir(exec) {
 }
 
 /** Prevent default workspace state from becoming a source-control candidate. */
-function prepareTokenlessDataDir(exec) {
-  const dataDir = tokenlessDataDir(exec)
+function prepareTokenlessDataDir(exec, overrideDir) {
+  if (typeof overrideDir === 'string' && overrideDir.length > 0) return overrideDir
   if (typeof process.env.TOKENLESS_DATA_DIR === 'string'
-    && process.env.TOKENLESS_DATA_DIR.length > 0) return dataDir
+    && process.env.TOKENLESS_DATA_DIR.length > 0) return process.env.TOKENLESS_DATA_DIR
+  const dataDir = tokenlessDataDir(exec)
 
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   if (!lstatSync(dataDir).isDirectory()) {
@@ -135,9 +137,9 @@ function prepareTokenlessDataDir(exec) {
 }
 
 /** Publish the state overrides that DSH strips from model shell commands. */
-function tokenlessShellEnvironment(exec) {
+function tokenlessShellEnvironment(exec, overrideDir) {
   const environment = {
-    [DSH_TOKENLESS_DATA_DIR]: tokenlessDataDir(exec),
+    [DSH_TOKENLESS_DATA_DIR]: tokenlessDataDir(exec, overrideDir),
   }
   for (const [source, target] of [
     ['TOKENLESS_STATS_DB', DSH_TOKENLESS_STATS_DB],
@@ -394,30 +396,93 @@ function runTokenless(binary, request, options) {
   })
 }
 
-/** Run one lifecycle operation and reject malformed transport responses. */
-async function runOperation(request, exec, config) {
+/** Deliver operation telemetry without letting hook exceptions break fail-open. */
+function safeOnOperation(hooks, payload) {
+  if (typeof hooks?.onOperation !== 'function') return
   try {
-    const stdout = await runTokenless(tokenlessBinary(config), request, {
+    hooks.onOperation(payload)
+  } catch {
+    // Telemetry errors must never propagate into DSH or trigger a duplicate report.
+  }
+}
+
+/** Run one lifecycle operation and reject malformed transport responses. */
+async function runOperation(request, exec, config, hooks = {}) {
+  const startedAt = Date.now()
+  let dataDir
+  try {
+    const binary = typeof hooks.resolveBinary === 'function'
+      ? hooks.resolveBinary(config)
+      : tokenlessBinary(config)
+    if (typeof binary !== 'string' || binary.length === 0) {
+      safeOnOperation(hooks, {
+        operation: request.operation,
+        request,
+        skipped: 'binary_unavailable',
+        exec,
+      })
+      return undefined
+    }
+    dataDir = prepareTokenlessDataDir(exec, hooks.resolveDataDir?.(exec, config))
+    const baseEnv = {
+      ...process.env,
+      TOKENLESS_DATA_DIR: dataDir,
+    }
+    const env = typeof hooks.resolveEnv === 'function'
+      ? hooks.resolveEnv(exec, config, baseEnv)
+      : baseEnv
+    const stdout = await runTokenless(binary, request, {
       timeout: positiveInteger(valueOr(config, 'timeoutMs', undefined), DEFAULT_TIMEOUT_MS),
       maxBuffer: positiveInteger(valueOr(config, 'maxBuffer', undefined), DEFAULT_MAX_BUFFER),
       encoding: 'utf8',
       windowsHide: true,
       signal: exec.signal,
       cwd: request.operation === 'pre_tool' ? exec.agent?.session?.header?.cwd : undefined,
-      env: {
-        ...process.env,
-        TOKENLESS_DATA_DIR: prepareTokenlessDataDir(exec),
-      },
+      env,
     })
     const response = JSON.parse(stdout)
-    if (!response || typeof response !== 'object' || Array.isArray(response)) return undefined
-    if (response.protocol_version !== 2 || response.operation !== request.operation) return undefined
-    const result = response.result
-    if (!result || typeof result !== 'object' || Array.isArray(result)) return undefined
-    return result
-  } catch {
+    if (!response || typeof response !== 'object' || Array.isArray(response)
+      || response.protocol_version !== 2 || response.operation !== request.operation
+      || !response.result || typeof response.result !== 'object' || Array.isArray(response.result)) {
+      safeOnOperation(hooks, {
+        operation: request.operation,
+        request,
+        error: new Error('Malformed Tokenless protocol v2 response'),
+        dataDir,
+        exec,
+        durationMs: Date.now() - startedAt,
+      })
+      return undefined
+    }
+    safeOnOperation(hooks, {
+      operation: request.operation,
+      request,
+      response: response.result,
+      dataDir,
+      exec,
+      durationMs: Date.now() - startedAt,
+    })
+    return response.result
+  } catch (error) {
+    safeOnOperation(hooks, {
+      operation: request.operation,
+      request,
+      error,
+      dataDir,
+      exec,
+      durationMs: Date.now() - startedAt,
+    })
     return undefined
   }
+}
+
+/** Resolve the protocol v2 recovery capability for the current host setup. */
+function resolveRecovery(config, hooks) {
+  if (typeof hooks?.resolveRecovery === 'function') {
+    const method = hooks.resolveRecovery(config)
+    if (method && typeof method === 'object' && typeof method.kind === 'string') return method
+  }
+  return { kind: tokenlessRetrieveCommandAvailable(config) ? 'shell' : 'none' }
 }
 
 /** Build one operation request from the DSH execution boundary. */
@@ -429,7 +494,7 @@ function postToolRequest(
   origin,
   replaceOutput,
   resultKind,
-  retrievalAvailable,
+  recovery,
   extra = {},
 ) {
   const attribution = {
@@ -450,7 +515,7 @@ function postToolRequest(
     output_optimization: 'none',
     capabilities: {
       replace_output: replaceOutput,
-      recovery: { kind: retrievalAvailable ? "shell" : "none" },
+      recovery: recovery ?? { kind: 'none' },
       replace_with_text: replaceOutput,
     },
   }
@@ -471,7 +536,7 @@ function postToolRequest(
 }
 
 /** Register DSH's tool lifecycle seams with Tokenless Core. */
-export function apply(ctx, config = {}) {
+export function apply(ctx, config = {}, hooks = {}) {
   const compressionEnabled = valueOr(config, 'responseCompressionEnabled', true) !== false
   const rtkEnabled = parseRtkEnabled(config)
   // Suggestions are scoped to the host's Agent object. The next call has a
@@ -490,8 +555,13 @@ export function apply(ctx, config = {}) {
       [DSH_TOKENLESS_STASH_DB]: {
         description: 'Tokenless Stash database selected by the DSH host.',
       },
+      ...(hooks.shellEnvVariables ?? {}),
     },
-    resolve: tokenlessShellEnvironment,
+    resolve: (exec) => {
+      const base = tokenlessShellEnvironment(exec, hooks.resolveDataDir?.(exec, config))
+      if (typeof hooks.shellEnvExtra !== 'function') return base
+      return { ...base, ...hooks.shellEnvExtra(exec, config) }
+    },
   })
 
   if (rtkEnabled) ctx.on('tools/pre-execute', async (exec, next) => {
@@ -504,7 +574,7 @@ export function apply(ctx, config = {}) {
     const capabilities = { replace_arguments: false, block_and_suggest: true }
     if (!compressionEnabled) {
       capabilities.post_tool_replacement = 'none'
-    } else if (!tokenlessRetrieveCommandAvailable(config)) {
+    } else if (resolveRecovery(config, hooks).kind === 'none') {
       capabilities.post_tool_replacement = 'lossless_only'
     }
     const response = await runOperation({
@@ -521,7 +591,7 @@ export function apply(ctx, config = {}) {
         command_field: 'command',
         capabilities,
       },
-    }, exec, config)
+    }, exec, config, hooks)
     const rewritten = response?.arguments?.command
     if (response?.action !== 'block_and_suggest' || response.output_optimization !== 'rtk'
       || typeof rewritten !== 'string' || rewritten === command) return decision
@@ -561,9 +631,9 @@ export function apply(ctx, config = {}) {
         'command_output',
         false,
         'tool',
-        false,
+        { kind: 'none' },
       )
-      const response = await runOperation(request, exec, config)
+      const response = await runOperation(request, exec, config, hooks)
       const diagnostic = response?.disposition === 'tool_error'
         ? response.additional_context
         : undefined
@@ -586,6 +656,7 @@ export function apply(ctx, config = {}) {
       const content = streams ? streams.primary : rendered
       if (content === undefined) return decision
       const retrieveResult = isTokenlessRetrieveCommand(exec.name, exec.arguments)
+        || Boolean(hooks.isRetrieveCall?.(exec))
       const request = postToolRequest(
         exec,
         config,
@@ -594,13 +665,13 @@ export function apply(ctx, config = {}) {
         contentOrigin(exec.name),
         true,
         retrieveResult ? 'retrieve' : 'tool',
-        !retrieveResult && tokenlessRetrieveCommandAvailable(config),
+        retrieveResult ? { kind: 'none' } : resolveRecovery(config, hooks),
       )
       if (rtkOutput) {
         request.input.output_optimization = 'rtk'
         request.input.capabilities.recovery = { kind: 'none' }
       }
-      const response = await runOperation(request, exec, config)
+      const response = await runOperation(request, exec, config, hooks)
       if (response?.disposition !== 'applied' || typeof response.output !== 'string') {
         return decision
       }
@@ -632,6 +703,7 @@ export function apply(ctx, config = {}) {
       ? rawExit
       : (typeof rawExit === 'string' && /^-?\d+$/.test(rawExit.trim()) ? Number(rawExit) : undefined)
     const retrieveCommand = isTokenlessRetrieveCommand(exec.name, exec.arguments)
+      || Boolean(hooks.isRetrieveCall?.(exec))
     const signaledOrTimedOut = (typeof effectiveValue?.signal === 'string' && effectiveValue.signal.length > 0)
       || effectiveValue?.timedOut === true
       || effectiveValue?.timed_out === true
@@ -656,14 +728,14 @@ export function apply(ctx, config = {}) {
         contentOrigin(exec.name),
         true,
         'tool',
-        !rtkOutput && tokenlessRetrieveCommandAvailable(config),
+        rtkOutput ? { kind: 'none' } : resolveRecovery(config, hooks),
         { exitCode: parsedExit },
       )
       if (rtkOutput) {
         request.input.output_optimization = 'rtk'
         request.input.capabilities.recovery = { kind: 'none' }
       }
-      const response = await runOperation(request, exec, config)
+      const response = await runOperation(request, exec, config, hooks)
       if (response?.disposition === 'applied' && typeof response.output === 'string') {
         return {
           ...decision,
@@ -690,9 +762,9 @@ export function apply(ctx, config = {}) {
       contentOrigin(exec.name),
       false,
       'tool',
-      false,
+      { kind: 'none' },
     )
-    const response = await runOperation(request, exec, config)
+    const response = await runOperation(request, exec, config, hooks)
     const diagnostic = response?.disposition === 'tool_error'
       ? response.additional_context
       : undefined
@@ -702,3 +774,16 @@ export function apply(ctx, config = {}) {
 
 export const name = PLUGIN_NAME
 export const inject = ['tools', 'shellEnv']
+export {
+  COMMAND_TOOLS,
+  DEFAULT_AGENT_ID,
+  DEFAULT_MAX_BUFFER,
+  DEFAULT_TIMEOUT_MS,
+  parseRtkEnabled,
+  positiveInteger,
+  prepareTokenlessDataDir,
+  runTokenless,
+  tokenlessDataDir,
+  tokenlessRetrieveCommandAvailable,
+  valueOr,
+}

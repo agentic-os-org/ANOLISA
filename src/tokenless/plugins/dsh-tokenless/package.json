@@ -1,0 +1,49 @@
+{
+  "name": "@anolisa/dsh-tokenless",
+  "version": "0.9.9",
+  "description": "Self-contained Tokenless plugin for DeepSeek Harness (DSH) with bundled CLI, embedded RTK, original output recovery, and statistics dashboard.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/host/index.js",
+  "exports": {
+    ".": "./dist/host/index.js",
+    "./client": "./dist/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "assets/",
+    "cordis.patch.yml",
+    "dist/",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "README_zh.md",
+    "THIRD_PARTY_NOTICES.md",
+    "package.json"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.0 <0.4.0"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  }
+}

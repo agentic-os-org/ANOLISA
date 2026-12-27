@@ -1,0 +1,82 @@
+name: CI / Tokenless DSH plugin
+
+on:
+  push:
+    branches: [main, 'release/**']
+    paths:
+      - 'src/tokenless/plugins/dsh-tokenless/**'
+      - 'src/tokenless/adapters/tokenless/dsh/dist/index.js'
+      - '.github/workflows/tokenless-dsh-plugin.yml'
+  pull_request:
+    branches: [main, 'release/**']
+    paths:
+      - 'src/tokenless/plugins/dsh-tokenless/**'
+      - 'src/tokenless/adapters/tokenless/dsh/dist/index.js'
+      - '.github/workflows/tokenless-dsh-plugin.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+  CARGO_PROFILE_RELEASE_LTO: 'false'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+
+jobs:
+  test-dsh-plugin:
+    name: Test Tokenless DSH plugin
+    runs-on: anolisa-k8s-general-ci-x64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /src/tokenless/
+            /LICENSE
+            /NOTICE
+            /.gitignore
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.91.0'
+
+      - name: Cache Cargo registry downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: tokenless-cargo-registry-dsh-v1-${{ hashFiles('src/tokenless/Cargo.lock') }}
+          restore-keys: |
+            tokenless-cargo-registry-dsh-v1-
+            tokenless-cargo-registry-rust-v1-
+            tokenless-cargo-registry-integration-v1-
+
+      - name: Cache pinned RTK source
+        uses: actions/cache@v4
+        with:
+          path: src/tokenless/third_party/rtk
+          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
+
+      - name: Run upstream DSH adapter tests
+        run: bash src/tokenless/tests/test-dsh-adapter.sh
+
+      - name: Build and test standalone DSH plugin (linux-x64)
+        run: ./src/tokenless/plugins/dsh-tokenless/scripts/build.sh --targets linux-x64 --build-local
