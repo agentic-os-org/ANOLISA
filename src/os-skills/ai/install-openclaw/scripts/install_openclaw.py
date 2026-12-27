@@ -565,6 +565,7 @@ def resolve_api_key(args, plan):
 
 
 _FORBIDDEN_HOST_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
+_ANSI_SGR_SEQUENCE = re.compile(r"\x1b\[[0-9;:]*m")
 
 
 def _is_invalid_ipv4_host(host):
@@ -2413,16 +2414,25 @@ def completed_output(result):
     return (result.stdout or "") + (result.stderr or "")
 
 
+def _plain_smoke_text(text: str) -> str:
+    """Strip terminal style controls and collapse whitespace for marker scans."""
+    return " ".join(_ANSI_SGR_SEQUENCE.sub("", text or "").split())
+
+
 def gateway_smoke_succeeded(result):
     output = completed_output(result).lower()
     blocked_markers = [
-        "embedded fallback",
         "missing scope",
         "pairing required",
         "scope upgrade pending approval",
         "gateway disconnected",
     ]
-    return result.returncode == 0 and not any(marker in output for marker in blocked_markers)
+    if result.returncode != 0:
+        return False
+    for stream in (getattr(result, "stdout", ""), getattr(result, "stderr", "")):
+        if "embedded fallback" in _plain_smoke_text(stream).lower():
+            return False
+    return not any(marker in output for marker in blocked_markers)
 
 
 def gateway_scope_blocked(result):
