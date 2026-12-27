@@ -942,6 +942,14 @@ exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
 can belong to another process, so the converter uses the existing diagnostics.
 
+For a declared tool, a quoted call such as
+`mcporter call 'claw-eval-demo.lookup(query: "a, b")'` also produces a
+tool record. Use named arguments with JSON values, a JSON object or empty
+parentheses. Simple single-quoted strings also work. Flags are applied in
+order, then the call arguments, then any trailing named pairs. Reconvert
+older sessions before regrading. The converter does not evaluate expressions
+or infer names for positional arguments.
+
 A standalone background call reported as `running` needs a terminal
 `process` poll for the same session with a successful exit code of zero.
 Without that confirmation the virtual call counts as unanswered. Reconvert
