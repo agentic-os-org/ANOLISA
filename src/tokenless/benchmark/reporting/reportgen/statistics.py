@@ -46,6 +46,7 @@ def independent(rows):
         ):
             continue
         observation = deepcopy(aliases[0])
+        observation.pairable = all(row.pairable for row in aliases)
         observation.latency_ms = [value for row in aliases for value in row.latency_ms]
         measured.append(observation)
     return measured
