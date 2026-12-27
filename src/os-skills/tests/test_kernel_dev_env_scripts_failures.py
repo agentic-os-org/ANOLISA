@@ -325,6 +325,8 @@ class TestVerifyEnvFailures(unittest.TestCase):
             proc = run_verify(Path(tmp).resolve(), self.bash, build_dir_mode="broken_makefile_symlink")
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("Kbuild Makefile symlink is broken", proc.stdout)
+            self.assertIn("Skipping test compilation (build directory path invalid)", proc.stdout)
+            self.assertNotIn("Test module compiled successfully", proc.stdout)
         if os.geteuid() == 0 and not _unpriv_kwargs():
             self.skipTest("cannot drop privileges to verify permission checks")
         for mode, expected in (("unreadable_makefile", "Kbuild Makefile is not readable"), ("unreadable_dir", "Build directory is not accessible")):
@@ -337,6 +339,8 @@ class TestVerifyEnvFailures(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn(expected, proc.stdout)
                 self.assertNotIn("Kbuild Makefile exists", proc.stdout)
+                self.assertIn("Skipping test compilation (build directory path invalid)", proc.stdout)
+                self.assertNotIn("Test module compiled successfully", proc.stdout)
 
     def test_compilation_cdpath_spaces_failure_log_and_sigterm_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

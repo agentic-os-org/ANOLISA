@@ -53,6 +53,11 @@ check_warn() {
     ((WARN++))
 }
 
+fail_build_dir() {
+    BUILD_DIR_VALID=0
+    check_fail "$1"
+}
+
 query_rpm_version() {
     local output first_line
     output=$(LC_ALL=C rpm -q --qf '%{VERSION}\n' "$1" 2>/dev/null) || return 1
@@ -219,14 +224,13 @@ fi
 ABS_BUILD_DIR="$BUILD_DIR"
 BUILD_DIR_VALID=1
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
-    check_fail "Build directory unavailable (running kernel version invalid)"
+    fail_build_dir "Build directory unavailable (running kernel version invalid)"
 elif [[ "$BUILD_DIR" == *$'\n'* ]]; then
-    BUILD_DIR_VALID=0
-    check_fail "Build directory path must not contain newlines"
+    fail_build_dir "Build directory path must not contain newlines"
 elif [ -d "$BUILD_DIR" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
     if [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; then
-        check_fail "Build directory is not accessible: $REAL_PATH"
+        fail_build_dir "Build directory is not accessible: $REAL_PATH"
     else
         cd_target="$BUILD_DIR"
         case "$cd_target" in
@@ -242,11 +246,11 @@ elif [ -d "$BUILD_DIR" ]; then
         if [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
             check_pass "Kbuild Makefile exists"
         elif [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
-            check_fail "Kbuild Makefile symlink is broken"
+            fail_build_dir "Kbuild Makefile symlink is broken"
         elif [ -f "$BUILD_DIR/Makefile" ]; then
-            check_fail "Kbuild Makefile is not readable"
+            fail_build_dir "Kbuild Makefile is not readable"
         else
-            check_fail "Kbuild Makefile missing"
+            fail_build_dir "Kbuild Makefile missing"
         fi
         
         # Check Module.symvers
@@ -259,11 +263,11 @@ elif [ -d "$BUILD_DIR" ]; then
         fi
     fi
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
-    check_fail "Build directory symlink is broken: $BUILD_DIR"
+    fail_build_dir "Build directory symlink is broken: $BUILD_DIR"
 elif [ -e "$BUILD_DIR" ]; then
-    check_fail "Build directory is not a directory: $BUILD_DIR"
+    fail_build_dir "Build directory is not a directory: $BUILD_DIR"
 else
-    check_fail "Build directory not found: $BUILD_DIR"
+    fail_build_dir "Build directory not found: $BUILD_DIR"
 fi
 if [ "$KERNEL_VER_VALID" -eq 1 ] && [ "$BUILD_DIR_VALID" -eq 1 ]; then
     case "$ABS_BUILD_DIR" in
