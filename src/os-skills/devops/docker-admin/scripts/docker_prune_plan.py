@@ -45,7 +45,41 @@ INVENTORY_COMMANDS = [
     "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}'",
     "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50",
 ]
-VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}' | grep -E '^[0-9a-f]{64}$'"
+VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}\\t{{.Driver}}'"
+
+
+def _volume_inventory_commands():
+    """Return direct Docker queries for all volumes and dangling candidates."""
+    volume_format = "{{.Name}}\\t{{.Driver}}"
+    return (
+        VOLUME_INVENTORY,
+        "docker volume ls --filter dangling=true --format '%s'" % volume_format,
+    )
+
+
+def _volume_review_notes():
+    """Explain why volume output needs review before a destructive operation."""
+    return (
+        "# Volume output may be empty and still represents a successful query.",
+        "# dangling=true identifies unreferenced candidates; a name is not a volume type.",
+        "# Name-only output such as `docker volume ls --format '{{.Name}}'` is insufficient.",
+        "# Check each candidate for container references before pruning named data:",
+        "docker ps -a --filter volume=<name> --format '{{.Names}}\\t{{.Mounts}}'",
+    )
+
+
+def _append_volume_inventory(inventory, volumes):
+    """Append volume queries only when the plan includes volume pruning."""
+    if volumes:
+        inventory.extend(_volume_inventory_commands())
+
+
+def _append_volume_review(lines, volumes):
+    """Add the review guidance immediately after the read-only inventory."""
+    if volumes:
+        lines.append("")
+        lines.append("# Volume review")
+        lines.extend(_volume_review_notes())
 
 
 def _go_fractional_ns(frac_str, unit_ns):
@@ -144,8 +178,7 @@ def validate_until(value):
 def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     until = validate_until(until)
     inventory = list(INVENTORY_COMMANDS)
-    if volumes:
-        inventory.append(VOLUME_INVENTORY)
+    _append_volume_inventory(inventory, volumes)
     steps = []
     system = ["docker system prune"]
     if all_images:
@@ -179,6 +212,7 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
 def render_plan(plan):
     lines = ["# 1. Read-only inventory (show to the user before pruning)"]
     lines.extend(plan["inventory"])
+    _append_volume_review(lines, plan["volumes"])
     lines.append("")
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
     for index, command in enumerate(plan["steps"], 1):

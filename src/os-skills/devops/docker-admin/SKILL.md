@@ -168,8 +168,17 @@ Safety rules:
 docker system df                 # totals and reclaimable per object type
 docker system df -v | head -80   # per-object detail - the longest listing, keep it bounded
 docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50   # bounded on busy hosts
-docker volume ls --format '{{.Name}}' | grep -E '^[0-9a-f]{64}$'     # anonymous volumes only
-docker volume ls --format '{{.Name}}' | grep -vE '^[0-9a-f]{64}$'    # named volumes only
+docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
+docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
+```
+
+An empty `docker volume ls` result is a successful inventory. The
+`dangling=true` result is a candidate list, not proof that a volume is
+anonymous. Names can resemble anonymous IDs, so check each candidate's
+container references before pruning named data:
+
+```bash
+docker ps -a --filter volume=<name> --format '{{.Names}}\t{{.Mounts}}'
 ```
 
 **Destructive power of the prune family** (Docker Engine 23.0+ / API >= v1.42):
