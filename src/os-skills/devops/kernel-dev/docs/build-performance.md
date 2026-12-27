@@ -205,8 +205,10 @@ make olddefconfig
 ### 精简内核配置
 
 ```bash
-# 基于当前配置
+# 基于当前配置（清空上游源码树中不存在的发行版证书路径）
 cp /boot/config-$(uname -r) .config
+scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
 
 # 只启用必要选项
 scripts/config --disable CONFIG_DEBUG_INFO
