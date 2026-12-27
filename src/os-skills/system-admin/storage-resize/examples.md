@@ -68,20 +68,31 @@ echo "   OS 识别容量：$OS_SIZE"
 # ========== 步骤 6: 扩容分区 ==========
 echo -e "\n📀 扩容分区..."
 PARTITION=3  # 系统盘通常是分区 3
+PART_DEV="/dev/${DEVICE}p${PARTITION}"
+FS_TYPE=$(lsblk -f "$PART_DEV" --noheadings --output FSTYPE | tr -d ' ')
+case "$FS_TYPE" in
+    xfs|ext4|btrfs) ;;
+    *) echo "❌ 不支持或无法识别 $PART_DEV 的文件系统" >&2; exit 1 ;;
+esac
+# 先确认该路径只有一层挂载，避免按设备过滤时漏掉覆盖它的文件系统。
+if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint /) ||
+    [[ "$MOUNT_TYPES" != "$FS_TYPE" ]] ||
+    ! findmnt --source "$PART_DEV" --mountpoint / --options rw >/dev/null; then
+    echo "❌ $PART_DEV 未以可写方式挂载到 /" >&2
+    exit 1
+fi
 
-growpart /dev/$DEVICE $PARTITION
+growpart "/dev/$DEVICE" "$PARTITION"
 
 # ========== 步骤 7: 扩容文件系统 ==========
 echo -e "\n📁 扩容文件系统..."
 
-# 检测文件系统类型
-FS_TYPE=$(lsblk -f /dev/${DEVICE}p${PARTITION} --noheadings --output FSTYPE | tr -d ' ')
 echo "   文件系统类型：$FS_TYPE"
 
 if [ "$FS_TYPE" = "xfs" ]; then
     xfs_growfs /
 elif [ "$FS_TYPE" = "ext4" ]; then
-    resize2fs /dev/${DEVICE}p${PARTITION}
+    resize2fs "$PART_DEV"
 elif [ "$FS_TYPE" = "btrfs" ]; then
     btrfs filesystem resize max /
 fi
@@ -194,6 +205,13 @@ case "$FS_TYPE" in
         ;;
 esac
 
+# 先确认该路径只有一层挂载，避免按设备过滤时漏掉覆盖它的文件系统。
+if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint "$MOUNTPOINT") ||
+    [[ "$MOUNT_TYPES" != "$FS_TYPE" ]] ||
+    ! findmnt --source "$PART_DEV" --mountpoint "$MOUNTPOINT" --options rw >/dev/null; then
+    echo "❌ $PART_DEV 未以可写方式挂载到 $MOUNTPOINT" >&2
+    exit 1
+fi
 PARTITION_NUM=$(printf '%s\n' "$PART_DEV" | grep -o '[0-9]*$')
 growpart "/dev/$BASE_DEVICE" "$PARTITION_NUM"
 
@@ -208,7 +226,7 @@ fi
 
 # ========== 步骤 7: 验证结果 ==========
 echo -e "\n✅ 扩容完成！验证结果:"
-df -h $MOUNTPOINT
+df -h "$MOUNTPOINT"
 lsblk /dev/$BASE_DEVICE
 ```
 

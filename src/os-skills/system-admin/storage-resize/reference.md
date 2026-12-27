@@ -205,6 +205,13 @@ case "$FS_TYPE" in
     ;;
 esac
 
+# 先确认该路径只有一层挂载，避免按设备过滤时漏掉覆盖它的文件系统。
+if ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint /) ||
+  [[ "$MOUNT_TYPES" != "$FS_TYPE" ]] ||
+  ! findmnt --source "$PART_DEV" --mountpoint / --options rw >/dev/null; then
+  echo "❌ $PART_DEV 未以可写方式挂载到 /" >&2
+  exit 1
+fi
 echo "   根分区：$PART_DEV（$FS_TYPE）"
 growpart /dev/$DEVICE $ROOT_PARTITION
 echo ""
@@ -291,8 +298,8 @@ dumpe2fs -h /dev/nvme0n1p3 | grep "Block count"
 
 **重要注意事项：**
 - `resize2fs` 使用设备路径作为参数
-- EXT4 支持在线扩容和缩容
-- 缩容前必须先卸载文件系统
+- EXT4 支持在线扩容。缩容必须离线进行。
+- 未挂载时 `resize2fs` 可能要求先运行文件系统检查。不要在已挂载的分区上执行修复。
 
 ### Btrfs 文件系统
 
