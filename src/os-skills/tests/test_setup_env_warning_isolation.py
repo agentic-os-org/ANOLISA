@@ -43,10 +43,12 @@ class WarningFixture(unittest.TestCase):
         )
         site_packages = next(self.venv_dir.glob("lib/python*/site-packages"))
         (site_packages / "requests.py").write_text(
-            "import warnings\nwarnings.warn('probe')\n", encoding="utf-8"
+            "import warnings\nwarnings.warn('probe')\nget = HTTPError = object\n", encoding="utf-8"
         )
-        (site_packages / "bs4.py").write_text("", encoding="utf-8")
-        (site_packages / "markdownify.py").write_text("", encoding="utf-8")
+        (site_packages / "bs4.py").write_text("BeautifulSoup = object\n", encoding="utf-8")
+        (site_packages / "markdownify.py").write_text(
+            "markdownify = object\nclass MarkdownConverter:\n    convert_hN = object\n", encoding="utf-8"
+        )
         (site_packages / "marker.txt").write_text("keep\n", encoding="utf-8")
         self.site_packages = site_packages
 
@@ -139,6 +141,36 @@ class WarningIsolationCliTests(WarningFixture):
         result = self._run_check({"PYTHONWARNINGS": "error"})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip(), "NOT_READY")
+
+    def test_setup_and_crawl_check_the_same_converter_api(self):
+        env = {"PATH": os.defpath, "HOME": str(self.home)}
+        check = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import check_docs; "
+            "print(check_docs.check_venv())"
+        )
+        # Older releases import successfully but have no convert_hN hook.
+        for module, content in (
+            (None, ""),
+            ("markdownify", "markdownify = object\nclass MarkdownConverter: pass\n"),
+            ("bs4", ""),
+            ("requests", "get = object\n"),
+        ):
+            with self.subTest(module=module):
+                ready = module is None
+                if module:
+                    path = self.site_packages / (module + ".py")
+                    original = path.read_text(encoding="utf-8")
+                    path.write_text(content, encoding="utf-8")
+                result = self._run_check()
+                crawl = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", check, str(SCRIPTS_DIR)],
+                    env=env, capture_output=True, text=True, timeout=30, check=True,
+                )
+                if module:
+                    path.write_text(original, encoding="utf-8")
+                self.assertEqual(result.returncode, 0 if ready else 1, result.stderr)
+                self.assertEqual(crawl.stdout.strip(), str(ready))
+                self.assertTrue((self.site_packages / "marker.txt").is_file())
 
     def test_check_reports_ready_with_warning_filter_list(self):
         result = self._run_check({"PYTHONWARNINGS": "error::DeprecationWarning"})

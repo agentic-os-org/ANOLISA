@@ -381,7 +381,7 @@ def check_venv() -> bool:
     
     try:
         result = subprocess.run(
-            [str(venv_python), "-c", "import requests, bs4, markdownify"],
+            [str(venv_python), "-c", _load_setup_env_module().VENV_PROBE],
             capture_output=True,
             timeout=5,
             cwd=str(VENV_DIR),

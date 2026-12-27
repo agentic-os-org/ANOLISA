@@ -114,8 +114,9 @@ import setup_env
 
 def install_offline():
     site = next(setup_env.VENV_DIR.glob("lib/python*/site-packages"))
-    for name in ("requests", "bs4", "markdownify"):
-        (site / (name + ".py")).touch()
+    (site / "requests.py").write_text("get = HTTPError = object")
+    (site / "bs4.py").write_text("BeautifulSoup = object")
+    (site / "markdownify.py").write_text("markdownify = object\\nclass MarkdownConverter: convert_hN = object")
     return True
 
 setup_env.install_dependencies = install_offline
