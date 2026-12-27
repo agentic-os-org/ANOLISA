@@ -13,7 +13,7 @@ class HermesSkillsSyncPythonTest(unittest.TestCase):
     def _run_copy_config_templates(self, *options: str) -> str:
         source = SCRIPT.read_text(encoding="utf-8")
         script = source[: source.index("# Helper functions")]
-        for name in ("_replace_env_file", "copy_config_templates"):
+        for name in ("_select_python", "_replace_env_file", "copy_config_templates"):
             start = source.index(f"{name}() {{")
             script += source[start : source.index("\n}", start) + 2] + "\n"
         script += r"""
@@ -76,7 +76,7 @@ copy_config_templates
     def test_hermes_home_option_exports_resolved_path_to_skills_sync(self):
         source = SCRIPT.read_text(encoding="utf-8")
         script = source[: source.index("# Helper functions")]
-        for name in ("_replace_env_file", "copy_config_templates"):
+        for name in ("_select_python", "_replace_env_file", "copy_config_templates"):
             start = source.index(f"{name}() {{")
             script += source[start : source.index("\n}", start) + 2] + "\n"
         script += (

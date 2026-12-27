@@ -41,6 +41,7 @@ def _run_copy_config_templates(
     with_venv: bool = True,
     python_path: str | None = None,
     env: dict[str, str] | None = None,
+    no_venv: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if with_venv:
         venv_python = install_dir / "venv" / "bin" / "python"
@@ -60,7 +61,7 @@ def _run_copy_config_templates(
     harness = root / "run_copy_config_templates.sh"
     harness.write_text(body + extra, encoding="utf-8")
     return subprocess.run(
-        ["bash", str(harness)],
+        ["bash", str(harness)] + (["--no-venv"] if no_venv else []),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -68,6 +69,14 @@ def _run_copy_config_templates(
         preexec_fn=lambda: os.umask(0o022),
         timeout=30,
     )
+
+
+def _write_interpreter_stub(path: Path, label: str, log: Path, *, rc: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sync = f'case "$1" in *"/tools/skills_sync.py") printf "%s:sync\\n" "{label}" >> "{log}"; exit {rc} ;; esac\n'
+    replace = f'printf "%s:replace\\n" "{label}" >> "{log}"\n' + (f"exit {rc}\n" if rc else f'exec "{sys.executable}" "$@"\n')
+    path.write_text("#!/bin/sh\n" + sync + replace, encoding="utf-8")
+    path.chmod(0o755)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX bash and file modes are required")
@@ -344,6 +353,40 @@ class TestHermesPrivateEnvCreation(unittest.TestCase):
             self.assertIn("# Hermes Agent Persona", soul_file.read_text(encoding="utf-8"))
             self.assertEqual(stat.S_IMODE(config_file.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(soul_file.stat().st_mode), 0o600)
+
+    def _run_interpreter_selection(self, *, no_venv: bool, venv_rc: int = 0, python_path: str | None = "managed", path_python: bool = False):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        hermes_home, install_dir = root / "hermes-home", root / "install-dir"
+        (install_dir / "tools").mkdir(parents=True)
+        (install_dir / "tools" / "skills_sync.py").write_text("# stub\n", encoding="utf-8")
+        (install_dir / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
+        (install_dir / "cli-config.yaml.example").write_text("model: test\n", encoding="utf-8")
+        log = root / "calls.log"
+        _write_interpreter_stub(install_dir / "venv" / "bin" / "python", "venv", log, rc=venv_rc)
+        managed = root / "managed" / "python3" if python_path == "managed" else None
+        if managed:
+            _write_interpreter_stub(managed, "managed", log)
+        if path_python:
+            (root / "bin").mkdir()
+            _write_interpreter_stub(root / "bin" / "python3", "path", log)
+        res = _run_copy_config_templates(root, hermes_home, install_dir, with_venv=False, python_path=str(managed) if managed else None,
+            env={"HOME": str(root), "PATH": f"{root / 'bin'}:/usr/bin:/bin" if path_python else "/usr/bin:/bin"}, no_venv=no_venv)
+        return res, log.read_text(encoding="utf-8").splitlines() if log.exists() else [], hermes_home
+
+    def test_config_publish_follows_selected_python(self) -> None:
+        cases = (("no-venv stale venv", {"no_venv": True, "venv_rc": 127}, "managed"), ("no-venv working venv", {"no_venv": True}, "managed"),
+                 ("no-venv path python", {"no_venv": True, "venv_rc": 127, "python_path": None, "path_python": True}, "path"), ("venv mode", {"no_venv": False}, "venv"))
+        for name, kwargs, label in cases:
+            with self.subTest(name):
+                res, calls, hermes_home = self._run_interpreter_selection(**kwargs)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(calls, [f"{label}:replace"] * 3 + [f"{label}:sync"])
+                env_file, config_file, soul_file = hermes_home / ".env", hermes_home / "config.yaml", hermes_home / "SOUL.md"
+                self.assertEqual((env_file.read_text(encoding="utf-8"), config_file.read_text(encoding="utf-8")), ("OPENAI_API_KEY=\n", "model: test\n"))
+                self.assertIn("# Hermes Agent Persona", soul_file.read_text(encoding="utf-8"))
+                self.assertEqual(([(p.is_file() and not p.is_symlink(), stat.S_IMODE(p.stat().st_mode)) for p in (env_file, config_file, soul_file)], [p.name for p in hermes_home.iterdir() if p.name.startswith(".") and p.name != ".env"]), ([(True, 0o600)] * 3, []))
 
 
 if __name__ == "__main__":

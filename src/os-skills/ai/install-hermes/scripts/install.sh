@@ -1709,20 +1709,28 @@ setup_path() {
     log_success "hermes command ready"
 }
 
-_replace_env_file() {
-    local src="$1"
-    local dst="$2"
+_select_python() {
     local py=""
 
-    if [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+    if [ "${USE_VENV:-true}" != false ] && [ -f "$INSTALL_DIR/venv/bin/python" ] && [ -x "$INSTALL_DIR/venv/bin/python" ]; then
         py="$INSTALL_DIR/venv/bin/python"
-    elif [ -n "${PYTHON_PATH:-}" ] && [ -x "$PYTHON_PATH" ]; then
+    elif [ -n "${PYTHON_PATH:-}" ] && [ -f "$PYTHON_PATH" ] && [ -x "$PYTHON_PATH" ]; then
         py="$PYTHON_PATH"
     elif command -v python3 >/dev/null 2>&1; then
         py="$(command -v python3)"
     elif command -v python >/dev/null 2>&1; then
         py="$(command -v python)"
     fi
+
+    printf '%s' "$py"
+}
+
+_replace_env_file() {
+    local src="$1"
+    local dst="$2"
+    local py=""
+
+    py="$(_select_python)"
 
     if [ -n "$py" ]; then
         "$py" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$src" "$dst"
@@ -1863,11 +1871,9 @@ SOUL_EOF
 
     # Seed bundled skills into ~/.hermes/skills/ (manifest-based, one-time per skill)
     log_info "Syncing bundled skills to ~/.hermes/skills/ ..."
-    local sync_python="$INSTALL_DIR/venv/bin/python"
-    if [ "$USE_VENV" = false ]; then
-        sync_python="$PYTHON_PATH"
-    fi
-    if "$sync_python" "$INSTALL_DIR/tools/skills_sync.py" 2>/dev/null; then
+    local sync_python
+    sync_python="$(_select_python)"
+    if [ -n "$sync_python" ] && "$sync_python" "$INSTALL_DIR/tools/skills_sync.py" 2>/dev/null; then
         log_success "Skills synced to ~/.hermes/skills/"
     else
         # Fallback: simple directory copy if Python sync fails
