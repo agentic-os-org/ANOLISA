@@ -1296,6 +1296,13 @@ docker info
 
 确认 Docker daemon 正在运行，并且当前用户有权限访问。
 
+运行 `evaluate` 时若未指定 `DOCKER_HOST`，可用 `docker context show` 核对上下文。
+runner 优先读取 `DOCKER_CONTEXT`，再查当前客户端配置
+（`$DOCKER_CONFIG/config.json`，默认 `~/.docker/config.json`）。若上下文为
+`rootless` 且 `/run/user/<uid>/docker.sock` 已存在，runner 仅在本次评测中使用
+该套接字。切换到输出目录前会先确定 `DOCKER_CONFIG` 的绝对路径。指定目录没有
+配置文件且没有设置上下文时使用默认上下文。自定义端点请显式设置 `DOCKER_HOST`。
+
 ### 磁盘空间不足
 
 SWE-bench 镜像、容器和工作区会占用较多空间。检查空间：
