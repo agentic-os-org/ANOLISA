@@ -1514,3 +1514,105 @@ async fn structured_transport_failure_is_terminal_and_does_not_echo_upstream_err
     );
     assert!(!format!("{events:?}").contains("canary"));
 }
+
+/// Replay the wire-captured unframed SysOM gateway error from #8908: HTTP 200
+/// with a bare JSON object, no SSE framing, and no trailing newline.
+#[tokio::test]
+async fn unframed_sysom_gateway_error_fails_stream_without_leaking_payload() {
+    let payload = r#"{"code":"Sysom.Arrearage","message":"secret-canary","data":{},"request_id":"01A167EF-1BD5-5562-A15D-A347667D33BB","httpStatusCode":400}"#;
+    let bytes: SysomByteStream =
+        Box::pin(futures::stream::iter([Ok(payload.as_bytes().to_vec())]));
+    let events: Vec<_> = sysom_event_stream(bytes, Arc::new(AtomicBool::new(false)))
+        .collect()
+        .await;
+
+    match events.as_slice() {
+        [GenerateEvent::Error(message)] => {
+            assert!(message.contains("Sysom.Arrearage"), "{message}");
+            assert!(
+                message.contains(&format!("{} byte payload", payload.len())),
+                "{message}"
+            );
+            assert!(!message.contains("secret-canary"), "{message}");
+            assert!(!message.contains("01A167EF"), "{message}");
+        }
+        other => panic!("expected a single error event, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unframed_error_json_enforces_allowlist_and_ignores_non_errors() {
+    // Unknown codes still fail the turn, bounded and without payload bytes.
+    for payload in [
+        r#"{"code":"sk-secret-canary","message":"boom"}"#,
+        r#"{"error":{"code":"10.0.0.7","message":"secret-canary"}}"#,
+    ] {
+        let bytes: SysomByteStream =
+            Box::pin(futures::stream::iter([Ok(payload.as_bytes().to_vec())]));
+        let events: Vec<_> = sysom_event_stream(bytes, Arc::new(AtomicBool::new(false)))
+            .collect()
+            .await;
+        match events.as_slice() {
+            [GenerateEvent::Error(message)] => {
+                assert!(
+                    message.contains("no recognizable provider error code"),
+                    "payload {payload}: {message}"
+                );
+                assert!(!message.contains("canary"), "{message}");
+                assert!(!message.contains("10.0.0.7"), "{message}");
+            }
+            other => panic!("payload {payload} should fail stream, got {other:?}"),
+        }
+    }
+
+    // Alternate error code field names must still trigger failure.
+    for (payload, expected_code) in [
+        (
+            r#"{"Code":"Forbidden","message":"secret-canary"}"#,
+            "Forbidden",
+        ),
+        (
+            r#"{"error_code":"Throttling.Api","message":"secret-canary"}"#,
+            "Throttling.Api",
+        ),
+        (
+            r#"{"errorCode":"InvalidApiKey","message":"secret-canary"}"#,
+            "InvalidApiKey",
+        ),
+        (
+            r#"{"error":{"code":"Sysom.Arrearage","message":"secret-canary"}}"#,
+            "Sysom.Arrearage",
+        ),
+    ] {
+        let bytes: SysomByteStream =
+            Box::pin(futures::stream::iter([Ok(payload.as_bytes().to_vec())]));
+        let events: Vec<_> = sysom_event_stream(bytes, Arc::new(AtomicBool::new(false)))
+            .collect()
+            .await;
+        assert!(
+            matches!(events.as_slice(), [GenerateEvent::Error(msg)] if msg.contains(expected_code) && !msg.contains("canary")),
+            "payload {payload} should emit redacted {expected_code}, got {events:?}"
+        );
+    }
+
+    // SSE comments, framed non-OK events, blank/missing code, and JSON carrying
+    // `choices` must stay ignored rather than turning into spurious errors.
+    for block in [
+        ": keep-alive",
+        "   ",
+        r#"{"code":"ok","choices":[]}"#,
+        r#"{"code":"   ","message":"empty"}"#,
+        r#"{"status":"ok"}"#,
+        r#"{"code":400,"message":"non-string"}"#,
+        "event: ping\ndata: {\"code\":\"Sysom.Arrearage\"}",
+    ] {
+        let mut state = SseParseState::default();
+        let events = parse_sysom_sse_events(block, &mut state).expect("ignored block");
+        assert!(
+            events.is_empty(),
+            "block {block:?} must be ignored, got {events:?}"
+        );
+        assert!(!state.message_ended, "block {block:?} must not end message");
+        assert!(!state.stream_ended, "block {block:?} must not end stream");
+    }
+}
