@@ -696,4 +696,5 @@ git commit -m "Initial kernel module"
 **dist 字段**: alnx4
 **软件仓库 (x86_64)**: https://mirrors.aliyun.com/alinux/4/updates/x86_64/os/Packages/
 **软件仓库 (aarch64)**: https://mirrors.aliyun.com/alinux/4/updates/aarch64/os/Packages/
+**源码包 (SRPM)**: https://mirrors.aliyun.com/alinux/4/updates/source/Packages/
 **最后更新**: 2026-03-17

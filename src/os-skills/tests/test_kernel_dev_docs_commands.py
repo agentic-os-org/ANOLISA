@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -44,6 +46,42 @@ class TestKernelDevDocsCommands(unittest.TestCase):
 
     def test_repository_docs_pass(self) -> None:
         self.assertEqual(self.validator.validate(), [])
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_manual_srpm_download_uses_source_repo_and_selected_release(self) -> None:
+        guide = SCRIPT.parents[1] / "examples/build-kernel.md"
+        lines = guide.read_text(encoding="utf-8").splitlines()
+        (download,) = (
+            s.lstrip("# ")
+            for s in lines
+            if s.lstrip("# ").startswith("wget ") and ".src.rpm" in s
+        )
+        (filename,) = (s for s in lines if s.startswith("srpm="))
+        script = "\n".join(
+            [
+                'wget() { printf "%s\\n" "$@"; }',
+                download,
+                filename,
+                'printf "%s\\n" "$srpm"',
+            ]
+        )
+        for release in ("6.6.102-5.2.alnx4", "6.6.102-9.3.alnx4"):
+            with self.subTest(release=release):
+                output = subprocess.check_output(
+                    [shutil.which("bash"), "-euc", script],
+                    env={"PATH": "/nonexistent", "release": release},
+                    text=True,
+                    timeout=5,
+                )
+                rpm = f"kernel-{release}.src.rpm"
+                self.assertEqual(
+                    output.splitlines(),
+                    [
+                        "--no-clobber",
+                        f"https://mirrors.aliyun.com/alinux/4/updates/source/Packages/{rpm}",
+                        rpm,
+                    ],
+                )
 
     def test_forbidden_patterns_are_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
