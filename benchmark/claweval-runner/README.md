@@ -954,7 +954,7 @@ when home is available, anchoring `./~/...`, Windows `~user`, and POSIX `~\...` 
 control characters, directory-only syntax, directories, broken symlinks, non-regular
 files, non-directory ancestors, and non-object `--env-snapshot` payloads). The task YAML
 must match the `task_id` in the trace header. A mismatch reports
-both IDs and preserves the trace. If a regrade fails without replacing the trace,
+both IDs and preserves the trace. Saved diagnostics are matched to the task ID and, when present, the trial ID. A report with a different trial ID is ignored in table and structured output, so it cannot change the recorded grade or `failure_distribution`. Reports without `trial_id` remain compatible with legacy archives, and matching reports continue to contribute diagnostics. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
 If the previous grade recorded judge calls, configure a judge again

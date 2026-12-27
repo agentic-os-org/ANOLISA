@@ -77,6 +77,14 @@ def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | 
     # Older reports may omit task_id. Do not attach an explicit mismatch.
     if report.get("task_id", task_id) != task_id:
         return None
+    # A report can have the right task and trace filename while carrying a
+    # diagnosis from a different trial. Keep legacy reports without an
+    # explicit trial_id usable, but never attach an explicit mismatch.
+    saved_trial_id = report.get("trial_id")
+    if isinstance(saved_trial_id, str) and saved_trial_id:
+        expected_trial_id = extract_trial_hash(trial.get("trace", ""))
+        if expected_trial_id and saved_trial_id != expected_trial_id:
+            return None
     passed = trial.get("passed")
     status = report.get("status")
     # Both exporters interpret every non-success report as a diagnostic,
