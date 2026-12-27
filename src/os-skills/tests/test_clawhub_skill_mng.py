@@ -157,7 +157,11 @@ class TestClawhubSkillMng(unittest.TestCase):
 
     def test_empty_array_expansions_are_guarded(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")
-        for match in re.finditer(r"\$\{args\[@\][^}]*\}", text):
+        matches = list(
+            re.finditer(r"\$\{#?[A-Za-z_][A-Za-z0-9_]*\[@\][^}]*\}", text)
+        )
+        self.assertTrue(matches, "expected at least one array expansion")
+        for match in matches:
             self.assertIn(
                 "+",
                 match.group(0),
@@ -198,6 +202,92 @@ class TestClawhubSkillMng(unittest.TestCase):
         self.assertEqual(calls[0].count("--registry"), 1)
         self.assertIn("/tmp/skills", calls[0])
         self.assertIn("https://example.test", calls[0])
+
+    def test_leading_dir_and_registry_flags_are_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            expected_dir = f"{root}/.copilot-shell/skills"
+            cases = (
+                (
+                    ("--dir", "/custom", "search", "demo"),
+                    "--dir /custom search demo --registry https://cn.clawhub-mirror.com",
+                ),
+                (
+                    ("--dir=/custom", "search", "demo"),
+                    "--dir=/custom search demo --registry https://cn.clawhub-mirror.com",
+                ),
+                (
+                    ("--registry", "https://custom.test", "install", "demo"),
+                    f"--registry https://custom.test install demo --dir {expected_dir}",
+                ),
+                (
+                    ("--registry=https://custom.test", "install", "demo"),
+                    f"--registry=https://custom.test install demo --dir {expected_dir}",
+                ),
+            )
+            for args, expected in cases:
+                with self.subTest(args=args):
+                    proc, calls = run_wrapper(root, self.bash, *args)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(calls, [expected])
+
+    def test_leading_global_flags_and_help_skip_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cases = (
+                ("--no-input", "login", "--token", "clh_x"),
+                ("--workdir", "/tmp", "whoami"),
+                ("--site", "https://clawhub.ai", "logout"),
+                ("search", "--help"),
+                ("install", "-h"),
+                ("--no-input",),
+                ("--no-input", "--version"),
+            )
+            for args in cases:
+                with self.subTest(args=args):
+                    proc, calls = run_wrapper(root, self.bash, *args)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(calls, [" ".join(args)])
+
+    def test_double_dash_inserts_defaults_before_operands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            expected_dir = f"{root}/.copilot-shell/skills"
+            cases = (
+                (
+                    ("search", "--", "--dir"),
+                    f"search --dir {expected_dir} --registry https://cn.clawhub-mirror.com -- --dir",
+                ),
+                (
+                    ("search", "--", "-foo"),
+                    f"search --dir {expected_dir} --registry https://cn.clawhub-mirror.com -- -foo",
+                ),
+                (
+                    ("--dir", "/custom", "search", "--", "--registry"),
+                    "--dir /custom search --registry https://cn.clawhub-mirror.com -- --registry",
+                ),
+            )
+            for args, expected in cases:
+                with self.subTest(args=args):
+                    proc, calls = run_wrapper(root, self.bash, *args)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(calls, [expected])
+
+    def test_subcommand_version_flag_still_injects_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            expected_dir = f"{root}/.copilot-shell/skills"
+            proc, calls = run_wrapper(
+                root, self.bash, "inspect", "demo", "--version", "1.2.0"
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            calls,
+            [
+                f"inspect demo --version 1.2.0 --dir {expected_dir} "
+                "--registry https://cn.clawhub-mirror.com"
+            ],
+        )
 
     def test_missing_command_returns_usage_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

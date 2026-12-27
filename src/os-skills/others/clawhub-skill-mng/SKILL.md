@@ -30,11 +30,12 @@ clawhub search <关键词>
 clawhub search <关键词> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
 ```
 
-也可以使用包装脚本自动补齐参数：
+也可以使用包装脚本自动补齐缺失的 `--dir` 和 `--registry` 参数（识别前置 `--no-input`、`--workdir`、`--site`、`--dir`、`--registry` 等全局选项，跳过认证/版本/`--help` 命令，并在 `--` 之前插入默认参数）：
 
 ```bash
 ./scripts/clawhub.sh search <关键词>
 ./scripts/clawhub.sh uninstall <slug> --yes
+./scripts/clawhub.sh --no-input login --token clh_xxx
 ```
 
 完整命令清单见 [references/command-reference.md](references/command-reference.md)。
