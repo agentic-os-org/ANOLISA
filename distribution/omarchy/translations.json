@@ -10,6 +10,7 @@
     "Response confirmed by user": "用户确认收到回答",
     "Connection failure reported by user": "用户报告连接失败",
     "Manually configured; connection not verified": "已手动确认，连接待验证",
+    "Model configuration not confirmed": "模型配置待确认",
     "Skipped; set up later": "已跳过，可补配",
     "Configured; connection not verified": "已处理，连接待验证",
     "Not configured": "待设置",

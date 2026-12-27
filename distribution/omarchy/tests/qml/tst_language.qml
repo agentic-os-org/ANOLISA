@@ -81,6 +81,19 @@ TestCase {
         panel.report = report("zh-CN")
         compare(panel.choiceLabel({choice: "configure"}), "已处理，连接待验证")
     }
+    function test_cosh_confirmation() {
+        var cosh = {choice: "configure", reported_configured: false}
+        compare(panel.choiceLabel(cosh), "Model configuration not confirmed")
+        compare(panel.choiceLabel({choice: "configure", reported_configured: true}),
+                "Manually configured; connection not verified")
+        compare(panel.choiceLabel({choice: "skipped", reported_configured: false}),
+                "Skipped; set up later")
+        cosh.verification = {result: "passed", checked_at: "2026-01-01"}
+        compare(panel.choiceLabel(cosh), "Response confirmed by user · 2026-01-01")
+        panel.report = report("zh-CN")
+        compare(panel.choiceLabel({choice: "configure", reported_configured: false}),
+                "模型配置待确认")
+    }
     function test_error_translation() {
         panel.failure = "Cannot read status. Refresh or run diagnostics."
         compare(findChild(panel, "failureMessage").text, panel.failure)

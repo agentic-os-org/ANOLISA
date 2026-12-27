@@ -52,6 +52,8 @@ Rectangle {
                 + " · " + value.verification.checked_at
         if (value.reported_configured) return panel.tr("Manually configured; connection not verified")
         if (value.choice === "skipped") return panel.tr("Skipped; set up later")
+        if (value.choice === "configure" && value.reported_configured === false)
+            return panel.tr("Model configuration not confirmed")
         if (value.choice === "configure") return panel.tr("Configured; connection not verified")
         return panel.tr("Not configured")
     }
