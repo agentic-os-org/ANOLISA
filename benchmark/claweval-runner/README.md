@@ -1296,6 +1296,8 @@ classification for that trial.
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
 grouped display stays unchanged. JSON includes task metadata and `directory_name`.
+Top-level fields can share a common indentation in `task.yaml`. Nested fields
+with the same names do not override the inventory metadata.
 Names mode emits exact directory names for `--tasks-file`, including when a YAML's
 `task_id` differs from its directory. Empty selections produce `[]` JSON or an empty
 names stream. Both machine formats write UTF-8, including when the console's default
