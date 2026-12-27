@@ -8,14 +8,20 @@ diagnostics.
 
 - [ ] Privileges confirmed for the dump options in use (`SELECT`,
       `SHOW DATABASES`, `SHOW VIEW`, `TRIGGER`, `EVENT`, `RELOAD`,
-      `REPLICATION CLIENT`; `RELOAD` or `FLUSH_TABLES` additionally
-      required with `--single-transaction` when `gtid_mode=ON` and
-      `--set-gtid-purged=ON|AUTO` on 8.0.32+; `PROCESS` on 8.0.21+
-      unless `--no-tablespaces`) - a dump that dies mid-way on a missing
-      grant is the failure mode this checklist exists to prevent
-- [ ] No long write transactions in flight
-      (`information_schema.innodb_trx`, needs `PROCESS`) - they extend
-      the FTWRL window when `--source-data`/`--master-data` is used
+      `REPLICATION CLIENT`, and `PROCESS` on 8.0.21+ unless
+      `--no-tablespaces` is used).
+- [ ] Compare `mysqldump --version` on the dump host with `SELECT VERSION()`
+      on the source. For `--source-data`, use matching MySQL client and
+      server series (8.0 or 8.4) before taking a lock.
+- [ ] Verify `RELOAD` or `FLUSH_TABLES` for the GTID seed. MySQL 8.0.32
+      requires a flush privilege even for `--single-transaction` alone.
+      On 8.0.33+ check it with `gtid_mode=ON` and `--set-gtid-purged=ON`
+      or `AUTO`. Include `COMMENTED` on MySQL 8.0.33 and 8.4.
+- [ ] Review active queries in the processlist and long transactions
+      (`information_schema.innodb_trx`, needs `PROCESS`). A busy table
+      can delay the initial flush. Confirm the server can tolerate the
+      global read lock (FTWRL) for either example, including GTID seeding
+      without `--source-data`.
 - [ ] No DDL planned during the dump window (`ALTER/CREATE/DROP/RENAME/
       TRUNCATE TABLE` break the consistent read: contents can be wrong
       or the dump can fail) - online DDL scheduled? say so and reschedule
@@ -23,8 +29,7 @@ diagnostics.
       (`--source-data=2` on MySQL 8.0.26+ clients, `--master-data=2` on
       MariaDB and MySQL < 8.0.26) - omit it only on a server with
       `@@log_bin = OFF`, or deliberately in the GTID seeding form
-      (`--set-gtid-purged=ON`, where the anchor is the dump's GTID set -
-      adding `--source-data` back would re-introduce the FTWRL window)
+      (`--set-gtid-purged=ON`, where the anchor is the dump's GTID set)
 - [ ] `--single-transaction` used for InnoDB; if any MyISAM tables are in
       scope, their inconsistency window is stated to the user
 - [ ] Storage engine mix checked (`information_schema.tables` GROUP BY
