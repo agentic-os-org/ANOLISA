@@ -136,6 +136,7 @@ def run_verify_env(
     empty_module=False,
     make_log=None,
     rpm_missing=(),
+    env_extra=None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
     if rpm_missing:
@@ -175,7 +176,7 @@ def run_verify_env(
         stub.write_text(
             "#!/bin/sh\n"
             'if [ "$1" = "--version" ]; then\n'
-            f"  echo {shlex.quote(banner)}\n"
+            f"  printf '%s\\n' {shlex.quote(banner)}\n"
             f"  exit {status}\n"
             "fi\n" + stub.read_text(encoding="utf-8"),
             encoding="utf-8",
@@ -198,6 +199,8 @@ def run_verify_env(
         "LC_ALL": "C",
         "TERM": "dumb",
     }
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         [bash, str(script)],
         cwd=str(root),
@@ -281,6 +284,34 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
             self.check_probe("gcc", "unknown compiler 14.0", 0, "GCC >= 10.0")
         with self.subTest(tool="make"):
             self.check_probe("make", "GNU Make unknown", 0, "Make >= 4.0")
+
+    def test_build_dir_backslash_escapes_are_printed_literally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            build_dir = root / "build\\nINJECTED"
+            build_dir.mkdir()
+            (build_dir / "Makefile").write_text("# stub kbuild\n", encoding="utf-8")
+            (build_dir / "Module.symvers").write_text("", encoding="utf-8")
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                env_extra={"KERNEL_BUILD_DIR": str(build_dir)},
+            )
+        self.assertIn(f"Build directory exists: {build_dir}", proc.stdout)
+        self.assertNotIn("\nINJECTED", proc.stdout)
+
+    def test_tool_version_backslash_escapes_are_printed_literally(self) -> None:
+        banner = "gcc (GCC) 12.3.1 \\033[31mred\\033[0m"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_verify_env(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                probe=("gcc", banner, 0),
+            )
+        self.assertIn(f"GCC: {banner}", proc.stdout)
+        self.assertNotIn("\x1b[31mred", proc.stdout)
 
     def test_dangling_build_symlink_does_not_report_build_dir_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
