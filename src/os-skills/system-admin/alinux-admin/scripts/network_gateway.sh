@@ -26,8 +26,14 @@ is_ipv4() {
 }
 
 default_gateway() {
-    local gateway
-    gateway="$(ip route show default | awk '/^default via / {print $3; exit}')"
+    local gateway rc
+    # Drain the route dump so an early awk exit cannot give ip a SIGPIPE.
+    # Bash may clear errexit inside command substitutions.
+    gateway="$(ip route show default | awk '/^default via / && !found {print $3; found=1}')" || {
+        rc=$?
+        printf 'Error: default route lookup failed (status %d)\n' "$rc" >&2
+        return "$rc"
+    }
     if [ -z "$gateway" ] || ! is_ipv4 "$gateway"; then
         echo "Error: no IPv4 default gateway found" >&2
         return 1
@@ -37,7 +43,7 @@ default_gateway() {
 
 ping_gateway() {
     local gateway
-    gateway="$(default_gateway)"
+    gateway="$(default_gateway)" || return "$?"
     echo "Default gateway: $gateway"
     ping -c "$PING_COUNT" "$gateway"
 }
