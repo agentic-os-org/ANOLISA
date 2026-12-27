@@ -63,11 +63,21 @@ def _load_yaml_simple(path: Path) -> dict:
     import re
 
     result = {}
+    root_indent = None
     with open(path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.rstrip()
-            if not line or line.startswith("#"):
+            content = line.lstrip(" ")
+            if not content or content.startswith("#"):
                 continue
+            if root_indent is None:
+                # A document marker or directive does not set the mapping depth.
+                if line.startswith("%") or re.match(r"^---(?:\s|$)", line):
+                    continue
+                root_indent = len(line) - len(content)
+            if len(line) - len(content) != root_indent:
+                continue
+            line = content
             # Normalize quoted top-level keys without touching nested mappings.
             line = re.sub(r"""^(['"])(\w+)\1[ \t]*:""", r"\2:", line)
             # Stop at nested structures (prompt:, tools:, services:, etc.)
