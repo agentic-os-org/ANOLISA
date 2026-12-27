@@ -259,6 +259,9 @@ ls -l /lib/modules/$KERNEL_VER/build
 gcc --version
 # setup.sh、check-env.sh 和 verify-env.sh 要求 GCC >= 10.0。
 # 已安装新版但检查仍失败时，用 command -v gcc 确认 PATH 中优先使用的编译器。
+# 仅在编译 GCC 插件时需要匹配当前 GCC 的插件开发包。verify-env.sh 检查
+# $(gcc -print-file-name=plugin)/include 下的 gcc-plugin.h 和 plugin-version.h，
+# 缺少时仅警告，不影响普通模块的试编译。
 
 # 检查 Make 版本
 make --version

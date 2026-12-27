@@ -132,6 +132,7 @@ def run_verify_env(
     bash: str,
     *,
     build_dir_mode: str,
+    plugin_headers=("gcc-plugin.h", "plugin-version.h"),
     probe=None,
     empty_module=False,
     make_log=None,
@@ -139,6 +140,11 @@ def run_verify_env(
     env_extra=None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
+    include = root / "gcc-plugin" / "include"
+    if plugin_headers:
+        include.mkdir()
+    for header in plugin_headers:
+        (include / header).write_text("/* plugin header */\n", encoding="utf-8")
     if rpm_missing:
         rpm = bindir / "rpm"
         cases = "".join(f"    {shlex.quote(pkg)}) exit 1 ;;\n" for pkg in rpm_missing)
@@ -233,7 +239,23 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Build directory exists:", proc.stdout)
         self.assertIn("Kbuild Makefile exists", proc.stdout)
+        self.assertIn("GCC plugin headers available", proc.stdout)
         self.assertIn("Environment is ready for kernel development", proc.stdout)
+
+    def test_incomplete_gcc_plugin_headers_warn_without_blocking_module_build(self):
+        for headers in ((), ("gcc-plugin.h",), ("plugin-version.h",)):
+            with self.subTest(headers=headers), tempfile.TemporaryDirectory() as tmp:
+                proc = run_verify_env(
+                    Path(tmp).resolve(),
+                    self.bash,
+                    build_dir_mode="valid_symlink",
+                    plugin_headers=headers,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("GCC plugin headers not found (optional)", proc.stdout)
+                self.assertNotIn("GCC plugins available", proc.stdout)
+                self.assertNotIn("GCC plugin headers available", proc.stdout)
+                self.assertIn("Test module compiled successfully", proc.stdout)
 
     def test_empty_module_is_not_a_successful_build(self):
         with tempfile.TemporaryDirectory() as tmp:
