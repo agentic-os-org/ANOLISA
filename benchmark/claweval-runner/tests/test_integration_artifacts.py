@@ -762,7 +762,7 @@ def test_pytest_report_preserves_integration_config(tmp_path, monkeypatch, capsy
     if kind == "direct":
         report = config
     elif kind == "relative":
-        report = Path(config.name)
+        report = Path("..") / config.name
     elif kind == "separate":
         report.write_bytes(config.read_bytes())
     else:

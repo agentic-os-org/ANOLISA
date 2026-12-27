@@ -260,6 +260,18 @@ def _cleanup_old_traces(keep_latest: int = 1):
     print(f"✅ 保留最新 {keep_latest} 个目录")
 
 
+def _default_config_path() -> str:
+    """Return the default claw-eval config path anchored to CLAW_EVAL_DIR."""
+    return str(CLAW_EVAL_DIR / "config.yaml")
+
+
+def _anchor_report_path(report_file: str) -> str:
+    """Validate and anchor a pytest report path to the caller's working directory."""
+    validated = _validate_file_path(report_file, label="--report")
+    # Preserve symlinks while anchoring relative paths before pytest changes cwd.
+    return str(Path(validated).absolute())
+
+
 def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     """Run the full pytest test suite.
 
@@ -282,8 +294,9 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
         "-rs",  # show skip reasons
     ]
 
-    if report_file:
-        cmd.extend(["--json-report", f"--json-report-file={report_file}"])
+    if report_file is not None:
+        report_path = _anchor_report_path(report_file)
+        cmd.extend(["--json-report", f"--json-report-file={report_path}"])
 
     print(f"\n🔍 运行: {' '.join(cmd)}")
     print(f"📂 工作目录: {_REPO_ROOT}")
@@ -542,7 +555,7 @@ def main():
                         help=f"每任务重复次数 (默认: {DEFAULT_TRIALS}，同 task 内 trials 串行执行)")
     parser.add_argument("--sandbox", action="store_true", default=True,
                         help="使用沙盒模式 (默认)")
-    parser.add_argument("--config", default="claw-eval/config.yaml",
+    parser.add_argument("--config", default=None,
                         help="配置文件路径 (默认: claw-eval/config.yaml)")
 
     # Advanced options
@@ -576,14 +589,15 @@ def main():
     if args.keep_traces < 0:
         parser.error("--keep-traces 必须为非负整数")
     try:
-        resolved_config = _resolve_config(args.config)
+        config_arg = _default_config_path() if args.config is None else args.config
+        resolved_config = _resolve_config(config_arg)
         report_file = _validate_file_path(args.report, label="--report") if args.report is not None else None
     except ValueError as error:
         parser.error(str(error))
 
     if report_file and resolved_config and not args.no_pytest:
-        # pytest writes relative paths from its subprocess working directory.
-        target = _REPO_ROOT / report_file
+        # _run_pytest() anchors relative report paths to the caller's working directory.
+        target = Path(report_file).absolute()
         try:
             if target.resolve() == Path(resolved_config) or target.samefile(resolved_config):
                 parser.error("--report would overwrite --config")
