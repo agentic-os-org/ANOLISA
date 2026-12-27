@@ -124,6 +124,36 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
                     self.assertIn(f"'/{name}/*'", excludes)
                     self.assertNotIn(f"/{name}", excludes)
 
+    def test_restic_retention_targets_the_matching_system_backup(self) -> None:
+        self._stub("restic", 'echo "$*" >> "$LOG"')
+        for tag, script in (
+            ("full-system", _block("备份整个系统") + "\n" + _block("快照清理策略")),
+            ("scheduled", _block("自动化系统备份脚本")),
+        ):
+            with self.subTest(tag=tag):
+                self.log.write_text("")
+                result = self._run(script, {"RESTIC_HOST": "backup-node"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.log.read_text().splitlines()
+                (backup,) = [line.split() for line in calls if "backup" in line.split()]
+                (forget,) = [line.split() for line in calls if "forget" in line.split()]
+                self.assertEqual(backup[backup.index("backup") + 1], "/")
+                for args in (backup, forget):
+                    self.assertIn("--tag", args)
+                    self.assertEqual(args[args.index("--tag") + 1], tag)
+                    self.assertIn("--host", args)
+                    self.assertEqual(args[args.index("--host") + 1], "backup-node")
+                self.assertIn("--path", forget)
+                self.assertEqual(forget[forget.index("--path") + 1], "/")
+                self.assertEqual("--dry-run" in forget, tag == "full-system")
+
+    def test_scheduled_backup_stops_if_host_is_empty(self) -> None:
+        self._stub("uname", "exit 0")
+        self._stub("restic", 'echo "$*" >> "$LOG"')
+        result = self._run(_block("自动化系统备份脚本"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.log.read_text(), "")
+
     def _run_image(self, *, restore=False, confirm="YES") -> subprocess.CompletedProcess:
         self._stub("lsblk", "exit 0")
         self._stub("fdisk", "exit 0")
