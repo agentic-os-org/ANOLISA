@@ -27,11 +27,48 @@ usage() {
 _has_forbidden_control() {
   # HT, LF and CR may pad a field. C1 needs its UTF-8 lead byte so that
   # continuation bytes in ordinary multilingual names never match alone.
+  local LC_ALL=C
   case "$1" in
     *[$'\x01'-$'\x08']*|*[$'\x0e'-$'\x1f']*|*[$'\v\f\x7f']*) return 0 ;;
     *$'\xc2'[$'\x80'-$'\x9f']*) return 0 ;;
   esac
   return 1
+}
+
+_has_invalid_utf8() {
+  # Match complete UTF-8 sequences bytewise, even on Bash 3.2. Raw single-byte
+  # C1 and other malformed UTF-8 are rejected before any install side effect.
+  local LC_ALL=C
+  local value="$1"
+  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in [$'\x80'-$'\xbf']) ;; *) return 0 ;; esac
+      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+        code=$(printf '%d' "'$byte")
+        { [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; } && return 0
+        lo=0; hi=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x01'-$'\x7f']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lo=160; hi=191 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lo=128; hi=159 ;;
+        $'\xf0') need=3; lo=144; hi=191 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lo=128; hi=143 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ "$need" -eq 0 ] && return 1
+  return 0
 }
 
 _has_unicode_space() {
@@ -48,12 +85,16 @@ _has_unicode_space() {
 }
 
 _validate_and_trim() {
-  # Match complete UTF-8 sequences bytewise, even on Bash 3.2. Check the
-  # original argument before stripping the four allowed padding characters.
+  # Check the original argument before stripping the four allowed padding
+  # characters. Return 2 for malformed UTF-8 so callers can keep the template
+  # diagnostic used by the config renderer.
   local LC_ALL=C
   local _var="$1"
   local _val="$2"
   local _ws=$' \t\r\n'
+  if _has_invalid_utf8 "$_val"; then
+    return 2
+  fi
   if _has_forbidden_control "$_val" || _has_unicode_space "$_val"; then
     return 1
   fi
@@ -72,9 +113,30 @@ _reject_field() {
   exit 1
 }
 
+_reject_invalid_utf8() {
+  local template="${SKILL_DIR:+$SKILL_DIR/reference/}$1"
+  printf '%s: invalid UTF-8 surrogate at %s\n' "$template" "$2" >&2
+  exit 1
+}
+
+_validate_or_reject() {
+  local _var="$1"
+  local _raw="$2"
+  local _label="$3"
+  local _template="$4"
+  local _field="$5"
+  local _rc=0
+  _validate_and_trim "$_var" "$_raw" || _rc=$?
+  if [ "$_rc" -eq 2 ]; then
+    _reject_invalid_utf8 "$_template" "$_field"
+  elif [ "$_rc" -ne 0 ]; then
+    _reject_field "$_label"
+  fi
+}
+
 _set_model_name() {
   local raw="${1-}"
-  _validate_and_trim MODEL_NAME "$raw" || _reject_field "模型名称"
+  _validate_or_reject MODEL_NAME "$raw" "模型名称" "active_model.json" "model"
   if [[ -n "$raw" && -z "$MODEL_NAME" ]]; then
     echo "错误: 模型名称不能为空白字符，请检查" >&2
     exit 1
@@ -92,9 +154,9 @@ if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
   exit 1
 fi
 
-_validate_and_trim DASHSCOPE_API_KEY "$1" || _reject_field "百炼 API Key"
-_validate_and_trim DINGTALK_CLIENT_ID "$2" || _reject_field "钉钉 Client ID"
-_validate_and_trim DINGTALK_CLIENT_SECRET "$3" || _reject_field "钉钉 Client Secret"
+_validate_or_reject DASHSCOPE_API_KEY "$1" "百炼 API Key" "dashscope.json" "api_key"
+_validate_or_reject DINGTALK_CLIENT_ID "$2" "钉钉 Client ID" "config.json.example" "channels.dingtalk.client_id"
+_validate_or_reject DINGTALK_CLIENT_SECRET "$3" "钉钉 Client Secret" "config.json.example" "channels.dingtalk.client_secret"
 
 if [ -z "$DASHSCOPE_API_KEY" ] ||
    [ -z "$DINGTALK_CLIENT_ID" ] ||
@@ -117,37 +179,10 @@ SECRET_DIR="$HOME/.qwenpaw.secret"
 
 _has_control_chars() {
   local value="$1" LC_ALL=C
-  [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
-  [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
-  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
-  while [ "$i" -lt "$len" ]; do
-    byte="${value:i:1}"
-    if [ "$need" -gt 0 ]; then
-      case "$byte" in [$'\x80'-$'\xbf']) ;; *) return 0 ;; esac
-      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
-        code=$(printf '%d' "'$byte")
-        { [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; } && return 0
-        lo=0; hi=0
-      fi
-      need=$((need - 1))
-    else
-      case "$byte" in
-        [$'\x20'-$'\x7e']) ;;
-        [$'\x80'-$'\xbf']) return 0 ;;
-        [$'\xc2'-$'\xdf']) need=1 ;;
-        $'\xe0') need=2; lo=160; hi=191 ;;
-        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
-        $'\xed') need=2; lo=128; hi=159 ;;
-        $'\xf0') need=3; lo=144; hi=191 ;;
-        [$'\xf1'-$'\xf3']) need=3 ;;
-        $'\xf4') need=3; lo=128; hi=143 ;;
-        *) return 0 ;;
-      esac
-    fi
-    i=$((i + 1))
-  done
-  [ "$need" -eq 0 ] && return 1
-  return 0
+  case "$value" in
+    *[$'\x01'-$'\x1f'$'\x7f']*) return 0 ;;
+  esac
+  _has_forbidden_control "$value" || _has_invalid_utf8 "$value"
 }
 
 validate_home_dir() {
