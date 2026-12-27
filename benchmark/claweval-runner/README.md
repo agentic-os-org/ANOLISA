@@ -1297,7 +1297,10 @@ classification for that trial.
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
 grouped display stays unchanged. JSON includes task metadata and `directory_name`.
 Names mode emits exact directory names for `--tasks-file`, including when a YAML's
-`task_id` differs from its directory. Empty selections produce `[]` JSON or an empty
+`task_id` differs from its directory. If a name contains an ASCII control character
+(including a tab), a backslash or a drive prefix such as `T:`, batch rejects the
+selection. Names mode exits with status 2 before writing any rows in these cases.
+Use JSON to inspect the original directory names. Empty selections produce `[]` JSON or an empty
 names stream. Both machine formats write UTF-8, including when the console's default
 encoding cannot represent task names. Both `scripts/list_tasks.py` and
 `scripts/task_index_map.py` expand `~` in `--tasks-dir` (preserving literal spaces in

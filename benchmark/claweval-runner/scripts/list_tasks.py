@@ -27,7 +27,7 @@ import json
 import os
 import sys
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = REPO_ROOT / "claw-eval" / "tasks"
@@ -302,9 +302,16 @@ def main() -> None:
         # before emitting anything that could select a different set of tasks.
         for index, task in enumerate(tasks):
             name = task["directory_name"]
-            # Batch opens --tasks-file with utf-8-sig, consuming a leading BOM.
-            if (name != name.strip() or "\r" in name or "\n" in name
-                    or (index == 0 and name.startswith("\ufeff"))):
+            # Keep this standalone script in sync with validate_task_dir_name.
+            # POSIX permits tabs, backslashes and drive-like names that batch
+            # rejects. UTF-8-SIG also consumes a BOM at the start of the file.
+            if (
+                name != name.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+                or "\\" in name
+                or PureWindowsPath(name).drive
+                or (index == 0 and name.startswith("\ufeff"))
+            ):
                 parser.error(f"cannot represent directory {name!r} in --tasks-file")
         for task in tasks:
             print(task["directory_name"])
