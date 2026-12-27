@@ -20,7 +20,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from benchmark_stats import counter_increase
+from benchmark_stats import counter_increase, percentile
 from check_resource_limits import LIMITS
 
 MIB = 1024.0 * 1024.0
@@ -276,20 +276,6 @@ def first_value(values: Sequence[float | None] | None) -> float | None:
 
 def last_value(values: Sequence[float | None]) -> float | None:
     return next((value for value in reversed(values) if value is not None), None)
-
-
-def percentile(sorted_values: Sequence[float], fraction: float) -> float:
-    if not sorted_values:
-        return 0.0
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    position = (len(sorted_values) - 1) * fraction
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    if lower == upper:
-        return sorted_values[lower]
-    weight = position - lower
-    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
 
 
 def slope_per_hour(times: Sequence[float | None], values: Sequence[float | None]) -> float | None:
