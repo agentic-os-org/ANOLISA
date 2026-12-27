@@ -178,6 +178,8 @@ DINGTALK_CHANNEL_ID = "dingtalk"
 EXISTING_CONFIG_SOURCE = "the existing OpenClaw config"
 GENERATED_CONFIG_SOURCE = "the generated OpenClaw config"
 
+PREFLIGHT_REPLY_LIMIT = 64 * 1024
+
 
 def deep_merge(base, override):
     result = dict(base)
@@ -1017,6 +1019,59 @@ def extract_error_message(body):
         return fallback
 
 
+def _read_preflight_reply(response, limit=PREFLIGHT_REPLY_LIMIT):
+    """Read a bounded model reply and report whether the bound was exceeded.
+
+    A pre-flight response is diagnostic input, so it must not be allowed to
+    allocate without a limit. Reading one extra byte distinguishes a complete
+    JSON document at the limit from a document that was truncated locally.
+    """
+    raw = response.read(limit + 1)
+    if raw is None:
+        raw = b""
+    if isinstance(raw, str):
+        return raw[:limit], len(raw) > limit
+    if not isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw)
+    truncated = len(raw) > limit
+    return bytes(raw[:limit]).decode("utf-8", errors="replace"), truncated
+
+
+def _explicit_model_error(body, *, complete=True):
+    """Return a bounded provider message for a complete explicit error body.
+
+    Only a top-level ``type=error`` or ``error`` object/string is actionable.
+    Ordinary message text, including text that mentions an unknown model, is
+    deliberately left to the normal successful-response path.
+    """
+    if not complete or not body:
+        return ""
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    error = parsed.get("error")
+    if parsed.get("type") != "error" and not isinstance(error, (dict, str)):
+        return ""
+    message = extract_error_message(body)
+    return message[:500] if message else "endpoint returned an explicit model error"
+
+
+def _preflight_failure_text(status, display_url, metadata, message, hint=None):
+    """Build the common pre-flight failure text without exposing credentials."""
+    detail = f"\n  provider message: {message}" if message else ""
+    resolved_hint = hint or preflight_hint(status, metadata)
+    return (
+        "Model pre-flight check failed before writing OpenClaw config.\n"
+        f"  HTTP {status} from {display_url}{detail}\n"
+        f"  hint: {resolved_hint}\n"
+        "Fix the values or rerun with --skip-preflight only if you want "
+        "to defer validation to OpenClaw Gateway startup."
+    )
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP redirects so pre-flight never forwards x-api-key elsewhere."""
 
@@ -1095,21 +1150,25 @@ def preflight_model_call(args, metadata):
         )
         opener = urllib.request.build_opener(_NoRedirectHandler())
         with opener.open(request, timeout=args.preflight_timeout) as response:
-            response.read(1024)
+            reply_body, reply_truncated = _read_preflight_reply(response)
+        model_error = _explicit_model_error(reply_body, complete=not reply_truncated)
+        if model_error:
+            hint = (
+                "The endpoint returned an explicit model error with HTTP 200. "
+                f"Check --model-id {metadata['model_id']} and the compatible "
+                "anthropic-messages endpoint."
+            )
+            raise SystemExit(
+                _preflight_failure_text(200, display_url, metadata, model_error, hint)
+            )
     except urllib.error.HTTPError as exc:
         try:
             error_body = exc.read().decode("utf-8", errors="replace")
         except (OSError, http.client.HTTPException):
             error_body = ""
         message = extract_error_message(error_body)
-        hint = preflight_hint(exc.code, metadata)
-        detail = f"\n  provider message: {message}" if message else ""
         raise SystemExit(
-            "Model pre-flight check failed before writing OpenClaw config.\n"
-            f"  HTTP {exc.code} from {display_url}{detail}\n"
-            f"  hint: {hint}\n"
-            "Fix the values or rerun with --skip-preflight only if you want "
-            "to defer validation to OpenClaw Gateway startup."
+            _preflight_failure_text(exc.code, display_url, metadata, message)
         ) from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
         # urlopen reports failures before the status line as URLError (an
