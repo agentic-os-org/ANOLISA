@@ -102,7 +102,11 @@ cd anolisa/benchmark/terminal-runner
 2. Creates a Python virtual environment at `.venv/`
 3. Clones harbor upstream → `harbor/` if needed and selects `HARBOR_REF` (default `v0.15.0`)
 4. Clones the dataset (via Git LFS) from HuggingFace → `dataset/` if needed and selects `DATASET_REF` (default `main`)
-5. Installs harbor with `pip install -e` into the venv after both checkouts succeed
+5. Installs Harbor with `.venv/bin/python -m pip install -e` after both checkouts succeed
+
+Setup checks the virtual environment's pip before touching either checkout.
+If an existing `.venv` lacks pip, repair it with `.venv/bin/python -m ensurepip --upgrade`
+or recreate the environment, then rerun setup. A separate pip on `PATH` is not used.
 
 Rerunning setup selects both refs in existing repositories. Existing clones fetch
 tags when the origin is available; locally cached refs can work when fetch fails.
