@@ -144,6 +144,21 @@ class PreLineBreakMarkdownTests(unittest.TestCase):
         )
         self.assertIn('| Run `printf "a  b"` |', saved.splitlines())
 
+    def test_fenced_example_keeps_final_argument_space(self) -> None:
+        # Losing the escaped space changes the final argument to printf.
+        command = "printf '%s' tail\\ "
+        for suffix in ("", "\n", "\n\n"):
+            with self.subTest(suffix=suffix):
+                saved = self._saved(
+                    f'<pre><code class="language-sh">{command}{suffix}</code></pre>'
+                )
+                end = suffix or "\n"
+                self.assertIn(f"```sh\n{command}{end}```", saved)
+
+    def test_plain_pre_keeps_padding_and_blank_lines(self) -> None:
+        saved = self._saved("<pre><code>\nheader\nvalue   \n\n</code></pre>")
+        self.assertIn("```\n\nheader\nvalue   \n\n```", saved)
+
     def test_cached_command_has_one_break_per_source_newline(self) -> None:
         for newline in ("\r\n", "\r", "\n"):
             with self.subTest(newline=newline):
