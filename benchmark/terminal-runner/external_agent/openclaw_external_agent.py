@@ -2228,11 +2228,15 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Prefer reply fields over generic log metadata on either stream."""
+        """Prefer explicit failures and usable replies over diagnostics."""
         for data in candidates:
-            # An aborted CLI turn may omit payloads altogether. Preserve
-            # its explicit failure ahead of a stale reply on stderr.
-            if _turn_failed(data) or _has_reply_fields(data):
+            # Check failure on the original envelope. Routing drops metadata
+            # that may echo an error payload, including its text and tools.
+            if _turn_failed(data) or _has_reply_fields(_routing_reply(data)):
+                return data
+        # A warning alone still counts as a reply for the no-output guard.
+        for data in candidates:
+            if _has_reply_fields(data):
                 return data
         for data in candidates:
             if "agentMeta" in _dict_or_empty(data.get("meta")):
