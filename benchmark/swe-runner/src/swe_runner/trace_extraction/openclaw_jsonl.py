@@ -470,6 +470,117 @@ def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
     return None
 
 
+def _literal_cat_heredocs(line: str) -> list[tuple[str, bool, bool]] | None:
+    """Return quoted heredoc specs when ``line`` starts a literal ``cat`` command."""
+    specs: list[tuple[str, bool, bool]] = []
+    quote: str | None = None
+    segment_start = 0
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote == "'":
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if quote == '"':
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            break
+        if (
+            ch in ";&|"
+            and not (i > 0 and line[i - 1] in "<>")
+            and not (ch == "&" and i + 1 < len(line) and line[i + 1] == ">")
+        ):
+            if specs:
+                break
+            i += 2 if i + 1 < len(line) and line[i + 1] == ch else 1
+            segment_start = i
+            continue
+        if line.startswith("<<<", i):
+            i += 3
+            continue
+        if not line.startswith("<<", i):
+            i += 1
+            continue
+        if not re.match(r"^\s*(?:[^\s]*/)?cat(?:\s|$)", line[segment_start:i]):
+            i += 2
+            continue
+        start = i
+        strip_tabs = i + 2 < len(line) and line[i + 2] == "-"
+        pos = i + 3 if strip_tabs else i + 2
+        while pos < len(line) and line[pos] in " \t":
+            pos += 1
+        delimiter: list[str] = []
+        quoted = False
+        if pos < len(line) and line[pos] in ("'", '"'):
+            quoted = True
+            end_quote = line[pos]
+            pos += 1
+            while pos < len(line) and line[pos] != end_quote:
+                delimiter.append(line[pos])
+                pos += 1
+            if pos >= len(line):
+                return None
+            pos += 1
+            if pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
+                return None
+        else:
+            while pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
+                delimiter.append(line[pos])
+                pos += 1
+        if not delimiter:
+            return None
+        specs.append(("".join(delimiter), strip_tabs, quoted))
+        i = max(pos, start + 2)
+    if not specs:
+        return None
+    return specs
+
+
+def _strip_literal_cat_heredocs(command: str) -> str:
+    """Remove complete quoted ``cat`` heredoc bodies from command-metric input."""
+    lines = command.splitlines(keepends=True)
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        specs = _literal_cat_heredocs(line)
+        if specs is None or not all(spec[2] for spec in specs):
+            index += 1
+            continue
+        body_index = index + 1
+        complete = True
+        for delimiter, strip_tabs, _ in specs:
+            while body_index < len(lines):
+                candidate = lines[body_index].rstrip("\r\n")
+                if strip_tabs:
+                    candidate = candidate.lstrip("\t")
+                if candidate == delimiter:
+                    body_index += 1
+                    break
+                body_index += 1
+            else:
+                complete = False
+                break
+        if not complete:
+            index += 1
+            continue
+        for body_line in range(index + 1, body_index):
+            lines[body_line] = ""
+        index = body_index
+    return "".join(lines)
+
+
 def _matches_command(command: str, pattern: str) -> bool:
     # A process substitution can have no spaces around its command.
     # In that case the original regex cannot see either word boundary.
@@ -677,6 +788,7 @@ def reconstruct_openclaw_jsonl_session(
                 if command is None:
                     continue
                 exec_command_count += 1
+                command = _strip_literal_cat_heredocs(command)
                 if _is_pytest_command(command):
                     pytest_command_count += 1
                 if _is_git_diff_command(command):
