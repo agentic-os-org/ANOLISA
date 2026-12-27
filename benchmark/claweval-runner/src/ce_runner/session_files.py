@@ -90,7 +90,7 @@ def _index_prefix(key: str) -> str:
 def _index_state(directory: Path) -> dict[str, tuple[int | float, object]]:
     """Return usable sessions.json entries keyed by their index key."""
     try:
-        with (directory / "sessions.json").open(encoding="utf-8") as stream:
+        with (directory / "sessions.json").open(encoding="utf-8-sig") as stream:
             index = json.load(stream)
     except (OSError, ValueError, RecursionError):
         return {}

@@ -131,7 +131,7 @@ def _send_prompt(
     sessions_directory = _resolve_sessions_dir(agent_id, config_path, resolved_config)
     before = SessionSnapshot(sessions_directory)
 
-    with open(resolved_config, encoding="utf-8") as f:
+    with open(resolved_config, encoding="utf-8-sig") as f:
         oc_config = json.load(f)
 
     gateway_port = oc_config["gateway"]["port"]

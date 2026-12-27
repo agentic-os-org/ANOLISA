@@ -292,7 +292,7 @@ def _check_batch_artifacts(
     bounds: dict[str, tuple[int, int]] = {}
     mixed = 0
     try:
-        data = json.loads(results.read_text(encoding="utf-8"))
+        data = json.loads(results.read_text(encoding="utf-8-sig"))
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
@@ -353,7 +353,7 @@ def _check_batch_artifacts(
 
     summary = run_dir / "batch_summary.json"
     try:
-        data = json.loads(summary.read_text(encoding="utf-8"))
+        data = json.loads(summary.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict) or all_key not in data:
             raise ValueError(f"expected a summary object containing {all_key}")
         keys = [all_key, any_key] if any_key in data else [all_key]
