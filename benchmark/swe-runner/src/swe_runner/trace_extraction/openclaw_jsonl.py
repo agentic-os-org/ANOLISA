@@ -537,6 +537,7 @@ def reconstruct_openclaw_jsonl_session(
 ) -> dict[str, Any] | None:
     """Reconstruct one transcript, checking session boundaries only for selected traces."""
     session_id: str | None = None
+    header_ns: int | None = None
     selected_header = False
     conflicting_header = False
     mixed_sessions = False
@@ -575,15 +576,17 @@ def reconstruct_openclaw_jsonl_session(
 
     with closing(_iter_jsonl(path)) as entries:
         for entry in entries:
+            timestamp_ns = _timestamp_ns(entry)
             if entry.get("type") == "session":
                 raw_id = entry.get("id")
                 if isinstance(raw_id, str) and raw_id:
                     session_id = session_id or raw_id
+                    if raw_id == session_id and header_ns is None:
+                        header_ns = timestamp_ns
                     if session_ids is not None and raw_id in session_ids:
                         selected_header = True
                     if raw_id != session_id:
                         conflicting_header = True
-            timestamp_ns = _timestamp_ns(entry)
             if timestamp_ns is not None:
                 first_ts = timestamp_ns if first_ts is None else min(first_ts, timestamp_ns)
                 last_ts = timestamp_ns if last_ts is None else max(last_ts, timestamp_ns)
@@ -716,7 +719,7 @@ def reconstruct_openclaw_jsonl_session(
             return None
         if instance_ids is not None and issue_id not in instance_ids:
             return None
-        if not _trace_started_in_window(steps, *window):
+        if not _trace_started_in_window(steps, *window, header_ns=header_ns):
             return None
     if mixed_sessions:
         raise ExtractionError(f"Found multiple OpenClaw sessions in {path}. Split the file and retry.")
@@ -868,18 +871,17 @@ def _iter_session_files(
     return sorted(session_files)
 
 
-def _trace_started_in_window(steps: list[dict[str, Any]], start_ns: int, end_ns: int) -> bool:
-    first_step_ts: int | None = None
+def _trace_started_in_window(
+    steps: list[dict[str, Any]], start_ns: int, end_ns: int, *, header_ns: int | None = None
+) -> bool:
     for step in steps:
         if not isinstance(step, dict):
             continue
         timestamp_ns = step.get("timestamp_ns")
         if isinstance(timestamp_ns, int):
-            first_step_ts = timestamp_ns
-            break
-    if first_step_ts is None:
-        return True
-    return start_ns <= first_step_ts <= end_ns
+            return start_ns <= timestamp_ns <= end_ns
+    # A header can date the session without assigning a time to any step.
+    return header_ns is None or start_ns <= header_ns <= end_ns
 
 
 def iter_openclaw_jsonl_traces(

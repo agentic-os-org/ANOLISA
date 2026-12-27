@@ -804,6 +804,10 @@ the metadata path.
 Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
 an entry has no usable timestamp; explicit analysis time bounds remain validated.
+Window selection uses the first timestamped assistant step. If no step has a
+usable time, the first valid timestamp on a matching session header is used
+instead. Both endpoints are inclusive. Sessions without either clock remain
+eligible, and explicit session IDs still bypass the window.
 
 Analyze existing traces:
 

@@ -125,3 +125,55 @@ def test_window_collection_preserves_other_sessions(tmp_path: Path) -> None:
 def test_explicit_timestamp_validation_remains_strict() -> None:
     with pytest.raises(ExtractionError, match="Invalid timestamp"):
         parse_time_value("invalid")
+
+
+def test_session_header_bounds_undated_steps(tmp_path: Path) -> None:
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    instant = 1_700_000_000_000_000_000
+    for name, offset in (("old", -1), ("current", 0), ("later", 1)):
+        entries = [
+            {"type": "session", "id": name, "timestamp_ns": instant + offset},
+            {"role": "assistant", "usage": {"input": 25, "output": 5}},
+        ]
+        (sessions / f"{name}.jsonl").write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+    assert [trace["session_id"] for trace in traces] == ["current"]
+    assert traces[0]["total_input_tokens"] == 25
+    assert traces[0]["steps"][0]["timestamp_ns"] is None
+
+    explicit = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant, session_ids={"old"})
+    assert [trace["session_id"] for trace in explicit] == ["old"]
+
+
+@pytest.mark.parametrize(
+    ("header_time", "step_time", "expected"),
+    [(0, 42, True), (42, 0, False), (0, None, False), (None, None, True)],
+)
+def test_step_time_precedes_session_clock(
+    tmp_path: Path, header_time: int | None, step_time: int | None, expected: bool
+) -> None:
+    path = tmp_path / "profile" / "agents" / "case" / "sessions" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    entries = [
+        {"type": "session", "id": "run", "timestamp_ns": header_time},
+        {"role": "assistant", "usage": {"input": 7}, "timestamp_ns": step_time},
+    ]
+    path.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=42, end_ns=42)
+    assert bool(traces) is expected
+
+
+@pytest.mark.parametrize(("later_id", "included"), [("run", False), ("other", True)])
+def test_only_matching_headers_can_date_undated_steps(tmp_path: Path, later_id: str, included: bool) -> None:
+    path = tmp_path / "profile" / "agents" / "case" / "sessions" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    entries = [
+        {"type": "session", "id": "run"},
+        {"role": "assistant", "usage": {"input": 7}},
+        {"type": "session", "id": later_id, "timestamp_ns": 1},
+    ]
+    path.write_text("\n".join(map(json.dumps, entries)), encoding="utf-8")
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=2, end_ns=3)
+    assert bool(traces) is included
