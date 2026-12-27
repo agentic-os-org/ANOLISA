@@ -115,6 +115,9 @@ node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
   ver=$(node --version 2>/dev/null) || return 1
+  ver="${ver%%$'\n'*}"
+  ver="${ver%$'\r'}"
+  [[ "$ver" =~ ^v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]] || return 1
   ver="${ver#v}"
   local major="${ver%%.*}"
   [[ "$major" =~ ^[0-9]+$ ]] && (( 10#$major >= 18 ))
