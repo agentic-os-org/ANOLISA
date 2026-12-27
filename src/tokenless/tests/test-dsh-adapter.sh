@@ -156,6 +156,7 @@ const deny = { kind: 'deny', reason: 'host policy' }
 assert.deepEqual(await listener.preTool(shellExec, async () => deny), deny)
 assert.equal(requests().length, 0)
 const suggestion = await listener.preTool(shellExec, async () => allow)
+const originalAttribution = requests()[0].request.attribution
 assert.equal(suggestion.kind, 'deny')
 assert.match(suggestion.reason, /Re-execute as: tokenless rtk git status/)
 assert.deepEqual(shellExec.arguments, shellSnapshot, 'already-audited arguments stay immutable')
@@ -170,11 +171,37 @@ assert.equal(await listener.preTool(retry, async () => allow), allow)
 await listener(retry, success(), async () => ({ kind: 'accept' }))
 assert.equal(requests()[0].request.input.output_optimization, 'rtk')
 assert.equal(requests()[0].request.input.capabilities.recovery.kind, 'none')
+assert.deepEqual(requests()[0].request.attribution, originalAttribution)
+assert.equal(requests()[0].request.input.command, 'tokenless rtk git status')
+assert.equal(retry.callId, 'retry')
+assert.deepEqual(retry.arguments, { command: 'tokenless rtk git status' })
 clearRequests()
 assert.equal(await listener.preTool(retry, async () => allow), allow)
 assert.equal(requests()[0].request.operation, 'pre_tool', 'retry exemption is consumed')
 await listener(retry, success(), async () => ({ kind: 'accept' }))
 assert.equal(requests().at(-1).request.input.output_optimization, 'none')
+assert.equal(requests().at(-1).request.attribution.tool_use_id, 'retry')
+
+// An unrelated execution must neither borrow nor consume the pending ID.
+await listener.preTool({ ...shellExec, callId: 'second' }, async () => allow)
+await listener({ ...retry, agent: { id: 'another' } }, success(), async () => ({ kind: 'accept' }))
+assert.equal(requests().at(-1).request.attribution.tool_use_id, 'retry')
+assert.equal(requests().at(-1).request.input.output_optimization, 'none')
+await listener({ ...retry, arguments: { command: 'git diff' } }, success(), async () => ({ kind: 'accept' }))
+assert.equal(requests().at(-1).request.attribution.tool_use_id, 'retry')
+assert.equal(requests().at(-1).request.input.output_optimization, 'none')
+await listener(retry, success(), async () => ({ kind: 'accept' }))
+assert.equal(requests().at(-1).request.attribution.tool_use_id, 'second')
+
+await listener.preTool(shellExec, async () => allow)
+await listener(retry, success('failed', {
+  kind: 'foreground', exitCode: 1, signal: null, timedOut: false,
+}), async () => ({ kind: 'accept' }))
+const failedRetry = requests().at(-1).request
+assert.deepEqual(failedRetry.attribution, originalAttribution)
+assert.equal(failedRetry.input.output_optimization, 'rtk')
+assert.equal(failedRetry.input.exit_code, 1)
+
 // A later policy rejection or an aborted result must also consume the exemption.
 for (const rejected of [false, true]) {
   await listener.preTool(shellExec, async () => allow)

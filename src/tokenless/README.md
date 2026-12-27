@@ -958,7 +958,10 @@ for the full reference.
 ## DeepSeek Harness Plugin
 
 The native DSH bundle defaults PreTool RTK (`tools/pre-execute`) to off (`rtkEnabled: false`); set
-`rtkEnabled: true` to opt into block-and-suggest RTK retry hints. On `tools/post-execute`, it sends
+`rtkEnabled: true` to opt into block-and-suggest RTK retry hints. When the same agent retries
+the exact suggested command, DSH keeps the retry's call ID. The adapter sends Core the
+original call ID so it can match RTK receipts and consider compressing unchanged output.
+On `tools/post-execute`, it sends
 replaceable single-text tool results — and replaceable non-`isError`, non-signaled, non-timed-out
 structured command failures — to Tokenless PostTool Core with `exit_code`.
 Core owns content detection, JSON compaction, error-log compression, TOON selection, and acceptance
