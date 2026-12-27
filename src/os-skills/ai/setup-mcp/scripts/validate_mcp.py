@@ -228,6 +228,26 @@ def _try_merge_lock(target: str) -> int:
     return fd
 
 
+def _has_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _has_path_control_chars(value: str) -> bool:
+    if _has_ascii_control_chars(value):
+        return True
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in value):
+        return False
+    try:
+        raw = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return True
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return any(0x80 <= byte <= 0x9F for byte in raw)
+    return _has_ascii_control_chars(decoded)
+
+
 def _validate_config_path(config_path: str) -> None:
     """Reject empty, whitespace-only, or NUL-containing config paths."""
     if not isinstance(config_path, str) or not config_path.strip():
@@ -235,6 +255,9 @@ def _validate_config_path(config_path: str) -> None:
         sys.exit(1)
     if "\x00" in config_path:
         print("ERROR: Config path must not contain NUL bytes", file=sys.stderr)
+        sys.exit(1)
+    if _has_path_control_chars(config_path):
+        print("ERROR: Config path must not contain control characters", file=sys.stderr)
         sys.exit(1)
 
 
