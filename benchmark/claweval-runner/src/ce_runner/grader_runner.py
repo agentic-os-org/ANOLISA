@@ -666,12 +666,15 @@ _LOOKUP_RESOURCES = {
     "finance_get_transaction": "Transaction",
     "gmail_get_message": "Message",
     "helpdesk_get_ticket": "Ticket",
+    "helpdesk_update_ticket": "Ticket",
     "inventory_get_item": "Product",
     "inventory_get_product": "Product",
     "kb_get_article": "Article",
     "notes_get": "Note",
     "rss_get_article": "Article",
     "scheduler_get_job": "Job",
+    "scheduler_job_history": "Job",
+    "todo_update_task": "Task",
 }
 
 

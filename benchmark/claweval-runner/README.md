@@ -979,6 +979,10 @@ For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.
 An HTTP 200 response with an `error` field alone remains a successful dispatch.
+For `helpdesk_update_ticket`, `todo_update_task` and `scheduler_job_history`,
+the mock can return HTTP 200 when the requested ID does not exist. If the
+only result is a “not found” error for that ID, grading counts the call
+as failed. Regrade saved traces to correct earlier scores.
 For record lookups such as `gmail_get_message` and `notes_get`, the pinned
 mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
