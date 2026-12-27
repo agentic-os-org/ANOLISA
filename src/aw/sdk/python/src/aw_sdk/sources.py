@@ -153,7 +153,6 @@ class SourceSession:
         self._require_open()
         settled = asyncio.get_running_loop().create_future()
         self._active_calls.add(settled)
-        settled.add_done_callback(self._active_calls.discard)
         return settled
 
     async def _run_admitted_call(self, fn: Callable[[], Any]) -> Any:
@@ -162,6 +161,8 @@ class SourceSession:
             result = fn()
             return await result if inspect.isawaitable(result) else result
         finally:
+            # A drain can run before a done callback gets its turn.
+            self._active_calls.discard(settled)
             settled.set_result(None)
 
     async def prepare(self) -> None:
