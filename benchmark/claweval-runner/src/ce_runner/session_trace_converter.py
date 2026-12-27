@@ -474,6 +474,29 @@ def _link_process_polls(calls_by_message: dict[int, list[tuple[str, dict]]]) -> 
                 del pending[session]
 
 
+def _join_shell_lines(command: str) -> str:
+    """Remove shell line continuations before splitting the recorded command."""
+    if "\\\n" not in command:
+        return command
+    quote = ""
+    parts = []
+    chars = iter(command)
+    for char in chars:
+        if char == "\\" and quote != "'":
+            # Consume pairs together so an escaped backslash cannot join
+            # commands and an escaped quote cannot change the quoting mode.
+            following = next(chars, "")
+            if following != "\n":
+                parts.extend((char, following))
+            continue
+        if char == quote:
+            quote = ""
+        elif not quote and char in ("'", '"'):
+            quote = char
+        parts.append(char)
+    return "".join(parts)
+
+
 def _mcporter_error(body: str) -> bool:
     # Diagnostics occupy their own lines. splitlines() also splits Unicode
     # separators inside valid JSON strings.
@@ -606,6 +629,7 @@ def _parse_mcporter_call(
     """Recognize supported mcporter calls and retain shell argument boundaries."""
     if not isinstance(command, str):
         return None
+    command = _join_shell_lines(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
