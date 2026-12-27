@@ -48,7 +48,18 @@ def _cron_field_in_range(field: str, low: int, high: int) -> bool:
 
 
 def _cron_dow_in_range(field: str) -> bool:
-    lowered = field.lower()
+    def numeric_part(part: str) -> str:
+        # QwenPaw converts single-digit crontab endpoints to names. APScheduler
+        # orders them from Monday (0) to Sunday (6), so 6-0 becomes sat-sun.
+        base, slash, step = part.partition("/")
+        if re.fullmatch(r"[0-7]-[0-7]", base):
+            base = "-".join(str((int(day) - 1) % 7) for day in base.split("-"))
+        elif base == "7":
+            # Keep the existing step checks for a standalone Sunday.
+            base = "0"
+        return base + slash + step
+
+    lowered = ",".join(numeric_part(part) for part in field.lower().split(","))
     if lowered.startswith(CRON_DOW_NAMES):
         # Named weekdays use a different scheduler expression. Preserve the
         # existing positive-step check without applying numeric span rules.
