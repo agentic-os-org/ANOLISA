@@ -132,6 +132,10 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - Writes only OpenClaw schema-supported config fields.
 - Rejects non-regular config paths (FIFO, directory, device) and unfollowable intermediate `.`/`..` segments (through a missing, non-directory, or unsearchable component) with an explicit error before directory creation or `--dry-run` preview instead of blocking on read or collapsing the path.
 - Preserves a valid dotfile symlink at `--config` by locking, staging, and atomically replacing its resolved target (mode `0600`) while keeping `OPENCLAW_CONFIG_PATH` set to the symlink spelling; dangling or broken symlinks are replaced atomically without creating missing targets, and symlinks pointing into unsearchable directories fail closed.
+- Uses short, random temporary names in each destination directory. First-time creation needs no extra space in the `--config` filename for staging.
+  On updates, the installer saves the original bytes as `<filename>.bak` beside the selected path, even when that path is a symlink.
+  On a filesystem with a 255-byte filename limit, allow up to 251 bytes for the config filename and four for `.bak`.
+  If the backup name is too long, the installer leaves the config unchanged. Rename the existing file to a shorter name and retry with its new `--config` path.
 - Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.
 - If a rerun drops a provider model still selected for chat, a tool or a background task, the installer warns and keeps the reference. To keep the model available, rerun with `--extra-model <model-id>`.
 - Serializes config merges between local installer processes. If the script reports `OpenClaw config busy`, wait for the other installer to finish before retrying the same command. The busy attempt leaves the config and its backup untouched.
