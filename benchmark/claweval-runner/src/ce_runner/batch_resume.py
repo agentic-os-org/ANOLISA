@@ -247,8 +247,24 @@ def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> 
     _validate_recorded_outcome(task_id, trial, source)
     return {
         "task_id": task_id,
-        "trial": copy.deepcopy(trial),
+        # Keep the decoded object borrowed until retry selection. A discarded
+        # failure may contain arbitrary metadata that is valid JSON but too
+        # deeply nested for deepcopy, and it will never be published again.
+        "trial": trial,
     }
+
+
+def _copy_retained_entry(entry: dict[str, Any], source: str) -> dict[str, Any]:
+    """Copy a trial only after selection, with an actionable input error."""
+    trial = entry["trial"]
+    try:
+        copied_trial = copy.deepcopy(trial)
+    except (MemoryError, RecursionError) as exc:
+        raise ValueError(
+            f"{source}: unable to copy retained trial {trial.get('trial')!r} "
+            f"for task {entry['task_id']!r}: {exc}"
+        ) from exc
+    return {**entry, "trial": copied_trial}
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -373,6 +389,7 @@ def load_resume_state(
     recorded_dir = None
     legacy_warnings = {}
     if checkpoint_path.is_file():
+        source_path = checkpoint_path
         data = _read_json_file(checkpoint_path)
         if not isinstance(data, dict):
             raise ValueError(f"{checkpoint_path}: expected JSON object")
@@ -483,6 +500,7 @@ def load_resume_state(
             # never prevent recovery from the authoritative checkpoint.
             legacy_warnings = _warned_trials(_read_optional_json(results_path))
     elif results_path.is_file():
+        source_path = results_path
         summary_path = root / "batch_summary.json"
         # Legacy results are authoritative. A truncated or unreadable summary
         # is only a companion and must not block resuming the recorded trials.
@@ -630,7 +648,7 @@ def load_resume_state(
         if "web_real_warned" not in entry:
             # Do not borrow a warning from a different revision of the trial.
             entry["web_real_warned"] = entry["trial"] in legacy_warnings.get(key[0], [])
-        retained_entries.append(entry)
+        retained_entries.append(_copy_retained_entry(entry, str(source_path)))
         retained_keys.add(key)
 
     pending_trials_by_task: dict[str, list[int]] = {}

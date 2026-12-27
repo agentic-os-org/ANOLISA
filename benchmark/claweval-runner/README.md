@@ -357,7 +357,14 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
 | `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank home directory), preserves literal leading/trailing spaces and `./~/...`, and rejects blank values, control characters, missing paths, files, and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
-| `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); retains non-errored trials and re-runs errored and unattempted trials |
+| `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); validates, deduplicates, and selects retained trials before copying their records, then re-runs errored and unattempted trials |
+
+During `--retry-failed`, errored trials selected for retry are discarded after
+validation and do not need to be deep-copied. This lets a recoverable batch
+continue when discarded metadata is unusually deeply nested. Retained trials
+are copied after selection so their evidence can be relocated safely. If a
+retained record cannot be copied, resume stops with the source filename, task
+ID, and trial number so the input can be repaired before retrying.
 
 Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-file`,
 `--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
