@@ -1141,6 +1141,17 @@ def restrict_to_owner(path):
         pass
 
 
+def _create_private_staging(parent: Path) -> "tuple[int, str]":
+    """Reserve a private temporary file in the destination directory."""
+    # mkstemp normalizes its directory. Resolve symlinks before collapsing
+    # '..' so a relative traversal still stages beside the real destination.
+    directory = os.fspath(parent)
+    if os.pardir in parent.parts:
+        directory = os.path.realpath(directory)
+    # The destination may already use every byte of the filename limit.
+    return tempfile.mkstemp(dir=directory, prefix=".", suffix=".tmp")
+
+
 def _write_private_file(target_path, mode, writer, *, before_replace=None):
     """Atomically publish a private (0600-from-creation) file via mkstemp + replace.
 
@@ -1156,16 +1167,7 @@ def _write_private_file(target_path, mode, writer, *, before_replace=None):
     fd = None
     staging = None
     try:
-        stage_dir = (
-            os.path.realpath(os.fspath(target.parent))
-            if os.pardir in target.parent.parts
-            else str(target.parent)
-        )
-        fd, staging = tempfile.mkstemp(
-            dir=stage_dir,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-        )
+        fd, staging = _create_private_staging(target.parent)
         open_kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
         with os.fdopen(fd, mode, **open_kwargs) as fh:
             fd = None
@@ -1267,6 +1269,39 @@ def _finite_float(token: str) -> float:
     return value
 
 
+def _exceeds_name_limit(path: Path, limit: int) -> bool:
+    """Check a single filename in the filesystem's encoding."""
+    if limit <= 0 or len(os.fsencode(path.name)) <= limit:
+        return False
+    if sys.platform != "darwin" or path.name.isascii():
+        return True
+
+    # APFS can accept more UTF-8 bytes than PC_NAME_MAX. Let the directory
+    # confirm an overlong name without following an existing backup symlink.
+    try:
+        path.lstat()
+    except OSError as exc:
+        return exc.errno == errno.ENAMETOOLONG
+    return False
+
+
+def _config_backup_path(config_path: Path) -> Path:
+    """Keep the complete backup name beside the user-selected config path."""
+    backup = config_path.with_name(config_path.name + ".bak")
+    try:
+        limit = os.pathconf(backup.parent, "PC_NAME_MAX")
+    except (AttributeError, OSError, ValueError):
+        # If the limit is unavailable, let the filesystem decide at replace.
+        return backup
+    if _exceeds_name_limit(backup, limit):
+        raise SystemExit(
+            f"Cannot write OpenClaw config {config_path}: the backup filename "
+            f"including .bak exceeds the directory's name limit ({limit}). "
+            "Shorten the --config filename and retry."
+        )
+    return backup
+
+
 def _merge_config_locked(
     config: dict, config_path: Path, write_target: Path = None
 ) -> "tuple[dict, dict]":
@@ -1359,9 +1394,10 @@ def _merge_config_locked(
                 directories.append(directory)
         merged["skills"]["load"]["extraDirs"] = directories
 
+    backup_path = _config_backup_path(config_path) if raw_existing is not None else None
+
     def backup_existing():
-        if raw_existing is not None:
-            backup_path = config_path.with_name(config_path.name + ".bak")
+        if backup_path is not None:
             # The backup keeps the previous API key in cleartext.
             write_private_bytes(backup_path, raw_existing)
 
