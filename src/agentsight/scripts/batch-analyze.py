@@ -236,6 +236,8 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
     tool_call_steps = {}
     tool_call_aliases = {}
     usage_groups = {}
+    request_models = {}
+    model_fallbacks = []
 
     for entry in entries:
         entry_type = entry.get("type", "")
@@ -325,6 +327,16 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
                 )
 
         elif role == "assistant" or entry_type == "assistant":
+            # An earlier record can name the model without reporting any usage.
+            # Anonymous records have no identity to carry across updates.
+            message_id = _nonempty_str(msg.get("id"))
+            usage_key = (
+                message_id or len(pending_steps),
+                _nonempty_str(entry.get("requestId")),
+            )
+            if message_id and (declared_model := _nonempty_str(msg.get("model"))):
+                request_models[usage_key] = declared_model
+
             text = extract_text(content)
             tool_calls = extract_tool_calls(content)
             thinking = extract_thinking(content)
@@ -361,11 +373,9 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
             # cumulatively advance) the same usage, so counting each record
             # doubles the cost input.
             if usage:
-                # A message ID can recur in a different request. Anonymous
-                # records use a numeric position, distinct from provider IDs.
-                message_id = _nonempty_str(msg.get("id")) or len(pending_steps)
-                key = (message_id, _nonempty_str(entry.get("requestId")))
-                usage_groups.setdefault(key, []).append((step, usage))
+                usage_groups.setdefault(usage_key, []).append((step, usage))
+                if not msg.get("model") and usage_key in request_models:
+                    model_fallbacks.append((step, request_models[usage_key]))
             # Cache creation contributes to a prompt total only with a measured
             # input count. Defer an otherwise empty step until accounting is known.
             standalone = has_content or bool(usage.keys() - {"cache_creation_input_tokens"})
@@ -376,6 +386,12 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
     # must not select a different accounting mode from the exported identity.
     if agent_name in ("qoder", "qoderwork", "claude-code"):
         partial_usage = agent_name != "claude-code"
+
+    # Only snapshot sources inherit a model from the same message/request.
+    # Qoder reports independent usage, and its identity may be declared late.
+    if not partial_usage:
+        for step, request_model in model_fallbacks:
+            step["model_name"] = request_model
 
     for records in usage_groups.values():
         if not partial_usage and len(records) > 1:

@@ -110,6 +110,50 @@ class BatchRequestIdentityTests(unittest.TestCase):
             ],
         )
 
+    def test_usage_only_steps_keep_their_message_and_request_model(self) -> None:
+        def part(message: str, request: str, **fields: object) -> dict:
+            return {
+                "type": "assistant",
+                "requestId": request,
+                "message": {"id": message, **fields},
+            }
+
+        # Some transcripts reuse an ID. Neither ID alone identifies a snapshot.
+        for other in [("m", "B"), ("n", "A")]:
+            with self.subTest(other=other):
+                records = [
+                    part("m", "A", model="opus", usage={"input_tokens": 10}),
+                    part(*other, model="sonnet", usage={"input_tokens": 30}),
+                    part("m", "A", usage={"output_tokens": 7}),
+                    part(*other, usage={"output_tokens": 2}),
+                ]
+                steps = self.export_steps("claude-code", records)
+                self.assertEqual(
+                    [(s["model_name"], s["metrics"]) for s in steps if "metrics" in s],
+                    [
+                        ("opus", {"prompt_tokens": 10, "completion_tokens": 7}),
+                        ("sonnet", {"prompt_tokens": 30, "completion_tokens": 2}),
+                    ],
+                )
+
+    def test_model_precedence_with_unmetered_content_and_late_source(self) -> None:
+        messages = [
+            {"id": "a", "model": "opus", "content": "a"},
+            {"id": "b", "model": "sonnet", "content": "b"},
+            {"id": "a", "usage": {"output_tokens": 7}},
+            {"usage": {"output_tokens": 2}},
+            {"id": "b", "model": "new", "usage": {"output_tokens": 3}},
+        ]
+        records = [{"type": "assistant", "message": msg} for msg in messages]
+        for agent, first in [("claude-code", "opus"), ("qoder", "sonnet")]:
+            with self.subTest(agent=agent):
+                config = {"type": "runtime-config", "entrypoint": agent}
+                steps = self.export_steps("claude-code", [*records, config])
+                self.assertEqual(
+                    [s["model_name"] for s in steps if "metrics" in s],
+                    [first, "sonnet", "new"],
+                )
+
     def test_independent_requests_keep_prompt_completion_and_cache_usage(self):
         for first, last in [("req-A", "req-B"), ("req-A", None), (None, "req-B")]:
             with self.subTest(first=first, last=last):
