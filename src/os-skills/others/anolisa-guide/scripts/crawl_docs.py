@@ -532,13 +532,27 @@ def _normalize_inline_code(body: Any) -> None:
                     parents.append(child)
 
 
+def _resolve_guide_url(base: str, target: str) -> str:
+    """Keep an empty query distinct from an absent one on older urljoin versions."""
+    resolved = urljoin(base, target)
+    # A fragment inherits the base query. An explicit '?' clears it, even
+    # when urljoin has copied a previous filter or dropped the delimiter.
+    source = base if target.startswith("#") else target
+    _, delimiter, query = source.partition("#")[0].partition("?")
+    if not delimiter or query:
+        return resolved
+
+    page, _, fragment = resolved.partition("#")
+    return page.partition("?")[0] + "?" + ("#" + fragment if "#" in target else "")
+
+
 def _link_base(soup, page_url):
     """Return the URL that relative targets in the served document refer to."""
     # As in browsers, only the first base with an href counts, even if unusable.
     hrefs = [tag.get("href") for tag in soup.find_all("base")]
     href = next((href for href in hrefs if href is not None), "")
     try:
-        base = urljoin(page_url, href.strip())
+        base = _resolve_guide_url(page_url, href.strip())
     except ValueError:
         return page_url
     return base if base.startswith(("http://", "https://")) else page_url
@@ -697,7 +711,8 @@ def extract_markdown(html, url, final_url=None):
             if not target:
                 continue
             try:
-                resolved = urljoin(link_base, target).replace(" ", "%20").replace("\\", "%5C")
+                resolved = _resolve_guide_url(link_base, target)
+                resolved = resolved.replace(" ", "%20").replace("\\", "%5C")
             except ValueError:
                 # Keep malformed source targets rather than aborting the page.
                 continue

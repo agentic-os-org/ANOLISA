@@ -107,6 +107,45 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
             (cache / "old-start.md").read_text(encoding="utf-8"),
         )
 
+    def test_explicit_empty_query_clears_redirect_filter(self) -> None:
+        page = SITE + "/v2/docs/start"
+        html = (
+            '<div class="markdown-body">'
+            '<a href="?">reset</a><a href="?#part">part</a>'
+            '<a href="next?">next</a><a href="#why?">fragment</a>'
+            '<a href="?q=?">search</a><img src="?#icon" alt="logo"></div>'
+        )
+        targets, _ = self._crawl({"/old": (page + "?lang=zh#previous", html)})
+        self.assertEqual(
+            targets["/old"],
+            [
+                page + "?",
+                page + "?#part",
+                SITE + "/v2/docs/next?",
+                page + "?lang=zh#why?",
+                page + "?q=?",
+                page + "?#icon",
+            ],
+        )
+
+    def test_fragment_inherits_an_explicit_empty_query(self) -> None:
+        page = SITE + "/v2/docs/start"
+        body = (
+            '<div class="markdown-body"><a href="#part">section</a>'
+            '<a href="?q=1">search</a><img src="icon.svg" alt="logo"></div>'
+        )
+        for final, base in (
+            (page + "?#old", ""),
+            (page + "?lang=zh", '<base href="?">'),
+            (page + "?lang=zh", '<base href="start?#old">'),
+        ):
+            with self.subTest(final=final, base=base):
+                targets, _ = self._crawl({"/old": (final, base + body)})
+                self.assertEqual(
+                    targets["/old"],
+                    [page + "?#part", page + "?q=1", SITE + "/v2/docs/icon.svg"],
+                )
+
     def test_base_href_is_resolved_against_the_final_url(self) -> None:
         final = SITE + "/v2/docs/start"
         for tag, expected in (
