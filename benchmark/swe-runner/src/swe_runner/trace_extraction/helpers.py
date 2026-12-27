@@ -79,8 +79,11 @@ def parse_time_value(value: str) -> int:
     if normalized.lower() == "now":
         return time.time_ns()
 
-    if normalized.isdigit():
-        raw = int(normalized)
+    if normalized.isascii() and normalized.isdigit():
+        try:
+            raw = int(normalized)
+        except ValueError as exc:
+            raise ExtractionError(f"Invalid timestamp value: {value}") from exc
         digits = len(normalized)
         if digits <= 10:
             return raw * 1_000_000_000

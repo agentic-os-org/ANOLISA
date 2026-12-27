@@ -172,6 +172,11 @@ class TestPreservedBehavior:
         with pytest.raises(ExtractionError):
             parse_time_value("")
 
+    @pytest.mark.parametrize("raw", ["²", "١٢٣", "1" * 5000])
+    def test_non_ascii_and_oversized_digit_strings_raise_extraction_error(self, raw):
+        with pytest.raises(ExtractionError):
+            parse_time_value(raw)
+
     def test_whole_second_offset_iso_unchanged(self):
         assert (
             parse_time_value("2026-04-21T10:45:00+08:00")
