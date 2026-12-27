@@ -54,6 +54,52 @@ class BackupRestoreJsonGetTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 1)
         self.assertIn("invalid JSON", invalid.stderr)
 
+    def test_only_one_leading_dot_is_optional(self) -> None:
+        payload = '{"SnapshotId":"s-123","Disk":{"Id":1}}'
+        for path in ("..SnapshotId", "...Disk.Id", ".Disk..Id", "Disk.Id."):
+            with self.subTest(path=path):
+                result = self._run(payload, path)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("json_get: empty path segment", result.stderr)
+
+    def test_unrepresentable_input_fails_without_partial_output(self) -> None:
+        # CPython 3.12 on Linux can decode 5,000 nested arrays.
+        depth = 20_000
+        nested = "[" * depth + "]" * depth
+        for value in ("NaN", "Infinity", "-Infinity", nested):
+            with self.subTest(value=value[:16]):
+                result = self._run('{"field":' + value + "}", "field")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("json_get: invalid JSON:", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        result = self._run('{"ok":1,"bad":NaN}', "ok")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+
+    def test_overflow_does_not_emit_infinity_or_block_other_fields(self) -> None:
+        payload = '{"overflow":[1e999],"normal":1.25,"text":"NaN"}'
+        result = self._run(payload, "overflow")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("json_get:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self._run(payload, "normal").stdout, "1.25\n")
+        self.assertEqual(self._run(payload, "text").stdout, "NaN\n")
+
+    def test_surrogate_handling(self) -> None:
+        for value in (r'"\ud800"', r'"\udc80"', r'["\udfff"]', r'{"\ud800":1}'):
+            with self.subTest(value=value):
+                result = self._run('{"field":' + value + "}", "field")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("json_get:", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        result = self._run(r'{"field":"\ud83d\udce6"}', ".field")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "\U0001f4e6\n")
+
     def test_crafted_path_is_not_evaluated(self) -> None:
         payload = json.dumps({"SnapshotId": "s-123"})
         result = self._run(payload, "__import__('os').system('echo pwned')")
