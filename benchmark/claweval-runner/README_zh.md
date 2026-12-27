@@ -279,6 +279,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
 非空白字符。使用 `--dry-run` 预览时也会检查。
+`--tag` 与 YAML `tags` 列表中的标签逐字匹配，区分大小写，并保留首尾空白。
 使用 `--tasks-file` 或 `--tasks-string` 时，指定的每个任务目录都必须包含
 `task.yaml`。如果目录或文件缺失，命令会列出对应的任务名并在环境初始化前
 报错退出，不会只运行或预览剩余的任务。`--tasks-dir` 与 `--tasks-file`
@@ -944,6 +945,9 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 
 `--tag` 按任务 YAML `tags` 列表中的字符串做区分大小写的完整匹配，支持行内及
 块列表，并可与前缀、难度筛选组合。它不会匹配子字符串或标量 tags 字段。
+清单预览与 `ce-runner batch` 都保留首尾空白。例如，T001 的标签是
+`tags: [general]`，T002 的标签是 `tags: [' general ']`，
+使用 `--tag ' general '` 只会选中 T002。
 空选择值会产生用法错误；没有匹配项时使用既有的空清单提示。标签筛选使用组件
 已有的 PyYAML 依赖；默认列举仍不需要外部依赖，元数据、分组和顺序保持不变。
 

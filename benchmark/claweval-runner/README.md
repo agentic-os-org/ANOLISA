@@ -356,6 +356,8 @@ completion because the runner consumes the final `[DONE]` signal locally.
 Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-file`,
 `--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
 at least one non-whitespace character, including in dry runs.
+`--tag` requires an exact, case-sensitive match in the YAML `tags` list.
+Leading and trailing whitespace count as part of the tag.
 For `--tasks-file` and `--tasks-string`, every named directory must contain
 `task.yaml`. If any are missing, the command lists the missing names and
 exits before setup instead of running or previewing a smaller batch.
@@ -1174,6 +1176,9 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 
 `--tag` matches exact case-sensitive string membership in the task's YAML `tags`
 list, including inline/block lists, and combines with prefix/difficulty filters.
+The inventory and `ce-runner batch` both preserve leading and trailing spaces.
+Given `tags: [general]` on T001 and `tags: [' general ']` on T002,
+`--tag ' general '` selects only T002.
 It does not match substrings or scalar tag fields. Empty selectors fail with a
 usage error; no matches use the existing empty-inventory message. Tag filtering
 uses the component's PyYAML dependency; default listing remains dependency-free
