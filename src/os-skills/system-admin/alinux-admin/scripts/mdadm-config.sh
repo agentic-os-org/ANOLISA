@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_FILE="${MDADM_CONFIG_FILE:-/etc/mdadm.conf}"
+INITRAMFS_CMD="${MDADM_INITRAMFS_CMD:-dracut -f}"
+
+SUDO_CMD=()
+if [ -n "${SUDO+x}" ]; then
+  if [ -n "$SUDO" ]; then
+    read -ra SUDO_CMD <<< "$SUDO"
+  fi
+elif [ "$(id -u)" -ne 0 ]; then
+  SUDO_CMD=(sudo)
+fi
+
+usage() {
+  printf '%s\n' \
+    'Usage: mdadm-config.sh [--dry-run] [--config <path>]' \
+    '' \
+    'Merge mdadm --detail --scan output into the Alinux4 mdadm config' \
+    '(default /etc/mdadm.conf), preserving existing MAILADDR, PROGRAM, ARRAY' \
+    'and comment lines, then rebuild initramfs with dracut -f.' \
+    '' \
+    'Requires root privileges: run as root or with sudo, for example:' \
+    '  sudo bash scripts/mdadm-config.sh' \
+    '' \
+    'The existing config is backed up to <config>.bak and replaced atomically.' \
+    'Use --dry-run to print the commands without changing anything.'
+}
+
+run_privileged() {
+  if [ "${#SUDO_CMD[@]}" -gt 0 ]; then
+    "${SUDO_CMD[@]}" "$@"
+  else
+    "$@"
+  fi
+}
+
+cmd_prefix() {
+  if [ "${#SUDO_CMD[@]}" -gt 0 ]; then
+    printf '%s ' "${SUDO_CMD[*]}"
+  fi
+}
+
+print_dry_run() {
+  local config_file="$1"
+  local config_dir tmp_file
+  config_dir=$(dirname "$config_file")
+  tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
+  printf 'mdadm --detail --scan\n'
+  printf '%smkdir -p %s\n' "$(cmd_prefix)" "$config_dir"
+  printf '%stee %s < merged config\n' "$(cmd_prefix)" "$tmp_file"
+  if [ -f "$config_file" ]; then
+    printf '%scp -p %s %s.bak\n' "$(cmd_prefix)" "$config_file" "$config_file"
+  fi
+  printf '%smv -f %s %s\n' "$(cmd_prefix)" "$tmp_file" "$config_file"
+  printf '%s%s\n' "$(cmd_prefix)" "$INITRAMFS_CMD"
+}
+
+write_config() {
+  local config_file="$1"
+  local scan
+  scan=$(mdadm --detail --scan)
+  if [ -z "$scan" ]; then
+    echo "No mdadm arrays found" >&2
+    return 1
+  fi
+
+  local config_dir tmp_file merged line
+  config_dir=$(dirname "$config_file")
+  tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
+  merged=$(mktemp)
+  if [ -f "$config_file" ]; then
+    run_privileged cat "$config_file" > "$merged"
+    if [ -s "$merged" ] && [ "$(tail -c 1 "$merged" | wc -l)" -eq 0 ]; then
+      printf '\n' >> "$merged"
+    fi
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if ! grep -qxF -- "$line" "$merged"; then
+      printf '%s\n' "$line" >> "$merged"
+    fi
+  done <<< "$scan"
+
+  run_privileged mkdir -p "$config_dir"
+  run_privileged tee "$tmp_file" < "$merged" >/dev/null
+  if [ -f "$config_file" ]; then
+    run_privileged cp -p "$config_file" "$config_file.bak"
+  fi
+  run_privileged mv -f "$tmp_file" "$config_file"
+  rm -f "$merged"
+}
+
+rebuild_initramfs() {
+  local cmd_string="$1"
+  if [ -z "$cmd_string" ]; then
+    echo "Empty initramfs command" >&2
+    return 1
+  fi
+  local cmd=()
+  read -ra cmd <<< "$cmd_string"
+  run_privileged "${cmd[@]}"
+}
+
+main() {
+  local dry_run=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry_run=1 ;;
+      -h|--help) usage; return 0 ;;
+      --config)
+        shift
+        if [ "$#" -eq 0 ]; then
+          echo "Missing config path" >&2
+          return 2
+        fi
+        CONFIG_FILE="$1"
+        ;;
+      *) echo "Unknown option: $1" >&2; usage >&2; return 2 ;;
+    esac
+    shift
+  done
+
+  if [ "$dry_run" -eq 1 ]; then
+    print_dry_run "$CONFIG_FILE"
+    return 0
+  fi
+
+  write_config "$CONFIG_FILE"
+  rebuild_initramfs "$INITRAMFS_CMD"
+}
+
+main "$@"
