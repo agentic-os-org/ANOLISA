@@ -92,6 +92,22 @@ def _run_loop(
     return result, commands
 
 
+def test_later_completion_does_not_spend_an_extra_turn(
+    runner: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "2")
+    result, calls = _run_loop(
+        runner,
+        [
+            _reply("```bash\nprintf ok\n```"),
+            _reply("I could not report TASK_COMPLETE earlier. Tests passed. TASK_COMPLETE"),
+        ],
+    )
+    assert result["returncode"] == 0, result["stderr"]
+    assert len(calls) == 2
+    assert [e["command"] for e in result["harbor_executions"]] == ["printf ok"]
+
+
 def test_mirrored_exec_is_relayed_once_per_call_id(runner: Any) -> None:
     command = "printf x >> result"
     call = {"name": "exec", "arguments": {"command": command}}

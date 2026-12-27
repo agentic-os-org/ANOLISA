@@ -203,6 +203,9 @@ harbor run \
 
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
+If the agent mentions a previous refusal and then confirms completion on the
+same line, the later marker counts. For example, `I could not report TASK_COMPLETE
+earlier. Tests passed. TASK_COMPLETE` ends the trial after a command has run.
 
 The external agent ignores `TASK_COMPLETE` and fenced shell examples inside
 HTML comments. A comment can start after visible text on the same line and
