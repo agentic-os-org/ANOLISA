@@ -31,6 +31,8 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self.prefix = self.root / "custom-prefix"
         (self.prefix / "bin").mkdir(parents=True)
         self.settings = self.home / ".claude/settings.json"
+        self.env = os.environ.copy()
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
         self._stub("rpm", "exit 0")
         self._stub("dpkg-query", "echo 'ok installed'")
         self._stub("apt-get", "exit 1")
@@ -49,21 +51,99 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
         path.chmod(0o755)
 
-    def _run(self, *args):
+    def _run(self, *args, search_path="/usr/bin:/bin"):
         env = dict(
-            os.environ,
+            self.env,
             HOME=str(self.home),
-            PATH=f"{self.bin}:/usr/bin:/bin",
+            PATH=f"{self.bin}:{search_path}",
             TEST_PREFIX=str(self.prefix),
             CLAUDE_API_KEY="dummy-api-key-fixture",
         )
         return subprocess.run(
             ["bash", str(SCRIPT), *args],
+            cwd=self.root,
             env=env,
             text=True,
             capture_output=True,
             timeout=15,
         )
+
+    def test_config_merges_and_backs_up_only_the_selected_profile(self):
+        self.settings.parent.mkdir()
+        self.settings.write_text('{"theme":"light"}', encoding="utf-8")
+        before = self._snapshot()
+        profile = self.root / "work profile"
+        profile.mkdir()
+        original = b'{"theme":"dark","env":{"KEEP":"1"}}\n'
+        settings = profile / "settings.json"
+        settings.write_bytes(original)
+        self.env["CLAUDE_CONFIG_DIR"] = str(profile) + "/"
+
+        res = self._run("--config", "--skip-tokenless")
+
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self._snapshot(), before)
+        merged = json.loads(settings.read_bytes())
+        self.assertEqual(merged["theme"], "dark")
+        self.assertEqual(merged["env"]["KEEP"], "1")
+        self.assertEqual(merged["env"]["ANTHROPIC_AUTH_TOKEN"], "dummy-api-key-fixture")
+        self.assertEqual([p.read_bytes() for p in profile.glob("settings.json.bak.*")], [original])
+
+    def test_config_uses_the_same_unicode_profile_as_claude(self):
+        profile = self.root / "工作 café"
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.root / "工作 cafe\u0301")
+        res = self._run("--config", "--skip-tokenless")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((profile / "settings.json").is_file())
+        self.assertFalse(self.settings.parent.exists())
+
+    def test_missing_python3_creates_settings_in_selected_profile(self):
+        profile = self.root / "profiles" / "work profile"
+        self.env["CLAUDE_CONFIG_DIR"] = str(profile)
+        res = self._run("--config", "--skip-tokenless", search_path=self._without_python3())
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.settings.parent.exists())
+        settings = profile / "settings.json"
+        self.assertEqual(list(profile.iterdir()), [settings])
+        self.assertEqual(profile.stat().st_mode & 0o077, 0)
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+        env = json.loads(settings.read_bytes())["env"]
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "dummy-api-key-fixture")
+
+    def test_missing_python3_does_not_guess_a_unicode_profile(self):
+        profile = self.root / "cafe\u0301"
+        self.env["CLAUDE_CONFIG_DIR"] = str(profile)
+        res = self._run("--config", "--skip-tokenless", search_path=self._without_python3())
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("CLAUDE_CONFIG_DIR", res.stdout + res.stderr)
+        self.assertFalse(profile.exists())
+        self.assertFalse(self.settings.parent.exists())
+
+    def test_unusable_profile_never_falls_back_to_default_settings(self):
+        occupied = self.root / "occupied"
+        occupied.write_text("keep", encoding="utf-8")
+        for value in (
+            "", "relative", str(occupied), str(self.root / "bad\nname"),
+            str(self.root / "bad\u0085name"), str(self.root / "trailing\n"),
+        ):
+            with self.subTest(value=value):
+                self.env["CLAUDE_CONFIG_DIR"] = value
+                res = self._run("--config", "--skip-tokenless")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertFalse(self.settings.parent.exists())
+                self.assertNotIn("dummy-api-key-fixture", res.stdout + res.stderr)
+        self.assertEqual(occupied.read_text(encoding="utf-8"), "keep")
+        self.assertFalse((self.root / "relative").exists())
+        self.assertFalse((self.root / "bad\nname").exists())
+        self.assertFalse((self.root / "bad\u0085name").exists())
+        self.assertFalse((self.root / "trailing").exists())
+
+    def test_install_without_config_does_not_require_a_profile(self):
+        self.env["CLAUDE_CONFIG_DIR"] = "relative"
+        res = self._run("--skip-tokenless")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.root / "relative").exists())
+        self.assertFalse(self.settings.parent.exists())
 
     def test_invalid_existing_settings_exits_nonzero_and_leaves_file_untouched(self):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +380,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         original = '{"existing": true}\n'
         self.settings.write_text(original, encoding="utf-8")
         env = dict(
-            os.environ,
+            self.env,
             HOME=str(self.home),
             PATH=f"{self.bin}:{self._without_python3()}",
             TEST_PREFIX=str(self.prefix),
@@ -322,7 +402,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
     def test_missing_python3_with_directory_settings_exits_nonzero_without_leak(self):
         self.settings.mkdir(parents=True, exist_ok=True)
         (self.settings / "keep.txt").write_text("keep\n", encoding="utf-8")
-        env = dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{self._without_python3()}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY="dummy-api-key-fixture")
+        env = dict(self.env, HOME=str(self.home), PATH=f"{self.bin}:{self._without_python3()}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY="dummy-api-key-fixture")
         res = subprocess.run(["bash", str(SCRIPT), "--config", "--skip-tokenless"], env=env, text=True, capture_output=True, timeout=15)
         output = res.stdout + res.stderr
         self.assertEqual(res.returncode, 1, f"expected directory settings rejection: {output}")
@@ -336,7 +416,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
 
     def test_missing_python3_with_control_char_key_exits_nonzero(self):
         env = dict(
-            os.environ,
+            self.env,
             HOME=str(self.home),
             PATH=f"{self.bin}:{self._without_python3()}",
             TEST_PREFIX=str(self.prefix),
@@ -366,7 +446,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 env = dict(
-                    os.environ,
+                    self.env,
                     HOME=str(self.home),
                     PATH=f"{self.bin}:{os.environ.get('PATH', '')}",
                     TEST_PREFIX=str(self.prefix),
@@ -394,7 +474,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self.settings.write_text(original, encoding="utf-8")
         res = subprocess.run(
             ["bash", str(SCRIPT), "--config", "--skip-tokenless"],
-            env=dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{os.environ.get('PATH', '')}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY="dummy-api-key-fixture"),
+            env=dict(self.env, HOME=str(self.home), PATH=f"{self.bin}:{os.environ.get('PATH', '')}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY="dummy-api-key-fixture"),
             text=True, capture_output=True, timeout=15,
         )
         output = res.stdout + res.stderr
