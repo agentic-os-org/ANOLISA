@@ -153,15 +153,15 @@ module verification failed: signature/verification failed
 
 **Solution:**
 ```bash
-# For development, disable module signature enforcement
-# Add to /etc/modprobe.d/disable-signature.conf
-install * /bin/true
+# For development, disable Secure Boot module signature validation
+# (this does not disable module loading)
+sudo mokutil --disable-validation
+sudo reboot
 
 # Or disable Secure Boot in BIOS/UEFI
 
 # For production, properly sign modules
-sudo mokutil --disable-validation
-sudo reboot
+# See docs/module-signing.md
 ```
 
 ### Issue 8: GRUB2 Not Updated
