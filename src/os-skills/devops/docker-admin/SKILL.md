@@ -226,6 +226,13 @@ in between. `docker system prune` also removes unused custom networks; follow
 `references/network-inventory-checklist.md` before the first prune. The
 planner's `scripts/docker_prune_plan.py --until 24h --volumes` output includes
 this network preflight and the ordered prune commands without executing them.
+
+With `--build-cache`, use a duration such as `--until 24h` or omit the
+cutoff. Buildx requires a duration for the `until` filter on
+`docker builder prune`. The planner rejects an absolute cutoff before
+printing any steps. To keep a calendar or Unix cutoff, omit
+`--build-cache` and review the system prune separately.
+
 For microsecond cutoffs, the CLI preserves `µs` and `μs` on UTF-8 output.
 On other or unknown output encodings it prints the equivalent `us`, so a
 redirected command keeps the same duration.
