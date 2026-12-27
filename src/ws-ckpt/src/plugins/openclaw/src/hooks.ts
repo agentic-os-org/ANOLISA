@@ -16,6 +16,7 @@ import {
   workspaceRegistrationPath, takeRollbackWorkspaces, beginWorkspaceSetup,
 } from "./state.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
+import { STALE_CRON_WARNING } from "./config.js";
 import { CrontabManager, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
@@ -132,13 +133,15 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
             console.log(`[ws-ckpt] Cron synced: ${schedules.length} schedule(s)`);
           } else if (diagnostics.lockError) {
             console.warn(
-              `[ws-ckpt] Cron sync failed due to cron lock failure: ${diagnostics.lockError.message}`,
+              `[ws-ckpt] Cron sync failed due to cron lock failure: ${diagnostics.lockError.message} ${STALE_CRON_WARNING}`,
             );
           } else {
-            console.warn("[ws-ckpt] Cron sync failed after 3 attempts");
+            console.warn(`[ws-ckpt] Cron sync failed after 3 attempts. ${STALE_CRON_WARNING}`);
           }
         } catch (err) {
-          console.warn("[ws-ckpt] Cron sync error:", err instanceof Error ? err.message : String(err));
+          console.warn(
+            `[ws-ckpt] Cron sync error: ${err instanceof Error ? err.message : String(err)}. ${STALE_CRON_WARNING}`,
+          );
         }
       }
     }
