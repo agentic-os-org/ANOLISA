@@ -188,7 +188,7 @@ def fmt(val: Any) -> str:
     if isinstance(val, bool):
         return "Y" if val else "N"
     if isinstance(val, float):
-        if val == int(val) and abs(val) < 1e6:
+        if abs(val) < 1e6 and val == int(val):
             return str(int(val))
         return f"{val:.2f}"
     return str(val)

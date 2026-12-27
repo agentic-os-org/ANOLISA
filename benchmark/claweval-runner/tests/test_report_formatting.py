@@ -942,3 +942,29 @@ def test_structured_report_keeps_null_trace_trial(entrypoint: ModuleType) -> Non
     assert trials[0]["passed"] is False
     assert trials[1]["trial_id"] == "abc123"
     assert trials[1]["passed"] is True
+
+
+def test_fmt_handles_nonfinite_floats(entrypoint: ModuleType) -> None:
+    data = [
+        {
+            "task_id": "T001",
+            "avg_score": float("nan"),
+            "trials": [
+                {
+                    "task_score": float("nan"),
+                    "wall_time_s": float("inf"),
+                },
+                {
+                    "task_score": float("-inf"),
+                    "wall_time_s": 1e7,
+                },
+            ],
+        }
+    ]
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    rows = list(csv.DictReader(entrypoint.render_csv(build(data)).splitlines()))
+    assert rows[0]["Avg Score"] == "nan"
+    assert rows[0]["Task Score"] == "nan"
+    assert rows[0]["Wall Time(s)"] == "inf"
+    assert rows[1]["Task Score"] == "-inf"
+    assert rows[1]["Wall Time(s)"] == "10000000.00"
