@@ -17,9 +17,9 @@ DEB_COMMON = {
     "git", "ccache", "dwarves", "wget", "curl",
 }
 RPM_COMMON = {
-    "gcc", "gcc-c++", "make", "binutils", "flex", "bison", "libelf-devel", "openssl-devel",
-    "ncurses-devel", "pahole", "perl", "python3", "kmod", "python3-devel",
-    "git", "ccache", "dwarves", "wget", "curl",
+    "gcc", "gcc-c++", "make", "binutils", "flex", "bison", "elfutils-libelf-devel", "openssl-devel",
+    "ncurses-devel", "dwarves", "perl", "python3", "kmod", "python3-devel",
+    "git", "wget", "curl",
 }
 REAL_TOOLS = ("dirname", "readlink", "env")
 MANAGER_STUB = (

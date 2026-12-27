@@ -359,17 +359,18 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
                 self.assertFalse(log.exists(), f"make invoked for {mode}")
 
     def test_missing_common_only_packages_fail_verification(self) -> None:
-        common_only = ("python3-devel", "git", "ccache", "dwarves", "wget", "curl")
+        common_only = ("python3-devel", "git", "dwarves", "wget", "curl")
         with tempfile.TemporaryDirectory() as tmp:
             proc = run_verify_env(
                 Path(tmp).resolve(),
                 self.bash,
                 build_dir_mode="valid_symlink",
-                rpm_missing=common_only,
+                rpm_missing=common_only + ("ccache",),
             )
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         for pkg in common_only:
             self.assertIn(f"{pkg} (missing)", proc.stdout)
+        self.assertNotIn("ccache (missing)", proc.stdout)
         self.assertNotIn("Environment is ready", proc.stdout)
 
     def test_failed_optional_tool_probes_warn_instead_of_passing(self) -> None:

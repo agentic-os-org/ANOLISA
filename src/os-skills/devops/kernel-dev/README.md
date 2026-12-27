@@ -50,8 +50,8 @@ sudo make unload
 ```bash
 # 安装依赖包（包含 kmod）
 sudo yum install -y gcc gcc-c++ make binutils \
-  flex bison libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 git ccache kmod
+  flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
+  dwarves perl python3 git kmod
 
 # 安装内核 devel 包
 sudo yum install kernel-devel-$(uname -r) kernel-headers-$(uname -r)
@@ -91,8 +91,8 @@ gcc --version && ls /lib/modules/$(uname -r)/build
 ```bash
 gcc, gcc-c++, make, binutils
 flex, bison
-libelf-devel, openssl-devel, ncurses-devel
-pahole, perl, python3, kmod
+elfutils-libelf-devel, openssl-devel, ncurses-devel
+dwarves, perl, python3, kmod
 ```
 
 可选工具：
@@ -100,6 +100,8 @@ pahole, perl, python3, kmod
 ```bash
 git, ccache, dwarves, wget, curl
 ```
+
+> 注意：Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）。如需使用 ccache，请自行单独安装。
 
 ## 故障排查
 
@@ -160,8 +162,9 @@ kernel-dev/
 
 ### 1. 使用 ccache 加速编译
 
+> 注意：ccache 为可选工具，Alinux4 仓库不提供 `ccache` 包（仅有 `ccache-swig`，安装的是 `/usr/bin/ccache-swig`，而非 `/usr/bin/ccache`）；仅在已单独安装 ccache 时使用以下配置。
+
 ```bash
-sudo yum install ccache
 export CC="ccache gcc"
 export CXX="ccache g++"
 
