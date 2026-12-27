@@ -140,7 +140,7 @@ Or use the automated script (auto-fallback all 3 methods):
 bash scripts/install-claude-code.sh
 ```
 
-Pass `--skip-tokenless` to skip the tokenless Claude Code plugin auto-installation, `--config` to configure DashScope/Qwen in `~/.claude/settings.json`, or `-h` / `--help` to print usage and exit without installing. Unknown options or unexpected arguments exit with status 2 before modifying the system.
+Pass `--skip-tokenless` to skip the tokenless Claude Code plugin auto-installation, `--config` to configure DashScope/Qwen in the selected profile, or `-h` / `--help` to print usage and exit without installing. Unknown options or unexpected arguments exit with status 2 before modifying the system.
 
 ### Step 3: Verify Installation
 
@@ -151,15 +151,24 @@ claude doctor
 
 ### Step 4: Configure Third-Party API Provider
 
-If the user is NOT using an Anthropic account directly, configure `~/.claude/settings.json` with their API provider:
+For a third-party provider, first confirm which profile the user wants to configure.
+The installer uses `~/.claude/settings.json` by default. For a separate profile,
+export [`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) before running
+the installer and use the same environment when launching `claude`. The settings
+and any backup stay in that directory. Use an absolute path without control
+characters. For non-ASCII profile names the installer uses Python 3 to match
+Claude Code's Unicode normalization. Run `unset CLAUDE_CONFIG_DIR` to select
+the default profile.
 
 ```bash
-mkdir -p ~/.claude
+# Optional. Keep this export in the shell that launches Claude Code.
+export CLAUDE_CONFIG_DIR="$HOME/.claude-work"
 ```
 
 **DashScope (Qwen) Configuration Template:**
 
-Write the following to `~/.claude/settings.json`:
+If configuring manually, merge the following fields into the selected profile's
+`settings.json`. Keep existing settings and unrelated environment variables.
 
 ```json
 {
@@ -202,6 +211,9 @@ claude "hello, tell me who you are"
 If using a third-party API, verify the model responds correctly. If you see authentication errors, double-check the API key and base URL.
 
 ## Troubleshooting
+
+The settings paths below assume the default profile. If you exported
+`CLAUDE_CONFIG_DIR`, check that directory instead of `~/.claude`.
 
 | Symptom | Fix |
 |---------|-----|

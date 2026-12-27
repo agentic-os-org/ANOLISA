@@ -62,7 +62,7 @@ class InstallClaudeCodeConfigTestCase(unittest.TestCase):
         )
 
     def run_driver(self, stdin_data=None, closed_stdin=False, api_key=None):
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_API_KEY"}
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR")}
         env["HOME"] = str(self.home)
         env["PATH"] = os.environ.get("PATH", "")
         if api_key is not None:

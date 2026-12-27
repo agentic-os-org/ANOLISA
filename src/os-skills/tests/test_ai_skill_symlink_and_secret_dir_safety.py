@@ -216,7 +216,7 @@ def _run_claude_write_config(
         encoding="utf-8",
     )
     py_dir = str(Path(sys.executable).resolve().parent)
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_API_KEY"}
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR")}
     env["HOME"] = str(home_dir)
     env["PATH"] = f"{py_dir}:{os.environ.get('PATH', os.defpath)}"
     env["CLAUDE_API_KEY"] = api_key

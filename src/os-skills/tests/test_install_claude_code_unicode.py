@@ -50,6 +50,7 @@ class ClaudeCodeSettingsUnicodeTests(unittest.TestCase):
             os.environ, HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
             TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY=api_key, LC_ALL="C",
         )
+        env.pop("CLAUDE_CONFIG_DIR", None)
         return subprocess.run(
             ["bash", str(INSTALLER), "--config", "--skip-tokenless"],
             env=env, text=True, capture_output=True, timeout=15,
@@ -136,6 +137,7 @@ class ClaudeCodeSettingsUnicodeTests(unittest.TestCase):
         self.settings.symlink_to(target_dir)
 
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{no_py}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY=API_KEY, LC_ALL="C.UTF-8")
+        env.pop("CLAUDE_CONFIG_DIR", None)
         res = subprocess.run([str(no_py / "bash"), str(INSTALLER), "--config", "--skip-tokenless"], env=env, text=True, capture_output=True, timeout=15)
         output = res.stdout + res.stderr
         self.assertEqual(res.returncode, 1, f"expected non-regular Unicode symlink directory rejection: {output}")

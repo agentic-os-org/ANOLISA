@@ -7,7 +7,7 @@
 #   bash install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]
 #
 # Options:
-#   --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json
+#   --config          Also write DashScope/Qwen settings to the selected Claude profile
 #                     (will prompt for API key interactively, or use CLAUDE_API_KEY env var)
 #   --skip-tokenless  Skip tokenless plugin auto-installation
 #   -h, --help        Show this help message and exit
@@ -48,7 +48,8 @@ usage() {
     'Automated Claude Code installer for RPM-based Linux, Debian and Ubuntu.' \
     '' \
     'Options:' \
-    '  --config          Also write DashScope/Qwen configuration to ~/.claude/settings.json' \
+    '  --config          Write DashScope/Qwen settings to settings.json in' \
+    '                    CLAUDE_CONFIG_DIR (absolute path, default: ~/.claude)' \
     '                    (prompts for API key interactively, or uses CLAUDE_API_KEY)' \
     '  --skip-tokenless  Skip tokenless plugin auto-installation' \
     '  -h, --help        Show this help message and exit'
@@ -901,6 +902,30 @@ api_key_is_blank() {
   )
 }
 
+claude_profile_dir() {
+  local LC_ALL=C
+  if [[ -z "${CLAUDE_CONFIG_DIR+x}" ]]; then
+    printf '%s\n' "$HOME/.claude"
+    return 0
+  fi
+  # Relative overrides can point to a different profile after changing cwd.
+  [[ "$CLAUDE_CONFIG_DIR" == /* ]] || return 1
+  if [[ "$CLAUDE_CONFIG_DIR" != *[![:print:]]* ]]; then
+    printf '%s\n' "$CLAUDE_CONFIG_DIR"
+    return 0
+  fi
+  # Claude Code normalizes a profile name to NFC. On Linux the two
+  # spellings can refer to different directories. Reject controls and
+  # undecodable bytes before returning a path via command substitution.
+  command_exists python3 || return 1
+  python3 -I -X utf8 -c '
+import sys, unicodedata
+path = sys.argv[1]
+if any(unicodedata.category(c) in ("Cc", "Cs") for c in path):
+    sys.exit(1)
+sys.stdout.buffer.write(unicodedata.normalize("NFC", path).encode("utf-8"))' "$CLAUDE_CONFIG_DIR"
+}
+
 write_config() {
   local api_key="${CLAUDE_API_KEY:-}"
 
@@ -920,9 +945,15 @@ write_config() {
     return 0
   fi
 
-  local settings_file="$HOME/.claude/settings.json"
+  local config_dir
+  if ! config_dir="$(claude_profile_dir)" || [[ "$config_dir" != /* ]]; then
+    CONFIG_WRITE_FAILED=true
+    err "CLAUDE_CONFIG_DIR needs an absolute path without controls and Python 3 for non-ASCII names. Unset it to use ~/.claude."
+    return 0
+  fi
+  local settings_file="${config_dir%/}/settings.json"
 
-  # Reject control characters and whitespace-only keys before creating ~/.claude
+  # Reject control characters and whitespace-only keys before creating the directory
   # or branching on python3: writing either produces a broken ANTHROPIC_AUTH_TOKEN
   # (invalid HTTP header value or blank token) and would rotate a working config.
   if api_key_has_control_chars "$api_key"; then
@@ -938,13 +969,13 @@ write_config() {
     return 0
   fi
 
-  # A regular file at ~/.claude (or an unwritable HOME) makes mkdir fail;
+  # A regular file or an unwritable parent makes mkdir fail;
   # under `set -e` that used to abort the whole install before the tokenless
   # step and the final banner. Report it like the other configuration
   # failures and let the caller finish.
-  if ! mkdir -p "$HOME/.claude" 2>/dev/null; then
+  if ! (umask 077 && mkdir -p "$config_dir") 2>/dev/null; then
     CONFIG_WRITE_FAILED=true
-    err "$HOME/.claude could not be created (not a usable directory) — leaving the API configuration unwritten."
+    err "$config_dir could not be created (not a usable directory) — leaving the API configuration unwritten."
     return 0
   fi
 
@@ -973,7 +1004,7 @@ write_config() {
     # cleartext token is never created world-readable, never written through a
     # dangling symlink at settings.json, and never left half-written.
     local tmp_settings=""
-    if ! tmp_settings="$(umask 077 && mktemp "$HOME/.claude/.settings.json.XXXXXX")"; then
+    if ! tmp_settings="$(umask 077 && mktemp "${config_dir%/}/.settings.json.XXXXXX")"; then
       CONFIG_WRITE_FAILED=true
       err "Failed to update $settings_file"
       return 0
