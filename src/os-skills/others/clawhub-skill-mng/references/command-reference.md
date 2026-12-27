@@ -35,12 +35,14 @@ clawhub whoami
 
 ## Wrapper
 
-`scripts/clawhub.sh` injects the required flags for skill operations and leaves auth/version commands untouched:
+`scripts/clawhub.sh` parses leading global options (`--dir`, `--registry`, `--workdir`, `--site`, `--no-input`) before identifying the subcommand, injects only missing `--dir` and `--registry` defaults for skill operations before any `--` operand separator, and leaves auth, version, `--help`/`-h`, and subcommand-less invocations untouched:
 
 ```bash
 ./scripts/clawhub.sh search <关键词>
+./scripts/clawhub.sh --dir /custom/skills search <关键词>
 ./scripts/clawhub.sh uninstall <slug> --yes
 ./scripts/clawhub.sh list
-./scripts/clawhub.sh login --token clh_xxx
+./scripts/clawhub.sh --no-input login --token clh_xxx
 ./scripts/clawhub.sh logout
+./scripts/clawhub.sh search -- --dir
 ```
