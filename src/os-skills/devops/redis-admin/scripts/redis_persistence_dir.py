@@ -3,7 +3,8 @@
 
 Runs the read-only ``CONFIG GET dir`` command through ``redis-cli`` and
 separates a usable absolute path from authentication, ACL, connection,
-and remote-host failures.
+and remote-host failures. Put ``--for-df`` before connection options when
+capturing the directory with shell command substitution.
 
 Exit codes: 0 absolute local dir; 2 relative dir; 3 auth required/failed;
 4 CONFIG denied/unavailable; 5 redis-cli missing/connection failed/unexpected
@@ -13,6 +14,7 @@ reply; 6 remote host (run df on the server); 64 usage error (password flag).
 import ipaddress
 import subprocess
 import sys
+from typing import Sequence, Tuple
 
 TIMEOUT_SECONDS = 10
 EXIT_OK = 0
@@ -162,92 +164,116 @@ def _classify_error(text):
     return None
 
 
-def _parse_reply(stdout, stderr, returncode):
-    lines = [line.rstrip("\r") for line in stdout.splitlines()]
-    while lines and not lines[-1]:
-        lines.pop()
-    if lines and lines[0].lower() == "dir":
-        # A wrapper can fail after writing a partial or complete reply.
-        # Never let its path reach the caller's disk check.
-        if returncode != 0:
-            classified = _classify_error(stderr)
-            if classified:
-                return classified[0], "", classified[1]
-            reason = stderr.strip() or "exit status %d" % returncode
-            return EXIT_CLI, "", "redis-cli failed: %s" % reason
-        value = "\n".join(lines[1:])
-        if not value:
-            return EXIT_CLI, "", "CONFIG GET dir returned an empty dir value"
-        if not value.startswith("/"):
-            return EXIT_RELATIVE, "", (
-                "persistence dir is relative to the server working directory: "
-                "%s; resolve it on the server host before checking disk space" % value
-            )
-        return EXIT_OK, value, ""
-    text = "\n".join(line for line in lines if line.strip())
-    if text:
-        classified = _classify_error(text)
-        if classified:
-            return classified[0], "", classified[1]
-        if stderr.strip():
-            classified = _classify_error(stderr)
-            if classified:
-                return classified[0], "", classified[1]
-        return EXIT_CLI, "", "unexpected reply from CONFIG GET dir: %s" % text
-    if stderr.strip():
-        classified = _classify_error(stderr)
-        if classified:
-            return classified[0], "", classified[1]
-        if returncode != 0:
-            return EXIT_CLI, "", "redis-cli failed: %s" % stderr.strip()
-        return EXIT_CLI, "", "unexpected stderr from redis-cli: %s" % stderr.strip()
+def _decode_diagnostic(data: bytes) -> str:
+    """Keep warnings and error messages readable even with invalid bytes."""
+    return data.decode(sys.getfilesystemencoding(), errors="replace")
+
+
+def _query_error(
+    stdout: bytes, stderr: bytes, returncode: int
+) -> Tuple[int, bytes, str]:
+    message = _decode_diagnostic(stdout).strip()
+    diagnostic = _decode_diagnostic(stderr).strip()
+    classified = _classify_error(message) or _classify_error(diagnostic)
+    if classified:
+        return classified[0], b"", classified[1]
+    if message:
+        return EXIT_CLI, b"", "unexpected reply from CONFIG GET dir: %s" % message
     if returncode != 0:
-        return EXIT_CLI, "", "redis-cli exited with status %d and no output" % returncode
-    return EXIT_CLI, "", "redis-cli returned no output for CONFIG GET dir"
+        reason = diagnostic or "exit status %d" % returncode
+        return EXIT_CLI, b"", "redis-cli failed: %s" % reason
+    if diagnostic:
+        return EXIT_CLI, b"", "unexpected stderr from redis-cli: %s" % diagnostic
+    return EXIT_CLI, b"", "redis-cli returned no output for CONFIG GET dir"
 
 
-def _run(args):
+def _decode_cli_reply(
+    stdout: bytes, stderr: bytes, returncode: int, for_df: bool
+) -> Tuple[int, bytes, str]:
+    """Validate the raw path without translating any of its bytes."""
+    key, _, value = stdout.partition(b"\n")
+    if key.lower() not in (b"dir", b"dir\r"):
+        return _query_error(stdout, stderr, returncode)
+    if returncode != 0:
+        # A failed wrapper can leave a partial path that looks like an error.
+        return _query_error(b"", stderr, returncode)
+
+    # Only the key establishes the line ending. A CR before LF in a path
+    # from an LF client belongs to the filename.
+    eol = b"\r\n" if key.endswith(b"\r") else b"\n"
+    if value.endswith(eol):
+        value = value[: -len(eol)]
+        # Display mode historically accepts an extra blank line. In command
+        # substitution it is indistinguishable from a path ending in LF.
+        if not for_df and value.endswith(eol):
+            value = value[: -len(eol)]
+    elif for_df:
+        return EXIT_CLI, b"", "incomplete CONFIG GET dir reply"
+    if for_df and b"\n" in value:
+        return EXIT_CLI, b"", "CONFIG GET dir reply contains an embedded newline"
+    return _validate_directory(value)
+
+
+def _validate_directory(value: bytes) -> Tuple[int, bytes, str]:
+    """Keep the validated bytes for stdout even if the codec has aliases."""
+    if not value:
+        return EXIT_CLI, b"", "CONFIG GET dir returned an empty dir value"
+    if b"\0" in value or value.endswith(b"\n"):
+        return EXIT_CLI, b"", "CONFIG GET dir contains a NUL or trailing newline"
+
+    encoding = sys.getfilesystemencoding()
+    try:
+        path = value.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        return EXIT_CLI, b"", "cannot decode CONFIG GET dir reply as %s" % encoding
+    if not value.startswith(b"/"):
+        return EXIT_RELATIVE, b"", (
+            "persistence dir is relative to the server working directory: "
+            "%s; resolve it on the server host before checking disk space" % path
+        )
+    return EXIT_OK, value, ""
+
+
+def _run(args: Sequence[str], for_df: bool) -> Tuple[int, bytes, str]:
     command = ["redis-cli"] + list(args) + ["--raw", "CONFIG", "GET", "dir"]
     try:
         proc = subprocess.run(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
-            errors="replace",
             timeout=TIMEOUT_SECONDS,
         )
     except FileNotFoundError:
-        return EXIT_CLI, "", "redis-cli not found in PATH"
+        return EXIT_CLI, b"", "redis-cli not found in PATH"
     except subprocess.TimeoutExpired:
-        return EXIT_CLI, "", "redis-cli timed out after %d seconds" % TIMEOUT_SECONDS
+        return EXIT_CLI, b"", "redis-cli timed out after %d seconds" % TIMEOUT_SECONDS
     except OSError as error:
-        return EXIT_CLI, "", "could not run redis-cli: %s" % error
-    return _parse_reply(proc.stdout, proc.stderr, proc.returncode)
+        return EXIT_CLI, b"", "could not run redis-cli: %s" % error
+    return _decode_cli_reply(proc.stdout, proc.stderr, proc.returncode, for_df)
 
 
-def main(argv):
-    args, error = _validate_args(argv)
+def main(argv: Sequence[str]) -> int:
+    for_df = bool(argv) and argv[0] == "--for-df"
+    args, error = _validate_args(argv[1:] if for_df else argv)
     if error:
         sys.stderr.write(error + "\n")
         return EXIT_USAGE
-    code, out, err = _run(args)
-    if code == EXIT_OK:
-        local, host = _connection_target(args)
-        if not local:
-            sys.stderr.write(
-                "persistence dir is %s on remote host %s; run df -h on that "
-                "host (the client's df checks the wrong filesystem)\n" % (out, host)
-            )
-            sys.stdout.write(out + "\n")
-            return EXIT_REMOTE
-        sys.stdout.write(out + "\n")
-        return EXIT_OK
-    if out:
-        sys.stdout.write(out + "\n")
-    if err:
+    code, out, err = _run(args, for_df)
+    if code != EXIT_OK:
         sys.stderr.write(err + "\n")
-    return code
+        return code
+
+    # PYTHONIOENCODING may silently drop or replace valid filesystem bytes.
+    sys.stdout.buffer.write(out + b"\n")
+    local, host = _connection_target(args)
+    if not local:
+        sys.stderr.write(
+            "persistence dir is %s on remote host %s; run df -h on that "
+            "host (the client's df checks the wrong filesystem)\n"
+            % (_decode_diagnostic(out), host)
+        )
+        return EXIT_REMOTE
+    return EXIT_OK
 
 
 if __name__ == "__main__":

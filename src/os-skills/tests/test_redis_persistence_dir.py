@@ -432,6 +432,13 @@ class DocumentedBlockTest(PersistenceDirTestBase):
         self.assertIn("redis_persistence_dir.py", checklist)
         self.assertNotIn("CONFIG GET dir | tail -1", skill)
         self.assertNotIn("CONFIG GET dir \\| tail -1", quickref)
+        for doc in (skill, quickref):
+            (line,) = (
+                row
+                for row in doc.splitlines()
+                if "redis_persistence_dir.py" in row and "df -h" in row
+            )
+            self.assertIn("--for-df", line)
 
 
 if __name__ == "__main__":

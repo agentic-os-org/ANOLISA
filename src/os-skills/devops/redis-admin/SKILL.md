@@ -291,7 +291,7 @@ redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsy
 # Resolve the dir with the helper: it separates a valid absolute path from
 # NOAUTH/WRONGPASS, NOPERM/renamed CONFIG, connection failures, and a remote
 # connection whose filesystem the client's df cannot check
-dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py)" && df -h "$dir"
+dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"
 ```
 
 `redis_persistence_dir.py` accepts the same connection options as `redis-cli`
@@ -308,13 +308,27 @@ means the arguments were rejected before running `redis-cli` (password
 flags such as `-a`/`--pass`/`--askpass`, an unsupported URI scheme, or an
 unexpected argument).
 
-Use the directory only after a successful query. If `redis-cli` exits
-non-zero after printing a path, the helper discards it and the command
-above skips `df`. Warning lines before an authentication or `CONFIG`
+Put `--for-df` before any connection options when capturing the path in a
+shell variable. Command substitution strips trailing newlines. An extra
+blank line in the raw reply could be part of the directory name.
+`--for-df` requires exactly one final line ending matching the one
+after the `dir` key (LF or CRLF) and rejects a value with an embedded LF,
+such as extra rows or a mixed CRLF ending. A direct query without this
+flag still accepts one extra blank line for display.
+
+The helper checks the path against Python's local filesystem encoding
+(usually UTF-8) and writes the original bytes to stdout for both local
+and remote hosts. Setting `PYTHONIOENCODING` does not change those bytes.
+On UTF-8 systems this preserves literal U+FFFD and U+2028 characters.
+If the reply is incomplete, the path contains a NUL or trailing LF, or
+the bytes cannot be decoded, `--for-df` exits with `5`, prints a diagnostic
+to stderr and leaves stdout empty. The command above then skips `df`.
+
+If `redis-cli` exits non-zero after printing a path, the helper discards
+it and the shell skips `df`. Warning lines before an authentication or `CONFIG`
 error on stdout or stderr (such as `Warning: AUTH failed`) still resolve
-to exit `3` or `4`, and IPv6 unspecified or `localhost.` targets (`::`,
-`::ffff:0.0.0.0`, `localhost.`) are recognized as local rather than
-remote (`6`).
+to exit `3` or `4`. IPv6 unspecified addresses and `localhost.` targets
+(`::`, `::ffff:0.0.0.0`, `localhost.`) count as local.
 
 Reading it:
 
