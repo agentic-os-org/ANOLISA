@@ -26,7 +26,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 CHECKPOINT_SCHEMA_VERSION = 1
@@ -298,6 +298,11 @@ def _warned_trials(results: Any) -> dict[str, list]:
     }
 
 
+def _recorded_path(value: str) -> PurePath:
+    """Read an absolute path using the checkpoint writer's path rules."""
+    return PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+
+
 def _relocate_evidence(
     root: Path, recorded_dir: Any, entries: list[dict[str, Any]]
 ) -> None:
@@ -309,7 +314,7 @@ def _relocate_evidence(
             recorded_dir = session_map.get("trace_dir")
     if not isinstance(recorded_dir, str):
         return
-    previous = Path(recorded_dir)
+    previous = _recorded_path(recorded_dir)
     current = root.absolute()
     if not previous.is_absolute() or previous == current:
         return
@@ -322,12 +327,22 @@ def _relocate_evidence(
             value = trial.get(field)
             if not isinstance(value, str):
                 continue
-            source = Path(value)
+            source = _recorded_path(value)
             if source.parent != previous / folder:
                 continue
-            local = current / folder / source.name
-            if local.is_file():
-                trial[field] = str(local)
+            # A POSIX filename may become a subpath or an alias on Windows.
+            name = source.name
+            if Path(name).name != name or (
+                os.name == "nt" and (":" in name or name.endswith((" ", ".")))
+            ):
+                continue
+            local = current / folder / name
+            try:
+                if local.is_file():
+                    trial[field] = str(local)
+            except OSError:
+                # A valid name on the old filesystem may exceed local limits.
+                continue
 
 
 def load_resume_state(
@@ -683,7 +698,29 @@ def aggregate_trials(
     return scores
 
 
+def _session_map_path(value: str | None, root: str) -> str:
+    if not value:
+        return ""
+    # Each incremental checkpoint rewrites all local links. The trailing
+    # separator on root prevents matching a sibling with the same prefix.
+    normalized = os.path.normpath(value)
+    if normalized.startswith(root):
+        return normalized[len(root) :].replace(os.sep, "/")
+
+    # A foreign root, drive or share cannot be made relative to this batch.
+    path = _recorded_path(value)
+    if path.is_absolute() and not path.is_relative_to(Path(root).anchor):
+        return value
+    try:
+        relative = os.path.relpath(value, root)
+    except ValueError:
+        # A drive-relative Windows path can also refer to another volume.
+        return value
+    return relative.replace(os.sep, "/")
+
+
 def _build_session_map(entries: list[dict[str, Any]], trace_dir: str) -> dict[str, Any]:
+    root = os.path.join(os.path.abspath(trace_dir), "")
     session_entries: list[dict[str, Any]] = []
     for entry in entries:
         tid = entry["task_id"]
@@ -696,12 +733,8 @@ def _build_session_map(entries: list[dict[str, Any]], trace_dir: str) -> dict[st
             "task_id": tid,
             "trial": t.get("trial"),
             "session_id": t.get("session_id", ""),
-            "trace_file": (
-                os.path.relpath(trace_path, trace_dir) if trace_path else ""
-            ),
-            "session_file": (
-                os.path.relpath(archive_path, trace_dir) if archive_path else ""
-            ),
+            "trace_file": _session_map_path(trace_path, root),
+            "session_file": _session_map_path(archive_path, root),
             "original_session_path": t.get("session_origin_file") or "",
         })
 

@@ -513,11 +513,13 @@ preparing the grader. If preparation or trace conversion fails, follow
 batch directory. The failed trial remains eligible for `--retry-failed`.
 
 When moving or copying a batch, keep the entire directory together.
-On resume, retained trials use the trace in the new directory and the
-archive in its `sessions/` subdirectory when those files exist. External
-references and original session paths stay unchanged. Older checkpoints
-and legacy results need `session_map.json` to identify the previous
-directory.
+Resume can read paths recorded on Windows or POSIX. Retained trials
+use the trace in the new directory and the archive in its `sessions/`
+subdirectory when those files exist. Local links in `session_map.json`
+use forward slashes. If an external or missing file is on another drive
+or uses a foreign absolute path, the map keeps its original reference.
+The original session path stays unchanged. Older checkpoints and legacy
+results need `session_map.json` to identify the previous directory.
 
 If you interrupt a batch during grading, workers finish their submitted
 grades before the runner saves the emergency checkpoint. Resuming keeps
