@@ -275,10 +275,39 @@ build_srpm() {
 
 validate_upstream_version() {
     local kernel_ver="$1"
-    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+|-rc[1-9][0-9]*)?$ ]]; then
         error "Invalid kernel version: $kernel_ver"
         exit 1
     fi
+}
+
+# Mainline release candidates are published as .tar.gz snapshots on
+# git.kernel.org; final and stable releases are .tar.xz archives on cdn.kernel.org.
+upstream_archive_name() {
+    local kernel_ver="$1"
+    case "$kernel_ver" in
+        *-rc[1-9]*)
+            printf 'linux-%s.tar.gz\n' "$kernel_ver"
+            ;;
+        *)
+            printf 'linux-%s.tar.xz\n' "$kernel_ver"
+            ;;
+    esac
+}
+
+upstream_source_url() {
+    local kernel_ver="$1"
+    local archive
+    archive=$(upstream_archive_name "$kernel_ver")
+    case "$kernel_ver" in
+        *-rc[1-9]*)
+            printf 'https://git.kernel.org/torvalds/t/%s\n' "$archive"
+            ;;
+        *)
+            local major_ver="${kernel_ver%%.*}"
+            printf 'https://cdn.kernel.org/pub/linux/kernel/v%s.x/%s\n' "$major_ver" "$archive"
+            ;;
+    esac
 }
 
 usable_upstream_source() {
@@ -291,8 +320,10 @@ usable_upstream_source() {
 prepare_upstream_source() (
     local kernel_ver="$1" download_url="$2"
     local name="linux-$kernel_ver"
+    local archive
+    archive=$(upstream_archive_name "$kernel_ver")
     cd "$WORK_DIR" || exit 1
-    local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
+    local tarball="$PWD/$archive" src_dir="$PWD/$name"
     local stage backup=""
 
     if [ -s "$tarball" ] && usable_upstream_source "$src_dir"; then
@@ -316,11 +347,11 @@ prepare_upstream_source() (
 
     if [ ! -s "$tarball" ]; then
         info "Downloading kernel source..."
-        if ! wget -q "$download_url" || [ ! -s "$name.tar.xz" ]; then
+        if ! wget -q "$download_url" || [ ! -s "$archive" ]; then
             error "Failed to download kernel $kernel_ver"
             exit 1
         fi
-        mv -T -- "$name.tar.xz" "$tarball" || exit 1
+        mv -T -- "$archive" "$tarball" || exit 1
         success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
     else
         success "Source tarball exists: $tarball"
@@ -363,8 +394,8 @@ build_upstream() {
         kernel_ver="$KERNEL_VERSION"
     fi
     validate_upstream_version "$kernel_ver"
-    local major_ver="${kernel_ver%%.*}"
-    local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
+    local download_url
+    download_url=$(upstream_source_url "$kernel_ver")
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
     
@@ -565,6 +596,7 @@ Examples:
   $0 srpm                                 # Build current Alinux4 kernel (auto-detect)
   $0 srpm 6.6.102-5.2.alnx4.x86_64        # Build specific Alinux4 kernel version
   $0 upstream 6.12.9 4 current            # Build 6.12.9 with current config
+  $0 upstream 6.13-rc1 4 defconfig        # Build mainline release candidate
   $0 status                               # Show build progress
 
 Output:
