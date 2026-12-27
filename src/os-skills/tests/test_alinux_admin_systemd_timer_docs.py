@@ -1,4 +1,4 @@
-"""Keep the documented backup timer from starting its service when enabled."""
+"""Check the documented systemd services and backup timer."""
 
 import re
 import unittest
@@ -29,6 +29,27 @@ def unit(name):
 
 
 class SystemdTimerDocsTests(unittest.TestCase):
+    def test_daemon_gets_writable_state_and_logs_on_first_start(self):
+        service = dict(unit("myapp.service")["Service"])
+        self.assertEqual(service["ProtectSystem"], "strict")
+        for key in ("StateDirectory", "LogsDirectory"):
+            self.assertEqual(service.get(key), "myapp")
+            self.assertEqual(service[key + "Mode"], "0750")
+
+    def test_backup_directory_is_prepared_before_enabling_timer(self):
+        service = dict(unit("db-backup.service")["Service"])
+        self.assertEqual(service["ProtectSystem"], "strict")
+        path = service["ReadWritePaths"]
+        self.assertEqual(path, "/var/backups/db")
+        guide = GUIDE.read_text(encoding="utf-8")
+        before, _ = guide.split("systemctl enable --now db-backup.timer", 1)
+        self.assertIn(f"test ! -e {path}", before)
+        self.assertIn(
+            f"install -d -o {service['User']} -g {service['Group']} -m 0700 {path}",
+            before,
+        )
+        self.assertRegex(before, rf"sudo -u {service['User']} .*cd {path} && test -w ")
+
     def test_timer_only_starts_the_service_on_schedule(self):
         timer = unit("db-backup.timer")
         self.assertIn("OnCalendar", dict(timer["Timer"]))
