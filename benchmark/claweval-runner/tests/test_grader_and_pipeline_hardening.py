@@ -15,6 +15,7 @@
 """Deterministic hardening tests for grader_runner.py and pipeline.py."""
 
 import ast
+import base64
 import importlib.util
 import json
 import os
@@ -753,6 +754,16 @@ def test_snapshot_command_error_preserves_grade(
     assert sample_trace.read_bytes() == saved
 
 
+_REFERENCE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
+    "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _png_record(data: bytes) -> dict[str, str]:
+    return {"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"}
+
+
 @pytest.mark.parametrize(
     "record",
     [
@@ -762,6 +773,23 @@ def test_snapshot_command_error_preserves_grade(
         {"content": "unreadable", "encoding": "utf-8"},
         {"content": "?", "encoding": "base64"},
         {"content": "UE5H", "encoding": "base64"},
+        pytest.param(_png_record(_REFERENCE_PNG[:8]), id="signature-only"),
+        pytest.param(
+            _png_record(_REFERENCE_PNG[:8] + _REFERENCE_PNG[33:]), id="missing-ihdr"
+        ),
+        pytest.param(
+            _png_record(_REFERENCE_PNG[:33] + _REFERENCE_PNG[8:]), id="duplicate-ihdr"
+        ),
+        pytest.param(_png_record(_REFERENCE_PNG[:-20]), id="short-idat"),
+        pytest.param(_png_record(_REFERENCE_PNG[:-12]), id="missing-iend"),
+        pytest.param(_png_record(_REFERENCE_PNG + b"extra"), id="trailing-data"),
+        pytest.param(
+            _png_record(_REFERENCE_PNG[:33] + _REFERENCE_PNG[-12:]), id="missing-idat"
+        ),
+        pytest.param(
+            _png_record(_REFERENCE_PNG.replace(b"\x78\xda", b"\x78\xdb")),
+            id="bad-idat-crc",
+        ),
     ],
 )
 def test_incomplete_sandbox_references_preserve_grade(
@@ -770,13 +798,7 @@ def test_incomplete_sandbox_references_preserve_grade(
     task = grader_env.task
     task.sandbox_grader_files = ["gt.png", "verify.py", "gt_2.png"]
     task.env_snapshot_files = ["/workspace/meme.png"]
-    reference = {
-        "content": (
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
-            "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-        ),
-        "encoding": "base64",
-    }
+    reference = _png_record(_REFERENCE_PNG)
     snapshot = {
         "file:/workspace/meme.png": {"error": "file not found"},
         "file:/workspace/gt.png": reference,
@@ -865,14 +887,10 @@ def sampled_video_snapshot(task: SimpleNamespace, count: int) -> dict:
         "frame=    0 fps=0.0 q=0.0 size=N/A time=N/A speed=N/A\r"
         f"frame=    {count} fps=0.0 q=-0.0 Lsize=N/A time=N/A speed=N/A\n"
     )
-    png = (
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
-        "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    )
     return {
         f"cmd:{command}": {"exit_code": 0, "stderr": report},
         "file:/workspace/merged.mp4": {"content": "final clip"},
-        **{f"file:{name}": {"encoding": "base64", "content": png} for name in frames},
+        **{f"file:{name}": _png_record(_REFERENCE_PNG) for name in frames},
     }
 
 
@@ -895,7 +913,7 @@ def test_video_samples_exclude_previous_frames(
 
 
 @pytest.mark.parametrize(
-    "failure", ["progress", "missing", "sampler", "count", "unavailable"]
+    "failure", ["progress", "missing", "truncated", "sampler", "count", "unavailable"]
 )
 def test_video_sampler_error_keeps_previous_grade(
     grader_env: SimpleNamespace, sample_trace: Path, failure: str
@@ -910,6 +928,10 @@ def test_video_sampler_error_keeps_previous_grade(
         entry["stderr"] = "frame=    2 fps=0.0 q=0.0 size=N/A time=N/A speed=N/A"
     elif failure == "missing":
         snapshot[f"file:{task.env_snapshot_files[2]}"] = {"error": "missing"}
+    elif failure == "truncated":
+        snapshot[f"file:{task.env_snapshot_files[2]}"] = _png_record(
+            _REFERENCE_PNG[:-12]
+        )
     elif failure == "unavailable":
         entry.update(exit_code=127, stderr="ffmpeg: command not found")
     elif failure == "sampler":

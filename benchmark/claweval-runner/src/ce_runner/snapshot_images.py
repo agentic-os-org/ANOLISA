@@ -15,6 +15,8 @@
 """Reference PNGs injected into the sandbox for post-trial comparisons."""
 
 import base64
+import binascii
+import struct
 from pathlib import PurePosixPath, PureWindowsPath
 
 
@@ -36,6 +38,35 @@ def sandbox_reference_paths(files: object) -> list[str]:
     return result
 
 
+def _complete_png(data: bytes) -> bool:
+    """Check the captured chunks without decompressing the image."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+
+    view = memoryview(data)
+    offset = 8
+    has_image_data = False
+    # Each chunk has a length, a type, its payload and a CRC of type + payload.
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        if offset == 8 and (kind != b"IHDR" or size != 13):
+            return False
+        if offset != 8 and kind == b"IHDR":
+            return False
+        end = offset + 8 + size
+        if end + 4 > len(data):
+            return False
+        (expected,) = struct.unpack_from(">I", data, end)
+        if binascii.crc32(view[offset + 4 : end]) != expected:
+            return False
+        if kind == b"IDAT" and size:
+            has_image_data = True
+        if kind == b"IEND":
+            return has_image_data and size == 0 and end + 4 == len(data)
+        offset = end + 4
+    return False
+
+
 def has_reference_image(record: object) -> bool:
     """A missing grader input, unlike a missing answer, invalidates the trial."""
     if (
@@ -48,6 +79,6 @@ def has_reference_image(record: object) -> bool:
     if record.get("encoding") != "base64" or not isinstance(data, str):
         return False
     try:
-        return base64.b64decode(data, validate=True).startswith(b"\x89PNG\r\n\x1a\n")
+        return _complete_png(base64.b64decode(data, validate=True))
     except ValueError:
         return False
