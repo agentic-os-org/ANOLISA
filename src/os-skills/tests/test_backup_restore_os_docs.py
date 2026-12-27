@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import re
 import shutil
@@ -122,6 +123,52 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
                 with self.subTest(heading=heading, name=name):
                     self.assertIn(f"'/{name}/*'", excludes)
                     self.assertNotIn(f"/{name}", excludes)
+
+    def _run_image(self, *, restore=False, confirm="YES") -> subprocess.CompletedProcess:
+        self._stub("lsblk", "exit 0")
+        self._stub("fdisk", "exit 0")
+        self._stub("date", "echo 20240315")
+        block = _block("dd 恢复" if restore else "方法三：dd 磁盘镜像")
+        # Use real dd and gzip, confined to regular files in the fixture.
+        block = block.replace("/dev/vda", "./source").replace("/dev/vdb", "./target")
+        block = block.replace("/backups/", "./")
+        self.assertNotIn("/dev/", block)
+        return self._run('cd "${LOG%/*}" || exit 1\n' + f"exec <<< {confirm}\n" + block)
+
+    def test_failed_image_read_keeps_previous_backup(self) -> None:
+        image = self.root / "disk_vda_20240315.img.gz"
+        previous = gzip.compress(b"last good backup")
+        for source in ("missing", "empty"):
+            with self.subTest(source=source):
+                if source == "empty":
+                    (self.root / "source").touch()
+                image.write_bytes(previous)
+                result = self._run_image()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(image.read_bytes(), previous)
+                self.assertEqual(list(self.root.glob(image.name + ".*")), [])
+
+    def test_bad_image_does_not_open_restore_target(self) -> None:
+        target = self.root / "target"
+        for data in (gzip.compress(b"partial")[:-4], gzip.compress(b"")):
+            with self.subTest(size=len(data)):
+                target.write_bytes(b"keep")
+                (self.root / "disk_vda_20240315.img.gz").write_bytes(data)
+                result = self._run_image(restore=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_disk_image_round_trip_requires_confirmation(self) -> None:
+        data = bytes(range(256)) * 100
+        (self.root / "source").write_bytes(data)
+        result = self._run_image()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(len(data)), result.stdout)
+        self.assertEqual(self._run_image(restore=True, confirm="NO").returncode, 0)
+        self.assertFalse((self.root / "target").exists())
+        restored = self._run_image(restore=True)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual((self.root / "target").read_bytes(), data)
 
     def _snapshot_backup(
         self,
