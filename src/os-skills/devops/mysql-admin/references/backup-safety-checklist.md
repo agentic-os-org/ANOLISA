@@ -44,7 +44,9 @@ diagnostics.
       empty-`gtid_executed` target on MySQL 8.0.32+; otherwise `OFF`
       with `--source-data=2` - the user confirmed the choice
 - [ ] Dump file name carries the date and scope; it lands on a filesystem
-      with retention (not `/tmp`)
+      with retention (not `/tmp`). Run `scripts/mysql_dump.sh` in that
+      directory and record its output path only on exit 0. A hidden
+      `.mysqldump.*` file left by an interruption is incomplete.
 
 ## Before any restore (highest-risk operation)
 
