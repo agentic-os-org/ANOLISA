@@ -247,7 +247,7 @@ ls -lh /root/rpmbuild/RPMS/x86_64/kernel-*.rpm
 
 ## 安装内核
 
-> 注意：执行 `./scripts/build-kernel.sh install <srpm|upstream> [version]` 时，未知安装方式、缺少匹配的 `kernel-*.rpm` 包或缺少 `linux-<version>` 源码目录都会直接报错并退出。
+> 注意：执行 `./scripts/build-kernel.sh install <srpm|upstream> [version]` 时，未知安装方式、缺少匹配的 `kernel-*.rpm` 包、缺少 `linux-<version>` 源码目录或未找到 GRUB 更新命令（`grub2-mkconfig` / `update-grub` / `grub-mkconfig`）都会直接报错并退出。脚本会按发行版自动调用对应的 GRUB 更新命令，并支持通过 `OUTPUT_DIR`、`WORK_DIR`、`LOG_FILE` 覆盖默认路径。
 
 ### 方式 A: 安装 Upstream 内核
 
@@ -260,8 +260,9 @@ sudo make modules_install
 # 安装内核
 sudo make install
 
-# 更新 GRUB2
-sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+# 更新 GRUB（Alinux4/RPM 使用 grub2-mkconfig，Debian/Ubuntu 使用 update-grub 或 grub-mkconfig）
+sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Alinux4 / RPM
+# sudo update-grub                             # Debian / Ubuntu
 
 # 重启
 sudo reboot
