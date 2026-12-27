@@ -173,9 +173,6 @@ sudo firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" source addre
 # 丢弃特定 IP（不回复）
 sudo firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" source address="10.0.0.100" drop' --permanent
 
-# 限制 SSH 连接速率（每分钟最多 3 次）
-sudo firewall-cmd --zone=public --add-rich-rule='rule service name="ssh" limit value="3/m" accept' --permanent
-
 # 记录被拒绝的连接
 sudo firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" log prefix="blocked: " level="info" reject' --permanent
 
@@ -185,6 +182,19 @@ sudo firewall-cmd --zone=public --list-rich-rules
 # 移除富规则
 sudo firewall-cmd --zone=public --remove-rich-rule='rule family="ipv4" source address="10.0.0.100" reject' --permanent
 ```
+
+### 限制 SSH 连接速率
+
+`public` 默认已放行 `ssh` 服务。只添加限速规则时，超出的连接仍会被该服务放行，因此要同时移除它：
+
+```bash
+# 平均每分钟 3 个新连接，允许短时突发
+sudo firewall-cmd --zone=public --add-rich-rule='rule service name="ssh" limit value="3/m" accept' --permanent
+sudo firewall-cmd --zone=public --remove-service=ssh --permanent
+sudo firewall-cmd --reload
+```
+
+> 该限制由所有来源共用，大量扫描也会占用额度，使管理员暂时无法新建连接。重载后请保留当前会话，并从新会话验证登录。需要按源 IP 限速时，见 `iptables-guide.md`。
 
 ---
 
