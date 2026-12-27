@@ -1406,47 +1406,26 @@ fn skill_metrics_granularity_is_only_declared_where_it_buckets() {
 
 #[test]
 fn trace_daemon_resolves_relative_config_and_pid_before_chdir() {
-    let pid_tag = std::process::id();
-    let dir = std::env::temp_dir().join(format!("agentsight-cli-daemon-rel-{pid_tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let cfg_name = format!("daemon-cfg-{pid_tag}.json");
-    let pid_name = format!("daemon-pid-{pid_tag}.pid");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let cfg_name = "config.json";
+    let pid_name = "trace.pid";
     let storage_dir = dir.join("custom-storage");
-    let cfg_path = dir.join(&cfg_name);
-    let pid_path = dir.join(&pid_name);
-    let leaked_tmp_cfg = std::path::PathBuf::from("/tmp").join(&cfg_name);
-    let leaked_tmp_pid = std::path::PathBuf::from("/tmp").join(&pid_name);
+    let cfg_path = dir.join(cfg_name);
+    let pid_path = dir.join(pid_name);
 
-    struct DaemonCleanup {
-        dir: std::path::PathBuf,
-        pid_paths: Vec<std::path::PathBuf>,
-        extra_files: Vec<std::path::PathBuf>,
-    }
-    impl Drop for DaemonCleanup {
+    struct DaemonCleanup<'a>(&'a std::path::Path);
+    impl Drop for DaemonCleanup<'_> {
         fn drop(&mut self) {
-            for p in &self.pid_paths {
-                if let Ok(raw) = std::fs::read_to_string(p)
-                    && let Ok(daemon_pid) = raw.trim().parse::<i32>()
-                    && daemon_pid > 1
-                {
-                    unsafe {
-                        libc::kill(daemon_pid, libc::SIGKILL);
-                    }
-                }
+            if let Ok(raw) = std::fs::read_to_string(self.0)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 1
+            {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
-            for f in &self.extra_files {
-                let _ = std::fs::remove_file(f);
-            }
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-    let _cleanup = DaemonCleanup {
-        dir: dir.clone(),
-        pid_paths: vec![pid_path.clone(), leaked_tmp_pid.clone()],
-        extra_files: vec![leaked_tmp_cfg.clone(), leaked_tmp_pid.clone()],
-    };
+    let _cleanup = DaemonCleanup(&pid_path);
 
     std::fs::write(
         &cfg_path,
@@ -1460,8 +1439,8 @@ fn trace_daemon_resolves_relative_config_and_pid_before_chdir() {
     .unwrap();
 
     let out = agentsight()
-        .current_dir(&dir)
-        .env("HOME", &dir)
+        .current_dir(dir)
+        .env("HOME", dir)
         .args([
             "trace",
             "--daemon",
@@ -1489,14 +1468,13 @@ fn trace_daemon_resolves_relative_config_and_pid_before_chdir() {
 
     assert!(
         pid_path.exists(),
-        "relative --pid-file must resolve against caller cwd before daemon chdir('/tmp')"
+        "relative --pid-file must resolve against caller cwd before the daemon changes directory"
     );
     assert!(
         expected_db.exists(),
-        "relative --config must resolve against caller cwd before daemon chdir('/tmp')"
+        "relative --config must resolve against caller cwd before the daemon changes directory"
     );
-    assert!(
-        !leaked_tmp_cfg.exists(),
-        "daemon must not materialize a default config under /tmp/{cfg_name}"
-    );
+    let pid = std::fs::read_to_string(&pid_path).unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", pid.trim())).unwrap();
+    assert_eq!(cwd, std::path::Path::new("/"));
 }
