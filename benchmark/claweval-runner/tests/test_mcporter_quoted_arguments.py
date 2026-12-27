@@ -169,6 +169,45 @@ def test_virtual_request_keeps_shell_parameters(
 
 
 @pytest.mark.parametrize(
+    "arguments",
+    [
+        """'recipients:["Li Ming", "007"]'""",
+        """--recipients '["Li Ming", "007"]'""",
+        """--args '{"recipients":["old"]}' recipients='["Li Ming", "007"]'""",
+        r"""--args '{"recipients":"[\"Li Ming\",\"007\"]"}'""",
+        """--args '{"recipients":["Li Ming","007"]}'""",
+    ],
+)
+def test_mcporter_preserves_string_lists(tmp_path: Path, arguments: str) -> None:
+    command = f"""mcporter call lookup {arguments} 'title:["007"]'"""
+    raw, virtual = _dispatches(tmp_path, command)
+
+    assert raw["request_body"] == {"command": command}
+    assert virtual["request_body"] == {
+        "recipients": ["Li Ming", "007"],
+        "title": '["007"]',
+    }
+
+
+@pytest.mark.parametrize(
+    "value", ["[bad]", "null", '{"id":"A"}', '["A",1]', '[["A"]]', r'["\ud800"]']
+)
+def test_mcporter_keeps_invalid_string_lists_as_text(
+    tmp_path: Path, value: str
+) -> None:
+    command = f"mcporter call lookup 'recipients:{value}'"
+    _, virtual = _dispatches(tmp_path, command)
+    assert virtual["request_body"]["recipients"] == value
+
+
+@pytest.mark.parametrize("field", ["unknown", "ids", "numbers"])
+def test_mcporter_requires_a_string_list_schema(tmp_path: Path, field: str) -> None:
+    command = f"""mcporter call lookup '{field}:["007"]'"""
+    _, virtual = _dispatches(tmp_path, command)
+    assert virtual["request_body"][field] == '["007"]'
+
+
+@pytest.mark.parametrize(
     "command",
     [
         'echo "mcporter call lookup query:invented"',
@@ -398,7 +437,20 @@ def _dispatches(
     output = tmp_path / "trace.jsonl"
     task = {
         "task_id": "T001",
-        "tools": [{"name": "lookup"}],
+        "tools": [
+            {
+                "name": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "recipients": {"type": "array", "items": {"type": "string"}},
+                        "title": {"type": "string"},
+                        "ids": {"type": "array"},
+                        "numbers": {"type": "array", "items": {"type": "integer"}},
+                    },
+                },
+            }
+        ],
         "tool_endpoints": [
             {"tool_name": "lookup", "url": "http://localhost:9000/lookup"}
         ],

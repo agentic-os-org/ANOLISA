@@ -1049,8 +1049,12 @@ Reconvert older sessions before regrading to add these links.
 When converting recorded `mcporter call` commands, ClawEval now keeps
 `key=value`, `key: value` and inline JSON objects supplied with `--args`
 or `--params` in the virtual tool request. Named pairs override JSON fields.
-Reconvert the original session before regrading if a trace lost request
-fields such as `job_id`. Conversion does not run commands or read argument files.
+For fields declared as arrays of strings, such as `notes_share` recipients,
+conversion restores a valid JSON list of strings so graders check whole
+names. Text fields and the original command stay unchanged. Reconvert
+the original session before regrading if a trace stored a list as text
+or lost a field such as `job_id`. Conversion does not run commands or
+read argument files.
 
 Global options such as `--config` can appear before or after `call`.
 For example, `mcporter --config run.json call lookup` and

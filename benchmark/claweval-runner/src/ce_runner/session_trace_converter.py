@@ -650,6 +650,37 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     return {**payload, **named}
 
 
+def _mcporter_request(params: dict[str, Any], schema: Any) -> dict[str, Any]:
+    """Restore string lists accepted by FastMCP without guessing from text alone."""
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict):
+        return params
+
+    request = params.copy()
+    for key, value in params.items():
+        if not isinstance(value, str):
+            continue
+        field = properties.get(key)
+        if not isinstance(field, dict) or field.get("type") != "array":
+            continue
+        items = field.get("items")
+        if not isinstance(items, dict) or items.get("type") != "string":
+            continue
+        try:
+            entries = json.loads(value)
+            if not isinstance(entries, list) or not all(
+                isinstance(entry, str) for entry in entries
+            ):
+                continue
+            # JSON accepts unpaired surrogates that the UTF-8 trace cannot store.
+            for entry in entries:
+                entry.encode("utf-8")
+        except (ValueError, RecursionError):
+            continue
+        request[key] = entries
+    return request
+
+
 def _mcporter_call_args(argv: list[str]) -> list[str]:
     """Match MCPorter's global option extraction before it selects a command."""
     options = {"--config", "--root", "--log-level", "--oauth-timeout"}
@@ -1135,7 +1166,12 @@ def convert_session_to_trace(
     body_events = []
     calls_by_message: dict[int, list[tuple[str, dict]]] = defaultdict(list)
 
-    task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
+    tool_schemas = {
+        name: tool.get("input_schema")
+        for tool in task.get("tools", [])
+        if isinstance(name := tool.get("name"), str)
+    }
+    task_tools = set(tool_schemas)
     endpoint_urls = {}
     for endpoint in task.get("tool_endpoints", []):
         url = endpoint.get("url", "")
@@ -1218,7 +1254,7 @@ def convert_session_to_trace(
             "tool_use_id": f"mcporter_{tool_call_id}",
             "tool_name": tool_name,
             "endpoint_url": endpoint_url,
-            "request_body": input_params,
+            "request_body": _mcporter_request(input_params, tool_schemas[tool_name]),
             "response_status": status,
             "response_body": result_body,
             "latency_ms": 0.0,
