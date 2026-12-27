@@ -1025,9 +1025,11 @@ def _run_batch(
 
             session_id = f"claweval-{task_id}-t{trial}-{int(time.time())}-{os.getpid()}"
 
-            ua_enabled = (
+            raw_user_agent = task.get("user_agent")
+            ua_enabled = bool(
                 ua_config and ua_config.get("api_key")
-                and task.get("user_agent", {}).get("enabled", False)
+                and isinstance(raw_user_agent, dict)
+                and raw_user_agent.get("enabled", False)
             )
 
             # Always-sandbox: per-trial container lifecycle for every task.
