@@ -1,6 +1,26 @@
 #!/bin/bash
 # Shared by the dependency check, module setup and kernel build scripts.
 
+# Keep the probe's exit status; piping through head would mask failures.
+version_line() {
+    local output first_line
+    if [ "${2:-}" = "--combined" ]; then
+        output=$(LC_ALL=C "$1" --version 2>&1) || return 1
+    else
+        output=$(LC_ALL=C "$1" --version 2>/dev/null) || return 1
+    fi
+    first_line="${output%%$'\n'*}"
+    first_line="${first_line%$'\r'}"
+    [[ "$first_line" =~ [^[:space:]] ]] || return 1
+    printf '%s\n' "$first_line"
+}
+
+gcc_meets_minimum() {
+    # Ignore distribution versions in e.g. gcc (Ubuntu 9.5.0-1~22.04) 9.5.0.
+    local gcc_banner='^([^[:space:]]+-)?gcc(-[0-9.]+)?[[:space:]]+(\([^)]*\)[[:space:]]+)?([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    [[ $1 =~ $gcc_banner ]] && [ "${BASH_REMATCH[4]}" -ge 10 ]
+}
+
 detect_package_manager() {
     if command -v apt-get &>/dev/null && command -v dpkg-query &>/dev/null; then
         echo apt-get

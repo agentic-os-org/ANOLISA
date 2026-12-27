@@ -157,14 +157,15 @@ else
 fi
 
 if command -v gcc &>/dev/null; then
-    GCC_VERSION=""
-    if GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1); then
-        GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
-    fi
-    if [ -z "${GCC_VERSION//[[:space:]]/}" ]; then
+    if ! GCC_VERSION=$(version_line gcc); then
         echo -e "  ${RED}✗${NC} gcc --version failed" >&2
         echo "  The compiler binary is present but could not be executed." >&2
         echo "  Reinstall gcc ($(reinstall_package_command gcc)) and re-run this script." >&2
+        exit 1
+    fi
+    if ! gcc_meets_minimum "$GCC_VERSION"; then
+        echo "  GCC >= 10.0 required: $GCC_VERSION" >&2
+        echo "  Select a supported gcc on PATH and re-run this script." >&2
         exit 1
     fi
     echo -e "  ${GREEN}✓${NC} Compiler: $GCC_VERSION"
