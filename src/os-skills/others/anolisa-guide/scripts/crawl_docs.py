@@ -1224,56 +1224,83 @@ def _normalize_heading(title: str) -> str:
     ).strip()
 
 
-def _opening_fence(line: str) -> Optional[Tuple[str, str, list]]:
-    """Return fence marker, info string, and container prefixes for an opener."""
-    view = line
-    leading = len(view) - len(view.lstrip(' '))
-    if leading > 3:
+_QUOTE_PREFIX = re.compile(r" {0,3}> ?")
+# Padding beyond four spaces starts indented code after one space of list padding.
+_LIST_PREFIX = re.compile(r" {0,3}([-*+]|[0-9]{1,9}[.)])(?: {1,4}(?! )| )")
+_THEMATIC_BREAK = re.compile(r" {0,3}([-*])(?:[ \t]*\1){2,}[ \t]*\r?")
+_FENCE_MARKER = re.compile(r" {0,3}(`{3,}|~{3,})")
+
+
+def _continuation_prefix(line: str, prefixes: list[Optional[int]]) -> Tuple[int, int]:
+    """Return the text offset and number of containers continued on this line."""
+    offset = 0
+    for depth, width in enumerate(prefixes):
+        if width is None:
+            quote = _QUOTE_PREFIX.match(line, offset)
+            if not quote:
+                return offset, depth
+            offset = quote.end()
+        elif line.startswith(" " * width, offset):
+            offset += width
+        elif line[offset:].strip(" \t\r"):
+            # Blank lines may omit list padding between paragraphs of one item.
+            return offset, depth
+    return offset, len(prefixes)
+
+
+def _fence_marker(line: str, offset: int) -> Optional[Tuple[str, str]]:
+    """Apply the three-space limit relative to the innermost container."""
+    match = _FENCE_MARKER.match(line, offset)
+    if not match:
         return None
-    view = view[leading:]
-    prefixes = []
+    return match.group(1), line[match.end() :]
+
+
+def _opening_fence(
+    line: str, prefixes: list[Optional[int]], previous: str
+) -> Optional[Tuple[str, str]]:
+    """Track containers even when an item starts with prose before its fence."""
+    offset, depth = _continuation_prefix(line, prefixes)
+    del prefixes[depth:]
+    last_bullet = None
     while True:
-        blockquote = re.match(r' {0,3}> ?', view)
-        if blockquote:
+        quote = _QUOTE_PREFIX.match(line, offset)
+        if quote:
             prefixes.append(None)
-            view = view[blockquote.end():]
+            offset = quote.end()
+            last_bullet = None
             continue
-        list_marker = re.match(r' {0,3}((?:[-*+]|\d+[.)]) +)', view)
-        if list_marker:
-            prefixes.append(len(list_marker.group(1)))
-            view = view[list_marker.end():]
-            continue
-        break
-    leading = len(view) - len(view.lstrip(' '))
-    if leading > 3:
-        return None
-    view = view[leading:]
-    match = re.match(r'^(`{3,}|~{3,})', view)
-    if not match:
-        return None
-    return match.group(1), view[match.end():], prefixes
+        marker = _LIST_PREFIX.match(line, offset)
+        if not marker:
+            break
+        bullet = marker.group(1)
+        # A run of identical bullets only needs one thematic break check.
+        if bullet != last_bullet and _THEMATIC_BREAK.fullmatch(line, offset):
+            break
+        # Only an ordered list starting at 1 can interrupt a paragraph.
+        if (
+            offset == 0
+            and bullet[0].isdigit()
+            and bullet[:-1] != "1"
+            and previous.strip()
+            and not _BLOCK_START_LINE_RE.match(previous)
+        ):
+            break
+        last_bullet = bullet
+        # Count the marker's own indentation as part of the continuation width.
+        prefixes.append(marker.end() - offset)
+        offset = marker.end()
+    return _fence_marker(line, offset)
 
 
-def _closing_fence(line: str, prefixes: list) -> Optional[Tuple[str, str]]:
-    """Return marker and trailing text when line closes a fence with prefixes."""
-    view = line
-    for prefix in prefixes:
-        if prefix is None:
-            blockquote = re.match(r' {0,3}> ?', view)
-            if not blockquote:
-                return None
-            view = view[blockquote.end():]
-        else:
-            spaces = len(view) - len(view.lstrip(' '))
-            view = view[min(spaces, prefix):]
-    leading = len(view) - len(view.lstrip(' '))
-    if leading > 3:
+def _closing_fence(
+    line: str, prefixes: list[Optional[int]]
+) -> Optional[Tuple[str, str]]:
+    """A closer must match the opener's containers without changing them."""
+    offset, depth = _continuation_prefix(line, prefixes)
+    if depth != len(prefixes):
         return None
-    view = view[leading:]
-    match = re.match(r'^(`{3,}|~{3,})', view)
-    if not match:
-        return None
-    return match.group(1), view[match.end():]
+    return _fence_marker(line, offset)
 
 
 def post_process_markdown(content):
@@ -1286,11 +1313,11 @@ def post_process_markdown(content):
     in_fence = False
     fence_char = ''
     fence_len = 0
-    fence_prefixes = []
+    prefixes = []
 
     for line in lines:
         if in_fence:
-            closing = _closing_fence(line, fence_prefixes)
+            closing = _closing_fence(line, prefixes)
             if (
                 closing is not None
                 and closing[0][0] == fence_char
@@ -1303,14 +1330,14 @@ def post_process_markdown(content):
                 in_fence = False
                 fence_char = ''
                 fence_len = 0
-                fence_prefixes = []
                 continue
             fence_buf.append(line)
             continue
 
-        opening = _opening_fence(line)
+        previous = prose_buf[-1] if prose_buf and not prefixes else ""
+        opening = _opening_fence(line, prefixes, previous)
         if opening is not None:
-            marker, info, prefixes = opening
+            marker, info = opening
             # A backtick fence cannot have backticks in its info string.
             if marker[0] == "`" and "`" in info:
                 prose_buf.append(line)
@@ -1321,7 +1348,6 @@ def post_process_markdown(content):
             in_fence = True
             fence_char = marker[0]
             fence_len = len(marker)
-            fence_prefixes = prefixes
             fence_buf.append(line)
             continue
 
