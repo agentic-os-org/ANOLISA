@@ -432,18 +432,22 @@ def _has_affirmative_task_complete(text: str) -> bool:
     return False
 
 
+def _tool_request(entry: dict[str, Any]) -> dict[str, Any]:
+    """Select the name and arguments from the same tool call representation."""
+    name = entry.get("name")
+    if not name or (isinstance(name, str) and not name.strip()):
+        return _dict_or_empty(entry.get("function"))
+    return entry
+
+
 def _command_from_tool_entry(entry: Any) -> str | None:
     """Extract a non-empty command string from an OpenClaw or OpenAI-style exec toolCall."""
     if not isinstance(entry, dict):
         return None
-    name = entry.get("name")
-    raw_args: Any = entry.get("arguments")
-    func = entry.get("function")
-    if not name and isinstance(func, dict):
-        name = func.get("name")
-        raw_args = func.get("arguments")
-    if name != "exec":
+    request = _tool_request(entry)
+    if request.get("name") != "exec":
         return None
+    raw_args: Any = request.get("arguments")
     if isinstance(raw_args, str):
         try:
             raw_args = json.loads(raw_args)
@@ -554,7 +558,7 @@ def _has_tool_name(call: Any) -> bool:
     """An ID or partial arguments alone cannot identify a tool call."""
     if not isinstance(call, dict):
         return False
-    name = call.get("name") or _dict_or_empty(call.get("function")).get("name")
+    name = _tool_request(call).get("name")
     return isinstance(name, str) and bool(name.strip())
 
 
