@@ -102,8 +102,13 @@ def resolve_report_configuration(
 
     if config_path is not None:
         config_file = _resolve_config_file(config_path)
-        with config_file.open(encoding="utf-8") as handle:
-            config = yaml.safe_load(handle)
+        try:
+            with config_file.open(encoding="utf-8") as handle:
+                config = yaml.safe_load(handle)
+        except RecursionError as exc:
+            raise ValueError(
+                f"Report configuration {config_file} is nested too deeply to load"
+            ) from exc
         if config is None:
             config = {}
         if not isinstance(config, dict):
