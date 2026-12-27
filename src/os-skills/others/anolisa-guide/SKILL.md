@@ -32,6 +32,7 @@ python3 <skill-dir>/scripts/check_docs.py
 当需要爬取更新文档时，脚本会自动处理虚拟环境：
 
 - **虚拟环境位置**: `~/.cache/anolisa/.venv/`
+- **激活后重建**：从上述环境运行 `setup_env.py` 自动修复或使用 `--force` 重建时，脚本使用原始 Python 解释器创建新环境，避免备份后找不到当前环境中的 Python。
 - **自动安装依赖**: 首次运行时自动创建虚拟环境并安装 `requests`, `beautifulsoup4`, `markdownify`
 - **后续直接复用**: 虚拟环境创建后，后续运行直接复用，无需重复安装
 - **Python 环境隔离**: `check_docs.py` 与 `setup_env.py` 在检查依赖、创建虚拟环境、安装依赖或爬取文档时，不向子进程传递 `PYTHONWARNINGS` 和 `PYTHONINSPECT`。即使调用方设置了 `PYTHONWARNINGS=error`，导入依赖时的普通告警也不会触发虚拟环境重建。
