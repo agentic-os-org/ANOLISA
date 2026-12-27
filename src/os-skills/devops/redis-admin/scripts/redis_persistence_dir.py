@@ -25,6 +25,7 @@ EXIT_USAGE = 64
 
 VALUE_OPTIONS = set("-h -p -t -s -u -n --user --name --sni --cacert --cacertdir --cert --key --tls-expected-peer-name --tls-ciphers --tls-ciphersuites --tls-groups".split())
 FLAG_OPTIONS = set("-e -2 -3 -4 -6 --tls --insecure --no-verify-hostname --no-auth-warning".split())
+URI_SCHEMES = frozenset(("redis", "rediss"))
 
 
 def _is_local_host(host):
@@ -62,7 +63,7 @@ def _validate_args(argv):
                     "invalid host value; pass a hostname or IP without userinfo"
                 )
             if arg == "-u":
-                if not value.startswith(("redis://", "rediss://")):
+                if _supported_uri_scheme(value) is None:
                     return None, (
                         "unsupported URI scheme; use redis:// or rediss://, "
                         "or -s for a Unix socket"
@@ -77,8 +78,25 @@ def _validate_args(argv):
     return parsed, None
 
 
+def _uri_scheme(uri):
+    prefix, separator, _rest = uri.partition("://")
+    if not separator or not prefix:
+        return ""
+    return prefix.lower()
+
+
+def _supported_uri_scheme(uri):
+    scheme = _uri_scheme(uri)
+    return scheme if scheme in URI_SCHEMES else None
+
+
+def _uri_rest(uri):
+    _prefix, separator, rest = uri.partition("://")
+    return rest if separator else ""
+
+
 def _split_uri(uri):
-    rest = uri.split("://", 1)[1]
+    rest = _uri_rest(uri)
     userinfo = ""
     if "@" in rest:
         userinfo, rest = rest.split("@", 1)
@@ -86,13 +104,9 @@ def _split_uri(uri):
 
 
 def _uri_host(uri):
-    rest = None
-    for scheme in ("redis://", "rediss://"):
-        if uri.startswith(scheme):
-            rest = uri[len(scheme):]
-            break
-    if rest is None:
+    if _supported_uri_scheme(uri) is None:
         return False, ""
+    rest = _uri_rest(uri)
     if "@" in rest:
         rest = rest.split("@", 1)[1]
     authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
