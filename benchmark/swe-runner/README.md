@@ -621,6 +621,8 @@ readable by the JSONL collector.
 An unused profile need not have a sessions directory. If the collector
 cannot inspect or list an existing profile, agents or sessions directory,
 it reports the path and stops before replacing prior traces or CSVs.
+The same applies if a session file becomes inaccessible during link
+inspection or reading. Restore access to the reported file and rerun.
 
 If multiple paths point to the same OpenClaw profile directory, collection
 reads it once per invocation. Distinct profile directories still count
