@@ -17,7 +17,7 @@ AgentSight 只读一个 JSON 文件：`/etc/agentsight/config.json`（可用 `--
 
 ```json
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "storage": {
     "base_path": "/var/log/sysak/.agentsight",
     "max_total_size_mb": 2200,
@@ -47,6 +47,7 @@ AgentSight 只读一个 JSON 文件：`/etc/agentsight/config.json`（可用 `--
     "session_mapping": { "enabled": true, "max_entries": 10000 },
     "sqlite_storage": { "enabled": true, "batch": { "max_size": 100, "flush_ms": 100 } },
     "resource_sampling": false,
+    "auto_file_diagnosis": false,
     "interruption_detection": { "enabled": true },
     "audit": true,
     "token_consumption": false,
@@ -116,7 +117,7 @@ AgentSight 只读一个 JSON 文件：`/etc/agentsight/config.json`（可用 `--
 `VACUUM`，释放页会留在 SQLite freelist 中供后续写入复用。
 
 `check_interval_inserts` 已不再支持。`schema_version` 缺失或低于当前版本时，AgentSight 会先备份文件，
-将文件中的顶层键覆盖到当前默认配置上，再把 `schema_version` 设为 `6`。这是浅合并：如果已有 `storage`
+将文件中的顶层键覆盖到当前默认配置上，再把 `schema_version` 设为 `7`。这是浅合并：如果已有 `storage`
 等某个配置节，该节会整体替代对应默认配置节，已移除的嵌套键不会自动迁移。自定义配置请从随包发布的
 `agentsight.json` 开始修改，不要把旧字段复制到合并后的文件。
 
@@ -130,7 +131,8 @@ AgentSight 只读一个 JSON 文件：`/etc/agentsight/config.json`（可用 `--
 | 本地 tokenizer | `features.tokenizer.enabled` | `false` | 供应商未返回 usage 时用 Hugging Face 分词器兜底 |
 | Session 映射 | `features.session_mapping.enabled` | `true` | 把供应商返回的 response ID 映射到 Agent 的 session ID |
 | SQLite 存储 | `features.sqlite_storage.enabled` | `true` | 本地持久化；关闭后使用空实现，Dashboard 将没有数据 |
-| 资源采样 | `features.resource_sampling` | `false` | 每秒采集 Agent CPU/RSS；依赖 SQLite 存储 |
+| 资源采样 | `features.resource_sampling` | `false` | Linux 和 macOS 每秒采集 CPU、RSS 和写入计数，依赖 SQLite。 |
+| 自动热点文件诊断 | `features.auto_file_diagnosis` | `false` | 磁盘异常时诊断 15 秒。Linux 统计文件写入量，macOS 记录可写文件线索。只开启资源采样时，可在 Dashboard 手动发起诊断。修改开关后重启 trace。 |
 | 中断检测 | `features.interruption_detection.enabled` | `true` | 检测失败、停滞与死循环 |
 | 审计 | `features.audit` | `true` | 持久化 LLM 调用与进程动作 |
 | Token 消费记录 | `features.token_consumption` | `false` | 额外的聚合消费记录 |
@@ -313,7 +315,7 @@ sudo agentsight discover                                   # 跑一次自己的 
 
 ## schema_version 与升级
 
-`schema_version`（当前为 `6`）标记配置格式版本。启动时 AgentSight 会与内置版本比对：
+`schema_version`（当前为 `7`）标记配置格式版本。启动时 AgentSight 会与内置版本比对：
 
 - 相同或更新 → 保留文件不动；
 - 缺失或更旧 → 先复制为 `config.json.bak.<unix秒>`，再把用户配置的顶层键浅合并到当前默认配置中，

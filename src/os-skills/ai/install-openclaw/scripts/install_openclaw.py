@@ -432,6 +432,26 @@ def _is_control_char(ch: str) -> bool:
     return code < 0x20 or 0x7F <= code <= 0x9F or 0xDC80 <= code <= 0xDCFF
 
 
+def _has_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _has_path_control_chars(value: str) -> bool:
+    if _has_ascii_control_chars(value):
+        return True
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in value):
+        return False
+    try:
+        raw = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return True
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return any(0x80 <= byte <= 0x9F for byte in raw)
+    return _has_ascii_control_chars(decoded)
+
+
 def _has_c1_control_chars(value: str) -> bool:
     return any(
         0x80 <= ord(ch) <= 0x9F or 0xDC80 <= ord(ch) <= 0xDC9F for ch in value
@@ -606,6 +626,32 @@ def _is_invalid_ipv4_host(host):
     )
 
 
+_IDNA_IGNORED_FORMAT_CHARS = frozenset(
+    "\u00ad\u200b\u200c\u200d\u2060\u2064\ufeff\U0001bca0\U0001bca1\U0001bca2\U0001bca3"
+)
+_IDNA_DISALLOWED_CATEGORIES = frozenset(("Cc", "Cf", "Co", "Cs", "Zl", "Zp", "Zs"))
+_IDNA_MAPPED_DOT_CHARS = frozenset("\u2024\u2025\u2026\ufe12\ufe19\ufe30\ufe52")
+
+
+def _has_idna_disallowed_host_char(host):
+    """Reject host characters that WHATWG IDNA processing refuses to map.
+
+    The ignored format characters are dropped by IDNA mapping, and ZWNJ/ZWJ
+    are context-dependent (UTS46 CheckContextJ), so both are left to the
+    runtime. Other format controls, C1 controls, private-use and separator
+    characters, and the compatibility dot characters UTS46 maps to "." are
+    rejected; Node's URL parser rejects these classes as well.
+    """
+    for char in host:
+        if char in _IDNA_IGNORED_FORMAT_CHARS:
+            continue
+        if char in _IDNA_MAPPED_DOT_CHARS:
+            return True
+        if unicodedata.category(char) in _IDNA_DISALLOWED_CATEGORIES:
+            return True
+    return False
+
+
 def validate_base_url(value, flag="--base-url"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty http:// or https:// URL, got {value!r}.")
@@ -696,9 +742,11 @@ def validate_base_url(value, flag="--base-url"):
         # point check, so fullwidth forms such as U+FF3B "[" become forbidden
         # ASCII characters. NFKC folds those fullwidth variants the same way.
         mapped_host = unicodedata.normalize("NFKC", decoded_host)
-        if _FORBIDDEN_HOST_CHAR.search(mapped_host):
+        if _FORBIDDEN_HOST_CHAR.search(mapped_host) or _has_idna_disallowed_host_char(
+            decoded_host
+        ):
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden character in host). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden or disallowed character in host). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         if _is_invalid_ipv4_host(decoded_host):
@@ -1531,6 +1579,8 @@ def validate_config_path(value):
         raise SystemExit("Invalid --config path: path must not be empty or whitespace-only.")
     if "\x00" in text:
         raise SystemExit("Invalid --config path: path must not contain NUL bytes.")
+    if _has_path_control_chars(text):
+        raise SystemExit("Invalid --config path: path must not contain control characters.")
 
     separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
     if text.endswith(separators):
@@ -1620,7 +1670,14 @@ def resolved_config_path(args):
     return expanded
 
 
+def _validate_home_control_chars():
+    home = os.environ.get("HOME", "")
+    if any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in home):
+        raise SystemExit("Error: HOME must not contain control characters.")
+
+
 def _expand_config_path_text(value) -> str:
+    _validate_home_control_chars()
     text = os.fspath(value)
     home = os.environ.get("HOME", "")
     home_path = Path(home)
@@ -2546,19 +2603,27 @@ def wait_gateway_ready(args):
         return True
 
     deadline = time.monotonic() + args.gateway_ready_timeout
+    # Leave room for retries even when the entire wait is under two seconds.
+    interval = min(2, args.gateway_ready_timeout / 4)
     last_output = ""
-    while time.monotonic() < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             with socket.create_connection(
                 ("127.0.0.1", args.gateway_port),
-                timeout=min(2, max(1, args.gateway_status_timeout)),
+                timeout=min(remaining, 2, max(1, args.gateway_status_timeout)),
             ):
                 print("Gateway port is listening.")
                 return True
         except OSError as exc:
             last_output = str(exc)
 
-        time.sleep(2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
 
     print("Gateway port did not listen before timeout. Recent socket output:")
     print(last_output.strip() or "(no status output)")
@@ -3144,6 +3209,12 @@ def parse_args():
     ):
         if value <= 0:
             parser.error(f"{flag} must be a positive integer, got {value}")
+
+    path_options = [("--gateway-log", args.gateway_log)]
+    path_options.extend(("--skills-extra-dir", item) for item in args.skills_extra_dir)
+    for flag, value in path_options:
+        if _has_path_control_chars(value):
+            parser.error(f"{flag} must not contain control characters")
 
     return args
 

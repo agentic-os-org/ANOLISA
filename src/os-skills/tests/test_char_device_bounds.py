@@ -16,6 +16,7 @@ CHAR_DEVICE_C = (
     / "char_device"
     / "char_device.c"
 )
+SKILL_MD = Path(__file__).resolve().parents[1] / "devops/kernel-dev/SKILL.md"
 
 STUB_HEADERS = {
     "linux/init.h": r"""
@@ -407,6 +408,47 @@ int main(void) {{
     rc = chardev_read(NULL, out, 32, &off);
     CHECK(rc == 0, "read after zero-length write must return 0");
 
+    /* 11. Write resets the read offset so the next read returns the new message */
+    reset_stub_counters();
+    off = 0;
+    rc = chardev_write(NULL, "Hello from char_device!", 23, &off);
+    CHECK(rc == 23, "write before offset reset test must return 23");
+    CHECK(off == 0, "write must reset offset to 0");
+    memset(out, 0, sizeof(out));
+    rc = chardev_read(NULL, out, 5, &off);
+    CHECK(rc == 5, "first chunk after write must return 5");
+    CHECK(off == 5, "offset must advance to 5 after first chunk");
+    CHECK(memcmp(out, "Hello", 5) == 0, "first chunk after write mismatch");
+    rc = chardev_write(NULL, "hi", 2, &off);
+    CHECK(rc == 2, "short write must return 2");
+    CHECK(off == 0, "short write must reset offset to 0");
+    memset(out, 0, sizeof(out));
+    rc = chardev_read(NULL, out, 100, &off);
+    CHECK(rc == 2, "read after short write must return 2");
+    CHECK(off == 2, "offset must advance to 2 after short write read");
+    CHECK(memcmp(out, "hi", 2) == 0, "read after short write mismatch");
+    rc = chardev_write(NULL, "0123456789", 10, &off);
+    CHECK(rc == 10, "write after partial read must return 10");
+    CHECK(off == 0, "write after partial read must reset offset to 0");
+    memset(out, 0, sizeof(out));
+    rc = chardev_read(NULL, out, 100, &off);
+    CHECK(rc == 10, "read after partial read and write must return 10");
+    CHECK(off == 10, "offset must advance to 10");
+    CHECK(memcmp(out, "0123456789", 10) == 0, "read after partial read and write mismatch");
+
+    /* 12. Zero-length write also resets the read offset */
+    off = 0;
+    rc = chardev_write(NULL, "abcdef", 6, &off);
+    CHECK(rc == 6, "write before zero-length reset test must return 6");
+    rc = chardev_read(NULL, out, 2, &off);
+    CHECK(rc == 2, "partial read before zero-length write must return 2");
+    CHECK(off == 2, "offset must advance to 2 before zero-length write");
+    rc = chardev_write(NULL, payload, 0, &off);
+    CHECK(rc == 0, "zero-length write must return 0");
+    CHECK(off == 0, "zero-length write must reset offset to 0");
+    rc = chardev_read(NULL, out, 100, &off);
+    CHECK(rc == 0, "read after zero-length write must return 0");
+
     return 0;
 }}
 """.lstrip()
@@ -422,6 +464,58 @@ class CharDeviceBoundsTests(unittest.TestCase):
         self.assertIn("-EFAULT", source)
         self.assertIn("copy_to_user(", source)
         self.assertIn("copy_from_user(", source)
+
+    def test_write_resets_read_offset(self) -> None:
+        source = CHAR_DEVICE_C.read_text(encoding="utf-8")
+        self.assertIn("chardev_replace_message", source)
+        self.assertIn("*offset = 0;", source)
+
+    def test_write_reset_contract_in_source(self) -> None:
+        source = CHAR_DEVICE_C.read_text(encoding="utf-8")
+        helper_start = source.index("static void chardev_replace_message")
+        helper_end = source.index("\n}\n", helper_start) + 3
+        helper = source[helper_start:helper_end]
+        for token in ("message_size = length;", "*offset = 0;", "message_buffer[length] = '\\0';"):
+            with self.subTest(token=token):
+                self.assertIn(token, helper)
+        write_start = source.index(
+            "static ssize_t chardev_write(struct file *file, const char __user *buf, size_t count, loff_t *offset)\n{"
+        )
+        write_end = source.index("\n}\n", write_start) + 3
+        write = source[write_start:write_end]
+        self.assertIn("chardev_replace_message(tmp, bytes_to_write, offset);", write)
+        self.assertLess(write.index("chardev_replace_message"), write.index("mutex_unlock"))
+
+    def test_harness_covers_offset_reset_sequences(self) -> None:
+        for snippet in (
+            "write must reset offset to 0",
+            "short write must reset offset to 0",
+            "write after partial read must reset offset to 0",
+            "zero-length write must reset offset to 0",
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, HARNESS_TEMPLATE)
+
+    def test_skill_documents_write_offset_reset(self) -> None:
+        text = SKILL_MD.read_text(encoding="utf-8")
+        self.assertIn("char_device 的 write 会替换消息并把读位置重置到开头", text)
+
+    def test_write_validation_still_precedes_copy(self) -> None:
+        source = CHAR_DEVICE_C.read_text(encoding="utf-8")
+        write_start = source.index(
+            "static ssize_t chardev_write(struct file *file, const char __user *buf, size_t count, loff_t *offset)\n{"
+        )
+        write_end = source.index("\n}\n", write_start) + 3
+        write = source[write_start:write_end]
+        for token in (
+            "if (!offset || *offset < 0)",
+            "copy_from_user(tmp, buf, bytes_to_write)",
+            "mutex_lock_interruptible(&message_lock)",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, write)
+        self.assertLess(write.index("if (!offset || *offset < 0)"), write.index("copy_from_user"))
+        self.assertLess(write.index("copy_from_user"), write.index("mutex_lock_interruptible"))
 
     @unittest.skipUnless(shutil.which("gcc"), "gcc is required")
     def test_read_and_write_bounds_large_counts_and_copy_faults(self) -> None:

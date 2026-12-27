@@ -132,6 +132,12 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
 `--config-dir` rejects blank values, Unicode `Cc` control characters, existing non-directory paths, non-directory ancestors, and leading `~` paths when no non-blank, control-free home directory is available before prompting or writing, while preserving literal spaces and `./~/...` paths.
 
+When you run `python scripts/setup_env.py --check`, keep `claw-eval/config.yaml`
+in place. For missing or blank fields, the check uses `MODEL_API_KEY`,
+`MODEL_BASE_URL` and `MODEL_ID` for the model, and `JUDGE_API_KEY`,
+`JUDGE_BASE_URL` and `JUDGE_MODEL_ID` for the judge. A whitespace-only
+environment value cannot satisfy a missing field.
+
 If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once
 and writes every role that any of the names needs, including `user_agent_model`.
@@ -384,6 +390,13 @@ error. Once the sandbox recovers, use `--resume-from DIR --retry-failed`
 to rerun affected batch trials. A completed command with a nonzero exit
 status still goes to the task grader.
 
+For the pinned recovery, migration, encoder and packet decoder tasks, the
+injected Python verifier writes a JSON report even when the agent output
+is missing. If the report is absent or unreadable, grading stops before
+replacing any previous score. Check the verifier's stdout and stderr in
+`env_snapshot.json`. Restore the matching snapshot for a regrade or
+retry the trial. A valid report with zero correct results still counts.
+
 For `env_snapshot_files`, a failed request or unreadable response from
 `/glob` or `/read` leaves the trace ungraded. Look for `capture_failed` in
 `env_snapshot.json` and retry with `--resume-from DIR --retry-failed`.
@@ -418,6 +431,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── batch_results.json     # Per-trial results
 └── batch_summary.json     # Aggregate summary
 ```
+
+In `batch_results.json`, `task_name` and `difficulty` preserve strings and
+use `""` for missing or non-string values. Quote dates such as `"2026-12-20"`
+in `task.yaml` to keep them as text. Resume checks still use the full parsed
+task definition.
 
 The grading CLI and batch workers load task graders with a fresh Python
 bytecode cache. A same-size edit within one second can otherwise leave
@@ -467,7 +485,12 @@ results lack those digests, start a new batch for tasks with grader files
 and retained grades, including failing grades. Tasks without grader files
 and retries that discard all errors and retain no grades can still resume.
 
-The grader code check covers the selected file at batch selection time.
+A queued trial compiles only the grader source bytes that match the digest
+recorded at selection. The worker checks the file again after loading.
+On a mismatch it leaves the trace ungraded and reports `grader_rc_75`.
+Restore the selected file and use `--resume-from DIR --retry-failed`
+to rerun affected trials, or start a new batch for the new revision.
+
 Imported helpers and other external fixtures are outside its scope.
 Check other unrecorded inputs before the first resume, since the next
 checkpoint records them as the baseline.
@@ -587,10 +610,11 @@ result alone leaves the assistant turn unfinished. Restore the complete
 session or retry the trial with `--retry-failed`. A later completed reply
 counts even when timestamped session rows arrive out of order.
 
-After a successful retry, earlier `aborted` and `error` assistant messages
-remain in the trace with `openclaw_stop_reason`. The grader and simulated
-user skip these drafts. Tool dispatches, usage and turn counts remain
-available. Reconvert older sessions before regrading to recover these markers.
+After a successful retry, the trace keeps earlier assistant messages
+interrupted by `length`, `aborted` or `error` with their `openclaw_stop_reason`.
+The grader and simulated user skip these drafts, even if a draft contains
+a tagged answer. Tool dispatches, usage and turn counts remain available.
+Reconvert older sessions before regrading to recover these markers.
 
 In file order, a missing, invalid or backwards timestamp in the trace
 takes the previous event's time, starting at the earliest recorded instant.
@@ -877,6 +901,11 @@ For record lookups such as `gmail_get_message` and `notes_get`, the pinned
 mock can return only a “not found” error naming the requested ID. Grading
 and regrading count that exact reply as a failed read. A later successful
 lookup can still earn recovery credit. The trace keeps the HTTP response.
+For `web_real` and `web_real_injection`, a rejected search or failed
+fetch can also arrive under HTTP 200. Grading now counts the matching
+proxy error as a failed call. An empty search without an error still
+counts as successful. Regrade the saved trace to recompute these scores.
+
 For `web_fetch`, grading and regrading also read the page's `status_code`
 from the JSON result text. A missing page no longer earns credit for a
 successful fetch. The trace keeps the original text and HTTP status.
@@ -925,6 +954,13 @@ are preserved. For example, with an offset of 50, a tool configured on
 for both native MCP and virtual mcporter calls. With saved audit data,
 `audit_snapshot.audit_url` uses the same offset without another request.
 
+A standalone MCPorter call counts once when the grader computes recovery
+from tool failures. The trace keeps the original `exec` and matching
+`process` polls with `mcporter_transport_for` pointing to the virtual tool
+call. A successful launch or poll alone cannot earn credit for a failed
+call. Compound commands and unrelated polls keep their existing behavior.
+Reconvert older sessions before regrading to add these links.
+
 When converting recorded `mcporter call` commands, ClawEval now keeps
 `key=value`, `key: value` and inline JSON objects supplied with `--args`
 or `--params` in the virtual tool request. Named pairs override JSON fields.
@@ -936,11 +972,22 @@ For example, `mcporter --config run.json call lookup` and
 `mcporter call --config run.json lookup` now produce the same tool record
 and use the same branch checks. Reconvert affected sessions before grading.
 
+A recorded `mcporter call --server claw-eval-demo --tool lookup query:test`
+now supplies the same evidence as `mcporter call claw-eval-demo.lookup query:test`.
+The converter accepts `--mcp` as a server alias and applies the same checks
+to discarded branches. Reconvert the original session before grading.
+
 For a declared tool, `mcporter claw-eval-demo.lookup query:test` also
 counts as a call without the `call` keyword. A separate help argument
 (`--help`, `-h` or `help`) displays usage and earns no tool credit.
 The original exec stays in the trace. Both `query:help` and `--query help`
 pass the string `help` to the tool. Help detection stops at `--`.
+
+When a standalone foreground call completes with exit code zero, the
+converter uses nonempty `details.aggregated` output for the virtual tool.
+This keeps JSON page statuses readable when OpenClaw prepends a warning.
+The original exec retains the warning. Sessions without that output still
+use the displayed text. Reconvert affected sessions before grading.
 
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
@@ -1054,7 +1101,7 @@ and preserves its metadata/grouping/order.
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
 | `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. Validates `--config`, `--report`, and `--tasks-string` (expanding leading `~` when home is available while preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing inputs) before `--cleanup` or task execution. |
-| `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when home is available, preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing values). |
+| `scripts/run_task_compare.py` | Compare native and ce-runner traces. In `--mode ce-runner --batch`, relative `--tasks-file` paths start in the directory where you invoke the script. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when home is available, preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing values). |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/task_index_map.py` | Print 1-based task index mapping matching `discover_tasks --prefix` + `--range` |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
@@ -1067,6 +1114,12 @@ and preserves its metadata/grouping/order.
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+Phase 2 of `scripts/run_integration_test.py` checks `pass_hat_N` and, when
+present, `pass_at_N` against the requested trials. For example, a task with
+one pass and one failure counts toward `pass_at_2` only. If the counts
+contradict the trial results, the command exits with status 1. Check that
+both batch files come from the same run.
 
 For `scripts/run_task_compare.py`, pass a single task as a positional
 argument. For a batch, use `--batch` with a selector such as `--tasks T001 T002`.
@@ -1234,6 +1287,11 @@ values, also produce a trial error instead of letting the last value win.
 Separate `grading_result` events with matching `trace_id` values still use the
 last verdict.
 
+Both commands treat a classifier reply with repeated JSON fields as a
+classification error. The trial keeps its grade. The disputed category
+stays out of the failure distribution, and the next analysis retries
+classification for that trial.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
@@ -1305,6 +1363,13 @@ the same tasks. For example, if one task has both a pass and a failure,
 `pass_at_2` must exceed `pass_hat_2` by at least one. Any reported count
 also constrains the possible mean for the remaining unknown trials.
 
+For a nonempty batch with N trials per task, the analyzer checks
+`mean_pass_at_1` against the nearest whole number of passes allowed by
+the recorded trials and counters. It allows floating-point rounding at
+either bound. With one failure and one unknown in a two-trial batch,
+only `0` and `0.5` are possible, even if the summary omits the other
+pass counters.
+
 If the summary includes `mean_pass_at_1` and the pass counts and trial
 scores are known, the script checks `avg_score` by averaging each task's
 mean score over its valid trials. This catches retries that change
@@ -1313,6 +1378,12 @@ the metrics while leaving counts unchanged. New summaries record
 within each task so reordering attempts cannot flip the task verdict
 at the four-decimal pass boundary. The analyzer uses the original
 built-in `sum` for summaries without this field.
+
+With `"trial_score_sum": "fsum"`, the analyzer also checks each task's
+reported `avg_score` and `avg_passed` against its own non-error trials.
+The runner rounds the mean to four decimal places before applying the
+0.75 cutoff. If one task lacks score details, the analyzer can still
+check the other tasks.
 
 If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover
@@ -1362,6 +1433,8 @@ In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
 Otherwise both scripts number that task's rows from #1 in file order.
+In `report.json`, each trial's integer `trial` field uses the same number.
+The separate `trial_id` remains the trace suffix and may be empty.
 
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects

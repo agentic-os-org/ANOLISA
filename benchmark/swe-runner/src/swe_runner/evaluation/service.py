@@ -215,16 +215,23 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
                     yield from batch.column("instance_id").to_pylist()
             return
 
-        with source.open(encoding="utf-8-sig") as text:
+        with source.open(encoding="utf-8") as text:
             rows: Iterable[dict[str, Any]]
             if source.suffix == ".json":
                 rows = json.load(text)
                 if not isinstance(rows, list):
                     raise ValueError("Expected a JSON array of dataset rows")
             else:
-                rows = (json.loads(line) for line in text if line.strip())
+                # Match SWE-bench's read_text().splitlines() without holding the whole file.
+                # A blank record or a literal Unicode line separator can break its parser.
+                rows = (json.loads(line) for chunk in text for line in chunk.splitlines())
             for row in rows:
                 yield row["instance_id"]
+    except json.JSONDecodeError as exc:
+        raise PredictionInputError(
+            "Cannot parse the local dataset. Use UTF-8 without a BOM and one JSON object per JSONL line. "
+            "Remove blank lines and escape line separators inside strings."
+        ) from exc
     except (ValueError, KeyError, TypeError) as exc:
         raise PredictionInputError(
             "Cannot read instance IDs from the local dataset. Check the file and use a fresh --run-id if it changed."
@@ -251,7 +258,7 @@ def _check_selected_ids(source: Path, selected: set[str]) -> None:
         )
 
 
-def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, selected: set[str]) -> None:
+def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str, selected: set[str]) -> None:
     """Bind new file-backed runs to the bytes used for grading, not just a filename."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
 
@@ -259,6 +266,12 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, selec
     run = logs / run_id
     record = run / "local-dataset.sha256"
     source = Path(dataset_name)
+    # SWE-bench prefers <split>.parquet over other directory layouts.
+    # Verify that file while keeping the directory as the run.json identity.
+    if source.is_absolute() and source.is_dir():
+        parquet = source / f"{split}.parquet"
+        if parquet.is_file():
+            source = parquet
     local = source.is_absolute() and source.suffix in {".json", ".jsonl", ".parquet"}
     error = f"Cannot verify the local dataset for run {run_id}. Use a fresh --run-id."
     try:
@@ -543,7 +556,7 @@ def run_evaluation(
 
     _verify_run_dataset(output_dir, run_id, dataset_name, split)
     _verify_completed_patches(output_dir, run_id, predictions)
-    _check_local_dataset(output_dir, run_id, source, set(instance_ids))
+    _check_local_dataset(output_dir, run_id, source, split, set(instance_ids))
 
     from swebench import run_evaluation as swebench_run_evaluation
 

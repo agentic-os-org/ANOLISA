@@ -176,15 +176,21 @@ sudo tar -xzpf /backups/system/system_20240315.tar.gz -C /mnt/newroot
 2. **用 `lsblk` 确认源和目标设备名**，让用户二次确认
 3. **确保目标设备没有被挂载**
 
+将下面的备份和恢复示例分别作为 Bash 脚本运行。备份前确认 `/backups` 位于源盘之外，可写且有空间同时存放旧镜像和临时文件。校验会额外完整读取一次压缩包。
+
 ```bash
+#!/bin/bash
+set -euo pipefail
+
 # 第一步：查看磁盘分区信息，确认设备名
-lsblk
+lsblk -b
 sudo fdisk -l
 
 # 第二步：让用户确认后再执行
+IMAGE="/backups/disk_vda_$(date +%Y%m%d).img.gz"
 echo "请确认以下信息："
 echo "  源设备：/dev/vda"
-echo "  目标文件：/backups/disk_vda_$(date +%Y%m%d).img.gz"
+echo "  目标文件：$IMAGE（校验成功后替换同名镜像）"
 echo "输入 YES 继续（区分大小写）："
 read -r CONFIRM
 if [ "$CONFIRM" != "YES" ]; then
@@ -193,17 +199,39 @@ if [ "$CONFIRM" != "YES" ]; then
 fi
 
 # 第三步：备份整块磁盘（含分区表）
-# bs=4M 提高吞吐，conv=fsync 确保数据落盘
-sudo dd if=/dev/vda bs=4M status=progress conv=fsync \
-    | gzip > "/backups/disk_vda_$(date +%Y%m%d).img.gz"
+# 在同一目录暂存。dd 写入管道，压缩文件由 gzip 写入。
+PART=$(mktemp "$IMAGE.part.XXXXXXXX")
+trap 'rm -f -- "$PART"' EXIT
+sudo dd if=/dev/vda bs=4M status=progress | gzip > "$PART"
+BYTES=$(gzip -dc -- "$PART" | wc -c)
+if [ "$BYTES" -eq 0 ]; then
+    echo "源盘未读出数据，保留原镜像" >&2
+    exit 1
+fi
+sync "$PART"
+mv -T -- "$PART" "$IMAGE"
+trap - EXIT
+echo "备份完成，镜像 $IMAGE 解压后为 $BYTES 字节。请记录源盘容量供恢复时核对。"
 ```
 
 ### dd 恢复
 
+先完整解压并统计字节数，确认压缩包可读且镜像非空。将字节数与备份时的源盘容量核对，确认目标盘容量足够。写入期间不要改动镜像。写入一旦开始，中途失败也无法自动回滚。
+
 ```bash
+#!/bin/bash
+set -euo pipefail
+
+IMAGE=/backups/disk_vda_20240315.img.gz
+BYTES=$(gzip -dc -- "$IMAGE" | wc -c)
+if [ "$BYTES" -eq 0 ]; then
+    echo "镜像为空，停止恢复" >&2
+    exit 1
+fi
+
 # 恢复前再次确认目标设备——此操作会完全覆盖目标磁盘，不可逆
-lsblk
-echo "即将恢复到 /dev/vdb，该磁盘所有数据将被覆盖"
+lsblk -b
+echo "即将把 $IMAGE（$BYTES 字节）恢复到 /dev/vdb，该磁盘所有数据将被覆盖"
 echo "输入 YES 继续："
 read -r CONFIRM
 if [ "$CONFIRM" != "YES" ]; then
@@ -211,7 +239,7 @@ if [ "$CONFIRM" != "YES" ]; then
     exit 0
 fi
 
-gunzip -c /backups/disk_vda_20240315.img.gz \
+gzip -dc -- "$IMAGE" \
     | sudo dd of=/dev/vdb bs=4M status=progress conv=fsync
 ```
 
@@ -226,30 +254,12 @@ gunzip -c /backups/disk_vda_20240315.img.gz \
 sudo lvs
 sudo vgs
 
-# 创建快照（快照大小建议为原始卷的 20%，根据写入频率调整）
-sudo lvcreate -L 5G -s -n root_snap /dev/aliyun_vg/root
-
-# 查看快照状态（snap_percent 显示空间使用率）
-sudo lvs -o +snap_percent
-
-# XFS 快照与原卷 UUID 相同，必须加 nouuid 才能挂载；ext4 不支持此选项
-MOUNT_OPTS=ro
-if [ "$(sudo blkid -o value -s TYPE /dev/aliyun_vg/root_snap)" = "xfs" ]; then
-    MOUNT_OPTS=ro,nouuid
-fi
-
-# 只读挂载快照，挂载成功才创建 tar 备份，避免把空目录当成备份
-sudo mkdir -p /mnt/snap
-sudo mount -o "$MOUNT_OPTS" /dev/aliyun_vg/root_snap /mnt/snap && \
-sudo tar -czf "/backups/system/system_snap_$(date +%Y%m%d).tar.gz" \
-    --exclude=/mnt/snap/proc \
-    --exclude=/mnt/snap/sys \
-    -C /mnt/snap .
-
-# 卸载并删除快照（快照空间写满会失效，用完及时清理）
-sudo umount /mnt/snap
-sudo lvremove -f /dev/aliyun_vg/root_snap
+# 唯一实现见 scripts/lvm_snapshot_backup.sh：创建只读快照、只读挂载并 tar 备份，
+# 退出时清理挂载点和快照，并保留 tar/umount/lvremove 的失败退出码
+sudo bash scripts/lvm_snapshot_backup.sh
 ```
+
+> 脚本按 `blkid` 结果选择挂载选项（XFS 用 `ro,nouuid`，ext4 用 `ro`），挂载失败不会生成空备份；`umount` 失败时保留快照并打印快照路径，`lvremove` 失败时同样打印快照路径，退出码保持为失败命令的退出码。
 
 ---
 

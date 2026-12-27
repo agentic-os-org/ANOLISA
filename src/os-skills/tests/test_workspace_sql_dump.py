@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the workspace SQL examples with temporary files and no database."""
+
+import gzip
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parents[1] / "system-admin/backup-restore"
+GUIDE = (SKILL / "references/workspace.md").read_text(encoding="utf-8")
+MYSQL = "MySQL / MariaDB"
+RESTORE = MYSQL + " 恢复"
+
+
+class WorkspaceDumpTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="dump test ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / "db"
+        self.out.mkdir()
+        for tool in ("mysqldump", "pg_dump", "pg_dumpall"):
+            self.stub(tool, 'echo "sample SQL"; exit "$DUMP_RC"')
+        self.stub("mysql", 'cat > "$HOME/restored"')
+        self.stub("date", "echo 20261201_123456")
+
+    def stub(self, name, body):
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def run_example(self, section, status=0):
+        block = GUIDE.split(f"### {section}\n", 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+        block = block.replace("/backups/db", str(self.out))
+        return subprocess.run(
+            ["bash", "-c", block], cwd=SKILL, text=True, capture_output=True,
+            stdin=subprocess.DEVNULL, timeout=10,
+            env=dict(os.environ, HOME=str(self.root), PATH=f"{self.root}:/usr/bin:/bin",
+                     DUMP_RC=str(status), DB_NAME="myapp"),
+        )
+
+    def test_partial_dump_is_not_published(self):
+        for section in (MYSQL, "PostgreSQL"):
+            with self.subTest(section=section):
+                result = self.run_example(section, 19)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_failed_safety_dump_stops_restore(self):
+        source = self.out / "mysql_myapp_20240315.sql.gz"
+        source.write_bytes(gzip.compress(b"restore me"))
+        result = self.run_example(RESTORE, 19)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "restored").exists())
+        self.assertEqual(list(self.out.iterdir()), [source])
+
+    def test_compressor_failure_leaves_no_archive(self):
+        self.stub("gzip", "cat; exit 17")
+        result = self.run_example(MYSQL)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_successful_safety_dump_allows_restore(self):
+        source = self.out / "mysql_myapp_20240315.sql.gz"
+        source.write_bytes(gzip.compress(b"restore me"))
+        result = self.run_example(RESTORE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "restored").read_bytes(), b"restore me")
+        backup = self.out / "pre_restore_20261201_123456.sql.gz"
+        self.assertEqual(gzip.decompress(backup.read_bytes()), b"sample SQL\n")
+
+    def test_success_and_same_second_retry(self):
+        result = self.run_example("PostgreSQL")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = sorted(self.out.iterdir())
+        self.assertEqual(len(files), 2)
+        for archive in files:
+            self.assertEqual(gzip.decompress(archive.read_bytes()), b"sample SQL\n")
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+        self.stub("pg_dump", "echo replacement")
+        self.assertNotEqual(self.run_example("PostgreSQL").returncode, 0)
+        self.assertEqual(sorted(self.out.iterdir()), files)
+        for archive in files:
+            self.assertEqual(gzip.decompress(archive.read_bytes()), b"sample SQL\n")

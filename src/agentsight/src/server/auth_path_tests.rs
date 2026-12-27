@@ -319,6 +319,10 @@ async fn privileged_mutations_fail_closed_without_credentials() {
         App::new()
             .wrap(AuthMiddleware::new(Arc::clone(&fixture.auth)))
             .route(
+                "/api/metrics/file-diagnosis",
+                web::post().to(|| async { HttpResponse::Ok().finish() }),
+            )
+            .route(
                 "/api/tokenless/refresh",
                 web::post().to(|| async { HttpResponse::Ok().finish() }),
             )
@@ -339,6 +343,7 @@ async fn privileged_mutations_fail_closed_without_credentials() {
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
 
     for uri in [
+        "/api/metrics/file-diagnosis",
         "/api/optimize/config",
         "/api/agent-health/4242/restart",
         "/api/tokenless/refresh",

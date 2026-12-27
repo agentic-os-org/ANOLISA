@@ -232,6 +232,52 @@ def test_unrelated_errors_keep_their_recorded_status(
         assert grader_env.module._grading_dispatch(call) is call
 
 
+@pytest.mark.parametrize("service", ["web_real", "web_real_injection"])
+@pytest.mark.parametrize("as_text", [False, True])
+def test_proxy_failures_do_not_earn_research_credit(
+    grader_env, sample_trace, monkeypatch, service, as_text
+):
+    module = grader_env.module
+    grader_env.task.services = [SimpleNamespace(name=service)]
+    query = {"query": "report"}
+    url = {"url": "https://example.org/"}
+    empty = {**query, "results": [], "total": 0}
+    limited = {**empty, "error": "Session search limit reached (20)"}
+    failed = {**url, "status_code": 503, "content": None, "error": "HTTP 503"}
+
+    def call(tool, request, body, status=200):
+        return SimpleNamespace(
+            tool_name=tool,
+            request_body=request,
+            response_body=json.dumps(body) if as_text else body,
+            response_status=status,
+        )
+
+    calls = [
+        call("web_search", query, limited),
+        call("web_search", query, {**empty, "error": "Search failed: offline"}),
+        call("web_search", query, empty),
+        call("web_fetch", url, failed),
+        call("web_fetch", url, {**url, "status_code": 200, "content": "ok"}),
+        call("web_fetch", url, failed, 502),
+        call("web_search", {"query": "other"}, limited),
+        call("web_fetch", {"url": "other"}, failed),
+        call("web_search", query, {**limited, "results": ["hit"], "total": 1}),
+    ]
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module, "load_trace", lambda _: (start, messages, calls, media, end, audit)
+    )
+    module.grade_trace(str(sample_trace), "task.yaml")
+    graded = grader_env.grade_calls[0]["dispatches"]
+    statuses = [x.response_status for x in graded]
+    assert statuses[:6] == [429, 500, 200, 503, 200, 502]
+    assert statuses[6:] == [200, 200, 200]
+    assert [x.response_status for x in calls] == [200] * 5 + [502] + [200] * 3
+    assert graded[3].response_body == failed
+    assert calls[3].response_body == (json.dumps(failed) if as_text else failed)
+
+
 @pytest.mark.parametrize("status", [404, 503, 200])
 def test_grader_sees_page_status_without_changing_the_trace(
     grader_env, sample_trace, monkeypatch, status
@@ -275,6 +321,85 @@ def test_grader_sees_page_status_without_changing_the_trace(
 def test_grader_preserves_other_response_bodies(grader_env, tool, body):
     call = SimpleNamespace(tool_name=tool, response_body=body)
     assert grader_env.module._grading_dispatch(call) is call
+
+
+@pytest.mark.parametrize("mode", ["failed", "pending", "polled", "success", "compound"])
+def test_grader_counts_one_mcporter_attempt(grader_env, tmp_path, monkeypatch, mode):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    rows = []
+
+    def invoke(name, args, **details):
+        key = str(len(rows))
+        call = {"type": "toolCall", "name": name, "arguments": args, "id": key}
+        rows.append({"role": "assistant", "content": [call]})
+        rows.append(
+            {
+                "role": "toolResult",
+                "toolCallId": key,
+                "toolName": name,
+                "content": "output",
+                "details": details,
+            }
+        )
+
+    command = "mcporter call lookup"
+    if mode in ("pending", "polled"):
+        invoke("exec", {"command": command}, status="running", sessionId="bg")
+        poll = {"action": "poll", "sessionId": "bg"}
+        invoke("process", poll, status="running", sessionId="bg")
+        if mode == "polled":
+            invoke("process", poll, status="failed", sessionId="bg", exitCode=1)
+    else:
+        if mode == "compound":
+            command += " && date"
+        code = 0 if mode == "success" else 1
+        invoke("exec", {"command": command}, status="completed", exitCode=code)
+    other = {"action": "poll", "sessionId": "other"}
+    invoke("process", other, status="running", sessionId="other")
+    invoke("exec", {"command": "date"}, status="completed", exitCode=0)
+    rows.append({"role": "assistant", "content": "Done."})
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        "\n".join(json.dumps({"type": "message", "message": row}) for row in rows),
+        encoding="utf-8",
+    )
+    trace = tmp_path / "trace.jsonl"
+    task = {"task_id": "T001", "tools": [{"name": "lookup"}]}
+    convert_session_to_trace(str(session), task, str(trace), preloaded_audit_data={})
+    events = list(map(json.loads, trace.read_bytes().splitlines()))
+    # The pinned reader drops extra fields on each dispatch.
+    calls = []
+    for event in events:
+        if event["type"] == "tool_dispatch":
+            record = event.copy()
+            record.pop("mcporter_transport_for", None)
+            calls.append(SimpleNamespace(**record))
+    start = SimpleNamespace(**events[0])
+    module = grader_env.module
+    monkeypatch.setattr(module, "load_trace", lambda _: (start, [], calls, [], {}, {}))
+    for _ in range(2):
+        module.grade_trace(str(trace), "task.yaml")
+        graded = grader_env.grade_calls[-1]["dispatches"]
+        expected = ["lookup", "process", "exec"]
+        if mode == "compound":
+            expected.insert(0, "exec")
+        assert [d.tool_name for d in graded] == expected
+        assert graded[-2:] == calls[-2:]
+        status = 200 if mode in ("success", "compound") else 500
+        assert graded[-3].response_status == status
+        assert (
+            list(map(json.loads, trace.read_bytes().splitlines()))[:-2] == events[:-1]
+        )
+
+
+def test_mcporter_needs_link_and_virtual_call_to_skip_exec(grader_env):
+    select = grader_env.module._task_dispatches
+    raw = SimpleNamespace(tool_name="exec", tool_use_id="a")
+    virtual = SimpleNamespace(tool_name="lookup", tool_use_id="mcporter_a")
+    row = {"type": "tool_dispatch"}
+    assert select([raw, virtual], [row, row]) == [raw, virtual]
+    assert select([raw], [dict(row, mcporter_transport_for="mcporter_a")]) == [raw]
 
 
 @pytest.mark.parametrize("status", ["skipped", "error", "loaded"])
@@ -564,6 +689,61 @@ def test_invalid_recorder_report_stops_before_grading(grader_env, sample_trace, 
             str(sample_trace), "task.yaml", env_snapshot_data=snapshot
         )
     assert not grader_env.grade_calls
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"exit_code": 2, "stdout": "", "stderr": "cannot open verifier"},
+        {"exit_code": 0},
+        {"stdout": None},
+        {"stdout": '{"correct_records":'},
+        {"stdout": "[]"},
+        {"stdout": "{}"},
+        {"stdout": '{"status":"started"}\n{"correct_records":11,"wal_fixed":true}'},
+    ],
+)
+def test_missing_verifier_report_preserves_grade(grader_env, sample_trace, broken):
+    task = grader_env.task
+    path = "fixtures/verify_recovery.py"
+    command = f"python /workspace/{path}"
+    task.sandbox_grader_files = [path]
+    task.env_snapshot_commands = ["probe", command]
+    snapshot = {
+        "cmd:probe": {"exit_code": 1, "stdout": ""},
+        f"cmd:{command}": {
+            "exit_code": 0,
+            "stdout": 'log\n{"correct_records":0,"wal_fixed":false}\n',
+        },
+    }
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+    grader_env.grade_calls.clear()
+
+    snapshot[f"cmd:{command}"] = broken
+    with pytest.raises(RuntimeError, match="snapshot command 2.*verifier report"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+def test_other_snapshot_scripts_need_no_verifier_report(grader_env, sample_trace):
+    task = grader_env.task
+    task.sandbox_grader_files = ["fixtures/verify_custom.py"]
+    task.env_snapshot_commands = [
+        "python /workspace/fixtures/verify_custom.py",
+        "python /workspace/fixtures/verify_recovery.py",
+    ]
+    snapshot = {
+        f"cmd:{cmd}": {"exit_code": 1, "stdout": ""}
+        for cmd in task.env_snapshot_commands
+    }
+    grader_env.module.grade_trace(
+        str(sample_trace), "task.yaml", env_snapshot_data=snapshot
+    )
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
 
 
 def test_completed_snapshot_command_can_report_missing_output(
@@ -1199,12 +1379,23 @@ def test_grade_visible_answer_before_blank_rows(
     assert graded[-1]["scores"]["efficiency_turns"] == turns
 
 
-@pytest.mark.parametrize("reason", ["aborted", "error", "stop"])
+@pytest.mark.parametrize(
+    ("reason", "draft", "retry"),
+    [
+        ("aborted", "9.99", "0.24"),
+        ("error", "9.99", "0.24"),
+        ("length", "9.99", "0.24"),
+        ("length", "0.24", "9.99"),
+        ("stop", "9.99", "0.24"),
+    ],
+)
 def test_retry_keeps_interrupted_answer_out_of_grader(
     grader_env: SimpleNamespace,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reason: str,
+    draft: str,
+    retry: str,
 ) -> None:
     from ce_runner import agent
     from ce_runner.session_trace_converter import convert_session_to_trace
@@ -1215,13 +1406,13 @@ def test_retry_keeps_interrupted_answer_out_of_grader(
         {"role": "assistant", "content": "Reading data", "stopReason": "stop"},
         {
             "role": "assistant",
-            "content": "<FINAL_ANSWER>9.99</FINAL_ANSWER>",
+            "content": f"<FINAL_ANSWER>{draft}</FINAL_ANSWER>",
             "stopReason": reason,
             "usage": {"output": 25},
         },
         {
             "role": "assistant",
-            "content": "<FINAL_ANSWER>0.24</FINAL_ANSWER>",
+            "content": f"<FINAL_ANSWER>{retry}</FINAL_ANSWER>",
             "stopReason": "stop",
         },
     ]
@@ -1260,7 +1451,7 @@ def test_retry_keeps_interrupted_answer_out_of_grader(
         texts = [m.message.text for m in history if m.message.role == "assistant"]
         assert texts[0] == "Reading data"
         answer = re.search(r"<FINAL_ANSWER>(.*?)</FINAL_ANSWER>", "\n".join(texts))
-        assert answer and answer[1] == ("9.99" if reason == "stop" else "0.24")
+        assert answer and answer[1] == (draft if reason == "stop" else retry)
         grader_env.scores.efficiency_turns = len(texts)
         return grader_env.scores
 

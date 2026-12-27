@@ -139,7 +139,7 @@ def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
         return None
     try:
         payload = _read_unique_json(run_metadata_path, kind="run metadata", encoding="utf-8-sig")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ExtractionError(f"Failed to load run metadata: {run_metadata_path}") from exc
     if not isinstance(payload, dict):
         raise ExtractionError(f"Run metadata must be a JSON object: {run_metadata_path}")

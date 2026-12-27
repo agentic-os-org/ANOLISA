@@ -20,6 +20,7 @@ circular import issues.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -206,6 +207,22 @@ def validate_task_id(task_id: object) -> str:
             f"Invalid task_id {task_id!r}: must be a single path-safe identifier"
         )
     return task_id
+
+
+def task_grader_path(directory: Path, task_id: str) -> Path:
+    """Follow the pinned registry's ID-first lookup, including renamed folders."""
+    grader = directory.parent / validate_task_id(task_id) / "grader.py"
+    if not grader.exists():
+        grader = directory / "grader.py"
+    return grader
+
+
+def task_grader_digest(directory: Path, task_id: str) -> str | None:
+    grader = task_grader_path(directory, task_id)
+    if not grader.is_file():
+        return None
+    with grader.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def task_agent_id(task_id: str) -> str:

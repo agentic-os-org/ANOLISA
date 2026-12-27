@@ -438,8 +438,13 @@ def _is_failed_tool_response(response: dict[str, Any]) -> bool:
         # A tool can fail before an exit code exists, even with isError false.
         if details.get("status") in ("failed", "error"):
             return True
+        # A signal can terminate an exec or a polled process without an exit code.
+        if response.get("tool_name") in ("exec", "process"):
+            signal = details.get("exitSignal")
+            if (isinstance(signal, str) and signal.strip()) or (type(signal) is int and signal > 0):
+                return True
         exit_code = details.get("exitCode")
-        if isinstance(exit_code, int):
+        if type(exit_code) is int:
             return exit_code != 0
     return False
 
@@ -580,14 +585,8 @@ def _strip_literal_cat_heredocs(command: str) -> str:
 
 
 def _matches_command(command: str, pattern: str) -> bool:
-    # A process substitution can have no spaces around its command.
-    # In that case the original regex cannot see either word boundary.
-    if "<(" not in command and ">(" not in command:
-        if "echo" not in command and "printf" not in command:
-            return bool(re.search(pattern, command))
-        if not re.search(pattern, command):
-            return False
-    # Retain the previous heuristic for command substitutions.
+    # A raw search misses quoted shell scripts and counts examples in
+    # arguments. Only fall back to it for command substitutions.
     if "$(" in command or "`" in command:
         return bool(re.search(pattern, command))
     # Keep quoted arguments intact until we know whether one is a shell
@@ -712,12 +711,12 @@ def reconstruct_openclaw_jsonl_session(
                 tool_result_count += 1
                 response_tool_name = _tool_name(tool_response.get("tool_name"))
                 tool_result_counts[response_tool_name] += 1
-                if _is_failed_tool_response(tool_response):
-                    failed_tool_result_count += 1
+                failed = int(_is_failed_tool_response(tool_response))
+                failed_tool_result_count += failed
                 response_text_metrics = _tool_response_text_metrics([tool_response])
                 pending_response_metrics.update(response_text_metrics)
                 pending_response_metrics["tool_response_count"] += 1
-                pending_response_metrics["failed_tool_response_count"] += int(_is_failed_tool_response(tool_response))
+                pending_response_metrics["failed_tool_response_count"] += failed
                 tool_result_chars += response_text_metrics["tool_response_chars"]
                 tool_result_lines += response_text_metrics["tool_response_lines"]
                 tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]

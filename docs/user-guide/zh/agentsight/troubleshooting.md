@@ -155,8 +155,12 @@ sudo cat /sys/fs/cgroup/system.slice/agentsight.service/memory.current
 
 ## macOS 的限制
 
-只有 `trace`（扫描本地 JSONL 会话的轨迹采集）和 `serve`。没有 eBPF，因此 Token、审计、中断、discover 类
-命令都不可用，`--db` / `--config` 也仅 Linux 可用。
+支持 `trace`（本地轨迹采集）、`serve` 和 `check-writes`。没有 eBPF，因此 Token、审计、中断、discover 类
+命令都不可用，`--db` 仅 Linux 可用，本地资源监测使用 `--config`。
+
+进程可能触发写入告警，但候选列表里看不到对应日志。日志如果在两次描述符快照之间完成打开、截断、写入和关闭，就可能漏采。在运行 macOS 15.6.1 的 M4 Pro 上，每秒重写一次日志，4 KiB 和 64 KiB 文件在 16 个窗口中均未出现，1 MiB 文件出现 2 次，25 MB 文件出现 16 次。候选缺失时，可先从趋势定位异常进程，再核对该进程配置的日志路径。
+
+![24 组随机对照中无关进程的写入吞吐变化，以及 16 个诊断窗口中短开文件的命中率](../../../images/agentsight/zh/macos-file-diagnosis.png)
 
 ## 输出语言看起来不统一
 

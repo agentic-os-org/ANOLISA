@@ -532,13 +532,27 @@ def _normalize_inline_code(body: Any) -> None:
                     parents.append(child)
 
 
+def _resolve_guide_url(base: str, target: str) -> str:
+    """Keep an empty query distinct from an absent one on older urljoin versions."""
+    resolved = urljoin(base, target)
+    # A fragment inherits the base query. An explicit '?' clears it, even
+    # when urljoin has copied a previous filter or dropped the delimiter.
+    source = base if target.startswith("#") else target
+    _, delimiter, query = source.partition("#")[0].partition("?")
+    if not delimiter or query:
+        return resolved
+
+    page, _, fragment = resolved.partition("#")
+    return page.partition("?")[0] + "?" + ("#" + fragment if "#" in target else "")
+
+
 def _link_base(soup, page_url):
     """Return the URL that relative targets in the served document refer to."""
     # As in browsers, only the first base with an href counts, even if unusable.
     hrefs = [tag.get("href") for tag in soup.find_all("base")]
     href = next((href for href in hrefs if href is not None), "")
     try:
-        base = urljoin(page_url, href.strip())
+        base = _resolve_guide_url(page_url, href.strip())
     except ValueError:
         return page_url
     return base if base.startswith(("http://", "https://")) else page_url
@@ -697,7 +711,8 @@ def extract_markdown(html, url, final_url=None):
             if not target:
                 continue
             try:
-                resolved = urljoin(link_base, target).replace(" ", "%20").replace("\\", "%5C")
+                resolved = _resolve_guide_url(link_base, target)
+                resolved = resolved.replace(" ", "%20").replace("\\", "%5C")
             except ValueError:
                 # Keep malformed source targets rather than aborting the page.
                 continue
@@ -1228,56 +1243,40 @@ def _normalize_heading(title: str) -> str:
     ).strip()
 
 
-def _opening_fence(line: str) -> Optional[Tuple[str, str, list]]:
-    """Return fence marker, info string, and container prefixes for an opener."""
-    view = line
-    leading = len(view) - len(view.lstrip(' '))
-    if leading > 3:
-        return None
-    view = view[leading:]
-    prefixes = []
-    while True:
-        blockquote = re.match(r' {0,3}> ?', view)
-        if blockquote:
-            prefixes.append(None)
-            view = view[blockquote.end():]
-            continue
-        list_marker = re.match(r' {0,3}((?:[-*+]|\d+[.)]) +)', view)
-        if list_marker:
-            prefixes.append(len(list_marker.group(1)))
-            view = view[list_marker.end():]
-            continue
-        break
-    leading = len(view) - len(view.lstrip(' '))
-    if leading > 3:
-        return None
-    view = view[leading:]
-    match = re.match(r'^(`{3,}|~{3,})', view)
-    if not match:
-        return None
-    return match.group(1), view[match.end():], prefixes
-
-
-def _closing_fence(line: str, prefixes: list) -> Optional[Tuple[str, str]]:
-    """Return marker and trailing text when line closes a fence with prefixes."""
-    view = line
-    for prefix in prefixes:
-        if prefix is None:
-            blockquote = re.match(r' {0,3}> ?', view)
-            if not blockquote:
-                return None
-            view = view[blockquote.end():]
+def _continue_containers(line: str, prefixes: list) -> Tuple[str, list]:
+    """Strip active quote markers and list indents up to the first dedent."""
+    for depth, width in enumerate(prefixes):
+        if width is None:
+            quote = re.match(r' {0,3}> ?', line)
+            if not quote:
+                return line, prefixes[:depth]
+            line = line[quote.end():]
+        elif line.startswith(' ' * width):
+            line = line[width:]
+        elif line.strip():
+            return line, prefixes[:depth]
         else:
-            spaces = len(view) - len(view.lstrip(' '))
-            view = view[min(spaces, prefix):]
-    leading = len(view) - len(view.lstrip(' '))
-    if leading > 3:
-        return None
-    view = view[leading:]
-    match = re.match(r'^(`{3,}|~{3,})', view)
-    if not match:
-        return None
-    return match.group(1), view[match.end():]
+            # A blank line between blocks need not carry the list indent.
+            line = ''
+    return line, prefixes
+
+
+def _start_containers(line: str, prefixes: list) -> str:
+    """Record new containers before testing the relative fence indentation."""
+    while True:
+        quote = re.match(r' {0,3}> ?', line)
+        if quote:
+            prefixes.append(None)
+            line = line[quote.end():]
+            continue
+        item = re.match(r' {0,3}(?:[-*+]|\d{1,9}[.)])( +)', line)
+        if not item:
+            return line
+        # Include the marker's leading indent. Five or more spaces after a
+        # marker start indented code, so only one is list padding.
+        width = item.end() if len(item[1]) <= 4 else item.start(1) + 1
+        prefixes.append(width)
+        line = line[width:]
 
 
 def post_process_markdown(content):
@@ -1287,45 +1286,38 @@ def post_process_markdown(content):
     segments = []
     prose_buf = []
     fence_buf = []
-    in_fence = False
-    fence_char = ''
-    fence_len = 0
-    fence_prefixes = []
+    fence = ''
+    prefixes = []
 
     for line in lines:
-        if in_fence:
-            closing = _closing_fence(line, fence_prefixes)
-            if (
-                closing is not None
-                and closing[0][0] == fence_char
-                and len(closing[0]) >= fence_len
-                and not closing[1].strip()
-            ):
-                fence_buf.append(line)
+        view, active = _continue_containers(line, prefixes)
+        if fence and active != prefixes:
+            # The enclosing item or quote ended without an explicit closer.
+            segments.append((True, '\n'.join(fence_buf)))
+            fence_buf = []
+            fence = ''
+        prefixes = active
+        if not fence:
+            view = _start_containers(view, prefixes)
+
+        marker = re.match(r' {0,3}(`{3,}|~{3,})(.*)', view)
+        if fence:
+            fence_buf.append(line)
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
                 segments.append((True, '\n'.join(fence_buf)))
                 fence_buf = []
-                in_fence = False
-                fence_char = ''
-                fence_len = 0
-                fence_prefixes = []
-                continue
-            fence_buf.append(line)
+                fence = ''
             continue
 
-        opening = _opening_fence(line)
-        if opening is not None:
-            marker, info, prefixes = opening
+        if marker:
             # A backtick fence cannot have backticks in its info string.
-            if marker[0] == "`" and "`" in info:
+            if marker[1][0] == "`" and "`" in marker[2]:
                 prose_buf.append(line)
                 continue
             if prose_buf:
                 segments.append((False, '\n'.join(prose_buf)))
                 prose_buf = []
-            in_fence = True
-            fence_char = marker[0]
-            fence_len = len(marker)
-            fence_prefixes = prefixes
+            fence = marker[1]
             fence_buf.append(line)
             continue
 

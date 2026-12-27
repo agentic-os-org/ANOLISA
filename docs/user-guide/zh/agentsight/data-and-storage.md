@@ -177,6 +177,60 @@ sudo systemctl start agentsight.service
 删掉目录也会删掉 Dashboard 令牌，下次启动会重新生成。如果想保留历史，先把目录拷到别处，之后用
 `agentsight serve --db /path/to/genai_events.db` 浏览。
 
+## 资源异常
+
+在 Linux 和 macOS 上，将[配置](configuration.md)中的 `features.resource_sampling` 和
+`features.sqlite_storage.enabled` 设为 `true`，重启采集器。Linux 沿用原有 eBPF 权限，macOS 通过系统接口采样当前用户可访问的进程。资源采样默认关闭。
+先确认 Agent 自动发现覆盖了写入进程。以 Antigravity CLI 为例，根据命令行第一个参数，在现有
+`cmdline.allow` 数组中补充 `{"rule":["agy"],"agent_name":"Antigravity"}` 或
+`{"rule":["*/agy"],"agent_name":"Antigravity"}`，保留其他规则。桌面版需另行确认实际写入的服务进程。
+关闭采样后重启即可停止检测。
+
+检测器每秒采样。首次发现进程后，普通样本按进程和 UTC 自然分钟保存 CPU、RSS、写入速率的采样均值。趋势 API 用 `window_start_ms` 和 `sample_count` 标记聚合范围；窗口内缺少写入计数时，平均写速率留空。触发、恢复或手动诊断时立即提交事件和之前 30 秒的明细，并保留后续 30 秒的逐秒样本。重叠窗口共用明细。采样中断、进程退出或正常停机时提交不足一分钟的汇总。强制退出可能丢失内存中的明细和未提交的分钟汇总，已有历史可继续查询。
+
+macOS 按需采样目标进程的可写普通文件描述符 15 秒，诊断窗口内每隔几毫秒检查新打开的描述符，遍历描述符耗时较长时自动降低频率，窗口结束即停止。页面显示候选路径和观测到的修改时间变化次数。其他进程也可能修改同一文件，短暂打开的文件可能漏采。Linux 使用 VFS 探针统计成功写入的字节数和次数。
+
+`GET /api/metrics/resource-anomalies` 按时间倒序返回 `observations`，包含最后一次模型调用之后的后台活动。
+可选参数包括 Unix 纳秒时间 `start_ns`、`end_ns`（含两端，默认最近 24 小时）、正整数 `pid`、精确匹配的
+`agent_name` 和 `limit`（1–500，默认 100）。每条记录包含时间戳、PID、进程启动时钟计数、Agent 名和
+`events` 数组，随 GenAI 资源采样记录一起保留和清理。
+
+[资源异常页面](dashboard.md#资源异常)通过 `GET /api/metrics/resource-trend` 查询趋势。传入记录中的
+`pid` 和 `process_start_ticks`，以及 `start_ns`、`end_ns`（含两端，最长 10 分钟）。返回的 `points`
+包含 Unix 毫秒时间 `time_ms`、`cpu_percent` 和每秒写入字节数 `write_bps`，速率为空表示缺少有效采样。
+
+| 事件 | 触发条件 |
+| --- | --- |
+| `sustained_disk_write` | 连续三个 10 秒窗口内，平均写入速率均达到 1 MiB/s |
+| `disk_write_budget` | 最近一小时内累计写入达到 1 GiB，按完整窗口边界计算 |
+| `sustained_cpu` | 连续三个 10 秒窗口内，平均 CPU 用量均达到单核的 95% |
+
+首次触发记录 `triggered`，完整窗口低于阈值后记录 `recovered`。进程退出、计数器不可读或采样缺口
+可能使观测结束而没有恢复记录。写入事件包含存储层记账量 `write_bytes`、取消回写量、逻辑写入量和
+写调用次数的增量，可能包括已回收的子进程。正常构建也可能超过阈值。进程计数无法证明 SSD 磨损。
+
+启用 `features.auto_file_diagnosis` 且磁盘写入规则触发后，原记录的 `file_diagnosis.status` 初始为 `pending`。约 15 秒后重新查询，
+Linux 上查看 `file_diagnosis.top_files`，按成功写入的逻辑字节数 `written_bytes` 降序列出最多 10 个普通文件。
+用设备号和 inode 区分同名文件。`basename` 是首次观察到的文件名（最多 95 字节），`path_suffix`
+还包含同一文件系统内最多四级父目录（每级最多 63 字节），仅作定位线索。文件名和目录名可能含有
+敏感信息，随资源记录一起保留。对照 `write_calls` 查看 `empty_starts`。如果多次从空文件的零偏移
+开始写入，可能存在反复截断重写，可用 [check-writes](cli-reference.md#agentsight-check-writes) 核查。
+
+手动诊断时，可从 `GET /api/metrics/resource-targets` 选择近期采样的进程，再携带认证凭据向
+`POST /api/metrics/file-diagnosis` 提交 JSON 格式的 `pid` 和 `process_start_ticks`。
+202 响应中的字符串 `request_id` 对应结果里的 `manual_file_diagnosis` 事件。409 表示样本已过期、请求重复或仍在冷却期。采集器在十秒内未领取的请求会过期。
+
+手动请求或已开启自动诊断的磁盘异常会加载临时 eBPF 探针，按进程过滤，在内核中聚合，不采集文件正文。
+诊断覆盖触发后 15 秒内的 `vfs_write` 和可用时的 `vfs_writev`。若写入已停止、来自子进程或绕过
+这些挂点（如内存映射），即使状态为 `complete` 也可能没有结果。`partial` 表示未覆盖向量写入或
+记录到丢失（`map_drops`）。每次最多跟踪 256 个文件和 256 个并发线程，同时最多运行两个任务，
+超出时返回 `busy`。同一进程 60 秒内再次触发会返回 `cooldown` 和上次触发时间 `trigger_ns`。
+权限不足、内核不支持或进程已退出时可能返回 `unavailable`，采集器关闭时可能返回 `cancelled`。
+
+VFS 挂点作用于整个系统。诊断期间，只有目标进程的写入计入文件统计，其他高频写入进程也可能增加
+CPU 消耗。AgentSight 优先使用 `fentry`/`fexit` 降低开销。若向量写入不支持这组挂点，会尝试仅对
+向量写入使用 `kprobe`/`kretprobe`。若普通写入不支持 `fentry`/`fexit`，则尝试让两条路径都回退。
+
 ## HTTP API
 
 服务自己会给出路由清单，不用猜：

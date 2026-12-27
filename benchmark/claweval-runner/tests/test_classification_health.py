@@ -136,6 +136,8 @@ def test_trace_discovery_skips_directories_and_hidden_files(reports, monkeypatch
     '{"category":"other","key_reason_zh":"   "}',
     '{"category":"other","key_reason_zh":42}',
     '{"category":"unknown","key_reason_zh":"reason"}',
+    '{"category":"tool_loop","category":"tool_error","key_reason_zh":"reason"}',
+    '```json\n{"category":"other","key_reason_zh":"first","key_reason_zh":"last"}\n```',
 ])
 def test_failed_llm_classification_is_counted_as_an_error(
     reports: Any,
@@ -397,6 +399,36 @@ def test_analysis_retries_incomplete_classification(tmp_path, monkeypatch, inval
         analyze.generate_reports(tmp_path, tmp_path, reports, "", "", "offline")
     saved = json.loads((reports / "T001_a.json").read_bytes())
     assert saved["failure_classification"] == valid
+
+
+def test_analysis_retries_ambiguous_judge_reply(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+
+    name = "T001_a.jsonl"
+    grade = {"type": "grading_result", "passed": False, "task_score": 0.2}
+    (tmp_path / name).write_text(json.dumps(grade), encoding="utf-8")
+    out = tmp_path / "reports"
+    data = [{"task_id": "T001", "trials": [{"trace": name, "passed": False, "task_score": 0.2}]}]
+    replies = [
+        '{"category":"tool_loop","category":"tool_error","key_reason_zh":"reason"}',
+        '{"category":"other","key_reason_zh":"valid"}',
+    ]
+
+    def create(**kwargs):
+        message = types.SimpleNamespace(content=replies.pop(0))
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+    chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+    monkeypatch.setattr(analyze, "OpenAI", lambda **kw: types.SimpleNamespace(chat=chat))
+    for expected in ({}, {"other": 1}, {"other": 1}):
+        analyze.generate_reports(tmp_path, tmp_path, out, "", "", "offline")
+        saved = analyze.load_reports(out)
+        result = analyze.build_structured_data(data, saved, "fixture")
+        assert result["failure_distribution"] == expected
+        trial = result["tasks"][0]["trials"][0]
+        assert ("classification_error" in trial) == (not expected)
+        assert trial["passed"] is False and trial["task_score"] == 0.2
 
 
 def test_analysis_rebuilds_ambiguous_cached_report(tmp_path, monkeypatch):

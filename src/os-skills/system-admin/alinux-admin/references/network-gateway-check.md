@@ -13,6 +13,7 @@ PING_COUNT=2 bash scripts/network_gateway.sh
 
 - 只匹配以 `default via ` 开头的第一条默认路由，并读取其第三列（网关地址）；`default dev <接口>`、`blackhole`、`unreachable` 或 `nexthop` 等非 `via` 形式不会被当作网关。
 - 校验提取结果必须是合法 IPv4 地址（四段十进制 0–255，无前导零或多余字符）后才调用 `ping`。
+- 路由查询失败时保留失败状态，输出 `default route lookup failed`，即使已经读到部分路由也不执行 `ping`。
 - 没有 `default via` 路由或提取结果不是合法 IPv4 地址时，向 stderr 输出 `Error: no IPv4 default gateway found` 并以状态 1 退出，不调用 `ping`。
 - `ping` 失败时保留 `ping` 的退出状态。
-- `-h`/`--help` 输出用法并以状态 0 退出；未知参数以状态 2 退出。
+- `-h`/`--help` 输出用法并以状态 0 退出；只接受无参数或单个 `-h`/`--help`，显式空参数、多余参数或其他未知参数以状态 2 退出，且不调用 `ping`。

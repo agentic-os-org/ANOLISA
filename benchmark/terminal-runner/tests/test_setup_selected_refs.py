@@ -194,3 +194,21 @@ def test_remote_branch_named_like_a_tracked_file_is_selected(
             root / name, "rev-parse", "selected"
         )
     assert (root / "install.log").exists()
+
+
+@pytest.mark.parametrize("name", ["harbor", "dataset"])
+def test_dependency_directory_cannot_checkout_parent(setup_environment, repositories, name):
+    root, environment = setup_environment
+    git(root, "init")
+    git(root, "config", "user.name", "Setup Fixture")
+    git(root, "config", "user.email", "setup@fixture.invalid")
+    git(root, "commit", "--allow-empty", "-m", "old")
+    git(root, "tag", "selected")
+    git(root, "commit", "--allow-empty", "-m", "current")
+    before = git(root, "rev-parse", "HEAD")
+    (root / name).mkdir()
+    result = run_setup(root, environment)
+    assert git(root, "rev-parse", "HEAD") == before
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert not (root / "install.log").exists()

@@ -232,6 +232,43 @@ def test_duplicate_dataset_rows_cannot_share_a_verdict(tmp_path: Path, suffix: s
         assert backend.call_args.kwargs["instance_ids"] == ["case-1"]
 
 
+@pytest.mark.parametrize(
+    ("suffix", "data"),
+    [
+        (".json", '\ufeff[{"instance_id":"case-1"}]'),
+        (".jsonl", '\ufeff{"instance_id":"case-1"}\n'),
+        (".jsonl", '{"instance_id":"case-1"}\n\n'),
+        (".jsonl", ' \t\r\n{"instance_id":"case-1"}\r\n'),
+        (".jsonl", '{"instance_id":"case-1","problem_statement":"start\u2028end"}\n'),
+    ],
+)
+def test_unreadable_dataset_does_not_bind_run_id(tmp_path: Path, suffix: str, data: str) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / f"tasks{suffix}"
+    dataset.write_bytes(data.encode("utf-8"))
+    output = tmp_path / "evaluate"
+    output.mkdir()
+    latest = output / "predictions.normalized.json"
+    latest.write_bytes(b"previous")
+    run = output / "logs/run_evaluation/manual"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--run-id", "manual"]
+
+    with patch("swebench.run_evaluation") as backend:
+        rejected = CliRunner().invoke(app, args)
+        assert rejected.exit_code == 1, rejected.output
+        assert "dataset" in rejected.output and "BOM" in rejected.output
+        backend.assert_not_called()
+        assert latest.read_bytes() == b"previous"
+        assert not run.exists()
+        assert not (output / "prediction-inputs").exists()
+
+        _write_cases(dataset, [{"instance_id": "case-1", "problem_statement": "start\u2028end"}])
+        retry = CliRunner().invoke(app, args)
+        assert retry.exit_code == 0, retry.exception
+        backend.assert_called_once()
+        assert (run / "local-dataset.sha256").read_text() == hashlib.sha256(dataset.read_bytes()).hexdigest()
+
+
 @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
 def test_missing_selected_row_does_not_bind_run_id(tmp_path: Path, suffix: str) -> None:
     source = _predictions(tmp_path)
@@ -319,6 +356,49 @@ def test_local_dataset_revision_cannot_reuse_a_pass(tmp_path: Path, suffix: str)
         assert backend.call_count == 3
 
 
+def test_directory_resume_binds_only_the_selected_parquet_split(tmp_path: Path) -> None:
+    source = _predictions(tmp_path)
+    dataset = tmp_path / "tasks"
+    dataset.mkdir()
+    split = dataset / "dev.parquet"
+    args = ["evaluate", "-p", str(source), "-o", str(tmp_path), "-s", str(dataset), "--split", "dev", "--run-id"]
+    output = tmp_path / "evaluate"
+    run = output / "logs/run_evaluation/manual"
+    with patch("swebench.run_evaluation") as backend:
+        _write_cases(split, [{"instance_id": "other"}])
+        missing = CliRunner().invoke(app, [*args, "manual"])
+        assert missing.exit_code == 1 and "case-1" in missing.output
+        backend.assert_not_called()
+        assert not run.exists()
+
+        _write_cases(split, [{"instance_id": "case-1", "test_patch": "v1"}])
+        first = CliRunner().invoke(app, [*args, "manual"])
+        assert first.exit_code == 0, first.exception
+        assert backend.call_args.kwargs["dataset_name"] == str(dataset.resolve())
+        digest = run / "local-dataset.sha256"
+        original = hashlib.sha256(split.read_bytes()).hexdigest()
+        assert digest.read_text() == original
+        case = run / "model/case-1"
+        case.mkdir(parents=True)
+        (case / "report.json").write_bytes(b'{"case-1": {"resolved": true}}')
+        (case / "patch.diff").write_bytes(b"diff\n")
+        (run / "run.json").write_text(json.dumps({"dataset": str(dataset.resolve()), "split": "dev"}))
+
+        _write_cases(dataset / "test.parquet", [{"instance_id": "other"}])
+        repeat = CliRunner().invoke(app, [*args, "manual"])
+        assert repeat.exit_code == 0, repeat.exception
+        _write_cases(split, [{"instance_id": "case-1", "test_patch": "v2"}])
+        latest = output / "predictions.normalized.json"
+        latest.write_bytes(b"previous result")
+        changed = CliRunner().invoke(app, [*args, "manual"])
+        assert changed.exit_code == 1 and "--run-id" in changed.output
+        assert backend.call_count == 2
+        assert digest.read_text() == original
+        assert latest.read_bytes() == b"previous result"
+        fresh = CliRunner().invoke(app, [*args, "fresh"])
+        assert fresh.exit_code == 0, fresh.exception
+
+
 @pytest.mark.parametrize("damage", ["missing-source", "bad-digest", "directory", "other-source"])
 def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, damage: str) -> None:
     source = _predictions(tmp_path)
@@ -345,10 +425,13 @@ def test_unverifiable_local_dataset_does_not_replace_record(tmp_path: Path, dama
             assert record.read_bytes() == b"truncated"
 
 
-def test_do_not_certify_an_old_local_run_with_todays_data(tmp_path: Path) -> None:
+@pytest.mark.parametrize("directory", [False, True])
+def test_do_not_certify_an_old_local_run_with_todays_data(tmp_path: Path, directory: bool) -> None:
     source = _predictions(tmp_path)
-    dataset = tmp_path / "cases.json"
-    _write_cases(dataset, [{"instance_id": "case-1"}])
+    dataset = tmp_path / ("cases" if directory else "cases.json")
+    if directory:
+        dataset.mkdir()
+    _write_cases(dataset / "test.parquet" if directory else dataset, [{"instance_id": "case-1"}])
     run = tmp_path / "evaluate/logs/run_evaluation/manual"
     run.mkdir(parents=True)
     (run / "run.json").write_text(json.dumps({"dataset": str(dataset.resolve()), "split": "test"}))

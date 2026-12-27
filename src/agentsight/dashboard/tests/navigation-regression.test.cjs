@@ -77,6 +77,12 @@ test('the bare root renders no page of its own', () => {
   assert.ok(NAV_ROUTES.every((route) => route.path !== '/'));
 });
 
+test('resource alerts stay off local viewers without process sampling', () => {
+  assert.equal(pathAllowed('/resources', ['agent_health', 'sessions']), false);
+  assert.equal(pathAllowed('/resources', ['resource_anomalies']), true);
+  assert.match(readSource('src/App.tsx'), /<Route path="\/resources" element=\{<ResourceAnomaliesPage \/>\} \/>/);
+});
+
 test('every nav entry keeps its capability gate, sub-paths included', () => {
   for (const route of NAV_ROUTES) {
     assert.equal(pathAllowed(route.path, EVERY_CAPABILITY), true, route.path);

@@ -248,10 +248,15 @@ def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: d
     first = None
     # Older stores lack session IDs. Without a billed turn, keep checking
     # all aggregates so nonzero usage still contradicts an empty transcript.
-    columns = connection.execute("PRAGMA table_info(trajectory_runtime_events)")
-    if session_id and any(row[1] == "session_id" for row in columns):
+    # SQLite column names ignore ASCII case. A zero-row query also lists
+    # generated columns, which PRAGMA table_info omits.
+    columns = connection.execute("SELECT * FROM trajectory_runtime_events LIMIT 0").description or ()
+    if session_id and any(column[0].lower() == "session_id" for column in columns):
+        # Match the exact text ID used by _read_turns, even if the column
+        # applies a numeric affinity or a case-insensitive collation.
         events = connection.execute(
-            "SELECT event_json FROM trajectory_runtime_events WHERE session_id = ? ORDER BY rowid",
+            "SELECT event_json FROM trajectory_runtime_events "
+            "WHERE typeof(session_id) = 'text' AND session_id COLLATE BINARY = ? ORDER BY rowid",
             (session_id,),
         )
     else:

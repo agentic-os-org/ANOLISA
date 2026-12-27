@@ -51,7 +51,7 @@ hermes doctor      # 验证
 > - CI/自动化场景直接运行即可，不会出现任何交互阻塞
 > - **安装完成后会自动安装 tokenless 插件**（token 用量追踪和响应压缩），无需额外操作
 > - Linux 发行版检测以逐行只读方式安全解析 `/etc/os-release` 中的 `ID=`（不通过 dot-source 执行文件）；当文件缺失、不可读或缺少有效 `ID=` 时自动回退为 `unknown`
-> - 初始化 `~/.hermes/.env`、`config.yaml` 与 `SOUL.md` 时均校验目标为普通文件：悬空软链或指向目录的软链会以 `0600` 原子替换而不写入链接目标；若目标为实际目录或 FIFO 等非普通文件则报错中止并保留原路径不变
+> - 初始化 `~/.hermes/.env`、`config.yaml` 与 `SOUL.md` 时均校验目标为普通文件：悬空软链或指向目录的软链会以 `0600` 原子替换而不写入链接目标；若目标为实际目录或 FIFO 等非普通文件则报错中止并保留原路径不变；`--no-venv` 时这些文件由所选 Python 写入，不会调用安装目录中残留的 `venv/bin/python`
 > - 安装脚本会把 `~/.local/bin` 写入实际使用的 shell 配置：Bash 缺少 `~/.bashrc` 时会自动创建（交互式终端可直接找到 `hermes`），并同步更新登录配置（`~/.bash_profile`/`~/.bash_login`/`~/.profile`）；Zsh 在 `ZDOTDIR` 为绝对路径时更新 `$ZDOTDIR/.zshrc`（目录或文件缺失时自动创建）与 `$ZDOTDIR/.zprofile`，否则使用 `~/.zshrc` 与 `~/.zprofile`；目标路径不是普通文件（目录、FIFO 等）时跳过并告警。安装结束提示的 `source ...` 命令指向实际更新的配置文件（含空格或特殊字符的路径会自动加引号以便直接执行）；若 `~/.local/bin` 已在 `PATH` 中则直接提示可用
 > - 执行安装前会先校验 `HOME`（当 `HOME` 未设置、为空、非绝对路径或不是目录时直接报错退出，不产生副作用；`-h`/`--help` 仍可正常输出帮助）
 > - Linux 包管理器按发行版家族识别：Ubuntu/Debian 衍生版（Linux Mint、Pop!_OS、Kali、Raspbian 等）使用 apt，Fedora/RHEL 衍生版（Rocky Linux、AlmaLinux、CentOS 等）使用 dnf，Arch 衍生版（Manjaro、EndeavourOS 等）使用 pacman；ripgrep/ffmpeg 自动安装、构建工具检查、Playwright 依赖指引与手动安装提示均按对应家族输出
@@ -335,6 +335,8 @@ hermes gateway status  # 6. 检查网关
 如果需要重建环境，脚本只会删除包含普通文件 `pyvenv.cfg` 的 `venv` 目录，且两者都不能是符号链接。如果依赖检查失败且路径不符合这些条件，安装会停止。请先检查并移走占用该路径的内容，或用 `--dir` 选择其他安装目录。
 
 默认最小安装会复用通过检查的 venv。更新仓库时，如果 `pyproject.toml` 发生变化，脚本会在原环境中重新安装依赖。Termux 还会检查 `constraints-termux.txt` 的变化。若依赖声明已更新，但拉取分支、恢复本地修改或安装依赖时出错，解决问题后重新运行脚本即可补装。依赖声明未变且没有待重试的安装时，会跳过依赖安装。
+
+自动恢复的本地依赖修改也会参与检查。成功安装后，脚本在 `venv/.hermes-deps-inputs` 中记录依赖文件的 Git 对象 ID。下次运行时，保持相同的本地修改会复用环境，修改或撤销这些内容会重新安装依赖。`--no-venv` 不读写该记录。
 
 非 Termux 环境下显式指定 `--full` 时，脚本会复用健康的 venv，但仍尝试安装 `.[all]`。安装失败时仍按原流程回退，可能只安装核心包。
 

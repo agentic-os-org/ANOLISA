@@ -4,7 +4,7 @@
 
 eBPF-based observability tool for AI Agents on Linux, providing zero-intrusion monitoring of LLM API calls, token consumption, process behavior, and SSL/TLS traffic. AgentSight is an observability component of [ANOLISA](../../README.md).
 
-> **macOS support**: On macOS, AgentSight compiles with two commands — `agentsight trace` (trajectory collector, scans local JSONL session files → ATIF → SQLite, no eBPF) and `agentsight serve` (Dashboard UI + trajectory viewer). The same source tree produces a full-featured eBPF binary on Linux and a trajectory-only binary on macOS via OS-conditional compilation.
+> **macOS** supports local trajectory collection (`trace`), the Dashboard (`serve`) and file metadata checks (`check-writes`). Process resource monitoring also runs natively on macOS. The eBPF pipeline requires Linux.
 
 ## Features
 
@@ -75,7 +75,9 @@ agentsight/
 
 ## CLI Commands
 
-> Commands `token`, `audit`, `discover`, `metrics`, `interruption`, `skill-metrics`, and `summary` require Linux eBPF and are not available on macOS. `trace` and `serve` work cross-platform: on Linux `trace` runs the full eBPF pipeline, on macOS it runs the trajectory collector only (no eBPF).
+To investigate repeated log writes, use [`agentsight check-writes`](../../docs/user-guide/en/agentsight/cli-reference.md#agentsight-check-writes) on a suspected file. On Linux and macOS, optional [resource monitoring](../../docs/user-guide/en/agentsight/data-and-storage.md#resource-anomalies) also flags sustained CPU and write activity after the last model call.
+
+> Commands `token`, `audit`, `discover`, `metrics`, `interruption`, `skill-metrics`, and `summary` require Linux eBPF and are not available on macOS. `trace` and `serve` work cross-platform: on Linux `trace` runs the full eBPF pipeline, on macOS it collects trajectories and can sample process resources.
 
 ### `agentsight trace`
 
@@ -85,7 +87,7 @@ Start tracing of AI agent activity.
 
 **Linux without privileges**: `--no-ebpf` skips the probes and runs the trajectory collector alone, so unprivileged sandboxes and containers still collect trajectories. The collector supports Claude Agent SDK/Claude Code, Qoder, Codex, and Cursor JSONL sessions plus Hermes `state.db`; expose a non-standard SDK config through `CLAUDE_CONFIG_DIR`, or supply per-tenant workspace roots through `features.trajectory_collection.scan_dirs`. The flag implies trajectory collection regardless of `features.trajectory_collection.enabled`, since it is the only remaining data source. Data derived from eBPF — token metering, audit events, interruption detection — is unavailable in this mode.
 
-**macOS**: Trajectory collection only — scans local JSONL session files (Claude Code, Qoder, Codex, Cursor), converts to ATIF v1.7, and stores in `trajectories.db`. No eBPF.
+**macOS**: Native resource sampling is optional. The trajectory collector scans local JSONL session files (Claude Code, Qoder, Codex, Cursor), converts to ATIF v1.7, and stores in `trajectories.db`. No eBPF.
 
 ```bash
 # Foreground mode
@@ -145,7 +147,7 @@ agentsight audit --db /backup/agentsight/agentsight.db
 
 Start the HTTP API server and serve the embedded Dashboard UI.
 
-> **macOS**: Reads from `trajectories.db` (populated by `agentsight trace`). The `--db` and `--config` flags are Linux-only.
+> **macOS**: Reads from `trajectories.db` (populated by `agentsight trace`). Use `--config` on trace and serve to select the same storage directory.
 
 ```bash
 # Start with default settings (binds to 127.0.0.1:7396)
@@ -455,7 +457,7 @@ agentsight serve --host 0.0.0.0 --port 8080
 
 Open `http://127.0.0.1:7396` to view the Agent Dashboard. `trace` scans local AI agent session files (Claude Code, Qoder, Codex, Cursor) and stores them as ATIF trajectories in `trajectories.db`. `serve` reads from the same database.
 
-> **macOS limitations**: eBPF-dependent commands (`discover`, `token`, `audit`, `metrics`, `interruption`, `skill-metrics`, `summary`) are Linux-only. The `--db` and `--config` flags are also Linux-only. On macOS, `trace` collects trajectories only (no eBPF), and `serve` reads from `trajectories.db`.
+> **macOS limitations**: eBPF-dependent commands (`discover`, `token`, `audit`, `metrics`, `interruption`, `skill-metrics`, `summary`) are Linux-only. On macOS, trace and serve accept `--config`. Optional process metrics are stored in `genai_events.db` alongside the trajectory database.
 
 ### Start Tracing
 
@@ -506,7 +508,8 @@ Feature defaults are listed below. Disable optional features via the `features` 
 | Local Tokenizer | `features.tokenizer.enabled` | `false` | HuggingFace model fallback (50–100 MB per model) |
 | Session Mapping | `features.session_mapping.enabled` | `true` | responseId → sessionId correlation (LRU 10,000) |
 | SQLite Storage | `features.sqlite_storage.enabled` | `true` | Persist to disk SQLite; disabled uses noop store |
-| Resource Sampling | `features.resource_sampling` | `false` | Sample Agent CPU/RSS once per second; requires SQLite storage |
+| Resource sampling | `features.resource_sampling` | `false` | On Linux and macOS, sample CPU, RSS and write counters every second. Requires SQLite. |
+| Automatic hot-file diagnosis | `features.auto_file_diagnosis` | `false` | Inspect files for 15 seconds on disk alerts (Linux write accounting or macOS writable file candidates). With only sampling enabled, use the Dashboard to request a capture. Restart trace after changing either flag. |
 | Interruption Detection | `features.interruption_detection.enabled` | `true` | Dead loop / crash / context overflow detection |
 | Audit | `features.audit` | `true` | LLM call audit event persistence |
 | Token Consumption | `features.token_consumption` | `false` | Aggregated token consumption records |

@@ -658,6 +658,7 @@ def convert_and_grade_sandbox(
     dialogue: DialogueProgress | None = None,
     *,
     task_snapshot: str | None = None,
+    expected_grader_sha256: str | None = None,
 ) -> dict:
     """Convert openclaw session trace and grade for a sandbox task.
 
@@ -712,6 +713,7 @@ def convert_and_grade_sandbox(
             judge_config,
             env_snapshot_path=env_snapshot_path,
             task_snapshot=task_snapshot,
+            expected_grader_sha256=expected_grader_sha256,
         )
         result.update(scores)
         result["trace_file"] = trace_file

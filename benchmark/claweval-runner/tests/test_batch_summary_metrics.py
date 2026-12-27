@@ -58,6 +58,62 @@ def test_check_uses_the_recorded_trial_sum_without_accepting_stale_scores(
     _check(tmp_path, module, data, summary)
 
 
+@pytest.mark.parametrize("field", ["avg_score", "avg_passed"])
+def test_swapped_grades_preserve_the_batch_average(tmp_path, monkeypatch, field):
+    module = _analyze(monkeypatch)
+    data = [
+        {
+            "task_id": "A",
+            "avg_score": 0.9,
+            "avg_passed": True,
+            "trials": [{"task_score": 0.9, "passed": True}],
+        },
+        {
+            "task_id": "B",
+            "avg_score": 0.1,
+            "avg_passed": False,
+            "trials": [{"task_score": 0.1, "passed": False}],
+        },
+    ]
+    summary = {
+        "trials_per_task": 1,
+        "mean_pass_at_1": 0.5,
+        "avg_score": 0.5,
+        "trial_score_sum": "fsum",
+        "task_mean_sum": "fsum",
+    }
+    _check(tmp_path, module, data, summary)
+    data[0][field], data[1][field] = data[1][field], data[0][field]
+    with pytest.raises(ValueError, match=f"{field}.*task 'A'"):
+        _check(tmp_path, module, data, summary)
+
+    # Unmarked native archives need not use the runner's scoring rule.
+    del summary["trial_score_sum"]
+    _check(tmp_path, module, data, summary)
+
+
+def test_task_verdict_uses_rounded_valid_scores_even_in_a_partial_batch(
+    tmp_path, monkeypatch
+):
+    module = _analyze(monkeypatch)
+    task = {
+        "task_id": "A",
+        "trials": [{"task_score": 0.74999}, {"error": "timeout", "task_score": 0}],
+        "avg_score": 0.75,
+        "avg_passed": True,
+    }
+    data = [{"task_id": "B"}, task]
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    _check(tmp_path, module, data, summary)
+    task["avg_passed"] = False
+    with pytest.raises(ValueError, match="avg_passed"):
+        _check(tmp_path, module, data, summary)
+
+    # A missing score leaves the task verdict undecidable.
+    del task["trials"][0]["task_score"]
+    _check(tmp_path, module, data, summary)
+
+
 @pytest.mark.parametrize("keep_first", [True, False])
 def test_pass_counts_cannot_restore_an_archived_task_mean(
     tmp_path, monkeypatch, keep_first
@@ -84,6 +140,52 @@ def test_pass_counts_cannot_restore_an_archived_task_mean(
         _check(tmp_path, module, data, dict(summary, avg_score=True))
     with pytest.raises(ValueError, match="mean_pass_at_1"):
         _check(tmp_path, module, data, dict(summary, mean_pass_at_1=0.75))
+
+
+@pytest.mark.parametrize("rate", [0.25, 0.5, 0.0])
+def test_partial_mean_requires_whole_passes(tmp_path, monkeypatch, rate):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{"passed": False}, {}]}]
+    summary = {"trials_per_task": 2, "mean_pass_at_1": rate}
+    if rate == 0.25:
+        with pytest.raises(ValueError, match="mean_pass_at_1"):
+            _check(tmp_path, module, data, summary)
+    else:
+        _check(tmp_path, module, data, summary)
+
+
+def test_partial_mean_uses_all_tasks_and_allows_roundoff(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    data = [{"task_id": "A", "trials": [{}, {}, {}]}, {"task_id": "B"}]
+    summary = {"trials_per_task": 3, "mean_pass_at_1": (1 - 2 / 3) / 2}
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, {**summary, "mean_pass_at_1": 0.25})
+
+
+def test_task_only_mean_with_large_trial_count(tmp_path, monkeypatch):
+    module = _analyze(monkeypatch)
+    summary = {"trials_per_task": 10**310, "mean_pass_at_1": 0.5}
+    _check(tmp_path, module, [{"task_id": "A"}], summary)
+
+
+@pytest.mark.parametrize("tasks", [1, 2])
+def test_task_only_mean_can_round_past_a_pass_bound(tmp_path, monkeypatch, tasks):
+    module = _analyze(monkeypatch)
+    k = 10**20
+    data = [{"task_id": str(i)} for i in range(tasks)]
+    # One task has both passes and failures. A second task, if present,
+    # passes every trial. The upper and lower bounds round to 1 and 0.5.
+    passes = k - 1 if tasks == 1 else k + 1
+    summary = {
+        "trials_per_task": k,
+        f"pass_at_{k}": tasks,
+        f"pass_hat_{k}": tasks - 1,
+        "mean_pass_at_1": passes / (tasks * k),
+    }
+    _check(tmp_path, module, data, summary)
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, data, dict(summary, mean_pass_at_1=0.0))
 
 
 def test_rejects_all_pass_count_above_any_pass_count(tmp_path, monkeypatch):

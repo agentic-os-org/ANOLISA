@@ -43,16 +43,25 @@ echo "文件大小：$(du -sh "${DEST}/workspace_${TIMESTAMP}.tar.gz" | cut -f1)
 
 ### 方法二：rsync 增量同步
 
-适合：大型项目、频繁备份、只同步变更文件
+适合：需要按时间点恢复完整项目的本地备份。先暂停写入，将备份目录放在项目之外。首次保留 `PREVIOUS` 为空，后续可填入上次成功输出的绝对路径。使用 `--link-dest` 时，新旧快照须位于支持硬链接的同一文件系统。未变的文件共享数据，切勿直接编辑快照或在其中构建项目。`--checksum` 会读取文件内容，以识别大小和修改时间都相同的改动。
 
 ```bash
-# 增量备份：将变更文件保存到以日期命名的子目录中
-rsync -av --delete \
-    --exclude='node_modules' \
-    --exclude='__pycache__' \
-    --backup \
-    --backup-dir="/backups/incremental/$(date +%Y%m%d)" \
-    /path/to/project/ /backups/current/
+(
+    set -eu
+    SOURCE="/path/to/project"
+    DEST="/backups/snapshots"
+    PREVIOUS=""
+    options=(-a --checksum --exclude=node_modules --exclude=__pycache__)
+    if [[ -n "$PREVIOUS" ]]; then
+        [[ "$PREVIOUS" = /* && -d "$PREVIOUS" ]] || { echo "上次快照路径无效" >&2; exit 1; }
+        options+=(--link-dest="$PREVIOUS")
+    fi
+    mkdir -p "$DEST"
+    run=$(mktemp -d "$DEST/$(date +%Y%m%d_%H%M%S).XXXXXX")
+    rsync "${options[@]}" -- "$SOURCE/" "$run/partial/"
+    mv -T -- "$run/partial" "$run/tree"
+    printf '%s\n' "$run/tree"
+)
 ```
 
 ### 方法三：Git Bundle（代码仓库）
@@ -75,6 +84,8 @@ git bundle verify "$BUNDLE_FILE"
 
 ## 数据库备份
 
+以下压缩示例从 `backup-restore` 技能目录运行，需安装对应数据库客户端、Bash、gzip 和 GNU coreutils。`scripts/dump_sql_gzip.sh` 在目标目录内写入临时文件，导出和压缩都成功后才用硬链接发布权限为 `0600` 的归档。文件系统须支持硬链接；若同名文件已存在，命令失败并保留原文件。请检查退出状态，不能仅凭 gzip 文件可解压判断导出完整。
+
 ### MySQL / MariaDB
 
 > 以下为基础示例。涉及一致性语义（`--single-transaction` 与 FTWRL 的
@@ -87,13 +98,11 @@ DB_USER="root"
 DEST="/backups/db"
 mkdir -p "$DEST"
 
-# 备份单个数据库
-mysqldump -u "$DB_USER" -p "$DB_NAME" \
-    | gzip > "${DEST}/mysql_${DB_NAME}_$(date +%Y%m%d_%H%M%S).sql.gz"
-
-# 备份所有数据库
-mysqldump -u root -p --all-databases \
-    | gzip > "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz"
+# 先备份单个数据库，成功后再备份所有数据库
+bash scripts/dump_sql_gzip.sh "${DEST}/mysql_${DB_NAME}_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    mysqldump -u "$DB_USER" -p "$DB_NAME" &&
+bash scripts/dump_sql_gzip.sh "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    mysqldump -u root -p --all-databases
 ```
 
 ### SQLite
@@ -110,13 +119,11 @@ sqlite3 /path/to/database.db \
 DEST="/backups/db"
 mkdir -p "$DEST"
 
-# 备份单个数据库
-pg_dump -U postgres myapp \
-    | gzip > "${DEST}/pg_myapp_$(date +%Y%m%d_%H%M%S).sql.gz"
-
-# 备份所有数据库
-pg_dumpall -U postgres \
-    | gzip > "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz"
+# 先备份单个数据库，成功后再备份所有数据库
+bash scripts/dump_sql_gzip.sh "${DEST}/pg_myapp_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    pg_dump -U postgres myapp &&
+bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    pg_dumpall -U postgres
 ```
 
 ---
@@ -141,13 +148,22 @@ echo "已恢复到：$RESTORE_TO"
 
 ### 从 rsync 备份恢复
 
-```bash
-# 从最新同步恢复
-rsync -av /backups/current/ /path/to/restore/
+将 `SNAPSHOT` 设为所选备份成功时输出的 `.../tree` 绝对路径。跳过失败时留下的 `partial` 目录。恢复到全新的目录，核对内容后再切换工作区。
 
-# 从指定日期的增量备份恢复
-rsync -av /backups/incremental/20240315/ /path/to/restore/
+```bash
+(
+    set -eu
+    SNAPSHOT=""
+    [[ "$SNAPSHOT" = /* && -d "$SNAPSHOT" ]] || { echo "请指定完整快照" >&2; exit 1; }
+    DEST="/path/to/restore"
+    mkdir -p "$DEST"
+    target=$(mktemp -d "$DEST/workspace.XXXXXX")
+    rsync -a -- "$SNAPSHOT/" "$target/"
+    printf '%s\n' "$target"
+)
 ```
+
+旧版备份可将 `SNAPSHOT` 设为 `/backups/current` 恢复最新同步。旧的 `--backup-dir` 日期目录仅保存被替换或删除的旧文件，适合单独找回文件。它会遗漏未变的文件，叠加到最新副本上也会保留后来新增的文件，同日多次同步还可能覆盖旧版本，因此无法据此还原完整的历史时间点。
 
 ### 从 Git Bundle 恢复
 
@@ -167,12 +183,18 @@ git remote set-url origin <原始远程地址>
 > 安全检查清单为准。
 
 ```bash
-# 恢复前建议先备份当前数据库（避免误操作）
-mysqldump -u root -p "$DB_NAME" | gzip > /tmp/pre_restore_backup.sql.gz
-
-# 从压缩备份恢复
-gunzip -c /backups/db/mysql_myapp_20240315.sql.gz \
-    | mysql -u root -p "$DB_NAME"
+# 从 backup-restore 技能目录运行，确认目标数据库和备份文件后再执行
+(
+    set -o pipefail
+    DEST="/backups/db"
+    SOURCE="$DEST/mysql_myapp_20240315.sql.gz"
+    : "${DB_NAME:?请先设置并确认目标数据库 DB_NAME}"
+    gzip -t -- "$SOURCE" || exit 1
+    # 恢复前先备份当前数据库。导出、压缩或发布失败时停止。
+    bash scripts/dump_sql_gzip.sh "$DEST/pre_restore_$(date +%Y%m%d_%H%M%S).sql.gz" \
+        mysqldump -u root -p "$DB_NAME" || exit 1
+    gunzip -c -- "$SOURCE" | mysql -u root -p "$DB_NAME"
+)
 ```
 
 ### PostgreSQL 恢复

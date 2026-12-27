@@ -2,7 +2,7 @@
 
 [中文版](../../zh/agentsight/cli-reference.md)
 
-All flags on this page are taken from `agentsight 0.13.0 --help` on Linux. The sample output keeps
+The sample output keeps
 the real layout, but every identifier is a placeholder and every count is a round number — none of
 it is a real capture.
 
@@ -15,7 +15,7 @@ it is a real capture.
 | Data location | Fixed at `/var/log/sysak/.agentsight`. `serve`, `dashboard`, `skill-metrics`, `audit`, `metrics`, `summary`, `interruption`, `token`, and `cache` accept `--db` to point at a different database file. |
 | Machine output | `--json` is available on `discover`, `token`, `cache`, `metrics`, `audit`, `summary`, `interruption *`, and `skill-metrics *`. |
 | Output language | `summary`, `metrics`, `cache`, and `interruption` print English; `discover` and `token` print Chinese regardless of locale. Use `--json` for stable, language-neutral text. |
-| Platform | On macOS only `trace` (trajectory collector) and `serve` exist. |
+| Platform | macOS supports `trace` (trajectory collector), `serve` and `check-writes`. |
 | Sample IDs | Session, conversation, trace, and interruption IDs in the examples are placeholders — substitute the ones from your own output. |
 
 ```
@@ -81,7 +81,7 @@ FLAGS:
     -v, --verbose             Enable verbose/debug output
 
 OPTIONS:
-    -c, --config <config>        Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
+    -c, --config <config>        Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
         --pid-file <pid-file>    PID file path for daemon mode (Linux only) [default: /tmp/agentsight.pid]
 ```
 
@@ -139,7 +139,7 @@ Serves the HTTP API and the embedded Dashboard from the same databases the trace
 OPTIONS:
         --aw-audit-state-dir <aw-audit-state-dir>    Existing private AW service state directory to import (Linux only)
         --aw-binary <aw-binary>                      Absolute path to the trusted AW executable that owns audit export (Linux only)
-        --config <config>                            Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
+        --config <config>                            Path to JSON configuration file (Linux default: /etc/agentsight/config.json)
         --db <db>                                    Custom database path (Linux only)
         --host <host>                                Host to bind to [default: 127.0.0.1]
         --port <port>                                Port to bind to [default: 7396]
@@ -398,6 +398,18 @@ Limits:
 
 The same diagnosis is served as `GET /api/metrics/cache` and shown on the Dashboard's Agent
 Dashboard page.
+
+## agentsight check-writes
+
+Use `agentsight check-writes <file> [--seconds 15]` on Linux or macOS to check a suspected log
+after a [write alert](data-and-storage.md#resource-anomalies). Supply an existing regular file.
+The command needs permission to stat the path. It reads no contents and requires no running tracer.
+It rejects a final symlink and stops with an error if the file disappears or its device or inode changes.
+
+The command polls metadata approximately every 5 ms for 1–60 seconds (default 15) and prints JSON.
+`observed_refills` counts drops from a positive size to zero followed by recovery to at least 90%
+of the prior size. Three cycles set `repeated_refills` to true. Compare `initial_bytes` and
+`final_bytes` for net growth. Sampling can miss brief truncations and cannot identify the writer.
 
 ## agentsight audit
 

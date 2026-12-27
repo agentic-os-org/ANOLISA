@@ -251,12 +251,27 @@ def check_heartbeat(working_dir, agent_id, environ=None):
     return problems, info
 
 
+def _default_working_dir():
+    """Match QwenPaw's runtime choice when the caller does not select a root."""
+    configured = os.environ.get("QWENPAW_WORKING_DIR")
+    if configured:
+        return os.path.realpath(os.path.expanduser(configured))
+    legacy = os.path.expanduser("~/.copaw")
+    if os.path.exists(legacy):
+        return os.path.realpath(legacy)
+    return os.path.realpath(os.path.expanduser("~/.qwenpaw"))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Check whether a QwenPaw heartbeat configuration will run.")
-    parser.add_argument("--working-dir", default=os.path.join("~", ".qwenpaw"))
+    parser.add_argument(
+        "--working-dir",
+        help="Override QWENPAW_WORKING_DIR, an existing ~/.copaw, or the default ~/.qwenpaw.",
+    )
     parser.add_argument("--agent-id", default="default")
     args = parser.parse_args(argv)
-    problems, info = check_heartbeat(args.working_dir, args.agent_id)
+    working_dir = args.working_dir if args.working_dir is not None else _default_working_dir()
+    problems, info = check_heartbeat(working_dir, args.agent_id)
     print("Agent: %s\nWorkspace: %s\nHEARTBEAT.md: %s" % (args.agent_id, info["workspace"], info["heartbeat_file"]))
     if info.get("legacy_heartbeat"):
         print("Note: config.json agents.defaults.heartbeat is legacy; configure agent.json directly.")

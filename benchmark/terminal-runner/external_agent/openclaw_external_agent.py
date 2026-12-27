@@ -112,7 +112,8 @@ _STDLIB_POPEN = subprocess.Popen
 _JSON_CONTAINER_RE = re.compile(r"[\[{]")
 
 _NEGATED_TASK_COMPLETE_RE = re.compile(
-    r"\b(?:not|never|don't|do\s+not|cannot|can't|avoid|without|before|until|instead\s+of|no\s+longer)\b"
+    r"\b(?:not|never|cannot|avoid|without|before|until|instead\s+of|no\s+longer|"
+    r"(?:do|does|did|ca|wo|should|would|could|must|is|are|has|have)n['\u2019]t)\b"
     r"[^.\n!?;]*\bTASK_COMPLETE\b",
     re.IGNORECASE,
 )
@@ -558,7 +559,7 @@ def _turn_failed(reply: dict[str, Any] | None) -> bool:
     kind = _dict_or_empty(meta.get("error")).get("kind")
     return (
         meta.get("aborted") is True
-        or meta.get("stopReason") in ("error", "aborted")
+        or meta.get("stopReason") in ("error", "aborted", "length")
         or (isinstance(kind, str) and bool(kind.strip()))
     )
 
@@ -1326,15 +1327,19 @@ class OpenClawExternalAgent(BaseAgent):
 
     def _echo_budget(
         self, reply: dict[str, Any] | None, stdout: str, stderr: str,
-    ) -> int | None:
-        """Budget for a prompt echo and a potentially larger next reply."""
+    ) -> tuple[int, bool] | None:
+        """Return the echo byte budget and whether JSON escapes Unicode."""
         meta = reply.get("meta") if reply else None
         prompt = meta.get("finalPromptText") if isinstance(meta, dict) else None
         if not isinstance(prompt, str):
             return None
         # Some CLI releases write the JSON reply to stderr, even on success.
-        encoded = json.dumps(prompt, ensure_ascii=False)
+        literal = json.dumps(prompt, ensure_ascii=False)
+        escaped = json.dumps(prompt, ensure_ascii=True)
         for stream, data in (("STDOUT", stdout), ("STDERR", stderr)):
+            # An ASCII-only prompt cannot distinguish encoders. Reserve
+            # enough space for escapes until a literal Unicode echo appears.
+            encoded = escaped if escaped in data else literal
             if '"finalPromptText"' in data and encoded in data:
                 cap = _parse_env_int(
                     f"OPENCLAW_MAX_{stream}_BYTES",
@@ -1345,7 +1350,7 @@ class OpenClawExternalAgent(BaseAgent):
                 # A longer command batch and its metadata can grow together.
                 # Keep an eighth of the remaining space for that growth.
                 available = max(0, cap - overhead)
-                return available * 7 // 8
+                return available * 7 // 8, encoded == escaped
         return None
 
     @classmethod
@@ -1361,7 +1366,7 @@ class OpenClawExternalAgent(BaseAgent):
         self,
         results: list[dict[str, Any]],
         *,
-        echo_budget: int | None = None,
+        echo_budget: tuple[int, bool] | None = None,
     ) -> str:
         prefix = "Results of your commands:\n\n"
         suffix = (
@@ -1373,13 +1378,13 @@ class OpenClawExternalAgent(BaseAgent):
         def size(text: str) -> int:
             if echo_budget is not None:
                 # JSON.stringify escapes newlines, quotes and control characters.
-                return len(json.dumps(text, ensure_ascii=False).encode()) - 2
+                return len(json.dumps(text, ensure_ascii=echo_budget[1]).encode()) - 2
             return len(text.encode())
 
         # One Linux argument must fit even if the CLI never echoes prompts.
         ceiling = self._MAX_FOLLOWUP_BYTES
         if echo_budget is not None:
-            ceiling = min(ceiling, echo_budget)
+            ceiling = min(ceiling, echo_budget[0])
 
         # A tiny configured cap may not even fit the next reply. Keep the
         # instructions and room for one escaped character at each end.

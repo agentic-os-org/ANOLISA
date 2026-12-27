@@ -168,6 +168,23 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(lines, ["ping -c 2 192.168.1.1"])
 
+    def test_failed_route_query_never_pings_partial_output(self) -> None:
+        for routes in ([], ["default via 192.0.2.1 dev eth0"]):
+            with self.subTest(routes=routes), tempfile.TemporaryDirectory() as tmpdir:
+                root, bin_dir, log_file, env = self._prepare(tmpdir, routes)
+                output = _ip_stub_body(routes) if routes else ""
+                _write_stub(bin_dir, "ip", output + "echo 'route lookup failed' >&2\nexit 2\n")
+                result = subprocess.run(
+                    [BASH, str(SCRIPT)], cwd=root, env=env, timeout=15,
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("route lookup failed", result.stderr)
+                self.assertIn("default route lookup failed (status 2)", result.stderr)
+                self.assertNotIn("no IPv4 default gateway", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self._log_lines(log_file), [])
+
     def test_missing_default_route_fails_without_ping(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             result, lines, _ = self._run_script(tmpdir, [])
@@ -222,6 +239,141 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             result, lines, _ = self._run_script(tmpdir, routes, ("unexpected",))
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("Error: unexpected argument", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_explicit_empty_argument_is_rejected(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        for args in (("",), ("", "foo")):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Error: unexpected argument", result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(lines, [])
+
+    def test_help_rejects_extra_arguments(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        for args in (("--help", "extra"), ("-h", "extra")):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Error: unexpected argument: extra", result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(lines, [])
+
+    def test_short_help_still_succeeds(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("-h",))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Usage:", result.stdout)
+            self.assertEqual(lines, [])
+
+    def test_extra_arguments_after_unknown_argument_are_rejected(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("unexpected", "extra"))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument: extra", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_no_arguments_pings_first_gateway(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Default gateway: 192.168.1.1", result.stdout)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_unknown_argument_prints_usage_to_stderr(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("unexpected",))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument: unexpected", result.stderr)
+            self.assertIn("Usage:", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(lines, [])
+
+    def test_multiple_extra_arguments_are_rejected(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("a", "b", "c"))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument: b", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_empty_argument_before_help_is_rejected(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("", "--help"))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument: --help", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_help_with_extra_empty_argument_is_rejected(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes, ("-h", ""))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_via_route_not_in_default_prefix_is_ignored(self) -> None:
+        routes = ["default dev eth0 via 192.168.1.1"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("no IPv4 default gateway found", result.stderr)
+            self.assertEqual(lines, [])
+
+    def test_route_with_extra_fields_uses_third_column(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0 proto static metric 100"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_non_via_route_before_via_route_is_skipped(self) -> None:
+        routes = ["blackhole default", "unreachable default", "default via 192.168.1.1 dev eth0"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, routes)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_gateway_with_invalid_octet_forms_is_rejected(self) -> None:
+        for route in (
+            "default via +192.168.1.1 dev eth0",
+            "default via 192.168.-1.1 dev eth0",
+            "default via 192.168.1000.1 dev eth0",
+            "default via 192.168.1.1.1 dev eth0",
+            "default via 192.168.1.1. dev eth0",
+        ):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, [route])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no IPv4 default gateway found", result.stderr)
+                self.assertEqual(lines, [])
+
+    def test_help_does_not_require_a_default_gateway(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, [], ("--help",))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Usage:", result.stdout)
+            self.assertEqual(lines, [])
+
+    def test_short_help_does_not_require_a_default_gateway(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, [], ("-h",))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Usage:", result.stdout)
+            self.assertEqual(lines, [])
+
+    def test_invalid_argument_does_not_require_a_default_gateway(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, lines, _ = self._run_script(tmpdir, [], ("unexpected",))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Error: unexpected argument: unexpected", result.stderr)
             self.assertEqual(lines, [])
 
 

@@ -84,6 +84,7 @@ components on every page load and reports the result through `GET /api/auth/stat
 | Page | Appears when |
 |---|---|
 | Agent Dashboard, Agent Observability, Sessions, Reuse Labels, Optimization, Skill Metrics, Trajectory Viewer, Settings | Always |
+| Resource alerts | Linux and macOS servers advertise `resource_anomalies` |
 | Token Savings | `tokenless` is installed, its statistics database exists, or a Tokenless API is configured |
 | Security Observability, System Audit | `agent-sec-core` is installed (daemon or CLI) |
 | Risk Enforcement | `agentsight-enforcer` is installed or its socket exists |
@@ -190,6 +191,25 @@ on the page. **Cancel rollback** and **Confirm rollback** are unavailable while 
 submitted operation's outcome is unknown. You can still view other snapshots and their
 file changes. Reloading or leaving the viewer clears the pending operation
 from the page. Setup and platform requirements: [ws-ckpt integration](integrations.md#ws-ckpt-workspace-snapshots-linux).
+
+## Resource alerts
+
+Open **Resource alerts** (`#/resources`) on Linux or macOS. Enable
+[resource sampling and SQLite storage](data-and-storage.md#resource-anomalies) on the collector
+to record new events. This page shows the latest 200 observations within the selected hour,
+24 hours (default) or seven days. Search these results by Agent name or PID. Select a recently sampled process and open **Trend over the last four minutes** to see write rate and CPU before its first alert. Normal periods use minute averages.
+
+Select a process, then choose an event from its history. The list shows the latest transition.
+Details open at the most recent trigger when available. Switch between **Write rate** and **CPU**
+to inspect the two minutes before and after the event. Gaps indicate missing samples. Older
+records may have no trend. Use **Refresh** to load new samples.
+
+Open the Dashboard (sign in on Linux) and choose **Diagnose hot files for 15 seconds** for a process with recent samples. Keep the process writing during capture. The result appears as a separate event. Manual and automatic captures share a 60-second cooldown per process generation. macOS shows writable file candidates and modification-time changes. Linux lists up to ten hot files by written bytes. Pending results
+refresh every five seconds for up to a minute. Compare the path suffix, device and inode, then
+check how often writes started on an empty file. The chart uses process storage accounting,
+while the table counts successful logical writes during the probe. These values can differ.
+
+![Example of a sustained write alert, the process write-rate trend and the files rewritten during capture](../../../images/agentsight/en/dashboard-resource-alerts.png)
 
 ## Reuse Labels
 

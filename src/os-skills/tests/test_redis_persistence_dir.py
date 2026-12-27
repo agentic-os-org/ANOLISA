@@ -160,6 +160,33 @@ class ScriptTest(PersistenceDirTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "/var/lib/redis\n")
 
+    def test_crlf_and_trailing_blank_rows_are_accepted(self):
+        result = self.run_script(stdout="dir\r\n/var/lib/redis\r\n\r\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "/var/lib/redis\n")
+        self.assertEqual(result.stderr, "")
+
+    def test_extra_reply_rows_are_rejected(self):
+        for stdout in (
+            "dir\n/data\ndbfilename\ndump.rdb\n",
+            "dir\r\n/data\r\nextra\r\n",
+            "dir\n/data\n\nmore\n",
+        ):
+            with self.subTest(stdout=stdout):
+                result = self.run_script(stdout=stdout)
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("unexpected reply", result.stderr)
+
+    def test_unicode_line_separators_in_dir_are_preserved(self):
+        for separator in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(separator=separator):
+                expected = "/data/" + separator + "archive"
+                result = self.run_script(stdout="dir\n" + expected + "\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected + "\n")
+                self.assertEqual(result.stderr, "")
+
     def test_relative_dir_reports_server_working_directory(self):
         result = self.run_script(stdout="dir\n./\n")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -333,6 +360,22 @@ class ScriptTest(PersistenceDirTestBase):
             "-u", "redis://localhost:6379/0", stdout="dir\n/var/lib/redis\n"
         )
         self.assertEqual(local.returncode, 0, local.stderr)
+        for uri in (
+            "redis://localhost?db=0",
+            "rediss://127.0.0.1#frag",
+            "redis://[::1]?db=0",
+        ):
+            with self.subTest(uri=uri):
+                res = self.run_script(
+                    "-u", uri, stdout="dir\n/var/lib/redis\n"
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stderr, "")
+        remote_q = self.run_script(
+            "-u", "redis://10.0.0.5?db=0", stdout="dir\n/var/lib/redis\n"
+        )
+        self.assertEqual(remote_q.returncode, 6, remote_q.stderr)
+        self.assertIn("remote host 10.0.0.5;", remote_q.stderr)
         for scheme in ("redis+unix:///run/redis.sock", "unix:///run/redis.sock"):
             with self.subTest(scheme=scheme):
                 rejected = self.run_script(
@@ -340,6 +383,56 @@ class ScriptTest(PersistenceDirTestBase):
                 )
                 self.assertEqual(rejected.returncode, 64, rejected.stderr)
                 self.assertIn("unsupported URI scheme", rejected.stderr)
+
+    def test_uri_schemes_are_case_insensitive(self):
+        for scheme in ("redis", "REDIS", "ReDiS", "rediss", "REDISS", "rEdIsS"):
+            with self.subTest(scheme=scheme):
+                uri = scheme + "://localhost:6379/0"
+                result = self.run_script("-u", uri, stdout="dir\n/var/lib/redis\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "/var/lib/redis\n")
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(
+                    self.argv_file.read_text(encoding="utf-8").splitlines(),
+                    ["-u", uri, "--raw", "CONFIG", "GET", "dir"],
+                )
+
+    def test_mixed_case_remote_and_ipv6_uris(self):
+        remote = self.run_script(
+            "-u", "rEdIs://10.0.0.5:6379/0", stdout="dir\n/var/lib/redis\n"
+        )
+        self.assertEqual(remote.returncode, 6, remote.stderr)
+        self.assertIn("remote host 10.0.0.5", remote.stderr)
+        for uri in (
+            "REDIS://[::1]:6379/0",
+            "ReDiS://localhost?db=0",
+            "REDISS://127.0.0.1#frag",
+        ):
+            with self.subTest(uri=uri):
+                res = self.run_script("-u", uri, stdout="dir\n/var/lib/redis\n")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stderr, "")
+
+    def test_mixed_case_uri_password_is_rejected(self):
+        result = self.run_script(
+            "-u", "REDIS://:secret@localhost:6379/0", stdout="dir\n/var/lib/redis\n"
+        )
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.assertIn("REDISCLI_AUTH", result.stderr)
+        self.assertNotIn("secret", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_unsupported_or_missing_uri_scheme_is_rejected(self):
+        for uri in (
+            "http://localhost:6379/0",
+            "REDIS+UNIX:///tmp/redis.sock",
+            "REDIS:/localhost:6379/0",
+        ):
+            with self.subTest(uri=uri):
+                result = self.run_script("-u", uri, stdout="dir\n/var/lib/redis\n")
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertIn("unsupported URI scheme", result.stderr)
+                self.assertFalse(self.argv_file.exists())
 
     def test_host_userinfo_is_rejected_and_option_values_are_skipped(self):
         for value in ("user:secret@10.0.0.5", "-a=secret"):
@@ -396,6 +489,12 @@ class DocumentedBlockTest(PersistenceDirTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.df_calls(), ["-h /var/lib/redis"])
         self.assertNotIn("CONFIG unavailable", result.stdout + result.stderr)
+
+    def test_extra_reply_rows_do_not_run_df(self):
+        result = self.run_block(stdout="dir\n/data\ndbfilename\ndump.rdb\n")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("unexpected reply", result.stderr)
+        self.assertEqual(self.df_calls(), [])
 
     def test_noauth_is_reported_instead_of_config_unavailable(self):
         result = self.run_block(stdout="NOAUTH Authentication required.\n\n")

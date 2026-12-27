@@ -11,8 +11,11 @@ reply; 6 remote host (run df on the server); 64 usage error (password flag).
 """
 
 import ipaddress
+import re
+import socket
 import subprocess
 import sys
+from typing import Optional, Union
 
 TIMEOUT_SECONDS = 10
 EXIT_OK = 0
@@ -25,19 +28,65 @@ EXIT_USAGE = 64
 
 VALUE_OPTIONS = set("-h -p -t -s -u -n --user --name --sni --cacert --cacertdir --cert --key --tls-expected-peer-name --tls-ciphers --tls-ciphersuites --tls-groups".split())
 FLAG_OPTIONS = set("-e -2 -3 -4 -6 --tls --insecure --no-verify-hostname --no-auth-warning".split())
+URI_SCHEMES = frozenset(("redis", "rediss"))
 
 
-def _is_local_host(host):
-    host = host.strip().strip("[]").lower()
-    if not host or host in ("localhost", "localhost."):
+def _is_numeric_ipv4_candidate(host: str) -> bool:
+    # Leave radix and range checks to the platform, but exclude names,
+    # empty components and trailing dots before calling the resolver.
+    parts = host.split(".", 4)
+    return len(parts) <= 4 and all(
+        re.fullmatch(r"[0-9]+|0[xX][0-9a-fA-F]+", part) for part in parts
+    )
+
+
+def _numeric_ipv4_alias(host: str) -> Optional[ipaddress.IPv4Address]:
+    """Accept only a single unambiguous IPv4 address without querying DNS."""
+    if not _is_numeric_ipv4_candidate(host):
+        return None
+    numeric_only = getattr(socket, "AI_NUMERICHOST", None)
+    if numeric_only is None:
+        return None
+    try:
+        records = socket.getaddrinfo(
+            host,
+            None,
+            family=socket.AF_INET,
+            type=socket.SOCK_STREAM,
+            flags=numeric_only,
+        )
+        addresses = set()
+        for family, _, _, _, sockaddr in records:
+            if family != socket.AF_INET or not sockaddr:
+                return None
+            addresses.add(ipaddress.IPv4Address(sockaddr[0]))
+    except (OSError, ValueError):
+        return None
+    # Even two different loopback results leave the target ambiguous.
+    return addresses.pop() if len(addresses) == 1 else None
+
+
+def _local_address(
+    address: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        address = address.ipv4_mapped or address
+    return address.is_loopback or address.is_unspecified
+
+
+def _is_local_host(host: str) -> bool:
+    normalized = host.strip().strip("[]").lower()
+    if not normalized or normalized in ("localhost", "localhost."):
         return True
     try:
-        address = ipaddress.ip_address(host)
+        address = ipaddress.ip_address(normalized)
     except ValueError:
-        return False
-    if getattr(address, "ipv4_mapped", None) is not None:
-        address = address.ipv4_mapped
-    return address.is_loopback or address.is_unspecified
+        # Check the actual spelling passed to redis-cli, including any whitespace.
+        alias = _numeric_ipv4_alias(host)
+        if alias is None:
+            return False
+        address = alias
+    return _local_address(address)
 
 
 def _validate_args(argv):
@@ -62,7 +111,7 @@ def _validate_args(argv):
                     "invalid host value; pass a hostname or IP without userinfo"
                 )
             if arg == "-u":
-                if not value.startswith(("redis://", "rediss://")):
+                if _supported_uri_scheme(value) is None:
                     return None, (
                         "unsupported URI scheme; use redis:// or rediss://, "
                         "or -s for a Unix socket"
@@ -77,8 +126,25 @@ def _validate_args(argv):
     return parsed, None
 
 
+def _uri_scheme(uri):
+    prefix, separator, _rest = uri.partition("://")
+    if not separator or not prefix:
+        return ""
+    return prefix.lower()
+
+
+def _supported_uri_scheme(uri):
+    scheme = _uri_scheme(uri)
+    return scheme if scheme in URI_SCHEMES else None
+
+
+def _uri_rest(uri):
+    _prefix, separator, rest = uri.partition("://")
+    return rest if separator else ""
+
+
 def _split_uri(uri):
-    rest = uri.split("://", 1)[1]
+    rest = _uri_rest(uri)
     userinfo = ""
     if "@" in rest:
         userinfo, rest = rest.split("@", 1)
@@ -86,16 +152,12 @@ def _split_uri(uri):
 
 
 def _uri_host(uri):
-    rest = None
-    for scheme in ("redis://", "rediss://"):
-        if uri.startswith(scheme):
-            rest = uri[len(scheme):]
-            break
-    if rest is None:
+    if _supported_uri_scheme(uri) is None:
         return False, ""
+    rest = _uri_rest(uri)
     if "@" in rest:
         rest = rest.split("@", 1)[1]
-    authority = rest.split("/", 1)[0]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
     if authority.startswith("["):
         end = authority.find("]")
         host = authority[1:end] if end != -1 else authority[1:]
@@ -163,7 +225,7 @@ def _classify_error(text):
 
 
 def _parse_reply(stdout, stderr, returncode):
-    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    lines = [line.rstrip("\r") for line in stdout.split("\n")]
     while lines and not lines[-1]:
         lines.pop()
     if lines and lines[0].lower() == "dir":
@@ -175,9 +237,12 @@ def _parse_reply(stdout, stderr, returncode):
                 return classified[0], "", classified[1]
             reason = stderr.strip() or "exit status %d" % returncode
             return EXIT_CLI, "", "redis-cli failed: %s" % reason
-        value = "\n".join(lines[1:])
-        if not value:
+        if len(lines) == 1:
             return EXIT_CLI, "", "CONFIG GET dir returned an empty dir value"
+        if len(lines) != 2:
+            text = "\n".join(line for line in lines if line.strip())
+            return EXIT_CLI, "", "unexpected reply from CONFIG GET dir: %s" % text
+        value = lines[1]
         if not value.startswith("/"):
             return EXIT_RELATIVE, "", (
                 "persistence dir is relative to the server working directory: "

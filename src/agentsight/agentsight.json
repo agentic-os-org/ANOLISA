@@ -1,5 +1,5 @@
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "storage": {
     "base_path": "/var/log/sysak/.agentsight",
     "max_total_size_mb": 2200
@@ -34,6 +34,7 @@
       }
     },
     "resource_sampling": false,
+    "auto_file_diagnosis": false,
     "interruption_detection": {
       "enabled": true
     },

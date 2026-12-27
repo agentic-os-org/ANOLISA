@@ -100,6 +100,24 @@ from ce_runner.session_trace_converter import convert_session_to_trace
         ("""mcporter call lookup --args '{"query":'""", {}),
         ("mcporter call lookup -- query=positional", {}),
         (
+            "mcporter call --server claw-eval-demo --tool lookup query:test",
+            {"query": "test"},
+        ),
+        (
+            "mcporter call --tool=lookup --query help --mcp=claw-eval-demo",
+            {"query": "help"},
+        ),
+        (
+            """mcporter call --args '{"id":3}' --server claw-eval-demo lookup""",
+            {"id": 3},
+        ),
+        (
+            "mcporter call claw-eval-demo --tool lookup --query 'two words'",
+            {"query": "two words"},
+        ),
+        ("mcporter call --output json claw-eval-demo.lookup query:x", {"query": "x"}),
+        ("mcporter call --raw claw-eval-demo --timeout 30 lookup", {}),
+        (
             "/usr/bin/mcporter call --config /tmp/config.json lookup query:plain limit:2",
             {"query": "plain", "limit": "2"},
         ),
@@ -124,6 +142,17 @@ def test_virtual_request_keeps_shell_parameters(
         "echo data > mcporter call lookup query:invented",
         'mcporter call lookup query:"unterminated',
         "mcporter call missing query:ignored",
+        "mcporter call --server other --tool lookup",
+        "mcporter call lookup --server other",
+        "mcporter call --tool lookup",
+        "mcporter call --server claw-eval-demo --tool missing",
+        "mcporter call --server claw-eval-demo --tool lookup --help",
+        "mcporter call --query claw-eval-demo.lookup",
+        "mcporter call --server claw-eval-demo --query lookup",
+        "mcporter call --server claw-eval-demo -- --tool lookup",
+        "mcporter call --mcp=claw-eval-demo --tool=",
+        "mcporter call --server --tool lookup",
+        "mcporter call --server claw-eval-demo --query --tool lookup",
         "mcporter call lookup --help",
         "mcporter call claw-eval-demo.lookup -h",
         "mcporter call claw-eval-demo lookup help",
@@ -202,7 +231,58 @@ def test_only_standalone_calls_inherit_exec_failure(tmp_path, command, details, 
     }
 
 
-def _dispatches(tmp_path: Path, command: str, *, details=None) -> list[dict]:
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ('{"status_code":404,"content":"not found"}', 200),
+        ('{"status_code":200,"content":"article"}', 200),
+        ('{"detail":[{"type":"missing","loc":["body"],"msg":"required"}]}', 422),
+    ],
+)
+def test_foreground_warning_keeps_tool_output(tmp_path, output, expected):
+    display = "Warning: background execution is disabled\n\n" + output
+    details = {"status": "completed", "exitCode": 0, "aggregated": output}
+    raw, tool = _dispatches(
+        tmp_path, "mcporter call lookup", details=details, text=display
+    )
+    assert raw["response_body"] == display
+    assert raw["response_status"] == 200
+    assert tool["response_body"] == output
+    assert tool["response_status"] == expected
+
+
+@pytest.mark.parametrize(
+    "output, display, expected",
+    [
+        ("ok", "Error: no reply", 500),
+        ("Error: no reply", "truncated", 500),
+        ("   ", "original", 200),
+        (None, "original", 200),
+        ({"unexpected": True}, "original", 200),
+    ],
+)
+def test_foreground_error_and_fallback(tmp_path, output, display, expected):
+    details = {"status": "completed", "exitCode": 0, "aggregated": output}
+    raw, tool = _dispatches(
+        tmp_path, "mcporter call lookup", details=details, text=display
+    )
+    assert raw["response_body"] == display
+    assert tool["response_status"] == expected
+    if expected == 200:
+        assert tool["response_body"] == display
+
+
+def test_compound_exec_keeps_display_text(tmp_path):
+    details = {"status": "completed", "exitCode": 0, "aggregated": "other output"}
+    _, tool = _dispatches(
+        tmp_path, "mcporter call lookup && echo done", details=details
+    )
+    assert tool["response_body"] == "found"
+
+
+def _dispatches(
+    tmp_path: Path, command: str, *, details=None, text="found"
+) -> list[dict]:
     session = tmp_path / "session.jsonl"
     events = [
         {
@@ -227,7 +307,7 @@ def _dispatches(tmp_path: Path, command: str, *, details=None) -> list[dict]:
                 "role": "toolResult",
                 "toolCallId": "exec-1",
                 "details": details,
-                "content": [{"type": "text", "text": "found"}],
+                "content": [{"type": "text", "text": text}],
             },
         },
     ]

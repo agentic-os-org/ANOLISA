@@ -13,6 +13,7 @@ mod enforcement;
 mod handlers;
 pub mod optimize;
 mod preferences;
+mod resource_anomalies;
 mod reuse;
 mod secret;
 pub(crate) mod storage_status;
@@ -303,6 +304,10 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .service(handlers::get_timeseries)
                 .service(handlers::get_latency_metrics)
                 .service(cache::get_cache_diagnosis)
+                .service(resource_anomalies::list)
+                .service(resource_anomalies::diagnose)
+                .service(resource_anomalies::targets)
+                .service(resource_anomalies::trend)
                 .service(handlers::export_atif_trace)
                 .service(handlers::export_atif_session)
                 .service(handlers::export_atif_conversation)
@@ -483,6 +488,26 @@ const API_ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/api/agent-names", "Distinct agent names"),
     ("GET", "/api/timeseries", "Token/call time series"),
     ("GET", "/api/metrics/latency", "LLM latency metrics"),
+    (
+        "GET",
+        "/api/metrics/resource-anomalies",
+        "Process resource alerts, recoveries and per-file write diagnostics",
+    ),
+    (
+        "GET",
+        "/api/metrics/resource-targets",
+        "Recently sampled process generations",
+    ),
+    (
+        "POST",
+        "/api/metrics/file-diagnosis",
+        "Request a 15-second write diagnosis for a sampled PID and process_start_ticks",
+    ),
+    (
+        "GET",
+        "/api/metrics/resource-trend",
+        "Process write rate and CPU around a resource alert",
+    ),
     (
         "GET",
         "/api/metrics/cache",
@@ -2236,7 +2261,7 @@ mod tests {
         })
     }
 
-    fn test_app_state_with_genai_store(
+    pub(super) fn test_app_state_with_genai_store(
         store: crate::storage::sqlite::GenAISqliteStore,
     ) -> web::Data<AppState> {
         let auth_config = ServerAuthConfig { enabled: false };

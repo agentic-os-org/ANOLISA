@@ -33,6 +33,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -80,6 +82,53 @@ class _TraceChanged(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("trace changed during grading; retry with the latest evidence")
+
+
+class _GraderChanged(RuntimeError):
+    """A batch worker would grade a different revision from the checkpoint."""
+
+
+def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
+    """Compile the exact bytes checked against the batch checkpoint."""
+    from ce_runner._common import task_grader_digest, task_grader_path
+
+    path = task_grader_path(directory, task_id)
+    changed = _GraderChanged(
+        "Grader changed since batch selection. Restore grader.py and retry "
+        "with --retry-failed or start a new batch."
+    )
+    if not path.is_file():
+        if expected == "missing":
+            raise FileNotFoundError(f"No grader found at {path} for task_id={task_id!r}")
+        raise changed
+    if expected == "missing":
+        raise changed
+    spec = importlib.util.spec_from_file_location(f"task_grader_{task_id}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load grader module from {path}")
+    try:
+        source = spec.loader.get_data(str(path))
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise changed from exc
+    if hashlib.sha256(source).hexdigest() != expected:
+        raise changed
+
+    # Mirror the pinned registry's class lookup without reopening the source.
+    from claw_eval.graders.base import AbstractGrader
+
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(source, str(path), "exec", dont_inherit=True), vars(module))
+    for _, cls in inspect.getmembers(module, inspect.isclass):
+        if cls.__module__ == module.__name__ and issubclass(cls, AbstractGrader):
+            grader = cls()
+            try:
+                current = task_grader_digest(directory, task_id)
+            except (FileNotFoundError, IsADirectoryError) as exc:
+                raise changed from exc
+            if current != expected:
+                raise changed
+            return grader
+    raise ValueError(f"No AbstractGrader subclass found in {path}")
 
 
 class _IncompleteTrace(RuntimeError):
@@ -189,6 +238,31 @@ def _validate_snapshot_coverage(task: TaskDefinition, snapshot: dict | None) -> 
                 f"Missing or invalid sandbox reference image {index} for {task.task_id}. "
                 "Restore the complete env_snapshot.json or retry this trial."
             )
+
+
+# These pinned verifiers print a report even for missing agent outputs.
+# Other commands may legitimately exit nonzero without writing anything.
+_VERIFIER_FIELDS = {
+    "fixtures/verify_encoder.py": {"file_exists", "decode_success"},
+    "fixtures/verify_recovery.py": {"correct_records", "wal_fixed"},
+    "fixtures/verify_migration.py": {"schema_score", "data_score"},
+    "fixtures/verify_decode.py": {"packet_accuracy", "crc_accuracy"},
+}
+
+
+def _has_verifier_report(stdout: Any, fields: set[str]) -> bool:
+    if not isinstance(stdout, str):
+        return False
+    # Match the graders' first parseable object, including any log prefix.
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            report = json.loads(line.strip())
+        except json.JSONDecodeError:
+            continue
+        return fields.issubset(report)
+    return False
 
 
 def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
@@ -578,11 +652,43 @@ _LOOKUP_RESOURCES = {
 }
 
 
-def _grading_dispatch(dispatch: Any) -> Any:
+def _proxy_error_status(dispatch: Any, body: dict) -> int | None:
+    """Recognize the real-web proxy's failure replies for this request."""
+    error = body.get("error")
+    if not isinstance(error, str) or not error.strip():
+        return None
+    request = dispatch.request_body
+    if not isinstance(request, dict) or dispatch.response_status != 200:
+        return None
+    if dispatch.tool_name == "web_search":
+        query = request.get("query")
+        if isinstance(query, str) and body == {
+            "query": query,
+            "error": error,
+            "total": 0,
+            "results": [],
+        }:
+            return 429 if error.startswith("Session search limit reached") else 500
+    elif dispatch.tool_name == "web_fetch":
+        code = body.get("status_code")
+        if (
+            type(code) is int
+            and 400 <= code < 600
+            and isinstance(request.get("url"), str)
+            and body.get("url") == request["url"]
+            and "content" in body
+            and body["content"] is None
+        ):
+            return code
+    return None
+
+
+def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
     """Expose mock outcomes to graders without changing recorded HTTP data."""
     tool = getattr(dispatch, "tool_name", None)
     resource = _LOOKUP_RESOURCES.get(tool)
-    if resource is None and tool != "web_fetch":
+    proxy_tool = real_web and tool in ("web_search", "web_fetch")
+    if resource is None and tool != "web_fetch" and not proxy_tool:
         return dispatch
     body = dispatch.response_body
     if isinstance(body, str):
@@ -603,11 +709,18 @@ def _grading_dispatch(dispatch: Any) -> Any:
             graded = copy(dispatch)
             graded.response_status = 404
             return graded
-    elif body is not dispatch.response_body and type(body.get("status_code")) is int:
-        graded = copy(dispatch)
+        return dispatch
+
+    failure = _proxy_error_status(dispatch, body) if proxy_tool else None
+    page = tool == "web_fetch" and type(body.get("status_code")) is int
+    if failure is None and not (page and body is not dispatch.response_body):
+        return dispatch
+    graded = copy(dispatch)
+    if failure is not None:
+        graded.response_status = failure
+    if page:
         graded.response_body = body
-        return graded
-    return dispatch
+    return graded
 
 
 def _grading_messages(messages: list, events: list[dict]) -> list:
@@ -661,6 +774,28 @@ def _grading_messages(messages: list, events: list[dict]) -> list:
     return messages
 
 
+def _task_dispatches(dispatches: list, events: list[dict]) -> list:
+    """Count the virtual call once, keeping exec and polls in the trace."""
+    # The pinned reader preserves dispatch order but drops custom fields.
+    rows = [
+        e for e in events if isinstance(e, dict) and e.get("type") == "tool_dispatch"
+    ]
+    if not any("mcporter_transport_for" in row for row in rows):
+        return dispatches
+    virtual = {
+        call.tool_use_id
+        for call in dispatches
+        if call.tool_use_id.startswith("mcporter_")
+    }
+    return [
+        call
+        for call, row in zip(dispatches, rows, strict=True)
+        if call.tool_name not in ("exec", "process")
+        or not isinstance(row.get("mcporter_transport_for"), str)
+        or row["mcporter_transport_for"] not in virtual
+    ]
+
+
 def grade_trace(
     trace_path: str | Path,
     task_yaml_path: str | Path,
@@ -670,6 +805,7 @@ def grade_trace(
     grading_attempt_id: str | None = None,
     require_trace_end: bool = False,
     task_snapshot: str | Path | None = None,
+    expected_grader_sha256: str | None = None,
 ) -> dict:
     """Grade an offline archive. Require a terminal event for live inputs."""
     trace_path = Path(validate_grader_file_path(trace_path, label="--trace", must_exist=False))
@@ -755,6 +891,20 @@ def grade_trace(
                     "See env_snapshot.json for details."
                 )
 
+            path = command.removeprefix("python /workspace/")
+            fields = _VERIFIER_FIELDS.get(path)
+            if (
+                fields
+                and path != command
+                and path in getattr(task, "sandbox_grader_files", ())
+                and not _has_verifier_report(entry.get("stdout"), fields)
+            ):
+                raise RuntimeError(
+                    f"Sandbox snapshot command {index} for {task.task_id} "
+                    "has no readable verifier report. Check --env-snapshot "
+                    "or retry this trial."
+                )
+
         # File reads include individual matches of a declared glob. Only the
         # collector can distinguish transport failures from missing outputs.
         if any(
@@ -772,7 +922,10 @@ def grade_trace(
 
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
-    grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
+    if expected_grader_sha256 is None:
+        grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
+    else:
+        grader = _load_batch_grader(task_yaml_path.parent, task.task_id, expected_grader_sha256)
     print(f"[grader]   grader: {type(grader).__name__}", file=sys.stderr)
 
     # Configure LLM judge
@@ -812,6 +965,7 @@ def grade_trace(
         judge = _TrialJudge(configured, requires_reference=requires_reference)
 
     # Run grading
+    dispatches = _task_dispatches(dispatches, _existing)
     params = inspect.signature(grader.grade).parameters
     kwargs = {"audit_data": audit_data, "judge": judge}
     if "media_events" in params:
@@ -826,7 +980,11 @@ def grade_trace(
         kwargs["env_snapshot"] = env_snapshot_data
 
     history = _grading_messages(messages, _existing)
-    dispatches = [_grading_dispatch(call) for call in dispatches]
+    real_web = any(
+        service.name in ("web_real", "web_real_injection")
+        for service in getattr(task, "services", ())
+    )
+    dispatches = [_grading_dispatch(call, real_web=real_web) for call in dispatches]
     with _track_completions(judge, grader):
         scores = grader.grade(history, dispatches, task, **kwargs)
     # Count recorded assistant turns even when their text was excluded.
@@ -930,6 +1088,7 @@ def main():
         help="Grade a closed legacy archive without trace_end. Never use on a live trace.",
     )
     parser.add_argument("--grading-attempt-id", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-grader-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--task-snapshot", help=argparse.SUPPRESS)
@@ -983,8 +1142,9 @@ def main():
                 grading_attempt_id=args.grading_attempt_id,
                 require_trace_end=not args.allow_missing_trace_end,
                 task_snapshot=str(task_snapshot_path) if task_snapshot_path is not None else None,
+                expected_grader_sha256=args.expected_grader_sha256,
             )
-        except (_TraceChanged, _IncompleteTrace) as exc:
+        except (_TraceChanged, _IncompleteTrace, _GraderChanged) as exc:
             # Distinguish a rejected publication from a post-write failure.
             parser.exit(getattr(os, "EX_TEMPFAIL", 75), f"[grader] {exc}\n")
         finally:

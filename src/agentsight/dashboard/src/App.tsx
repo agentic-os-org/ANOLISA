@@ -4,6 +4,7 @@ import { NavBar } from './components/NavBar';
 import { AgentHealthNotifier } from './components/AgentHealthNotifier';
 import { ConversationList } from './pages/ConversationList';
 import { AgentHealthPage } from './pages/AgentHealthPage';
+import { ResourceAnomaliesPage } from './pages/ResourceAnomaliesPage';
 import { ReuseLabelsPage } from './pages/ReuseLabelsPage';
 import { AtifViewerPage } from './pages/AtifViewerPage';
 import { TokenSavingsPage } from './pages/TokenSavingsPage';
@@ -157,6 +158,7 @@ const AppShell: React.FC<{ status: AuthStatusResponse | null }> = ({ status }) =
             <Route path="/" element={<Navigate to={fallbackPath} replace />} />
             <Route path={OBSERVABILITY_PATH} element={<ConversationList />} />
             <Route path="/sessions" element={<AgentSessionsPage />} />
+            <Route path="/resources" element={<ResourceAnomaliesPage />} />
             <Route path="/savings" element={<TokenSavingsPage />} />
             <Route path="/optimization" element={<OptimizationPage />} />
             <Route path="/optimization/:sessionId" element={<OptimizationPage />} />

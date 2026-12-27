@@ -98,6 +98,43 @@ class TestAnolisaGuideVenvClear(unittest.TestCase):
         self.assertEqual(os.readlink(venv_python), original_target)
         self.assertEqual(list(self.base_dir.glob("*.backup.*")), [])
 
+    def test_rebuild_from_the_managed_interpreter(self) -> None:
+        home = self.root / "guide home"
+        venv = home / ".cache" / "anolisa" / ".venv"
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(venv)],
+            check=True, capture_output=True, timeout=30,
+        )
+        # Use the actual running interpreter and backup rename. Supply the
+        # three imports locally so no dependency download is needed.
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import setup_env
+
+def install_offline():
+    site = next(setup_env.VENV_DIR.glob("lib/python*/site-packages"))
+    for name in ("requests", "bs4", "markdownify"):
+        (site / (name + ".py")).touch()
+    return True
+
+setup_env.install_dependencies = install_offline
+setup_env.main(sys.argv[2:])
+"""
+        for args in ([], ["--force"]):
+            with self.subTest(args=args):
+                marker = venv / "old-environment"
+                marker.touch()
+                result = subprocess.run(
+                    [str(venv / "bin/python"), "-I", "-B", "-c", script, str(SCRIPTS_DIR), *args],
+                    env={**os.environ, "HOME": str(home)}, timeout=90,
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(marker.exists())
+                self.assertTrue((venv / "bin/python").is_file())
+                self.assertEqual(list(venv.parent.glob("*.backup.*")), [])
+
     def test_repair_does_not_overwrite_a_previous_backup(self) -> None:
         venv_python = self._seed_broken_venv()
         backup = self.base_dir / f".{self.venv_dir.name}.backup.{os.getpid()}"

@@ -243,12 +243,13 @@ serve 两个 worker（`agentsight-start`），因此该形态下 Risk Enforcemen
 
 ## macOS
 
-macOS 构建不含 eBPF，只有两个命令：
+macOS 构建不含 eBPF，支持以下命令。
 
 | 命令 | 在 macOS 上的行为 |
 |---|---|
-| `agentsight trace` | 仅轨迹采集：扫描本地 Agent JSONL 会话文件，转换为 ATIF v1.7 存入 `trajectories.db` |
+| `agentsight trace` | 按配置采集进程资源，并扫描本地 Agent JSONL 会话文件，转换为 ATIF v1.7 存入 `trajectories.db` |
 | `agentsight serve` | 基于该数据库提供 Dashboard 与轨迹查看 |
+| `agentsight check-writes` | 检查本地文件是否重复清零并回填 |
 
 ```bash
 cd src/agentsight && make build-mac
@@ -256,7 +257,7 @@ cd src/agentsight && make build-mac
 ./target/release/agentsight serve     # 终端 2
 ```
 
-`--db` 与 `--config` 仅 Linux 可用，Token/审计/中断类命令在 macOS 上不存在。
+trace 和 serve 使用同一份 `--config` 即可启用资源监测，Token/审计/中断类命令在 macOS 上不存在。
 
 ## 升级
 

@@ -38,6 +38,59 @@ else
     IS_INTERACTIVE=false
 fi
 
+has_control_chars() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
+    [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+    # Raw single-byte 0x80-0x9F and other invalid UTF-8 are control bytes,
+    # while continuation bytes of valid multibyte characters are not.
+    local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+    while [ "$i" -lt "$len" ]; do
+        byte="${value:i:1}"
+        if [ "$need" -gt 0 ]; then
+            case "$byte" in
+                [$'\x80'-$'\xbf']) ;;
+                *) return 0 ;;
+            esac
+            if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+                code=$(printf '%d' "'$byte")
+                if [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; then
+                    return 0
+                fi
+                lo=0
+                hi=0
+            fi
+            need=$((need - 1))
+        else
+            case "$byte" in
+                [$'\x20'-$'\x7e']) ;;
+                [$'\x80'-$'\xbf']) return 0 ;;
+                [$'\xc2'-$'\xdf']) need=1 ;;
+                $'\xe0') need=2; lo=160; hi=191 ;;
+                [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+                $'\xed') need=2; lo=128; hi=159 ;;
+                $'\xf0') need=3; lo=144; hi=191 ;;
+                [$'\xf1'-$'\xf3']) need=3 ;;
+                $'\xf4') need=3; lo=128; hi=143 ;;
+                *) return 0 ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    [ "$need" -eq 0 ] && return 1
+    return 0
+}
+
+validate_path_option() {
+    local flag="$1"
+    local value="$2"
+    if has_control_chars "$value"; then
+        echo "Error: $flag must not contain control characters" >&2
+        exit 1
+    fi
+}
+
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -58,6 +111,7 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --branch requires a non-empty value" >&2
                 exit 1
             fi
+            validate_path_option "--branch" "$2"
             BRANCH="$2"
             shift 2
             ;;
@@ -66,6 +120,7 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --dir requires a non-empty value" >&2
                 exit 1
             fi
+            validate_path_option "--dir" "$2"
             INSTALL_DIR="$2"
             shift 2
             ;;
@@ -74,6 +129,7 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --hermes-home requires a non-empty value" >&2
                 exit 1
             fi
+            validate_path_option "--hermes-home" "$2"
             HERMES_HOME="$2"
             shift 2
             ;;
@@ -121,6 +177,11 @@ validate_home_dir() {
     if [ ! -d "$HOME" ]; then
         printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
     fi
+    local LC_ALL=C
+    if [[ "$HOME" == *[$'\x01'-$'\x1f'$'\x7f']* ]] \
+       || [[ "$HOME" == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+        printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
+    fi
 }
 
 validate_home_dir
@@ -131,6 +192,9 @@ export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 if [[ -z "$INSTALL_DIR" && -n "$HERMES_HOME" ]]; then
     INSTALL_DIR="${HERMES_HOME%/}/hermes-agent"
 fi
+
+validate_path_option "HERMES_HOME" "$HERMES_HOME"
+validate_path_option "HERMES_INSTALL_DIR" "$INSTALL_DIR"
 
 # Later setup steps reuse both paths after entering the checkout.
 if [[ -z "$INSTALL_DIR" ]]; then
@@ -697,17 +761,21 @@ install_node() {
 
     # Resolve the latest v22.x.x tarball name from the index page
     local index_url="https://nodejs.org/dist/latest-v${NODE_VERSION}.x/"
-    local tarball_name
-    tarball_name=$(curl -fsSL "$index_url" \
-        | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.xz" \
-        | head -1)
-
-    # Fallback to .tar.gz if .tar.xz not available
-    if [ -z "$tarball_name" ]; then
-        tarball_name=$(curl -fsSL "$index_url" \
-            | grep -oE "node-v${NODE_VERSION}\.[0-9]+\.[0-9]+-${node_os}-${node_arch}\.tar\.gz" \
-            | head -1)
+    local index_html suffix pattern tarball_name=""
+    if ! index_html=$(curl -fsSL "$index_url"); then
+        log_warn "Could not fetch the Node.js download index. Skipping optional Node.js installation."
+        HAS_NODE=false
+        return 0
     fi
+
+    # A missing xz entry is a normal fallback, even under set -eo pipefail.
+    for suffix in xz gz; do
+        pattern="node-v${NODE_VERSION}[.][0-9]+[.][0-9]+-${node_os}-${node_arch}[.]tar[.]$suffix"
+        if [[ "$index_html" =~ $pattern ]]; then
+            tarball_name="${BASH_REMATCH[0]}"
+            break
+        fi
+    done
 
     if [ -z "$tarball_name" ]; then
         log_warn "Could not find Node.js $NODE_VERSION binary for $node_os-$node_arch"
@@ -718,7 +786,11 @@ install_node() {
 
     local download_url="${index_url}${tarball_name}"
     local tmp_dir
-    tmp_dir=$(mktemp -d)
+    if ! tmp_dir=$(mktemp -d); then
+        log_warn "Could not create a temporary directory. Skipping optional Node.js installation."
+        HAS_NODE=false
+        return 0
+    fi
 
     log_info "Downloading $tarball_name..."
     if ! curl -fsSL "$download_url" -o "$tmp_dir/$tarball_name"; then
@@ -1277,6 +1349,26 @@ setup_venv() {
 
 install_deps() {
     local pending="$INSTALL_DIR/venv/.hermes-deps-pending"
+    local recorded="$INSTALL_DIR/venv/.hermes-deps-inputs"
+    local input_ids="" staged=""
+    # The update compares commits before restoring local changes. Check the
+    # actual files as well, including reversions of earlier local edits.
+    if [ "$USE_VENV" = true ] && [ -f "$INSTALL_DIR/pyproject.toml" ]; then
+        local inputs=(pyproject.toml)
+        if [ "$DISTRO" = termux ] && [ -f "$INSTALL_DIR/constraints-termux.txt" ]; then
+            inputs+=(constraints-termux.txt)
+        fi
+        if ! input_ids=$(git -C "$INSTALL_DIR" hash-object --no-filters -- "${inputs[@]}"); then
+            input_ids=""
+            VENV_REFRESH_REQUIRED=true
+        elif [ -f "$recorded" ] && [ ! -L "$recorded" ]; then
+            [[ "$(<"$recorded")" == "$input_ids" ]] || VENV_REFRESH_REQUIRED=true
+        elif ! git -C "$INSTALL_DIR" diff --quiet HEAD -- "${inputs[@]}"; then
+            # Older healthy installations have no record. Keep their fast
+            # path unless the working copy differs from the checked-out tree.
+            VENV_REFRESH_REQUIRED=true
+        fi
+    fi
     # pip check sees installed metadata, not new requirements or missing extras.
     # Termux uses its own dependency set regardless of --full.
     if [ "$VENV_DEPS_OK" = true ] && [ "$VENV_REFRESH_REQUIRED" = false ] && [ ! -d "$pending" ] &&
@@ -1286,6 +1378,14 @@ install_deps() {
     fi
 
     install_python_packages
+    if [ -n "$input_ids" ]; then
+        if [ -L "$recorded" ] || { [ -e "$recorded" ] && [ ! -f "$recorded" ]; } ||
+           ! staged=$(mktemp "$recorded.XXXXXXXX") ||
+           ! printf '%s\n' "$input_ids" > "$staged" || ! mv -f "$staged" "$recorded"; then
+            [ -z "$staged" ] || rm -f "$staged" || true
+            log_warn "Could not record the installed dependency inputs at $recorded"
+        fi
+    fi
     if [ "$USE_VENV" = true ] && [ -d "$pending" ]; then
         rmdir "$pending"
     fi
@@ -1351,10 +1451,20 @@ install_python_packages() {
     if [ "$apt_family" = true ]; then
         local need_build_tools=false
         for pkg in gcc python3-dev libffi-dev; do
-            if ! dpkg -s "$pkg" &>/dev/null; then
+            local dpkg_info=""
+            if ! dpkg_info="$(dpkg -s "$pkg" 2>/dev/null)"; then
                 need_build_tools=true
                 break
             fi
+            # dpkg -s exits 0 for removed config-files and broken states;
+            # accept only packages that are fully installed (or held installed).
+            case $'\n'"$dpkg_info"$'\n' in
+                *$'\nStatus: install ok installed\n'*|*$'\nStatus: hold ok installed\n'*) ;;
+                *)
+                    need_build_tools=true
+                    break
+                    ;;
+            esac
         done
         if [ "$need_build_tools" = true ]; then
             log_info "Some build tools may be needed for Python packages..."
@@ -1714,7 +1824,7 @@ _replace_env_file() {
     local dst="$2"
     local py=""
 
-    if [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+    if [ "${USE_VENV:-true}" = true ] && [ -x "$INSTALL_DIR/venv/bin/python" ]; then
         py="$INSTALL_DIR/venv/bin/python"
     elif [ -n "${PYTHON_PATH:-}" ] && [ -x "$PYTHON_PATH" ]; then
         py="$PYTHON_PATH"

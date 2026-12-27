@@ -290,3 +290,38 @@ require_kernel_release() {
     fi
     printf '%s\n' "$ver"
 }
+
+# Clear make variables that let a caller turn child builds into dry runs or
+# redirect them to another makefile. Call inside a subshell to keep the
+# caller's environment unchanged.
+clear_make_env() {
+    unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
+}
+
+# Run a command with a clean make environment while preserving PATH and TMPDIR.
+run_with_clean_make_env() {
+    (
+        clear_make_env
+        "$@"
+    )
+}
+
+# Wrap make/rpmbuild so verify-env.sh and build-kernel.sh use the clean
+# environment for their internal builds without changing the caller's shell.
+if ! declare -F make >/dev/null 2>&1 && type -P make >/dev/null 2>&1; then
+    make() {
+        run_with_clean_make_env command make "$@"
+    }
+fi
+
+if ! declare -F rpmbuild >/dev/null 2>&1 && type -P rpmbuild >/dev/null 2>&1; then
+    rpmbuild() {
+        run_with_clean_make_env command rpmbuild "$@"
+    }
+fi
+
+if ! declare -F sudo >/dev/null 2>&1 && type -P sudo >/dev/null 2>&1; then
+    sudo() {
+        run_with_clean_make_env command sudo "$@"
+    }
+fi

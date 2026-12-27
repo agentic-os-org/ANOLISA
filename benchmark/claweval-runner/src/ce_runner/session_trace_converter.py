@@ -471,6 +471,9 @@ def _link_process_polls(
             launch = pending.get(session)
             if launch is None:
                 continue
+            target = launch.get("mcporter_transport_for")
+            if target and state in ("running", "completed", "failed"):
+                call["mcporter_transport_for"] = target
             if state == "running":
                 # OpenClaw polls return unread output. A diagnostic may
                 # already have been consumed before the final poll.
@@ -607,6 +610,42 @@ def _mcporter_call_args(argv: list[str]) -> list[str]:
     return remaining
 
 
+def _mcporter_tool(arguments: list[str]) -> str | None:
+    """Resolve call selectors without treating option values as targets."""
+    server = tool = None
+    positional = []
+    tokens = iter(arguments)
+    for token in tokens:
+        if token == "--":
+            break
+        if not token.startswith("--"):
+            positional.append(token)
+            continue
+        flag, inline, value = token.partition("=")
+        if flag in _MCPORTER_SWITCHES:
+            continue
+        if not inline:
+            value = next(tokens, "")
+            if value == "--" or re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]*(?:=.*)?", value):
+                return None
+        if flag in ("--server", "--mcp"):
+            server = value
+        elif flag == "--tool":
+            tool = value
+
+    names = iter(positional)
+    if server is None:
+        selector = next(names, "")
+        if not selector.startswith("claw-eval-"):
+            return selector if tool is None else None
+        server, _, dotted = selector.partition(".")
+        if tool is None and dotted:
+            tool = dotted
+    if not server.startswith("claw-eval-") or server == "claw-eval-":
+        return None
+    return tool if tool is not None else next(names, None)
+
+
 def _parse_mcporter_call(
     command: str, task_tools: set[str]
 ) -> tuple[str, dict[str, Any], bool] | None:
@@ -637,19 +676,11 @@ def _parse_mcporter_call(
     else:
         return None
 
-    first_arg, *parameters = arguments
-    if first_arg in task_tools:
-        tool_name = first_arg
-    elif first_arg.startswith("claw-eval-") and "." in first_arg:
-        tool_name = first_arg.split(".", 1)[1]
-    elif first_arg.startswith("claw-eval-") and parameters:
-        tool_name, *parameters = parameters
-    else:
-        return None
-    if tool_name not in task_tools:
+    tool_name = _mcporter_tool(arguments)
+    if not tool_name or tool_name not in task_tools:
         return None
 
-    input_params = _mcporter_arguments(parameters)
+    input_params = _mcporter_arguments(arguments)
     # A compound command reports the shell's exit code, which may belong
     # to a different process. Redirection alone still runs a single command.
     # shlex groups adjacent operators such as "&&(" into one token.
@@ -1015,8 +1046,7 @@ def convert_session_to_trace(
         tool_call_id: str, tc_info: dict, trace_id: str,
     ) -> dict | None:
         """If an exec call uses mcporter, return a virtual tool_dispatch for the actual tool."""
-        cmd = tc_info.get("input", {}).get("command", "")
-        parsed = _parse_mcporter_call(cmd, task_tools)
+        parsed = tc_info.get("mcporter")
         if parsed is None:
             return None
         tool_name, input_params, standalone = parsed
@@ -1028,6 +1058,7 @@ def convert_session_to_trace(
         status = tc_info["response_status"]
         if status == 200 and standalone:
             details = tc_info.get("process_details", {})
+            output = None
             if details.get("status") == "running":
                 # Only substitute poll evidence in the virtual dispatch.
                 poll = tc_info.get("terminal_poll", {})
@@ -1040,17 +1071,25 @@ def convert_session_to_trace(
                     or tc_info.get("poll_error")
                 ):
                     status = 500
-                # The poll displays only unread output plus an exit notice.
-                # The aggregate still has the tool's original JSON body.
                 output = details.get("aggregated")
-                if isinstance(output, str) and output.strip():
-                    if status == 200:
-                        status = (
-                            500
-                            if _mcporter_error(result_body)
-                            else derive_response_status(output, False)
-                        )
-                    result_body = output
+            elif (
+                details.get("status") == "completed"
+                and type(details.get("exitCode")) is int
+                and details["exitCode"] == 0
+            ):
+                output = details.get("aggregated")
+
+            # Foreground text can include OpenClaw warnings. Polls display
+            # only unread output and an exit notice. Keep diagnostics from
+            # either display while restoring the tool's own JSON body.
+            if isinstance(output, str) and output.strip():
+                if status == 200:
+                    status = (
+                        500
+                        if _mcporter_error(result_body)
+                        else derive_response_status(output, False)
+                    )
+                result_body = output
             code = details.get("exitCode")
             if details.get("status") == "failed" or (type(code) is int and code != 0):
                 status = 500
@@ -1091,7 +1130,10 @@ def convert_session_to_trace(
 
     def _append_tool_dispatch(tool_id: str, tc_info: dict[str, Any]) -> None:
         nonlocal tool_dispatches
-        body_events.append(_make_tool_dispatch(tool_id, tc_info))
+        dispatch = _make_tool_dispatch(tool_id, tc_info)
+        if "mcporter_transport_for" in tc_info:
+            dispatch["mcporter_transport_for"] = tc_info["mcporter_transport_for"]
+        body_events.append(dispatch)
         tool_dispatches += 1
         if tc_info.get("name") == "exec":
             virtual = _try_extract_mcporter_dispatch(tool_id, tc_info, trace_id)
@@ -1192,6 +1234,13 @@ def convert_session_to_trace(
                         "timestamp": timestamp,
                         "response_status": 500,  # Unanswered call.
                     }
+                    if tool_name == "exec" and isinstance(tool_input, dict):
+                        # Parse once so matching polls can use the same link.
+                        cmd = tool_input.get("command", "")
+                        parsed = _parse_mcporter_call(cmd, task_tools)
+                        call["mcporter"] = parsed
+                        if parsed and parsed[2]:  # Standalone command.
+                            call["mcporter_transport_for"] = f"mcporter_{tool_id}"
                     tool_call_map[tool_id].add(call, source_timestamp)
                     calls_by_message[len(body_events)].append((tool_id, call))
 

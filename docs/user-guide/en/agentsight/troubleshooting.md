@@ -173,9 +173,12 @@ rate limit precisely so a repeated kill cannot leave the host permanently unobse
 
 ## macOS limitations
 
-Only `trace` (trajectory collector over local JSONL sessions) and `serve` exist. There is no eBPF,
-so Token, audit, interruption, and discover commands are unavailable, and `--db` / `--config` are
-Linux-only.
+macOS supports `trace` (local trajectories), `serve` and `check-writes`. There is no eBPF,
+so Token, audit, interruption, and discover commands are unavailable, and `--db` is Linux-only. Use `--config` for local resource monitoring.
+
+A process can trigger a write alert even if its log never appears in the file candidates. A log opened, truncated and closed between two descriptor snapshots can be missed. On an M4 Pro running macOS 15.6.1, the Dashboard captured a log rewritten once per second in 0 of 16 windows at 4 KiB and 64 KiB, 2 of 16 at 1 MiB, and 16 of 16 at 25 MB. If a candidate is missing, use the process trend to identify the writer and check its configured log path.
+
+![Unrelated writer throughput in 24 randomized blocks and short-lived file detections in 16 captures](../../../images/agentsight/en/macos-file-diagnosis.png)
 
 ## Output language looks inconsistent
 
