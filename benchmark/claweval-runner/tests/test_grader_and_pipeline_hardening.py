@@ -535,10 +535,43 @@ def test_regrade_cannot_substitute_a_preview_for_a_lost_frame(
     assert sample_trace.read_bytes() == saved
 
 
-def test_failed_recording_cannot_supply_previews(grader_env, sample_trace):
+@pytest.mark.parametrize(
+    "error",
+    [
+        "playwright not installed",
+        "BrowserType.launch: Executable doesn't exist at /tmp/chromium\nInstall it.",
+    ],
+)
+def test_recorder_setup_failure_preserves_grade(grader_env, sample_trace, error):
     snapshot = recording_snapshot(grader_env.task)
     key = "cmd:" + grader_env.task.env_snapshot_commands[0]
-    snapshot[key] = {"exit_code": 1, "stdout": '{"ok":false,"error":"no page"}'}
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    saved = sample_trace.read_bytes()
+
+    report = json.dumps({"ok": False, "error": error}) + "\n"
+    snapshot[key] = {"exit_code": 1, "stdout": report}
+    with pytest.raises(RuntimeError, match="recorder"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
+    assert sample_trace.read_bytes() == saved
+    assert snapshot[key]["stdout"] == report
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{"ok":false,"error":"no page"}',
+        '{"ok":false,"error":"Page.goto: playwright not installed"}',
+        "playwright not installed",
+        "[]",
+    ],
+)
+def test_failed_recording_cannot_supply_previews(grader_env, sample_trace, stdout):
+    snapshot = recording_snapshot(grader_env.task)
+    key = "cmd:" + grader_env.task.env_snapshot_commands[0]
+    snapshot[key] = {"exit_code": 1, "stdout": stdout}
     grade = grader_env.module.grade_trace
     grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
     assert grader_env.grade_calls[-1]["env_snapshot"] == {
