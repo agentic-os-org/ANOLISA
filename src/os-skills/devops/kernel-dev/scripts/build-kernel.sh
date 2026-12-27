@@ -367,7 +367,8 @@ prepare_upstream_source() (
 
     if ! usable_upstream_source "$src_dir"; then
         # Keep any local .config in place until the replacement is usable.
-        mkdir unpack && cd unpack || exit 1
+        # A bare 'cd unpack' can select another project's tree via CDPATH.
+        mkdir unpack && cd ./unpack || exit 1
         info "Extracting source..."
         if ! tar -xf "$tarball" || ! usable_upstream_source "$name"; then
             error "Failed to extract kernel archive: $tarball"

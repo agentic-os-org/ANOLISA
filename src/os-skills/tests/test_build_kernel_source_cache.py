@@ -4,6 +4,7 @@
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,6 +71,42 @@ class BuildKernelSourceCacheTest(unittest.TestCase):
                 sorted(path.name for path in work.iterdir()),
                 ["linux-6.13.4", "linux-6.13.4.tar.xz"],
             )
+
+    @unittest.skipUnless(shutil.which("tar") and shutil.which("gzip"), "tar and gzip required")
+    def test_extraction_ignores_unpack_directory_on_cdpath(self) -> None:
+        for complete in (True, False):
+            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                work = root / "cache"
+                work.mkdir()
+                name = "linux-6.13-rc1"
+                cdpath = root / "another project"
+                other = cdpath / "unpack" / name
+                other.mkdir(parents=True)
+                (other / ".config").write_bytes(b"local settings")
+                (other / "Makefile").write_bytes(b"local build")
+
+                tree = root / name
+                tree.mkdir()
+                (tree / "README").write_bytes(b"source")
+                if complete:
+                    (tree / "Makefile").write_bytes(b"VERSION = 6")
+                with tarfile.open(work / f"{name}.tar.gz", "w:gz") as archive:
+                    archive.add(tree, arcname=name)
+
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; prepare_upstream_source 6.13-rc1 unused',
+                     "test", str(SCRIPT)],
+                    env={**os.environ, "WORK_DIR": str(work), "CDPATH": str(cdpath)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, complete, result.stdout + result.stderr)
+                self.assertEqual((other / ".config").read_bytes(), b"local settings")
+                self.assertEqual((other / "Makefile").read_bytes(), b"local build")
+                self.assertFalse((other / "README").exists())
+                self.assertFalse((work / name / ".config").exists())
+                self.assertEqual((work / name / "README").exists(), complete)
+                self.assertEqual(list(work.glob(".linux-*")), [])
 
     def test_failed_refresh_preserves_previous_tree(self) -> None:
         for failure in ("tar", "missing_makefile", "publish", "restore"):
