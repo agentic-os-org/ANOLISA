@@ -1385,6 +1385,14 @@ The runner rounds the mean to four decimal places before applying the
 0.75 cutoff. If one task lacks score details, the analyzer can still
 check the other tasks.
 
+In the same runner archives, a task with N trial rows and C passes reports
+`pass_at_1` as C/N and `pass_hat_k` as (C/N) raised to the Nth power.
+The two estimates must fit the same whole number of passes, even if some
+verdicts are missing. For example, one pass in two attempts gives 0.5 and
+0.25. An error counts as an attempt and cannot pass. The analyzer uses
+the remaining possible counts when checking the batch totals. Missing
+estimates and tasks without trial rows need no reconstruction.
+
 If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover
 the exact mean used in the batch score.

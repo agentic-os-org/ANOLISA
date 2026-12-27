@@ -444,6 +444,41 @@ def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
     return expected
 
 
+def _task_pass_bounds(task: dict, *, check_estimates: bool) -> tuple[int, int]:
+    """Count the passes compatible with this task's verdicts and estimates."""
+    trials = task["trials"]
+    n = len(trials)
+    low = count_passed_trials(trials)
+    high = sum(not t.get("error") and t.get("passed") is not False for t in trials)
+    if not check_estimates:
+        return low, high
+
+    def matches(field: str, value: float, count: int) -> bool:
+        # Match aggregate_trials, including pass_at_k(n, count, 1).
+        estimate = 1 - (n - count) / n if field == "pass_at_1" else (count / n) ** n
+        return math.isclose(value, estimate)
+
+    # Both estimates are monotone in the same integer pass count. Tighten
+    # the interval from both ends, keeping ties (even when powers round to
+    # zero). We visit at most one count per unknown verdict plus the ends.
+    for field in ("pass_at_1", "pass_hat_k"):
+        value = task.get(field)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not 0 <= value <= 1:
+            raise ValueError(f"invalid {field} for task {task['task_id']!r}")
+
+        while low <= high and not matches(field, value, low):
+            low += 1
+        if low > high:
+            raise ValueError(
+                f"{field} disagrees with pass evidence for task {task['task_id']!r}"
+            )
+        while high > low and not matches(field, value, high):
+            high -= 1
+    return low, high
+
+
 def _minimum_passes(
     bounds: list[tuple[int, int]], k: int, any_passed: int | None, all_passed: int | None
 ) -> int:
@@ -496,15 +531,15 @@ def checked_batch_summary(path: Path, data: list) -> tuple[bytes | None, float |
             raise ValueError("trials_per_task must be a positive integer")
         if any(len(group) != k for group in groups):
             raise ValueError("trials_per_task disagrees with batch_results.json")
-        if summary.get("trial_score_sum") == "fsum":
+        check_estimates = summary.get("trial_score_sum") == "fsum"
+        if check_estimates:
             _check_task_grades(data)
-        # One known pass proves pass_at_k, and one failure rules out pass_hat_k.
-        # Only trials without an error can still turn an unknown into a pass.
-        minimum = [count_passed_trials(group) for group in groups]
-        maximum = [
-            sum(not t.get("error") and t.get("passed") is not False for t in group)
-            for group in groups
-        ]
+        minimum, maximum = [], []
+        for task in data:
+            if task.get("trials"):
+                low, high = _task_pass_bounds(task, check_estimates=check_estimates)
+                minimum.append(low)
+                maximum.append(high)
         pass_at_key = f"pass_at_{k}"
         pass_hat_key = f"pass_hat_{k}"
         check(
