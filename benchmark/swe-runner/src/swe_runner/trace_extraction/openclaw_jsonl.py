@@ -42,6 +42,16 @@ _LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _DECODER = json.JSONDecoder()
 _NS_FIELDS = ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs")
 _TIME_FIELDS = (*_NS_FIELDS, "timestamp", "created_at", "createdAt", "time")
+_TOKEN_ALIASES = {
+    "input_tokens": ("input", "input_tokens", "prompt_tokens", "prompt"),
+    "output_tokens": ("output", "output_tokens", "completion_tokens", "completion"),
+    "cache_read_tokens": ("cacheRead", "cache_read", "cache_read_tokens", "cached_tokens"),
+    "cache_write_tokens": ("cacheWrite", "cache_write", "cache_write_tokens"),
+    "reasoning_tokens": ("reasoningTokens", "reasoning_tokens"),
+    "total_tokens": ("totalTokens", "total_tokens", "total"),
+}
+_COST_ALIASES = ("cost", "estimated_cost", "estimatedCost")
+_MEASUREMENT_KEYS = frozenset(_COST_ALIASES).union(*_TOKEN_ALIASES.values())
 
 
 def _logical_records(physical_line: str) -> Iterable[str]:
@@ -295,14 +305,17 @@ def _tool_response_from_entry(entry: dict[str, Any], parts: list[dict[str, Any]]
     return tool_response
 
 
-def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
+def _usage_record(entry: dict[str, Any]) -> dict[str, Any]:
     usage = entry.get("usage")
-    # An empty envelope has no measurements. Explicit zero counters still win.
-    if not isinstance(usage, dict) or not usage:
-        message = _entry_message(entry)
-        if isinstance(message.get("usage"), dict):
-            usage = message["usage"]
     return usage if isinstance(usage, dict) else {}
+
+
+def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
+    outer = _usage_record(entry)
+    # Select a whole record by key presence. Even a single zero counter wins.
+    if _MEASUREMENT_KEYS.isdisjoint(outer):
+        return _usage_record(_entry_message(entry))
+    return outer
 
 
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
@@ -332,63 +345,36 @@ def _usage_float(usage: dict[str, Any], *keys: str) -> float | None:
 
 def _normalize_usage(usage: dict[str, Any]) -> dict[str, int | float]:
     normalized: dict[str, int | float] = {}
-    input_keys = ("input", "input_tokens", "prompt_tokens", "prompt")
-    output_keys = ("output", "output_tokens", "completion_tokens", "completion")
-    cache_read_keys = ("cacheRead", "cache_read", "cache_read_tokens", "cached_tokens")
-    cache_write_keys = ("cacheWrite", "cache_write", "cache_write_tokens")
-    reasoning_keys = ("reasoningTokens", "reasoning_tokens")
-    total_keys = ("totalTokens", "total_tokens", "total")
-    input_tokens = _usage_int(usage, *input_keys)
-    output_tokens = _usage_int(usage, *output_keys)
-    cache_read = _usage_int(usage, *cache_read_keys)
-    cache_write = _usage_int(usage, *cache_write_keys)
-    reasoning_tokens = _usage_int(usage, *reasoning_keys)
-    total_tokens = _usage_int(usage, *total_keys)
-    cost = _usage_float(usage, "cost", "estimated_cost", "estimatedCost")
-
-    if input_tokens or any(key in usage for key in input_keys):
-        normalized["input_tokens"] = input_tokens
-    if output_tokens or any(key in usage for key in output_keys):
-        normalized["output_tokens"] = output_tokens
-    if cache_read or any(key in usage for key in cache_read_keys):
-        normalized["cache_read_tokens"] = cache_read
-    if cache_write or any(key in usage for key in cache_write_keys):
-        normalized["cache_write_tokens"] = cache_write
-    if reasoning_tokens or any(key in usage for key in reasoning_keys):
-        normalized["reasoning_tokens"] = reasoning_tokens
-    if total_tokens or any(key in usage for key in total_keys):
-        normalized["total_tokens"] = total_tokens
+    for field, aliases in _TOKEN_ALIASES.items():
+        if any(key in usage for key in aliases):
+            normalized[field] = _usage_int(usage, *aliases)
+    cost = _usage_float(usage, *_COST_ALIASES)
     if cost is not None:
         normalized["cost"] = cost
     return normalized
 
 
-def _entry_model(entry: dict[str, Any]) -> str | None:
+def _entry_model(entry: dict[str, Any], usage: dict[str, Any]) -> str | None:
     # Use the same definition of a usable name as the CSV grouping step.
     for value in (
         entry.get("model"),
         entry.get("modelId"),
         entry.get("runtimeModel"),
         _entry_message(entry).get("model"),
-        _entry_usage(entry).get("model"),
+        _usage_record(entry).get("model"),
+        usage.get("model"),
     ):
         if isinstance(value, str) and value.strip():
             return value
     return None
 
 
-def _entry_provider(entry: dict[str, Any]) -> str | None:
-    value = entry.get("provider")
-    if isinstance(value, str) and value:
-        return value
-    message = entry.get("message")
-    if isinstance(message, dict):
-        value = message.get("provider")
-        if isinstance(value, str) and value:
+def _entry_provider(entry: dict[str, Any], usage: dict[str, Any]) -> str | None:
+    for source in (entry, _entry_message(entry), _usage_record(entry), usage):
+        value = source.get("provider")
+        if isinstance(value, str) and value.strip():
             return value
-    usage = _entry_usage(entry)
-    value = usage.get("provider")
-    return value if isinstance(value, str) and value else None
+    return None
 
 
 def _local_agent_id_from_session_file(path: Path) -> str | None:
@@ -633,8 +619,8 @@ def reconstruct_openclaw_jsonl_session(
                 total_cost += float(cost)
                 has_cost = True
 
-            model = _entry_model(entry)
-            provider = _entry_provider(entry)
+            model = _entry_model(entry, raw_usage)
+            provider = _entry_provider(entry, raw_usage)
             if model:
                 models.add(model)
             if provider:

@@ -650,6 +650,14 @@ contains messages or usage after a second, different session ID, collection
 reports the path and stops before writing traces or CSVs. Split the file at
 the session headers and retry. A repeated header with the same ID is valid.
 
+For each OpenClaw turn, `analyze-traces` reads token counts and cost from
+one object. If the top-level `usage` contains any recognized token or cost
+field, it supplies all measurements for the turn. For example, with
+`"usage": {"input": 0}`, both input and output count as zero even if
+`message.usage` reports more tokens. If `usage` is missing, empty or
+contains only metadata such as `model` or `provider`, the reader uses
+`message.usage`.
+
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
 to zero if none is usable. An explicit zero still takes precedence.
@@ -663,9 +671,13 @@ number in `details.exitSignal` counts as a failure even when the process
 returned no exit code. A result contributes at most one failure to the
 session and its step. Boolean values in `exitCode` are ignored.
 
-When reading OpenClaw JSONL, blank model labels do not override a later
-source. The reader checks `model`, `modelId`, `runtimeModel`, then the model
-on the message and the selected usage record.
+The JSONL reader skips empty or whitespace-only model and provider labels.
+It checks `model`, `modelId`, `runtimeModel`, then `message.model`. For the
+provider it checks `provider` then `message.provider`. For each missing
+label, it checks the top-level `usage` first, then `message.usage` if that
+object supplies the measurements. For example, if `usage.provider` contains
+only spaces, the reader can use `message.usage.provider` while keeping
+`usage.model`.
 
 When neither `models` nor `model` provides a name, the exporter uses distinct
 nonblank model names from the `steps` array in first-seen order. If `steps`
