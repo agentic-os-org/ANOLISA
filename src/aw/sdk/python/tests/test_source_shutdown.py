@@ -9,6 +9,17 @@ from source_fixture import fake_source
 
 
 class SourceShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_call_retires_before_the_next_loop_turn(self) -> None:
+        source, _ = fake_source(lambda *_: asyncio.sleep(0, result={"decision": "continue"}))
+        session = source.session()
+
+        async def operation(_):
+            return 42
+
+        self.assertEqual(await session.wrap_tool(operation, name="example")({}), 42)
+        self.assertFalse(session._active_calls)
+        await source.close()
+
     async def test_close_drains_native_calls_and_their_observations(self) -> None:
         for method in ("wrap_input", "wrap_tool"):
             for time_out in (False, True):
