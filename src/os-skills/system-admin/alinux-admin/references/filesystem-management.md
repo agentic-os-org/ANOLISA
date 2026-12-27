@@ -474,16 +474,14 @@ du -h /path | sort -rh | head -20
 # 查找大日志
 find /var/log -type f -size +10M
 
-# 截断日志 (不要删除 - 可能破坏应用)
-sudo truncate -s 0 /var/log/large.log
-
-# 轮转日志
-sudo logrotate -f /etc/logrotate.conf
-
-# 清理 systemd 日志
-sudo journalctl --vacuum-size=500M
-sudo journalctl --vacuum-time=7d
+# 只检查日志轮转计划和 journal 占用
+sudo logrotate --debug /etc/logrotate.conf
+journalctl --disk-usage
 ```
+
+确认应用、日志类型和保留要求后再决定是否清理。普通文件参见[应用文件日志轮转](../SKILL.md#应用文件日志轮转)。
+不要直接截断正在写入的日志，也不要为单个文件强制轮转全机日志。
+journal 的占用统计包含活动日志，清理只影响归档。请按[管理磁盘空间](../SKILL.md#管理磁盘空间)中的说明核对保留策略并征得用户同意。
 
 **软件包缓存:**
 ```bash

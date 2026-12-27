@@ -241,11 +241,19 @@ ncdu /var/log
 # 查找大文件
 find /var -type f -size +100M -exec ls -lh {} \; 2>/dev/null | sort -k5 -rh
 
-# 检查日志大小并在需要时截断
+# 检查 journal 占用。确认保留要求后才清理归档日志。
 journalctl --disk-usage
-sudo journalctl --vacuum-size=500M    # 保留最后 500MB
-sudo journalctl --vacuum-time=30d     # 保留最后 30 天
 ```
+
+`--disk-usage` 统计活动日志和归档日志，清理只影响归档文件。确认保留策略并获得授权后，
+可按容量（`sudo journalctl --vacuum-size=500M`）或时间（`sudo journalctl --vacuum-time=30d`）清理。
+容量限制可能删掉 30 天内的归档，清理后总占用也可能超过 500 MiB。
+
+#### 应用文件日志轮转
+
+仅当应用写入普通日志文件、原文件属主与属组正确，且服务重载能让应用重新打开文件时，才使用下面的规则。
+先查看 `systemctl show myapp.service -p LoadState -p ActiveState -p CanReload`，并查阅应用的日志重开方式。
+仅写 journal 的服务（如 `references/systemd-units.md` 中的基础模板）不需要此规则。
 
 ```
 # /etc/logrotate.d/myapp - 自定义日志轮转
@@ -256,20 +264,30 @@ sudo journalctl --vacuum-time=30d     # 保留最后 30 天
     delaycompress
     missingok
     notifempty
+    create
     sharedscripts
     postrotate
-        systemctl reload myapp 2>/dev/null || true
+        state=$(systemctl show -p ActiveState --value myapp.service) || exit 1
+        case "$state" in
+            active) systemctl reload myapp.service ;;
+            inactive)
+                load=$(systemctl show -p LoadState --value myapp.service) || exit 1
+                [ "$load" = loaded ] || { echo "myapp.service: $load" >&2; exit 1; } ;;
+            *) echo "myapp.service: $state" >&2; exit 1 ;;
+        esac
     endscript
 }
 ```
 
-```bash
-# 测试 logrotate 配置而不运行它
-logrotate --debug /etc/logrotate.d/myapp
+轮转时先按原权限、属主和属组创建新日志，再为整组文件执行一次上述脚本。已加载但停止的服务不需要重载。调试模式会显示计划，不执行重载。
 
-# 强制运行一次轮转
-logrotate --force /etc/logrotate.d/myapp
+```bash
+sudo logrotate --debug /etc/logrotate.conf
 ```
+
+确认主配置已包含该规则后，等待正常调度。如确需提前轮转，先确认影响范围、保留策略和维护窗口，征得用户同意。
+轮转后检查退出状态和新日志是否收到应用的下一条记录。重载失败时，旧文件可能已改名且仍被写入。
+保留它，先处理报错并验证日志已重新打开，不要反复强制轮转。
 
 ### 监控进程
 
