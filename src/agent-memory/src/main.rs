@@ -1,3 +1,5 @@
+mod stdio;
+
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -147,7 +149,7 @@ async fn run_mcp_server(config: AppConfig) -> Result<()> {
 
     let server = MemoryMcpServer::new(Arc::clone(&svc));
 
-    let service = rmcp::serve_server(server, rmcp::transport::io::stdio())
+    let service = rmcp::serve_server(server, stdio::transport())
         .await
         .map_err(|e: std::io::Error| anyhow::anyhow!("MCP server error: {e}"))?;
 

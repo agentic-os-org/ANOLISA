@@ -19,6 +19,7 @@ dependencies = [
  "diffy",
  "dirs",
  "flate2",
+ "futures",
  "git2",
  "globset",
  "libsystemd",

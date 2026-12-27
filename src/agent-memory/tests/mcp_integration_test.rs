@@ -1316,3 +1316,83 @@ async fn auto_capture_defaults_to_allow_when_consent_is_missing() {
     let note = std::fs::read_to_string(tmp.path().join("user-tester").join(path)).unwrap();
     assert!(note.contains("source: auto-capture"));
 }
+
+#[tokio::test]
+async fn invalid_requests_leave_stdio_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(dir.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+
+    for (id, method, params, code) in [
+        (json!(91), "unsupported/method", json!({}), -32601),
+        (json!(92), "tools/call", json!({}), -32602),
+        (
+            json!("bad-args"),
+            "tools/call",
+            json!({"name":"mem_read","arguments":"not-an-object"}),
+            -32602,
+        ),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        send(&mut stdin, &request).await;
+        let response = recv(&mut reader).await;
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], code);
+    }
+
+    let list = json!({"jsonrpc":"2.0","id":93,"method":"tools/list","params":{}});
+    send(&mut stdin, &list).await;
+    assert!(
+        !recv(&mut reader).await["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn pipelined_error_does_not_block_replies_or_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, mut reader, mut stdin) = spawn_with_dir(dir.path()).await;
+    handshake(&mut reader, &mut stdin).await;
+    let burst = br#"{"jsonrpc":"2.0","id":70,"method":"ping"}
+{"jsonrpc":"2.0","id":71,"method":"nope/nope","params":{}}
+"#;
+    stdin.write_all(burst).await.unwrap();
+    let mut replies = [recv(&mut reader).await, recv(&mut reader).await];
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert_eq!(replies[0]["id"], 70);
+    assert!(replies[0]["result"].is_object());
+    assert_eq!(replies[1]["id"], 71);
+    assert_eq!(replies[1]["error"]["code"], -32601);
+
+    stdin
+        .write_all(
+            br#"{not json
+{"jsonrpc":"2.0","id":72}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}
+{"jsonrpc":"2.0","id":73,"result":{}}
+{"jsonrpc":"2.0","id":74,"error":{"code":-32600,"message":"invalid"}}
+{"jsonrpc":"2.0","id":75,"method":"tools/list","params":{}}
+"#,
+        )
+        .await
+        .unwrap();
+    let parse = recv(&mut reader).await;
+    assert_eq!(parse["error"]["code"], -32700);
+    assert_eq!(parse["id"], Value::Null);
+    let invalid = recv(&mut reader).await;
+    assert_eq!(invalid["error"]["code"], -32600);
+    assert_eq!(invalid["id"], 72);
+    let list = recv(&mut reader).await;
+    assert_eq!(list["id"], 75);
+    assert!(list["result"]["tools"].is_array());
+
+    drop(stdin);
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
