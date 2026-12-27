@@ -16,16 +16,13 @@ sudo yum install ccache
 
 ### 配置 ccache
 
-**方法一：修改 ~/.bashrc（推荐）**
+**方法一：在 `make` 命令行显式传入 `CC`（推荐，适用于 Kbuild）**
+
+Kbuild 顶层 `Makefile` 会直接赋值 `CC = $(CROSS_COMPILE)gcc` 并覆盖环境变量 `CC`，因此编译内核或模块时需通过命令行参数传入：
 
 ```bash
-# 添加到 ~/.bashrc
 export CCACHE_DIR=$HOME/.ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
-
-# 使配置生效
-source ~/.bashrc
+make CC="ccache gcc" -j"$(nproc)"
 ```
 
 **方法二：创建符号链接**
@@ -269,12 +266,10 @@ make CC="distcc gcc" -j8
 # 1. 安装 ccache
 sudo yum install ccache
 
-# 2. 配置 ~/.bashrc
+# 2. 配置 ~/.bashrc（将 /usr/lib/ccache 前置到 PATH 以拦截 gcc）
 cat >> ~/.bashrc << 'EOF'
 export CCACHE_DIR=$HOME/.ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
-export PATH=$PATH:/usr/lib/ccache
+export PATH="/usr/lib/ccache:$PATH"
 EOF
 
 source ~/.bashrc
@@ -291,7 +286,7 @@ export MAKEFLAGS="-j$(nproc)"
 ```bash
 # 检查 ccache
 which gcc
-# 应显示：/usr/bin/gcc（ccache 透明拦截）
+# 应显示：/usr/lib/ccache/gcc（ccache 透明拦截；也可显式执行 make CC="ccache gcc"）
 
 # 查看 ccache 统计
 ccache --stats
@@ -325,8 +320,7 @@ ccache --clear
 
 ```bash
 # 临时禁用 ccache
-export CC="gcc"
-make clean && make
+CCACHE_DISABLE=1 make clean && CCACHE_DISABLE=1 make
 ```
 
 ### Q3: 内存不足

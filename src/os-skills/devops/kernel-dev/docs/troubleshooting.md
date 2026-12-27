@@ -210,8 +210,8 @@ sudo yum install dwarves
 1. **Enable ccache:**
 ```bash
 sudo yum install ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
+make CC="ccache gcc" -j"$(nproc)" bzImage
+make CC="ccache gcc" -j"$(nproc)" modules
 ```
 
 2. **Use more parallel jobs:**

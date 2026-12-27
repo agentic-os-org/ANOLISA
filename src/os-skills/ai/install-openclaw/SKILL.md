@@ -171,7 +171,7 @@ openclaw status
 
 If you passed `--config` or your shell already sets `OPENCLAW_CONFIG_PATH`, copy the checks printed by the installer. To repeat the version probe manually, use the same absolute path, for example `OPENCLAW_CONFIG_PATH="$HOME/.openclaw/openclaw.json" openclaw --version` for the default config.
 
-The script already runs the message smoke test unless `--skip-gateway-write-check` is passed. Do not treat `EMBEDDED FALLBACK` as success; if it mentions `pairing required`, `scope upgrade pending approval`, or `missing scope: operator.write`, read `references/troubleshooting.md`.
+The script already runs the message smoke test unless `--skip-gateway-write-check` is passed. Do not treat `EMBEDDED FALLBACK` as success, even when terminal styles or line breaks split the phrase; if it mentions `pairing required`, `scope upgrade pending approval`, or `missing scope: operator.write`, read `references/troubleshooting.md`.
 
 ## References
 

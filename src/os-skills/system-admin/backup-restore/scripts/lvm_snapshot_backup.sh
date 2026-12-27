@@ -12,6 +12,7 @@ BACKUP_PREFIX="${BACKUP_PREFIX:-system_snap}"
 SUDO="${SUDO-sudo}"
 SNAPSHOT_CREATED=0
 MOUNTED=0
+TMP_BACKUP=""
 
 usage() {
     printf '%s\n' \
@@ -97,6 +98,10 @@ cleanup_snapshot() {
     local remove_rc=0
     trap - EXIT
     set +e
+    if [ -n "$TMP_BACKUP" ]; then
+        $SUDO rm -f -- "$TMP_BACKUP"
+        TMP_BACKUP=""
+    fi
     if [ "$MOUNTED" -eq 1 ]; then
         $SUDO umount "$MOUNT_POINT"
         umount_rc=$?
@@ -132,10 +137,15 @@ run_backup() {
     $SUDO mkdir -p "$MOUNT_POINT"
     $SUDO mount -o "$mount_opts" "$SNAPSHOT_LV" "$MOUNT_POINT"
     MOUNTED=1
-    $SUDO tar -czf "$backup_file" \
+    # Stage into a private temporary file so a failed tar never publishes a
+    # partial archive at the final path.
+    TMP_BACKUP="$($SUDO mktemp "${BACKUP_DIR}/.${BACKUP_PREFIX}_${timestamp}.XXXXXX")"
+    $SUDO tar -czf "$TMP_BACKUP" \
         --exclude='./proc/*' \
         --exclude='./sys/*' \
         -C "$MOUNT_POINT" .
+    $SUDO mv -fT -- "$TMP_BACKUP" "$backup_file"
+    TMP_BACKUP=""
     printf '%s\n' "$backup_file"
 }
 
