@@ -305,7 +305,9 @@ function matchesWorkspace(line: string, workspace: string, target: string): bool
     return false;
   }
   // Older jobs used the literal relative selector or the original -i flag.
-  const args = line.slice(job[0].length);
+  // Ignore only a single trailing CR (e.g., an external CRLF edit) without
+  // stripping embedded CR bytes.
+  const args = line.slice(job[0].length).replace(/\r$/, "");
   const matches = (selector: string) =>
     args === snapshotArgs(selector, "-s") || args === snapshotArgs(selector, "-i");
   return matches(target) || (target !== workspace && matches(workspace));

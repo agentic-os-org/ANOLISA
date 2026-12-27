@@ -1162,3 +1162,35 @@ describe("dedupeCronSchedules and CrontabManager.sync deduplication", () => {
     expect(lines[2]).toMatch(/^0 \* \* \* \* /);
   });
 });
+
+describe("CrontabManager CRLF managed lines", () => {
+  const managed = `0 * * * * ws-ckpt ${legacyArgs}`;
+
+  it("lists and removes a managed line converted to CRLF", async () => {
+    const unrelated = "15 3 * * * /bin/true # legacy\r0 1 * * * /bin/false";
+    const crontab = `${unrelated}\n${managed}\r\n`;
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") return { exitCode: 0, stdout: crontab, stderr: "" };
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    expect(await CrontabManager.listInstalled("/ws")).toEqual(["0 * * * *"]);
+    expect(await CrontabManager.remove("/ws")).toBe(true);
+    expect(written).toBe(`${unrelated}\n`);
+  });
+
+  it("does not duplicate a managed line converted to CRLF on sync", async () => {
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") return { exitCode: 0, stdout: `${managed}\r\n`, stderr: "" };
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    expect(await CrontabManager.sync("/ws", ["0 * * * *"])).toBe(true);
+    expect(written.trim().split("\n")).toHaveLength(1);
+    expect(written).not.toContain("\r");
+  });
+});

@@ -529,4 +529,24 @@ describe("runCrontab", () => {
     expect(r.stderr).toContain("SIGTERM");
     expect(r.stderr).not.toContain("ws-ckpt-cron-xyz");
   });
+
+  it("round-trips non-UTF-8 crontab bytes losslessly", async () => {
+    const raw = Buffer.from("0 * * * * /bin/true # \x80\n", "latin1");
+    promisifiedMock.mockResolvedValue({ stdout: raw, stderr: Buffer.alloc(0) });
+    const r = await runCrontab(["-l"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe("0 * * * * /bin/true # \udc80\n");
+    expect(r.stderr).toBe("");
+
+    promisifiedMock.mockResolvedValue({ stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    await runCrontab(["-"], { input: r.stdout });
+    const written = vi.mocked(writeFileSync).mock.calls.at(-1)?.[1];
+    expect(Buffer.isBuffer(written)).toBe(true);
+    expect((written as Buffer).equals(raw)).toBe(true);
+
+    const utf8 = "0 * * * * /bin/true # 测试\n";
+    promisifiedMock.mockResolvedValue({ stdout: Buffer.from(utf8, "utf8"), stderr: Buffer.alloc(0) });
+    const valid = await runCrontab(["-l"]);
+    expect(valid.stdout).toBe(utf8);
+  });
 });

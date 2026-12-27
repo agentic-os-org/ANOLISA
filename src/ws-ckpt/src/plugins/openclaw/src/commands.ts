@@ -52,6 +52,77 @@ function pushOption(args: string[], flag: string, value: string): void {
   }
 }
 
+const SURROGATE_ESCAPE_BASE = 0xdc00;
+
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 0;
+}
+
+/**
+ * Decode crontab bytes losslessly: valid UTF-8 decodes normally, while
+ * invalid bytes map to lone surrogates U+DC80..U+DCFF so unrelated
+ * non-UTF-8 records round-trip unchanged (Python's surrogateescape).
+ */
+function decodeCrontabBytes(data: Buffer): string {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  try {
+    return decoder.decode(data);
+  } catch {
+    // Fall through to the lossless per-sequence decoder.
+  }
+  let out = "";
+  let index = 0;
+  while (index < data.length) {
+    const byte = data[index];
+    if (byte < 0x80) {
+      out += String.fromCharCode(byte);
+      index += 1;
+      continue;
+    }
+    const length = utf8SequenceLength(byte);
+    if (length > 0 && index + length <= data.length) {
+      try {
+        out += decoder.decode(data.subarray(index, index + length));
+        index += length;
+        continue;
+      } catch {
+        // Invalid sequence: escape the lead byte and continue with the next.
+      }
+    }
+    out += String.fromCharCode(SURROGATE_ESCAPE_BASE + byte);
+    index += 1;
+  }
+  return out;
+}
+
+/** Encode text produced by decodeCrontabBytes back to the original bytes. */
+function encodeCrontabBytes(text: string): Buffer {
+  const parts: Buffer[] = [];
+  let pending = "";
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    if (code >= SURROGATE_ESCAPE_BASE + 0x80 && code <= SURROGATE_ESCAPE_BASE + 0xff) {
+      if (pending) {
+        parts.push(Buffer.from(pending, "utf8"));
+        pending = "";
+      }
+      parts.push(Buffer.from([code - SURROGATE_ESCAPE_BASE]));
+    } else {
+      pending += char;
+    }
+  }
+  if (pending) parts.push(Buffer.from(pending, "utf8"));
+  return Buffer.concat(parts);
+}
+
+function decodeCrontabOutput(value: unknown): string {
+  if (Buffer.isBuffer(value)) return decodeCrontabBytes(value);
+  return value == null ? "" : String(value);
+}
+
 function formatExecError(error: unknown, command: string): CommandOutput {
   const err = (typeof error === "object" && error !== null ? error : {}) as {
     code?: number | string | null;
@@ -62,7 +133,7 @@ function formatExecError(error: unknown, command: string): CommandOutput {
     stderr?: string | Buffer;
     message?: string;
   };
-  const rawStderr = err.stderr != null ? String(err.stderr) : "";
+  const rawStderr = err.stderr != null ? decodeCrontabOutput(err.stderr) : "";
   const rawMessage = typeof err.message === "string" ? err.message : "";
   const trimmedMessage = rawMessage.trim();
   const embedsCmd =
@@ -93,7 +164,7 @@ function formatExecError(error: unknown, command: string): CommandOutput {
 
   return {
     exitCode: typeof err.code === "number" ? err.code : 1,
-    stdout: err.stdout != null ? String(err.stdout) : "",
+    stdout: err.stdout != null ? decodeCrontabOutput(err.stdout) : "",
     stderr,
   };
 }
@@ -458,12 +529,12 @@ export async function runCrontab(
     try {
       tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
       const tmpFile = join(tmpDir, "crontab");
-      writeFileSync(tmpFile, opts.input, "utf-8");
+      writeFileSync(tmpFile, encodeCrontabBytes(opts.input));
       const { stdout, stderr } = await execFileAsync("crontab", [tmpFile], {
         timeout,
-        encoding: "utf-8",
+        encoding: "buffer",
       });
-      return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+      return { exitCode: 0, stdout: decodeCrontabOutput(stdout), stderr: decodeCrontabOutput(stderr) };
     } catch (error: unknown) {
       return formatExecError(error, "crontab");
     } finally {
@@ -477,9 +548,9 @@ export async function runCrontab(
   try {
     const { stdout, stderr } = await execFileAsync("crontab", args, {
       timeout,
-      encoding: "utf-8",
+      encoding: "buffer",
     });
-    return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+    return { exitCode: 0, stdout: decodeCrontabOutput(stdout), stderr: decodeCrontabOutput(stderr) };
   } catch (error: unknown) {
     return formatExecError(error, "crontab");
   }
