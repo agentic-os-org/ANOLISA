@@ -748,8 +748,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 
 转换已记录的 `mcporter call` 命令时，ClawEval 会在虚拟工具请求中保留
 `key=value`、`key: value` 和通过 `--args` 或 `--params` 提供的内联 JSON
-对象。单独指定的键值对覆盖 JSON 中的同名字段。若旧轨迹缺少 `job_id` 等
-请求字段，请先重新转换原始会话，再评分。转换过程不会执行命令或读取参数文件。
+对象。单独指定的键值对覆盖 JSON 中的同名字段。对于任务声明为字符串数组的
+字段（如 `notes_share` 的收件人），转换器会还原有效的 JSON 字符串数组，
+让评分器按完整姓名检查名单。文本字段和原始命令保持不变。如果旧轨迹把
+名单存成了文本或缺少 `job_id` 等字段，请先重新转换原始会话，再评分。
+转换过程不会执行命令或读取参数文件。
 
 `--config` 等全局选项可放在 `call` 前后。例如，
 `mcporter --config run.json call lookup` 和
