@@ -6,6 +6,7 @@
  * command, and returns a typed {@link CommandOutput}.
  */
 
+import { isUtf8 } from "node:buffer";
 import { execFile } from "child_process";
 import { writeFileSync, unlinkSync, mkdtempSync, rmdirSync } from "fs";
 import { isAbsolute, join } from "path";
@@ -442,15 +443,18 @@ export function extractTiming(stdout: string): string {
   return match ? ` (${match[1]})` : "";
 }
 
+type CrontabOutput = Omit<CommandOutput, "stdout"> & { stdout: string | Buffer };
+
 /**
  * Execute a crontab command. Returns structured output, never throws.
+ * Keep non-UTF-8 tables as bytes for lossless edits.
  * When input is provided, writes to a temp file and runs `crontab <file>`
  * instead of stdin — execFile does not support the input option.
  */
 export async function runCrontab(
   args: string[],
-  opts?: { input?: string; timeout?: number },
-): Promise<CommandOutput> {
+  opts?: { input?: string | Buffer; timeout?: number },
+): Promise<CrontabOutput> {
   const timeout = opts?.timeout ?? 10_000;
 
   if (opts?.input !== undefined) {
@@ -458,7 +462,7 @@ export async function runCrontab(
     try {
       tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
       const tmpFile = join(tmpDir, "crontab");
-      writeFileSync(tmpFile, opts.input, "utf-8");
+      writeFileSync(tmpFile, opts.input);
       const { stdout, stderr } = await execFileAsync("crontab", [tmpFile], {
         timeout,
         encoding: "utf-8",
@@ -477,9 +481,13 @@ export async function runCrontab(
   try {
     const { stdout, stderr } = await execFileAsync("crontab", args, {
       timeout,
-      encoding: "utf-8",
+      encoding: "buffer",
     });
-    return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+    return {
+      exitCode: 0,
+      stdout: Buffer.isBuffer(stdout) && !isUtf8(stdout) ? stdout : String(stdout ?? ""),
+      stderr: String(stderr ?? ""),
+    };
   } catch (error: unknown) {
     return formatExecError(error, "crontab");
   }

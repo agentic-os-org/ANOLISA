@@ -353,14 +353,16 @@ describe("CrontabManager.sync", () => {
     expect(input).not.toContain("0 * * * * ws-ckpt");
   });
 
-  it("preserves custom jobs through list, sync and remove for the same workspace", async () => {
+  it.each(["\n", "\r\n"])("preserves custom jobs through list, sync and remove with %j", async (eol) => {
     const custom = [
       "15 2 * * * /usr/bin/ws-ckpt checkpoint -w '/ws' -s nightly",
       `# 0 * * * * ws-ckpt ${legacyArgs}`,
       `0 * * * * /usr/bin/flock /tmp/nightly ws-ckpt ${legacyArgs}`,
       `0 * * * * /opt/my-ws-ckpt ${legacyArgs}`,
-    ].join("\n") + "\n";
-    let installed = custom + `0 * * * * ws-ckpt ${legacyArgs}\n`;
+      `0 * * * * ws-ckpt ${legacyArgs} `,
+      `0 * * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/ws2'")}`,
+    ].join(eol) + eol;
+    let installed = custom + `0 * * * * ws-ckpt ${legacyArgs}${eol}`;
     mockRunCrontab.mockImplementation(async (_args, opts) => {
       if (opts?.input !== undefined) installed = opts.input;
       return { exitCode: 0, stdout: installed, stderr: "" };
@@ -378,10 +380,13 @@ describe("CrontabManager.sync", () => {
   });
 
   it("handles no crontab for user", async () => {
+    const missing = { exitCode: 1, stdout: "", stderr: "no crontab for user" };
     mockRunCrontab
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "no crontab for user" })
+      .mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce(missing)
       .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
 
+    expect(await CrontabManager.listInstalled("/ws")).toEqual([]);
     expect(await CrontabManager.sync("/ws", ["0 * * * *"])).toBe(true);
   });
 });

@@ -279,7 +279,10 @@ async function withLock(
   }
 }
 
-async function readCrontab(): Promise<string[] | null> {
+// Invalid UTF-8 records must never match a selector containing a literal U+FFFD.
+type CrontabLine = string | Buffer;
+
+async function readCrontab(): Promise<CrontabLine[] | null> {
   const result = await runCrontab(["-l"], { timeout: 10_000 });
   if (result.exitCode !== 0) {
     if (result.exitCode === 1 && result.stderr.includes("no crontab for")) {
@@ -287,12 +290,35 @@ async function readCrontab(): Promise<string[] | null> {
     }
     return null;
   }
-  return result.stdout.split("\n").filter((l: string) => l !== "");
+  const { stdout } = result;
+  if (typeof stdout === "string") return stdout.split("\n").filter(Boolean);
+
+  // A mixed-encoding table can still contain UTF-8 jobs owned by this plugin.
+  const lines: CrontabLine[] = [];
+  for (let start = 0; start < stdout.length;) {
+    const lf = stdout.indexOf(0x0a, start);
+    const end = lf < 0 ? stdout.length : lf;
+    if (end > start) {
+      const line = stdout.subarray(start, end);
+      lines.push(isUtf8(line) ? line.toString("utf8") : line);
+    }
+    start = end + 1;
+  }
+  return lines;
 }
 
-async function writeCrontab(lines: string[]): Promise<boolean> {
-  let content = lines.join("\n");
-  if (content && !content.endsWith("\n")) content += "\n";
+function crontabContent(lines: CrontabLine[]): string | Buffer {
+  if (!lines.length) return "";
+  if (!lines.some(Buffer.isBuffer)) return lines.join("\n") + "\n";
+  const lf = Buffer.from("\n");
+  return Buffer.concat(lines.flatMap((line) => [
+    typeof line === "string" ? Buffer.from(line, "utf8") : line,
+    lf,
+  ]));
+}
+
+async function writeCrontab(lines: CrontabLine[]): Promise<boolean> {
+  const content = crontabContent(lines);
   const result = await runCrontab(["-"], { input: content, timeout: 10_000 });
   return result.exitCode === 0;
 }
@@ -304,8 +330,9 @@ function matchesWorkspace(line: string, workspace: string, target: string): bool
   if (launcher !== "ws-ckpt" && !(launcher.startsWith("/") && launcher.endsWith("/ws-ckpt"))) {
     return false;
   }
+  // Ignore only the CR in a CRLF ending, keeping unrelated records intact.
+  const args = line.slice(job[0].length).replace(/\r$/, "");
   // Older jobs used the literal relative selector or the original -i flag.
-  const args = line.slice(job[0].length);
   const matches = (selector: string) =>
     args === snapshotArgs(selector, "-s") || args === snapshotArgs(selector, "-i");
   return matches(target) || (target !== workspace && matches(workspace));
@@ -408,7 +435,9 @@ export class CrontabManager {
       if (binary === null) return false;
       const lines = await readCrontab();
       if (lines === null) return false;
-      const kept = lines.filter((l) => !matchesWorkspace(l, workspace, target));
+      const kept = lines.filter(
+        (line) => typeof line !== "string" || !matchesWorkspace(line, workspace, target),
+      );
       for (const s of dedupeCronSchedules(schedules)) {
         kept.push(buildCronLine(target, s, binary));
       }
@@ -500,7 +529,7 @@ export class CrontabManager {
     if (lines === null) return [];
     const result: string[] = [];
     for (const line of lines) {
-      if (!matchesWorkspace(line, workspace, target)) continue;
+      if (typeof line !== "string" || !matchesWorkspace(line, workspace, target)) continue;
       const parts = line.replace(/^[ \t]+/, "").split(/\s+/);
       if (parts.length >= 5) result.push(parts.slice(0, 5).join(" "));
     }
