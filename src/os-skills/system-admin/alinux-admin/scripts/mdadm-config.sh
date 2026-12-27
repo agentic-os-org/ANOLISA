@@ -26,7 +26,8 @@ usage() {
     'Requires root privileges: run as root or with sudo, for example:' \
     '  sudo bash scripts/mdadm-config.sh' \
     '' \
-    'The existing config is backed up to <config>.bak and replaced atomically.' \
+    'Back up the existing config to <config>.bak and replace it atomically' \
+    'only when adding entries. An unchanged scan still retries dracut.' \
     'Use --dry-run to print the commands without changing anything.'
 }
 
@@ -63,12 +64,14 @@ print_dry_run() {
   config_dir=$(dirname "$config_file")
   tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
   printf '%smdadm --detail --scan\n' "$(cmd_prefix)"
+  printf '# Only when adding new entries:\n'
   printf '%smkdir -p %s\n' "$(cmd_prefix)" "$config_dir"
   printf '%stee %s < merged config\n' "$(cmd_prefix)" "$tmp_file"
   if [ -f "$config_file" ]; then
     printf '%scp -p %s %s.bak\n' "$(cmd_prefix)" "$config_file" "$config_file"
   fi
   printf '%smv -f %s %s\n' "$(cmd_prefix)" "$tmp_file" "$config_file"
+  printf '# Rebuild even if the config is unchanged:\n'
   printf '%s%s\n' "$(cmd_prefix)" "$INITRAMFS_CMD"
 }
 
@@ -82,7 +85,7 @@ write_config() {
   fi
 
   local config_dir tmp_file merged line
-  local config_exists=0
+  local config_exists=0 added=0
   config_dir=$(dirname "$config_file")
   tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
   if run_privileged test -f "$config_file"; then
@@ -103,8 +106,15 @@ write_config() {
     [ -n "$line" ] || continue
     if ! grep -qxF -- "$line" "$merged"; then
       printf '%s\n' "$line" >> "$merged"
+      added=1
     fi
   done <<< "$scan"
+
+  # Retrying a failed dracut must not replace the pre-merge backup
+  # with the merged file. main still runs dracut and EXIT cleans up.
+  if [ "$added" -eq 0 ]; then
+    return 0
+  fi
 
   run_privileged mkdir -p "$config_dir"
   TMP_STAGE="$tmp_file"

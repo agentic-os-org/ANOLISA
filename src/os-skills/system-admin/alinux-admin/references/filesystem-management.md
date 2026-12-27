@@ -214,15 +214,13 @@ sudo mount /dev/md0 /mnt/raid
 
 **保存 RAID 配置 (Alinux4/RHEL):**
 ```bash
-# 保留已有配置（MAILADDR/PROGRAM/ARRAY/注释），仅追加尚未记录的阵列
-sudo touch /etc/mdadm.conf
-sudo mdadm --detail --scan | while IFS= read -r line; do
-    sudo grep -qxF -- "$line" /etc/mdadm.conf || printf '%s\n' "$line" | sudo tee -a /etc/mdadm.conf >/dev/null
-done
-sudo dracut -f
+# 在 alinux-admin 技能目录中运行，先核对阵列和目标系统
+sudo bash scripts/mdadm-config.sh
 ```
 
-> 上述命令会合并扫描结果：已有条目保持不变，重复的阵列行不会重复写入；`dracut -f` 使用合并后的配置重建 initramfs。Debian/Ubuntu 使用 `/etc/mdadm/mdadm.conf` 和 `sudo update-initramfs -u`；Alinux4 使用 `/etc/mdadm.conf` 和 `dracut -f`。也可以运行 `sudo bash scripts/mdadm-config.sh` 自动完成合并、备份（`/etc/mdadm.conf.bak`）和重建 initramfs；该脚本需要 root 权限（以 root 运行或使用 `sudo`），从代码检出目录直接运行请使用 `sudo bash scripts/mdadm-config.sh`。
+脚本需要 root 权限。若 `mdadm --detail --scan` 失败或未找到阵列，脚本会停止，不写配置，也不重建 initramfs。有新增阵列行时，脚本先将已有的 `/etc/mdadm.conf` 备份为 `/etc/mdadm.conf.bak`，再合并写入，保留已有的 MAILADDR、PROGRAM、ARRAY 和注释。
+
+如果 `dracut -f` 失败，先排查原因再重试。扫描结果没有新增行时，脚本仍会重建 initramfs，并保留原备份。Debian/Ubuntu 使用 `/etc/mdadm/mdadm.conf` 和 `sudo update-initramfs -u`。
 
 **检查 RAID 状态:**
 ```bash
