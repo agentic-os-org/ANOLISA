@@ -210,6 +210,12 @@ an optional fraction of up to nine digits, such as
 `--until 1700000000.000000001`. The planner preserves the fraction and
 rejects seconds outside the nonnegative signed 64-bit range.
 
+Docker duration cutoffs follow Go duration syntax. A decimal component may omit
+the digits before or after its dot, so `.5s`, `5.s`, and the compound value
+`1h.5m` are valid. At least one digit is required for each component, making
+`.s` invalid. The planner preserves the spelling supplied to `--until` while
+checking the resulting nanoseconds against the signed 64-bit limit.
+
 Before deleting, walk through `references/cleanup-safety-checklist.md`.
 
 ## Compose lifecycle
