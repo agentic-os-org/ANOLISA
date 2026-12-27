@@ -215,10 +215,20 @@ cd /root/rpmbuild
 # 指定版本和发行号。源码包名不含运行内核的 .x86_64 或 .aarch64 后缀。
 cd /root/rpmbuild/SRPMS
 release=6.6.102-5.2.alnx4
-yumdownloader --source "kernel-$release" --releasever=4
+```
 
-# 或使用 wget 直接下载
-# wget https://mirrors.aliyun.com/alinux/4/updates/x86_64/os/Packages/kernel-6.6.102-5.2.alnx4.src.rpm
+在同一终端选择一种下载方式。已配置源码仓库时，使用 `yumdownloader`。
+
+```bash
+yumdownloader --source "kernel-$release" --releasever=4
+```
+
+未配置源码仓库时，可用 `wget` 直接下载。
+x86_64 和 aarch64 共用[源码包目录](https://mirrors.aliyun.com/alinux/4/updates/source/Packages/)。
+若已有同名文件，`--no-clobber` 会跳过下载，请先确认该文件完整且来源可信。
+
+```bash
+wget --no-clobber "https://mirrors.aliyun.com/alinux/4/updates/source/Packages/kernel-${release}.src.rpm"
 ```
 
 ### 3. 安装 SRPM
@@ -227,7 +237,7 @@ yumdownloader --source "kernel-$release" --releasever=4
 # 只解开上一步选定的源码包。校验或解包失败时停止，避免使用旧的 kernel.spec。
 srpm="kernel-$release.src.rpm"
 rpm -qp --queryformat '%{NAME}-%{VERSION}-%{RELEASE}:%{SOURCEPACKAGE}\n' "$srpm"
-# 确认输出为 kernel-6.6.102-5.2.alnx4:1，再执行：
+# 确认输出为 kernel-$release:1（本例为 kernel-6.6.102-5.2.alnx4:1）后再执行安装
 rpm -ivh --define "_topdir /root/rpmbuild" \
   --define "_specdir /root/rpmbuild/SPECS" "$srpm"
 
