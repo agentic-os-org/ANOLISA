@@ -59,6 +59,15 @@ int snapshot(struct bpf_raw_tracepoint_args *args)
     // x86_64 getpgid. The trusted caller issues this synchronously for each query.
     if (args->args[1] != 121)
         return 0;
+    __u32 zero = 0;
+    struct observation *out = bpf_map_lookup_elem(&observation, &zero);
+    if (!out || !out->tid || out->state != SNAPSHOT_UNOBSERVED)
+        return 0;
+    struct bpf_pidns_info info = {};
+    if (bpf_get_ns_current_pid_tgid(out->ns_dev, out->ns_ino, &info, sizeof(info)) ||
+        info.pid != out->tid)
+        return 0;
+
     struct task_struct *task = (void *)bpf_get_current_task();
     struct css_set *groups = BPF_CORE_READ(task, cgroups);
     __u32 hierarchy = 0;
@@ -77,10 +86,6 @@ int snapshot(struct bpf_raw_tracepoint_args *args)
         return 0;
     struct cgroup_subsys_state *pod = BPF_CORE_READ(self, self.parent);
     if (!pod || BPF_CORE_READ(pod, cgroup, kn) != parent)
-        return 0;
-    __u32 zero = 0;
-    struct observation *out = bpf_map_lookup_elem(&observation, &zero);
-    if (!out)
         return 0;
     out->state = SNAPSHOT_INCOMPLETE;
     struct list_head *head = (void *)((char *)pod + bpf_core_field_offset(struct cgroup_subsys_state, children));

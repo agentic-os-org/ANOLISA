@@ -14,10 +14,26 @@ struct owner {
 enum hierarchy { V1_MEMORY = 1, V2_UNIFIED };
 enum snapshot_state { SNAPSHOT_UNOBSERVED, SNAPSHOT_COMPLETE, SNAPSHOT_TRUNCATED, SNAPSHOT_INCOMPLETE };
 struct observation {
-    char target[CGROUP_ID_LEN + 1];
-    char scope[SCOPE_LEN + 1];
+    unsigned long long ns_dev;
+    unsigned long long ns_ino;
+    unsigned int tid;
     unsigned int state;
     unsigned int hierarchy;
     unsigned int root_level;
     unsigned long long id;
+    char target[CGROUP_ID_LEN + 1];
+    char scope[SCOPE_LEN + 1];
 };
+
+#ifndef __BPF__
+// The attached program must always see the same requester identity.
+static inline void reset_query(struct observation *out)
+{
+    __atomic_store_n(&out->state, SNAPSHOT_INCOMPLETE, __ATOMIC_RELAXED);
+    out->hierarchy = 0;
+    out->root_level = 0;
+    out->id = 0;
+    __builtin_memset(out->target, 0, sizeof(out->target));
+    __builtin_memset(out->scope, 0, sizeof(out->scope));
+}
+#endif
