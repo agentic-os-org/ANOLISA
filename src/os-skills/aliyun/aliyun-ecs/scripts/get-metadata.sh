@@ -44,6 +44,11 @@ main() {
     usage >&2
     return 2
   fi
+  if [ "$#" -ne 1 ]; then
+    printf 'Unexpected argument: %s\n' "$2" >&2
+    usage >&2
+    return 2
+  fi
 
   local path="$1"
   case "$path" in

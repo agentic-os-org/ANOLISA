@@ -174,6 +174,21 @@ class TestAliyunEcsMetadata(unittest.TestCase):
             self.assertIn("Usage:", proc.stderr)
             self.assertEqual(calls, [])
 
+    def test_rejects_extra_arguments(self) -> None:
+        cases = (
+            ("instance-id", "extra"),
+            ("instance-id", "--v2"),
+            ("--v2", "instance-id", "extra"),
+            ("--", "instance-id", "extra"),
+        )
+        for args in cases:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                proc, calls = run_metadata(Path(tmp).resolve(), self.bash, *args)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("Unexpected argument", proc.stderr)
+                self.assertIn("Usage:", proc.stderr)
+                self.assertEqual(calls, [])
+
     def test_metadata_base_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
