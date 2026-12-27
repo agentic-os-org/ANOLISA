@@ -3,6 +3,8 @@ set -euo pipefail
 
 CONFIG_FILE="${MDADM_CONFIG_FILE:-/etc/mdadm.conf}"
 INITRAMFS_CMD="${MDADM_INITRAMFS_CMD:-dracut -f}"
+TMP_MERGED=""
+TMP_STAGE=""
 
 SUDO_CMD=()
 if [ -n "${SUDO+x}" ]; then
@@ -42,12 +44,25 @@ cmd_prefix() {
   fi
 }
 
+cleanup_temp_files() {
+  local status=$?
+  if [ -n "$TMP_MERGED" ]; then
+    rm -f -- "$TMP_MERGED" || true
+    TMP_MERGED=""
+  fi
+  if [ -n "$TMP_STAGE" ]; then
+    run_privileged rm -f -- "$TMP_STAGE" || true
+    TMP_STAGE=""
+  fi
+  return "$status"
+}
+
 print_dry_run() {
   local config_file="$1"
   local config_dir tmp_file
   config_dir=$(dirname "$config_file")
   tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
-  printf 'mdadm --detail --scan\n'
+  printf '%smdadm --detail --scan\n' "$(cmd_prefix)"
   printf '%smkdir -p %s\n' "$(cmd_prefix)" "$config_dir"
   printf '%stee %s < merged config\n' "$(cmd_prefix)" "$tmp_file"
   if [ -f "$config_file" ]; then
@@ -60,17 +75,24 @@ print_dry_run() {
 write_config() {
   local config_file="$1"
   local scan
-  scan=$(mdadm --detail --scan)
+  scan=$(run_privileged mdadm --detail --scan)
   if [ -z "$scan" ]; then
     echo "No mdadm arrays found" >&2
     return 1
   fi
 
   local config_dir tmp_file merged line
+  local config_exists=0
   config_dir=$(dirname "$config_file")
   tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
+  if run_privileged test -f "$config_file"; then
+    config_exists=1
+  fi
+
+  trap cleanup_temp_files EXIT
   merged=$(mktemp)
-  if [ -f "$config_file" ]; then
+  TMP_MERGED="$merged"
+  if [ "$config_exists" -eq 1 ]; then
     run_privileged cat "$config_file" > "$merged"
     if [ -s "$merged" ] && [ "$(tail -c 1 "$merged" | wc -l)" -eq 0 ]; then
       printf '\n' >> "$merged"
@@ -85,12 +107,15 @@ write_config() {
   done <<< "$scan"
 
   run_privileged mkdir -p "$config_dir"
+  TMP_STAGE="$tmp_file"
   run_privileged tee "$tmp_file" < "$merged" >/dev/null
-  if [ -f "$config_file" ]; then
+  if [ "$config_exists" -eq 1 ]; then
     run_privileged cp -p "$config_file" "$config_file.bak"
   fi
   run_privileged mv -f "$tmp_file" "$config_file"
-  rm -f "$merged"
+  TMP_STAGE=""
+  rm -f -- "$merged"
+  TMP_MERGED=""
 }
 
 rebuild_initramfs() {

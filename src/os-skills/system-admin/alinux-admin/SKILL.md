@@ -422,7 +422,7 @@ mount -a                           # 重启前验证 fstab 是否有效
 ```
 
 有关 LVM 卷管理、RAID 阵列和高级文件系统操作,
-请参见 `references/filesystem-management.md`。保存 RAID 配置可使用 `sudo bash scripts/mdadm-config.sh`（合并写入 `/etc/mdadm.conf` 并运行 `dracut -f`）。
+请参见 `references/filesystem-management.md`。保存 RAID 配置可使用 `sudo bash scripts/mdadm-config.sh`（非 root 运行时通过 `sudo` 提权执行 `mdadm --detail --scan` 与现有配置检查，合并写入 `/etc/mdadm.conf`、写入失败时自动清理临时文件，并运行 `dracut -f`）。
 
 ---
 
