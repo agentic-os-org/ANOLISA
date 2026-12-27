@@ -40,6 +40,8 @@ def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by a leading '~' is usable."""
     is_current = _is_current_user_tilde(raw)
     if os.name == "nt":
+        if not is_current:
+            return False
         for key in ("USERPROFILE", "HOMEPATH"):
             if key in os.environ:
                 val = os.environ[key]
@@ -81,6 +83,10 @@ def expand_config_path(path: str | Path, *, label: str = "config path") -> Path:
         raise ValueError(f"{label} must not contain NUL bytes")
     if has_control_chars(raw):
         raise ValueError(f"{label} must not contain control characters")
+    if raw.startswith("~") and not _is_current_user_tilde(raw):
+        if os.name == "nt" or raw.startswith("~\\"):
+            resolved = Path(raw)
+            return Path.cwd() / resolved if str(resolved).startswith("~") else resolved
     if raw.startswith("~"):
         if not has_available_home(raw):
             raise ValueError(

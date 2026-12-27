@@ -28,6 +28,11 @@ def _has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in text)
 
 
+def _is_current_user_tilde(raw: str) -> bool:
+    seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+
+
 def _has_available_home() -> bool:
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
         if key in os.environ:
@@ -53,6 +58,10 @@ def normalize_grader_file_path(raw_path: str | os.PathLike[str], *, label: str) 
     seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
     if raw.endswith(seps) or raw in (".", "..") or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps):
         raise ValueError(f"{label} must be a file path, not a directory: {raw}")
+    if raw.startswith("~") and not _is_current_user_tilde(raw):
+        if os.name == "nt" or raw.startswith("~\\"):
+            candidate = Path(raw)
+            return str(Path.cwd() / candidate) if str(candidate).startswith("~") else str(candidate)
     if raw.startswith("~"):
         if (raw == "~" or raw.startswith(tuple(f"~{s}" for s in seps))) and not _has_available_home():
             raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
