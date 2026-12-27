@@ -164,6 +164,16 @@ def test_uncached_session_totals_are_checked_per_turn(
         ({"model_input_tokens": 3}, "ok"),
         ({"model_output_tokens": 2}, "ok"),
         ({"total_tokens": 5}, "ok"),
+        ({"total_turns": 1}, "ok"),
+        ({"total_turns": 0}, "trace_end_turns"),
+        ([{"total_turns": 2}, {"total_turns": 1}], "trace_end_turns"),
+        ([{"total_turns": 1}, {"total_turns": 2}], "trace_end_turns"),
+        ([{"total_turns": 1}, {"total_turns": 1}], "ok"),
+        ({"total_tokens": 9, "total_turns": 2}, "trace_end,trace_end_turns"),
+        (
+            [{"total_turns": 1}, {"total_turns": 2}, {"total_turns": -1}],
+            "insufficient_evidence",
+        ),
         ({"input_tokens": 3, "output_tokens": 2}, "ok"),
         ({"input_tokens": 99}, "trace_end"),
         ({"output_tokens": 99}, "trace_end"),
@@ -241,7 +251,12 @@ def test_offline_comparison_csv_contract(
     MODULE.main()
     summary = capsys.readouterr().out.splitlines()
     assert f"  matched: {int(status == 'ok')}" in summary
-    assert f"  trace_end_mismatch: {int(status == 'trace_end')}" in summary
+    reasons = status.split(",")
+    end_mismatch = "trace_end" in reasons or "trace_end_turns" in reasons
+    assert f"  trace_end_mismatch: {int(end_mismatch)}" in summary
+    if "trace_end_turns" in reasons:
+        wrong = next(end["total_turns"] for end in endings if end["total_turns"] != 1)
+        assert any(f"n=1, end_turns={wrong}," in line for line in summary)
     assert (
         f"  insufficient_evidence: {int(status == 'insufficient_evidence')}" in summary
     )
@@ -250,7 +265,7 @@ def test_offline_comparison_csv_contract(
     assert len(rows) == 1
     assert rows[0]["status"] == status
     assert rows[0]["session_input"] == rows[0]["trace_input"] == "3"
-    if status == "trace_end":
+    if "trace_end" in reasons:
         # The CSV should show the discrepancy even when one alias is correct.
         assert any(
             row_value and row_value != str(measured)
@@ -353,6 +368,7 @@ OPTIONAL_COUNTERS = [
     ("trace_totals", "input_tokens", "end_input"),
     ("trace_totals", "output_tokens", "end_output"),
     ("trace_totals", "total_tokens", "end_total"),
+    ("trace_totals", "total_turns", "end_turns"),
 ]
 
 

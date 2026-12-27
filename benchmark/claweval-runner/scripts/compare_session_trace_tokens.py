@@ -193,6 +193,7 @@ def trace_totals(path: Path) -> dict:
         "end_input": [],
         "end_output": [],
         "end_total": [],
+        "end_turns": [],
     }
     readable = True
     missing = object()
@@ -237,6 +238,7 @@ def trace_totals(path: Path) -> dict:
                 ("model_output_tokens", "end_output"),
                 ("output_tokens", "end_output"),
                 ("total_tokens", "end_total"),
+                ("total_turns", "end_turns"),
             ):
                 if source not in rec:
                     continue
@@ -260,6 +262,7 @@ def trace_totals(path: Path) -> dict:
         ("end_input", in_sum),
         ("end_output", out_sum),
         ("end_total", in_sum + out_sum),
+        ("end_turns", n_assist),
     ):
         counts = end_counts[target]
         if counts:
@@ -524,8 +527,17 @@ def main():
                 (trow["end_output"], trow["output"]),
                 (trow["end_total"], trow["input"] + trow["output"]),
             )
-            if any(reported is not None and reported != measured for reported, measured in end_counts):
+            token_mismatch = any(
+                reported is not None and reported != measured for reported, measured in end_counts
+            )
+            # The converter counts one turn per assistant message, including
+            # a single response that dispatches several tools.
+            turn_mismatch = trow.get("end_turns") not in (None, trow["assistants"])
+            if token_mismatch:
                 issues.append("trace_end")
+            if turn_mismatch:
+                issues.append("trace_end_turns")
+            if token_mismatch or turn_mismatch:
                 summary["trace_end_mismatch"] += 1
             if srow["cache_read"] or srow["cache_write"]:
                 summary["cache_nonzero"] += 1
@@ -560,10 +572,12 @@ def main():
             if t is None:
                 print(f"  [{why}] {run}/{stem}  session(in={si}, out={so}, n={sa})  trace=MISSING")
             else:
+                turn_detail = f"end_turns={t['end_turns']}, " if "trace_end_turns" in why else ""
                 print(
                     f"  [{why}] {run}/{stem}  "
                     f"session(in={si}, out={so}, n={sa})  "
                     f"trace(in={t['input']}, out={t['output']}, n={t['assistants']}, "
+                    f"{turn_detail}"
                     f"end_in={t['end_input']}, end_out={t['end_output']}, end_total={t['end_total']})"
                 )
 

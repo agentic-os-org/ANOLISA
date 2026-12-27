@@ -1105,6 +1105,12 @@ supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
 Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
+When `trace_end.total_turns` is present, the comparison checks it against
+the number of assistant messages in the trace. A response that calls several
+tools counts once. A mismatch adds `trace_end_turns` to the CSV status and
+shows the recorded count beside the observed count in the console. The
+`trace_end_mismatch` summary counts each affected trial once, even when
+token totals also disagree.
 If a session or trace object exceeds Python's JSON nesting or integer digit
 limit, the audit reports the file and line and marks the trial
 `insufficient_evidence`. Counts from readable records remain in the CSV.
