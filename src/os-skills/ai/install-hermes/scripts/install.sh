@@ -38,34 +38,57 @@ else
     IS_INTERACTIVE=false
 fi
 
+has_control_chars() {
+    local value="$1"
+    local LC_ALL=C
+    [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
+    [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+    # Raw single-byte 0x80-0x9F and other invalid UTF-8 are control bytes,
+    # while continuation bytes of valid multibyte characters are not.
+    local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+    while [ "$i" -lt "$len" ]; do
+        byte="${value:i:1}"
+        if [ "$need" -gt 0 ]; then
+            case "$byte" in
+                [$'\x80'-$'\xbf']) ;;
+                *) return 0 ;;
+            esac
+            if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+                code=$(printf '%d' "'$byte")
+                if [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; then
+                    return 0
+                fi
+                lo=0
+                hi=0
+            fi
+            need=$((need - 1))
+        else
+            case "$byte" in
+                [$'\x20'-$'\x7e']) ;;
+                [$'\x80'-$'\xbf']) return 0 ;;
+                [$'\xc2'-$'\xdf']) need=1 ;;
+                $'\xe0') need=2; lo=160; hi=191 ;;
+                [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+                $'\xed') need=2; lo=128; hi=159 ;;
+                $'\xf0') need=3; lo=144; hi=191 ;;
+                [$'\xf1'-$'\xf3']) need=3 ;;
+                $'\xf4') need=3; lo=128; hi=143 ;;
+                *) return 0 ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    [ "$need" -eq 0 ] && return 1
+    return 0
+}
+
 validate_path_option() {
     local flag="$1"
     local value="$2"
-    local LC_ALL=C
-    case "$value" in
-        *[$'\001'-$'\037'$'\177']*|*$'\302'[$'\200'-$'\237']*)
-            echo "Error: $flag must not contain control characters" >&2
-            exit 1
-            ;;
-    esac
-    case "$value" in
-        *[$'\200'-$'\237']*)
-            if command -v iconv >/dev/null 2>&1; then
-                if ! printf '%s' "$value" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
-                    echo "Error: $flag must not contain control characters" >&2
-                    exit 1
-                fi
-            elif command -v python3 >/dev/null 2>&1; then
-                if ! printf '%s' "$value" | python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' >/dev/null 2>&1; then
-                    echo "Error: $flag must not contain control characters" >&2
-                    exit 1
-                fi
-            else
-                echo "Error: $flag must not contain control characters" >&2
-                exit 1
-            fi
-            ;;
-    esac
+    if has_control_chars "$value"; then
+        echo "Error: $flag must not contain control characters" >&2
+        exit 1
+    fi
 }
 
 # Parse arguments
@@ -157,8 +180,6 @@ validate_home_dir() {
 }
 
 validate_home_dir
-validate_path_option "HERMES_HOME" "$HERMES_HOME"
-validate_path_option "HERMES_INSTALL_DIR" "$INSTALL_DIR"
 export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 
 # Default the checkout under the selected HERMES_HOME unless overridden via
@@ -166,6 +187,9 @@ export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 if [[ -z "$INSTALL_DIR" && -n "$HERMES_HOME" ]]; then
     INSTALL_DIR="${HERMES_HOME%/}/hermes-agent"
 fi
+
+validate_path_option "HERMES_HOME" "$HERMES_HOME"
+validate_path_option "HERMES_INSTALL_DIR" "$INSTALL_DIR"
 
 # Later setup steps reuse both paths after entering the checkout.
 if [[ -z "$INSTALL_DIR" ]]; then

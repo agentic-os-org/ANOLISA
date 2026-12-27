@@ -119,23 +119,37 @@ class ValidateMcpPathControlTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix" and BASH, "POSIX bash required")
 class HermesPathControlTests(unittest.TestCase):
-    def _run(self, args: list[str], *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        args: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        home_name: str = "home",
+        include_python3: bool = True,
+        inherit_path: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            home = root / "home"
+            home = root / home_name
             home.mkdir()
             stubs = root / "stubs"
             stubs.mkdir()
-            for name in (
+            names = [
                 "apt-get", "brew", "curl", "dnf", "dpkg-query", "git", "npm",
-                "node", "pkg", "python3", "rpm", "sudo", "uname", "uv", "wget", "yum",
-            ):
+                "node", "pkg", "rpm", "sudo", "uname", "uv", "wget", "yum",
+            ]
+            if include_python3:
+                names.append("python3")
+            for name in names:
                 stub = stubs / name
                 stub.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
                 stub.chmod(0o755)
+            path = str(stubs)
+            if inherit_path:
+                path = f"{path}:{os.environ.get('PATH', '/usr/bin:/bin')}"
             env = {
                 "HOME": str(home),
-                "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PATH": path,
                 "LC_ALL": "C",
             }
             if extra_env:
@@ -175,6 +189,33 @@ class HermesPathControlTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("control characters", result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_derived_paths_from_home_reject_control_characters(self) -> None:
+        for home_name in (os.fsdecode(b"home\x85"), "home\u0085"):
+            with self.subTest(home_name=home_name):
+                result = self._run([], home_name=home_name)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("control characters", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_non_ascii_paths_pass_without_iconv_or_python3(self) -> None:
+        for flag, value in (("--dir", "目录"), ("--hermes-home", "café")):
+            with self.subTest(flag=flag, value=value):
+                result = self._run(
+                    [flag, value],
+                    include_python3=False,
+                    inherit_path=False,
+                )
+                self.assertIn("Hermes Agent Installer", result.stdout)
+                self.assertNotIn("control characters", result.stderr)
+        result = self._run(
+            ["--dir", os.fsdecode(b"a\x85b")],
+            include_python3=False,
+            inherit_path=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("control characters", result.stderr)
+        self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":
