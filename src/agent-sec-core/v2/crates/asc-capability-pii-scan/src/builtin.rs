@@ -1,5 +1,7 @@
 //! Shipped regexes plus v1 context scoring and validators.
 
+mod http_auth;
+
 use crate::aliyun;
 use crate::models::{Candidate, ScanError, Severity, Span, check_deadline};
 use crate::python_unicode::{DECIMAL_RANGES, WORD_RANGES};
@@ -278,6 +280,7 @@ impl BuiltinDetector {
             cursors: [
                 "_PRIVATE_KEY_RE",
                 "_BEARER_RE",
+                "_HTTP_AUTH_RE",
                 "_SECRET_FIELD_RE",
                 "_API_KEY_RE",
                 "aliyun_assignment",
@@ -305,7 +308,7 @@ impl BuiltinDetector {
 pub(crate) struct Matches<'a> {
     detector: &'a BuiltinDetector,
     text: Text<'a>,
-    cursors: [Cursor<'a>; 10],
+    cursors: [Cursor<'a>; 11],
     deadline: Option<Instant>,
     failed: bool,
 }
@@ -423,10 +426,12 @@ impl<'a> Cursor<'a> {
                     continue;
                 }
                 self.position = whole.end();
-                let found = if id == "_SECRET_FIELD_RE" {
-                    secret(text, &captures, deadline)?
-                } else {
-                    basic(text, id, &captures)?
+                let found = match id {
+                    "_SECRET_FIELD_RE" => secret(text, &captures, deadline)?,
+                    "_HTTP_AUTH_RE" => {
+                        http_auth::credential(text, &captures, &mut self.position, deadline)?
+                    }
+                    _ => basic(text, id, &captures)?,
                 };
                 if found.is_some() {
                     break Ok(found);
@@ -721,6 +726,7 @@ fn candidate_boundaries(id: &str, input: &str, matched: Match<'_>) -> bool {
     let decimal = |c| validators::decimal(c).is_some();
     match id {
         "_BEARER_RE" => !before().is_some_and(token_word),
+        "_HTTP_AUTH_RE" => !before().is_some_and(|c| token_word(c) || matches!(c, '-' | '.')),
         "_CN_ID_RE" => !before().is_some_and(decimal) && !after().is_some_and(token_word),
         "_PHONE_CN_RE" => !before().is_some_and(decimal) && !after().is_some_and(decimal),
         _ => true,

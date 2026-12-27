@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.3`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.4`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -86,7 +86,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.3` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.4` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -245,6 +245,13 @@ adjustment.
 | Alibaba Cloud AccessKey ID | `aliyun_access_key_id` | `warn` |
 | Alibaba Cloud AccessKey secret | `aliyun_access_key_secret` | `deny` |
 | Secret fields | `generic_secret_field` | `deny` |
+
+Starting with scanner 2.2.4, Basic, Digest and Negotiate credentials in a single-line
+`Authorization` or `Proxy-Authorization` header produce a `bearer_token` finding with severity
+`deny`. The scanner checks for a Base64 user/password pair, a Digest username or response,
+or a Base64 Negotiate ticket. With `--redact-output`, the header name and scheme stay visible
+and `[REDACTED_TOKEN]` replaces the credential, including the Digest parameter list.
+Standalone Bearer matching is unchanged.
 
 Credit card, Chinese ID, and JWT candidates are validated before becoming findings. Surrounding
 security keywords can increase confidence. Fixture markers `example`, `dummy`, `test`, and

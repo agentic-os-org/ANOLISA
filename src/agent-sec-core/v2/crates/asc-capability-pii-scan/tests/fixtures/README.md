@@ -50,3 +50,5 @@ original 214-byte OpenClaw and 840-byte Cosh-NG benign tool outputs with input S
 identities. Rust scanner 2.2.2 also runs `v2_cases` for space-grouped cards adjacent
 to other numeric fields. Both suites leave the historical `v1.json` oracle unchanged.
 Scanner 2.2.3 also treats `Cookie`/`Set-Cookie`/`set_cookie` as secret fields.
+Scanner 2.2.4 covers Basic, Digest and Negotiate headers in `../http_auth.rs`
+without changing the frozen V1 corpus.
