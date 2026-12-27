@@ -49,19 +49,24 @@ ping_gateway() {
 }
 
 main() {
-    case "${1:-}" in
-        -h|--help)
-            usage
-            return 0
-            ;;
-        "")
-            ;;
-        *)
-            echo "Error: unexpected argument: $1" >&2
-            usage >&2
-            return 2
-            ;;
-    esac
+    if (( $# > 1 )); then
+        echo "Error: unexpected argument: $2" >&2
+        usage >&2
+        return 2
+    fi
+    if (( $# == 1 )); then
+        case "$1" in
+            -h|--help)
+                usage
+                return 0
+                ;;
+            *)
+                echo "Error: unexpected argument: $1" >&2
+                usage >&2
+                return 2
+                ;;
+        esac
+    fi
     ping_gateway
 }
 
