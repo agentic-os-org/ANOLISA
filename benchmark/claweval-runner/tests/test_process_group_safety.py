@@ -311,7 +311,10 @@ class TestRealSharedGatewayProcessGroup:
             ")\n"
             "with open(pids_file, 'w', encoding='utf-8') as f:\n"
             "    f.write(f'{pa.pid} {grandchild_pid} {pb.pid}\\n')\n"
-            "time.sleep(60)\n"
+            # Reap A so kill(pid, 0) cannot find a zombie. The gateway
+            # must stay alive with B until the test tears down the group.
+            "pa.wait()\n"
+            "pb.wait()\n"
         )
 
         gateway = subprocess.Popen(
