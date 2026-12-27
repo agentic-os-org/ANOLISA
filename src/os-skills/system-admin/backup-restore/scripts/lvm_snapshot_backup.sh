@@ -5,7 +5,7 @@ set -euo pipefail
 SNAPSHOT_NAME="${SNAPSHOT_NAME:-root_snap}"
 SNAPSHOT_SIZE="${SNAPSHOT_SIZE:-5G}"
 SOURCE_LV="${SOURCE_LV:-/dev/aliyun_vg/root}"
-SNAPSHOT_LV="${SNAPSHOT_LV:-/dev/aliyun_vg/${SNAPSHOT_NAME}}"
+SNAPSHOT_LV="${SNAPSHOT_LV:-}"
 MOUNT_POINT="${MOUNT_POINT:-/mnt/snap}"
 BACKUP_DIR="${BACKUP_DIR:-/backups/system}"
 BACKUP_PREFIX="${BACKUP_PREFIX:-system_snap}"
@@ -19,6 +19,66 @@ usage() {
         '' \
         'Create a read-only LVM snapshot, archive it with tar, and always clean up' \
         'the mount and snapshot. The failing command status is preserved.'
+}
+
+derive_snapshot_lv() {
+    local source="${SOURCE_LV:-}" name="${SNAPSHOT_NAME:-}" spec="" vg lv rest vg_dm lv_dm sep_count token
+    if [ -n "${SNAPSHOT_LV:-}" ]; then
+        return 0
+    fi
+    if [ -z "$name" ] || [[ "$name" == */* ]] || [ "$name" = "." ] || [ "$name" = ".." ]; then
+        echo "Error: invalid SNAPSHOT_NAME '$name'; cannot derive SNAPSHOT_LV" >&2
+        return 2
+    fi
+    case "$source" in
+        /dev/mapper/*)
+            rest="${source#/dev/mapper/}"
+            if [ -n "$rest" ] && [[ "$rest" != */* ]]; then
+                vg_dm=""
+                lv_dm=""
+                sep_count=0
+                while [ -n "$rest" ]; do
+                    if [[ "$rest" == --* ]]; then
+                        token="--"
+                        rest="${rest:2}"
+                    elif [[ "$rest" == -* ]]; then
+                        sep_count=$((sep_count + 1))
+                        rest="${rest:1}"
+                        continue
+                    else
+                        token="${rest:0:1}"
+                        rest="${rest:1}"
+                    fi
+                    if [ "$sep_count" -eq 0 ]; then
+                        vg_dm="${vg_dm}${token}"
+                    else
+                        lv_dm="${lv_dm}${token}"
+                    fi
+                done
+                if [ "$sep_count" -eq 1 ] && [ -n "$vg_dm" ] && [ -n "$lv_dm" ] \
+                    && [ "$vg_dm" != "." ] && [ "$vg_dm" != ".." ] \
+                    && [ "$lv_dm" != "." ] && [ "$lv_dm" != ".." ]; then
+                    SNAPSHOT_LV="/dev/mapper/${vg_dm}-${name//-/--}"
+                    return 0
+                fi
+            fi
+            ;;
+        /dev/*) spec="${source#/dev/}" ;;
+        /*) ;;
+        */*) spec="$source" ;;
+    esac
+    if [[ "$spec" == */* ]]; then
+        vg="${spec%%/*}"
+        lv="${spec#*/}"
+        if [ -n "$vg" ] && [ -n "$lv" ] && [[ "$lv" != */* ]] \
+            && [ "$vg" != "." ] && [ "$vg" != ".." ] \
+            && [ "$lv" != "." ] && [ "$lv" != ".." ]; then
+            SNAPSHOT_LV="/dev/${vg}/${name}"
+            return 0
+        fi
+    fi
+    echo "Error: cannot derive SNAPSHOT_LV from SOURCE_LV '$source'; set SNAPSHOT_LV explicitly" >&2
+    return 2
 }
 
 snapshot_mount_opts() {
@@ -62,6 +122,7 @@ cleanup_snapshot() {
 
 run_backup() {
     local timestamp backup_file mount_opts
+    derive_snapshot_lv
     timestamp="$(date +%Y%m%d_%H%M%S)"
     backup_file="${BACKUP_DIR}/${BACKUP_PREFIX}_${timestamp}.tar.gz"
     $SUDO mkdir -p "$BACKUP_DIR"
@@ -72,8 +133,8 @@ run_backup() {
     $SUDO mount -o "$mount_opts" "$SNAPSHOT_LV" "$MOUNT_POINT"
     MOUNTED=1
     $SUDO tar -czf "$backup_file" \
-        --exclude="${MOUNT_POINT}/proc" \
-        --exclude="${MOUNT_POINT}/sys" \
+        --exclude='./proc/*' \
+        --exclude='./sys/*' \
         -C "$MOUNT_POINT" .
     printf '%s\n' "$backup_file"
 }
