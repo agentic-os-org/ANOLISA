@@ -80,6 +80,8 @@ tags: ["qwenpaw"]
 }
 ```
 
+Python 模型导出的配置可能使用 `timeout_seconds` 和 `active_hours`。两种写法并存时，QwenPaw 和检查脚本都优先读取 `timeoutSeconds` 和 `activeHours`。例如 `"activeHours": null` 会关闭时段限制，即使 `active_hours` 中还保留着时间。
+
 **3. 生效方式**
 
 保存文件后，若服务正在运行会自动加载新配置。也可通过以下命令手动重载：

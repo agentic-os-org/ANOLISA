@@ -301,6 +301,40 @@ class CheckerTests(unittest.TestCase):
             self.assertEqual(problems, [], heartbeat)
             self.assertEqual(info["warnings"], [], heartbeat)
 
+    def test_cli_checks_heartbeat_model_field_names(self):
+        # HeartbeatConfig.model_dump() uses Python names unless by_alias is set.
+        for field, value in (
+            ("timeout_seconds", 0),
+            ("timeout_seconds", 3601),
+            ("active_hours", []),
+            ("active_hours", {"start": 8}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.set_heartbeat({"enabled": True, field: value})
+                result = self.run_workspace_cli("--working-dir", str(self.root))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("heartbeat." + field, result.stdout)
+
+    def test_model_names_keep_coercion_and_active_window_warnings(self):
+        self.set_heartbeat({
+            "enabled": True, "timeout_seconds": "300.0", "active_hours": {"end": "25:00"},
+        })
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertTrue(any("active_hours.end" in w for w in info["warnings"]), info)
+
+    def test_explicit_heartbeat_aliases_win_even_when_null(self):
+        self.set_heartbeat({
+            "enabled": True, "timeoutSeconds": 300, "timeout_seconds": 0,
+            "activeHours": None, "active_hours": {"start": 8},
+        })
+        problems, info = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertEqual(problems, [])
+        self.assertEqual(info["warnings"], [])
+        self.set_heartbeat({"enabled": True, "timeoutSeconds": None, "timeout_seconds": 300})
+        problems, _ = self.mod.check_heartbeat(str(self.root), "default")
+        self.assertTrue(any("heartbeat.timeoutSeconds" in p for p in problems), problems)
+
     def test_upstream_fallbacks_are_warnings_not_failures(self):
         self.set_heartbeat({"enabled": True, "target": "mail"})
         problems, info = self.mod.check_heartbeat(str(self.root), "default")
