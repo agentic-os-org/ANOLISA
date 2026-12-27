@@ -2313,12 +2313,14 @@ class OpenClawExternalAgent(BaseAgent):
 
         payloads = data.get("payloads")
         if isinstance(payloads, list):
+            # A fenced command may span blocks. Keep indentation inside
+            # the reply and trim outer whitespace only after joining.
             texts = []
             for item in payloads:
                 if isinstance(item, dict):
                     text = item.get("text")
                     if isinstance(text, str) and text.strip():
-                        texts.append(text.strip())
+                        texts.append(text.strip("\r\n"))
                         continue
                     # Some replies carry only structured content. Read
                     # visible text once, excluding reasoning and tool data.
@@ -2329,9 +2331,9 @@ class OpenClawExternalAgent(BaseAgent):
                                 continue
                             value = block.get("text")
                             if isinstance(value, str) and value.strip():
-                                texts.append(value.strip())
+                                texts.append(value.strip("\r\n"))
             if texts:
-                return "\n".join(texts)
+                return "\n".join(texts).strip()
         return None
 
     @staticmethod

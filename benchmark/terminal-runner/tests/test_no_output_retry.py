@@ -872,3 +872,18 @@ def test_visible_content_blocks_drive_the_trial(runner: Any) -> None:
 def test_content_does_not_repeat_flat_text(runner: Any) -> None:
     item = {"text": "ok", "content": [{"type": "text", "text": "ok"}]}
     assert runner.OpenClawExternalAgent._extract_final_text({"payloads": [item]}) == "ok"
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_split_command_keeps_heredoc_indentation(runner: Any, structured: bool) -> None:
+    lines = ["```bash\npython - <<'PY'\nif True:", "    print('ok')", "PY\n```"]
+    if structured:
+        payloads = [{"content": [{"type": "text", "text": line} for line in lines]}]
+    else:
+        payloads = [{"text": line} for line in lines]
+    result, _ = _run_loop(
+        runner, [(0, json.dumps({"payloads": payloads}), ""), _reply("TASK_COMPLETE")]
+    )
+    assert [row["command"] for row in result["harbor_executions"]] == [
+        "python - <<'PY'\nif True:\n    print('ok')\nPY"
+    ]
