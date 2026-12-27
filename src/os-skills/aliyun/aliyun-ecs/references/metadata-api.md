@@ -10,9 +10,10 @@ ECS Metadata 是阿里云 ECS 实例内置的一个 HTTP 服务，用于提供�
 
 | 版本 | 端点 URL | 说明 |
 |------|----------|------|
-| V1 | `http://100.100.100.200/` | 简化访问，无需 token |
-| V2 | `http://100.100.100.200/latest/meta-data/` | 需要 IMDSv2 token，更安全 |
-| 兼容 | `http://169.254.169.254/` | AWS 兼容端点 |
+| V1 | `http://100.100.100.200/latest/meta-data/` | 无需 token，直接访问 |
+| V2 | `http://100.100.100.200/latest/meta-data/` | 需要 `X-aliyun-ecs-metadata-token` 请求头，更安全 |
+
+> V1 和 V2 使用相同的 metadata 路径；V2 的区别是先在 `PUT http://100.100.100.200/latest/api/token` 获取 token，再在请求头中携带。`169.254.169.254` 是 AWS/GCP/Azure 的链路本地 metadata 地址，不是阿里云 ECS metadata 端点。
 
 ---
 
@@ -65,6 +66,16 @@ curl http://100.100.100.200/latest/meta-data/source-address       # 请求源地
 
 ```bash
 curl http://100.100.100.200/latest/meta-data/
+```
+
+## 使用脚本获取
+
+```bash
+# V1（默认）
+./scripts/get-metadata.sh instance-id
+
+# IMDSv2
+./scripts/get-metadata.sh --v2 instance-id
 ```
 
 ---
