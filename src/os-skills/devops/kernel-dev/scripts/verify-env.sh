@@ -39,17 +39,17 @@ FAIL=0
 WARN=0
 
 check_pass() {
-    echo -e "  ${GREEN}✓${NC} $1"
+    printf '  %b✓%b %s\n' "$GREEN" "$NC" "$1"
     ((PASS++))
 }
 
 check_fail() {
-    echo -e "  ${RED}✗${NC} $1"
+    printf '  %b✗%b %s\n' "$RED" "$NC" "$1"
     ((FAIL++))
 }
 
 check_warn() {
-    echo -e "  ${YELLOW}⚠${NC} $1"
+    printf '  %b⚠%b %s\n' "$YELLOW" "$NC" "$1"
     ((WARN++))
 }
 
@@ -106,7 +106,7 @@ echo "========================================"
 echo ""
 
 # Step 1: System Information
-echo -e "${BLUE}Step 1: System Information${NC}"
+printf '%bStep 1: System Information%b\n' "$BLUE" "$NC"
 ARCH=""
 ARCH_OK=0
 if ARCH=$(LC_ALL=C uname -m 2>/dev/null); then
@@ -155,7 +155,7 @@ if PKG_MGR=$(detect_package_query_manager); then
 fi
 
 # Step 2: Required Packages
-echo -e "${BLUE}Step 2: Required Packages${NC}"
+printf '%bStep 2: Required Packages%b\n' "$BLUE" "$NC"
 if [ -z "$PKG_MGR" ]; then
     check_fail "rpm command not found (cannot verify installed packages; install dpkg-query or rpm)"
 elif [ "$PKG_MGR" = apt-get ] && [ -z "$DEB_ARCH" ]; then
@@ -184,7 +184,7 @@ fi
 echo ""
 
 # Step 3: Kernel Development Packages
-echo -e "${BLUE}Step 3: Kernel Development Packages${NC}"
+printf '%bStep 3: Kernel Development Packages%b\n' "$BLUE" "$NC"
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     if [ "$PKG_MGR" = apt-get ]; then
         check_fail "linux-headers (running kernel version unavailable)"
@@ -216,7 +216,7 @@ fi
 echo ""
 
 # Step 4: Kernel Build Directory
-echo -e "${BLUE}Step 4: Kernel Build Directory${NC}"
+printf '%bStep 4: Kernel Build Directory%b\n' "$BLUE" "$NC"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
@@ -278,7 +278,7 @@ fi
 echo ""
 
 # Step 5: Compiler
-echo -e "${BLUE}Step 5: Compiler${NC}"
+printf '%bStep 5: Compiler%b\n' "$BLUE" "$NC"
 if command -v gcc &>/dev/null; then
     if ! GCC_VERSION=$(version_line gcc); then
         check_fail "gcc --version failed"
@@ -316,7 +316,7 @@ fi
 echo ""
 
 # Step 6: Build Tools
-echo -e "${BLUE}Step 6: Build Tools${NC}"
+printf '%bStep 6: Build Tools%b\n' "$BLUE" "$NC"
 if command -v make &>/dev/null; then
     make_banner='^(GNU )?Make[[:space:]]+([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
     if ! MAKE_VERSION=$(version_line make); then
@@ -362,7 +362,7 @@ fi
 echo ""
 
 # Step 7: Kernel Headers
-echo -e "${BLUE}Step 7: Kernel Headers${NC}"
+printf '%bStep 7: Kernel Headers%b\n' "$BLUE" "$NC"
 HEADER_COUNT=0
 if [ -d "$KERNEL_HEADERS_DIR" ] && [ -r "$KERNEL_HEADERS_DIR" ] && [ -x "$KERNEL_HEADERS_DIR" ]; then
     shopt -s nullglob
@@ -387,7 +387,7 @@ fi
 echo ""
 
 # Step 8: Test Compilation
-echo -e "${BLUE}Step 8: Test Compilation${NC}"
+printf '%bStep 8: Test Compilation%b\n' "$BLUE" "$NC"
 if [ "$KERNEL_VER_VALID" -ne 1 ]; then
     check_fail "Skipping test compilation (running kernel version unavailable)"
 elif [ "$BUILD_DIR_VALID" -ne 1 ]; then
@@ -463,19 +463,19 @@ echo ""
 echo "========================================"
 echo "  Summary"
 echo "========================================"
-echo -e "  ${GREEN}Passed:${NC}   $PASS"
-echo -e "  ${RED}Failed:${NC}   $FAIL"
-echo -e "  ${YELLOW}Warnings:${NC} $WARN"
+printf '  %bPassed:%b   %s\n' "$GREEN" "$NC" "$PASS"
+printf '  %bFailed:%b   %s\n' "$RED" "$NC" "$FAIL"
+printf '  %bWarnings:%b %s\n' "$YELLOW" "$NC" "$WARN"
 echo ""
 
 if [ $FAIL -eq 0 ]; then
-    echo -e "${GREEN}✓ Environment is ready for kernel development!${NC}"
+    printf '%b✓ Environment is ready for kernel development!%b\n' "$GREEN" "$NC"
     echo ""
     echo "Next steps:"
     echo "  cd examples/hello_module && make"
     exit 0
 else
-    echo -e "${RED}✗ Environment has issues. Please fix the failed checks.${NC}"
+    printf '%b✗ Environment has issues. Please fix the failed checks.%b\n' "$RED" "$NC"
     echo ""
     echo "To fix automatically:"
     echo "  sudo ./scripts/install-deps.sh"
