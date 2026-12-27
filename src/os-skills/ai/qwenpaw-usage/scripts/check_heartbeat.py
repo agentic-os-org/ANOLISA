@@ -185,25 +185,33 @@ def _validate_heartbeat(heartbeat):
         problems.append("heartbeat.target must be a string; got %r" % (target,))
     elif target.strip().lower() not in TARGETS:
         warnings.append("heartbeat.target is %r; QwenPaw only dispatches for last or inbox and falls back to main" % (target,))
-    timeout = heartbeat.get("timeoutSeconds", 300)
+    # HeartbeatConfig accepts field names, but an explicit alias wins even for null.
+    timeout_key = "timeoutSeconds" if "timeoutSeconds" in heartbeat else "timeout_seconds"
+    timeout = heartbeat.get(timeout_key, 300)
     seconds = _coerce_timeout(timeout)
     if seconds is None or not 1 <= seconds <= MAX_TIMEOUT_SECONDS:
-        problems.append("heartbeat.timeoutSeconds must be an integer in 1..%d; got %r" % (MAX_TIMEOUT_SECONDS, timeout))
-    active = heartbeat.get("activeHours")
+        problems.append("heartbeat.%s must be an integer in 1..%d; got %r" % (
+            timeout_key, MAX_TIMEOUT_SECONDS, timeout,
+        ))
+    active_key = "activeHours" if "activeHours" in heartbeat else "active_hours"
+    active = heartbeat.get(active_key)
     if active is not None:
         if not isinstance(active, dict):
-            problems.append("heartbeat.activeHours must be an object or null")
+            problems.append("heartbeat.%s must be an object or null" % active_key)
         else:
             for key, default in (("start", "08:00"), ("end", "22:00")):
                 value = active.get(key, default)
+                path = "heartbeat.%s.%s" % (active_key, key)
                 if not isinstance(value, str):
-                    problems.append("heartbeat.activeHours.%s must be a string; got %r" % (key, value))
+                    problems.append("%s must be a string; got %r" % (path, value))
                 else:
                     parsed = _parse_active_time(value)
                     if parsed is _OVERFLOW:
-                        problems.append("heartbeat.activeHours.%s overflows time range; got %r" % (key, value))
+                        problems.append("%s overflows time range; got %r" % (path, value))
                     elif parsed is None:
-                        warnings.append("heartbeat.activeHours.%s is %r; QwenPaw cannot parse it and ignores the active-hours window" % (key, value))
+                        warnings.append(
+                            "%s is %r; QwenPaw cannot parse it and ignores the active-hours window" % (path, value)
+                        )
     return problems, warnings
 
 
