@@ -248,6 +248,36 @@ def _read_saved_json(path: Path, error: str) -> Any:
         raise PredictionInputError(error) from exc
 
 
+def _check_report_owner(report: Path, model: str, run_id: str, *, reserve: bool) -> None:
+    """Keep the original pair because the harness filename loses both slash and dot boundaries."""
+    owners = report.parent / ".report-owners"
+    record = owners / report.name
+    identity = json.JSONEncoder().encode([model, run_id]).encode("ascii")
+    remedy = "Use a different --run-id or --output directory."
+    error = f"Cannot verify the owner of report {report.name}. {remedy}"
+    try:
+        if reserve:
+            owners.mkdir(parents=True, exist_ok=True)
+        elif not os.path.lexists(record):
+            return
+        if not stat.S_ISDIR(owners.lstat().st_mode):
+            raise PredictionInputError(error)
+        if reserve:
+            try:
+                with record.open("xb") as stream:
+                    stream.write(identity)
+                return
+            except FileExistsError:
+                pass  # Check the winning reservation, including concurrent first runs.
+        info = record.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise PredictionInputError(error)
+        if info.st_size != len(identity) or record.read_bytes() != identity:
+            raise PredictionInputError(f"The report {report.name} is reserved for another model or run. {remedy}")
+    except OSError as exc:
+        raise PredictionInputError(error) from exc
+
+
 def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str) -> None:
     """Check the run-wide grading source before SWE-bench overwrites its metadata."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
@@ -739,6 +769,9 @@ def run_evaluation(
     model = next(iter(predictions.values()))["model_name_or_path"]
     report = output_dir / f"{model.replace('/', '__')}.{run_id}.json"
     _verify_report_destination(report, preds_path, Path(source))
+    # Reject collisions before binding a local dataset, but only reserve a
+    # new name after validating the dataset and any completed patches.
+    _check_report_owner(report, model, run_id, reserve=False)
     # SWE-bench passes Parquet paths to Datasets as glob patterns and records
     # that argument in run.json. Hash the literal file, not the pattern.
     dataset_name = glob.escape(source) if source.endswith(".parquet") else source
@@ -753,6 +786,7 @@ def run_evaluation(
         payload = _encode_normalized_predictions(predictions, preds_path)
         del predictions
         _check_local_dataset(output_dir, run_id, source, split, set(instance_ids))
+        _check_report_owner(report, model, run_id, reserve=True)
 
         from swebench import run_evaluation as swebench_run_evaluation
 

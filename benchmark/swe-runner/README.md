@@ -675,6 +675,14 @@ the report would overwrite the predictions or a local dataset. The runner
 reserves `predictions.normalized.json` regardless of case. You can refresh an
 existing report if it is a separate regular file. Report symlinks are refused.
 
+Before grading, the runner records the original model name and run ID under
+`.report-owners/` in the evaluation directory. Keep this directory with the
+reports. For example, model `agent.v2` with run ID `test` and model `agent`
+with run ID `v2.test` both produce `agent.v2.test.json`. Only the original
+pair can reuse a reserved name, even after an interrupted run. Older reports
+have no ownership record. Check their origin before the first rerun or use
+a fresh output directory.
+
 When `--subset` points to a local dataset, a relative or `~/` home-prefixed
 path is expanded and resolved from the directory where you invoke the command,
 including when `--output` is elsewhere.
