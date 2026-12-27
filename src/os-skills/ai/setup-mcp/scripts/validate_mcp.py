@@ -668,8 +668,12 @@ def _valid_remote_host(parts) -> bool:
         decoded_host = unquote(host, errors="strict")
     except UnicodeDecodeError:
         return False
-    return not _FORBIDDEN_DOMAIN_CHAR.search(decoded_host) and not any(
-        char.isspace() for char in decoded_host
+    # WHATWG URL parsers IDNA-map the host before the forbidden host code
+    # point check, so fullwidth forms such as U+FF3B "[" become forbidden
+    # ASCII characters. NFKC folds those fullwidth variants the same way.
+    mapped_host = unicodedata.normalize("NFKC", decoded_host)
+    return not _FORBIDDEN_DOMAIN_CHAR.search(mapped_host) and not any(
+        char.isspace() for char in mapped_host
     )
 
 

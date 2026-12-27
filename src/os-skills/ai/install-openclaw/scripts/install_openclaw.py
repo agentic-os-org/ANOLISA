@@ -690,7 +690,11 @@ def validate_base_url(value, flag="--base-url"):
                 f"Invalid value for {flag}: could not parse URL {display_url!r} (invalid percent-encoding in host). "
                 "Pass a valid http:// or https:// endpoint URL."
             ) from exc
-        if _FORBIDDEN_HOST_CHAR.search(decoded_host):
+        # WHATWG URL parsers IDNA-map the host before the forbidden host code
+        # point check, so fullwidth forms such as U+FF3B "[" become forbidden
+        # ASCII characters. NFKC folds those fullwidth variants the same way.
+        mapped_host = unicodedata.normalize("NFKC", decoded_host)
+        if _FORBIDDEN_HOST_CHAR.search(mapped_host):
             raise SystemExit(
                 f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden character in host). "
                 "Pass a valid http:// or https:// endpoint URL."
