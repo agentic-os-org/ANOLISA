@@ -31,6 +31,7 @@ lifecycle: production
   - `NAME`、`PRETTY_NAME` 和 `VARIANT` 按独立词匹配，`CPE_NAME` 按冒号分隔的完整字段匹配。独立词两侧可以是空格、括号、连字符、斜杠、逗号或方括号等非字母、数字或下划线字符，例如 `Alibaba Cloud Linux (alinux) 4.0`、`Cloud-ALNX4`、`[Alinux] 4` 可匹配，`AlmaLinux 9.5` 和 `AlinuxBox` 不匹配。
   - 只要 `ID`、`ID_LIKE`、`VARIANT_ID` 或 `CPE_NAME` 中有非空值，就以这些明确身份字段为准，不再参考显示名称。例如 `ID=almalinux` 搭配 `PRETTY_NAME="AlmaLinux (Alinux-compatible)"` 不匹配，`setup.sh` 仍会要求确认。
 - `setup.sh` 的 build 目录校验与 `check-env.sh`/`install-deps.sh` 对齐：目录不可搜索（缺 `-r`/`-x`）、Kbuild `Makefile` 不可读或软链断裂时输出明确诊断并以非 0 退出，不再打印 `Setup Complete`；与 `73c0ffaaf`（只修了 check-env.sh）的判定一致。`build-kernel.sh` 复用的内核源缓存同样要求目录可读可搜索、`Makefile` 可读，否则从已缓存 tarball 重新解压
+- `setup.sh` 用 `printf` 原样打印检测到的 gcc、make、kmod 版本行和不支持的架构名，不会把其中的反斜杠转义解释为控制字符；版本输出里的 `\c`、`\n` 或反斜杠转义的 ANSI 序列不会截断状态行或注入终端控制字符
 - 刷新上游内核源码时，脚本先在临时目录内解压并检查 `Makefile`，再替换不完整的旧目录。解压时不会进入 `CDPATH` 指向的其他 `unpack` 目录。解压失败时旧目录保持原样。如果替换失败且无法自动恢复，请按错误信息给出的路径找回旧目录中的 `.config` 等文件。替换成功后旧目录会被清理，请事先备份本地修改。
 - `verify-env.sh` 在 Step 4 拒绝含换行符的 `KERNEL_BUILD_DIR`，并在构建目录缺失、软链断裂、不是目录、不可访问或 Kbuild `Makefile` 缺失/不可读时跳过 Step 8 编译；在切换至临时目录前将相对 `KERNEL_BUILD_DIR` 解析为绝对路径；Step 8 通过环境变量向静态 `Makefile` 传入 `KERNEL_DIR` 与 `M`（并对 `M` 中的 `$` 转义），避免路径中的 Make/Shell 元字符被求值或截断
 - `packages.sh` 为 `make`、`rpmbuild` 与 `sudo` 提供包装函数，在子 shell 中清除 `MAKEFLAGS`、`GNUMAKEFLAGS`、`MFLAGS`、`MAKEFILES`、`MAKEOVERRIDES`、`MAKELEVEL` 和 `MAKE` 后再调用真实命令，避免调用方的 make 环境把 `verify-env.sh` / `build-kernel.sh` 的内部编译变成 dry-run 或重定向到其他 makefile；`PATH`、`TMPDIR` 与调用方环境保持不变

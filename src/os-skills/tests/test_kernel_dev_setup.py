@@ -69,6 +69,7 @@ def build_env(
     with_gcc: bool,
     *,
     build_dir_mode: str = "dir",
+    uname_stub: str = UNAME_STUB,
     gcc_stub: str = GCC_STUB,
     make_stub: str = MAKE_STUB,
     kmod_stub: str = KMOD_STUB,
@@ -81,7 +82,7 @@ def build_env(
     bindir.mkdir()
 
     stubs = [
-        ("uname", UNAME_STUB),
+        ("uname", uname_stub),
         ("sudo", SUDO_STUB),
         *((mgr, PKG_MGR_STUB) for mgr in pkg_managers),
     ]
@@ -171,6 +172,7 @@ def run_setup(
     common_install_status: int = 0,
     kernel_install_status: int = 0,
     build_dir_mode: str = "dir",
+    uname_stub: str = UNAME_STUB,
     gcc_stub: str = GCC_STUB,
     make_stub: str = MAKE_STUB,
     kmod_stub: str = KMOD_STUB,
@@ -184,6 +186,7 @@ def run_setup(
         root,
         with_gcc,
         build_dir_mode=build_dir_mode,
+        uname_stub=uname_stub,
         gcc_stub=gcc_stub,
         make_stub=make_stub,
         kmod_stub=kmod_stub,
