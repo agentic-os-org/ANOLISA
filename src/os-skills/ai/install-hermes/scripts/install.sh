@@ -1491,14 +1491,30 @@ install_python_packages() {
                         log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
                     fi
                 else
-                    log_info "sudo is needed ONLY to install build tools (build-essential, python3-dev, libffi-dev) via apt."
-                    log_info "Hermes Agent itself does not require or retain root access."
-                    if prompt_yes_no "Install build tools?" "yes"; then
-                        if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
-                            log_success "Build tools installed"
-                        else
-                            log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                    if [ "${IS_INTERACTIVE:-}" = true ]; then
+                        log_info "sudo is needed ONLY to install build tools (build-essential, python3-dev, libffi-dev) via apt."
+                        log_info "Hermes Agent itself does not require or retain root access."
+                        if prompt_yes_no "Install build tools?" "yes"; then
+                            if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; then
+                                log_success "Build tools installed"
+                            else
+                                log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                            fi
                         fi
+                    elif declare -F can_use_tty >/dev/null 2>&1 && can_use_tty; then
+                        # Non-interactive stdin (e.g. curl | bash) with a controlling terminal.
+                        log_info "sudo is needed ONLY to install build tools (build-essential, python3-dev, libffi-dev) via apt."
+                        log_info "Hermes Agent itself does not require or retain root access."
+                        if prompt_yes_no "Install build tools?" "yes"; then
+                            if { sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1; } < /dev/tty; then
+                                log_success "Build tools installed"
+                            else
+                                log_warn "Failed to install build tools (build-essential, python3-dev, libffi-dev)"
+                            fi
+                        fi
+                    else
+                        log_warn "Non-interactive mode and no terminal available — cannot install build tools (build-essential, python3-dev, libffi-dev)"
+                        log_info "Install manually after setup completes: sudo apt-get update && sudo apt-get install -y build-essential python3-dev libffi-dev"
                     fi
                 fi
             else

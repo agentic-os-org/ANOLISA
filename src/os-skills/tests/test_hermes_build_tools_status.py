@@ -44,6 +44,7 @@ uv_stub() { return 0; }
                 "PATH": os.environ["PATH"],
                 "INSTALL_DIR": str(project),
                 "INSTALL_MINIMAL": "true",
+                "IS_INTERACTIVE": "true",
                 "DISTRO": "ubuntu",
                 "USE_VENV": "false",
                 "PYTHON_PATH": "python3",
