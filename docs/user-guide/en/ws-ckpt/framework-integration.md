@@ -93,7 +93,8 @@ OpenClaw checkpoints and Hermes automatic checkpoints require the
 ws-ckpt CLI 0.8.0 or later. After upgrading, restart the agent to refresh
 the cached version check. If the workspace is empty, the plugin reports
 the reason for skipping the checkpoint. If the outcome is unknown after
-a lost reply, the snapshot may already exist. Check its ID with
+a lost reply, the snapshot may already exist. Hermes includes the requested
+snapshot ID in the warning. Check for that ID with
 `ws-ckpt list -w <workspace>` before retrying. OpenClaw only adds
 confirmed snapshots to its workspace cache.
 

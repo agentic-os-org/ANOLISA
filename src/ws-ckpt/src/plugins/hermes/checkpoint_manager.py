@@ -330,7 +330,7 @@ def _checkpoint_result(output: CommandOutput, snapshot_id: str) -> CheckpointRes
         reply = None
     unknown = (
         "Checkpoint outcome unknown. The snapshot may exist. "
-        "Check ws-ckpt list before retrying."
+        f"Look for {snapshot_id!r} in ws-ckpt list -w <workspace> before retrying."
     )
     if isinstance(reply, dict) and reply.get("schema") == "ws-ckpt.checkpoint.v1":
         status = reply.get("status")
