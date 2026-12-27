@@ -515,6 +515,9 @@ skill 目录名。输出会列出两侧选中的副本（来源、包 ID 与声�
 `unavailable`，属于 `unknown`，不能当作空选择；两份成功报告均为 `not_discovered`
 时，才表示两侧都没有选中副本。脚本只读，不会自动重启挂载。
 
+标准输出采用 ASCII 编码时，脚本会转义文本报告中的非 ASCII 字符。要获取原始路径和
+名称，请用 `--format json` 输出并解析 JSON。UTF-8 输出会直接显示这些字符。
+
 ### validate
 
 ```bash

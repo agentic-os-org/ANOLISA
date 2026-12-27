@@ -182,6 +182,9 @@ python3 <skill_dir>/scripts/compare_skill_sources.py \
 `not_discovered` 时才表示两侧都没有选中副本。配置与运行查询都成功但存在生成的
 `virtual` 条目时同样返回 `unknown`。
 
+标准输出采用 ASCII 编码时，文本报告会转义非 ASCII 字符。需要原始路径或名称时，
+请用 `--format json` 输出并解析 JSON。
+
 ---
 
 ### STEP 5：卸载

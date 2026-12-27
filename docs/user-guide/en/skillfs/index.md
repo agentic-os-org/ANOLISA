@@ -585,6 +585,10 @@ empty selection. Two successful reports both reporting `not_discovered` mean
 that neither side selected a copy. The helper is read-only and does not
 automatically restart the mount.
 
+On ASCII standard output, the helper escapes non-ASCII characters in text
+reports. Use `--format json` and parse the report to recover the original
+paths and names. UTF-8 output displays them directly.
+
 ### validate
 
 ```bash

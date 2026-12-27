@@ -874,6 +874,46 @@ class TestUnknownObservations(CompareSkillSourcesTestCase):
 
 
 class TestOutputContract(CompareSkillSourcesTestCase):
+    def test_unicode_config_path_on_ascii_and_utf8_stdout(self) -> None:
+        self.set_responses(response(config_report()), response(runtime_report()))
+        path = "café-配置-\U0001f30d.toml"
+        escaped = r"caf\xe9-\u914d\u7f6e-\U0001f30d.toml"
+        args = ("--config", path, "--skill", "review", "--skillfs", str(self.fake))
+        for encoding in ("ascii", "utf-8"):
+            env = {"PYTHONIOENCODING": encoding}
+            with self.subTest(encoding=encoding, output="json"):
+                proc = self.run_raw(*args, "--format", "json", env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                data = json.loads(proc.stdout)
+                self.assertEqual(data["config"], path)
+                self.assertEqual(data["verdict"], "match")
+                if encoding == "utf-8":
+                    self.assertIn(path, proc.stdout)
+            with self.subTest(encoding=encoding, output="text"):
+                proc = self.run_raw(*args, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                expected = path if encoding == "utf-8" else escaped
+                self.assertIn(f"Configuration: {expected}", proc.stdout)
+                self.assertIn("Verdict: match", proc.stdout)
+
+    def test_ascii_stdout_preserves_unknown_json_for_missing_cli(self) -> None:
+        proc = self.run_raw(
+            "--config",
+            "配置.toml",
+            "--skill",
+            "review",
+            "--skillfs",
+            str(self.root / "missing"),
+            "--format",
+            "json",
+            env={"PYTHONIOENCODING": "ascii"},
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr, "")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["verdict"], "unknown")
+        self.assertEqual(data["config"], "配置.toml")
+
     def test_json_output_contract(self) -> None:
         self.set_responses(
             response(config_report(selected=copy_report(TEAM))),

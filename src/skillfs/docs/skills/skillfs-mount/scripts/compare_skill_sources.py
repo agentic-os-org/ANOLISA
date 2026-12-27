@@ -727,10 +727,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--skillfs must not be empty")
 
     result = compare_skill_sources(args.skillfs, args.config, args.skill)
+    escape_unicode = sys.stdout.encoding not in (None, "utf-8")
     if args.format == "json":
-        json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
+        # Let JSON escape Unicode before streaming. Text backslash escapes
+        # such as \xNN and \UXXXXXXXX are not valid JSON.
+        json.dump(result, sys.stdout, indent=2, ensure_ascii=escape_unicode)
         sys.stdout.write("\n")
     else:
+        if escape_unicode:
+            sys.stdout.reconfigure(errors="backslashreplace")
         sys.stdout.write(render_text(result))
     return 1 if result["verdict"] == "unknown" else 0
 
