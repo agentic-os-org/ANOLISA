@@ -941,8 +941,9 @@ def _convert_guide(html: str) -> str:
         convert_sub = convert_sup
 
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            in_cell = el.find_parent(["td", "th"]) is not None
             body = text.strip("\n")
-            if el.find_parent(["td", "th"]) and "\n" in body:
+            if in_cell and "\n" in body:
                 # markdownify's convert_td flattens every newline to a space.
                 # Keep each code line in its own inline span, separated by
                 # literal br tags, so the boundary survives the table row.
@@ -962,9 +963,13 @@ def _convert_guide(html: str) -> str:
                             ).strip()
                         )
                 return "<br>".join(parts)
-            if "```" not in text:
+            if not text or (in_cell and "```" not in text):
                 return super().convert_pre(el, text, *args, **kwargs)
-            fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
+            # markdownify strips final spaces, which can turn an escaped space
+            # into a shell line continuation. Keep block text verbatim.
+            fence = "```"
+            if fence in text:
+                fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
             language = _fence_language(el)
             # Only add the newline needed to put the closing fence on its own line.
             body = text if text.endswith("\n") else text + "\n"
