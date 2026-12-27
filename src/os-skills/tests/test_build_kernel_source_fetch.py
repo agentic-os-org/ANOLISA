@@ -39,6 +39,69 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             timeout=30,
         )
 
+    def test_relative_log_survives_upstream_build_install_and_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            source = root / "source tree/linux-6.12.9"
+            source.mkdir(parents=True)
+            (source / "Makefile").touch()
+            (source.parent / "linux-6.12.9.tar.xz").write_bytes(b"cached")
+            (root / "logs").mkdir()
+            result = self._run_bash(
+                f"""
+                cd "{root}"
+                WORK_DIR="source tree"
+                LOG_FILE="logs/build log"
+                source "{SCRIPT}"
+                KERNEL_VERSION=6.12.9
+                IMAGE_TARGET=bzImage
+                SUDO_CMD=""
+                wget() {{ return 90; }}
+                make() {{ echo "phase $*"; }}
+                update_grub_config() {{ :; }}
+                ps() {{ :; }}
+                (build_upstream) >/dev/null
+                (install_kernel upstream 6.12.9) >/dev/null
+                show_status
+                """
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            log = (root / "logs/build log").read_text()
+            self.assertIn("phase defconfig", log)
+            self.assertIn("phase modules_install", log)
+            self.assertIn("phase install", result.stdout)
+            self.assertFalse((source / "logs").exists())
+
+    def test_relative_srpm_topdir_and_log_use_invocation_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            top = root / "rpmbuild"
+            (top / "SRPMS").mkdir(parents=True)
+            (top / "SPECS").mkdir()
+            (top / "SRPMS/kernel-6.6.102-5.2.alnx4.src.rpm").write_bytes(b"cached")
+            result = self._run_bash(
+                f"""
+                cd "{root}"
+                OUTPUT_DIR=rpmbuild
+                LOG_FILE=build.log
+                source "{SCRIPT}"
+                KERNEL_VERSION=6.6.102-5.2.alnx4
+                yumdownloader() {{ return 90; }}
+                rpm() {{
+                    case "$1" in
+                        -qp) echo "kernel-6.6.102-5.2.alnx4:1" ;;
+                        -qpl) echo kernel.spec ;;
+                    esac
+                }}
+                rpmbuild() {{ echo "$*"; }}
+                build_srpm
+                """
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"_topdir {top}", result.stdout)
+            self.assertIn("-bc kernel.spec", (root / "build.log").read_text())
+            self.assertFalse((top / "SPECS/build.log").exists())
+
     def test_build_srpm_resolves_default_latest_to_running_kernel(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
