@@ -28,18 +28,20 @@ def ipv4(address: str) -> Tuple[int, int, int, str, Tuple[str, int]]:
 
 class NumericIPv4Test(unittest.TestCase):
     def run_helper(
-        self, *args: str, reply: str = "dir\n/srv/data\n"
+        self, *args: str, reply: bytes = b"dir\n/srv/data\n"
     ) -> Tuple[int, str, str]:
-        stdout, stderr = io.StringIO(), io.StringIO()
-        result = subprocess.CompletedProcess(["redis-cli"], 0, reply, "")
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        stderr = io.StringIO()
+        result = subprocess.CompletedProcess(["redis-cli"], 0, reply, b"")
         with patch.object(subprocess, "run", return_value=result) as cli:
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 code = helper.main(list(args))
+        stdout.flush()
         cli.assert_called_once()
         self.assertEqual(
             cli.call_args[0][0], ["redis-cli", *args, "--raw", "CONFIG", "GET", "dir"]
         )
-        return code, stdout.getvalue(), stderr.getvalue()
+        return code, stdout.buffer.getvalue().decode("utf-8"), stderr.getvalue()
 
     def test_loopback_forms_allow_local_disk_check(self) -> None:
         for host, address in (
@@ -151,7 +153,7 @@ class NumericIPv4Test(unittest.TestCase):
 
     def test_relative_path_skips_host_check(self) -> None:
         with patch.object(socket, "getaddrinfo") as resolve:
-            code, out, _ = self.run_helper("-h", "127.1", reply="dir\ndata\n")
+            code, out, _ = self.run_helper("-h", "127.1", reply=b"dir\ndata\n")
             self.assertEqual((code, out), (2, ""))
             resolve.assert_not_called()
 
