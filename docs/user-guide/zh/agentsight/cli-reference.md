@@ -823,4 +823,6 @@ python3 scripts/batch-analyze.py --dir /path/to/sessions --dim perf --binary tar
 
 运行 `scripts/benchmark/campaign/aggregate_report.py --campaign <campaign.json> --results <results>` 时还会导出 UTF-8 `run-inventory.csv`。清单包含 `runs/**/run-result.json` 下发现的 smoke、capacity、matrix、soak、recovery 和 fault 正式运行，按相对证据路径排序。列包含运行参数、harness 退出码、结论、缺失及失败门槛的 JSON 数组和 `result_path`；未提供的可选值留空。归档的不完整运行不在此清单内。既有汇总报告和原始证据保持不变。
 
+A/A 校准中，CPU 平均占用下降只反映两次测量的波动，不能据此认定优化有效。旧清单缺少 `frozen.comparison_mode` 时，报告沿用测试配置中的模式，默认是 A/B。若用 A/B 模板运行 A/A 校准，报告以清单记录的 A/A 为准。清单中的模式无效，或清单记录为 A/B 而配置指定 A/A 时，报告保留测量值，并在 `final-summary.json` 中将 `verdict` 设为 `INCONCLUSIVE`，将 `optimization_claim_allowed` 设为 `false`。
+
 资源报告可通过 `render_report.py --metrics <file.csv.gz>` 读取普通 CSV 或 gzip CSV。Campaign 恢复证据优先使用 `measurement/metrics.csv`，仅在普通文件缺失时使用 `measurement/metrics.csv.gz`。压缩文件沿用相同列和计算方式；损坏的压缩输入仍会报错。

@@ -846,6 +846,28 @@ def matrix_comparison_lines(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _read_report_manifest(
+    path: Path, configured_mode: str, issues: list[str]
+) -> tuple[dict[str, Any], str]:
+    """Read the manifest and resolve the mode used to label the measurements."""
+    manifest = read_json(path)
+    frozen = manifest.get("frozen", {})
+    if not isinstance(frozen, dict):
+        issues.append("manifest frozen inputs must be an object")
+        return {**manifest, "frozen": {}}, configured_mode
+
+    # --allow-identical-versions can turn an A/B template into a calibration.
+    # The runner never performs the reverse conversion.
+    mode = frozen.get("comparison_mode", configured_mode)
+    if mode not in ("aa_calibration", "ab_comparison"):
+        issues.append("invalid frozen comparison_mode")
+        return manifest, configured_mode
+    if configured_mode == "aa_calibration" and mode != configured_mode:
+        issues.append("frozen comparison_mode contradicts the A/A campaign")
+        return manifest, configured_mode
+    return manifest, mode
+
+
 def write_final(
     results: Path,
     campaign_data: dict[str, Any],
@@ -865,7 +887,9 @@ def write_final(
     )
     if matrix_issue:
         issues.append(matrix_issue)
-    manifest = read_json(results / "manifest.json")
+    manifest, comparison_mode = _read_report_manifest(
+        results / "manifest.json", campaign_data.get("comparison_mode", "ab_comparison"), issues
+    )
     if manifest.get("_artifact_error"):
         issues.append("manifest could not be read; frozen inputs are unverified")
     host = manifest.get("host", {})
@@ -874,7 +898,6 @@ def write_final(
         issues.append("campaign SHA-256 does not match the frozen manifest")
     complete = not issues
     frozen_versions = frozen.get("versions", {})
-    comparison_mode = frozen.get("comparison_mode", "ab_comparison")
     aa_calibration = comparison_mode == "aa_calibration"
     comparison = comparison_summary(rows, capacities, items)
     capacity_lines = [
@@ -1040,7 +1063,7 @@ def write_final(
         "schema_version": 1,
         "verdict": "PASS" if complete else "INCONCLUSIVE",
         "comparison_mode": comparison_mode,
-        "optimization_claim_allowed": complete and not aa_calibration,
+        "optimization_claim_allowed": complete and comparison_mode == "ab_comparison",
         "issues": issues,
         "comparison": comparison,
     }
