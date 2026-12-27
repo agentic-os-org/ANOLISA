@@ -16,7 +16,7 @@ description: Search, install, uninstall, update and manage agent skills. Use whe
 
 ## ⚠️ 重要提醒：必须使用完整命令格式
 
-**强烈警告：以下所有命令都必须包含 `--dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com` 参数，否则可能无法获得完整或准确的结果。**
+**强烈警告：以下所有 skill 操作命令都必须包含 `--dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com` 参数，否则可能无法获得完整或准确的结果。`login`、`whoami` 等认证命令不需要这两个参数。**
 
 **错误示例：**
 ```bash
@@ -29,6 +29,15 @@ clawhub search <关键词>
 # ✅  正确 - 必须使用完整命令
 clawhub search <关键词> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
 ```
+
+也可以使用包装脚本自动补齐参数：
+
+```bash
+./scripts/clawhub.sh search <关键词>
+./scripts/clawhub.sh uninstall <slug> --yes
+```
+
+完整命令清单见 [references/command-reference.md](references/command-reference.md)。
 
 ## 前置条件（强制）
 
@@ -95,7 +104,7 @@ clawhub install <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawh
 ### 卸载 skill
 
 ```bash
-clawhub uninstall <slug> --dir ~/.copilot-shell/skills --yes
+clawhub uninstall <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --yes
 ```
 
 移除 skill 目录和 lockfile 记录。
@@ -103,7 +112,7 @@ clawhub uninstall <slug> --dir ~/.copilot-shell/skills --yes
 ### 查看已安装 skill
 
 ```bash
-clawhub list
+clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
 ```
 
 展示已安装的 skill 列表。
