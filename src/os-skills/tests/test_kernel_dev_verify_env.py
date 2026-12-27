@@ -135,8 +135,23 @@ def run_verify_env(
     probe=None,
     empty_module=False,
     make_log=None,
+    rpm_missing=(),
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
+    if rpm_missing:
+        rpm = bindir / "rpm"
+        cases = "".join(f"    {shlex.quote(pkg)}) exit 1 ;;\n" for pkg in rpm_missing)
+        rpm.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            f"{cases}"
+            "  esac\n"
+            "done\n"
+            "echo \"1.0.0\"\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
     if empty_module:
         make = bindir / "make"
         make.write_text(make.read_text().replace("echo module >", ": >"))
@@ -342,6 +357,20 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
                 proc = run_verify_env(root, self.bash, build_dir_mode=mode, make_log=log)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertFalse(log.exists(), f"make invoked for {mode}")
+
+    def test_missing_common_only_packages_fail_verification(self) -> None:
+        common_only = ("python3-devel", "git", "ccache", "dwarves", "wget", "curl")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_verify_env(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                rpm_missing=common_only,
+            )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        for pkg in common_only:
+            self.assertIn(f"{pkg} (missing)", proc.stdout)
+        self.assertNotIn("Environment is ready", proc.stdout)
 
     def test_failed_optional_tool_probes_warn_instead_of_passing(self) -> None:
         for tool, banner, status in (

@@ -161,7 +161,7 @@ if [ -z "$PKG_MGR" ]; then
 elif [ "$PKG_MGR" = apt-get ] && [ -z "$DEB_ARCH" ]; then
     check_fail "cannot determine native Debian package architecture (dpkg --print-architecture failed)"
 elif [ "$PKG_MGR" = apt-get ]; then
-    for pkg in "${PACKAGES[@]}"; do
+    for pkg in "${COMMON_PACKAGES[@]}"; do
         if is_dpkg_package_installed "$pkg" "$DEB_ARCH"; then
             check_pass "$pkg"
         else
@@ -169,7 +169,7 @@ elif [ "$PKG_MGR" = apt-get ]; then
         fi
     done
 else
-    for pkg in "${PACKAGES[@]}"; do
+    for pkg in "${COMMON_PACKAGES[@]}"; do
         rc=0
         VERSION=$(query_rpm_version "$pkg") || rc=$?
         if [ "$rc" -eq 0 ]; then

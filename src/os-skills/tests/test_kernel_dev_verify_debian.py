@@ -18,6 +18,8 @@ DEB_REQUIRED = {
     "gcc", "g++", "make", "binutils", "flex", "bison", "libelf-dev",
     "libssl-dev", "libncurses-dev", "bc", "pahole", "perl", "python3", "kmod",
 }
+DEB_COMMON_ONLY = {"python3-dev", "git", "ccache", "dwarves", "wget", "curl"}
+DEB_COMMON = DEB_REQUIRED | DEB_COMMON_ONLY
 REAL_TOOLS = ("dirname", "readlink", "mktemp", "cat", "rm", "grep", "cut", "head")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -87,7 +89,7 @@ class KernelDevVerifyDebianTests(unittest.TestCase):
             self.assertFalse(rpm_called.exists())
             self.assertNotIn("rpm command not found", plain)
             self.assertIn(f"✓ linux-headers-{DEB_KERNEL}", plain)
-            self.assertEqual(set(queried.read_text(encoding="utf-8").splitlines()), DEB_REQUIRED | {f"linux-headers-{DEB_KERNEL}"})
+            self.assertEqual(set(queried.read_text(encoding="utf-8").splitlines()), DEB_COMMON | {f"linux-headers-{DEB_KERNEL}"})
 
     def test_verify_env_rejects_foreign_arch_incomplete_and_missing_headers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,6 +107,22 @@ class KernelDevVerifyDebianTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             for pkg in ("libelf-dev", "make", "bison", f"linux-headers-{DEB_KERNEL}"):
                 self.assertIn(f"{pkg} (missing)", proc.stdout)
+
+    def test_verify_env_rejects_missing_common_only_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing = ("python3-dev", "git", "ccache", "dwarves", "wget", "curl")
+            cases = " ".join(f"{pkg}) exit 1 ;;" for pkg in missing)
+            env = _prepare_fixture(root, DEB_KERNEL, 'ID=ubuntu\nPRETTY_NAME="Ubuntu 24.04 LTS"\n', {
+                "apt-get": "#!/bin/sh\nexit 0\n",
+                "dpkg": '#!/bin/sh\n[ "$1" = "--print-architecture" ] && echo amd64\n',
+                "dpkg-query": f'#!/bin/sh\ncase "$3" in\n  {cases}\n  *) echo "amd64 ok installed" ;;\nesac\n',
+            })
+            proc = _run_cli(self.bash, VERIFY_ENV_SH, root, env)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            for pkg in missing:
+                self.assertIn(f"{pkg} (missing)", proc.stdout)
+            self.assertNotIn("Environment is ready", proc.stdout)
 
     def test_verify_and_check_env_agree_on_arch_and_missing_query_tools(self) -> None:
         cases = (
