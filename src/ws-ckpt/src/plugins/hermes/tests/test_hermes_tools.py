@@ -766,6 +766,33 @@ class TestHandleWsCkptConfig:
             assert hint in result["error"]
         cmd.assert_not_called()
 
+    @pytest.mark.parametrize("value", ["0d", "00H", "+0m", "0S", "000w", " 0d "])
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsDuration_rejects_zero(self, _ws, cmd, value: str) -> None:
+        result = json.loads(handle_ws_ckpt_config(
+            {"action": "update", "key": "maxSnapshotsDuration", "value": value}
+        ))
+        assert result["success"] is False
+        assert "greater than zero" in result["error"]
+        assert "unset" in result["error"]
+        assert "inherit-global" in result["error"]
+        assert "--disable-auto-cleanup" in result["error"]
+        assert 'Use "unset" to disable auto-cleanup' not in result["error"]
+        assert "auto-cleanup enabled" not in result["error"]
+        cmd.assert_not_called()
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_maxSnapshotsDuration_rejects_blank(self, _ws, cmd, value: str) -> None:
+        result = json.loads(handle_ws_ckpt_config(
+            {"action": "update", "key": "maxSnapshotsDuration", "value": value}
+        ))
+        assert result["success"] is False
+        assert "requires a value" in result["error"]
+        cmd.assert_not_called()
+
     @pytest.mark.parametrize("value", ["7d", "24h", "1s", "5m", "2w", "7D"])
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))

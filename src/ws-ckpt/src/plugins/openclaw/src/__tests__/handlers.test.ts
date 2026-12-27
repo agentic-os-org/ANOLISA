@@ -938,6 +938,22 @@ describe("handleConfig", () => {
     expect(promisifiedMock).not.toHaveBeenCalled();
   });
 
+  it.each(["0d", "00H", "+0m", "0S", "000w", " 0d "])(
+    "rejects zero retention duration %j before updating the policy",
+    async (value) => {
+      promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+      const r = await handleConfig("update", "maxSnapshotsDuration", value);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("greater than zero");
+      expect(r.text).toContain("unset");
+      expect(r.text).toContain("inherit-global");
+      expect(r.text).toContain("--disable-auto-cleanup");
+      expect(r.text).not.toContain('Use "unset" to disable auto-cleanup');
+      expect(r.text).not.toContain("auto-cleanup enabled");
+      expect(promisifiedMock).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects a numeric retention value from the registered config tool", async () => {
     const registerTool = vi.fn<OpenClawPluginApi["registerTool"]>();
     registerTools({ registerTool } as unknown as OpenClawPluginApi);
