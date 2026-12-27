@@ -54,8 +54,10 @@ class TestCrawlDocsNestedFences(unittest.TestCase):
         cases = [
             ("> ```bash", "> "),
             ("- ```bash", "  "),
+            ("   - ```bash", "      "),
             ("1. ```bash", "   "),
             ("> - ```bash", ">   "),
+            (">   - ```bash", ">      "),
             ("- > ```bash", "  > "),
             ("- - ```bash", "    "),
         ]

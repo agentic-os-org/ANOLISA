@@ -1241,11 +1241,13 @@ def _opening_fence(line: str) -> Optional[Tuple[str, str, list]]:
         if blockquote:
             prefixes.append(None)
             view = view[blockquote.end():]
+            leading = 0
             continue
         list_marker = re.match(r' {0,3}((?:[-*+]|\d+[.)]) +)', view)
         if list_marker:
-            prefixes.append(len(list_marker.group(1)))
+            prefixes.append(leading + list_marker.end())
             view = view[list_marker.end():]
+            leading = 0
             continue
         break
     leading = len(view) - len(view.lstrip(' '))
