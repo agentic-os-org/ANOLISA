@@ -90,7 +90,10 @@ def _parse_assistant_response(session_file: str) -> str:
         return session_order.message_text(msg)
 
     return session_order.latest_value(
-        session_file, reply, "",
+        session_file,
+        reply,
+        "",
+        compact=True,
         on_error=lambda exc: log(f"  [ERROR] Failed to parse session file: {exc}"),
     )
 

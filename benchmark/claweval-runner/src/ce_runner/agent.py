@@ -776,7 +776,7 @@ def _get_last_assistant_has_tool_calls(session_file: str) -> bool | None:
             return msg
         return None
 
-    latest = session_order.latest_value(session_file, turn, None)
+    latest = session_order.latest_value(session_file, turn, None, compact=True)
     if latest is None or latest["role"] == "user":
         return None
     # Check after ordering so a completed retry can supersede a failure.
@@ -791,7 +791,7 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
     messages = []
     timed = True
     try:
-        for instant, msg in session_order.dialogue_messages(session_file):
+        for instant, msg in session_order.dialogue_messages(session_file, compact=True):
             if instant is None:
                 timed = False
             if (
