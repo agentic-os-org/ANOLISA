@@ -861,9 +861,12 @@ describe("handleConfig", () => {
   });
 
   it("update maxSnapshotsNum success", async () => {
-    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const effective = { is_disabled: false, auto_cleanup_keep: { mode: "count", count: 7 } };
+    const stdout = JSON.stringify({ schema: "ws-ckpt-policy/v1", effective });
+    promisifiedMock.mockResolvedValue({ stdout, stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsNum", "7");
     expect(r.isError).toBe(false);
+    expect(r.text).toContain("(auto-cleanup enabled, keep 7)");
     expect(promisifiedMock.mock.calls[0][1]).toEqual([
       "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7",
     ]);
@@ -950,19 +953,31 @@ describe("handleConfig", () => {
     expect(promisifiedMock).not.toHaveBeenCalled();
   });
 
-  it.each(["7d", "24h", "1s", "5m", "2w", "7D", " 7d "])("forwards retention duration %j", async (value) => {
-    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+  it.each(["7d", "24h", "1.5d", "1s", "5m", "2w", "7D", " 7d "])("forwards retention duration %j", async (value) => {
+    const effective = { is_disabled: false, auto_cleanup_keep: { mode: "age", raw: value.trim() } };
+    const stdout = JSON.stringify({ schema: "ws-ckpt-policy/v1", effective });
+    promisifiedMock.mockResolvedValue({ stdout, stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsDuration", value);
     expect(r.isError).toBe(false);
+    expect(r.text).toContain(`(auto-cleanup enabled, keep ${value.trim()})`);
     expect(promisifiedMock.mock.calls[0][1]).toEqual([
       "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", value.trim(),
     ]);
+  });
+
+  it("reports enabled for a positive effective duration", async () => {
+    const effective = { is_disabled: false, auto_cleanup_keep: { mode: "age", raw: "7d" } };
+    const stdout = JSON.stringify({ schema: "ws-ckpt-policy/v1", effective });
+    promisifiedMock.mockResolvedValue({ stdout, stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
+    expect(r.text).toContain("(auto-cleanup enabled, keep 7d)");
   });
 
   it("update maxSnapshotsDuration unset", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsDuration", "unset");
     expect(r.isError).toBe(false);
+    expect(r.text).toContain("Cleared: maxSnapshotsDuration unset");
     expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
   });
 
@@ -984,6 +999,7 @@ describe("handleConfig", () => {
     promisifiedMock.mockRejectedValue(err);
     const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
     expect(r.isError).toBe(true);
+    expect(r.text).toBe("Failed to configure workspace: error");
   });
 
   it("set alias works like update", async () => {

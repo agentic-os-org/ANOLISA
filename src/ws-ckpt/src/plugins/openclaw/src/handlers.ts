@@ -370,6 +370,36 @@ export async function handleStatus(): Promise<{ text: string; isError: boolean }
   return { text: statusText, isError: !result.success };
 }
 
+async function updateWorkspaceRetention(
+  key: "maxSnapshotsNum" | "maxSnapshotsDuration",
+  keep: string,
+): Promise<{ text: string; isError: boolean }> {
+  const result = await new CommandExecutor().config(undefined, {
+    enableAutoCleanup: true,
+    autoCleanupKeep: keep,
+  });
+  if (result.exitCode !== 0) {
+    return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
+  }
+
+  // A successful --enable-auto-cleanup can still leave the policy disabled.
+  // The CLI always answers with ws-ckpt-policy/v1 JSON, so unparseable or
+  // unknown-schema output leaves the effective policy unknown, not enabled.
+  const policy = parseWorkspaceCleanupJson(result.stdout);
+  let status = "status unknown";
+  if (policy.kind === "disabled") {
+    status = "disabled";
+  } else if (key === "maxSnapshotsNum" && policy.kind === "count" && policy.num > 0) {
+    status = "enabled";
+  } else if (key === "maxSnapshotsDuration" && policy.kind === "age" && /[1-9]/.test(policy.duration)) {
+    status = "enabled";
+  }
+  return {
+    text: `Updated workspace policy for ${result.usedWorkspace}: ${key} = ${keep} (auto-cleanup ${status}, keep ${keep})`,
+    isError: false,
+  };
+}
+
 export async function handleConfig(
   action?: string,
   key?: string,
@@ -488,13 +518,7 @@ export async function handleConfig(
       if (!/^[1-9]\d*$/.test(trimmed)) {
         return { text: "maxSnapshotsNum must be a positive integer", isError: true };
       }
-      const num = Number(trimmed);
-      const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: String(num) });
-      if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
-      }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsNum = ${num} (auto-cleanup enabled, keep ${num})`, isError: false };
+      return updateWorkspaceRetention(key, trimmed);
     }
 
     if (key === "maxSnapshotsDuration") {
@@ -522,12 +546,7 @@ export async function handleConfig(
         };
       }
 
-      const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: duration });
-      if (result.exitCode !== 0) {
-        return { text: `Failed to configure workspace: ${mapErrorToLLMMessage(result.stderr)}`, isError: true };
-      }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${duration} (auto-cleanup enabled, keep ${duration})`, isError: false };
+      return updateWorkspaceRetention(key, duration);
     }
 
     if (key === "autoCheckpoint") {
