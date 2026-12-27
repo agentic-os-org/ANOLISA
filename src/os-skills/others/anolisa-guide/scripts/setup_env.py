@@ -81,7 +81,16 @@ VENV_DIR = USER_CACHE_DIR / ".venv"
 VENV_MANAGED_SUBDIRS = ("bin", "lib", "lib64", "include", "share", "Scripts")
 
 # 需要安装的依赖
-DEPENDENCIES = ["requests", "beautifulsoup4", "markdownify"]
+DEPENDENCIES = ["requests", "beautifulsoup4", "markdownify>=1.2.0"]
+
+# Probe the crawler's imports and the heading hook GuideConverter overrides.
+# Older markdownify versions can import but collapse spaces in commands.
+VENV_PROBE = (
+    "from requests import get, HTTPError; "
+    "from bs4 import BeautifulSoup; "
+    "from markdownify import MarkdownConverter, markdownify; "
+    "MarkdownConverter.convert_hN"
+)
 
 # 子进程超时配置（秒）
 VENV_CREATE_TIMEOUT = 60
@@ -356,8 +365,7 @@ def check_venv() -> bool:
     # 尝试导入依赖
     try:
         result = subprocess.run(
-            [str(venv_python), "-c",
-             "import requests, bs4, markdownify"],
+            [str(venv_python), "-c", VENV_PROBE],
             capture_output=True,
             timeout=5,
             cwd=str(VENV_DIR),

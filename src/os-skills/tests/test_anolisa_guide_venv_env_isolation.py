@@ -53,6 +53,13 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
         for name, body in modules.items():
             (directory / f"{name}.py").write_text(body, encoding="utf-8")
 
+    def _write_crawl_deps(self, site_packages: Path, preamble: str = "") -> None:
+        self._write_modules(site_packages, {
+            "requests": preamble + "get = HTTPError = object\n",
+            "bs4": "BeautifulSoup = object\n",
+            "markdownify": "markdownify = object\nclass MarkdownConverter:\n    convert_hN = object\n",
+        })
+
     def test_isolated_venv_env_helper_strips_overrides_without_mutating_os_environ(self) -> None:
         baseline = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HTTPS_PROXY": "http://proxy.corp.internal:8080",
@@ -111,7 +118,7 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
 
     def test_check_venv_ignores_poisoned_cwd_pythonpath_and_pythonhome_for_healthy_venv(self) -> None:
         site_packages = self._create_isolated_venv_without_pip()
-        self._write_modules(site_packages, {"requests": "SOURCE = 'venv'\n", "bs4": "SOURCE = 'venv'\n", "markdownify": "SOURCE = 'venv'\n"})
+        self._write_crawl_deps(site_packages)
         self._write_modules(self.caller_cwd, {"requests": "raise RuntimeError('cwd shadowed requests')\n"})
         self._write_modules(self.external_pypath, {"bs4": "raise RuntimeError('PYTHONPATH shadowed bs4')\n"})
         broken_home = self.root / "broken_pythonhome"
@@ -221,11 +228,7 @@ class TestAnolisaGuideVenvEnvIsolation(unittest.TestCase):
             assert_isolated(setup[1]["env"])
 
             # The real import probe must tolerate a warning without triggering a rebuild.
-            self._write_modules(site_packages, {
-                "requests": "import warnings\nwarnings.warn('probe')\n",
-                "bs4": "SOURCE = 'venv'\n",
-                "markdownify": "SOURCE = 'venv'\n",
-            })
+            self._write_crawl_deps(site_packages, "import warnings\nwarnings.warn('probe')\n")
             self._write_modules(self.caller_cwd, {"requests": "raise RuntimeError('cwd poisoned requests')\n"})
             marker = site_packages / "marker.txt"
             marker.write_text("keep", encoding="utf-8")
