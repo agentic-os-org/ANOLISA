@@ -478,7 +478,7 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str, bool] | None:
                     quote = char
                 elif quote == char:
                     quote = None
-        if quote is None:
+        if quote is None and not escaped:
             marker = m.group(2) or m.group(3) or m.group(4)
             return marker, line[: m.start()], line[m.end() :], m.group(1) == "-"
     return None
