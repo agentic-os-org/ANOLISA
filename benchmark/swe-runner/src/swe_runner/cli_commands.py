@@ -35,7 +35,8 @@ from swe_runner.agents.registry import (
     requested_agent_run_options,
     validate_agent_run_options,
 )
-from swe_runner.common.logging_config import setup_logging
+from swe_runner.common.dataset_registry import resolve_dataset_source
+from swe_runner.common.logging_config import log_filename, setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
 from swe_runner.run.io.output_store import RunOutputStore
@@ -296,6 +297,22 @@ def build_evaluation_config(
         raise CommandUsageError(_format_settings_validation_error(exc)) from exc
 
 
+def _check_evaluation_log(output: Path, predictions: Path, subset: str) -> None:
+    log = output / log_filename(EVALUATE_OUTPUT_SUBDIR)
+    dataset = Path(resolve_dataset_source(subset, anchor_local=True))
+    for option, source in (("--predictions", predictions), ("--subset", dataset)):
+        if not source.is_absolute():  # A remote dataset ID.
+            continue
+        try:
+            collision = log.samefile(source)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CommandUsageError(f"Cannot check {option} against {log}: {exc}") from exc
+        if collision:
+            raise CommandUsageError(f"Choose a different --output: {log} would overwrite {option}.")
+
+
 def evaluate_patches_command(
     *,
     predictions: str | Path,
@@ -329,6 +346,7 @@ def evaluate_patches_command(
         raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
     resolved_predictions = expanded_predictions.resolve()
+    _check_evaluation_log(evaluate_output, resolved_predictions, config.subset)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(

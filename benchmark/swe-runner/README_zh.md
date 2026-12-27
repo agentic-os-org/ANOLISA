@@ -470,6 +470,10 @@ OpenClaw profile、session 和 sandbox agent。
 字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
 跳过的空补丁不参与此检查。
 
+如果 `evaluate/swe-runner.evaluate.log` 指向 `--predictions` 或本地 `--subset`
+文件，请更换 `--output`。运行器会在打开日志前检查冲突，包括两个路径是同一文件的
+硬链接的情况。
+
 SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
 `/` 会替换为 `__`。如果报告会覆盖预测文件或本地数据集，请更换
 `--run-id` 或 `--output`。运行器保留 `predictions.normalized.json` 这一文件名，
