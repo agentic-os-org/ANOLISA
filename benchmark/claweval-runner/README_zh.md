@@ -1109,7 +1109,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id（在裁剪首尾空格前拒绝非空值中的首尾或内部 Unicode `Cc`/`Cf`/`Cs` 控制/格式字符） |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置（同时校验 `CE_RESERVE_TOKENS` 不含控制字符与非 ASCII 数字） |
-| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
+| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。省略 `--config` 时默认指向本 runner 目录下的 `claw-eval/config.yaml`，显式传入的相对 `--config` 和 `--report` 路径则以调用脚本时的工作目录为准。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
 | `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。使用 `--mode ce-runner --batch` 时，`--tasks-file` 的相对路径以调用脚本时的工作目录为准。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用且不含控制字符含 Windows `HOMEDRIVE` 时展开开头 `~`，拒绝未知/裸 POSIX `~user`，保留字面空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、目录型路径语法、损坏符号链接、非普通文件、符号链接循环（`ELOOP`）、非目录父路径或越界路径值）。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
