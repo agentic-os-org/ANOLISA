@@ -418,6 +418,9 @@ If the runner cannot list the results directory or one of its subdirectories,
 resume stops before preparing the agent. Restore access and retry rather than
 rerunning a saved success. A missing results directory is normal on the first
 run. Individual unreadable or malformed result files are still skipped.
+Saved results with duplicate fields are malformed as well: they are skipped
+with the same warning as other unreadable result files, so resume and
+`--retry-failed` decisions do not depend on which value comes last.
 
 ## Agent Adapters
 
