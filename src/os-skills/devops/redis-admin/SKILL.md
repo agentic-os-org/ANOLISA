@@ -388,7 +388,7 @@ Reading it:
 
 ```bash
 # Role, topology, lag - one command, grep the essentials
-redis-cli --raw INFO replication | grep -E '^role|connected_slaves|slave[0-9]+|master_replid|master_repl_offset|slave_repl_offset|master_link_status|master_last_io_seconds_ago|master_sync_in_progress|slave_read_repl_offset|slave_read_only'
+redis-cli --raw INFO replication | grep -E '^role|connected_slaves|slave[0-9]+|master_replid|master_repl_offset|slave_repl_offset|master_link_status|master_last_io_seconds_ago|master_link_down_since_seconds|master_sync_in_progress|slave_read_repl_offset|slave_read_only'
 ```
 
 On a **primary** (`role:master`): `slave<N>` lines show each replica's
@@ -396,11 +396,19 @@ On a **primary** (`role:master`): `slave<N>` lines show each replica's
 replica, not the primary. `master_repl_offset` stalled with clients waiting
 on `WAIT` - check replica network, not replication config.
 
-On a **replica** (`role:slave`): `master_link_status:down` with
-`master_last_io_seconds_ago` growing means the link is dead - the replica
-serves (possibly stale) data if `replica-serve-stale-data` is yes. Report
-staleness; do not "fix" the link without diagnosis (`REPLICAOF` is a
-topology write).
+On a **replica** (`role:slave`), check `master_link_status` first.
+
+- While the link is `up`, `master_last_io_seconds_ago` measures time since
+  the last exchange with the primary.
+- When the link is `down`, last I/O can stay at `-1`. Use
+  `master_link_down_since_seconds` for the outage duration. Report it as
+  unknown if absent or negative (for example, before the first connection).
+  Check `master_sync_in_progress` to see whether a full sync is underway.
+
+Report the risk of stale reads separately. A disconnected replica with
+`replica-serve-stale-data yes` can still return old values. With `no`,
+ordinary reads can fail with `MASTERDOWN`. Keep this check read-only.
+Running `REPLICAOF` changes topology.
 
 **Sentinel - observation only**:
 
