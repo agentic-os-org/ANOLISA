@@ -20,7 +20,7 @@ set -euo pipefail
 
 ## 退出时清理
 
-使用 `trap` 确保在成功、错误和信号时都能清理临时资源：
+只在 `EXIT` 中清理临时目录。收到 `INT` 或 `TERM` 时先分别以 130 或 143 退出，再由 `EXIT` 统一清理。这样即使上一个命令成功，调用方也能识别中断，清理函数只执行一次。
 
 ```bash
 TMPDIR_WORK=""
@@ -29,7 +29,9 @@ cleanup() {
     [[ -n "$TMPDIR_WORK" ]] && rm -rf "$TMPDIR_WORK"
     exit "$exit_code"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 使用 mktemp 创建安全的临时目录
 TMPDIR_WORK=$(mktemp -d)
@@ -111,7 +113,9 @@ cleanup() {
     [[ -n "$TMPDIR_WORK" ]] && rm -rf "$TMPDIR_WORK"
     exit "$exit_code"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 参数解析
 usage() {
