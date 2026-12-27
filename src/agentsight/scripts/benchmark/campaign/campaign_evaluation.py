@@ -52,19 +52,37 @@ def lifecycle_gate(value: float | bool | None) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def throughput_ratio(summary: dict[str, Any]) -> float | None:
+    """Compare the observed throughput with the campaign target."""
+    input_qps = bounded_measurement(metric(summary, "input_qps"))
+    effective_qps = bounded_measurement(metric(summary, "effective_qps"))
+    if input_qps is None or input_qps == 0 or effective_qps is None:
+        return None
+
+    # k6 campaigns use whole seconds and integer QPS. Divide the counts once:
+    # (5049 / 300) / 17 rounds below 0.99. Preserve independently measured rates.
+    sent = bounded_measurement(metric(summary, "sent_requests"))
+    seconds = bounded_measurement(metric(summary, "measured_seconds"))
+    if (
+        summary.get("protocol") in ("sse", "json")
+        and isinstance(sent, int)
+        and seconds is not None
+        and seconds > 0
+        and int(seconds) == seconds
+        and int(input_qps) == input_qps
+        and sent / seconds == effective_qps
+    ):
+        return sent / (int(seconds) * int(input_qps))
+    return effective_qps / input_qps
+
+
 def evaluate(
     summary: dict[str, Any], thresholds: dict[str, float], scenario: str = "capacity"
 ) -> dict[str, Any]:
     """Apply frozen capacity gates, treating missing measurements as inconclusive."""
-    input_qps = bounded_measurement(metric(summary, "input_qps"))
-    effective_qps = bounded_measurement(metric(summary, "effective_qps"))
     checks = {
         "throughput_ratio": (
-            (
-                effective_qps / input_qps
-                if input_qps is not None and input_qps > 0 and effective_qps is not None
-                else None
-            ),
+            throughput_ratio(summary),
             ">=",
             thresholds["min_throughput_ratio"],
         ),
