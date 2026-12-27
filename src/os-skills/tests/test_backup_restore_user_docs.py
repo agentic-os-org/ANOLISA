@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -151,6 +153,46 @@ class BackupRestoreUserDocsTests(unittest.TestCase):
                 self.assertEqual((home / ".ssh/config").read_text(), "Host a\n")
                 self.assertEqual((home / "keep").read_text(), "mine\n")
                 self.assertFalse((home / "home").exists())
+
+    @unittest.skipUnless(_is_gnu_tar(), "the documented command needs GNU tar")
+    def test_dotfiles_disappearing_during_backup_keep_the_previous_archive(self) -> None:
+        # A real tar error even when the test runs as root.
+        self._write(self.home / ".bashrc", "keep\n")
+        self._write(self.home / ".gitconfig", "settings\n")
+        self._stub("date", "echo 20260101_120000")
+        script = _block("方法二：仅备份 dotfiles（轻量）")
+        first = self._run(script)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        archive = self._saved("dotfiles/dotfiles_*.tar.gz")
+        original = archive.read_bytes()
+        self._stub(
+            "tar",
+            'mv "$HOME/.gitconfig" "$HOME/moved"\n'
+            f'exec {shlex.quote(shutil.which("tar"))} "$@"',
+        )
+        result = self._run(script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".gitconfig", result.stderr)
+        self.assertNotIn("备份完成", result.stdout)
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(list(archive.parent.iterdir()), [archive])
+
+    def test_empty_dotfiles_selection_does_not_publish_an_archive(self) -> None:
+        result = self._run(_block("方法二：仅备份 dotfiles（轻量）"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr)
+        self.assertEqual(list(self.backups.rglob("*.tar.gz")), [])
+
+    @unittest.skipUnless(_is_gnu_tar(), "the documented command needs GNU tar")
+    def test_dotfile_backup_keeps_a_dangling_link_as_the_only_entry(self) -> None:
+        (self.home / ".profile").symlink_to("profiles/work")
+        result = self._run(_block("方法二：仅备份 dotfiles（轻量）"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self._saved("dotfiles/dotfiles_*.tar.gz")) as archive:
+            self.assertEqual(archive.getnames(), [".profile"])
+            link = archive.getmember(".profile")
+            self.assertTrue(link.issym())
+            self.assertEqual(link.linkname, "profiles/work")
 
     def test_ssh_backup_requires_source_directory(self) -> None:
         result = self._run(_block("方法三：SSH 密钥备份"))

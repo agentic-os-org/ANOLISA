@@ -60,39 +60,48 @@ echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 
 ### 方法二：仅备份 dotfiles（轻量）
 
-适合：快速保存 Shell 配置和工具设置
+适合快速保存 Shell 配置和工具设置。请用要备份的账号运行。只跳过选择时还不存在的
+可选项。若没有可备份的项目，或选中的文件在归档时消失、无法读取，保留原备份。
+选中的项目本身是符号链接时，只保存链接。
 
 ```bash
-set -euo pipefail
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-DEST="/backups/dotfiles"
-BACKUP_FILE="${DEST}/dotfiles_${TIMESTAMP}.tar.gz"
-mkdir -p "$DEST"
+(
+    set -euo pipefail
+    umask 077
+    cd -- "${HOME:?请先核对家目录}" || exit 1
 
-umask 077
-TMP_BACKUP=$(mktemp "${DEST}/.dotfiles_${TIMESTAMP}.XXXXXX")
-trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+    # 先确认能查找嵌套配置，避免把权限错误当作文件不存在
+    for dir in .ssh .config; do
+        if [[ -d $dir && ! -x $dir ]]; then
+            echo "无法访问配置目录 $dir" >&2
+            exit 1
+        fi
+    done
 
-# --ignore-failed-read 会忽略不存在的文件
-# -C "$HOME" 让归档只含相对路径，换用户名或换机器也能直接恢复
-tar -czf "$TMP_BACKUP" \
-    --ignore-failed-read \
-    -C "$HOME" \
-    .bashrc \
-    .bash_profile \
-    .profile \
-    .vimrc \
-    .vim/ \
-    .tmux.conf \
-    .gitconfig \
-    .ssh/config \
-    .config/htop/ \
-    2>/dev/null
+    files=()
+    for path in .bashrc .bash_profile .profile .vimrc .vim .tmux.conf .gitconfig .ssh/config .config/htop; do
+        if [[ -e $path || -L $path ]]; then
+            files+=("$path")
+        fi
+    done
+    if (( ${#files[@]} == 0 )); then
+        echo "没有可备份的 dotfiles" >&2
+        exit 1
+    fi
 
-mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
-TMP_BACKUP=""
+    DEST="/backups/dotfiles"
+    mkdir -p "$DEST" || exit 1
+    TIMESTAMP=$(date +%Y%m%d_%H%M%S) || exit 1
+    BACKUP_FILE="${DEST}/dotfiles_${TIMESTAMP}.tar.gz"
+    TMP_BACKUP=$(mktemp "${DEST}/.dotfiles_${TIMESTAMP}.XXXXXX") || exit 1
+    trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
-echo "dotfiles 备份完成：$BACKUP_FILE"
+    # 在家目录内归档相对路径，读取失败时不要发布残缺的备份
+    tar -czf "$TMP_BACKUP" -- "${files[@]}" || exit $?
+    mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE" || exit 1
+    TMP_BACKUP=""
+    echo "dotfiles 备份完成：$BACKUP_FILE"
+)
 ```
 
 ### 方法三：SSH 密钥备份
