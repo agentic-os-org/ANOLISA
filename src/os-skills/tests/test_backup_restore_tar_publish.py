@@ -42,9 +42,17 @@ STUBS = {
         exec "$REAL_TAR" "$@" ;;
     *) exec "$REAL_TAR" "$@" ;;
 esac""",
-    "sqlite3": "p=$(printf '%s' \"$2\" | sed \"s/^[.]backup .//; s/.$//\")\n"
-    "if [ \"${SQLITE_RC:-0}\" != 0 ]; then printf partial > \"$p\"; exit \"$SQLITE_RC\"; fi\n"
-    "printf sqlite-db > \"$p\"",
+    "sqlite3": r"""[[ " $* " == *" -readonly "* ]] || exit 2
+cmd=${!#}
+case "$cmd" in
+    ".backup "*)
+        p=${cmd#.backup }
+        if [ "${SQLITE_RC:-0}" != 0 ]; then printf partial > "$p"; exit "$SQLITE_RC"; fi
+        printf sqlite-db > "$p" ;;
+    "PRAGMA quick_check;")
+        if [ "${VERIFY_RC:-0}" != 0 ]; then echo damaged; else echo ok; fi ;;
+    *) exit 2 ;;
+esac""",
 }
 
 
@@ -121,14 +129,15 @@ class BackupArchivePublishTests(unittest.TestCase):
                 self.assertEqual(staged, [])
 
     def test_verify_failure_publishes_nothing(self) -> None:
-        for doc, heading, pattern, _, final in CASES:
-            if "自动化" not in heading:
+        for doc, heading, pattern, tool, final in CASES:
+            if "自动化" not in heading and tool != "sqlite3":
                 continue
             with self.subTest(doc=doc, heading=heading):
                 result, old, archives, staged = self._run(doc, heading, pattern, seed=final, verify_rc=1)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("校验", result.stderr)
                 self.assertEqual(archives, [old])
+                self.assertEqual(old.read_bytes(), b"previous")
                 self.assertEqual(staged, [])
 
     def test_success_publishes_private_archive_and_replaces_same_second_retry(self) -> None:
