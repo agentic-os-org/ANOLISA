@@ -60,6 +60,9 @@ python3 <skill-dir>/scripts/check_docs.py
 正文、链接文字和表格中的参数名（如 `<your region>`）在渲染后仍完整可见。
 图片说明中的换行会合并为空格，避免空行截断图片及其外层链接。说明中的 `<PATH>` 等参数名和字面量 `&copy;` 会按原文显示。
 
+缓存页的一级标题也会保留参数名和字面量。例如，Markdown 首行 `# Set &lt;PATH&gt; and &amp;copy;` 渲染后显示为 `Set <PATH> and &copy;`。
+爬取摘要 `crawl_summary.json` 的 `results[].title` 保留提取出的纯文本标题。
+
 ```
 ~/.cache/anolisa/
 ├── .venv/                              # Python 虚拟环境（自动创建，可复用）
