@@ -401,17 +401,28 @@ The 8.0 client requests `SHOW MASTER STATUS` and the 8.4 client requests
 `SHOW BINARY LOG STATUS`. A mismatched client can fail **after** taking
 the lock. Discard the failed dump and check versions before retrying.
 
+Set `DB` to the reviewed database and run **one** command from the checked
+dump directory. Pass `--defaults-extra-file=/path/extra.cnf` before the
+mode if needed. These commands use Oracle MySQL clients. For `filepos`
+use mysqldump 8.0.26 or later.
+
 ```bash
 # GTID server (gtid_mode=ON), mysqldump 8.0.32+, fresh target or empty
 # gtid_executed (seeding). The GTID set is the recovery anchor.
-mysqldump --single-transaction --set-gtid-purged=ON \
-  --routines --triggers --events <db> > dump_$(date +%F).sql
+bash "<skill-dir>/scripts/mysql_dump.sh" gtid "$DB"
 
 # Non-GTID server, or GTID server with an existing restore target:
 # takes the short FTWRL window described below
-mysqldump --single-transaction --source-data=2 --set-gtid-purged=OFF \
-  --routines --triggers --events <db> > dump_$(date +%F).sql
+bash "<skill-dir>/scripts/mysql_dump.sh" filepos "$DB"
 ```
+
+The helper runs `mysqldump --single-transaction --routines --triggers --events`.
+It adds `--set-gtid-purged=ON` for `gtid` or
+`--source-data=2 --set-gtid-purged=OFF` for `filepos`. It enables comments
+and the dump date for the checklist's footer check. Only a successful
+export with that footer is published. Record the printed path, which
+includes the date, database, mode and a unique suffix. The destination
+must support hard links.
 
 - `--single-transaction` gives a consistent snapshot for InnoDB. MyISAM
   tables are outside that snapshot. The initial table flush can wait for
