@@ -408,7 +408,21 @@ starting the batch. This also applies to `--redo` and `--retry-failed` because
 predictions outside the selected batch remain on disk. Older output without
 agent information still uses the instance IDs to resume.
 
-By default, resume skips every instance with a readable result file.
+By default, resume skips instances with readable results. Each new result
+stores the dataset row hash (`row_sha256`) alongside the outcome. An
+interrupted `--redo` can replace the input manifest while the previous
+result is still on disk. Before skipping a selected case, the runner checks
+the row hashes available in both the result and the current input manifest.
+If either differs, for example after a base commit change, the batch stops
+before agent preparation. Use a new `--output` directory to keep both
+versions or `--redo` to rerun the selected cases.
+
+New manifests require a row hash in the corresponding result. If a rerun
+after an upgrade stops after writing the manifest but before replacing
+the legacy result, resume refuses to reuse that result. Run `--redo` again
+to finish the update. For an untouched older run, resume checks the
+manifest hash when available and otherwise falls back to the instance ID.
+
 `--retry-failed` skips only results with `success: true`, so preparation failures,
 agent failures, and missing success values are retried. A successful run means
 the agent completed and produced a patch; it does not mean the evaluator accepted
@@ -527,11 +541,20 @@ predictions or recording a dataset digest. Correct the inputs and retry
 with the same ID if this was a new run. Duplicates outside the selection
 do not block grading.
 
+Save local JSON arrays and JSONL datasets as UTF-8 without a byte order
+mark (BOM). SWE-bench reads each JSONL line as a record. Remove blank
+lines and escape line separators inside strings (for example, `\u2028`).
+A final newline is fine.
+
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
 Changing the file, even at the same path, requires a fresh `--run-id`.
-Keep the file unchanged while grading. This check does not cover Hub datasets,
-directories or older runs without a digest.
+For a local directory containing `<split>.parquet`, the runner checks
+the selected file's instance IDs and digest. For example, with
+`--subset ./dataset --split dev`, changing `dev.parquet` requires a new
+run ID, but changing `test.parquet` does not. Keep the file unchanged
+while grading. The digest check does not cover Hub datasets, other
+directory layouts or older runs without a digest.
 
 Evaluating a single Parquet file requires SWE-bench 5.0.0 or later.
 With SWE-bench 4.x, use a local JSON array or JSONL file for `evaluate`.
@@ -655,6 +678,11 @@ executed checks. Commands after the closing delimiter and scripts passed to
 shells still count. Incomplete or expanding heredocs keep the previous
 heuristic behavior.
 
+For OpenClaw `exec` and `process` results, a signal name or positive signal
+number in `details.exitSignal` counts as a failure even when the process
+returned no exit code. A result contributes at most one failure to the
+session and its step. Boolean values in `exitCode` are ignored.
+
 When reading OpenClaw JSONL, blank model labels do not override a later
 source. The reader checks `model`, `modelId`, `runtimeModel`, then the model
 on the message and the selected usage record.
@@ -726,11 +754,18 @@ the exporter tries to restore the previous CSVs. If a file cannot be restored,
 look in `.trace-csv-backup-*` under the analysis output directory. Do not run
 concurrent exports into the same directory.
 
+For each recorded `exec` call, the test, diff and search counters inspect the
+script in commands such as `bash -lc 'pytest -q'`. A quoted search term such as
+`grep "run pytest here" notes.md` counts as a search. These are command
+heuristics and do not establish that a test passed.
+
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
 Trace files must contain UTF-8 JSON objects. Unreadable files, invalid JSON,
-and non-object roots are reported as analysis errors with the affected path.
+over-nested trace JSON, and non-object roots are reported as analysis errors
+with the affected path. Over-nested run metadata is reported the same way with
+the metadata path.
 
 Malformed timestamps in session entries emit a warning and use another supported
 timestamp field when available. Messages and token usage are retained even when
@@ -811,6 +846,9 @@ tool payloads do not affect accounting.
 
 When the runtime events table has a `session_id` column, only aggregates
 from the billed session can confirm or contradict its turn totals.
+Session IDs must match as exact text, including case and trailing spaces.
+For example, an aggregate for `Run-A` cannot confirm usage for `run-a`
+even if the column uses SQLite's `NOCASE` collation.
 If only other sessions have aggregates, the instance appears in
 `instances_without_aggregate`. A disagreement within the billed session
 still produces a report and a nonzero exit. Stores without that column
