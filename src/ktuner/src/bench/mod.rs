@@ -48,30 +48,56 @@ fn bench_io_dir() -> String {
     "/tmp".to_string()
 }
 
-pub fn run_all_verbose() -> Result<Vec<BenchResult>> {
-    run_all_inner(true)
+/// The full suite runs in declaration order. The CLI accepts these same
+/// metrics individually and reports their kebab-case identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Metric {
+    Syscall,
+    ContextSwitch,
+    MemoryBandwidth,
+    MemoryLatency,
+    /// Write and sync a temporary file.
+    IoLatency,
+    /// Write a temporary file sequentially.
+    IoThroughput,
+    /// Open a TCP listener on 127.0.0.1.
+    NetworkLatency,
 }
 
 type BenchFn = fn() -> Result<BenchResult>;
 
-fn run_all_inner(verbose: bool) -> Result<Vec<BenchResult>> {
+impl Metric {
+    fn measurement(self) -> (&'static str, BenchFn) {
+        match self {
+            Self::Syscall => ("syscall", bench_syscall_overhead),
+            Self::ContextSwitch => ("上下文切换", bench_context_switch),
+            Self::MemoryBandwidth => ("内存带宽", bench_mem_bandwidth),
+            Self::MemoryLatency => ("内存延迟", bench_mem_latency),
+            Self::IoLatency => ("IO 延迟", bench_io_latency),
+            Self::IoThroughput => ("IO 吞吐", bench_io_throughput),
+            Self::NetworkLatency => ("网络延迟", bench_net_latency),
+        }
+    }
+
+    /// Run only this measurement, without writing progress to stdout.
+    pub fn run(self) -> Result<BenchResult> {
+        let (_, measure) = self.measurement();
+        measure()
+    }
+}
+
+pub fn run_all_verbose() -> Result<Vec<BenchResult>> {
+    use clap::ValueEnum;
     use std::io::Write;
 
-    let benches: &[(&str, BenchFn)] = &[
-        ("syscall", bench_syscall_overhead),
-        ("上下文切换", bench_context_switch),
-        ("内存带宽", bench_mem_bandwidth),
-        ("内存延迟", bench_mem_latency),
-        ("IO 延迟", bench_io_latency),
-        ("IO 吞吐", bench_io_throughput),
-        ("网络延迟", bench_net_latency),
-    ];
-
+    let benches = Metric::value_variants();
     let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } != 0;
 
     let mut results = Vec::with_capacity(benches.len());
-    for (i, (label, bench_fn)) in benches.iter().enumerate() {
-        if verbose && is_tty {
+    for (i, metric) in benches.iter().enumerate() {
+        let (label, bench_fn) = metric.measurement();
+        if is_tty {
             print!(
                 "\r    ⋯ [{}/{}] 测量 {}...{}",
                 i + 1,
@@ -83,7 +109,7 @@ fn run_all_inner(verbose: bool) -> Result<Vec<BenchResult>> {
         }
         results.push(bench_fn()?);
     }
-    if verbose && is_tty {
+    if is_tty {
         print!("\r{}\r", " ".repeat(60));
         std::io::stdout().flush().ok();
     }

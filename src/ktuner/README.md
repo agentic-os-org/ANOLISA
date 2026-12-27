@@ -9,6 +9,9 @@ Disk `rq_affinity` advice respects `threadirqs` boot parameters and PREEMPT_RT. 
 ## Usage
 
 ```bash
+# Measure selected metrics without applying changes
+ktuner bench syscall memory-bandwidth
+
 # Diagnose — output score + recommendations, with the host details
 ktuner check
 ktuner check --category net
@@ -72,6 +75,38 @@ keeps its JSON counts on stdout and preserves the ledger for retry; a persisted
 file that survived the cleanup counts as a failure there, because it re-applies
 the tuned values on the next boot, and a ledger that survived keeps
 `rollback --list` reporting the entries of a restore that already ran.
+
+### bench output
+
+`ktuner bench <metric>...` works without root. It validates the entire list
+before running any measurement. Each distinct metric runs once, in order of
+first appearance. Even one metric returns a `benchmarks` array. For example,
+`ktuner bench syscall memory-bandwidth syscall` can produce the following
+report. Values vary by host and load.
+
+```json
+{
+  "benchmarks": [
+    { "metric": "syscall", "unit": "ns/call", "value": 110.829128 },
+    { "metric": "memory-bandwidth", "unit": "GB/s", "value": 42.69567672075365 }
+  ]
+}
+```
+
+| Metric | Unit | Workload |
+| --- | --- | --- |
+| `syscall` | ns/call | Call `getpid` |
+| `context-switch` | μs/RTT | Exchange bytes over a Unix socket pair |
+| `memory-bandwidth` | GB/s | Scan a 64 MiB buffer |
+| `memory-latency` | ns/access | Follow a shuffled chain in memory |
+| `io-latency` | μs/write | Write 4 KiB blocks synchronously to a temporary file |
+| `io-throughput` | MiB/s | Write a 128 MiB temporary file and sync it |
+| `network-latency` | μs/RTT | Open a TCP listener on `127.0.0.1` and measure round trips |
+
+Disk tests prefer the working directory, then `/var/tmp` or `/tmp`.
+A missing or unknown metric or a measurement error exits with code 2,
+writes a JSON error to stderr and leaves stdout empty. This command makes
+no tuning changes or rollback decisions.
 
 ### check output
 

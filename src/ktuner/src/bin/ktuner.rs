@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ktuner_engine::{
     self as engine, category, detect, evaluate, rules, services, tuner, Recommendation,
@@ -17,6 +17,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Measure selected metrics once in request order without tuning
+    Bench {
+        #[arg(required = true, value_enum)]
+        metrics: Vec<engine::bench::Metric>,
+    },
     /// Diagnose system and output tuning recommendations
     Check {
         /// Keep only this category; may be repeated (the union is kept)
@@ -119,6 +124,7 @@ fn main() {
         }
     };
     let result = match cli.command {
+        Commands::Bench { metrics } => cmd_bench(&metrics),
         Commands::Check {
             category: cats,
             conservative,
@@ -202,6 +208,33 @@ fn print_error_json(body: &serde_json::Value) {
     let rendered = serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string());
     let mut stderr = std::io::stderr().lock();
     let _ = std::io::Write::write_fmt(&mut stderr, format_args!("{rendered}\n"));
+}
+
+fn cmd_bench(metrics: &[engine::bench::Metric]) -> Result<i32> {
+    // Clap has validated the whole request. A later failure must not leave
+    // an earlier sample on stdout, even when running interactively.
+    let mut seen = Vec::new();
+    let mut rows = Vec::new();
+    for &metric in metrics {
+        if seen.contains(&metric) {
+            continue;
+        }
+        seen.push(metric);
+        let id = json!(metric);
+        let sample = metric.run().with_context(|| format!("benchmark {id}"))?;
+        anyhow::ensure!(
+            sample.value.is_finite(),
+            "non-finite result for {}",
+            sample.name
+        );
+        rows.push(json!({
+            "metric": id,
+            "value": sample.value,
+            "unit": sample.unit,
+        }));
+    }
+    print_json(&json!({ "benchmarks": rows }))?;
+    Ok(0)
 }
 
 fn cmd_check(

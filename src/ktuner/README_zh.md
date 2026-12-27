@@ -9,6 +9,9 @@
 ## 用法
 
 ```bash
+# 测量指定指标，不修改调优设置
+ktuner bench syscall memory-bandwidth
+
 # 诊断 — 输出评分和建议，附带主机信息
 ktuner check
 ktuner check --category net
@@ -69,6 +72,35 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 记录读取失败等命令错误返回 `2`。
 未完成的恢复仍在 stdout 输出 JSON 计数，并保留回滚记录以便重试；未能删除的持久化文件同样计入失败，
 因为它会在下次启动时重新写入调优值；回滚记录本身未能删除时，`rollback --list` 会继续列出这些已恢复的条目。
+
+### bench 输出
+
+普通用户可运行 `ktuner bench <指标>...`。程序先检查所有指标名，再按首次出现的顺序逐项测量。
+每项只测一次，单项结果也放在 `benchmarks` 数组中。
+例如运行 `ktuner bench syscall memory-bandwidth syscall` 可能得到以下报告，数值随机器和负载变化。
+
+```json
+{
+  "benchmarks": [
+    { "metric": "syscall", "unit": "ns/call", "value": 110.829128 },
+    { "metric": "memory-bandwidth", "unit": "GB/s", "value": 42.69567672075365 }
+  ]
+}
+```
+
+| 指标 | 单位 | 工作负载 |
+| --- | --- | --- |
+| `syscall` | ns/call | 调用 `getpid` |
+| `context-switch` | μs/RTT | 通过一对 Unix 套接字往返传输字节 |
+| `memory-bandwidth` | GB/s | 扫描 64 MiB 缓冲区 |
+| `memory-latency` | ns/access | 按随机排列的链逐次访问内存 |
+| `io-latency` | μs/write | 以 4 KiB 为单位同步写入临时文件 |
+| `io-throughput` | MiB/s | 顺序写入 128 MiB 临时文件并同步到磁盘 |
+| `network-latency` | μs/RTT | 在本机 `127.0.0.1` 打开 TCP 监听端口，测量往返延迟 |
+
+磁盘测试优先使用当前目录，其次尝试 `/var/tmp` 或 `/tmp`。
+未指定指标、出现未知指标或测量失败时，退出码为 2，错误以 JSON 写入 stderr，stdout 为空。
+此命令不应用调优设置，也不决定是否回滚。
 
 ### check 输出
 
