@@ -84,6 +84,63 @@ class OpenClawGatewayReadyFailureTest(unittest.TestCase):
         self.assertIs(ready, True)
         self.assertIn("Gateway port is listening.", buf.getvalue())
 
+    def test_wait_gateway_ready_retries_during_a_short_wait(self) -> None:
+        args = _make_args(gateway_ready_timeout=1, gateway_status_timeout=8)
+        now = 0.0
+
+        def sleep(delay):
+            nonlocal now
+            self.assertGreater(delay, 0)
+            now += delay
+
+        def connect(address, timeout):
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 1 - now)
+            if now < 0.15:
+                raise ConnectionRefusedError("starting")
+            return contextlib.nullcontext()
+
+        with (
+            mock.patch.object(self.mod, "time") as clock,
+            mock.patch.object(self.mod.socket, "create_connection", side_effect=connect),
+            mock.patch.object(self.mod, "run_command") as status,
+            mock.patch.object(self.mod, "print_gateway_logs") as logs,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = sleep
+            self.assertTrue(self.mod.wait_gateway_ready(args))
+
+        self.assertLess(now, 1)
+        status.assert_not_called()
+        logs.assert_not_called()
+
+    def test_wait_gateway_ready_limits_sleep_after_a_slow_attempt(self) -> None:
+        args = _make_args(gateway_ready_timeout=1, gateway_status_timeout=8)
+        buf = io.StringIO()
+        with (
+            mock.patch.object(self.mod, "time") as clock,
+            mock.patch.object(
+                self.mod.socket, "create_connection", side_effect=OSError("still starting")
+            ) as connect,
+            mock.patch.object(
+                self.mod,
+                "run_command",
+                return_value=subprocess.CompletedProcess(["openclaw"], 1, "not running", ""),
+            ) as status,
+            mock.patch.object(self.mod, "print_gateway_logs") as logs,
+            contextlib.redirect_stdout(buf),
+        ):
+            clock.monotonic.side_effect = [0.0, 0.75, 0.9375, 1.0]
+            self.assertFalse(self.mod.wait_gateway_ready(args))
+
+        connect.assert_called_once_with(("127.0.0.1", args.gateway_port), timeout=0.25)
+        clock.sleep.assert_called_once_with(0.0625)
+        status.assert_called_once()
+        logs.assert_called_once_with(args)
+        self.assertIn("still starting", buf.getvalue())
+        self.assertIn("not running", buf.getvalue())
+
     def test_start_gateway_raises_system_exit_when_gateway_never_listens(self) -> None:
         args = _make_args(
             gateway_port=18789,

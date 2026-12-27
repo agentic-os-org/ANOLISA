@@ -2553,19 +2553,27 @@ def wait_gateway_ready(args):
         return True
 
     deadline = time.monotonic() + args.gateway_ready_timeout
+    # Leave room for retries even when the entire wait is under two seconds.
+    interval = min(2, args.gateway_ready_timeout / 4)
     last_output = ""
-    while time.monotonic() < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             with socket.create_connection(
                 ("127.0.0.1", args.gateway_port),
-                timeout=min(2, max(1, args.gateway_status_timeout)),
+                timeout=min(remaining, 2, max(1, args.gateway_status_timeout)),
             ):
                 print("Gateway port is listening.")
                 return True
         except OSError as exc:
             last_output = str(exc)
 
-        time.sleep(2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
 
     print("Gateway port did not listen before timeout. Recent socket output:")
     print(last_output.strip() or "(no status output)")
