@@ -273,28 +273,12 @@ if [ "$KERNEL_VER_VALID" -eq 1 ] && [ "$BUILD_DIR_VALID" -eq 1 ]; then
 fi
 echo ""
 
-# Keep the probe's exit status; piping through head would mask failures.
-version_line() {
-    local output first_line
-    if [ "${2:-}" = "--combined" ]; then
-        output=$(LC_ALL=C "$1" --version 2>&1) || return 1
-    else
-        output=$(LC_ALL=C "$1" --version 2>/dev/null) || return 1
-    fi
-    first_line="${output%%$'\n'*}"
-    first_line="${first_line%$'\r'}"
-    [[ "$first_line" =~ [^[:space:]] ]] || return 1
-    printf '%s\n' "$first_line"
-}
-
 # Step 5: Compiler
 echo -e "${BLUE}Step 5: Compiler${NC}"
 if command -v gcc &>/dev/null; then
-    # Ignore distribution versions in e.g. gcc (Ubuntu 9.5.0-1~22.04) 9.5.0.
-    gcc_banner='^([^[:space:]]+-)?gcc(-[0-9.]+)?[[:space:]]+(\([^)]*\)[[:space:]]+)?([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
     if ! GCC_VERSION=$(version_line gcc); then
         check_fail "gcc --version failed"
-    elif [[ $GCC_VERSION =~ $gcc_banner ]] && [ "${BASH_REMATCH[4]}" -ge 10 ]; then
+    elif gcc_meets_minimum "$GCC_VERSION"; then
         check_pass "GCC: $GCC_VERSION"
     else
         check_fail "GCC >= 10.0 required: $GCC_VERSION"

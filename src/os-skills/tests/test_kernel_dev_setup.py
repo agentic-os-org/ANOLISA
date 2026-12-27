@@ -218,6 +218,25 @@ class TestKernelDevSetup(unittest.TestCase):
         )
         self.assertIn("gcc not found", proc.stdout + proc.stderr)
 
+    def test_setup_checks_the_compiler_version_not_the_distro_release(self):
+        for banner, expected in (
+            ("gcc (Ubuntu 9.5.0-1ubuntu1~22.04) 9.5.0", 1),
+            ("gcc (GCC) 8.5.0 20210514 (Red Hat 8.5.0-22)", 1),
+            ("gcc (GCC) 10.0.0", 0),
+        ):
+            with self.subTest(banner=banner), tempfile.TemporaryDirectory() as tmp:
+                proc = run_setup(
+                    Path(tmp), with_gcc=True, bash=self.bash,
+                    gcc_stub=f"#!/bin/sh\necho '{banner}'\n",
+                )
+                self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+                if expected:
+                    self.assertIn("GCC >= 10.0 required", proc.stderr)
+                    self.assertIn(banner, proc.stderr)
+                    self.assertNotIn("Setup Complete!", proc.stdout)
+                else:
+                    self.assertIn("Setup Complete!", proc.stdout)
+
     def test_present_gcc_completes_setup(self):
         """With gcc on PATH the compiler line and the summary still appear."""
         with tempfile.TemporaryDirectory() as tmp:

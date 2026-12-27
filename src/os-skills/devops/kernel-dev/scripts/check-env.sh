@@ -124,20 +124,14 @@ echo ""
 
 # Check GCC version compatibility
 echo "Compiler Information:"
-GCC_PROBE_FAILED=false
+GCC_ERROR=""
 if command -v gcc &>/dev/null; then
-    if ! GCC_OUTPUT=$(LC_ALL=C gcc --version 2>&1); then
-        GCC_PROBE_FAILED=true
-        echo -e "  ${RED}✗${NC} gcc --version failed"
+    if ! GCC_VERSION=$(version_line gcc); then
+        GCC_ERROR="gcc --version failed"
+    elif ! gcc_meets_minimum "$GCC_VERSION"; then
+        GCC_ERROR="GCC >= 10.0 required: $GCC_VERSION"
     else
-        GCC_VERSION="${GCC_OUTPUT%%$'\n'*}"
-        GCC_VERSION="${GCC_VERSION%$'\r'}"
-        if [[ "$GCC_VERSION" =~ [^[:space:]] ]]; then
-            echo -e "  ${GREEN}✓${NC} $GCC_VERSION"
-        else
-            GCC_PROBE_FAILED=true
-            echo -e "  ${RED}✗${NC} gcc --version failed (empty version output)"
-        fi
+        echo -e "  ${GREEN}✓${NC} $GCC_VERSION"
     fi
 else
     echo -e "  ${RED}✗${NC} gcc not found"
@@ -161,7 +155,7 @@ print_install_hint() {
 echo "========================================"
 echo "  Summary"
 echo "========================================"
-if [ ${#MISSING[@]} -eq 0 ] && [ "$BUILD_DIR_MISSING" = false ] && [ "$GCC_PROBE_FAILED" = false ]; then
+if [ ${#MISSING[@]} -eq 0 ] && [ "$BUILD_DIR_MISSING" = false ] && [ -z "$GCC_ERROR" ]; then
     echo -e "${GREEN}✓ All dependencies are installed!${NC}"
     echo ""
     echo "You can now compile kernel modules."
@@ -174,12 +168,15 @@ else
     if [ "$BUILD_DIR_MISSING" = true ]; then
         echo "    - the build directory $BUILD_DIR (created by installing $DEVEL_PKG)"
     fi
-    if [ "$GCC_PROBE_FAILED" = true ]; then
-        echo "    - gcc --version failed (the compiler binary is present but could not report a version)"
+    if [ -n "$GCC_ERROR" ]; then
+        echo "    - $GCC_ERROR"
+        echo "      Check which gcc is selected on PATH."
     fi
-    echo ""
-    echo -e "${YELLOW}To install missing packages, run:${NC}"
-    echo ""
-    print_install_hint
+    if [ ${#MISSING[@]} -gt 0 ] || [ "$BUILD_DIR_MISSING" = true ]; then
+        echo ""
+        echo -e "${YELLOW}To install missing packages, run:${NC}"
+        echo ""
+        print_install_hint
+    fi
     exit 1
 fi

@@ -249,6 +249,8 @@ ls -l /lib/modules/$KERNEL_VER/build
 ```bash
 # 检查 GCC 版本
 gcc --version
+# setup.sh、check-env.sh 和 verify-env.sh 要求 GCC >= 10.0。
+# 已安装新版但检查仍失败时，用 command -v gcc 确认 PATH 中优先使用的编译器。
 
 # 检查 Make 版本
 make --version

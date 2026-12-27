@@ -352,6 +352,28 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         self.assertNotIn("All dependencies are installed!", proc.stdout)
         self.assertNotIn("You can now compile kernel modules.", proc.stdout)
 
+    def test_compiler_minimum_matches_verify_env(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        for banner, expected in (
+            ("gcc (Ubuntu 9.5.0-1ubuntu1~22.04) 9.5.0", 1),
+            ("unknown compiler 14.0", 1),
+            ("aarch64-linux-gnu-gcc-10 (Debian 10.2.1-6) 10.2.1", 0),
+        ):
+            with self.subTest(banner=banner):
+                proc = self._run_check_env(
+                    valid_build, gcc_body=f"#!/bin/sh\necho '{banner}'\n",
+                )
+                self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+                if expected:
+                    self.assertIn("GCC >= 10.0 required", proc.stdout)
+                    self.assertNotIn("gcc --version failed", proc.stdout)
+                    self.assertNotIn("You can now compile kernel modules.", proc.stdout)
+                else:
+                    self.assertIn("All dependencies are installed!", proc.stdout)
+
     def test_healthy_gcc_version_probe_still_passes(self) -> None:
         def valid_build(_root: Path, build: Path) -> None:
             build.mkdir()
