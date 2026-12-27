@@ -443,6 +443,13 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ("I won't make more edits; TASK_COMPLETE", True),
         ("```bash\necho TASK_COMPLETE\n```", False),
         ("Remember not to say TASK_COMPLETE early.\nTASK_COMPLETE", True),
+        ("I couldn't report TASK_COMPLETE earlier. All checks pass. TASK_COMPLETE", True),
+        ("I did not say TASK_COMPLETE earlier; TASK_COMPLETE", True),
+        ("Do not say TASK_COMPLETE. Never emit TASK_COMPLETE before testing.", False),
+        ("TASK_COMPLETE? I cannot confirm TASK_COMPLETE yet.", False),
+        ("I cannot say TASK_COMPLETE. Never emit TASK_COMPLETE early. TASK_COMPLETE", True),
+        ("Do not say TASK_COMPLETE. TASK_COMPLETE: false", False),
+        ("Do not say TASK_COMPLETE. The example is `TASK_COMPLETE`.", False),
     ],
 )
 def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(

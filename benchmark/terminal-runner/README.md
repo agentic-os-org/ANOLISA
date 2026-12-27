@@ -197,6 +197,9 @@ harbor run \
 
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
+If the agent mentions a previous refusal and then confirms completion on the
+same line, the later marker counts. For example, `I could not report TASK_COMPLETE
+earlier. Tests passed. TASK_COMPLETE` ends the trial after a command has run.
 
 A successful CLI exit without a JSON reply on either stream stops the trial with an error.
 The no-output timeout permits one retry when neither stream contains an agent reply.

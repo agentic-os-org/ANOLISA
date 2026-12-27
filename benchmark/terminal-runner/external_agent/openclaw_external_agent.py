@@ -376,9 +376,13 @@ def _has_affirmative_task_complete(text: str) -> bool:
             for line in _FALSE_TASK_COMPLETE_RE.sub(" ", prose).splitlines():
                 if not _TASK_COMPLETE_TOKEN_RE.search(line):
                     continue
-                if _NEGATED_TASK_COMPLETE_RE.search(line):
-                    continue
-                return True
+                # A negated mention rules out completion up to that point.
+                # A later clause on the same line can still confirm it.
+                start = 0
+                for negation in _NEGATED_TASK_COMPLETE_RE.finditer(line):
+                    start = negation.end()
+                if _TASK_COMPLETE_TOKEN_RE.search(line, start):
+                    return True
     return False
 
 
