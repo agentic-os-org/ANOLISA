@@ -26,7 +26,12 @@ REQUIRED = {
 
 
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return [f"{path.name}: cannot read file: invalid UTF-8"]
+    except OSError as exc:
+        return [f"{path.name}: cannot read file: {exc.strerror or type(exc).__name__}"]
     errors = []
     for pattern in forbidden:
         if pattern in text:
