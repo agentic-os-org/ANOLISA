@@ -16,7 +16,7 @@ lifecycle: usage
 - **Shell**: Bash
 - **Package tools**: `apt-get` and `dpkg-query` on Debian and Ubuntu, or `rpm` and either `dnf` or `yum` on RPM-based systems
 - **Permissions**: Root or `sudo` access to install missing system packages
-- **HOME**: Must be set to an existing absolute directory (exits before making changes if `HOME` is unset, empty, not absolute, or not a directory; `-h`/`--help` still works)
+- **HOME**: Must be set to an existing absolute directory (exits before making changes if `HOME` is unset, empty, not absolute, not a directory, or contains control characters including raw single-byte 0x80-0x9F bytes; `-h`/`--help` still works)
 
 ## Installation Workflow
 
@@ -227,7 +227,7 @@ The settings paths below assume the default profile. If you exported
 | `--config` reports `~/.claude could not be created (not a usable directory)` | `~/.claude` exists as a regular file or `$HOME` is not writable; the configuration is skipped, the rest of the installation still runs, and the script exits 1. Move the conflicting path aside and rerun `--config` |
 | `--config` reports `env in ~/.claude/settings.json is not a JSON object` and leaves the file untouched | `env` holds an array, string, number, or boolean. Ask the user which settings to keep, rewrite `env` as an object of variable names and string values such as `{"API_TIMEOUT_MS": "600000"}` (or remove it if nothing in it is needed), then rerun with `--config`. A missing or `null` `env` is filled in automatically |
 | `--config` reports `~/.claude/settings.json exists and is not a regular file` | Remove or replace the directory, symlink to directory, or special file at `~/.claude/settings.json` with a regular JSON file, then rerun with `--config` |
-| `--config` reports `CLAUDE_API_KEY contains control characters` or `CLAUDE_API_KEY is blank (whitespace-only)` | Re-copy the API key without newlines, tabs, other control characters, or whitespace-only input, then rerun with `--config`; existing `~/.claude/settings.json` is left untouched and the script exits 1 |
+| `--config` reports `CLAUDE_API_KEY contains control characters` or `CLAUDE_API_KEY is blank (whitespace-only)` | Re-copy the API key without newlines, tabs, other control characters (including raw single-byte 0x80-0x9F bytes), or whitespace-only input, then rerun with `--config`; existing `~/.claude/settings.json` is left untouched and the script exits 1 |
 | `GLIBC_xxx not found` | Check the runtime versions available for your distribution. Update `libc6` and `libstdc++6` on Debian or Ubuntu, or `glibc` and `libstdc++` on RPM-based systems. |
 | Package manager lock conflict | Wait for the other package operation to finish. Run the installer again. |
 
