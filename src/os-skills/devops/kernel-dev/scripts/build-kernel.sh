@@ -42,9 +42,9 @@ BUILD_METHOD="${1:-upstream}"
 KERNEL_VERSION="${2:-latest}"
 PARALLEL_JOBS="${3:-$(detect_parallel_jobs)}"
 CONFIG_TYPE="${4:-defconfig}"
-OUTPUT_DIR="/root/rpmbuild"
-WORK_DIR="/root/upstream-kernel"
-LOG_FILE="/root/kernel-build.log"
+OUTPUT_DIR="${OUTPUT_DIR:-/root/rpmbuild}"
+WORK_DIR="${WORK_DIR:-/root/upstream-kernel}"
+LOG_FILE="${LOG_FILE:-/root/kernel-build.log}"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Color output functions
@@ -438,6 +438,21 @@ build_upstream() {
     info "Modules: $src_dir/drivers/**/*.ko"
 }
 
+# Regenerate GRUB configuration with the installed bootloader tool.
+update_grub_config() {
+    info "Updating GRUB configuration..."
+    if command -v grub2-mkconfig &>/dev/null; then
+        $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
+    elif command -v update-grub &>/dev/null; then
+        $SUDO_CMD update-grub 2>&1 | tee -a "$LOG_FILE"
+    elif command -v grub-mkconfig &>/dev/null; then
+        $SUDO_CMD grub-mkconfig -o /boot/grub/grub.cfg 2>&1 | tee -a "$LOG_FILE"
+    else
+        error "No supported GRUB update command found (grub2-mkconfig, update-grub, or grub-mkconfig)." >&2
+        return 1
+    fi
+}
+
 # Install compiled kernel
 install_kernel() {
     step "Installing Kernel"
@@ -465,8 +480,7 @@ install_kernel() {
         info "Installing RPM packages..."
         $SUDO_CMD rpm -ivh "${rpms[@]}" 2>&1 | tee -a "$LOG_FILE"
         
-        info "Updating GRUB2 configuration..."
-        $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
+        update_grub_config || exit $?
         
         success "SRPM kernel installed"
         
@@ -493,8 +507,7 @@ install_kernel() {
         info "Installing kernel..."
         $SUDO_CMD make install 2>&1 | tee -a "$LOG_FILE"
         
-        info "Updating GRUB2 configuration..."
-        $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
+        update_grub_config || exit $?
         
         success "Upstream kernel installed"
     else
@@ -538,10 +551,11 @@ Usage: $0 [method] [version] [jobs] [config]
 Methods:
   srpm      - Build from Alinux4 SRPM (official kernel)
   upstream  - Build from kernel.org source (latest stable)
+  install   - Install built kernel (srpm or upstream) and update GRUB
   status    - Show current build status
 
 Options:
-  method   : srpm | upstream | status (default: upstream)
+  method   : srpm | upstream | install | status (default: upstream)
   version  : Kernel version (default: latest)
   jobs     : Parallel compilation jobs, positive integer (default: CPU cores)
   config   : Config type: defconfig|tinyconfig|menuconfig|current (default: defconfig)

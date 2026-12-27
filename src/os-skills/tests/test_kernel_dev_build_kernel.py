@@ -51,9 +51,9 @@ class TestBuildKernelScript(unittest.TestCase):
         text = (
             SCRIPT.read_text(encoding="utf-8")
             .replace("/etc/os-release", str(os_release))
-            .replace('OUTPUT_DIR="/root/rpmbuild"', f'OUTPUT_DIR="{root}/rpmbuild"')
-            .replace('WORK_DIR="/root/upstream-kernel"', f'WORK_DIR="{root}/upstream-kernel"')
-            .replace('LOG_FILE="/root/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
+            .replace("/root/rpmbuild", f"{root}/rpmbuild")
+            .replace("/root/upstream-kernel", f"{root}/upstream-kernel")
+            .replace("/root/kernel-build.log", f"{root}/kernel-build.log")
         )
         shutil.copy(SCRIPT.with_name("packages.sh"), root)
         for tool in ("bash", "dirname", "cut", "grep", "tr"):

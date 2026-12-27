@@ -45,9 +45,9 @@ class TestKernelDevInstallKernelMethod(unittest.TestCase):
         text = (
             SCRIPT.read_text(encoding="utf-8")
             .replace("/etc/os-release", str(os_release))
-            .replace('OUTPUT_DIR="/root/rpmbuild"', f'OUTPUT_DIR="{out_dir}"')
-            .replace('WORK_DIR="/root/upstream-kernel"', f'WORK_DIR="{work_dir}"')
-            .replace('LOG_FILE="/root/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
+            .replace("/root/rpmbuild", str(out_dir))
+            .replace("/root/upstream-kernel", str(work_dir))
+            .replace("/root/kernel-build.log", f"{root}/kernel-build.log")
         )
         _write_exe(patched, text)
         shutil.copy(SCRIPT.with_name("packages.sh"), root)
