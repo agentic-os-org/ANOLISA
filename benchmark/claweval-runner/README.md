@@ -1204,6 +1204,9 @@ If a batch keeps the worker's original copy after the second archive copy
 fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
 uses its relative paths to match otherwise unpaired files for the same task
 and trial. Same-stem pairs take precedence. Ambiguous links stay unpaired.
+When pairing different filenames, a task ID in the opening `trace_start`
+must agree with the map. A conflict leaves both files unpaired. Older
+headers without a task ID can still use the map.
 
 For `--csv`, choose a separate output file. If the destination is a selected
 session, trace or session map, even through a hard link or symlink, the
