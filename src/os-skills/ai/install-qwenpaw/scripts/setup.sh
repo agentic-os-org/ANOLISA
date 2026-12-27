@@ -115,6 +115,41 @@ SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
 
+_has_control_chars() {
+  local value="$1" LC_ALL=C
+  [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
+  [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in [$'\x80'-$'\xbf']) ;; *) return 0 ;; esac
+      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+        code=$(printf '%d' "'$byte")
+        { [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; } && return 0
+        lo=0; hi=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x20'-$'\x7e']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lo=160; hi=191 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lo=128; hi=159 ;;
+        $'\xf0') need=3; lo=144; hi=191 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lo=128; hi=143 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ "$need" -eq 0 ] && return 1
+  return 0
+}
+
 validate_home_dir() {
   if [ -z "${HOME:-}" ]; then
     printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
@@ -126,9 +161,7 @@ validate_home_dir() {
   if { [ -e "$HOME" ] || [ -L "$HOME" ]; } && [ ! -d "$HOME" ]; then
     printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
   fi
-  local LC_ALL=C
-  if [[ "$HOME" == *[$'\x01'-$'\x1f'$'\x7f']* ]] \
-     || [[ "$HOME" == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+  if _has_control_chars "$HOME"; then
     printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
   fi
 }

@@ -1620,9 +1620,25 @@ def resolved_config_path(args):
     return expanded
 
 
+def _has_home_control_chars(value):
+    if any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in value):
+        return True
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in value):
+        return False
+    try:
+        raw = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return True
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return any(0x80 <= byte <= 0x9F for byte in raw)
+    return any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in decoded)
+
+
 def _validate_home_control_chars():
     home = os.environ.get("HOME", "")
-    if any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in home):
+    if _has_home_control_chars(home):
         raise SystemExit("Error: HOME must not contain control characters.")
 
 

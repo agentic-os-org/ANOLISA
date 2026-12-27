@@ -98,6 +98,41 @@ command_exists() { command -v "$1" &>/dev/null; }
 # A searchable directory passes -x, but cannot launch the CLI.
 is_cli_file() { [[ -f "$1" && -x "$1" ]]; }
 
+has_control_chars() {
+  local value="$1" LC_ALL=C
+  [[ "$value" == *[$'\x01'-$'\x1f'$'\x7f']* ]] && return 0
+  [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+  local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+  while [ "$i" -lt "$len" ]; do
+    byte="${value:i:1}"
+    if [ "$need" -gt 0 ]; then
+      case "$byte" in [$'\x80'-$'\xbf']) ;; *) return 0 ;; esac
+      if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+        code=$(printf '%d' "'$byte")
+        { [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; } && return 0
+        lo=0; hi=0
+      fi
+      need=$((need - 1))
+    else
+      case "$byte" in
+        [$'\x20'-$'\x7e']) ;;
+        [$'\x80'-$'\xbf']) return 0 ;;
+        [$'\xc2'-$'\xdf']) need=1 ;;
+        $'\xe0') need=2; lo=160; hi=191 ;;
+        [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+        $'\xed') need=2; lo=128; hi=159 ;;
+        $'\xf0') need=3; lo=144; hi=191 ;;
+        [$'\xf1'-$'\xf3']) need=3 ;;
+        $'\xf4') need=3; lo=128; hi=143 ;;
+        *) return 0 ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+  [ "$need" -eq 0 ] && return 1
+  return 0
+}
+
 validate_home_dir() {
   if [ -z "${HOME:-}" ]; then
     printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
@@ -109,9 +144,7 @@ validate_home_dir() {
   if [ ! -d "$HOME" ]; then
     printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
   fi
-  local LC_ALL=C
-  if [[ "$HOME" == *[$'\x01'-$'\x1f'$'\x7f']* ]] \
-     || [[ "$HOME" == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+  if has_control_chars "$HOME"; then
     printf 'Error: HOME must not contain control characters.\n' >&2; exit 1
   fi
 }
@@ -842,29 +875,7 @@ try_nvm_install() {
 # Configuration
 # =============================================================================
 api_key_has_control_chars() {
-  local key="$1"
-  (
-    export LC_ALL=C
-    if [[ "$key" == *[[:cntrl:]]* ]]; then
-      exit 0
-    fi
-    # UTF-8 C1 control characters U+0080..U+009F encode as 0xC2 followed by
-    # 0x80..0x9F. In valid UTF-8, 0xC2 is only ever a 2-byte lead byte, so
-    # scanning for that exact byte pair cannot false-positive on printable UTF-8.
-    rest="$key"
-    while [[ "$rest" == *$'\xc2'* ]]; do
-      rest="${rest#*$'\xc2'}"
-      case "$rest" in
-        $'\x80'*|$'\x81'*|$'\x82'*|$'\x83'*|$'\x84'*|$'\x85'*|$'\x86'*|$'\x87'*|\
-        $'\x88'*|$'\x89'*|$'\x8a'*|$'\x8b'*|$'\x8c'*|$'\x8d'*|$'\x8e'*|$'\x8f'*|\
-        $'\x90'*|$'\x91'*|$'\x92'*|$'\x93'*|$'\x94'*|$'\x95'*|$'\x96'*|$'\x97'*|\
-        $'\x98'*|$'\x99'*|$'\x9a'*|$'\x9b'*|$'\x9c'*|$'\x9d'*|$'\x9e'*|$'\x9f'*)
-          exit 0
-          ;;
-      esac
-    done
-    exit 1
-  )
+  has_control_chars "$1"
 }
 
 api_key_is_blank() {
