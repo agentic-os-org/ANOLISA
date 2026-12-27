@@ -50,9 +50,11 @@ sudo restic init \
 ```bash
 # 排除虚拟文件系统和临时目录的内容（/proc /sys /dev /run /tmp 等不含需要备份的持久数据）
 # 写成 /proc/* 可保留空目录，恢复后的系统需要这些挂载点
+backup_host=${RESTIC_HOST:-$(uname -n)}
 sudo restic -r /backups/system-repo \
     --password-file /root/.restic-password \
     backup / \
+    --host "${backup_host:?无法确定备份主机}" \
     --exclude='/proc/*' \
     --exclude='/sys/*' \
     --exclude='/dev/*' \
@@ -101,11 +103,18 @@ sudo restic -r /backups/system-repo \
 
 ### 快照清理策略
 
+手动备份和下方的定时任务共用仓库。restic 默认按主机和路径分组，清理时可能只保留当天较新的定时快照，删除手动快照。
+清理时请指定备份时的主机名、路径和标签。若设置了 `RESTIC_HOST`，请沿用备份时的值。
+先预览本机 `/` 的 `full-system` 快照，确认待删除列表后再去掉 `--dry-run` 执行。
+
 ```bash
 # 保留策略：7 个每日 + 4 个每周 + 3 个每月，同时清理孤立数据块
+backup_host=${RESTIC_HOST:-$(uname -n)}
 sudo restic -r /backups/system-repo \
     --password-file /root/.restic-password \
     forget \
+    --host "${backup_host:?无法确定备份主机}" --path / --tag full-system \
+    --dry-run \
     --keep-daily 7 \
     --keep-weekly 4 \
     --keep-monthly 3 \
@@ -384,9 +393,11 @@ trap 'echo "[FAIL] 系统备份在第 $LINENO 行失败"; exit 1' ERR
 
 export RESTIC_REPOSITORY="/backups/system-repo"
 export RESTIC_PASSWORD_FILE="/root/.restic-password"
+backup_host=${RESTIC_HOST:-$(uname -n)}
 
 # 执行备份
 restic backup / \
+    --host "${backup_host:?无法确定备份主机}" \
     --exclude='/proc/*' \
     --exclude='/sys/*' \
     --exclude='/dev/*' \
@@ -398,8 +409,9 @@ restic backup / \
     --exclude="$RESTIC_REPOSITORY" \
     --tag "scheduled"
 
-# 应用保留策略并清理旧数据
+# 只对本机根目录的 scheduled 快照应用保留策略
 restic forget \
+    --host "$backup_host" --path / --tag scheduled \
     --keep-daily 7 \
     --keep-weekly 4 \
     --keep-monthly 3 \
