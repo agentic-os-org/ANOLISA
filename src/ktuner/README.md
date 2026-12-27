@@ -536,6 +536,14 @@ JSON), never a silent success. `status` classifies this attempt
 (`Full` / `Partial` / `Nothing`), not whether the ledger is now empty. Plain
 `ktuner rollback` and `ktuner rollback --list` are unchanged.
 
+Changing `block/<disk>/scheduler` can reset the same queue's `nr_requests`.
+KTuner saves the original depth with the scheduler when available.
+Rollback verifies the original scheduler before restoring that depth. A
+failed restore leaves the record for retry. The snapshot never becomes a
+boot setting. If you also tuned `nr_requests` explicitly, rollback selects
+or excludes both records together and counts both on success. Older records
+without a saved depth restore only what they recorded.
+
 Two or more parameters undo a multi-parameter tuning in one run: the whole batch
 happens under one ledger lock, and the persisted file is regenerated once from
 the entries that remain, not once per parameter. The body keeps the aggregate

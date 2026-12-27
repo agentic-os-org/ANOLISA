@@ -66,6 +66,10 @@ struct RollbackEntry {
     /// entries that never had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     category: Option<Category>,
+    /// Switching schedulers can reset nr_requests even when nobody tuned it.
+    /// This is part of the original scheduler state, never a boot setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_nr_requests: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -182,6 +186,7 @@ fn apply_locked(
     // re-write keeps the FIRST previous, so the pre-write read of an
     // already-recorded knob is an intermediate value no rollback restores.
     let ledger = load_rollback_from(&guard.path)?;
+    let mut depths = QueueDepths::default();
     let total = recommendations.len();
     let mut applied_recs: Vec<Recommendation> = Vec::new();
     let mut written: Vec<WrittenEntry> = Vec::new();
@@ -197,7 +202,7 @@ fn apply_locked(
         // below already counts writes, not ledger records, so the twin
         // record leaves the batch's progress and exit code unchanged.)
         let sibling = cleared_sibling_entry(&rec.param);
-        match apply_recordable(rec) {
+        match apply_recordable(rec, &mut depths) {
             Ok((previous, outcome)) => {
                 // The write cleared the twin only when the kernel's handler
                 // for this pair clears it under this write: the snapshot above
@@ -284,7 +289,7 @@ fn apply_locked(
     }
 
     if !applied_recs.is_empty() {
-        save_rollback(guard, &applied_recs)?;
+        save_rollback(guard, &applied_recs, depths)?;
         boot_unit_enabled = persist_from_rollback(guard)?;
         if !quiet {
             progress!();
@@ -360,7 +365,8 @@ pub fn apply_one(rec: &Recommendation) -> Result<AppliedFix> {
     // it as a kernel side effect, and only the ledger can bring the original
     // back on rollback.
     let sibling = cleared_sibling_entry(&rec.param);
-    let (previous, outcome) = apply_recordable(rec)?;
+    let mut depths = QueueDepths::default();
+    let (previous, outcome) = apply_recordable(rec, &mut depths)?;
     let mut batch = Vec::new();
     if let Some(recorded) = pristine.as_ref().or(previous.as_ref()) {
         let mut applied = rec_with_effective(rec, &outcome);
@@ -378,7 +384,7 @@ pub fn apply_one(rec: &Recommendation) -> Result<AppliedFix> {
     batch.extend(twin.map(|twin| sibling_rec(twin.entry, rec.category.clone())));
     let mut boot_unit_enabled = true;
     if !batch.is_empty() {
-        save_rollback(&guard, &batch)?;
+        save_rollback(&guard, &batch, depths)?;
         boot_unit_enabled = persist_from_rollback(&guard)?;
     }
     Ok(AppliedFix {
@@ -513,6 +519,101 @@ pub fn active_value_for_path(path: &str, value: &str) -> String {
     }
 }
 
+// A scheduler switch can reset nr_requests without a recommendation for
+// that knob. Snapshot it under the ledger lock before writing, not at detect
+// time. Attach only successful switches and keep the first original on re-tune.
+#[derive(Default)]
+struct QueueDepths(Vec<(String, String, u32)>);
+
+fn scheduler_key(param: &str) -> bool {
+    param
+        .strip_prefix("block/")
+        .and_then(|tail| tail.strip_suffix("/scheduler"))
+        .is_some_and(|dev| !dev.contains('/') && is_safe_param(param))
+}
+
+impl QueueDepths {
+    fn write(&mut self, param: &str, value: &str, previous: Option<&str>) -> Result<WriteOutcome> {
+        let Some(old) = previous.filter(|old| *old != value && scheduler_key(param)) else {
+            return write_and_verify(param, value);
+        };
+        let path = Path::new(&param_to_path(param)).with_file_name("nr_requests");
+        let depth = match fs::read_to_string(&path) {
+            Ok(s) => s.trim().parse::<u32>().context("invalid nr_requests")?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return write_and_verify(param, value);
+            }
+            Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+        };
+        let outcome = write_and_verify(param, value)?;
+        if outcome.effective != old {
+            self.0.push((param.to_owned(), old.to_owned(), depth));
+        }
+        Ok(outcome)
+    }
+
+    fn original(&self, param: &str, previous: &str) -> Option<u32> {
+        self.0
+            .iter()
+            .find(|(key, old, _)| key == param && old == previous)
+            .map(|(_, _, n)| *n)
+    }
+}
+
+fn queue_peer<'a>(
+    param: &str,
+    entries: &'a BTreeMap<String, RollbackEntry>,
+) -> Option<(&'a String, &'a RollbackEntry)> {
+    let (device, knob) = param.strip_prefix("block/")?.split_once('/')?;
+    let other = match knob {
+        "nr_requests" => "scheduler",
+        "scheduler" => "nr_requests",
+        _ => return None,
+    };
+    entries.get_key_value(&format!("block/{device}/{other}"))
+}
+
+fn depth_owner<'a>(
+    param: &str,
+    entries: &'a BTreeMap<String, RollbackEntry>,
+) -> Option<(&'a String, &'a RollbackEntry)> {
+    if !param.ends_with("/nr_requests") {
+        return None;
+    }
+    queue_peer(param, entries).filter(|(k, e)| scheduler_key(k) && e.previous_nr_requests.is_some())
+}
+
+fn restore_queue_depth(
+    param: &str,
+    entry: &RollbackEntry,
+    scheduler: &str,
+    write_value: &mut dyn FnMut(&str, &str) -> std::io::Result<()>,
+) -> Result<()> {
+    let Some(depth) = entry.previous_nr_requests.filter(|_| scheduler_key(param)) else {
+        return Ok(());
+    };
+    // A read error is not evidence of a restored queue. In particular, do
+    // not inherit the write-only sysctl fallback for these readable knobs.
+    let active = fs::read_to_string(scheduler)?;
+    if active_value_for_path(scheduler, &active) != entry.previous {
+        anyhow::bail!("scheduler not restored before nr_requests");
+    }
+    if !Path::new(scheduler).ends_with("scheduler") {
+        anyhow::bail!("unexpected scheduler path");
+    }
+    let path = Path::new(scheduler).with_file_name("nr_requests");
+    let path = path.to_str().context("invalid nr_requests path")?;
+    let expected = depth.to_string();
+    if fs::read_to_string(path)?.trim() != expected {
+        write_value(path, &expected)?;
+        let live = fs::read_to_string(path)?;
+        if live.trim() != expected {
+            anyhow::bail!("expected {expected}, read {}", live.trim());
+        }
+    }
+    Ok(())
+}
+
 // Recommendations are gathered before locking and may describe an older
 // state. Capture a writable original only after the transaction owns the lock.
 fn read_previous(param: &str) -> Result<String> {
@@ -535,9 +636,12 @@ fn read_previous(param: &str) -> Result<String> {
 // effective value, and keep the param out of the rollback ledger and
 // persistence — a previous that was never read must never be invented, or
 // rollback would write it back over the kernel.
-fn apply_recordable(rec: &Recommendation) -> Result<(Option<String>, WriteOutcome)> {
+fn apply_recordable(
+    rec: &Recommendation,
+    depths: &mut QueueDepths,
+) -> Result<(Option<String>, WriteOutcome)> {
     let previous = read_previous(&rec.param).ok();
-    let outcome = write_and_verify(&rec.param, &rec.recommended_value)?;
+    let outcome = depths.write(&rec.param, &rec.recommended_value, previous.as_deref())?;
     Ok((previous, outcome))
 }
 
@@ -1268,10 +1372,15 @@ fn create_temporary(tmp: &str) -> Result<fs::File> {
     }
 }
 
-fn save_rollback(guard: &LedgerLock, recommendations: &[Recommendation]) -> Result<()> {
+fn save_rollback(
+    guard: &LedgerLock,
+    recommendations: &[Recommendation],
+    depths: QueueDepths,
+) -> Result<()> {
     merge_rollback_locked(
         guard,
         &guard.path,
+        depths,
         recommendations.iter().map(|r| {
             (
                 r.param.clone(),
@@ -1308,7 +1417,7 @@ fn save_rollback(guard: &LedgerLock, recommendations: &[Recommendation]) -> Resu
 /// entries are merged, so a legacy duplicate cannot survive into the next
 /// ledger generation — where it would restore an intermediate value over the
 /// original and double-render the knob in sysctl.d.
-fn merge_entries<I>(mut data: RollbackData, entries: I) -> RollbackData
+fn merge_entries<I>(mut data: RollbackData, entries: I, depths: QueueDepths) -> RollbackData
 where
     I: IntoIterator<Item = (String, String, String, Option<Category>)>,
 {
@@ -1345,6 +1454,17 @@ where
         // would survive: the file does not exist, every restore skips the
         // entry, and the ledger never clears. Re-point it at what this
         // parameter resolves to now; `previous` stays the original.
+        // If the operator also wrote the depth explicitly, the first of
+        // the two writes owns the pristine value for this queue.
+        let mut previous_nr_requests = depths.original(&param, &previous);
+        let mut previous = previous;
+        if let Some((_, other)) = queue_peer(&param, &data.entries) {
+            if let Some(depth) = other.previous_nr_requests {
+                previous = depth.to_string();
+            } else if previous_nr_requests.is_some() {
+                previous_nr_requests = other.previous.parse().ok().or(previous_nr_requests);
+            }
+        }
         let current_path = path.clone();
         data.entries
             .entry(param)
@@ -1354,6 +1474,7 @@ where
                 e.category = category.clone();
             })
             .or_insert_with(|| RollbackEntry {
+                previous_nr_requests,
                 previous: previous.clone(),
                 applied: applied.clone(),
                 path,
@@ -1535,16 +1656,21 @@ where
     I: IntoIterator<Item = (String, String, String, Option<Category>)>,
 {
     let guard = lock_ledger_at(path)?;
-    merge_rollback_locked(&guard, path, entries)
+    merge_rollback_locked(&guard, path, QueueDepths::default(), entries)
 }
 
 // Callers retain the same descriptor through live writes and persistence.
 // Opening a second descriptor here would deadlock against their own flock.
-fn merge_rollback_locked<I>(_guard: &LedgerLock, path: &str, entries: I) -> Result<()>
+fn merge_rollback_locked<I>(
+    _guard: &LedgerLock,
+    path: &str,
+    depths: QueueDepths,
+    entries: I,
+) -> Result<()>
 where
     I: IntoIterator<Item = (String, String, String, Option<Category>)>,
 {
-    let data = merge_entries(load_rollback_from(path)?, entries);
+    let data = merge_entries(load_rollback_from(path)?, entries, depths);
     let dir = Path::new(path)
         .parent()
         .context("rollback path has no parent")?;
@@ -1635,7 +1761,8 @@ pub fn apply_import_reporting_boot_unit(
     // did not clear the twin (a no-op write leaves the dirty foreground twin
     // alone), which would otherwise claim a kernel state that never existed.
     let sibling = cleared_sibling_entry(param);
-    let outcome = write_and_verify(param, value)?;
+    let mut depths = QueueDepths::default();
+    let outcome = depths.write(param, value, previous.as_deref())?;
     let sibling = sibling.filter(|twin| twin.cleared_by(previous.as_deref(), &outcome));
     let mut boot_unit_enabled = true;
     if let Some(previous) = previous {
@@ -1649,6 +1776,7 @@ pub fn apply_import_reporting_boot_unit(
         merge_rollback_locked(
             &guard,
             ROLLBACK_PATH,
+            depths,
             std::iter::once((param.to_string(), previous, outcome.effective, category))
                 .chain(sibling.map(|twin| (twin.entry.0, twin.entry.1, twin.entry.2, None))),
         )?;
@@ -1686,7 +1814,16 @@ fn render_persistence(
     let mut has_sysctl = false;
     let mut has_nonsysctl = false;
 
-    for (param, entry) in entries {
+    // An explicit depth belongs after its scheduler, never under none.
+    // The rollback-only depth is not an applied setting.
+    let ordered =
+        entries
+            .iter()
+            .filter(|(k, _)| depth_owner(k, entries).is_none())
+            .chain(entries.iter().filter(|(k, _)| {
+                depth_owner(k, entries).is_some_and(|(_, e)| e.applied != "none")
+            }));
+    for (param, entry) in ordered {
         if param.starts_with("block/") || param.starts_with("transparent_hugepage/") {
             // The guard is a deliberate skip, not a failure: a device renamed
             // between the apply and the boot (sda -> sdb), a disk that is gone,
@@ -2887,6 +3024,12 @@ fn ledger_key_for(entries: &BTreeMap<String, RollbackEntry>, param: &str) -> Opt
 /// twin disabled by a later import can sit under a slashed key. The comparison
 /// normalizes the separator for the same reason `is_cleared_twin` does.
 fn paired_ledger_key(entries: &BTreeMap<String, RollbackEntry>, param: &str) -> Option<String> {
+    if let Some((key, peer)) = queue_peer(param, entries) {
+        if peer.previous_nr_requests.is_some() || entries.get(param)?.previous_nr_requests.is_some()
+        {
+            return Some(key.clone());
+        }
+    }
     let twin = cleared_sibling(param)?;
     entries
         .keys()
@@ -3048,6 +3191,7 @@ fn restore_entries_with(
                 .filter(|(param, entry)| is_cleared_twin(&data.entries, param, entry)),
         )
         .collect();
+    let mut deferred_depths = Vec::new();
     for (param, entry) in ordered {
         // The deny-list is enforced on BOTH fields: the parameter name (what a
         // ktuner-written ledger records) and the path the restore will write,
@@ -3087,6 +3231,21 @@ fn restore_entries_with(
                 param: param.clone(),
                 error: "拒绝恢复非法参数名（路径穿越或空路径段）".to_string(),
             });
+            continue;
+        }
+        // The scheduler restore owns this write. In lexical order the
+        // depth would be lost again when the scheduler changes.
+        if let Some((key, owner)) = depth_owner(param, &data.entries) {
+            if Path::new(&owner.path).with_file_name("nr_requests") == Path::new(&path)
+                && entry.previous.parse::<u32>().ok() == owner.previous_nr_requests
+            {
+                deferred_depths.push((key, param));
+            } else {
+                failures.push(ApplyFailure {
+                    param: param.clone(),
+                    error: format!("inconsistent queue depth for {key}"),
+                });
+            }
             continue;
         }
         if Path::new(&path).exists() {
@@ -3219,6 +3378,39 @@ fn restore_entries_with(
             failures.push(ApplyFailure {
                 param: param.clone(),
                 error,
+            });
+        }
+    }
+
+    // Retry can find the old scheduler already active even if another write
+    // to it is refused. Both success paths above must still restore its depth.
+    restored_params.retain(|param| {
+        let entry = &data.entries[param];
+        if entry.previous_nr_requests.is_none() {
+            return true;
+        }
+        let path = resolved_entry_path(param, entry);
+        if let Err(err) = restore_queue_depth(param, entry, &path, write_value) {
+            let error = format!("nr_requests: {err}");
+            if !quiet {
+                progress!("  {} {} : {}", "✗".red(), param, error);
+            }
+            failures.push(ApplyFailure {
+                param: param.clone(),
+                error,
+            });
+            return false;
+        }
+        true
+    });
+
+    for (owner, depth) in deferred_depths {
+        if restored_params.contains(owner) {
+            restored_params.push(depth.clone());
+        } else {
+            failures.push(ApplyFailure {
+                param: depth.clone(),
+                error: format!("queue not restored with {owner}"),
             });
         }
     }
@@ -3661,6 +3853,7 @@ mod tests {
                 let entries = BTreeMap::from([(
                     param,
                     RollbackEntry {
+                        previous_nr_requests: None,
                         previous: "0".into(),
                         applied: "1".into(),
                         path,
@@ -3690,6 +3883,7 @@ mod tests {
         let entries = BTreeMap::from([(
             param.to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "0".into(),
                 applied: "1".into(),
                 path: "/proc/sys/net/ipv4/conf/Br0/100/forwarding".into(),
@@ -3724,6 +3918,7 @@ mod tests {
                 let entries = BTreeMap::from([(
                     param,
                     RollbackEntry {
+                        previous_nr_requests: None,
                         previous: "4096".into(),
                         applied: "8192".into(),
                         path,
@@ -3752,6 +3947,7 @@ mod tests {
             (
                 "vm.dirty_bytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "1073741824".into(),
                     path: "/proc/sys/vm/dirty_bytes".into(),
@@ -3761,6 +3957,7 @@ mod tests {
             (
                 "vm.dirty_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "20".into(),
                     applied: "0".into(),
                     path: "/proc/sys/vm/dirty_ratio".into(),
@@ -3780,6 +3977,7 @@ mod tests {
         let ratio_only = BTreeMap::from([(
             "vm.dirty_ratio".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "20".into(),
                 applied: "5".into(),
                 path: "/proc/sys/vm/dirty_ratio".into(),
@@ -3794,6 +3992,7 @@ mod tests {
             (
                 "vm.dirty_bytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "1073741824".into(),
                     path: "/proc/sys/vm/dirty_bytes".into(),
@@ -3803,6 +4002,7 @@ mod tests {
             (
                 "vm.dirty_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "20".into(),
                     applied: "5".into(),
                     path: "/proc/sys/vm/dirty_ratio".into(),
@@ -3962,6 +4162,7 @@ mod tests {
             (
                 "vm.overcommit_kbytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "8589934592".into(),
                     path: "/proc/sys/vm/overcommit_kbytes".into(),
@@ -3971,6 +4172,7 @@ mod tests {
             (
                 "vm.overcommit_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "80".into(),
                     applied: "0".into(),
                     path: "/proc/sys/vm/overcommit_ratio".into(),
@@ -4001,6 +4203,7 @@ mod tests {
             (
                 "vm.dirty_background_bytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "268435456".into(),
                     applied: "0".into(),
                     path: "/proc/sys/vm/dirty_background_bytes".into(),
@@ -4010,6 +4213,7 @@ mod tests {
             (
                 "vm.dirty_background_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "10".into(),
                     applied: "0".into(),
                     path: "/proc/sys/vm/dirty_background_ratio".into(),
@@ -4089,6 +4293,7 @@ mod tests {
             (
                 "vm/overcommit_kbytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "4194304".to_string(),
                     applied: "0".to_string(),
                     path: "/proc/sys/vm/overcommit_kbytes".to_string(),
@@ -4098,6 +4303,7 @@ mod tests {
             (
                 "vm.overcommit_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "50".to_string(),
                     applied: "100".to_string(),
                     path: "/proc/sys/vm/overcommit_ratio".to_string(),
@@ -4146,6 +4352,7 @@ mod tests {
             (
                 "vm.dirty_bytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "1073741824".into(),
                     path: bytes.to_str().unwrap().into(),
@@ -4155,6 +4362,7 @@ mod tests {
             (
                 "vm.dirty_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "20".into(),
                     applied: "0".into(),
                     path: ratio.to_str().unwrap().into(),
@@ -4224,6 +4432,7 @@ mod tests {
         let absent = BTreeMap::from([(
             "block/ktuner_absent_disk/scheduler".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "none".into(),
                 applied: "bfq".into(),
                 path: dir.0.join("absent/scheduler").to_str().unwrap().to_string(),
@@ -4247,6 +4456,14 @@ mod tests {
     }
 
     use super::*;
+
+    // Fixtures for unrelated knobs have no queue state to record.
+    fn merge_entries<I>(data: RollbackData, entries: I) -> RollbackData
+    where
+        I: IntoIterator<Item = (String, String, String, Option<Category>)>,
+    {
+        super::merge_entries(data, entries, QueueDepths::default())
+    }
 
     /// An outcome's failure list of length `n`. The classifier, the
     /// completeness gate and the JSON body read the lists' lengths and (for
@@ -4277,6 +4494,7 @@ mod tests {
         entries.insert(
             "kernel/sysrq".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "1".to_string(),
                 applied: "176".to_string(),
                 path: "/proc/sys/kernel/sysrq".to_string(),
@@ -4286,6 +4504,7 @@ mod tests {
         entries.insert(
             "block/sda/scheduler".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "none".to_string(),
                 applied: "mq-deadline".to_string(),
                 path: "/sys/block/sda/queue/scheduler".to_string(),
@@ -4325,6 +4544,7 @@ mod tests {
         let entries = BTreeMap::from([(
             "block/sda/read_ahead_kb".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "128".to_string(),
                 applied: "2048".to_string(),
                 path: node.to_str().unwrap().to_string(),
@@ -4361,6 +4581,7 @@ mod tests {
         let entries = BTreeMap::from([(
             "block/sda/read_ahead_kb".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "128".to_string(),
                 applied: "2048".to_string(),
                 path: node.to_str().unwrap().to_string(),
@@ -4402,6 +4623,7 @@ mod tests {
                 // unlike a permission failure, which root bypasses.
                 "block/sda/read_ahead_kb".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "128".to_string(),
                     applied: "not-a-number".to_string(),
                     path: "/proc/self/oom_score_adj".to_string(),
@@ -4414,6 +4636,7 @@ mod tests {
                 // and this skip's success becomes the unit's verdict.
                 "block/sdb/read_ahead_kb".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "128".to_string(),
                     applied: "2048".to_string(),
                     path: absent.to_str().unwrap().to_string(),
@@ -4448,6 +4671,7 @@ mod tests {
             (
                 "vm.swappiness".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "60".to_string(),
                     applied: "1".to_string(),
                     path: "/proc/sys/vm/swappiness".to_string(),
@@ -4457,6 +4681,7 @@ mod tests {
             (
                 "kernel.core_pattern".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "core".to_string(),
                     applied: "|/tmp/evil".to_string(),
                     path: "/proc/sys/kernel/core_pattern".to_string(),
@@ -4466,6 +4691,7 @@ mod tests {
             (
                 "vm.dirty_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "20".to_string(),
                     applied: "10".to_string(),
                     // Innocent name, deny-listed recorded path.
@@ -4511,6 +4737,7 @@ mod tests {
             (
                 "vm.swappiness".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "60".to_string(),
                     applied: "1".to_string(),
                     path: "/proc/sys/vm/swappiness".to_string(),
@@ -4520,6 +4747,7 @@ mod tests {
             (
                 param.clone(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "x".to_string(),
                     applied: "pwned".to_string(),
                     path: param_to_path(&param),
@@ -5053,6 +5281,7 @@ mod tests {
                 (
                     "vm.swappiness".to_string(),
                     RollbackEntry {
+                        previous_nr_requests: None,
                         previous: "60".to_string(),
                         applied: "1".to_string(),
                         path: "/proc/sys/vm/swappiness".to_string(),
@@ -5062,6 +5291,7 @@ mod tests {
                 (
                     "block/sda/scheduler".to_string(),
                     RollbackEntry {
+                        previous_nr_requests: None,
                         previous: "mq-deadline".to_string(),
                         applied: "none".to_string(),
                         path: "/sys/block/sda/queue/scheduler".to_string(),
@@ -5196,6 +5426,7 @@ mod tests {
                     (
                         p.to_string(),
                         RollbackEntry {
+                            previous_nr_requests: None,
                             previous: "0".to_string(),
                             applied: "1".to_string(),
                             path: format!("/proc/sys/{p}"),
@@ -6126,6 +6357,7 @@ mod tests {
             entries: BTreeMap::from([(
                 "vm.swappiness".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "60".to_string(),
                     applied: "1".to_string(),
                     path: "/proc/sys/vm/swappiness".to_string(),
@@ -6156,6 +6388,7 @@ mod tests {
             entries: BTreeMap::from([(
                 "vm.swappiness".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "60".to_string(),
                     applied: "1".to_string(),
                     path: "/proc/sys/vm/swappiness".to_string(),
@@ -6230,6 +6463,7 @@ mod tests {
             entries: BTreeMap::from([(
                 param.to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "1".to_string(),
                     applied: "1".to_string(),
                     path: "/proc/sys/net/ipv4/conf/Br0/100/forwarding".to_string(),
@@ -6394,7 +6628,7 @@ mod tests {
         };
         let sibling = sibling_rec(cleared, knob.category.clone());
         let guard = lock_ledger_at(path).unwrap();
-        save_rollback(&guard, &[knob, sibling]).unwrap();
+        save_rollback(&guard, &[knob, sibling], QueueDepths::default()).unwrap();
         let data = load_rollback_from(path).unwrap();
         assert_eq!(
             data.entries["vm.dirty_bytes"].category,
@@ -6760,6 +6994,7 @@ mod tests {
             entries.insert(
                 param.to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "10".to_string(),
                     applied: "20".to_string(),
                     path: path.to_str().unwrap().to_string(),
@@ -6793,6 +7028,7 @@ mod tests {
         entries.insert(
             "vm.swappiness".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "10".to_string(),
                 applied: "20".to_string(),
                 path: "/proc/sys/kernel/core_pattern".to_string(),
@@ -6840,6 +7076,7 @@ mod tests {
             entries.insert(
                 param.to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "10".to_string(),
                     applied: "30".to_string(),
                     path: path.to_str().unwrap().to_string(),
@@ -6887,6 +7124,7 @@ mod tests {
             "the write choke point refuses this name"
         );
         let entry = RollbackEntry {
+            previous_nr_requests: None,
             previous: "pwned".to_string(),
             applied: "original".to_string(),
             path: param_to_path(&param),
@@ -6948,6 +7186,7 @@ mod tests {
             entries.insert(
                 param.to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: previous.to_string(),
                     applied: applied.to_string(),
                     path,
@@ -7020,6 +7259,7 @@ mod tests {
             (
                 "vm.dirty_bytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "268435456".into(),
                     path: bytes_path.clone(),
@@ -7029,6 +7269,7 @@ mod tests {
             (
                 "vm.dirty_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "20".into(),
                     applied: "0".into(),
                     path: ratio_path.clone(),
@@ -7101,6 +7342,7 @@ mod tests {
         let entries = BTreeMap::from([(
             "vm.dirty_bytes".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "0".into(),
                 applied: "268435456".into(),
                 path: bytes_path.clone(),
@@ -7154,6 +7396,7 @@ mod tests {
             (
                 "vm.overcommit_kbytes".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "8589934592".into(),
                     applied: "0".into(),
                     path: kbytes_path.clone(),
@@ -7163,6 +7406,7 @@ mod tests {
             (
                 "vm.overcommit_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "80".into(),
                     path: ratio_path.clone(),
@@ -7223,6 +7467,7 @@ mod tests {
             entries.insert(
                 param.to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "10".to_string(),
                     applied: "30".to_string(),
                     path: path.to_str().unwrap().to_string(),
@@ -7297,6 +7542,7 @@ mod tests {
         entries.insert(
             "vm.swappiness".to_string(),
             RollbackEntry {
+                previous_nr_requests: None,
                 previous: "10".to_string(),
                 applied: "30".to_string(),
                 path: "/proc/sys/vm/swappiness".to_string(),
@@ -7341,6 +7587,7 @@ mod tests {
             entries: BTreeMap::from([(
                 param.to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".to_string(),
                     applied: "1".to_string(),
                     path: "/proc/sys/net/ipv4/conf/Br0/100/forwarding".to_string(),
@@ -9224,6 +9471,167 @@ mod tests {
         }
     }
 
+    #[test]
+    fn queue_depth_failure_keeps_the_scheduler_retryable() {
+        let dir = AtomicTestDir::new("scheduler-depth");
+        let scheduler = dir.0.join("scheduler");
+        let depth = dir.0.join("nr_requests");
+        let key = "block/nvme0n1/scheduler";
+        let (conf, service, script) = fixture_paths(&dir);
+        let ledger = dir.0.join("rollback.json");
+        let path = ledger.to_str().unwrap();
+        let record = serde_json::json!({
+            "version": 1, "entries": { (key): {
+                "previous": "mq-deadline", "applied": "none",
+                "path": scheduler, "previous_nr_requests": 64
+            }}
+        });
+        fs::write(&ledger, record.to_string()).unwrap();
+        fs::write(&scheduler, "none").unwrap();
+
+        // The scheduler takes the write, but its queue is not readable yet.
+        let rollback = || {
+            rollback_param_at(key, path, &conf, &service, &script)
+                .unwrap()
+                .1
+        };
+        let failed = rollback();
+        assert_eq!(failed.failed(), 1);
+        assert_eq!(failed.restored(), 0);
+        assert!(ledger.exists());
+        assert!(!depth.exists());
+
+        fs::write(&depth, "256\n").unwrap();
+        let retried = rollback();
+        assert_eq!(retried.restored_params, [key]);
+        assert!(retried.is_complete());
+        assert_eq!(fs::read_to_string(depth).unwrap().trim(), "64");
+        assert!(!ledger.exists());
+    }
+
+    #[test]
+    fn queue_depth_follows_the_verified_scheduler_and_must_stick() {
+        let dir = AtomicTestDir::new("scheduler-write-order");
+        let scheduler = dir.0.join("scheduler");
+        let depth = dir.0.join("nr_requests");
+        let key = "block/nvme0n1/scheduler";
+        let data: RollbackData = serde_json::from_value(serde_json::json!({
+            "version": 1, "entries": { (key): {
+                "previous": "mq-deadline", "applied": "none",
+                "path": scheduler, "previous_nr_requests": 192
+            }}
+        }))
+        .unwrap();
+        let (_, boot) = render_persistence(&data.entries);
+        let script = boot.unwrap();
+        assert!(script.contains("scheduler"));
+        assert!(!script.contains("nr_requests"));
+
+        for mode in ["refuse", "clamp", "retry", "ok"] {
+            fs::write(&scheduler, "mq-deadline [none]").unwrap();
+            if mode == "retry" {
+                fs::write(&scheduler, "[mq-deadline] none").unwrap();
+            }
+            fs::write(&depth, "1023").unwrap();
+            let mut writes = Vec::new();
+            let outcome = restore_entries_with(&data, true, &mut |path, value| {
+                writes.push(value.to_owned());
+                if Path::new(path) == scheduler {
+                    if mode == "retry" {
+                        return Err(std::io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::write(&scheduler, "[mq-deadline] none")?;
+                    return fs::write(&depth, "256");
+                }
+                assert_eq!(Path::new(path), depth);
+                match mode {
+                    "refuse" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                    "clamp" => Ok(()),
+                    _ => fs::write(path, value),
+                }
+            });
+            assert_eq!(writes, ["mq-deadline", "192"]);
+            let ok = matches!(mode, "retry" | "ok");
+            assert_eq!(outcome.is_complete(), ok);
+            assert_eq!(outcome.restored(), usize::from(ok));
+        }
+    }
+
+    #[test]
+    fn queue_depth_tracks_the_first_switch_and_leaves_old_ledgers_alone() {
+        let key = "block/nvme0n1/scheduler";
+        let old = serde_json::json!({
+            "version": 1, "entries": { (key): {
+                "previous": "mq-deadline", "applied": "none",
+                "path": "/sys/block/nvme0n1/queue/scheduler"
+            }}
+        });
+        let data: RollbackData = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&data).unwrap(), old);
+        let samples = QueueDepths(vec![
+            (key.into(), "mq-deadline".into(), 64),
+            (key.into(), "mq-deadline".into(), 256),
+        ]);
+        assert_eq!(samples.original(key, "none"), None);
+        assert_eq!(samples.original(key, "mq-deadline"), Some(64));
+        assert!(scheduler_key(key));
+        assert!(!scheduler_key("block/nvme0n1/nr_requests"));
+        assert!(!scheduler_key("block/nvme0n1/sub/scheduler"));
+        assert!(!scheduler_key("kernel/scheduler"));
+    }
+
+    #[test]
+    fn queue_depth_and_explicit_writes_undo_as_one_unit() {
+        let key = "block/nvme0n1/scheduler";
+        let nr = "block/nvme0n1/nr_requests";
+        for depth_first in [true, false] {
+            let dir = AtomicTestDir::new("scheduler-with-depth");
+            let scheduler = dir.0.join("scheduler");
+            let depth = dir.0.join("nr_requests");
+            let ledger = dir.0.join("rollback.json");
+            let path = ledger.to_str().unwrap();
+            let guard = lock_ledger_at(path).unwrap();
+            let old = if depth_first { "64" } else { "1023" };
+            let pre_switch = if depth_first { 192 } else { 64 };
+            let scheduler_write = (key.to_string(), "mq-deadline".into(), "none".into(), None);
+            let depth_write = (nr.to_string(), old.into(), "192".into(), None);
+            let mut writes = vec![scheduler_write, depth_write];
+            if depth_first {
+                writes.reverse();
+            }
+            let snapshot = QueueDepths(vec![(key.into(), "mq-deadline".into(), pre_switch)]);
+            merge_rollback_locked(&guard, path, snapshot, writes).unwrap();
+            let mut data = load_rollback_from(path).unwrap();
+            data.entries.get_mut(key).unwrap().path = scheduler.to_string_lossy().into();
+            data.entries.get_mut(nr).unwrap().path = depth.to_string_lossy().into();
+            fs::write(&scheduler, "mq-deadline [none]").unwrap();
+            fs::write(&depth, "1023").unwrap();
+            let units = rollback_units(&data.entries, &[nr.into(), key.into()]);
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0].len(), 2);
+            assert!(excluded_units(&data.entries, &[key.into()]).1.is_empty());
+            let (_, boot) = render_persistence(&data.entries);
+            assert!(!boot.unwrap().contains("nr_requests"));
+            // When the scheduler does not stick, neither knob is restored.
+            let refused = restore_entries_with(&data, true, &mut |path, _| {
+                assert_eq!(Path::new(path), scheduler);
+                Ok(())
+            });
+            assert_eq!(refused.failed(), 2);
+            assert_eq!(refused.restored(), 0);
+            assert_eq!(fs::read_to_string(&depth).unwrap(), "1023");
+
+            let mut written = Vec::new();
+            let outcome = restore_entries_with(&data, true, &mut |path, value| {
+                written.push(value.to_owned());
+                fs::write(path, value)
+            });
+            assert_eq!(written, ["mq-deadline", "64"]);
+            assert_eq!(outcome.restored(), 2);
+            assert!(outcome.is_complete());
+        }
+    }
+
     /// Write a rollback ledger whose recorded paths point into `dir`, for the
     /// single-parameter tests: the restores they drive must land on plain files
     /// instead of /proc/sys and /sys.
@@ -9791,6 +10199,7 @@ mod tests {
             (
                 "vm.swappiness".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "60".into(),
                     applied: "10".into(),
                     path: "/proc/sys/vm/swappiness".into(),
@@ -9800,6 +10209,7 @@ mod tests {
             (
                 "vm/overcommit_ratio".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "50".into(),
                     applied: "100".into(),
                     path: "/proc/sys/vm/overcommit_ratio".into(),
@@ -9809,6 +10219,7 @@ mod tests {
             (
                 "net.ipv4.conf.Br0.100.forwarding".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "0".into(),
                     applied: "1".into(),
                     path: "/proc/sys/net/ipv4/conf/Br0.100/forwarding".into(),
@@ -9818,6 +10229,7 @@ mod tests {
             (
                 "block/sda/scheduler".to_string(),
                 RollbackEntry {
+                    previous_nr_requests: None,
                     previous: "mq-deadline".into(),
                     applied: "none".into(),
                     path: "/sys/block/sda/queue/scheduler".into(),
@@ -11927,6 +12339,7 @@ mod tests {
                 (
                     "net.core.somaxconn".to_string(),
                     RollbackEntry {
+                        previous_nr_requests: None,
                         previous: "128".into(),
                         applied: "4096".into(),
                         path: somaxconn.to_str().unwrap().to_string(),
@@ -11936,6 +12349,7 @@ mod tests {
                 (
                     "vm.swappiness".to_string(),
                     RollbackEntry {
+                        previous_nr_requests: None,
                         previous: "60".into(),
                         applied: "10".into(),
                         path: swappiness.to_str().unwrap().to_string(),

@@ -470,6 +470,12 @@ THP 参数、但 `systemctl enable ktuner-nonsysctl.service` 未成功，该键�
 错误（`2`，stderr JSON），绝不静默成功。`status` 描述本次尝试（`Full` / `Partial` /
 `Nothing`），不表示账本已清空。普通 `ktuner rollback` 与 `ktuner rollback --list` 行为不变。
 
+切换 `block/<disk>/scheduler` 时，内核可能会重设同一队列的 `nr_requests`。
+KTuner 会把可读取的原队列深度随调度器一起保存。回滚时先确认原调度器已生效，
+再恢复并核对原深度。恢复失败时会保留记录，方便重试。原深度不会写入启动脚本。
+如果还单独调整过 `nr_requests`，回滚时会一起选择或排除这两条记录，成功后两条
+都计入恢复数。没有保存深度的旧记录只能恢复其已有内容。
+
 两个及以上参数把多参数调优一次撤掉：整批在同一把账本锁内完成，持久化文件按剩余账本只重新
 生成一次，而不是每个参数各生成一次。输出保留聚合计数键，把 `param`（字符串）换成 `params`
 （数组）——每个位置参数解析出的账本 key，按输入顺序去重（`vm/swappiness` 与
