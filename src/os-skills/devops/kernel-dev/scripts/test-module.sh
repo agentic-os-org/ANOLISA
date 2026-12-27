@@ -61,7 +61,7 @@ print_recent_dmesg() {
     else
         token_re="$MODULE_NAME"
     fi
-    matches="$(dmesg | grep -i -E -- "(^|[^[:alnum:]_-])${token_re}([^[:alnum:]_-]|$)" | tail -n "$tail_lines" || true)"
+    matches="$(dmesg 2>/dev/null | grep -i -E -- "(^|[^[:alnum:]_-])${token_re}([^[:alnum:]_-]|$)" | tail -n "$tail_lines" || true)"
     if [ -n "$matches" ]; then
         printf '%s\n' "$matches"
     else
