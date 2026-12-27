@@ -115,6 +115,14 @@ echo "==> Activating virtual environment ..."
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
+# Activation prepends bin to PATH. If pip is missing, a bare pip can
+# still install Harbor into the caller's environment.
+VENV_PYTHON="$VENV_DIR/bin/python"
+if [[ ! -f "$VENV_DIR/pyvenv.cfg" ]] || ! "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
+    echo "ERROR: $VENV_DIR needs a working Python with pip. Repair or recreate the virtual environment and retry." >&2
+    exit 1
+fi
+
 # Keep the ref out of Git's option and path modes. A missing ref that names
 # a tracked file would otherwise restore that file and discard local edits.
 checkout_ref() {
@@ -166,7 +174,7 @@ if ! checkout_ref "$ROOT_DIR/dataset" "$DATASET_REF"; then
 fi
 
 echo "==> Installing harbor (pip install -e) ..."
-pip install -e "$ROOT_DIR/harbor"
+"$VENV_PYTHON" -m pip install -e "$ROOT_DIR/harbor"
 
 echo ""
 echo "==> Setup complete."

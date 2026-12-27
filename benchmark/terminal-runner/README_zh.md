@@ -102,7 +102,11 @@ cd anolisa/benchmark/terminal-runner
 2. 创建 Python 虚拟环境 `.venv/`
 3. 按需克隆 harbor 上游 → `harbor/`，并选择 `HARBOR_REF`（默认 `v0.15.0`）
 4. 按需通过 Git LFS 从 HuggingFace 克隆数据集 → `dataset/`，并选择 `DATASET_REF`（默认 `main`）
-5. 两个 checkout 均成功后，在 venv 中通过 `pip install -e` 安装 harbor
+5. 两个 checkout 均成功后，通过 `.venv/bin/python -m pip install -e` 安装 Harbor
+
+setup 在操作两个仓库前检查虚拟环境中的 pip。已有的 `.venv` 如果缺少 pip，
+可运行 `.venv/bin/python -m ensurepip --upgrade` 修复，或重建环境后再运行 setup。
+脚本不会调用 `PATH` 中其他环境的 pip。
 
 重新执行 setup 也会为已有仓库选择这两个 ref。已有 clone 会在 origin 可访问时
 fetch tags；fetch 失败时仍可使用本地缓存的 ref。ref 不存在或本地修改阻止 checkout

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import venv
 from pathlib import Path
 
 import pytest
@@ -52,11 +53,20 @@ def setup_environment(
         SETUP.read_text(encoding="utf-8"), encoding="utf-8"
     )
     (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "pyvenv.cfg").touch()
     (root / ".venv" / "bin" / "activate").write_text("", encoding="utf-8")
+    python = root / ".venv" / "bin" / "python"
+    python.write_text(
+        '#!/bin/sh\n'
+        '[ "$*" = "-m pip --version" ] && exit 0\n'
+        'printf "%s\\n" "$@" >> "$SETUP_INSTALL_LOG"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
     fake_bin = tmp_path / "fixture-bin"
     fake_bin.mkdir()
     for name, body in (
-        ("pip", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SETUP_INSTALL_LOG"\n'),
+        ("pip", '#!/bin/sh\necho outer-pip >> "$SETUP_INSTALL_LOG"\n'),
         ("git-lfs", "#!/bin/sh\nexit 0\n"),
     ):
         executable = fake_bin / name
@@ -108,7 +118,23 @@ def test_setup_selects_both_requested_refs(setup_environment, repositories, exis
         assert git(root / name, "rev-parse", "HEAD") == git(
             origin, "rev-parse", "selected"
         )
-    assert len((root / "install.log").read_text(encoding="utf-8").splitlines()) == 1
+    assert (root / "install.log").read_text(encoding="utf-8").splitlines() == [
+        "-m", "pip", "install", "-e", str(root / "harbor")
+    ]
+
+
+def test_pipless_venv_never_falls_back_to_path(setup_environment):
+    root, environment = setup_environment
+    (root / ".venv").rename(root / "fixture-venv")
+    venv.EnvBuilder(with_pip=False).create(root / ".venv")
+    environment.pop("PYTHONPATH", None)
+    result = run_setup(root, environment)
+    assert not (root / "install.log").exists()
+    assert result.returncode != 0
+    assert ".venv" in result.stderr and "pip" in result.stderr
+    assert "Setup complete" not in result.stdout
+    assert not (root / "harbor").exists()
+    assert not (root / "dataset").exists()
 
 
 @pytest.mark.parametrize("existing", [False, True])
