@@ -112,14 +112,14 @@ def _records(handle: TextIO, path: Path, *, warn: bool = True) -> Generator[dict
                 yield entry
 
 
-def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
+def _iter_jsonl(path: Path, *, warn: bool = True) -> Generator[dict[str, Any], None, None]:
     """Stream flat logs directly. Index links, not message bodies, for branched sessions."""
     with path.open("r", encoding="utf-8-sig", errors="surrogateescape") as handle:
         initial = os.fstat(handle.fileno())
         linked = None
         parents: dict[str, str | None] = {}
         leaf: str | None = None
-        for entry in _records(handle, path):
+        for entry in _records(handle, path, warn=warn):
             if entry.get("type") == "session":
                 # Once links start, replay headers with their surrounding turns.
                 # Yielding them here moves even a trailing header before all messages.
@@ -401,7 +401,20 @@ def _tool_name(value: Any) -> str:
     return value if isinstance(value, str) and value else "__unknown__"
 
 
-def _tool_response_text_metrics(responses: list[dict[str, Any]]) -> dict[str, int]:
+def _session_version(path: Path) -> tuple[int, int, int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _summary_responses(path: Path) -> Generator[dict[str, Any], None, None]:
+    """Replay only the active branch, without repeating malformed-line warnings."""
+    with closing(_iter_jsonl(path, warn=False)) as entries:
+        for entry in entries:
+            if entry.get("type", "message") == "message" and _entry_role(entry) == "toolResult":
+                yield _tool_response_from_entry(entry, next(_entry_parts(entry), []))
+
+
+def _tool_response_text_metrics(responses: Iterable[dict[str, Any]]) -> dict[str, int]:
     chars = 0
     lines = 0
     tokens = 0
@@ -442,13 +455,7 @@ def _is_failed_tool_response(response: dict[str, Any]) -> bool:
 def _attach_tool_responses(step: dict[str, Any], responses: list[dict[str, Any]], metrics: Counter[str]) -> None:
     if responses:
         step.setdefault("tool_responses", []).extend(responses)
-    for field in (
-        "tool_response_count",
-        "failed_tool_response_count",
-        "tool_response_chars",
-        "tool_response_lines",
-        "tool_response_tokens_approx",
-    ):
+    for field in ("tool_response_count", "failed_tool_response_count"):
         step[field] = int(step.get(field, 0)) + metrics[field]
 
 
@@ -1020,9 +1027,6 @@ def reconstruct_openclaw_jsonl_session(
     tool_call_count = 0
     tool_result_count = 0
     failed_tool_result_count = 0
-    tool_result_chars = 0
-    tool_result_lines = 0
-    tool_result_tokens_approx = 0
     exec_command_count = 0
     pytest_command_count = 0
     git_diff_command_count = 0
@@ -1034,6 +1038,7 @@ def reconstruct_openclaw_jsonl_session(
     pending_tool_responses: list[dict[str, Any]] = []
     pending_response_metrics: Counter[str] = Counter()
 
+    summary_version = _session_version(path) if not include_steps else None
     with closing(_iter_jsonl(path)) as entries:
         for entry in entries:
             timestamp_ns = _timestamp_ns(entry)
@@ -1076,14 +1081,9 @@ def reconstruct_openclaw_jsonl_session(
                 tool_result_counts[response_tool_name] += 1
                 failed = int(_is_failed_tool_response(tool_response))
                 failed_tool_result_count += failed
-                response_text_metrics = _tool_response_text_metrics([tool_response])
                 if include_steps:
-                    pending_response_metrics.update(response_text_metrics)
                     pending_response_metrics["tool_response_count"] += 1
                     pending_response_metrics["failed_tool_response_count"] += failed
-                tool_result_chars += response_text_metrics["tool_response_chars"]
-                tool_result_lines += response_text_metrics["tool_response_lines"]
-                tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]
 
             # Older usage records may omit the role. Tool results must stay
             # pending until the next model turn, even if they carry usage.
@@ -1202,9 +1202,31 @@ def reconstruct_openclaw_jsonl_session(
             return None
     if mixed_sessions:
         raise ExtractionError(f"Found multiple OpenClaw sessions in {path}. Split the file and retry.")
-    # A valid session header may appear after the steps that reference it.
+    # A session header can arrive late. Only selected traces should need
+    # the tokenizer, which may have to fetch the vocabulary on first use.
+    tool_result_chars = 0
+    tool_result_lines = 0
+    tool_result_tokens_approx = 0
     for step in steps:
         step["trace_id"] = session_id
+        metrics = _tool_response_text_metrics(step.get("tool_responses", []))
+        step.update(metrics)
+        tool_result_chars += metrics["tool_response_chars"]
+        tool_result_lines += metrics["tool_response_lines"]
+        tool_result_tokens_approx += metrics["tool_response_tokens_approx"]
+
+    # Summaries must not retain the responses of a whole transcript.
+    # Stream them again only when the session was selected and has results.
+    if summary_version is not None and tool_result_count:
+        if _session_version(path) != summary_version:
+            raise ExtractionError(f"OpenClaw session changed during analysis: {path}")
+        with closing(_summary_responses(path)) as responses:
+            metrics = _tool_response_text_metrics(responses)
+        if _session_version(path) != summary_version:
+            raise ExtractionError(f"OpenClaw session changed during analysis: {path}")
+        tool_result_chars = metrics["tool_response_chars"]
+        tool_result_lines = metrics["tool_response_lines"]
+        tool_result_tokens_approx = metrics["tool_response_tokens_approx"]
 
     result = {
         "source": "openclaw-jsonl",

@@ -1225,6 +1225,9 @@ heuristics do not establish that a test passed.
 
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
+Only tool output from selected sessions needs the tokenizer. Before going
+offline, run `python -c 'import tiktoken; tiktoken.get_encoding("cl100k_base")'`
+in the runner environment to populate the cache for that user.
 
 Trace files must contain UTF-8 JSON objects. Unreadable files, symlink loops
 or path-resolution failures, invalid JSON,
