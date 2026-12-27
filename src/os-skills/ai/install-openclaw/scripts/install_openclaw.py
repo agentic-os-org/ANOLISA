@@ -2274,19 +2274,28 @@ def gateway_port_listeners(args):
 
 
 def process_command(pid):
-    try:
-        result = subprocess.run(
-            resolve_command(["ps", "-p", str(pid), "-o", "command="]),
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return (result.stdout or "").strip()
+    pid_text = str(pid)
+    for argv in (
+        ["ps", "-ww", "-p", pid_text, "-o", "command="],
+        ["ps", "-p", pid_text, "-o", "command="],
+    ):
+        try:
+            result = subprocess.run(
+                resolve_command(argv),
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        if result.returncode == 0:
+            return (result.stdout or "").strip()
+        if not (result.stderr or "").strip():
+            return ""
+    return ""
 
 
 _OPENCLAW_EXEC_NAMES = frozenset({"openclaw", "openclaw-gateway"})
