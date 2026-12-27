@@ -123,7 +123,7 @@ validate_home_dir() {
     /*) ;;
     *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
   esac
-  if [ ! -d "$HOME" ]; then
+  if { [ -e "$HOME" ] || [ -L "$HOME" ]; } && [ ! -d "$HOME" ]; then
     printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
   fi
   local LC_ALL=C
