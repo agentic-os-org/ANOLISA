@@ -24,7 +24,7 @@ du() { echo 1; }
 record() { local IFS=$'\t'; printf '%s\n' "$*" >> calls; }
 tar() {
     record "$1" "$2"
-    [[ "$2" == "$EXPECTED" ]] || return 98
+    [[ "$2" == "$EXPECTED".* ]] || return 98
     case "$1" in
         -czf)
             if (( CREATE_RC )); then return "$CREATE_RC"; fi
@@ -66,30 +66,43 @@ class BackupRotationTests(unittest.TestCase):
             if payload is not None:
                 (root / "payload").write_bytes(payload)
             expected = str(root / f"{prefix}20260101_120000.tar.gz")
+            staged_prefix = str(root / f".{prefix}20260101_120000")
             result = subprocess.run(
                 ["bash", "-c", STUBS + backup_script(name)],
                 cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
                 env={"PATH": "/usr/bin:/bin", "HOME": str(root / "demo"), "USER": "demo",
-                     "TARGET": directory, "EXPECTED": expected, "CREATE_RC": str(create),
+                     "TARGET": directory, "EXPECTED": staged_prefix, "CREATE_RC": str(create),
                      "VERIFY_RC": str(verify), "CLEAN_RC": str(clean)},
             )
             self.assertEqual(old.read_bytes(), original)
+            self.assertEqual(list(root.glob(f".{prefix}20260101_120000.*")), [])
             log = (root / "calls").read_text(encoding="utf-8").splitlines()
             calls = [line.split("\t") for line in log]
-            self.assertEqual(calls[0], ["-czf", expected])
+            self.assertEqual(calls[0][0], "-czf")
+            self.assertTrue(calls[0][1].startswith(staged_prefix + "."), calls[0])
+            self.assertNotEqual(calls[0][1], expected)
             self.assertNotIn("[FAIL]", result.stdout)
             if result.returncode:
                 self.assertIn("[FAIL]", result.stderr)
                 self.assertNotIn("[OK]", result.stdout)
                 self.assertNotIn("已清理", result.stdout)
-            return result, calls
+            published = Path(expected)
+            return (
+                result,
+                calls,
+                published.read_bytes() if published.exists() else None,
+                published.stat().st_mode & 0o777 if published.exists() else None,
+            )
 
     def test_success_prunes_only_after_verifying_the_new_archive(self) -> None:
         for name, (_, _, pattern, days) in JOBS.items():
             with self.subTest(job=name):
-                result, calls = self.run_job(name, archive_bytes())
+                payload = archive_bytes()
+                result, calls, published, mode = self.run_job(name, payload)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stderr, "")
+                self.assertEqual(published, payload)
+                self.assertEqual(mode, 0o600)
                 path = calls[0][1]
                 dest = str(Path(path).parent)
                 self.assertEqual(calls[1], ["-tzf", path])
@@ -100,34 +113,39 @@ class BackupRotationTests(unittest.TestCase):
     def test_create_failure_stops_before_verification(self) -> None:
         for name in JOBS:
             with self.subTest(job=name):
-                result, calls = self.run_job(name, None, create=3)
+                result, calls, published, _ = self.run_job(name, None, create=3)
                 self.assertEqual(result.returncode, 3)
                 self.assertEqual(len(calls), 1)
+                self.assertIsNone(published)
 
     def test_verification_status_reaches_the_scheduler_without_cleanup(self) -> None:
         for name in JOBS:
             for status in (1, 2):
                 with self.subTest(job=name, status=status):
-                    result, calls = self.run_job(name, archive_bytes(), verify=status)
+                    result, calls, published, _ = self.run_job(name, archive_bytes(), verify=status)
                     self.assertEqual(result.returncode, status)
                     self.assertEqual(calls[1:], [["-tzf", calls[0][1]]])
                     self.assertIn("校验", result.stderr)
+                    self.assertIsNone(published)
 
     def test_unusable_archive_preserves_old_backups(self) -> None:
         for name in JOBS:
             for data in (None, b"", b"not-an-archive", archive_bytes()[:32]):
                 with self.subTest(job=name, data=data):
-                    result, calls = self.run_job(name, data)
+                    result, calls, published, _ = self.run_job(name, data)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(calls[1:], [["-tzf", calls[0][1]]] if data else [])
+                    self.assertIsNone(published)
 
     def test_cleanup_failure_reaches_the_scheduler(self) -> None:
         for name in JOBS:
             with self.subTest(job=name):
-                result, calls = self.run_job(name, archive_bytes(), clean=7)
+                payload = archive_bytes()
+                result, calls, published, _ = self.run_job(name, payload, clean=7)
                 self.assertEqual(result.returncode, 7)
                 self.assertEqual([call[0] for call in calls], ["-czf", "-tzf", "find"])
                 self.assertIn("清理", result.stderr)
+                self.assertEqual(published, payload)
 
 
 if __name__ == "__main__":

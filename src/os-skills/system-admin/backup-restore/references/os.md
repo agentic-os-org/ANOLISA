@@ -129,10 +129,15 @@ set -euo pipefail
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 DEST="/backups/system"
+BACKUP_FILE="${DEST}/system_${TIMESTAMP}.tar.gz"
 mkdir -p "$DEST"
 
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.system_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+
 # -p 保留文件权限；用 /proc/* 只排除目录内容，保留恢复时需要的挂载点
-sudo tar -czpf "${DEST}/system_${TIMESTAMP}.tar.gz" \
+sudo tar -czpf "$TMP_BACKUP" \
     --exclude='/proc/*' \
     --exclude='/sys/*' \
     --exclude='/dev/*' \
@@ -144,11 +149,14 @@ sudo tar -czpf "${DEST}/system_${TIMESTAMP}.tar.gz" \
     --exclude="$DEST" \
     /
 
-echo "系统备份完成：${DEST}/system_${TIMESTAMP}.tar.gz"
-echo "文件大小：$(du -sh "${DEST}/system_${TIMESTAMP}.tar.gz" | cut -f1)"
+sudo mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
+
+echo "系统备份完成：$BACKUP_FILE"
+echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 
 # 验证归档可读性
-tar -tzf "${DEST}/system_${TIMESTAMP}.tar.gz" | tail -5
+tar -tzf "$BACKUP_FILE" | tail -5
 ```
 
 ### 从 tar 恢复系统
@@ -246,12 +254,20 @@ set -euo pipefail
 DEST="/backups/etc"
 KEEP_DAYS=60
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+BACKUP_FILE="${DEST}/etc_${TIMESTAMP}.tar.gz"
 
 mkdir -p "$DEST"
 
-sudo tar -czf "${DEST}/etc_${TIMESTAMP}.tar.gz" /etc
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.etc_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
 
-echo "[OK] /etc 备份完成：$(du -sh "${DEST}/etc_${TIMESTAMP}.tar.gz" | cut -f1)"
+sudo tar -czf "$TMP_BACKUP" /etc
+
+sudo mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
+
+echo "[OK] /etc 备份完成：$(du -sh "$BACKUP_FILE" | cut -f1)"
 
 find "$DEST" -name "etc_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete
 ```

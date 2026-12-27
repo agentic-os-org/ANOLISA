@@ -25,11 +25,16 @@ set -euo pipefail
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 SOURCE="/path/to/project"
 DEST="/path/to/backups"
+BACKUP_FILE="${DEST}/workspace_${TIMESTAMP}.tar.gz"
 
 mkdir -p "$DEST"
 
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.workspace_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+
 # 排除依赖目录(node_modules/vendor)、缓存(__pycache__)、日志、Git 历史
-tar -czf "${DEST}/workspace_${TIMESTAMP}.tar.gz" \
+tar -czf "$TMP_BACKUP" \
     --exclude='node_modules' \
     --exclude='vendor' \
     --exclude='__pycache__' \
@@ -37,8 +42,11 @@ tar -czf "${DEST}/workspace_${TIMESTAMP}.tar.gz" \
     --exclude='.git' \
     -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")"
 
-echo "备份完成：${DEST}/workspace_${TIMESTAMP}.tar.gz"
-echo "文件大小：$(du -sh "${DEST}/workspace_${TIMESTAMP}.tar.gz" | cut -f1)"
+mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
+
+echo "备份完成：$BACKUP_FILE"
+echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 ```
 
 ### 方法二：rsync 增量同步
@@ -109,8 +117,20 @@ bash scripts/dump_sql_gzip.sh "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz" 
 
 ```bash
 # 使用 SQLite 内置备份命令（比直接复制文件更安全，不会读到半写状态）
-sqlite3 /path/to/database.db \
-    ".backup '/backups/db/sqlite_$(date +%Y%m%d_%H%M%S).db'"
+# 先写入仅当前用户可读的临时文件，备份成功后再原子重命名
+(
+    set -eu
+    DEST="/backups/db"
+    mkdir -p "$DEST"
+    BACKUP_FILE="${DEST}/sqlite_$(date +%Y%m%d_%H%M%S).db"
+    umask 077
+    TMP_BACKUP=$(mktemp "${BACKUP_FILE}.XXXXXX")
+    trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+    sqlite3 /path/to/database.db ".backup '$TMP_BACKUP'"
+    mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+    TMP_BACKUP=""
+    printf '%s\n' "$BACKUP_FILE"
+)
 ```
 
 ### PostgreSQL
@@ -247,8 +267,6 @@ verify_archive() {
 }
 
 rotate_backups() {
-    verify_archive "$BACKUP_FILE" \
-        || fail "$?" "归档校验失败，已保留旧备份（$BACKUP_FILE）"
     find "$DEST" -name "workspace_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete \
         || fail "$?" "清理旧备份失败（$DEST）"
 }
@@ -268,13 +286,23 @@ if [ "$AVAIL_KB" -lt "$((SOURCE_KB * 2))" ]; then
     echo "[WARN] 目标空间可能不足：可用 $((AVAIL_KB/1024))MB，源数据 $((SOURCE_KB/1024))MB"
 fi
 
+umask 077
+TMP_BACKUP=$(mktemp "${DEST}/.workspace_${TIMESTAMP}.XXXXXX")
+trap '[ -z "$TMP_BACKUP" ] || rm -f -- "$TMP_BACKUP"' EXIT
+
 # 执行备份
-tar -czf "$BACKUP_FILE" \
+tar -czf "$TMP_BACKUP" \
     --exclude='node_modules' \
     --exclude='__pycache__' \
     --exclude='*.log' \
     -C "$(dirname "$SOURCE")" "$(basename "$SOURCE")" \
     || fail "$?" "创建归档失败（$BACKUP_FILE）"
+
+verify_archive "$TMP_BACKUP" \
+    || fail "$?" "归档校验失败，已保留旧备份（$BACKUP_FILE）"
+
+mv -fT -- "$TMP_BACKUP" "$BACKUP_FILE"
+TMP_BACKUP=""
 
 rotate_backups
 echo "[OK] 备份成功：$BACKUP_FILE ($(du -sh "$BACKUP_FILE" | cut -f1))"
