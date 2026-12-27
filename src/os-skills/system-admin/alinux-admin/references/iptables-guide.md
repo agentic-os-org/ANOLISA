@@ -192,13 +192,18 @@ iptables -P OUTPUT ACCEPT
 
 ### SSH 速率限制（防暴力破解）
 
+规则按顺序匹配，限速规则必须排在放行 22 端口的规则之前，因此插入到链开头。只执行一次，重复添加会重复计数。
+
 ```bash
-# 限制每分钟新建 SSH 连接数
-iptables -A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW \
+# 每个源 IP 每 60 秒最多新建 3 个 SSH 连接
+iptables -I INPUT 1 -p tcp --dport 22 -m conntrack --ctstate NEW \
     -m recent --set --name SSH --rsource
-iptables -A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW \
+iptables -I INPUT 2 -p tcp --dport 22 -m conntrack --ctstate NEW \
     -m recent --update --seconds 60 --hitcount 4 --name SSH --rsource -j DROP
-iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+
+# 尚未放行 SSH 时，紧接着放行
+iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null ||
+    iptables -I INPUT 3 -p tcp --dport 22 -j ACCEPT
 ```
 
 ### 限制特定 IP
