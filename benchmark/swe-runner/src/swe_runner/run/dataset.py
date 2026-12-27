@@ -116,7 +116,12 @@ def filter_instances(instances: list[SWEInstance], config: DatasetConfig) -> lis
     slice_tuple = config.get_slice()
     if slice_tuple is not None:
         start, end = slice_tuple
-        result = result[start:] if end == -1 else result[start:end]
+        open_ended = (
+            end == -1
+            and config.slice_range is not None
+            and config.slice_range.endswith(":")
+        )
+        result = result[start:] if open_ended else result[start:end]
         logger.info("FILTER_SLICE instance=global remaining=%s start=%s end=%s", len(result), start, end)
 
     logger.info("FILTER_END instance=global remaining=%s", len(result))
