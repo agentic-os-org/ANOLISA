@@ -30,6 +30,10 @@ def _platform_separators() -> tuple[str, ...]:
     return tuple(s for s in (os.sep, os.altsep) if s)
 
 
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
 def has_available_home() -> bool:
     """Return True when a non-blank, control-free home directory is resolvable."""
     for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
@@ -56,6 +60,10 @@ def expand_config_path(path: str | Path, *, flag: str = "--config") -> Path:
         raise ValueError(f"{flag} must not contain NUL bytes")
     if _has_control_chars(raw):
         raise ValueError(f"{flag} must not contain control characters")
+    if raw.startswith("~") and not _is_current_user_tilde(raw):
+        if os.name == "nt" or raw.startswith("~\\"):
+            resolved = Path(raw)
+            return Path.cwd() / resolved if str(resolved).startswith("~") else resolved
     if raw.startswith("~"):
         tilde_prefixes = tuple(f"~{sep}" for sep in _platform_separators())
         if (raw == "~" or raw.startswith(tilde_prefixes)) and not has_available_home():

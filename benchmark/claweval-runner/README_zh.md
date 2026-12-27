@@ -886,6 +886,12 @@ HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使�
 
 ## 脚本
 
+对比脚本、`configure_model.py`、`configure_openclaw.py`、`check_openclaw_env.py`、
+`check_api_key.py`、`check_judge_multimodal.py` 和 `ce_runner.grader_runner` 按平台解析路径参数中的主目录前缀。
+在 Windows 上，`~`、`~/...` 和 `~\...` 指向当前用户的主目录，`~alice/...` 则相对于当前工作目录。
+在 POSIX 上，`~alice/...` 仍从系统用户数据库查找主目录，`~\...` 保持为字面相对路径。
+如需访问当前工作目录下名为 `~` 的目录，请使用 `./~/...`。
+
 离线任务清单可用于检查按标签选择的批量任务：
 
 ```bash

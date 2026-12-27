@@ -1082,6 +1082,14 @@ Core logic: `src/ce_runner/tool_injector.py`
 
 ## Scripts
 
+The comparison scripts, `configure_model.py`, `configure_openclaw.py`,
+`check_openclaw_env.py`, `check_api_key.py`, `check_judge_multimodal.py`, and
+`ce_runner.grader_runner` apply platform-specific home expansion to their path
+inputs. On Windows, `~`, `~/...`, and `~\...` refer to the current user's home;
+`~alice/...` is relative to the working directory. On POSIX, `~alice/...` still
+uses the system user database, while `~\...` stays a literal relative path.
+Use `./~/...` for a directory named `~` under the working directory.
+
 Inspect tagged batch selections with the offline inventory:
 
 ```bash
