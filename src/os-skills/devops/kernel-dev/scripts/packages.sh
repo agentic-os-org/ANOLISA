@@ -95,20 +95,30 @@ contains_package() {
 # build uses its own tree and can run without matching host headers.
 # The calling scripts consume the package arrays.
 # shellcheck disable=SC2034
+set_apt_package_lists() {
+    PACKAGES=(gcc g++ make binutils flex bison libelf-dev libssl-dev
+              libncurses-dev bc pahole perl python3 kmod)
+    KERNEL_PACKAGES=("linux-headers-$KERNEL_VER")
+    COMMON_PACKAGES=("${PACKAGES[@]}" python3-dev git ccache dwarves wget curl)
+}
+
+# Alinux4 provides elfutils-libelf-devel and dwarves (which provides pahole),
+# but not libelf-devel or ccache; keep the RPM list installable from base repos.
+# shellcheck disable=SC2034
+set_rpm_package_lists() {
+    PACKAGES=(gcc gcc-c++ make binutils flex bison elfutils-libelf-devel openssl-devel
+              ncurses-devel dwarves perl python3 kmod)
+    KERNEL_PACKAGES=("kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER")
+    COMMON_PACKAGES=("${PACKAGES[@]}" python3-devel git wget curl)
+}
+
+# shellcheck disable=SC2034
 set_package_lists() {
-    local python_dev
     if [ "$PKG_MGR" = apt-get ]; then
-        PACKAGES=(gcc g++ make binutils flex bison libelf-dev libssl-dev
-                  libncurses-dev bc pahole perl python3 kmod)
-        python_dev=python3-dev
-        KERNEL_PACKAGES=("linux-headers-$KERNEL_VER")
+        set_apt_package_lists
     else
-        PACKAGES=(gcc gcc-c++ make binutils flex bison libelf-devel openssl-devel
-                  ncurses-devel pahole perl python3 kmod)
-        python_dev=python3-devel
-        KERNEL_PACKAGES=("kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER")
+        set_rpm_package_lists
     fi
-    COMMON_PACKAGES=("${PACKAGES[@]}" "$python_dev" git ccache dwarves wget curl)
 }
 
 update_package_index() {

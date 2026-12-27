@@ -62,6 +62,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         missing: str | tuple[str, ...] | None = None,
         gcc_body: str | None = None,
         kernel_build_dir: str | None = None,
+        manager: str = "rpm",
     ) -> subprocess.CompletedProcess[str]:
         run_kwargs: dict = {}
         if unprivileged:
@@ -81,14 +82,27 @@ class TestCheckEnvBuildDir(unittest.TestCase):
                 fake_bin / "uname",
                 f"#!/bin/sh\ncase \"$1\" in\n-m) echo x86_64 ;;\n-r) echo {KERNEL_VER} ;;\nesac\n",
             )
-            rpm_body = "#!/bin/sh\necho 1.0.0\nexit 0\n"
+            missing_names: tuple[str, ...] = ()
             if missing is not None:
                 missing_names = (missing,) if isinstance(missing, str) else tuple(missing)
+            if manager == "apt-get":
                 checks = "".join(
-                    f'[ "$2" = "{name}" ] && exit 1\n' for name in missing_names
+                    f'[ "$3" = "{name}" ] && exit 1\n' for name in missing_names
                 )
-                rpm_body = "#!/bin/sh\n" + checks + "echo 1.0.0\nexit 0\n"
-            _write_exe(fake_bin / "rpm", rpm_body)
+                _write_exe(
+                    fake_bin / "dpkg-query",
+                    "#!/bin/sh\n" + checks + "echo 'amd64 ok installed'\nexit 0\n",
+                )
+                _write_exe(fake_bin / "dpkg", "#!/bin/sh\necho amd64\nexit 0\n")
+                _write_exe(fake_bin / "apt-get", "#!/bin/sh\nexit 0\n")
+            else:
+                rpm_body = "#!/bin/sh\necho 1.0.0\nexit 0\n"
+                if missing_names:
+                    checks = "".join(
+                        f'[ "$2" = "{name}" ] && exit 1\n' for name in missing_names
+                    )
+                    rpm_body = "#!/bin/sh\n" + checks + "echo 1.0.0\nexit 0\n"
+                _write_exe(fake_bin / "rpm", rpm_body)
             _write_exe(
                 fake_bin / "gcc",
                 gcc_body or "#!/bin/sh\necho 'gcc (fake) 12.0'\n",
@@ -239,12 +253,33 @@ class TestCheckEnvBuildDir(unittest.TestCase):
             build.mkdir()
             (build / "Makefile").write_text("all:\n", encoding="utf-8")
 
-        for missing in ("git", "ccache", "dwarves", "wget", "curl"):
+        for missing in ("git", "dwarves", "wget", "curl"):
             with self.subTest(missing=missing):
                 proc = self._run_check_env(valid_build, missing=missing)
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn(f"{missing} (missing)", proc.stdout)
                 self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    def test_missing_ccache_does_not_fail_on_rpm_systems(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build, missing="ccache")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("All dependencies are installed!", proc.stdout)
+        self.assertNotIn("ccache", proc.stdout)
+
+    def test_missing_ccache_fails_on_apt_systems(self) -> None:
+        def valid_build(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(valid_build, missing="ccache", manager="apt-get")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("ccache (missing)", proc.stdout)
+        self.assertIn("sudo apt-get install -y ccache", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
 
     @staticmethod
     def _install_lines(output: str) -> list[str]:

@@ -43,9 +43,9 @@ sudo yum install -y perl-Data-Dumper
 # Or install all recommended dependencies
 sudo yum install -y \
   gcc gcc-c++ make binutils \
-  flex bison libelf-devel openssl-devel ncurses-devel \
-  pahole perl perl-devel python3 python3-devel \
-  git ccache dwarves wget curl kmod \
+  flex bison elfutils-libelf-devel openssl-devel ncurses-devel \
+  dwarves perl perl-devel python3 python3-devel \
+  git wget curl kmod \
   rpm-build rpmdevtools yum-utils asciidoc
 ```
 
@@ -207,9 +207,8 @@ sudo yum install dwarves
 
 **Solutions:**
 
-1. **Enable ccache:**
+1. **Enable ccache (optional; not available in Alinux4 repositories — only `ccache-swig` exists, which installs `/usr/bin/ccache-swig`, not `/usr/bin/ccache`; use only if installed separately):**
 ```bash
-sudo yum install ccache
 make CC="ccache gcc" -j"$(nproc)" bzImage
 make CC="ccache gcc" -j"$(nproc)" modules
 ```

@@ -186,9 +186,9 @@ esac
 sudo yum install -y \
   gcc gcc-c++ make binutils \
   flex bison \
-  libelf-devel openssl-devel ncurses-devel \
-  pahole perl python3 python3-devel \
-  git ccache dwarves wget curl kmod
+  elfutils-libelf-devel openssl-devel ncurses-devel \
+  perl python3 python3-devel \
+  git dwarves wget curl kmod
 ```
 
 **依赖包说明：**
@@ -199,13 +199,13 @@ sudo yum install -y \
 | make | 构建工具 | ✓ | 通用 |
 | binutils | 二进制工具 | ✓ | 通用 |
 | flex, bison | 词法/语法分析器 | ✓ | 通用 |
-| libelf-devel | ELF 文件处理 | ✓ | 通用 |
+| elfutils-libelf-devel | ELF 文件处理 | ✓ | 通用 |
 | openssl-devel | SSL/TLS 库 | ✓ | 通用 |
 | ncurses-devel | 终端 UI 库 | ✓ | 通用 |
-| pahole | DWARF 调试工具 | ✓ | 通用 |
+| dwarves (pahole) | DWARF 调试工具 | ✓ | 通用 |
 | kmod | 内核模块工具 | ✓ | 通用 |
 | git | 版本控制 | ○ | 通用 |
-| ccache | 编译加速 | ○ | 通用 |
+| ccache | 编译加速（Alinux4 仓库未提供，可选） | ○ | 通用 |
 
 > **注意**：yum 仓库的 baseurl 中架构路径不同：
 > - x86_64: `https://mirrors.aliyun.com/alinux/4/updates/x86_64/os/`
@@ -215,7 +215,7 @@ sudo yum install -y \
 
 ```bash
 echo "当前架构: $(uname -m)"
-for pkg in gcc make flex bison libelf-devel openssl-devel ncurses-devel pahole perl python3 kmod; do
+for pkg in gcc make flex bison elfutils-libelf-devel openssl-devel ncurses-devel dwarves perl python3 kmod; do
     if rpm -q $pkg &>/dev/null; then
         echo "[✓] $pkg 已安装"
     else
@@ -580,8 +580,7 @@ sudo rmmod test_mod  # 无报错
 ### 1. 在 Alinux4 上使用 ccache 加速编译
 
 ```bash
-# 安装
-sudo yum install ccache
+# Alinux4 仓库未提供 ccache；如已自行安装，可继续配置
 
 # 配置缓存目录并在 make 命令行传入 CC（Kbuild 会覆盖环境变量 CC）
 export CCACHE_DIR=$HOME/.ccache
