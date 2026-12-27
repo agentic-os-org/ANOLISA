@@ -1396,6 +1396,11 @@ shared dimension score differs, even when both grades failed. The trial
 keeps its current scores and verdict. Missing scores in older reports do
 not count as mismatches.
 
+If a retry now has `passed: true`, only a saved report with `status: "succ"`
+matches it. An earlier missing-grade message or a classification without a
+status no longer appears beside the pass or in the failure distribution.
+Trials without a verdict can still use those archived diagnostics.
+
 In table and CSV summaries, the Trial column uses the recorded trial numbers
 when each trial in a task has a distinct positive integer number. With
 `--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
