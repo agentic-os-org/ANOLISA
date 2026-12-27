@@ -61,7 +61,17 @@ def _pushd(path: Path) -> Iterator[None]:
 
 
 class PredictionInputError(ValueError):
-    """The predictions file is unreadable or cannot be evaluated."""
+    """Predictions, a local dataset or saved evaluation data cannot be verified."""
+
+
+def _decode_input_json(text: str, nesting_error: str, *, object_pairs_hook: Any = None) -> Any:
+    """Decode already-read text so stream errors cannot look like excessive nesting."""
+    try:
+        if object_pairs_hook is None:
+            return json.loads(text)
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
+    except RecursionError as exc:
+        raise PredictionInputError(nesting_error) from exc
 
 
 def _load_normalized_predictions(preds_path: Path | str) -> dict[str, dict[str, Any]]:
@@ -80,12 +90,13 @@ def _load_normalized_predictions(preds_path: Path | str) -> dict[str, dict[str, 
     if not preds_path.exists():
         raise FileNotFoundError(f"Predictions file not found: {preds_path}")
 
+    nesting_error = f"Could not read predictions from {preds_path}: JSON nesting is too deep."
     with preds_path.open(encoding="utf-8-sig") as stream:
         if preds_path.suffix == ".jsonl":
             # A retry log can be much larger than its usable predictions.
-            data = _jsonl_records(stream)
+            data = _jsonl_records(stream, nesting_error)
         else:
-            data = json.load(stream, object_pairs_hook=_unique_fields)
+            data = _decode_input_json(stream.read(), nesting_error, object_pairs_hook=_unique_fields)
         if not data:
             return {}
         return _normalize_predictions(_prediction_rows(data))
@@ -101,12 +112,14 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _jsonl_records(stream: Iterator[str]) -> Iterator[tuple[int, object]]:
+def _jsonl_records(stream: Iterator[str], nesting_error: str) -> Iterator[tuple[int, object]]:
     for number, line in enumerate(stream, 1):
         if not line.strip():
             continue
         try:
-            record = json.loads(line.removesuffix("\n"), object_pairs_hook=_unique_fields)
+            record = _decode_input_json(line.removesuffix("\n"), nesting_error, object_pairs_hook=_unique_fields)
+        except PredictionInputError:
+            raise
         except json.JSONDecodeError as exc:
             # The decoder only sees one line and caches its location in the message.
             exc.lineno = number
@@ -221,6 +234,18 @@ def _verify_report_destination(report: Path, predictions: Path, dataset: Path) -
         raise PredictionInputError(error) from exc
 
 
+def _read_saved_json(path: Path, error: str) -> Any:
+    """Apply the same duplicate-field and decoder checks to saved runs and verdicts."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise PredictionInputError(error) from exc
+    try:
+        return json.loads(text, object_pairs_hook=_unique_evaluation_fields)
+    except (ValueError, RecursionError) as exc:
+        raise PredictionInputError(error) from exc
+
+
 def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split: str) -> None:
     """Check the run-wide grading source before SWE-bench overwrites its metadata."""
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
@@ -237,10 +262,7 @@ def _verify_run_dataset(output_dir: Path, run_id: str, dataset_name: str, split:
         raise PredictionInputError(error) from exc
     if not stat.S_ISREG(info.st_mode):
         raise PredictionInputError(error)
-    try:
-        saved = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_evaluation_fields)
-    except (OSError, ValueError) as exc:
-        raise PredictionInputError(error) from exc
+    saved = _read_saved_json(path, error)
     if not isinstance(saved, dict):
         raise PredictionInputError(error)
     # A task repository overrides the dataset in the harness. This wrapper
@@ -264,18 +286,24 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
                     yield from batch.column("instance_id").to_pylist()
             return
 
+        nesting_error = (
+            f"Cannot read instance IDs from the local dataset {source}: JSON nesting is too deep. "
+            "Use a fresh --run-id if the file changed."
+        )
         with source.open(encoding="utf-8") as text:
             rows: Iterable[dict[str, Any]]
             if source.suffix == ".json":
-                rows = json.load(text)
+                rows = _decode_input_json(text.read(), nesting_error)
                 if not isinstance(rows, list):
                     raise ValueError("Expected a JSON array of dataset rows")
             else:
                 # Match SWE-bench's read_text().splitlines() without holding the whole file.
                 # A blank record or a literal Unicode line separator can break its parser.
-                rows = (json.loads(line) for chunk in text for line in chunk.splitlines())
+                rows = (_decode_input_json(line, nesting_error) for chunk in text for line in chunk.splitlines())
             for row in rows:
                 yield row["instance_id"]
+    except PredictionInputError:
+        raise
     except json.JSONDecodeError as exc:
         raise PredictionInputError(
             "Cannot parse the local dataset. Use UTF-8 without a BOM and one JSON object per JSONL line. "
@@ -429,9 +457,9 @@ def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[s
         try:
             if not stat.S_ISREG(report_info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
                 raise PredictionInputError(report_error)
-            report = json.loads(report_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_evaluation_fields)
-        except (OSError, ValueError, RecursionError) as exc:
+        except (OSError, ValueError) as exc:
             raise PredictionInputError(report_error) from exc
+        report = _read_saved_json(report_path, report_error)
         verdict = report.get(instance) if isinstance(report, dict) else None
         if not isinstance(verdict, dict) or not isinstance(verdict.get("resolved"), bool):
             raise PredictionInputError(report_error)
@@ -468,9 +496,19 @@ def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
     return True
 
 
-def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict]) -> Path:
+def _encode_normalized_predictions(predictions: dict[str, dict[str, Any]], preds_path: Path) -> bytes:
+    """Indented output can exceed the encoder's recursion limit even if decoding succeeded."""
+    try:
+        text = json.dumps(predictions, indent=2)
+    except RecursionError as exc:
+        raise PredictionInputError(
+            f"Could not encode normalized predictions from {preds_path}: JSON nesting is too deep."
+        ) from exc
+    return text.encode("utf-8")
+
+
+def _save_normalized_predictions(output_dir: Path, payload: bytes) -> Path:
     """Keep the harness input stable while other runs publish their predictions."""
-    payload = json.dumps(predictions, indent=2).encode("utf-8")
     snapshots = output_dir / "prediction-inputs"
     snapshots.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(payload).hexdigest()
@@ -611,6 +649,8 @@ def run_evaluation(
 
     try:
         predictions = _load_normalized_predictions(preds_path)
+    except PredictionInputError:
+        raise
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PredictionInputError(f"Could not read predictions from {preds_path}: {exc}") from exc
     except ValueError as exc:
@@ -659,6 +699,10 @@ def run_evaluation(
 
     _verify_run_dataset(output_dir, run_id, dataset_name, split)
     _verify_completed_patches(output_dir, run_id, predictions)
+    # Encode before binding the run to a dataset. Only the bytes are needed
+    # while reading the dataset, which may itself be a large JSON array.
+    payload = _encode_normalized_predictions(predictions, preds_path)
+    del predictions
     _check_local_dataset(output_dir, run_id, source, split, set(instance_ids))
 
     from swebench import run_evaluation as swebench_run_evaluation
@@ -666,9 +710,8 @@ def run_evaluation(
     _install_swebench_rootless_copy_patch()
     _ensure_docker_host_for_rootless_context()
 
-    # Use the validated in-memory data once; the content-addressed snapshot
-    # keeps concurrent evaluations from changing the harness input.
-    normalized_path = _save_normalized_predictions(output_dir, predictions)
+    normalized_path = _save_normalized_predictions(output_dir, payload)
+    del payload
     logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
 
     # swebench's entry point is not a stable API: 5.x dropped cache_level,

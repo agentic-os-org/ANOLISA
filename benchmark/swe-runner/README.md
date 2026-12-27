@@ -642,6 +642,14 @@ When `--subset` points to a local dataset, a relative or `~/` home-prefixed
 path is expanded and resolved from the directory where you invoke the command,
 including when `--output` is elsewhere.
 
+If Python reaches its recursion limit while decoding predictions or a local
+JSON or JSONL dataset, `evaluate` names the file and exits with status 1.
+Even a prediction that loads successfully can be too deeply nested to encode
+after normalization. In either case, the runner preserves the last published
+predictions and stops before recording a dataset digest or starting grading.
+Reduce the nesting in the JSON document or the affected JSONL row and retry.
+If you change a dataset used by a previous run, choose a fresh `--run-id`.
+
 On a rerun, the evaluator checks the saved prediction snapshot against the
 SHA-256 of the current normalized predictions. If the file has changed,
 `evaluate` stops before grading and preserves both the snapshot and the last
@@ -650,9 +658,9 @@ continue while you inspect the old snapshot.
 
 Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
 `run.json`, the runner checks the resolved dataset and split before publishing
-predictions. Use a fresh ID if the grading source changes or if `run.json`
-is unreadable or contains duplicate fields. Older runs without `run.json`
-still use the per-instance checks.
+predictions. Use a fresh ID if the grading source changes, if the runner
+cannot read or decode `run.json`, or if the file contains duplicate fields.
+Older runs without `run.json` still use the per-instance checks.
 
 For a local `.json`, `.jsonl` or `.parquet` file, keep one dataset row per
 instance ID you evaluate. Two rows with the same ID would share one verdict.
@@ -702,8 +710,9 @@ records and checks that file directly on subsequent runs. If an
 older run used a path with `[`, `?` or `*`, use a fresh `--run-id` to
 avoid reusing results from a different file.
 
-A saved `report.json` with duplicate fields cannot establish a unique verdict.
-Use a fresh run ID to regrade it.
+If the runner cannot decode a saved `report.json` or finds duplicate fields,
+it cannot verify the verdict. Use a fresh `--run-id` to regrade the patches
+and keep the original run directory for inspection.
 
 When reusing `--run-id`, keep the same patch for each completed instance.
 SWE-bench skips instances with a saved `report.json`. Before publishing new
