@@ -710,6 +710,9 @@ swe-runner analyze-traces \
   --output ./output
 ```
 
+有运行元数据时，默认的 `--end now` 会在已记录的结束时间上加十秒（如有）。
+`now` 的大小写和首尾空格不影响这一行为。可指定时间戳来覆盖记录的结束时间。
+
 显式指定 OpenClaw profiles：
 
 ```bash

@@ -802,6 +802,10 @@ swe-runner analyze-traces \
   --output ./output
 ```
 
+With run metadata, the default `--end now` uses the recorded end plus ten
+seconds when available. Letter case and surrounding spaces do not change
+that choice. Pass an explicit timestamp to override the recorded end.
+
 Specify OpenClaw profiles explicitly:
 
 ```bash
