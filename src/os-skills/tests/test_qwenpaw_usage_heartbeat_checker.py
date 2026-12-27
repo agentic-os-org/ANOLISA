@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,46 @@ class CheckerTests(unittest.TestCase):
             self.workspace / "agent.json",
             json.dumps({"heartbeat": heartbeat}),
         )
+
+    def run_workspace_cli(self, *args, working_dir=""):
+        home = str(self.root)
+        env = dict(os.environ, HOME=home, USERPROFILE=home, QWENPAW_WORKING_DIR=working_dir)
+        env.pop("QWENPAW_HEARTBEAT_FILE", None)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args], cwd=self.root, env=env,
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_cli_prefers_explicit_root_then_environment_then_legacy(self):
+        default = self.root / ".qwenpaw/workspaces/default"
+        legacy = self.root / ".copaw/workspaces/default"
+        custom = self.root / "runtime dir/workspaces/default"
+        for workspace in (default, legacy, custom):
+            _write(workspace / "HEARTBEAT.md", "- check mail\n")
+            _write(workspace / "agent.json", json.dumps({"heartbeat": {"enabled": workspace == default}}))
+        cases = [
+            ([], "", legacy, 1),
+            ([], "~/runtime dir", custom, 1),
+            (["--working-dir", str(self.root / ".qwenpaw")], str(custom.parents[1]), default, 0),
+        ]
+        for args, value, selected, status in cases:
+            with self.subTest(args=args, env=value):
+                result = self.run_workspace_cli(*args, working_dir=value)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(f"Workspace: {selected.resolve()}", result.stdout)
+                if status:
+                    self.assertIn("heartbeat.enabled", result.stdout)
+
+    def test_cli_does_not_fall_back_from_missing_runtime_directory(self):
+        default = self.root / ".qwenpaw/workspaces/default"
+        _write(default / "HEARTBEAT.md", "- check mail\n")
+        _write(default / "agent.json", '{"heartbeat":{"enabled":true}}')
+        self.assertEqual(self.run_workspace_cli().returncode, 0)
+        missing = self.root / "missing"
+        result = self.run_workspace_cli(working_dir=str(missing))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(str(missing.resolve()), result.stdout)
+        self.assertFalse(missing.exists())
 
     def test_parse_every_accepts_durations_and_cron(self):
         for value, expected in (("30m", 1800), ("1h", 3600), ("1h30m", 5400),

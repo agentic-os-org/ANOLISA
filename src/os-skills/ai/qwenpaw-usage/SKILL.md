@@ -86,10 +86,10 @@ tags: ["qwenpaw"]
 qwenpaw daemon reload-config
 ```
 
-可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效：
+可用 `scripts/check_heartbeat.py` 只读检查配置是否会生效。请在与服务相同的用户和环境下运行，并核对输出的 `Workspace`。脚本优先使用显式指定的 `--working-dir`，其次使用当前进程中非空的 `QWENPAW_WORKING_DIR`，再依次选择已存在的旧目录 `~/.copaw` 和默认目录 `~/.qwenpaw`。若服务在容器中或使用了单独的环境配置，请显式指定对应的工作目录。
 
 ```bash
-python3 scripts/check_heartbeat.py --working-dir ~/.qwenpaw --agent-id default
+python3 scripts/check_heartbeat.py --agent-id default
 ```
 
 五段 Cron 中，数字步长不能超过该段结束值与起始值之差。例如每小时整点运行应写 `0 * * * *`，分钟范围为 0–59，写成 `*/60 * * * *` 会被调度器拒绝。指定范围时，`5-9/4` 有效，`5-9/5` 超出范围。
@@ -108,6 +108,8 @@ python3 scripts/check_heartbeat.py --working-dir ~/.qwenpaw --agent-id default
 > 如果用户需要的是「每天 9 点发早安到钉钉」「每 2 小时检查待办发到飞书」这类多条独立任务，应引导使用 `qwenpaw cron create`（参见下方定时任务部分），而非心跳。
 
 ### 完整操作示例
+
+以下示例假定工作目录为 `~/.qwenpaw`。若检查结果指向其他目录，请把写入、编辑和复查步骤中的路径一起替换。
 
 用户说：「帮我添加一个 heartbeat 任务，每小时检查一下有没有新邮件，如果有就通知我」
 
