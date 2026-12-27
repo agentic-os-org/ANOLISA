@@ -321,3 +321,74 @@ def test_rejects_counts_incompatible_with_observed_trials(tmp_path, monkeypatch)
     summary = {"trials_per_task": 2, "pass_at_2": 1, "pass_hat_2": 1}
     with pytest.raises(ValueError, match="pass_hat_2"):
         _check(tmp_path, module, data, summary)
+
+
+@pytest.mark.parametrize("field", ["pass_at_1", "pass_hat_k"])
+def test_swapped_pass_estimates_keep_batch_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    module = _analyze(monkeypatch)
+    data = [
+        {"task_id": "A", "trials": [{"passed": True}] * 2, field: 1},
+        {"task_id": "B", "trials": [{"passed": False}] * 2, field: 0},
+    ]
+    summary = {
+        "trials_per_task": 2,
+        "trial_score_sum": "fsum",
+        "pass_at_2": 1,
+        "pass_hat_2": 1,
+        "mean_pass_at_1": 0.5,
+    }
+    _check(tmp_path, module, data, summary)
+    data[0][field], data[1][field] = data[1][field], data[0][field]
+    with pytest.raises(ValueError, match=f"{field}.*task 'A'"):
+        _check(tmp_path, module, data, summary)
+
+    # Unmarked archives can use other estimators.
+    del summary["trial_score_sum"]
+    _check(tmp_path, module, data, summary)
+
+
+def test_partial_estimates_must_describe_the_same_pass_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _analyze(monkeypatch)
+    task = {
+        "task_id": "A",
+        "trials": [{"passed": True}, {}, {"error": "timeout", "passed": True}],
+        "pass_at_1": 1 / 3,
+        "pass_hat_k": (2 / 3) ** 3,
+    }
+    summary = {"trials_per_task": 3, "trial_score_sum": "fsum"}
+    with pytest.raises(ValueError, match="pass_hat_k"):
+        _check(tmp_path, module, [task], summary)
+
+    task["pass_at_1"] = None
+    _check(tmp_path, module, [task], summary)
+    with pytest.raises(ValueError, match="mean_pass_at_1"):
+        _check(tmp_path, module, [task], dict(summary, mean_pass_at_1=1 / 3))
+    task["pass_hat_k"] = 1
+    with pytest.raises(ValueError, match="pass_hat_k"):
+        _check(tmp_path, module, [task], summary)
+
+
+@pytest.mark.parametrize("rate", [True, "0.5", -1, 0.25, float("nan")])
+def test_estimate_requires_a_whole_number_of_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate: object
+) -> None:
+    task = {"task_id": "A", "trials": [{}, {}], "pass_at_1": rate}
+    summary = {"trials_per_task": 2, "trial_score_sum": "fsum"}
+    with pytest.raises(ValueError, match="pass_at_1"):
+        _check(tmp_path, _analyze(monkeypatch), [task], summary)
+
+
+def test_rounded_zero_power_can_still_represent_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = {"task_id": "A", "trials": [{}] * 1200, "pass_hat_k": 0.0}
+    summary = {
+        "trials_per_task": 1200,
+        "trial_score_sum": "fsum",
+        "mean_pass_at_1": 0.5,
+    }
+    _check(tmp_path, _analyze(monkeypatch), [task], summary)
