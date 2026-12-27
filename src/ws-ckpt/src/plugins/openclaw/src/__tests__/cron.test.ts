@@ -21,6 +21,7 @@ import { accessSync, statSync, lstatSync, mkdirSync, realpathSync, rmdirSync } f
 import { runCrontab } from "../commands.js";
 import {
   LOCK_DIR,
+  STALE_CRON_WARNING,
   dedupeCronSchedules,
   trimCronPadding,
   validateCronExpr,
@@ -633,6 +634,26 @@ describe("CrontabManager.migrate", () => {
     const warnings = await CrontabManager.migrate("/old", "/new", []);
     expect(warnings.length).toBe(1);
     expect(warnings[0]).toContain("Failed to remove");
+    expect(warnings[0]).toContain(STALE_CRON_WARNING);
+  });
+
+  it("warns that stale jobs may remain when the remove lock times out", async () => {
+    vi.useFakeTimers();
+    mockMkdirSync.mockImplementation(() => {
+      throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+    });
+    try {
+      const pending = CrontabManager.migrate("/old", "/new", []);
+      await vi.advanceTimersByTimeAsync(5100);
+      const warnings = await pending;
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]).toContain("Failed to remove cron entries for old workspace /old");
+      expect(warnings[0]).toContain(STALE_CRON_WARNING);
+      expect(warnings[0]).not.toContain("crontab -e");
+    } finally {
+      vi.useRealTimers();
+      mockMkdirSync.mockReset();
+    }
   });
 
   it("warns when install fails", async () => {

@@ -7,11 +7,10 @@
 
 import path from "node:path";
 import type { PluginConfig } from "./types.js";
-import { dedupeCronSchedules, trimCronPadding, validateCronExpr } from "./cron.js";
+import { dedupeCronSchedules, STALE_CRON_WARNING, trimCronPadding, validateCronExpr } from "./cron.js";
 import { resolveOpenClawStateDir } from "./state-dir.js";
 
-export const STALE_CRON_WARNING =
-  "Previously installed cron jobs may still be active. Check crontab -l before removing any jobs.";
+export { STALE_CRON_WARNING };
 
 /**
  * Outcome of extracting per-ws effective auto-cleanup state from a
