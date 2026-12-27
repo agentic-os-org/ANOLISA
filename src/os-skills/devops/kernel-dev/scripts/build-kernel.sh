@@ -127,6 +127,16 @@ validate_config_type() {
     esac
 }
 
+# Interactive Kconfig UI (mconf/ncurses) requires a controlling TTY on stdin
+# and stdout; fail fast before installing packages or fetching kernel sources.
+require_interactive_menuconfig() {
+    local config_type="${1-$CONFIG_TYPE}"
+    if [ "$config_type" = "menuconfig" ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
+        error "menuconfig requires an interactive terminal (TTY on stdin and stdout); use defconfig, tinyconfig, or current for non-interactive builds" >&2
+        exit 1
+    fi
+}
+
 # Install build dependencies
 install_deps() {
     step "Installing Build Dependencies"
@@ -425,6 +435,7 @@ clear_missing_cert_keys() {
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
     validate_config_type
+    require_interactive_menuconfig
     validate_log_file
     validate_parallel_jobs
     
@@ -469,7 +480,9 @@ build_upstream() {
             make ${make_cc_args[@]+"${make_cc_args[@]}"} tinyconfig 2>&1 | tee -a "$LOG_FILE"
             ;;
         menuconfig)
-            make ${make_cc_args[@]+"${make_cc_args[@]}"} menuconfig 2>&1 | tee -a "$LOG_FILE"
+            # Keep stdin/stdout attached directly to the TTY so ncurses (mconf)
+            # renders interactively without piping control codes into LOG_FILE.
+            make ${make_cc_args[@]+"${make_cc_args[@]}"} menuconfig
             ;;
         current)
             local current_config="$BOOT_CONFIG_DIR/config-$KERNEL_VER"
@@ -634,7 +647,7 @@ Options:
   method   : srpm | upstream | install | status (default: upstream)
   version  : Kernel version (default: latest)
   jobs     : Parallel compilation jobs, positive integer (default: CPU cores)
-  config   : Config type: defconfig|tinyconfig|menuconfig|current (default: defconfig)
+  config   : Config type: defconfig|tinyconfig|menuconfig|current (default: defconfig; menuconfig requires a TTY)
 
 Examples:
   $0 upstream latest 8 defconfig          # Build latest upstream kernel (6.12.x+)
@@ -664,6 +677,7 @@ main() {
 
     if [ "$BUILD_METHOD" = upstream ]; then
         validate_config_type
+        require_interactive_menuconfig
     fi
 
     echo "========================================"

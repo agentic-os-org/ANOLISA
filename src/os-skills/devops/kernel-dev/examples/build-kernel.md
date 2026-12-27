@@ -24,7 +24,7 @@ sudo ./scripts/build-kernel.sh srpm 6.6.102-5.2.alnx4.x86_64
 sudo ./scripts/build-kernel.sh install upstream
 ```
 
-> 注意：运行 `build-kernel.sh srpm` 或 `build-kernel.sh upstream` 时，并行编译任务数参数 `jobs`（第 3 个参数，默认 `$(nproc)`）必须为正整数（如 `4`、`8`），否则脚本会在安装依赖前直接拒绝执行；缺少或无 `ID=` 的 `/etc/os-release` 会安全回退为 `unknown`（可通过 `OS_RELEASE_FILE` 覆盖路径）。
+> 注意：运行 `build-kernel.sh srpm` 或 `build-kernel.sh upstream` 时，并行编译任务数参数 `jobs`（第 3 个参数，默认 `$(nproc)`）必须为正整数（如 `4`、`8`），否则脚本会在安装依赖前直接拒绝执行；`menuconfig` 要求标准输入与标准输出均为交互式终端（TTY），会直接连接终端运行而不经过 `tee` 管道（非交互环境请使用 `defconfig`、`tinyconfig` 或 `current`）；缺少或无 `ID=` 的 `/etc/os-release` 会安全回退为 `unknown`（可通过 `OS_RELEASE_FILE` 覆盖路径）。
 
 ---
 
@@ -110,7 +110,7 @@ make defconfig
 # 方式 3: 最小化配置（适合容器/嵌入式）
 make tinyconfig
 
-# 方式 4: 交互式配置
+# 方式 4: 交互式配置（需要交互式 TTY，勿将 stdout 管道到 tee）
 make menuconfig
 
 # 方式 5: 服务器优化配置
