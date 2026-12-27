@@ -592,9 +592,12 @@ def _token_count(value: object) -> int | None:
     return value
 
 
-def _session_id(agent_meta: Any) -> str | None:
-    value = _dict_or_empty(agent_meta).get("sessionId")
+def _normalized_session_id(value: Any) -> str | None:
     return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _session_id(agent_meta: Any) -> str | None:
+    return _normalized_session_id(_dict_or_empty(agent_meta).get("sessionId"))
 
 
 def _session_transcript(sessions_dir: str, session_id: str | None) -> str | None:
@@ -635,16 +638,22 @@ def _session_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _session_usage(line: bytes) -> tuple[int, int, str | None] | None:
-    """Validate a whole round before either running total can change."""
+def _session_event(line: bytes) -> dict[str, Any]:
     try:
         event = json.loads(
-            line.decode("utf-8-sig"), object_pairs_hook=_session_object, parse_float=Decimal
+            line.decode("utf-8-sig"),
+            object_pairs_hook=_session_object,
+            parse_float=Decimal,
         )
     except (ValueError, RecursionError, InvalidOperation):
         # A damaged JSONL record must not discard neighboring measurements.
-        return None
-    if not isinstance(event, dict) or event.get("type") != "message":
+        return {}
+    return _dict_or_empty(event)
+
+
+def _session_usage(event: dict[str, Any]) -> tuple[int, int, str | None] | None:
+    """Validate a whole round before either running total can change."""
+    if event.get("type") != "message":
         return None
     message = _dict_or_empty(event.get("message"))
     if message.get("role", "assistant") != "assistant":
@@ -1248,11 +1257,31 @@ class OpenClawExternalAgent(BaseAgent):
         total_output = 0
         prev_input = 0
         seen_event_ids: set[str] = set()
+        transcript_id = session_id
 
         try:
             with open(jsonl_path, "rb") as f:
                 for line in f:
-                    counts = _session_usage(line)
+                    event = _session_event(line)
+                    if event.get("type") == "session":
+                        # A copied or concatenated transcript can have the
+                        # expected filename but belong to another trial.
+                        raw_id = event.get("id")
+                        declared_id = _normalized_session_id(raw_id)
+                        if raw_id is _DUPLICATE_FIELD or (
+                            declared_id
+                            and transcript_id
+                            and declared_id != transcript_id
+                        ):
+                            self.logger.warning(
+                                "%s: omitting token usage for ambiguous session in %s",
+                                _LOG_PREFIX,
+                                jsonl_path,
+                            )
+                            return None
+                        transcript_id = declared_id or transcript_id
+                        continue
+                    counts = _session_usage(event)
                     if counts is None:
                         continue
                     inp, out, event_id = counts

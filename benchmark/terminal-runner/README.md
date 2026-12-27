@@ -153,6 +153,11 @@ It ignores `*.trajectory.jsonl` files even if they were written later.
 If the selected transcript has no usable rounds, the runner omits usage
 instead of borrowing it from an older session.
 
+Keep one session per JSONL file. If a session header identifies another
+session or repeats the `id` field, the runner omits `session_tokens` for
+that trial and preserves its exit status. Headerless transcripts and
+repeated headers with the same ID are accepted.
+
 Only assistant messages count toward model usage. The runner also accepts
 older records without a `message.role` field. It skips malformed records
 and messages with any other role without changing totals or input deltas.

@@ -150,3 +150,56 @@ def test_known_id_still_wins_over_newer_transcript_and_trajectory(trial: Trial) 
     write_rows(sessions / "other.trajectory.jsonl", 30, {"type": "run"})
     report = run("active")
     assert report is not None and report["total_tokens"] == 10
+
+
+def test_named_transcript_rejects_a_different_session_id(trial: Trial) -> None:
+    sessions, run = trial
+    write_rows(
+        sessions / "active.jsonl", 10, {"type": "session", "id": "Active"}, usage(90, 1)
+    )
+    assert run("active") is None
+
+
+def test_duplicate_header_id_cannot_mask_a_different_session(trial: Trial) -> None:
+    sessions, run = trial
+    (sessions / "active.jsonl").write_text(
+        '{"type":"session","id":"other","id":"active"}\n' + json.dumps(usage(90, 1)),
+        encoding="utf-8",
+    )
+    assert run("active") is None
+
+
+@pytest.mark.parametrize("requested", ["active", None])
+@pytest.mark.parametrize("failed", [False, True])
+def test_mixed_session_headers_omit_usage_without_fallback(
+    trial: Trial, requested: str | None, failed: bool
+) -> None:
+    sessions, run = trial
+    write_rows(sessions / "old.jsonl", 1_000_000_000, usage(30, 2))
+    write_rows(
+        sessions / "active.jsonl",
+        2_000_000_000,
+        {"type": "session", "id": "active"},
+        usage(8, 2),
+        {"type": "session", "id": "other"},
+        usage(90, 1),
+    )
+    assert run(requested, failed=failed) is None
+
+
+@pytest.mark.parametrize("requested", ["active", None])
+def test_repeated_matching_session_header_preserves_usage(
+    trial: Trial, requested: str | None
+) -> None:
+    sessions, run = trial
+    write_rows(
+        sessions / "active.jsonl",
+        10,
+        {"type": "session", "id": "active"},
+        usage(8, 2),
+        {"type": "session", "id": " active "},
+        usage(13, 4),
+    )
+    report = run(requested)
+    assert report is not None and report["total_tokens"] == 27
+    assert [r["input_delta"] for r in report["rounds"]] == [8, 5]
