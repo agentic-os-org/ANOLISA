@@ -1068,6 +1068,11 @@ poll's nonempty `details.aggregated` output when available. This preserves
 page status codes even if a previous poll consumed the output. Older
 sessions without that field still use the poll text.
 
+A backslash followed by a newline can continue one MCPorter command across
+lines. Conversion joins these lines outside single quotes, including inside
+double-quoted values. The trace keeps the original `exec` command. Reconvert
+older sessions before regrading to recover missing calls and their exit status.
+
 The standalone converter reads audits directly from these loopback workers,
 ignoring HTTPX proxy and certificate environment settings for those requests.
 A failing required audit stops conversion even when a proxy could return

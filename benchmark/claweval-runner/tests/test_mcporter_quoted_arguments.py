@@ -237,6 +237,41 @@ def test_unrecognized_commands_keep_only_original_exec_dispatch(
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "mcporter call \\\n  claw-eval-demo.lookup query:abc",
+        "mcporter call claw-eval-demo.look\\\nup query:abc",
+        'mcporter call lookup query:"a\\\nbc"',
+        "mcporter call lookup query:a\\\nbc",
+    ],
+)
+@pytest.mark.parametrize("exit_code, status", [(0, 200), (1, 500)])
+def test_continued_call_preserves_request_and_exit_code(
+    tmp_path, command, exit_code, status
+):
+    details = {"status": "completed", "exitCode": exit_code}
+    transport, call = _dispatches(tmp_path, command, details=details)
+    assert transport["request_body"]["command"] == command
+    assert call["tool_name"] == "lookup"
+    assert call["request_body"] == {"query": "abc"}
+    assert call["response_status"] == status
+
+
+def test_single_quoted_continuation_is_data(tmp_path):
+    value = "a\\\nb"
+    _, call = _dispatches(tmp_path, f"mcporter call lookup query:'{value}'")
+    assert call["request_body"] == {"query": value}
+
+
+def test_escaped_backslash_does_not_join_commands(tmp_path):
+    details = {"status": "completed", "exitCode": 1}
+    command = "mcporter call lookup query:x\\\\\nfalse"
+    _, call = _dispatches(tmp_path, command, details=details)
+    assert call["request_body"] == {"query": "x\\"}
+    assert call["response_status"] == 200
+
+
+@pytest.mark.parametrize(
     ("command", "details", "expected"),
     [
         (
