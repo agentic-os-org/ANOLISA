@@ -409,32 +409,34 @@ build_upstream() {
     
     cd "$src_dir"
     
-    # Configure ccache if available
+    # Kbuild sets CC = $(CROSS_COMPILE)gcc in its top-level Makefile, which
+    # overrides environment variables. Pass CC on the make command line so
+    # ccache wraps kernel configuration, image compilation, and modules.
+    local -a make_cc_args=()
     if command -v ccache &>/dev/null; then
-        export CC="ccache gcc"
-        export CXX="ccache g++"
-        success "Ccache enabled for faster compilation"
+        make_cc_args=("CC=ccache ${CROSS_COMPILE:-}gcc")
+        success "Ccache enabled for faster compilation (${make_cc_args[0]})"
     fi
     
     # Configure kernel
     info "Configuring kernel ($CONFIG_TYPE)..."
     case "$CONFIG_TYPE" in
         defconfig)
-            make defconfig 2>&1 | tee -a "$LOG_FILE"
+            make ${make_cc_args[@]+"${make_cc_args[@]}"} defconfig 2>&1 | tee -a "$LOG_FILE"
             ;;
         tinyconfig)
-            make tinyconfig 2>&1 | tee -a "$LOG_FILE"
+            make ${make_cc_args[@]+"${make_cc_args[@]}"} tinyconfig 2>&1 | tee -a "$LOG_FILE"
             ;;
         menuconfig)
-            make menuconfig 2>&1 | tee -a "$LOG_FILE"
+            make ${make_cc_args[@]+"${make_cc_args[@]}"} menuconfig 2>&1 | tee -a "$LOG_FILE"
             ;;
         current)
             if [ -f "/boot/config-$KERNEL_VER" ]; then
                 cp "/boot/config-$KERNEL_VER" .config
-                make olddefconfig 2>&1 | tee -a "$LOG_FILE"
+                make ${make_cc_args[@]+"${make_cc_args[@]}"} olddefconfig 2>&1 | tee -a "$LOG_FILE"
             else
                 warn "Current config not found, falling back to defconfig"
-                make defconfig 2>&1 | tee -a "$LOG_FILE"
+                make ${make_cc_args[@]+"${make_cc_args[@]}"} defconfig 2>&1 | tee -a "$LOG_FILE"
             fi
             ;;
         *)
@@ -451,7 +453,7 @@ build_upstream() {
     
     (
         set -o pipefail
-        make -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE"
+        make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE"
     ) &
     local build_pid=$!
     info "Build started in background (PID: $build_pid)"
@@ -462,7 +464,7 @@ build_upstream() {
     
     # Build modules
     info "Building kernel modules..."
-    make -j"$PARALLEL_JOBS" modules 2>&1 | tee -a "$LOG_FILE"
+    make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" modules 2>&1 | tee -a "$LOG_FILE"
     
     success "Upstream build completed"
     info "Kernel image: $src_dir/$IMAGE_PATH"

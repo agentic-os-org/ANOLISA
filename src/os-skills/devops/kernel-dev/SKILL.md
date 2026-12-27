@@ -62,7 +62,7 @@ SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_m
 如果 spec 自行指定并行数，则以 spec 的设置为准。
 
 `build-kernel.sh` 会单独安装编译工具。软件包索引更新或依赖安装失败时，脚本退出并跳过编译。
-`build-kernel.sh upstream` 对稳定/正式版本（`X.Y` / `X.Y.Z`）从 `cdn.kernel.org/pub/linux/kernel/v<major>.x/` 下载 `.tar.xz`，对主线候选版本（`X.Y-rcN`，`N >= 1`）从 `git.kernel.org/torvalds/t/` 下载 `.tar.gz` 快照并复用对应缓存压缩包。
+`build-kernel.sh upstream` 对稳定/正式版本（`X.Y` / `X.Y.Z`）从 `cdn.kernel.org/pub/linux/kernel/v<major>.x/` 下载 `.tar.xz`，对主线候选版本（`X.Y-rcN`，`N >= 1`）从 `git.kernel.org/torvalds/t/` 下载 `.tar.gz` 快照并复用对应缓存压缩包；检测到 `ccache` 时会在 `make` 命令行传入 `CC="ccache ${CROSS_COMPILE:-}gcc"`（避免 Kbuild 顶层 `Makefile` 覆盖环境变量 `CC`）。
 安装内核（`./scripts/build-kernel.sh install <srpm|upstream> [version]`）时，脚本会自动选择系统已安装的 GRUB 更新命令（Alinux4/RPM 使用 `grub2-mkconfig -o /boot/grub2/grub.cfg`，Debian/Ubuntu 使用 `update-grub` 或 `grub-mkconfig -o /boot/grub/grub.cfg`），若均不存在则报错退出；构建与安装路径支持通过 `OUTPUT_DIR`、`WORK_DIR` 和 `LOG_FILE` 环境变量覆盖。
 
 ```bash
@@ -580,10 +580,9 @@ sudo rmmod test_mod  # 无报错
 # 安装
 sudo yum install ccache
 
-# 配置 ~/.bashrc
+# 配置缓存目录并在 make 命令行传入 CC（Kbuild 会覆盖环境变量 CC）
 export CCACHE_DIR=$HOME/.ccache
-export CC="ccache gcc"
-export CXX="ccache g++"
+make CC="ccache gcc" -j"$(nproc)"
 
 # 查看统计
 ccache --stats
