@@ -157,6 +157,10 @@ configuration (`pyproject.toml`, `setup.py`, `Makefile`, `Dockerfile`,
 Root-level behavior, binary and gitlink stripping, and `REPO_EXCLUDE_RULES`
 are unchanged.
 
+The runner uses Git's default file order for `model_patch`. A personal
+`diff.orderFile` can point to a file missing from the instance workspace.
+Patch extraction ignores that setting without changing your Git configuration.
+
 ### Datasets
 
 `--subset` supports four built-in aliases:
