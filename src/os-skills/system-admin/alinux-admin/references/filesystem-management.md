@@ -293,8 +293,8 @@ sudo umount /mnt/data
 <设备> <挂载点> <类型> <选项> <转储> <检查>
 ```
 
-**示例:**
-```bash
+**示例**（同一挂载点的写法任选一种，替换设备、UUID 或标签后再使用）
+```text
 # /etc/fstab
 
 # 按设备
@@ -327,11 +327,18 @@ tmpfs  /tmp  tmpfs  defaults,noatime,mode=1777  0  0
 - `nodiratime` - 不更新目录访问时间
 - `nofail` - 设备缺失时不导致启动失败
 
-**应用 fstab 变更:**
+**检查并应用 fstab 变更**
+
+1. 先用 `lsblk -f` 和 `findmnt --fstab -o SOURCE,TARGET,FSTYPE` 核对设备、文件系统类型和已有条目。确认 UUID 唯一，避免为同一挂载点重复添加配置。
+2. 确认变更范围。若挂载点不存在，先用 `sudo mkdir -p /mnt/data` 创建。备份 `/etc/fstab`，用 `sudoedit /etc/fstab` 编辑。先检查配置，再执行挂载。
+
 ```bash
-sudo mount -a                      # 挂载 fstab 中所有
-sudo findmnt --verify              # 验证 fstab 语法
+sudo findmnt --verify --verbose
 ```
+
+3. 即使退出码为 0，也要核实警告。若设备无法解析或类型不匹配，先修正条目或恢复备份，再重新检查。不要用 `mount -a` 做验证，它会尝试挂载其他条目。
+4. 在 systemd 主机上，通过检查后运行 `sudo systemctl daemon-reload`。用 `findmnt --mountpoint /mnt/data` 查看实际挂载。已挂载时核对来源、类型和选项，避免重复挂载。
+5. 仅在确认目录未挂载且为空、用户允许挂载时，执行 `sudo mount /mnt/data`，再用 `findmnt --mountpoint /mnt/data` 核实结果。
 
 ## 权限和 ACL
 
@@ -504,7 +511,7 @@ systemctl restart service_name
 ## 最佳实践
 
 1. **始终在 fstab 中使用 UUID** (设备名称可能改变)
-2. **重启前用 `mount -a` 测试 fstab**
+2. **重启前用 `findmnt --verify --verbose` 检查 fstab，并核实目标挂载点**
 3. **LVM 操作前备份数据**
 4. **使用 LVM 以获得灵活性** (易于调整大小)
 5. **定期监控 RAID 阵列**
