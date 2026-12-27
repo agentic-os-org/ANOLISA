@@ -297,12 +297,19 @@ def _tool_response_from_entry(entry: dict[str, Any], parts: list[dict[str, Any]]
 
 def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
     usage = entry.get("usage")
-    # An empty envelope has no measurements. Explicit zero counters still win.
-    if not isinstance(usage, dict) or not usage:
-        message = _entry_message(entry)
-        if isinstance(message.get("usage"), dict):
-            usage = message["usage"]
-    return usage if isinstance(usage, dict) else {}
+    nested = _entry_message(entry).get("usage")
+    if not isinstance(usage, dict):
+        return nested if isinstance(nested, dict) else {}
+    # A label-only envelope cannot account for the turn. Pick one set of
+    # measurements, preserving even an explicit zero in the outer record.
+    if not isinstance(nested, dict) or not nested or _normalize_usage(usage):
+        return usage
+    selected = nested.copy()
+    for key in ("model", "provider"):
+        label = nested.get(key)
+        if key in usage and (not isinstance(label, str) or not label.strip()):
+            selected[key] = usage[key]
+    return selected
 
 
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
@@ -363,21 +370,21 @@ def _normalize_usage(usage: dict[str, Any]) -> dict[str, int | float]:
     return normalized
 
 
-def _entry_model(entry: dict[str, Any]) -> str | None:
+def _entry_model(entry: dict[str, Any], usage: dict[str, Any]) -> str | None:
     # Use the same definition of a usable name as the CSV grouping step.
     for value in (
         entry.get("model"),
         entry.get("modelId"),
         entry.get("runtimeModel"),
         _entry_message(entry).get("model"),
-        _entry_usage(entry).get("model"),
+        usage.get("model"),
     ):
         if isinstance(value, str) and value.strip():
             return value
     return None
 
 
-def _entry_provider(entry: dict[str, Any]) -> str | None:
+def _entry_provider(entry: dict[str, Any], usage: dict[str, Any]) -> str | None:
     value = entry.get("provider")
     if isinstance(value, str) and value:
         return value
@@ -386,7 +393,6 @@ def _entry_provider(entry: dict[str, Any]) -> str | None:
         value = message.get("provider")
         if isinstance(value, str) and value:
             return value
-    usage = _entry_usage(entry)
     value = usage.get("provider")
     return value if isinstance(value, str) and value else None
 
@@ -633,8 +639,8 @@ def reconstruct_openclaw_jsonl_session(
                 total_cost += float(cost)
                 has_cost = True
 
-            model = _entry_model(entry)
-            provider = _entry_provider(entry)
+            model = _entry_model(entry, raw_usage)
+            provider = _entry_provider(entry, raw_usage)
             if model:
                 models.add(model)
             if provider:

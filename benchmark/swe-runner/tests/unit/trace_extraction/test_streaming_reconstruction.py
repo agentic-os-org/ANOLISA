@@ -83,6 +83,51 @@ def write_events(path: Path, rows: list[dict], ending: str = "\n") -> None:
     path.write_bytes((ending.join(json.dumps(row, ensure_ascii=False) for row in rows) + ending).encode("utf-8"))
 
 
+def test_usage_labels_cannot_hide_an_assistant_turn(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("first")
+    write_events(path, rows)
+    expected = reconstruct_openclaw_jsonl_session(path)
+    assert expected is not None
+    rows[2]["usage"] = {"provider": "fixture-provider"}
+    write_events(path, rows)
+    actual = reconstruct_openclaw_jsonl_session(path)
+    assert actual is not None
+    assert actual["total_input_tokens"] == 16
+    assert actual["tool_call_count"] == 1
+    assert actual["total_cost"] == 0.25
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "labels, expected",
+    [({}, "fixture-model"), ({"model": " "}, "fixture-model"), ({"model": "nested"}, "nested")],
+)
+def test_usage_labels_keep_a_single_measured_turn(tmp_path: Path, labels: dict[str, str], expected: str) -> None:
+    path = tmp_path / "session.jsonl"
+    outer = {"model": "fixture-model", "provider": "fixture-provider"}
+    message = {"role": "assistant", "usage": {"input": 12, "output": 3, **labels}}
+    write_events(path, [{"usage": outer, "message": message}])
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["models"] == [expected]
+    assert trace["providers"] == ["fixture-provider"]
+    assert trace["total_input_tokens"] == 12
+    assert trace["total_output_tokens"] == 3
+    assert trace["llm_turn_count"] == 1
+
+
+@pytest.mark.parametrize("usage", [{"input": 0}, {"prompt_tokens": 0}, {"estimatedCost": 0.0}])
+def test_measured_envelope_still_wins_as_a_whole(tmp_path: Path, usage: dict[str, float]) -> None:
+    path = tmp_path / "session.jsonl"
+    message = {"role": "assistant", "usage": {"input": 12, "output": 3, "cost": 0.25}}
+    write_events(path, [{"usage": usage, "message": message}])
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_input_tokens"] == trace["total_output_tokens"] == 0
+    assert trace["total_cost"] == (0.0 if "estimatedCost" in usage else None)
+
+
 @pytest.mark.parametrize("blank_role", ["", " \t"])
 @pytest.mark.parametrize("index", [1, 2, 3, 4])
 def test_blank_envelope_role_preserves_nested_message(tmp_path: Path, blank_role: str, index: int) -> None:

@@ -645,6 +645,11 @@ When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
 to zero if none is usable. An explicit zero still takes precedence.
 
+If the outer `usage` object only supplies labels such as `model` and
+`provider`, the reader takes the turn's measurements from `message.usage`.
+The labels fill in missing names there. An outer token count or cost,
+even zero, keeps the outer record authoritative for the whole turn.
+
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.
