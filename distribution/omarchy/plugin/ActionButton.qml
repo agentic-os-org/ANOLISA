@@ -16,10 +16,11 @@ Rectangle {
         : pointer.containsMouse ? "#303a35" : "transparent"
     border.width: primary || quiet ? 0 : 1
     border.color: "#49534e"
+    opacity: enabled ? 1 : 0.55
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
     Accessible.name: text
-    Accessible.onPressAction: clicked()
+    Accessible.onPressAction: if (button.enabled) button.clicked()
     Keys.onReturnPressed: clicked()
     Keys.onSpacePressed: clicked()
     Text {

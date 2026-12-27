@@ -12,6 +12,7 @@ Rectangle {
     property bool busy: false
     property string failure: ""
     readonly property var setupState: report.setup || ({})
+    readonly property bool setupRunning: setupState.running === true
     readonly property var coshState: report.cosh || ({})
     readonly property var qoderState: report.qoder || ({})
     readonly property string language: (report.ui || ({})).language || "en-US"
@@ -162,6 +163,13 @@ Rectangle {
             width: viewport.width
             spacing: 12 * panel.unit
             Label { objectName: "failureMessage"; visible: panel.failure !== ""; width: parent.width; text: panel.tr(panel.failure); color: "#efd199" }
+            Label {
+                objectName: "setupRunningMessage"
+                visible: panel.setupRunning && (panel.page === "home" || panel.page === "settings")
+                width: parent.width
+                text: panel.tr("Setup is already running. Return to its terminal.")
+                color: "#a3ada8"
+            }
             Column {
                 visible: panel.page === "home" && panel.setupState.needs_prompt === true
                 width: parent.width
@@ -173,13 +181,13 @@ Rectangle {
                     ActionButton {
                         objectName: "setupButton"
                         text: panel.tr("Start setup"); unit: panel.unit; typeface: panel.typeface
-                        enabled: !panel.setupState.running
+                        enabled: !panel.setupRunning
                         onClicked: panel.actionRequested("setup")
                     }
                     ActionButton {
                         objectName: "deferButton"
                         text: panel.tr("Later"); quiet: true; unit: panel.unit; typeface: panel.typeface
-                        enabled: !panel.setupState.running
+                        enabled: !panel.setupRunning
                         onClicked: panel.actionRequested("defer")
                     }
                 }
@@ -215,15 +223,19 @@ Rectangle {
                 }
                 ActionButton {
                     objectName: "qoderButton"
+                    readonly property bool needsSetup: panel.qoderState.installation !== "compatible"
+                        || panel.qoderState.configuration === "missing"
+                    // Only the diagnostic shortcut navigates without taking the setup lock.
+                    readonly property bool checkOnly: !needsSetup && panel.qoderState.enhancement === "unavailable"
+                    enabled: !panel.setupRunning || checkOnly
                     width: parent.width
                     quiet: true; unit: panel.unit; typeface: panel.typeface
-                    text: panel.qoderState.installation !== "compatible" || panel.qoderState.configuration === "missing"
-                        ? panel.tr("Set up Qoder →") : panel.qoderState.enhancement === "unavailable"
-                        ? panel.tr("Check Qoder →") : panel.tr("Use Qoder →")
+                    text: needsSetup ? panel.tr("Set up Qoder →")
+                        : checkOnly ? panel.tr("Check Qoder →") : panel.tr("Use Qoder →")
                     onClicked: {
-                        if (panel.qoderState.installation !== "compatible" || panel.qoderState.configuration === "missing")
+                        if (needsSetup)
                             panel.actionRequested("setup-qoder")
-                        else if (panel.qoderState.enhancement === "unavailable")
+                        else if (checkOnly)
                             panel.navigateRequested("settings")
                         else
                             panel.actionRequested("qoder")
@@ -284,12 +296,26 @@ Rectangle {
                     text: panel.tr("Safety checks or installation settings are unavailable. Run diagnostics for details.")
                     color: "#efd199"
                 }
-                ActionButton { objectName: "setupCoshButton"; text: panel.tr("Set up cosh"); width: parent.width; unit: panel.unit; typeface: panel.typeface; onClicked: panel.actionRequested("setup-cosh") }
-                ActionButton { objectName: "setupQoderButton"; text: panel.tr("Set up Qoder"); width: parent.width; unit: panel.unit; typeface: panel.typeface; onClicked: panel.actionRequested("setup-qoder") }
-                ActionButton { objectName: "qoderVersionButton"; text: panel.tr("Qoder version"); width: parent.width; unit: panel.unit; typeface: panel.typeface; onClicked: panel.actionRequested("qoder-install") }
+                ActionButton {
+                    objectName: "setupCoshButton"; text: panel.tr("Set up cosh")
+                    width: parent.width; unit: panel.unit; typeface: panel.typeface
+                    enabled: !panel.setupRunning
+                    onClicked: panel.actionRequested("setup-cosh")
+                }
+                ActionButton {
+                    objectName: "setupQoderButton"; text: panel.tr("Set up Qoder")
+                    width: parent.width; unit: panel.unit; typeface: panel.typeface
+                    enabled: !panel.setupRunning
+                    onClicked: panel.actionRequested("setup-qoder")
+                }
+                ActionButton {
+                    objectName: "qoderVersionButton"; text: panel.tr("Qoder version")
+                    width: parent.width; unit: panel.unit; typeface: panel.typeface
+                    enabled: !panel.setupRunning
+                    onClicked: panel.actionRequested("qoder-install")
+                }
                 Label { width: parent.width; visible: panel.qoderState.build_validation === "not_verified"; text: panel.tr("Latest build; plugin compatibility not verified"); color: "#efd199" }
                 ActionButton { objectName: "doctorButton"; text: panel.tr("Run diagnostics"); width: parent.width; unit: panel.unit; typeface: panel.typeface; onClicked: panel.actionRequested("doctor") }
-                Label { visible: panel.setupState.running === true; width: parent.width; text: panel.tr("Setup is already running. Return to its terminal."); color: "#a3ada8" }
             }
             Column {
                 visible: panel.page === "security" || panel.page === "tokenless"
