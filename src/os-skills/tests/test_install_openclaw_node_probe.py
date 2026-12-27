@@ -58,7 +58,7 @@ class OpenClawNodeProbeTests(unittest.TestCase):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 bindir = Path(tmp)
                 _write_exec(bindir / "node", node_body)
-                _write_exec(bindir / "npm", "echo fixture")
+                _write_exec(bindir / "npm", "echo 10.9.0")
                 _write_exec(bindir / "openclaw", "echo fixture")
                 env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
                 result = subprocess.run(
@@ -88,8 +88,8 @@ class OpenClawNodeProbeTests(unittest.TestCase):
                 'if [ -f "$PROBE_LOG" ]; then echo 18; else echo 22; fi\n'
                 'echo probe >> "$PROBE_LOG"',
             )
-            for tool in ("openclaw", "npm"):
-                _write_exec(bindir / tool, "echo fixture")
+            _write_exec(bindir / "openclaw", "echo fixture")
+            _write_exec(bindir / "npm", "echo 10.9.0")
             log = bindir / "calls"
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--precheck-only", "--no-install-node",

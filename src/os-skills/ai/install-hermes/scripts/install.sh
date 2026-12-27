@@ -480,7 +480,7 @@ check_python() {
                 && py_ver="$("$cand" --version 2>/dev/null)"; then
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
-                if [ -n "$py_ver" ]; then
+                if [ -n "$py_ver" ] && [[ "$py_ver" =~ ^Python[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                     PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
                     log_success "Python found: $PYTHON_FOUND_VERSION"
                     return 0
@@ -502,7 +502,7 @@ check_python() {
             && py_ver="$("$cand" --version 2>/dev/null)"; then
             py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
             py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
-            if [ -n "$py_ver" ]; then
+            if [ -n "$py_ver" ] && [[ "$py_ver" =~ ^Python[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                 PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
                 log_success "Python installed: $PYTHON_FOUND_VERSION"
                 return 0
@@ -525,7 +525,7 @@ check_python() {
                 && py_ver="$("$cand" --version 2>/dev/null)"; then
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
-                if [ -n "$py_ver" ]; then
+                if [ -n "$py_ver" ] && [[ "$py_ver" =~ ^Python[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                     PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
                     log_success "Python found: $PYTHON_FOUND_VERSION"
                     return 0
@@ -548,7 +548,7 @@ check_python() {
                 && py_ver="$("$cand" --version 2>/dev/null)"; then
                 py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
                 py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
-                if [ -n "$py_ver" ]; then
+                if [ -n "$py_ver" ] && [[ "$py_ver" =~ ^Python[[:space:]]+[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                     PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
                     log_success "Python installed: $PYTHON_FOUND_VERSION"
                     return 0
@@ -661,7 +661,7 @@ check_node() {
             found_ver="${found_ver//$'\r'/}"
             found_ver="${found_ver#"${found_ver%%[![:space:]]*}"}"
             found_ver="${found_ver%"${found_ver##*[![:space:]]}"}"
-            if [ -n "$found_ver" ]; then
+            if [ -n "$found_ver" ] && [[ "$found_ver" =~ ^v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                 log_success "Node.js $found_ver found"
                 HAS_NODE=true
                 return 0
@@ -677,7 +677,7 @@ check_node() {
             found_ver="${found_ver//$'\r'/}"
             found_ver="${found_ver#"${found_ver%%[![:space:]]*}"}"
             found_ver="${found_ver%"${found_ver##*[![:space:]]}"}"
-            if [ -n "$found_ver" ]; then
+            if [ -n "$found_ver" ] && [[ "$found_ver" =~ ^v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                 export PATH="$HERMES_HOME/node/bin:$PATH"
                 log_success "Node.js $found_ver found (Hermes-managed)"
                 HAS_NODE=true
@@ -711,7 +711,7 @@ install_node() {
             else
                 installed_ver=""
             fi
-            if [ -n "$installed_ver" ]; then
+            if [ -n "$installed_ver" ] && [[ "$installed_ver" =~ ^v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
                 log_success "Node.js $installed_ver installed via pkg"
                 HAS_NODE=true
             else
@@ -844,7 +844,7 @@ install_node() {
         installed_ver=""
     fi
 
-    if [ -n "$installed_ver" ]; then
+    if [ -n "$installed_ver" ] && [[ "$installed_ver" =~ ^v?[0-9]+([.][0-9]+)+([.-][0-9A-Za-z]+)*$ ]]; then
         if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
             local tool
             for tool in node npm npx; do

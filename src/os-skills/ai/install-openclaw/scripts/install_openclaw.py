@@ -1891,6 +1891,14 @@ def node_major():
         return 0
 
 
+_NPM_VERSION = re.compile(r"[A-Za-z0-9._+-]*[0-9-][A-Za-z0-9._+-]*")
+
+
+def _valid_npm_version(value):
+    first = value.splitlines()[0].strip() if value else ""
+    return bool(_NPM_VERSION.fullmatch(first))
+
+
 def npm_probe():
     """Return (usable, status) for the npm launcher.
 
@@ -1900,9 +1908,9 @@ def npm_probe():
     if not command_exists("npm"):
         return False, "missing"
     version = command_output(["npm", "--version"], require_success=True)
-    if version:
+    if _valid_npm_version(version):
         return True, version
-    return False, command_output(["npm", "--version"]) or "unknown"
+    return False, version or command_output(["npm", "--version"]) or "unknown"
 
 
 def _is_root():
