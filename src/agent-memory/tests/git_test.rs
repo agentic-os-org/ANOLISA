@@ -258,3 +258,25 @@ fn concurrent_writes_serialize_into_history() {
         "expected at least one new commit beyond baseline {baseline}, got {after}",
     );
 }
+
+#[test]
+fn restore_keeps_live_ignore_rules_for_pre_git_and_stale_snapshots() {
+    let (_tmp, svc) = setup(false, false);
+    svc.write("note.md", "original", false).unwrap();
+    let pre_git = svc.mem_snapshot(None).unwrap();
+    let root = &svc.mount.root;
+    let ignore = root.join(".gitignore");
+    std::fs::write(&ignore, "old-rule\n").unwrap();
+    let stale = svc.mem_snapshot(None).unwrap();
+
+    for snapshot in [pre_git, stale] {
+        std::fs::write(&ignore, "live-rule\n").unwrap();
+        agent_memory::git_repo::init(root).unwrap();
+        let rules = std::fs::read_to_string(&ignore).unwrap();
+        assert!(rules.contains(".anolisa/"));
+        svc.write("note.md", "changed", true).unwrap();
+        svc.mem_snapshot_restore(&snapshot.id).unwrap();
+        assert_eq!(svc.read("note.md").unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), rules);
+    }
+}
