@@ -52,7 +52,7 @@ ccache --max-size=20G
 ccache --stats
 
 # 清除缓存
-ccache --clean
+ccache --clear
 ```
 
 ### 验证 ccache 工作
@@ -240,10 +240,11 @@ scripts/config --disable CONFIG_RANDOMIZE_BASE
 sudo yum install distcc
 
 # 配置主机列表
+mkdir -p ~/.distcc
 echo "localhost/4" > ~/.distcc/hosts
 
 # 使用 distcc 编译
-make CC=distcc gcc -j8
+make CC="distcc gcc" -j8
 ```
 
 ---
@@ -317,7 +318,7 @@ ccache --stats
 # - 文件路径变化
 
 # 解决方法：清理缓存
-ccache --clean
+ccache --clear
 ```
 
 ### Q2: 编译失败
