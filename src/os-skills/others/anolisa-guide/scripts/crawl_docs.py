@@ -505,31 +505,49 @@ def _use_newlines_in_code_blocks(body):
             line_break.replace_with("\n")
 
 
+def _is_inline_comment(node: Any) -> bool:
+    """Match BeautifulSoup comments without treating whitespace or br as invisible."""
+    return isinstance(node, str) and type(node).__name__ == "Comment"
+
+
+def _join_inline_run(previous: Any, current: Any) -> Any:
+    """Return the surviving tag to use for the next fragment in this run."""
+    if previous is None:
+        return current
+    if previous.name == current.name == "code":
+        # Move the children intact so highlighted fragments keep their markup.
+        previous.extend(list(current.children))
+        current.decompose()
+        return previous
+
+    # markdownify wraps code, kbd and samp in backticks. Touching delimiters
+    # would turn separate keys or sample output into one CommonMark code span.
+    current.insert_before(" ")
+    return current
+
+
 def _normalize_inline_code(body: Any) -> None:
-    """Join command fragments but keep separately marked keys distinct."""
+    """Join sibling command fragments across comments outside preformatted text."""
     inline = ("code", "kbd", "samp")
     if body.find(inline) is None:
         return
     parents = [body]
     while parents:
+        parent = parents.pop()
         previous = None
-        for child in list(parents.pop().children):
+        # Joining a pair can remove a tag or insert a space among its siblings.
+        for child in list(parent.children):
+            if _is_inline_comment(child):
+                continue
             name = getattr(child, "name", None)
             if name in inline:
-                if name == "code" and previous is not None and previous.name == "code":
-                    previous.extend(list(child.children))
-                    child.decompose()
-                    continue
-                # markdownify wraps all three in backticks. Touching delimiters
-                # become literal backticks inside a single CommonMark span.
-                if previous is not None:
-                    child.insert_before(" ")
-                previous = child
-            else:
-                # Text, including a single space, ends an adjacent run.
-                previous = None
-                if name and name != "pre":
-                    parents.append(child)
+                previous = _join_inline_run(previous, child)
+                continue
+
+            # Even one space between fragments can separate command arguments.
+            previous = None
+            if name and name != "pre":
+                parents.append(child)
 
 
 def _link_base(soup, page_url):
