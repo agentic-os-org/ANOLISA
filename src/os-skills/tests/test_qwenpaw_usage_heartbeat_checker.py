@@ -127,13 +127,13 @@ class CheckerTests(unittest.TestCase):
             ("0 0 32 * *", "day"),
             ("0 0 * 13 *", "month"),
             ("0 0 * 0 *", "month"),
-            ("0 9 * * 7", "day-of-week"),
+            ("0 9 * * 8", "day-of-week"),
             ("0 9 * * 1-8", "day-of-week"),
-            ("0 9 * * 6-0", "day-of-week"),
+            ("0 9 * * 6-1", "day-of-week"),
             ("*/0 * * * *", "minute"),
             ("0 9 1-31 * *", None),
             ("0 9 * 1-12 *", None),
-            ("0 9 * * 0-6", None),
+            ("0 9 * * 1-7", None),
             ("0 0 1 1 *", None),
             ("59 23 31 12 *", None),
             ("0 9 * * 0", None),
@@ -147,6 +147,37 @@ class CheckerTests(unittest.TestCase):
                 self.assertIsNone(error, value)
             else:
                 self.assertIn(field, error or "", value)
+
+    def test_cron_sunday_aliases_follow_qwenpaw_weekday_order(self) -> None:
+        # QwenPaw turns 6-0 into sat-sun and 0-6 into sun-sat before scheduling.
+        for field in ("7", "6-0", "6-7", "0-7", "0,3,7", "1-5,6-0", "5-0/2", "sat-sun"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self.mod._parse_every(f"0 9 * * {field}"), (None, None)
+                )
+        for field in ("0-6", "7-2", "0-1,3", "2,0-6/2", "5-0/3", "*/7", "07"):
+            with self.subTest(field=field):
+                self.assertIn(
+                    "day-of-week", self.mod._parse_every(f"0 9 * * {field}")[1] or ""
+                )
+
+    def test_cli_checks_sunday_ranges_without_rewriting_config(self) -> None:
+        config = self.workspace / "agent.json"
+        for field, status in (("0-6", 1), ("6-0", 0), ("7", 0)):
+            with self.subTest(field=field):
+                self.set_heartbeat({"enabled": True, "every": f"0 9 * * {field}"})
+                original = config.read_bytes()
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--working-dir", str(self.root)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+                self.assertEqual(config.read_bytes(), original)
+                if status:
+                    self.assertIn("day-of-week", proc.stdout)
+                    self.assertIn(field, proc.stdout)
 
     def test_numeric_cron_steps_use_each_expression_span(self) -> None:
         for spec, field in (
