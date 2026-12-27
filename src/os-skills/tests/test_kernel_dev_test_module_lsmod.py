@@ -88,7 +88,10 @@ class TestModuleLsmodFailures(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("Failed to query loaded modules (lsmod exited with status 1)", proc.stderr)
         self.assertNotIn("Module failed to load", proc.stdout)
-        self.assertEqual(cmds, ["insmod"])
+        # insmod succeeded, so the EXIT trap must unload the module even though
+        # the lsmod query that follows it failed.
+        self.assertEqual(cmds, ["insmod", "rmmod"])
+        self.assertIn("Module was unloaded by the cleanup handler", proc.stderr)
 
     def test_lsmod_failure_in_step9_unload_verify_does_not_false_pass(self) -> None:
         proc, cmds = self._run(fail_on_call=3)

@@ -27,6 +27,30 @@ shift
 # values containing *, ? or [] against the current directory.
 MODULE_PARAMS=("$@")
 
+# Set once insmod succeeds and cleared once the module is known to be gone, so
+# an EXIT trap can unload it when a later step fails or the script is
+# interrupted. Without it a failed device check or a bare rmmod error leaves
+# the module loaded and the next run trips over it at step 2.
+MODULE_LOADED=0
+
+cleanup_module() {
+    local rc=$?
+    if [ "$MODULE_LOADED" -eq 1 ]; then
+        echo -e "${YELLOW}⚠${NC} Test aborted with the module loaded — attempting rmmod..." >&2
+        if rmmod "$MODULE_NAME"; then
+            echo -e "${YELLOW}⚠${NC} Module was unloaded by the cleanup handler" >&2
+        else
+            echo -e "${RED}✗${NC} Module '$MODULE_NAME' is STILL LOADED. Inspect:" >&2
+            echo "      lsmod | grep '^${KERNEL_MODULE_NAME}' ; dmesg | tail -20" >&2
+        fi
+    fi
+    exit "$rc"
+}
+trap cleanup_module EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 # Filter dmesg by bounded module token before tail so unrelated kernel log
 # bursts do not hide module diagnostics or match similarly named modules.
 print_recent_dmesg() {
@@ -173,6 +197,7 @@ if [ "${#MODULE_PARAMS[@]}" -gt 0 ]; then
 else
     insmod "$MODULE_FILE"
 fi
+MODULE_LOADED=1
 echo -e "${GREEN}✓${NC} Module loaded"
 echo ""
 
@@ -184,6 +209,9 @@ if is_module_loaded; then
     grep -- "^${KERNEL_MODULE_NAME}[[:space:]]" <<< "$LSMOD_OUTPUT"
 else
     echo -e "${RED}✗${NC} Module failed to load"
+    # lsmod does not list the module, so the cleanup trap must not claim it is
+    # still loaded or try to unload it again.
+    MODULE_LOADED=0
     exit 1
 fi
 echo ""
@@ -241,7 +269,14 @@ echo ""
 
 # Unload module
 echo -e "${BLUE}Step 8: Unloading Module${NC}"
-rmmod "$MODULE_NAME"
+if ! rmmod "$MODULE_NAME"; then
+    # Keep MODULE_LOADED set so the EXIT trap reports the still-loaded state
+    # instead of a bare set -e abort with no diagnosis.
+    echo -e "${RED}✗${NC} rmmod failed — module remains loaded." >&2
+    echo "  A buggy module exit path usually causes this; check dmesg for output from ${KERNEL_MODULE_NAME}_exit." >&2
+    exit 1
+fi
+MODULE_LOADED=0
 echo -e "${GREEN}✓${NC} Module unloaded"
 echo ""
 
