@@ -174,16 +174,16 @@ def session_totals(path: Path, *, turns: _TurnAudit | None = None) -> dict:
                 yield rec
 
     def usage(rec: dict) -> dict | None:
+        # Metadata can quote a reply. Keep its branch links but count only
+        # message events and legacy records that omit the event type.
+        if rec.get("type", "message") != "message":
+            return None
         msg = rec.get("message")
         if not isinstance(msg, dict):
             return None
         if msg.get("role") == "assistant":
             entry = {"usage": msg.get("usage")}
-        elif (
-            turns is not None
-            and msg.get("role") == "user"
-            and rec.get("type", "message") == "message"
-        ):
+        elif turns is not None and msg.get("role") == "user":
             # A prompt without a timestamp puts the entire active dialogue
             # in file order. Defer that decision until after branch selection.
             entry = {"user": True}

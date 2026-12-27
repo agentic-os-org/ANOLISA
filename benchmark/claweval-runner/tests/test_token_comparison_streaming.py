@@ -746,6 +746,36 @@ def _turn(counts: tuple[int, int], *, trace: bool = False) -> dict:
     return row
 
 
+@pytest.mark.parametrize("flags", [(), ("--per-turn",)])
+def test_metadata_cannot_supply_an_extra_assistant_turn(
+    tmp_path: Path, flags: tuple[str, ...]
+) -> None:
+    reply = _turn((7, 2))
+    trace = [_turn((7, 2), trace=True)]
+    # The active leaf links through a custom entry that quotes the reply.
+    session = [
+        {**reply, "id": "a", "parentId": None},
+        {**reply, "type": "custom", "id": "b", "parentId": "a"},
+        {"type": "message", "id": "c", "parentId": "b", "message": {"role": "user"}},
+    ]
+    _, row = _turn_report(tmp_path, session, trace, *flags)
+    assert row["status"] == "ok"
+    assert row["session_assistants"] == "1"
+    assert (row["session_input"], row["session_output"]) == ("7", "2")
+
+    output, row = _turn_report(tmp_path, session, trace * 2, *flags)
+    assert "matched: 0" in output
+    assert row["status"] == "assistants,input,output"
+
+
+def test_header_alone_is_not_usage_evidence(tmp_path: Path) -> None:
+    header = {**_turn((7, 2)), "type": "session"}
+    trace = [_turn((7, 2), trace=True)]
+    _, row = _turn_report(tmp_path, [header], trace, "--per-turn")
+    assert row["status"] == "insufficient_evidence"
+    assert row["session_assistants"] == "0"
+
+
 @pytest.mark.parametrize("changed", [((50, 1), (11, 3)), ((12, 2), (49, 2))])
 def test_per_turn_detects_canceling_differences(
     tmp_path: Path, changed: tuple[tuple[int, int], tuple[int, int]]

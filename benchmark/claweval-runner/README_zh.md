@@ -956,6 +956,9 @@ CSV 仍保留可读记录的计数。
 如果轨迹中有多条 `trace_end` 记录，脚本会检查每条记录提供的计数。
 重复记录正确的计数不影响结果。后续记录无法掩盖无效计数或与消息合计值不符的计数。
 
+Token 对比脚本统计 `message` 事件中的助手回复，也兼容没有 `type` 字段的旧会话记录。
+如果会话头或自定义事件中带有回复副本，该副本不会增加轮数或 Token 用量。
+
 各轮用量相互抵消时，Token 总数仍可能一致。在 `benchmark/claweval-runner`
 目录运行 `python scripts/compare_session_trace_tokens.py --per-turn --detail`
 可逐轮检查助手回复的用量。脚本按转换器的顺序读取会话的有效分支，按文件
