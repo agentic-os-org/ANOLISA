@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-import json
+import json as _json
 import logging
 import os
 import stat
@@ -40,6 +40,39 @@ _RESULTS_DIR = "results"
 _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
 _run_metadata_lock = threading.Lock()
+
+
+class _DuplicateJSONField(_json.JSONDecodeError):
+    """A saved JSON object repeats a field, so its meaning depends on key order."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "", 0)
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise _DuplicateJSONField(f"duplicate field {key!r} in saved JSON")
+        fields[key] = value
+    return fields
+
+
+class _StrictJSON:
+    """``json`` facade that rejects duplicate object fields when loading saved artifacts."""
+
+    JSONDecodeError = _json.JSONDecodeError
+
+    @staticmethod
+    def loads(text: str | bytes | bytearray, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("object_pairs_hook", _unique_json_fields)
+        return _json.loads(text, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_json, name)
+
+
+json = _StrictJSON()
 
 
 class RunResumeError(ValueError):
