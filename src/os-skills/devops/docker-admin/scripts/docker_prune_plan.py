@@ -23,8 +23,13 @@ _DURATION_UNIT_NS = {
     "m": 60 * 1_000_000_000,
     "h": 3600 * 1_000_000_000,
 }
-DURATION_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))+\Z")
-DURATION_PART_RE = re.compile(r"([0-9]+)(?:\.([0-9]+))?(ns|us|µs|μs|ms|s|m|h)")
+_DURATION_NUMBER = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+DURATION_RE = re.compile(
+    rf"^(?:{_DURATION_NUMBER}(?:ns|us|µs|μs|ms|s|m|h))+\Z"
+)
+DURATION_PART_RE = re.compile(
+    rf"({_DURATION_NUMBER})(ns|us|µs|μs|ms|s|m|h)"
+)
 _HOUR_MINUTE = r"(?:[01]\d|2[0-3]):[0-5]\d"
 TIMESTAMP_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})"
@@ -62,21 +67,48 @@ def _go_fractional_ns(frac_str, unit_ns):
     return int(float(x) * (float(unit_ns) / scale))
 
 
+def _scan_duration_parts(value):
+    """Return contiguous Go duration components with their decimal pieces."""
+    parts = []
+    position = 0
+    while position < len(value):
+        match = DURATION_PART_RE.match(value, position)
+        if match is None:
+            return ()
+        number, unit = match.groups()
+        whole, separator, fraction = number.partition(".")
+        parts.append((whole, fraction if separator else "", unit))
+        position = match.end()
+    return tuple(parts)
+
+
+def _duration_part_ns(whole_str, frac_str, unit):
+    """Convert one Go duration component to truncated nanoseconds."""
+    unit_ns = _DURATION_UNIT_NS[unit]
+    whole_digits = whole_str.lstrip("0") or "0"
+    if len(whole_digits) > 19:
+        return None
+    total_ns = int(whole_digits) * unit_ns
+    if total_ns > _MAX_INT64:
+        return None
+    if frac_str:
+        total_ns += _go_fractional_ns(frac_str, unit_ns)
+    return total_ns if total_ns <= _MAX_INT64 else None
+
+
 def _duration_fits_go_int64(value):
     """Return True when a Go duration string fits within signed int64 nanoseconds."""
+    parts = _scan_duration_parts(value)
+    if not parts:
+        return False
     total_ns = 0
-    for whole_str, frac_str, unit in DURATION_PART_RE.findall(value):
-        unit_ns = _DURATION_UNIT_NS[unit]
-        whole_digits = whole_str.lstrip("0") or "0"
-        if len(whole_digits) > 19:
+    for whole_str, frac_str, unit in parts:
+        part_ns = _duration_part_ns(whole_str, frac_str, unit)
+        if part_ns is None:
             return False
-        total_ns += int(whole_digits) * unit_ns
+        total_ns += part_ns
         if total_ns > _MAX_INT64:
             return False
-        if frac_str:
-            total_ns += _go_fractional_ns(frac_str, unit_ns)
-            if total_ns > _MAX_INT64:
-                return False
     return True
 
 
