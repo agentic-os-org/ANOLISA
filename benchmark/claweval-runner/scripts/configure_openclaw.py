@@ -180,7 +180,7 @@ def _reject_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
 def _load_config(config_path: Path) -> object:
     """Read openclaw.json, reporting nesting that cannot be rewritten."""
     try:
-        with open(config_path, encoding="utf-8") as f:
+        with open(config_path, encoding="utf-8-sig") as f:
             return json.load(
                 f,
                 object_pairs_hook=_reject_repeated_keys,
