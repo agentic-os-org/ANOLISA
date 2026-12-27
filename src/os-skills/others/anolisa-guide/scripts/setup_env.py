@@ -391,7 +391,12 @@ def create_venv() -> bool:
     except OSError:
         return False
 
-    cmd = [sys.executable, "-m", "venv"]
+    python = sys.executable
+    if sys.prefix != sys.base_prefix and _abspath_path(Path(sys.prefix)) == VENV_DIR:
+        # Staging this very environment moved sys.executable into the backup.
+        # Use the base interpreter even when the venv contains a copied binary.
+        python = getattr(sys, "_base_executable", None) or python
+    cmd = [python, "-m", "venv"]
     if venv_exists:
         cmd.append("--clear")
     cmd.append(str(VENV_DIR))
