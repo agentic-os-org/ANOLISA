@@ -103,7 +103,7 @@ def test_full_and_summary_objects_survive_recursively(workspace):
             "detail": "summary",
             "omitted_fields": ["message", "metadata"],
             "meta": {"created_at": "2026-10-22T00:00:00Z", "pinned": False, "missing": False},
-            "extension": {"v": [None, "保留"]},
+            "extension": {"v": [None, "保留", 0.125]},
         },
     ]
     page = {"snapshots": snapshots, "next_cursor": None, "future_field": {"x": 1}}
@@ -119,6 +119,12 @@ def test_full_and_summary_objects_survive_recursively(workspace):
     "output",
     [
         "not JSON",
+        '{"snapshots": [{"id": "a"}], "snapshots": [], "next_cursor": null}',
+        '{"snapshots": [], "next_cursor": "more", "next\\u005fcursor": null}',
+        '{"snapshots": [{"meta": {"pinned": true, "pinned": false}}], "next_cursor": null}',
+        '{"snapshots": [{"extra": NaN}], "next_cursor": null}',
+        '{"snapshots": [{"size": 1e400}], "next_cursor": null}',
+        '{"snapshots": [{"size": -Infinity}], "next_cursor": null}',
         "[]",
         "null",
         "true",

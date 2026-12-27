@@ -14,6 +14,7 @@ Tool surface mirrors the OpenClaw plugin (`ws-ckpt-*`):
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -889,6 +890,21 @@ def handle_ws_ckpt_rollback(
     return _ok(output) if success else _err(map_error_to_message(output))
 
 
+def _page_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Do not let the last occurrence erase snapshots or a continuation."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate snapshot page field")
+    return fields
+
+
+def _page_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite snapshot page number")
+    return value
+
+
 def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
     """Return a complete table by default, or exactly one explicitly requested page."""
     paged = "limit" in args or "cursor" in args
@@ -927,8 +943,13 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
         return _ok(output)
 
     try:
-        page = json.loads(output)
-    except json.JSONDecodeError as exc:
+        page = json.loads(
+            output,
+            object_pairs_hook=_page_object,
+            parse_constant=_page_number,
+            parse_float=_page_number,
+        )
+    except (ValueError, RecursionError) as exc:
         return _err(f"Invalid snapshot page JSON: {exc}")
     if not isinstance(page, dict):
         return _err("Invalid snapshot page: JSON root must be an object")
