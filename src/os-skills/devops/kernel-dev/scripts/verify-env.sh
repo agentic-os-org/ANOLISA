@@ -292,10 +292,15 @@ if command -v gcc &>/dev/null; then
     if PLUGIN_DIR=$(LC_ALL=C gcc -print-file-name=plugin 2>/dev/null); then
         PLUGIN_DIR="${PLUGIN_DIR%%$'\n'*}"
         PLUGIN_DIR="${PLUGIN_DIR%$'\r'}"
-        if [ -n "$PLUGIN_DIR" ] && [ "$PLUGIN_DIR" != "plugin" ] && [[ "$PLUGIN_DIR" = /* ]] && [ -d "$PLUGIN_DIR" ]; then
-            check_pass "GCC plugins available"
-        else
+        # A runtime-only GCC can ship libcc1plugin.so without the headers
+        # included by the kernel's scripts/gcc-plugins/gcc-common.h.
+        if [[ "$PLUGIN_DIR" != /* || ! -d "$PLUGIN_DIR" ]]; then
             check_warn "GCC plugins not found (optional)"
+        elif [[ -f "$PLUGIN_DIR/include/gcc-plugin.h" && -r "$PLUGIN_DIR/include/gcc-plugin.h" &&
+                -f "$PLUGIN_DIR/include/plugin-version.h" && -r "$PLUGIN_DIR/include/plugin-version.h" ]]; then
+            check_pass "GCC plugin headers available"
+        else
+            check_warn "GCC plugin headers not found (optional)"
         fi
     else
         check_warn "GCC plugins probe failed (optional)"
