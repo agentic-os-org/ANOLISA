@@ -703,7 +703,7 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-note "sweep repeat=$L4_REPEAT arms=$L4_ARMS instances=$INSTANCE_COUNT temperature=${L4_TEMPERATURE:-unset}"
+note "sweep repeat=$L4_REPEAT arms=$L4_ARMS instances=$INSTANCE_COUNT temperature=${L4_TEMPERATURE:-0}"
 note "runtime workers=$L4_WORKERS timeout=$L4_TIMEOUT pull_registry=$L4_PULL_REGISTRY"
 # A tree synced from a linked worktree carries no .git; remote_sync.sh then
 # records the revision beside it instead.
