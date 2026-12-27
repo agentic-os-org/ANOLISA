@@ -1,7 +1,10 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::{
+    fs::{OpenOptionsExt, PermissionsExt},
+    process::CommandExt,
+};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -286,6 +289,50 @@ impl TerminalSession {
         }
     }
 
+    /// Sends a line so that cosh finds the shell's whole answer waiting, as on
+    /// a busy host: the shell answers while cosh is stopped. Each step waits
+    /// for evidence, so a slow host fails here instead of skipping the case.
+    pub(crate) fn send_with_batched_answer(&mut self, bytes: &[u8]) {
+        let cosh = self.child.id() as i32;
+        let children = fs::read_to_string(format!("/proc/{cosh}/task/{cosh}/children"))
+            .expect("list cosh children");
+        let shell: i32 = children.trim().parse().expect("one shell child");
+        let shell_terminal = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(format!("/proc/{shell}/fd/0"))
+            .expect("open shell terminal");
+        let queued = || {
+            let mut count: libc::c_int = 0;
+            let result =
+                unsafe { libc::ioctl(shell_terminal.as_raw_fd(), libc::FIONREAD as _, &mut count) };
+            assert_eq!(result, 0, "read shell input queue");
+            count
+        };
+
+        signal(shell, libc::SIGSTOP);
+        wait_steady("shell stops", || all_threads_stopped(shell));
+        assert_eq!(queued(), 0, "shell input before the line");
+        self.send(bytes);
+        wait_steady("cosh forwards the line", || queued() > 0);
+        signal(cosh, libc::SIGSTOP);
+        // A sent signal has not stopped anything yet, and each thread stops on
+        // its own. The shell may answer only once none of them can read.
+        wait_steady("cosh stops", || all_threads_stopped(cosh));
+        signal(shell, libc::SIGCONT);
+        // Readline leaves canonical mode only while it waits at a prompt.
+        wait_steady("shell returns to its prompt", || {
+            queued() == 0
+                && read_termios(&shell_terminal).c_lflag & libc::ICANON == 0
+                && process_state(shell) == 'S'
+        });
+        assert!(
+            all_threads_stopped(cosh),
+            "cosh ran while the shell answered"
+        );
+        signal(cosh, libc::SIGCONT);
+    }
+
     pub(crate) fn resize(&mut self, cols: u16) {
         self.resize_to(ROWS, cols);
     }
@@ -453,6 +500,45 @@ impl Drop for TerminalSession {
         if let Some(recording) = recording {
             recording.emit(false, None);
         }
+    }
+}
+
+fn signal(pid: i32, signal: libc::c_int) {
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal {pid}");
+}
+
+fn process_state(pid: i32) -> char {
+    read_state(&format!("/proc/{pid}/stat"))
+}
+
+/// Whether every thread of the process is stopped by a job-control signal.
+fn all_threads_stopped(pid: i32) -> bool {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .expect("list threads")
+        .all(|thread| {
+            let stat = thread.expect("read thread entry").path().join("stat");
+            read_state(&stat.to_string_lossy()) == 'T'
+        })
+}
+
+fn read_state(path: &str) -> char {
+    let stat = fs::read_to_string(path).expect("read process state");
+    let (_, fields) = stat.rsplit_once(") ").expect("process state field");
+    fields.chars().next().expect("process state")
+}
+
+/// Waits until `condition` has held for one `QUIET` period without a break.
+fn wait_steady(label: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    let mut since = None;
+    loop {
+        if !condition() {
+            since = None;
+        } else if since.get_or_insert_with(Instant::now).elapsed() >= QUIET {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{label}: timeout");
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
