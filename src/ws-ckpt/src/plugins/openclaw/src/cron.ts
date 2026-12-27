@@ -4,6 +4,9 @@ import { tmpdir } from "os";
 import { delimiter, dirname, isAbsolute, join } from "path";
 import { runCrontab } from "./commands.js";
 
+export const STALE_CRON_WARNING =
+  "Previously installed cron jobs may still be active. Check crontab -l before removing any jobs.";
+
 // Fields exclude # and = so a validated schedule is always recognizable
 // as a plugin-owned crontab line by CRON_JOB below.
 const CRON_RE = /^[^\s#=]+(?:[ \t]+[^\s#=]+){4}$/;
@@ -463,11 +466,12 @@ export class CrontabManager {
           if (removeResult.lockError) {
             warnings.push(
               `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}: ` +
-              removeResult.lockError.message,
+              `${removeResult.lockError.message} ${STALE_CRON_WARNING}`,
             );
           } else {
             warnings.push(
               `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}. ` +
+              `${STALE_CRON_WARNING} ` +
               `Run \`crontab -e\` to manually remove lines containing -w '${oldWorkspace}'.`,
             );
           }
