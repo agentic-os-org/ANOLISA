@@ -168,6 +168,23 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(lines, ["ping -c 2 192.168.1.1"])
 
+    def test_failed_route_query_never_pings_partial_output(self) -> None:
+        for routes in ([], ["default via 192.0.2.1 dev eth0"]):
+            with self.subTest(routes=routes), tempfile.TemporaryDirectory() as tmpdir:
+                root, bin_dir, log_file, env = self._prepare(tmpdir, routes)
+                output = _ip_stub_body(routes) if routes else ""
+                _write_stub(bin_dir, "ip", output + "echo 'route lookup failed' >&2\nexit 2\n")
+                result = subprocess.run(
+                    [BASH, str(SCRIPT)], cwd=root, env=env, timeout=15,
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("route lookup failed", result.stderr)
+                self.assertIn("default route lookup failed (status 2)", result.stderr)
+                self.assertNotIn("no IPv4 default gateway", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self._log_lines(log_file), [])
+
     def test_missing_default_route_fails_without_ping(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             result, lines, _ = self._run_script(tmpdir, [])
