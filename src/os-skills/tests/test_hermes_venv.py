@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
@@ -128,6 +129,43 @@ echo "ready=$VENV_DEPS_OK"
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((root / "created").exists())
                 self.assertFalse((target / ".hermes-deps-pending").exists())
+
+    def test_reuse_requires_an_import_outside_the_checkout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hermes checkout ") as directory:
+            root = Path(directory)
+            package = root / "hermes_cli"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            venv.EnvBuilder(with_pip=False).create(root / "venv")
+            python = root / "venv/bin/python"
+            (root / "venv/bin/hermes").touch(mode=0o755)
+            site = Path(subprocess.check_output(
+                [python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+            ).strip())
+            self.assertIn((root / "venv").resolve(), site.resolve().parents)
+            # Keep pip check green without installing any packages or using the network.
+            (site / "pip.py").write_text("import sys\nsys.exit(sys.argv[1:] != ['check'])\n")
+            source = SCRIPT.read_text(encoding="utf-8").rstrip()
+            self.assertTrue(source.endswith("\nmain"))
+            harness = source.removesuffix("main") + "\ncheck_venv_deps_satisfied\n"
+
+            def probe(pythonpath):
+                return subprocess.run(
+                    [BASH, "-s", "--", "--dir", str(root)],
+                    cwd=root, input=harness, capture_output=True, text=True, timeout=10,
+                    env={"HOME": str(root), "PATH": os.environ["PATH"],
+                         "DISTRO": "linux", "PYTHONPATH": pythonpath},
+                )
+
+            for pythonpath in ("", str(root)):
+                with self.subTest(pythonpath=pythonpath):
+                    self.assertNotEqual(probe(pythonpath).returncode, 0)
+
+            # A healthy editable installation makes the same checkout visible via site.
+            (site / "hermes.pth").write_text(f"{root}\n", encoding="utf-8")
+            result = probe("")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_reuse_probe_rejects_untrusted_venv_without_execution(self) -> None:
         for kind in ("venv", "pyvenv.cfg"):

@@ -1135,13 +1135,14 @@ check_venv_deps_satisfied() {
     # A searchable directory also passes -x.
     [ -f "$venv_hermes" ] && [ -x "$venv_hermes" ] || return 1
 
-    # main package must be importable
-    if ! "$venv_python" -c "import hermes_cli" 2>/dev/null; then
+    # clone_repo leaves us in the source tree. Do not let that directory
+    # or PYTHONPATH mask a broken editable install. Venv .pth files still run.
+    if ! "$venv_python" -I -c "import hermes_cli" 2>/dev/null; then
         return 1
     fi
 
     # no broken dependency conflicts
-    if ! "$venv_python" -m pip check 2>/dev/null; then
+    if ! "$venv_python" -I -m pip check 2>/dev/null; then
         return 1
     fi
 
