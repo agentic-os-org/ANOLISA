@@ -314,7 +314,11 @@ above skips `df`. Warning lines before an authentication or `CONFIG`
 error on stdout or stderr (such as `Warning: AUTH failed`) still resolve
 to exit `3` or `4`, and IPv6 unspecified or `localhost.` targets (`::`,
 `::ffff:0.0.0.0`, `localhost.`) are recognized as local rather than
-remote (`6`).
+remote (`6`). Numeric IPv4 aliases such as `127.1` and `2130706433` are also
+treated as local when the platform's `AI_NUMERICHOST` resolver maps the whole
+spelling to one loopback or unspecified IPv4 address. This lookup never uses
+DNS. Malformed, ambiguous, unsupported, or non-loopback numeric forms remain
+remote (`6`), so the directory is not passed to the client's `df` by mistake.
 
 Reading it:
 

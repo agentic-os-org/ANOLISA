@@ -11,8 +11,11 @@ reply; 6 remote host (run df on the server); 64 usage error (password flag).
 """
 
 import ipaddress
+import re
+import socket
 import subprocess
 import sys
+from typing import Optional, Union
 
 TIMEOUT_SECONDS = 10
 EXIT_OK = 0
@@ -27,17 +30,62 @@ VALUE_OPTIONS = set("-h -p -t -s -u -n --user --name --sni --cacert --cacertdir 
 FLAG_OPTIONS = set("-e -2 -3 -4 -6 --tls --insecure --no-verify-hostname --no-auth-warning".split())
 
 
-def _is_local_host(host):
-    host = host.strip().strip("[]").lower()
-    if not host or host in ("localhost", "localhost."):
+def _is_numeric_ipv4_candidate(host: str) -> bool:
+    # Leave radix and range checks to the platform, but exclude names,
+    # empty components and trailing dots before calling the resolver.
+    parts = host.split(".", 4)
+    return len(parts) <= 4 and all(
+        re.fullmatch(r"[0-9]+|0[xX][0-9a-fA-F]+", part) for part in parts
+    )
+
+
+def _numeric_ipv4_alias(host: str) -> Optional[ipaddress.IPv4Address]:
+    """Accept only a single unambiguous IPv4 address without querying DNS."""
+    if not _is_numeric_ipv4_candidate(host):
+        return None
+    numeric_only = getattr(socket, "AI_NUMERICHOST", None)
+    if numeric_only is None:
+        return None
+    try:
+        records = socket.getaddrinfo(
+            host,
+            None,
+            family=socket.AF_INET,
+            type=socket.SOCK_STREAM,
+            flags=numeric_only,
+        )
+        addresses = set()
+        for family, _, _, _, sockaddr in records:
+            if family != socket.AF_INET or not sockaddr:
+                return None
+            addresses.add(ipaddress.IPv4Address(sockaddr[0]))
+    except (OSError, ValueError):
+        return None
+    # Even two different loopback results leave the target ambiguous.
+    return addresses.pop() if len(addresses) == 1 else None
+
+
+def _local_address(
+    address: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        address = address.ipv4_mapped or address
+    return address.is_loopback or address.is_unspecified
+
+
+def _is_local_host(host: str) -> bool:
+    normalized = host.strip().strip("[]").lower()
+    if not normalized or normalized in ("localhost", "localhost."):
         return True
     try:
-        address = ipaddress.ip_address(host)
+        address = ipaddress.ip_address(normalized)
     except ValueError:
-        return False
-    if getattr(address, "ipv4_mapped", None) is not None:
-        address = address.ipv4_mapped
-    return address.is_loopback or address.is_unspecified
+        # Check the actual spelling passed to redis-cli, including any whitespace.
+        alias = _numeric_ipv4_alias(host)
+        if alias is None:
+            return False
+        address = alias
+    return _local_address(address)
 
 
 def _validate_args(argv):
