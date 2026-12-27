@@ -350,19 +350,18 @@ data, OS, cloud snapshots). This section governs the MySQL-specific
 mechanics: consistency, binlog positions, and disk safety.
 
 ```bash
-# Preconditions - all read-only (binlog_format and gtid_mode via SHOW
-# VARIABLES where noted: the @@variable form errors on 8.4+ /
-# deprecated since 8.0.34, and @@gtid_mode does not exist on MariaDB)
+# Check server and dump client versions separately. Use SHOW for
+# binlog_format so a missing variable does not abort the preflight.
+mysqldump --version
 mysql --batch --raw -e "
-SELECT @@log_bin, @@server_id;
+SELECT VERSION(), @@log_bin, @@server_id;
 SHOW VARIABLES LIKE 'binlog_format';
 SELECT @@datadir;"
 mysql --batch --raw -e "SELECT @@gtid_mode;"   # MariaDB: ERROR 1193 - see mapping table
 
-# Long write transactions in flight? --source-data waits (via FTWRL) for
-# them to finish - check before dumping, not after the server stalls
-# (needs the PROCESS privilege; an ERROR 1227 here means report the
-# permission gap, do not conclude "no transactions")
+# Before either dump, check the processlist for long statements and the
+# query below for old transactions. Even a read can delay the table flush.
+# This query needs PROCESS. On ERROR 1227 report the permission gap.
 mysql --batch --raw -e "
 SELECT trx_mysql_thread_id, trx_started,
        TIMESTAMPDIFF(SECOND, trx_started, NOW()) AS age_s, LEFT(trx_query, 120) AS q
@@ -393,13 +392,18 @@ Stop the preflight if the lookup or either disk check fails. For a remote
 dump, check the data directory on the database host and the destination
 on the host writing the dump. A local `df` cannot verify a remote path.
 
-**Logical backup** (InnoDB; `--single-transaction` gives the lock-free
-consistent snapshot - the dump options below decide whether it stays
-lock-free):
+**Logical backup** (InnoDB). Both MySQL examples below take a global
+read lock at startup. Schedule the dump off-peak and confirm the source
+can tolerate a write pause. Choose the command by the restore target.
+
+For `--source-data`, match the client to the server series (8.0 or 8.4).
+The 8.0 client requests `SHOW MASTER STATUS` and the 8.4 client requests
+`SHOW BINARY LOG STATUS`. A mismatched client can fail **after** taking
+the lock. Discard the failed dump and check versions before retrying.
 
 ```bash
-# GTID server (gtid_mode=ON), MySQL 8.0.32+, restore target is a fresh or
-# empty-gtid_executed instance (seeding): no FTWRL at all
+# GTID server (gtid_mode=ON), mysqldump 8.0.32+, fresh target or empty
+# gtid_executed (seeding). The GTID set is the recovery anchor.
 mysqldump --single-transaction --set-gtid-purged=ON \
   --routines --triggers --events <db> > dump_$(date +%F).sql
 
@@ -409,14 +413,18 @@ mysqldump --single-transaction --source-data=2 --set-gtid-purged=OFF \
   --routines --triggers --events <db> > dump_$(date +%F).sql
 ```
 
-- `--single-transaction` alone gives a consistent snapshot without table
-  locks (InnoDB only; MyISAM tables are NOT covered by its consistency).
-- **Combined with `--source-data=N`, mysqldump executes
-  `FLUSH TABLES WITH READ LOCK` at the start of the dump**: it reads the
-  binlog position, then releases the lock. FTWRL queues ALL writes behind
-  it, and it waits for in-flight long write transactions to finish first -
-  the whole-server write stall window. This is why the preflight above
-  checks for them, and why the dump runs off-peak.
+- `--single-transaction` gives a consistent snapshot for InnoDB. MyISAM
+  tables are outside that snapshot. The initial table flush can wait for
+  active queries. Once acquired, the global read lock
+  (`FLUSH TABLES WITH READ LOCK`, FTWRL) blocks writes across the server
+  while mysqldump aligns the snapshot with the GTID set or binlog position.
+  Both examples release it before streaming table data.
+- MySQL mysqldump 8.0.32 requests FTWRL with `--single-transaction`
+  even without `--source-data`. [8.0.33 narrowed the conditions](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-33.html).
+  With `gtid_mode=ON`, plan for FTWRL and check for `RELOAD` or
+  `FLUSH_TABLES` when using `--set-gtid-purged=ON` or the default
+  `AUTO`. Clients 8.0.33 and 8.4 also request it with `COMMENTED`.
+  Independently, `--source-data` requests FTWRL even with GTID purging off.
 - `--source-data=2` (`--master-data=2` on MariaDB and MySQL < 8.0.26 -
   the two options are identical in effect, the boundary is the client
   version) records the binlog file and position as a comment in the dump -
@@ -424,10 +432,9 @@ mysqldump --single-transaction --source-data=2 --set-gtid-purged=OFF \
   non-GTID server. **Exception**: on a GTID server seeding via
   `--set-gtid-purged=ON`, the anchor is the dump's
   `SET @@GLOBAL.gtid_purged` set and `--source-data` is deliberately
-  omitted - adding it back would re-introduce the FTWRL window on the one
-  command form that exists to avoid it.
-- **`--set-gtid-purged=ON` is the FTWRL-free GTID form, gated on three
-  conditions**: (a) MySQL 8.0.32+ - before that, combining it with
+  omitted because the seed uses GTIDs instead of file coordinates.
+- **Use `--set-gtid-purged=ON` for seeding under three conditions**:
+  (a) MySQL mysqldump 8.0.32+ - before that, combining it with
   `--single-transaction` could produce inconsistent dump output per the
   manual, so on 8.0.0-8.0.31 either accept the short FTWRL window of
   `--source-data=2` or use `--set-gtid-purged=ON --lock-all-tables`:
