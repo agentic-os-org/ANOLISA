@@ -23,7 +23,7 @@ import stat
 import sys
 import threading
 import types
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import pytest
@@ -254,6 +254,125 @@ def test_relocated_batch_keeps_evidence_with_retained_trial(
             "session_archive_file": str(resumed / "sessions" / archive.name),
         }
     ]
+
+
+@pytest.mark.parametrize("source", ["checkpoint", "old_checkpoint", "legacy"])
+def test_resume_batch_from_another_os(tmp_path: Path, source: str) -> None:
+    previous = (
+        PurePosixPath("/work/batch")
+        if os.name == "nt"
+        else PureWindowsPath("C:/work/batch")
+    )
+    trace = tmp_path / "t.jsonl"
+    archive = tmp_path / "sessions" / "t.session.jsonl"
+    trace.touch()
+    archive.parent.mkdir()
+    archive.touch()
+    entry = _trial_entry(
+        "T001",
+        1,
+        trace_file=str(previous / trace.name),
+        session_archive_file=str(previous / "sessions" / archive.name),
+    )
+    origin = str(previous / "source.jsonl")
+    entry["trial"]["session_origin_file"] = origin
+    if source != "checkpoint":
+        batch_resume.atomic_write_json(
+            tmp_path / "session_map.json", {"trace_dir": str(previous)}
+        )
+    if source == "legacy":
+        batch_resume.atomic_write_json(
+            tmp_path / "batch_results.json",
+            [{"task_id": "T001", "trials": [entry["trial"]]}],
+        )
+    else:
+        checkpoint = {"schema_version": 1, "trials_per_task": 1, "entries": [entry]}
+        if source == "checkpoint":
+            checkpoint["trace_dir"] = str(previous)
+        batch_resume.atomic_write_json(
+            tmp_path / batch_resume.CHECKPOINT_FILENAME, checkpoint
+        )
+
+    retained, pending = batch_resume.load_resume_state(tmp_path, ["T001"], 1)
+    assert pending == {"T001": []}
+    assert retained[0]["trial"] == {
+        **entry["trial"],
+        "trace_file": str(trace),
+        "session_archive_file": str(archive),
+    }
+    batch_resume.write_batch_checkpoint(
+        tmp_path,
+        retained,
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    link = json.loads((tmp_path / "session_map.json").read_text(encoding="utf-8"))[
+        "entries"
+    ][0]
+    assert link["trace_file"] == trace.name
+    assert link["session_file"] == "sessions/t.session.jsonl"
+    assert link["original_session_path"] == origin
+
+
+def test_resume_keeps_unverified_links_on_another_drive(tmp_path: Path) -> None:
+    drive = "D:" if tmp_path.drive.upper() == "C:" else "C:"
+    previous = PureWindowsPath(drive + "/work/batch")
+    # The trace is external despite a matching basename. The archive is missing.
+    (tmp_path / "t.jsonl").touch()
+    trace = str(previous.parent / "other" / "t.jsonl")
+    archive = str(previous / "sessions" / "missing.jsonl")
+    entry = _trial_entry("T001", 1, trace_file=trace, session_archive_file=archive)
+    batch_resume.atomic_write_json(
+        tmp_path / batch_resume.CHECKPOINT_FILENAME,
+        {
+            "schema_version": 1,
+            "trials_per_task": 1,
+            "trace_dir": str(previous),
+            "entries": [entry],
+        },
+    )
+    retained, _ = batch_resume.load_resume_state(tmp_path, ["T001"], 1)
+    assert retained[0]["trial"] == entry["trial"]
+    batch_resume.write_batch_checkpoint(
+        tmp_path,
+        retained,
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    link = json.loads((tmp_path / "session_map.json").read_text(encoding="utf-8"))[
+        "entries"
+    ][0]
+    assert link["trace_file"] == trace
+    assert link["session_file"] == archive
+
+
+@pytest.mark.parametrize("name", [r"extra\t.jsonl", "t.jsonl.", "测" * 120 + ".jsonl"])
+def test_resume_skips_unrepresentable_names(tmp_path: Path, name: str) -> None:
+    (tmp_path / "extra").mkdir()
+    (tmp_path / "extra" / "t.jsonl").touch()
+    (tmp_path / "t.jsonl").touch()
+    # A backslash or trailing dot may alias a different local file on Windows.
+    # A name written on NTFS may exceed the destination's byte limit on POSIX.
+    previous = (
+        PureWindowsPath("C:/batch")
+        if name.startswith("测")
+        else PurePosixPath("/batch")
+    )
+    trace = str(previous / name)
+    entry = _trial_entry("T001", 1, trace_file=trace)
+    batch_resume._relocate_evidence(tmp_path, str(previous), [entry])
+    assert entry["trial"]["trace_file"] == trace
+
+
+def test_session_map_preserves_a_sibling_with_the_same_prefix(tmp_path: Path) -> None:
+    root = tmp_path / "batch"
+    entry = _trial_entry("T001", 1, trace_file=str(tmp_path / "batch-old" / "t.jsonl"))
+    link = batch_resume._build_session_map([entry], str(root))["entries"][0]
+    assert link["trace_file"] == "../batch-old/t.jsonl"
 
 
 @pytest.mark.parametrize("damaged_legacy_map", [False, True])
