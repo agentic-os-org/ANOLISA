@@ -63,10 +63,13 @@ _REPOSITORY_SEGMENT_RE = re.compile(r"^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$")
 
 
 def _is_valid_ascii_port(port: str) -> bool:
-    if not port or not (port.isascii() and port.isdigit()):
-        return False
-    stripped = port.lstrip("0")
-    return 1 <= len(stripped) <= 5 and 1 <= int(stripped) <= 65535
+    return (
+        1 <= len(port) <= 5
+        and not port.startswith("0")
+        and port.isascii()
+        and port.isdigit()
+        and 1 <= int(port) <= 65535
+    )
 
 
 def _is_valid_registry_host(host: str) -> bool:
