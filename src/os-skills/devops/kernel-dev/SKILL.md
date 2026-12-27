@@ -68,6 +68,8 @@ SRPM 编译会将指定的并行数传给 RPM 的 `_smp_build_ncpus` 和 `_smp_m
 
 这三个变量的相对路径以启动脚本时所在的目录为准。请提前创建日志的父目录。例如，指定 `LOG_FILE=./build.log` 后，在同一目录用相同设置运行 `./scripts/build-kernel.sh status` 即可查看日志。
 
+上游内核配置明确关闭 `CONFIG_MODULES` 时（例如 `tinyconfig`），脚本跳过可加载模块的编译。安装时仅跳过旧版 Kbuild 不支持的模块安装目标，保留新版内核的内置模块元数据安装。
+
 ```bash
 # 从 kernel.org 编译上游内核
 sudo ./scripts/build-kernel.sh upstream latest 8 defconfig

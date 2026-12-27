@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""CLI regression tests for ccache Kbuild CC override in build-kernel.sh."""
+"""CLI regression tests for Kbuild targets and CC overrides in build-kernel.sh."""
 
 import os
 import shutil
@@ -122,6 +122,7 @@ class KernelDevBuildCcacheTests(unittest.TestCase):
 
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Ccache enabled for faster compilation (CC=ccache gcc)", proc.stdout)
+        self.assertIn("modules.order", proc.stdout)
         self.assertEqual(
             invocations,
             [
@@ -185,6 +186,70 @@ class KernelDevBuildCcacheTests(unittest.TestCase):
         self.assertEqual(
             invocations,
             ["ccache:gcc --target=defconfig", "ccache:gcc --target=bzImage"],
+        )
+
+
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash") and shutil.which("make"),
+    "requires POSIX bash and GNU make",
+)
+class KernelDevModuleTargetsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env, _ = _prepare_env(self.root, version="6.1.196")
+        self.source = Path(self.env["WORK_DIR"]) / "linux-6.1.196"
+        _write_exe(self.root / "bin/update-grub", "#!/bin/sh\necho grub >> targets\n")
+        makefile = (
+            "tinyconfig:\n\t@echo '# CONFIG_MODULES is not set' > .config\n"
+            "bzImage install:\n\t@echo $@ >> targets\n"
+            "modules modules_install:\n\t@exit 1\n"
+        )
+        (self.source / "Makefile").write_text(makefile, encoding="utf-8")
+
+    def run_script(self, *args: str):
+        return _run(shutil.which("bash") or "bash", self.root, self.env, *args)
+
+    def test_tinyconfig_skips_disabled_module_targets(self) -> None:
+        build = self.run_script("upstream", "6.1.196", "2", "tinyconfig")
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        self.assertIn("Skipping module build", build.stdout)
+        self.assertNotIn("modules.order", build.stdout)
+        self.assertNotIn("drivers/**/*.ko", build.stdout)
+        install = self.run_script("install", "upstream", "6.1.196")
+        self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+        self.assertEqual(
+            (self.source / "targets").read_text().splitlines(), ["bzImage", "install", "grub"]
+        )
+
+    def test_enabled_module_install_failure_stops_before_image(self) -> None:
+        (self.source / ".config").write_text("CONFIG_MODULES=y\n", encoding="utf-8")
+        install = self.run_script("install", "upstream", "6.1.196")
+        self.assertNotEqual(install.returncode, 0, install.stdout + install.stderr)
+        self.assertFalse((self.source / "targets").exists())
+
+    def test_custom_config_in_output_tree_overrides_stale_source_config(self) -> None:
+        (self.source / ".config").write_text("# CONFIG_MODULES is not set\n", encoding="utf-8")
+        output = self.root / "build"
+        output.mkdir()
+        (output / "board.config").write_text("CONFIG_MODULES=y\n", encoding="utf-8")
+        self.env.update(KBUILD_OUTPUT=str(output), KCONFIG_CONFIG="board.config")
+        install = self.run_script("install", "upstream", "6.1.196")
+        self.assertNotEqual(install.returncode, 0, install.stdout + install.stderr)
+        self.assertFalse((self.source / "targets").exists())
+
+    def test_install_still_copies_builtin_metadata_when_supported(self) -> None:
+        (self.source / ".config").write_text("# CONFIG_MODULES is not set\n", encoding="utf-8")
+        (self.source / "Makefile").write_text(
+            "modules_install:\n\t@echo $@ >> targets\ninstall:\n\t@echo $@ >> targets\n",
+            encoding="utf-8",
+        )
+        install = self.run_script("install", "upstream", "6.1.196")
+        self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+        self.assertEqual(
+            (self.source / "targets").read_text().splitlines(),
+            ["modules_install", "install", "grub"],
         )
 
 
