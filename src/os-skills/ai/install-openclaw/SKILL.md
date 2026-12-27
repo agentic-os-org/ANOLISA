@@ -151,6 +151,14 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - After the Gateway port is listening, runs a bounded local message smoke test to verify the local operator device has `operator.write`. If stale read-only or unreadable/unserializable local operator device or pairing state exists (including malformed UTF-8, non-finite or precision-losing JSON numbers, duplicate keys, lone surrogates, oversized JSON integers, or deeply nested JSON), the script backs up or skips the broken cache cleanly and retries the message smoke test.
 - If the gateway port is occupied by OpenClaw, it clears that stale listener. If the port is occupied by another process, it stops and prints the process details for the user to decide. Gateway port/process inspection (`fuser`, `lsof`, `ps`) and fallback log-tail diagnostics degrade cleanly on non-ENOENT `OSError` failures such as permission or exec errors.
 - **Auto-installs the tokenless OpenClaw plugin** after OpenClaw is installed, for token usage tracking and response compression. Pass `--skip-tokenless` to opt out.
+  The installer checks `ANOLISA_TOKENLESS_ADAPTER_DIR`, `/usr/share/anolisa/adapters/tokenless`,
+  `~/.local/share/anolisa/adapters/tokenless`, then `src/tokenless/adapters/tokenless` in a source checkout.
+  It uses the first directory where both `manifest.json` and `openclaw/scripts/install.sh` are regular files.
+  A missing script lets the search continue. If none of the manifests has a matching script,
+  the installer reports the script path for the first manifest. If no manifest is found,
+  it prints instructions for installing the plugin later.
+  If access to an adapter's plugin directory is denied, the installer reports the path and stops the plugin step.
+  If the script runs and fails, use the printed retry command. The installer never runs a second copy.
 - Prints first-run BOOTSTRAP guidance by default. Tell the user `openclaw onboard --skip-bootstrap` keeps the first real task from being interrupted by OpenClaw's introductory `BOOTSTRAP.md` flow, and that they can still adjust `IDENTITY.md`, `USER.md`, and `SOUL.md` later under the OpenClaw workspace.
 
 ## Verify

@@ -29,10 +29,11 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import NamedTuple, Optional, Union
+from typing import Iterator, NamedTuple, Optional, Union
 
 
 DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
+TOKENLESS_INSTALL_SCRIPT = Path("openclaw/scripts/install.sh")
 
 # OpenClaw reads its configuration override from this variable; the installer
 # stamps it into every child command so the children use the selected config.
@@ -2670,31 +2671,59 @@ def install_openclaw(args):
     ensure_openclaw(args)
 
 
-def find_tokenless_adapter_dir():
-    """Locate the tokenless adapter directory containing agent plugin install scripts."""
-    candidates = [
-        os.environ.get("ANOLISA_TOKENLESS_ADAPTER_DIR", ""),
-        "/usr/share/anolisa/adapters/tokenless",
-        str(expand_config_path("~/.local/share/anolisa/adapters/tokenless")),
-    ]
-    # Also try relative to the script's own location (source tree layout)
-    script_dir = Path(__file__).resolve().parent
-    source_candidate = script_dir / ".." / ".." / ".." / ".." / "tokenless" / "adapters" / "tokenless"
-    candidates.append(str(source_candidate))
+def _tokenless_candidates() -> Iterator[Path]:
+    """Search the override, system, user and source installations in that order."""
+    override = os.environ.get("ANOLISA_TOKENLESS_ADAPTER_DIR")
+    if override:
+        yield Path(override)
+    yield Path("/usr/share/anolisa/adapters/tokenless")
+    yield expand_config_path("~/.local/share/anolisa/adapters/tokenless")
 
-    for candidate in candidates:
-        if not candidate:
+    # In a checkout the installer lives under src/os-skills/ai/install-openclaw/scripts.
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 4:
+        yield parents[4] / "tokenless/adapters/tokenless"
+
+
+def _has_tokenless_manifest(candidate: Path) -> bool:
+    try:
+        return candidate.is_dir() and (candidate / "manifest.json").is_file()
+    except OSError:
+        return False
+
+
+def find_tokenless_adapter_dir() -> Optional[Path]:
+    """Prefer a complete adapter, retaining the first manifest for diagnostics.
+
+    The caller checks the script again before launch. Returning None means
+    that no adapter manifest was found at any of the candidate locations.
+    """
+    first_adapter = None
+    for candidate in _tokenless_candidates():
+        if not _has_tokenless_manifest(candidate):
             continue
-        p = Path(candidate)
+        if first_adapter is None:
+            first_adapter = candidate
+
+        script = candidate / TOKENLESS_INSTALL_SCRIPT
+        # Preserve the existing stop on a denied plugin directory. The trailing
+        # dot checks traversal permission even when the directory itself is visible.
         try:
-            if p.is_dir() and (p / "manifest.json").is_file():
-                return p
+            os.stat(os.path.join(script.parent, os.curdir))
+        except PermissionError:
+            return candidate
         except OSError:
             continue
-    return None
+        try:
+            if script.is_file():
+                return candidate
+        except OSError:
+            continue
+
+    return first_adapter
 
 
-def install_tokenless_plugin(args):
+def install_tokenless_plugin(args: argparse.Namespace) -> None:
     """Install the tokenless OpenClaw plugin via the tokenless adapter install script."""
     if args.skip_tokenless:
         print("\n--- Skipping tokenless plugin (--skip-tokenless) ---\n")
@@ -2709,7 +2738,8 @@ def install_tokenless_plugin(args):
         print("    make -C src/tokenless openclaw-install")
         return
 
-    install_script = adapter_dir / "openclaw" / "scripts" / "install.sh"
+    # The selected script may have disappeared since discovery.
+    install_script = adapter_dir / TOKENLESS_INSTALL_SCRIPT
     try:
         has_install_script = install_script.is_file()
     except OSError as exc:
