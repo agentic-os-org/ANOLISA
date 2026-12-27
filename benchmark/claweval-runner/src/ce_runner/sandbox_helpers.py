@@ -185,12 +185,33 @@ def _exec_probe_succeeded(body: object) -> bool:
     )
 
 
+_PROBE_RETRYABLE_ERRORS = (
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    OSError,
+    ValueError,
+    RecursionError,
+)
+
+
+def _probe_response_succeeded(response: Any) -> bool:
+    """Return True when a /exec probe response reports a successful echo."""
+    if response.status_code != 200:
+        return False
+    try:
+        body = response.json()
+    except (OSError, ValueError, RecursionError):
+        return False
+    return _exec_probe_succeeded(body)
+
+
 def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
     """Verify the container can actually execute commands (not just serve HTTP).
 
     After /health returns 2xx/3xx the HTTP listener is up, but internal processes
     (e.g. the shell executor) may still be initializing. Send a trivial Bash
-    command and retry with exponential backoff until it succeeds.
+    command and retry with exponential backoff until it succeeds. Transport
+    failures and unreadable replies count as failed attempts.
     """
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
@@ -201,10 +222,10 @@ def _probe_exec(sandbox_url: str, max_attempts: int = 5) -> None:
     for attempt in range(max_attempts):
         try:
             r = httpx.post(endpoint, json=payload, timeout=10, trust_env=False)
-            if r.status_code == 200 and _exec_probe_succeeded(r.json()):
-                return
-        except (httpx.HTTPError, ValueError):
-            pass
+        except _PROBE_RETRYABLE_ERRORS:
+            r = None
+        if r is not None and _probe_response_succeeded(r):
+            return
         if attempt < max_attempts - 1:
             wait = backoff[min(attempt, len(backoff) - 1)]
             log(
