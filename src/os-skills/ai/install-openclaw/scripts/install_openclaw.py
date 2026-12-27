@@ -626,6 +626,32 @@ def _is_invalid_ipv4_host(host):
     )
 
 
+_IDNA_IGNORED_FORMAT_CHARS = frozenset(
+    "\u00ad\u200b\u200c\u200d\u2060\u2064\ufeff\U0001bca0\U0001bca1\U0001bca2\U0001bca3"
+)
+_IDNA_DISALLOWED_CATEGORIES = frozenset(("Cc", "Cf", "Co", "Cs", "Zl", "Zp", "Zs"))
+_IDNA_MAPPED_DOT_CHARS = frozenset("\u2024\u2025\u2026\ufe12\ufe19\ufe30\ufe52")
+
+
+def _has_idna_disallowed_host_char(host):
+    """Reject host characters that WHATWG IDNA processing refuses to map.
+
+    The ignored format characters are dropped by IDNA mapping, and ZWNJ/ZWJ
+    are context-dependent (UTS46 CheckContextJ), so both are left to the
+    runtime. Other format controls, C1 controls, private-use and separator
+    characters, and the compatibility dot characters UTS46 maps to "." are
+    rejected; Node's URL parser rejects these classes as well.
+    """
+    for char in host:
+        if char in _IDNA_IGNORED_FORMAT_CHARS:
+            continue
+        if char in _IDNA_MAPPED_DOT_CHARS:
+            return True
+        if unicodedata.category(char) in _IDNA_DISALLOWED_CATEGORIES:
+            return True
+    return False
+
+
 def validate_base_url(value, flag="--base-url"):
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty http:// or https:// URL, got {value!r}.")
@@ -716,9 +742,11 @@ def validate_base_url(value, flag="--base-url"):
         # point check, so fullwidth forms such as U+FF3B "[" become forbidden
         # ASCII characters. NFKC folds those fullwidth variants the same way.
         mapped_host = unicodedata.normalize("NFKC", decoded_host)
-        if _FORBIDDEN_HOST_CHAR.search(mapped_host):
+        if _FORBIDDEN_HOST_CHAR.search(mapped_host) or _has_idna_disallowed_host_char(
+            decoded_host
+        ):
             raise SystemExit(
-                f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden character in host). "
+                f"Invalid value for {flag}: could not parse URL {display_url!r} (forbidden or disallowed character in host). "
                 "Pass a valid http:// or https:// endpoint URL."
             )
         if _is_invalid_ipv4_host(decoded_host):

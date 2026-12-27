@@ -66,6 +66,20 @@ class OpenClawBaseUrlHostTests(unittest.TestCase):
             "https://exa\uff05mple.invalid/apps/anthropic",
             "https://exa\ufe64mple.invalid/apps/anthropic",
             "https://exa%EF%BC%BBmple.invalid/apps/anthropic",
+            "https://exa\u200emple.invalid/apps/anthropic",
+            "https://exa\u202emple.invalid/apps/anthropic",
+            "https://exa\u2066mple.invalid/apps/anthropic",
+            "https://exa\u061cmple.invalid/apps/anthropic",
+            "https://exa\ue000mple.invalid/apps/anthropic",
+            "https://exa\u2024mple.invalid/apps/anthropic",
+            "https://exa\u2026mple.invalid/apps/anthropic",
+            "https://exa\ufe52mple.invalid/apps/anthropic",
+            "https://exa%E2%80%8Emple.invalid/apps/anthropic",
+            "https://exa%C2%9Fmple.invalid/apps/anthropic",
+            "https://exa%E1%9A%80mple.invalid/apps/anthropic",
+            "https://exa%E2%80%A8mple.invalid/apps/anthropic",
+            "https://exa%E2%80%A4mple.invalid/apps/anthropic",
+            "https://exa%EF%B9%92mple.invalid/apps/anthropic",
         )
         for bad_url in bad_urls:
             with self.subTest(bad_url=bad_url):
@@ -91,6 +105,13 @@ class OpenClawBaseUrlHostTests(unittest.TestCase):
             "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/apps/anthropic",
             "https://example\u3002invalid/apps/anthropic",
             "https://ex\u00e4mple.invalid/apps/anthropic",
+            "https://exa\u00admple.invalid/apps/anthropic",
+            "https://exa\u200bmple.invalid/apps/anthropic",
+            "https://exa\u2060mple.invalid/apps/anthropic",
+            "https://exa\ufeffmple.invalid/apps/anthropic",
+            "https://\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.invalid/apps/anthropic",
+            "https://\u0d15\u0d4d\u200d.invalid/apps/anthropic",
+            "https://exa\U0001f600mple.invalid/apps/anthropic",
         )
         for valid_url in valid_urls:
             with self.subTest(valid_url=valid_url):
@@ -117,6 +138,8 @@ class OpenClawBaseUrlHostTests(unittest.TestCase):
                 ("--skip-preflight", "--base-url", "https://[fe80::1%25eth0]:8443/apps/anthropic"),
                 ("--provider-api", "openai-completions", "--base-url", "https://bad^host/v1"),
                 ("--skip-preflight", "--base-url", "https://exa\uff3bmple.invalid/apps/anthropic"),
+                ("--skip-preflight", "--base-url", "https://exa\u200emple.invalid/apps/anthropic"),
+                ("--skip-preflight", "--base-url", "https://exa%E1%9A%80mple.invalid/apps/anthropic"),
             )
             for extra_flags in cases:
                 with self.subTest(extra_flags=extra_flags):

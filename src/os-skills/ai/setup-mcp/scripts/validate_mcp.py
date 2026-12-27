@@ -664,6 +664,30 @@ def _check_header_syntax(name: str, headers: dict) -> bool:
 _RUNTIME_VARIABLE = r"\$(?:[0-9A-Za-z_]+|\{[^}]+\})"
 _FORBIDDEN_DOMAIN_CHAR = re.compile(r"[\x00-\x20\x7f#%/:<>?@\[\\\]^|]")
 _BRACKETED_HOSTPORT = re.compile(r"\[([^\[\]%]+)\](?::([0-9]*))?")
+_IDNA_IGNORED_FORMAT_CHARS = frozenset(
+    "\u00ad\u200b\u200c\u200d\u2060\u2064\ufeff\U0001bca0\U0001bca1\U0001bca2\U0001bca3"
+)
+_IDNA_DISALLOWED_CATEGORIES = frozenset(("Cc", "Cf", "Co", "Cs", "Zl", "Zp", "Zs"))
+_IDNA_MAPPED_DOT_CHARS = frozenset("\u2024\u2025\u2026\ufe12\ufe19\ufe30\ufe52")
+
+
+def _has_idna_disallowed_host_char(host: str) -> bool:
+    """Reject host characters that WHATWG IDNA processing refuses to map.
+
+    The ignored format characters are dropped by IDNA mapping, and ZWNJ/ZWJ
+    are context-dependent (UTS46 CheckContextJ), so both are left to the
+    runtime. Other format controls, C1 controls, private-use and separator
+    characters, and the compatibility dot characters UTS46 maps to "." are
+    rejected; Node's URL parser rejects these classes as well.
+    """
+    for char in host:
+        if char in _IDNA_IGNORED_FORMAT_CHARS:
+            continue
+        if char in _IDNA_MAPPED_DOT_CHARS:
+            return True
+        if unicodedata.category(char) in _IDNA_DISALLOWED_CATEGORIES:
+            return True
+    return False
 
 
 def _valid_remote_host(parts) -> bool:
@@ -695,8 +719,10 @@ def _valid_remote_host(parts) -> bool:
     # point check, so fullwidth forms such as U+FF3B "[" become forbidden
     # ASCII characters. NFKC folds those fullwidth variants the same way.
     mapped_host = unicodedata.normalize("NFKC", decoded_host)
-    return not _FORBIDDEN_DOMAIN_CHAR.search(mapped_host) and not any(
-        char.isspace() for char in mapped_host
+    return (
+        not _FORBIDDEN_DOMAIN_CHAR.search(mapped_host)
+        and not any(char.isspace() for char in mapped_host)
+        and not _has_idna_disallowed_host_char(decoded_host)
     )
 
 
