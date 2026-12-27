@@ -76,8 +76,9 @@ Do NOT trigger this skill for:
    table names, current vs proposed value) and get user confirmation.
 3. **No interactive sessions** - Agent runtimes are non-interactive. Never
    open a bare `mysql` shell; run every statement as one bounded batch
-   invocation: `mysql --batch --raw -e "SELECT ..."`. Never use `pager` or
-   other blocking client commands.
+   invocation such as `mysql --batch --raw -e "SELECT ..."`. The replica
+   helper keeps batch escaping enabled so tabs and newlines in error
+   messages stay in one field. Never use `pager` or other blocking commands.
 4. **Never guess credentials or paths** - Connect with whatever the
    environment provides (socket + current user, `~/.my.cnf`, or a
    user-supplied defaults file). If authentication fails, ask the user how
@@ -153,13 +154,13 @@ unavailable - report the gap instead of diagnosing from partial data.
 The capacity tables `information_schema.files` and
 `innodb_tablespaces` also require `PROCESS` (FILES since 8.0.21) -
 without it, disk analysis falls back to `df -h` on `@@datadir` plus `du`.
-Without `REPLICATION CLIENT`: `SHOW REPLICA STATUS` returns an empty set -
-that means "cannot see replication", not "replication is not configured".
+On MySQL, `SHOW REPLICA STATUS` needs `REPLICATION CLIENT` (or the
+deprecated `SUPER` privilege). An access error such as 1227 means the
+status is unknown. Report it and check grants. A successful query with
+zero rows only says no replication status rows were returned.
 `SHOW REPLICAS` (listing the replicas attached to this source) needs
-`REPLICATION SLAVE` instead. Treat anomalously empty results as a
-permission question first - with one exception: a replication-status grep
-that returns nothing may also be a field-name version difference
-(`Replica_*` vs `Slave_*`), not a permission gap.
+`REPLICATION SLAVE` instead. On current MariaDB, check for
+`REPLICA MONITOR` when inspecting replica status.
 
 **Processlist source gate** - `performance_schema.processlist` (the
 preferred source below) requires MySQL 8.0.22+ with
@@ -535,11 +536,13 @@ hard links.
 ## Instance health: replication, tablespaces, key variables
 
 ```bash
-# Replication health. The grep matches BOTH field-name generations:
-# Replica_* (8.0.22+) and Slave_* (earlier 8.0, MariaDB) - a filter that
-# only knows one name returns empty on the other and looks like a
-# permission problem
-mysql --batch --raw -e "SHOW REPLICA STATUS\G" | grep -Ei '(Replica|Slave)_(IO|SQL)_Running|Seconds_Behind|Last_.*Error'
+# Use the version from step zero. For MySQL 8.0.22+:
+bash "<skill-dir>/scripts/mysql_replica_status.sh" mysql
+# Set the last argument to mysql-legacy on earlier 8.0 (SHOW SLAVE STATUS),
+# or mariadb for all MariaDB connections (SHOW ALL SLAVES STATUS).
+# Append --defaults-extra-file=PATH if supplied. The helper keeps batch
+# escaping enabled for multi-line errors. Check each channel's thread
+# states, lag and errors separately. NULL lag is unknown.
 
 # This instance AS A REPLICA: its I/O thread's connection to the upstream
 # source (empty on a pure source - that is not an error)

@@ -5,7 +5,7 @@ the tables below is read-only and safe for production data; the gated
 exceptions (statements that really execute) live in the final section,
 never in the tables. One caveat: the processlist/I_S rows take a global
 mutex on busy servers (see the source gate in SKILL.md step zero) -
-prefer the P_S forms there. All invocations use
+prefer the P_S forms there. Run the SQL snippets with
 `mysql --batch --raw -e "..."` (or `--defaults-extra-file=<path>` when the
 user supplies one); never open an interactive shell.
 
@@ -61,11 +61,19 @@ user supplies one); never open an interactive shell.
 | `SELECT object_schema,object_name,index_name FROM sys.schema_unused_indexes WHERE object_schema NOT IN ('mysql','sys','performance_schema') LIMIT 20;` | Unused since restart (caveat: observation window; same MariaDB sys-schema gap) |
 | `SELECT table_schema,table_name,ROUND((data_length+index_length)/1024/1024) AS mb,table_rows FROM information_schema.tables WHERE table_schema NOT IN ('mysql','sys','performance_schema','information_schema') ORDER BY (data_length+index_length) DESC LIMIT 15;` | Largest tables |
 
-## Replication (MySQL 8.0.22+; MariaDB uses SHOW SLAVE STATUS)
+## Replication
+
+The helper below uses escaped batch fields to keep one row per channel.
+Use `mysql` for MySQL 8.0.22+ (`SHOW REPLICA STATUS`), `mysql-legacy`
+for earlier 8.0 (`SHOW SLAVE STATUS`) or `mariadb` for MariaDB
+(`SHOW ALL SLAVES STATUS`, including named connections). Append a
+user-supplied `--defaults-extra-file=PATH` after the mode. If the client
+fails, report the error. A successful empty result and a channel with
+unknown lag (`NULL`) are distinct.
 
 | Command | Purpose |
 |---------|---------|
-| `SHOW REPLICA STATUS\G` \| `grep -Ei '(Replica\|Slave)_(IO\|SQL)_Running\|Seconds_Behind\|Last_.*Error'` | One-shot replica health - the grep matches both field-name generations (`Replica_*` 8.0.22+, `Slave_*` earlier/MariaDB) |
+| `bash "<skill-dir>/scripts/mysql_replica_status.sh" mysql` | Replica health by channel, including the default channel, IO and SQL state, seconds behind and thread errors |
 | `SELECT * FROM performance_schema.replication_connection_status;` | THIS instance as a replica: IO thread state and received position (empty on a pure source - not an error) |
 | `SELECT * FROM performance_schema.replication_applier_status_by_worker;` | SQL thread state - the lag source when IO is healthy |
 | `SHOW REPLICAS;` (`SHOW SLAVE HOSTS` before 8.0.22 / MariaDB; needs `REPLICATION SLAVE`) | Replicas attached to this source |
