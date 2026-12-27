@@ -94,6 +94,31 @@ class CrawlDocsLinkTitleTests(unittest.TestCase):
                     markdown,
                 )
 
+    def test_titles_are_sanitized_even_for_blank_or_malformed_targets(self) -> None:
+        cases = (
+            (
+                '<a href=" " title="line one&#10;line two\\">link</a>',
+                r'[link](  "line one line two\\")',
+            ),
+            (
+                '<a href="http://[::1" title="line one&#13;&#10;line two\\">link</a>',
+                r'[link](http://[::1 "line one  line two\\")',
+            ),
+            (
+                '<img src="" alt="pic" title="line one&#10;line two\\">',
+                r'![pic]( "line one line two\\")',
+            ),
+            (
+                '<img src="http://[::1" alt="pic" title="line one&#10;line two\\">',
+                r'![pic](http://[::1 "line one line two\\")',
+            ),
+        )
+        for html, expected in cases:
+            with self.subTest(html=html):
+                markdown = self._markdown(f"<p>body {html}</p>")
+                self.assertIn(expected, markdown)
+                self.assertNotIn("line one\n", markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

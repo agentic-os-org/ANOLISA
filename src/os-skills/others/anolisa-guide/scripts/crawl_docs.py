@@ -739,6 +739,11 @@ def extract_markdown(html, url, final_url=None):
             if isinstance(alt, str):
                 # Normalize before either markdownify conversion path.
                 tag["alt"] = _normalize_image_alt(alt)
+            link_title = tag.get("title")
+            if element in ("a", "img") and isinstance(link_title, str):
+                tag["title"] = _escape_literal_references(
+                    _sanitize_link_title(link_title)
+                )
             target = tag.get(attribute)
             if not isinstance(target, str):
                 continue
@@ -759,11 +764,6 @@ def extract_markdown(html, url, final_url=None):
             if "(" in resolved or ")" in resolved:
                 resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
             tag[attribute] = resolved
-            link_title = tag.get("title")
-            if element in ("a", "img") and isinstance(link_title, str):
-                tag["title"] = _escape_literal_references(
-                    _sanitize_link_title(link_title)
-                )
 
     # Markdown has no disclosure widget. Preserve both block boundaries so
     # the summary, instructions and next alternative cannot become one line.
