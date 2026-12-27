@@ -188,3 +188,16 @@ def test_image_has_registry_uppercase_normalizes_whitespace_and_passes_repositor
     assert build_pull_image_name("Example/Repo", "mirror.local") == "mirror.local/Repo"
     assert build_pull_image_name("Example//repo", "mirror.local") == "mirror.local//repo"
     assert build_pull_image_name("Example/ns/", "mirror.local/ns") == "mirror.local/ns/"
+
+
+@pytest.mark.parametrize(
+    "image_name",
+    [
+        "999.999.999.999/org/repo:tag",
+        "256.1.1.1/org/repo:tag",
+        "123.456/org/repo:tag",
+    ],
+)
+def test_image_has_registry_rejects_invalid_dotted_numeric_ipv4(image_name: str) -> None:
+    assert image_has_registry(image_name) is False
+    assert build_pull_image_name(image_name, "mirror.local") == f"mirror.local/{image_name}"
