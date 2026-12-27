@@ -449,9 +449,12 @@ outputs still go to the task grader.
 
 For webpage tasks using `take_recording.py`, only the numbered frames
 reported by the recorder go to the visual judge. Preview images stay in
-the saved snapshot. A failed recording supplies no frames. If a successful
-recording lacks a readable report or a reported frame, grading stops and
-keeps the previous grade. Restore the complete snapshot or retry the trial.
+the saved snapshot. If the recorder reports that Playwright is missing or the
+browser cannot launch, grading stops and preserves the previous grade.
+Check Playwright and Chromium in the sandbox, then retry the trial.
+A page that fails to load still reaches the grader without frames.
+If a successful recording lacks a readable report or a reported frame,
+restore the complete snapshot or retry the trial. The previous grade is kept.
 
 For visual comparisons such as M084–M086, the reference image comes from
 `local_grader_files` on the host. If the comparison lacks that image, the

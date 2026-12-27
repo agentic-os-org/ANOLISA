@@ -283,15 +283,28 @@ def _select_recorded_frames(task: TaskDefinition, snapshot: dict) -> dict:
         code = result.get("exit_code", 0)
         if type(code) is not int:
             raise ValueError("Invalid recording exit code in env_snapshot.json")
-        if code > 0:
-            # A failed recording supplies no frames. Keep the command outcome.
-            return selected
         try:
             report = json.loads(result.get("stdout", ""))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
+            if code > 0:
+                return selected
             raise ValueError(
                 "Unreadable recording report in env_snapshot.json"
             ) from exc
+
+        if code > 0:
+            # The recorder uses exit 1 both before it can open the page and
+            # when the agent's page fails to load. Only the latter is gradable.
+            if isinstance(report, dict) and report.get("ok") is False:
+                error = report.get("error")
+                if error == "playwright not installed" or (
+                    isinstance(error, str) and error.startswith("BrowserType.launch:")
+                ):
+                    raise RuntimeError(
+                        "Page recorder could not start. Check Playwright and "
+                        "Chromium in the sandbox and retry the trial."
+                    )
+            return selected
 
         count = report.get("frames") if isinstance(report, dict) else None
         if (
