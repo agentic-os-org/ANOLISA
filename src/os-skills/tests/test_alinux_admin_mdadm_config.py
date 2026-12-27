@@ -27,8 +27,13 @@ REFERENCE = (
 )
 
 
+def write_text_lf(path: Path, content: str) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
+
+
 def write_executable(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8", newline="\n")
+    write_text_lf(path, content)
     path.chmod(0o755)
 
 
@@ -44,6 +49,7 @@ def run_mdadm_config(
     extra_env: dict[str, str] | None = None,
     uid: int = 0,
     dracut_fail: bool = False,
+    custom_stubs: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str], list[str], list[str]]:
     bindir = root / "bin"
     bindir.mkdir(exist_ok=True)
@@ -53,7 +59,7 @@ def run_mdadm_config(
     mdadm_output_file = root / "mdadm_output.txt"
     for log in (mdadm_log, dracut_log, sudo_log):
         log.unlink(missing_ok=True)
-    mdadm_output_file.write_text(mdadm_output, encoding="utf-8", newline="\n")
+    write_text_lf(mdadm_output_file, mdadm_output)
 
     write_executable(
         bindir / "mdadm",
@@ -78,6 +84,9 @@ def run_mdadm_config(
         "#!/bin/sh\n"
         f"printf '%s\\n' '{uid}'\n",
     )
+    if custom_stubs:
+        for name, content in custom_stubs.items():
+            write_executable(bindir / name, content)
     env = {
         "PATH": bindir.as_posix() + os.pathsep + os.environ.get("PATH", ""),
         "HOME": root.as_posix(),
@@ -164,7 +173,7 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
                 "# keep this comment\n"
             )
-            config.write_text(original, encoding="utf-8", newline="\n")
+            write_text_lf(config, original)
             scan = (
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
                 "ARRAY /dev/md1 metadata=1.2 UUID=def\n"
@@ -282,7 +291,7 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
                 "MAILADDR admin@example.com\n"
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
             )
-            config.write_text(original, encoding="utf-8", newline="\n")
+            write_text_lf(config, original)
             scan = (
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
                 "ARRAY /dev/md1 metadata=1.2 UUID=def\n"
@@ -367,18 +376,17 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
                 "PROGRAM /usr/sbin/mdadm-event\n"
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
             )
-            config.write_text(original, encoding="utf-8", newline="\n")
+            write_text_lf(config, original)
             bindir = root / "bin"
             bindir.mkdir()
             mdadm_log = root / "mdadm.log"
             dracut_log = root / "dracut.log"
             sudo_log = root / "sudo.log"
             mdadm_output_file = root / "mdadm_output.txt"
-            mdadm_output_file.write_text(
+            write_text_lf(
+                mdadm_output_file,
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
                 "ARRAY /dev/md1 metadata=1.2 UUID=def\n",
-                encoding="utf-8",
-                newline="\n",
             )
             write_executable(
                 bindir / "mdadm",
@@ -502,6 +510,173 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertEqual(dracut_calls, ["--force"])
         self.assertEqual(sudo_calls, [])
         self.assertIn("ARRAY /dev/md0", content)
+
+    def test_dry_run_prefixes_mdadm_scan_for_non_root_without_running_sudo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "etc" / "mdadm.conf"
+            proc, mdadm_calls, dracut_calls, sudo_calls = run_mdadm_config(
+                root, self.bash, "--dry-run", "--config", config.as_posix(), uid=1000
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("sudo mdadm --detail --scan", proc.stdout.splitlines())
+            self.assertEqual((mdadm_calls, dracut_calls, sudo_calls), ([], [], []))
+
+            for uid, extra_env in ((0, None), (1000, {"SUDO": ""})):
+                proc_plain, _, _, sudo_plain = run_mdadm_config(
+                    root,
+                    self.bash,
+                    "--dry-run",
+                    "--config",
+                    config.as_posix(),
+                    uid=uid,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(proc_plain.returncode, 0, proc_plain.stderr)
+                self.assertIn("mdadm --detail --scan", proc_plain.stdout.splitlines())
+                self.assertEqual(sudo_plain, [])
+
+    def test_non_root_elevates_mdadm_scan_via_sudo(self) -> None:
+        elevating_stubs = {
+            "sudo": (
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$SUDO_LOG"\n'
+                'MDADM_ELEVATED=1 exec "$@"\n'
+            ),
+            "mdadm": (
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$MDADM_LOG"\n'
+                'if [ "${MDADM_REQUIRE_SUDO:-0}" = "1" ] && [ "${MDADM_ELEVATED:-0}" != "1" ]; then\n'
+                '  echo "mdadm: cannot open /dev/md0: Permission denied" >&2\n'
+                "  exit 1\n"
+                "fi\n"
+                'cat "$MDADM_OUTPUT_FILE"\n'
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "etc" / "mdadm.conf"
+            proc, mdadm_calls, dracut_calls, sudo_calls = run_mdadm_config(
+                root,
+                self.bash,
+                "--config",
+                config.as_posix(),
+                uid=1000,
+                extra_env={"MDADM_REQUIRE_SUDO": "1"},
+                custom_stubs=elevating_stubs,
+            )
+            content = config.read_text(encoding="utf-8") if config.exists() else ""
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mdadm --detail --scan", sudo_calls)
+        self.assertEqual(mdadm_calls, ["--detail --scan"])
+        self.assertEqual(dracut_calls, ["-f"])
+        self.assertIn("ARRAY /dev/md0", content)
+        self.assertFalse(any(call.startswith("rm ") for call in sudo_calls), sudo_calls)
+
+        for uid, extra_env in ((0, None), (1000, {"SUDO": ""})):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                config = root / "etc" / "mdadm.conf"
+                proc, mdadm_calls, _, sudo_calls = run_mdadm_config(
+                    root,
+                    self.bash,
+                    "--config",
+                    config.as_posix(),
+                    uid=uid,
+                    extra_env=extra_env,
+                    custom_stubs=elevating_stubs,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(mdadm_calls, ["--detail --scan"])
+            self.assertEqual(sudo_calls, [])
+
+    def test_write_config_checks_existing_config_via_sudo(self) -> None:
+        # Simulate a root-only (0700) config dir: unprivileged [ -f ] sees no
+        # file under restricted/, while sudo maps accesses to real_etc/.
+        sudo_mapper = (
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "$SUDO_LOG"\n'
+            "i=0; count=$#\n"
+            'while [ "$i" -lt "$count" ]; do\n'
+            '  arg="$1"; shift\n'
+            '  case "$arg" in "$PUBLIC_DIR"*) arg="$REAL_DIR${arg#"$PUBLIC_DIR"}" ;; esac\n'
+            '  set -- "$@" "$arg"\n'
+            "  i=$((i + 1))\n"
+            "done\n"
+            'exec "$@"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            public_dir, real_dir = root / "restricted", root / "real_etc"
+            real_dir.mkdir(parents=True)
+            real_config = real_dir / "mdadm.conf"
+            original = (
+                "MAILADDR ops@example.com\n"
+                "# keep privileged comment\n"
+                "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
+            )
+            write_text_lf(real_config, original)
+            public_config = public_dir / "mdadm.conf"
+            proc, _, dracut_calls, sudo_calls = run_mdadm_config(
+                root,
+                self.bash,
+                "--config",
+                public_config.as_posix(),
+                mdadm_output="ARRAY /dev/md1 metadata=1.2 UUID=def\n",
+                uid=1000,
+                extra_env={"PUBLIC_DIR": public_dir.as_posix(), "REAL_DIR": real_dir.as_posix()},
+                custom_stubs={"sudo": sudo_mapper},
+            )
+            merged = real_config.read_text(encoding="utf-8")
+            backup = real_config.with_name(real_config.name + ".bak")
+            backup_text = backup.read_text(encoding="utf-8") if backup.exists() else ""
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"test -f {public_config.as_posix()}", sudo_calls)
+        self.assertIn(f"cat {public_config.as_posix()}", sudo_calls)
+        self.assertIn(f"cp -p {public_config.as_posix()} {public_config.as_posix()}.bak", sudo_calls)
+        self.assertEqual(dracut_calls, ["-f"])
+        self.assertEqual(backup_text, original)
+        for expected in (
+            "MAILADDR ops@example.com",
+            "# keep privileged comment",
+            "ARRAY /dev/md0 metadata=1.2 UUID=abc",
+            "ARRAY /dev/md1 metadata=1.2 UUID=def",
+        ):
+            self.assertIn(expected, merged)
+
+    def test_write_failure_cleans_up_temp_files_and_preserves_exit_status(self) -> None:
+        for failing_cmd, exit_code, uid, expect_sudo_rm in (("cp", 42, 1000, True), ("mv", 37, 0, False)):
+            with self.subTest(failing_cmd=failing_cmd, uid=uid):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    tmpdir = root / "tmp"
+                    tmpdir.mkdir()
+                    config = root / "etc" / "mdadm.conf"
+                    config.parent.mkdir(parents=True)
+                    original = "MAILADDR ops@example.com\nARRAY /dev/md0 metadata=1.2 UUID=abc\n"
+                    write_text_lf(config, original)
+                    proc, _, dracut_calls, sudo_calls = run_mdadm_config(
+                        root,
+                        self.bash,
+                        "--config",
+                        config.as_posix(),
+                        mdadm_output="ARRAY /dev/md1 metadata=1.2 UUID=def\n",
+                        uid=uid,
+                        extra_env={"TMPDIR": tmpdir.as_posix()},
+                        custom_stubs={failing_cmd: f"#!/bin/sh\nexit {exit_code}\n"},
+                    )
+                    leftover_tmp = [p.name for p in tmpdir.iterdir()]
+                    leftover_stage = [p.name for p in config.parent.glob(".mdadm.conf.tmp.*")]
+                    final_content = config.read_text(encoding="utf-8")
+                self.assertEqual(proc.returncode, exit_code)
+                self.assertEqual(leftover_tmp, [])
+                self.assertEqual(leftover_stage, [])
+                self.assertEqual(final_content, original)
+                self.assertEqual(dracut_calls, [])
+                if expect_sudo_rm:
+                    self.assertTrue(any(call.startswith("rm -f ") for call in sudo_calls), sudo_calls)
+                else:
+                    self.assertEqual(sudo_calls, [])
 
 
 if __name__ == "__main__":
