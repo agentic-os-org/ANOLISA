@@ -1610,6 +1610,16 @@ def _resolve_default_output_dir(
 OUTPUT_LOCK_TIMEOUT = 420.0
 
 
+def _has_control_or_invalid_utf8(value: str) -> bool:
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        return True
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 def _load_dir_lock_helpers():
     import importlib.util
     setup_path = Path(__file__).resolve().parent / "setup_env.py"
@@ -1631,8 +1641,8 @@ def main(argv=None):
 
     # 确定输出目录
     if args.output_dir is not None:
-        if not args.output_dir.strip() or "\x00" in args.output_dir:
-            print("错误: --output-dir 不能为空、纯空白或包含 NUL 字符", file=sys.stderr)
+        if not args.output_dir.strip() or _has_control_or_invalid_utf8(args.output_dir):
+            print("错误: --output-dir 不能为空、纯空白或包含控制字符/非法 UTF-8", file=sys.stderr)
             return 1
     try:
         _load_crawl_dependencies()
