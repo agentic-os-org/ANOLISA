@@ -627,6 +627,29 @@ def _install_swebench_rootless_copy_patch() -> None:
     run_evaluation_module.copy_to_container = _copy_to_container_normalized_owner
 
 
+def _rootless_context_selected(docker_config: Path | str | None) -> bool:
+    if docker_config is not None:
+        config_path = resolve_file_path(docker_config, label="docker_config")
+    elif context := os.environ.get("DOCKER_CONTEXT"):
+        return context == "rootless"
+    elif config_dir := os.environ.get("DOCKER_CONFIG"):
+        # Resolve relative directories from the caller's working directory.
+        # A missing config there must not revive ~/.docker's context.
+        if has_control_chars(config_dir):
+            return False
+        config_path = Path(config_dir) / "config.json"
+    else:
+        if not _has_available_home("~"):
+            return False
+        home = Path.home()
+        if has_control_chars(str(home)):
+            return False
+        config_path = home / ".docker" / "config.json"
+
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    return isinstance(config, dict) and config.get("currentContext") == "rootless"
+
+
 def _ensure_docker_host_for_rootless_context(
     docker_config: Path | str | None = None,
     rootless_socket: Path | str | None = None,
@@ -635,44 +658,47 @@ def _ensure_docker_host_for_rootless_context(
         return
 
     try:
-        if docker_config is None:
-            if not _has_available_home("~"):
-                return
-            home = Path.home()
-            if has_control_chars(str(home)):
-                return
-            resolved_config = home / ".docker" / "config.json"
-        else:
-            resolved_config = resolve_file_path(docker_config, label="docker_config")
         if rootless_socket is not None:
-            resolved_socket: Path | None = resolve_file_path(rootless_socket, label="rootless_socket")
+            resolved_socket = resolve_file_path(rootless_socket, label="rootless_socket")
+        elif hasattr(os, "getuid"):
+            resolved_socket = Path(f"/run/user/{os.getuid()}/docker.sock")
         else:
-            resolved_socket = None
-    except (RuntimeError, ValueError):
-        return
-    # os.getuid 在原生 Windows 等平台不存在：默认 socket 探测按平台跳过，
-    # 而不是 AttributeError 打断每次 evaluate 调用
-    if resolved_socket is None:
-        if not hasattr(os, "getuid"):
             return
-        resolved_socket = Path(f"/run/user/{os.getuid()}/docker.sock")
-
-    try:
-        # A docker config is optional and user-owned: it can be missing, be
-        # written in the platform code page, or hold a bare ``null``. Probing it
-        # must never raise out of evaluation setup, so every decode and shape
-        # failure maps to "no rootless context to detect".
-        config = json.loads(resolved_config.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return
-
-    if not isinstance(config, dict):
-        return
-    if config.get("currentContext") != "rootless" or not resolved_socket.exists():
+        if not _rootless_context_selected(docker_config) or not resolved_socket.exists():
+            return
+    except (OSError, RuntimeError, ValueError):
+        # The optional client config can be missing, unreadable or malformed.
         return
 
     os.environ["DOCKER_HOST"] = f"unix://{resolved_socket}"
     logger.info("EVAL_DOCKER_HOST_ROOTLESS docker_host=%s", os.environ["DOCKER_HOST"])
+
+
+@contextmanager
+def _evaluation_docker_context() -> Iterator[None]:
+    """Keep the caller's Docker selection while the harness changes directories."""
+    saved = {key: os.environ.get(key) for key in ("DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_HOST")}
+    try:
+        config_dir = saved["DOCKER_CONFIG"]
+        if config_dir and not has_control_chars(config_dir):
+            directory = Path(config_dir).absolute()
+            os.environ["DOCKER_CONFIG"] = str(directory)
+            # docker-py can fall back to ~/.docker when the selected directory
+            # has no config.json. The CLI uses the default context in that case.
+            if (
+                not saved["DOCKER_CONTEXT"]
+                and not saved["DOCKER_HOST"]
+                and not os.path.exists(directory / "config.json")
+            ):
+                os.environ["DOCKER_CONTEXT"] = "default"
+        _ensure_docker_host_for_rootless_context()
+        yield
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
 
 
 @contextmanager
@@ -868,7 +894,6 @@ def _run_evaluation(
         from swebench import run_evaluation as swebench_run_evaluation
 
         _install_swebench_rootless_copy_patch()
-        _ensure_docker_host_for_rootless_context()
 
         normalized_path = _save_normalized_predictions(output_dir, payload)
         del payload
@@ -929,7 +954,7 @@ def _dispatch_evaluation(
             )
         candidate_kwargs = {k: v for k, v in candidate_kwargs.items() if k in accepted}
 
-    with _pushd(output_dir):
+    with _evaluation_docker_context(), _pushd(output_dir):
         report = swebench_run_evaluation(**candidate_kwargs)
         # SWE-bench 4 returns a relative path. Check it before restoring
         # the caller's directory. Never infer a filename from a previous run.

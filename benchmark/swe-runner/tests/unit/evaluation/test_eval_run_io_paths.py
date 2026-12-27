@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
 from swe_runner.agents import PreparedAgentRun
 from swe_runner.common.models import AgentConfig, Settings, SWEInstance
 from swe_runner.common.path_validation import resolve_file_path, resolve_io_path
@@ -72,6 +73,8 @@ def test_run_evaluation_validates_paths_before_side_effects(
 
 def test_rootless_probe_and_report_path_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("DOCKER_CONFIG", raising=False)
     monkeypatch.chdir(tmp_path)
     _set_home_env(monkeypatch, "   ")
     (tmp_path / ".docker").mkdir()

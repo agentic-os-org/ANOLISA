@@ -1558,6 +1558,14 @@ docker info
 
 Make sure the Docker daemon is running and the current user can access it.
 
+For `evaluate` without an explicit `DOCKER_HOST`, check `docker context show`.
+The runner checks `DOCKER_CONTEXT` first, then the active client config
+(`$DOCKER_CONFIG/config.json`, default `~/.docker/config.json`). For the
+`rootless` context it uses the existing `/run/user/<uid>/docker.sock` for that
+evaluation only. A relative `DOCKER_CONFIG` is anchored before switching to
+the output directory. If it has no config file or context override, the
+default context applies. Set `DOCKER_HOST` explicitly for a custom endpoint.
+
 ### Low Disk Space
 
 SWE-bench images, containers, and workspaces can use substantial disk space.
