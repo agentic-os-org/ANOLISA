@@ -109,6 +109,21 @@ def acquire_dir_lock(lock_dir: Path, timeout: Optional[float] = None) -> Tuple[O
     while True:
         fd = os.open(str(target), flags)
         try:
+            if 0 <= fd <= 2:
+                # Keep the directory lock off stdio descriptors when 0/1/2 is closed.
+                dup_cmd = getattr(fcntl, "F_DUPFD_CLOEXEC", fcntl.F_DUPFD)
+                new_fd = fcntl.fcntl(fd, dup_cmd, 3)
+                try:
+                    if dup_cmd == fcntl.F_DUPFD:
+                        os.set_inheritable(new_fd, False)
+                except BaseException:
+                    try:
+                        os.close(new_fd)
+                    except OSError:
+                        pass
+                    raise
+                os.close(fd)
+                fd = new_fd
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd, waited
         except BlockingIOError:
@@ -370,6 +385,7 @@ def check_venv() -> bool:
     try:
         result = subprocess.run(
             [str(venv_python), "-c", VENV_PROBE],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
             cwd=str(VENV_DIR),
@@ -416,6 +432,7 @@ def create_venv() -> bool:
     try:
         result = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=VENV_CREATE_TIMEOUT,
             cwd=str(VENV_DIR.parent),
@@ -443,6 +460,7 @@ def install_dependencies() -> bool:
         result = subprocess.run(
             [str(venv_python), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
             + DEPENDENCIES,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=PIP_INSTALL_TIMEOUT,
             cwd=str(VENV_DIR),
