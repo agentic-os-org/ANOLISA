@@ -29,6 +29,11 @@ check-deps:
 modules:
 	$(MAKE) -C "$(KERNEL_DIR)" M="$(MODULE_DIR)" modules
 
+# Order check-deps before modules under -j without changing standalone modules.
+ifneq ($(filter all rebuild test,$(MAKECMDGOALS))$(if $(MAKECMDGOALS),,all),)
+modules: check-deps
+endif
+
 clean:
 	@if [ ! -d "$(KERNEL_DIR)" ]; then \
 		echo "Kernel build directory not found: $(KERNEL_DIR); skipping clean"; \
