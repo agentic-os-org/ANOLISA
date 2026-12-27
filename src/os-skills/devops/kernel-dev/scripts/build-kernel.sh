@@ -421,6 +421,16 @@ clear_missing_cert_keys() {
     done
 }
 
+# A missing config is not evidence that the requested module targets can
+# be skipped. Use the same config location as the in-tree Kbuild invocation.
+upstream_modules_disabled() {
+    local config="${KCONFIG_CONFIG:-.config}"
+    if [[ "$config" != /* && -n "${KBUILD_OUTPUT:-}" ]]; then
+        config="$KBUILD_OUTPUT/$config"
+    fi
+    [[ -f "$config" ]] && grep -Fxq -- '# CONFIG_MODULES is not set' "$config"
+}
+
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
@@ -505,13 +515,16 @@ build_upstream() {
     # Wait for completion
     wait $build_pid
     
-    # Build modules
-    info "Building kernel modules..."
-    make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" modules 2>&1 | tee -a "$LOG_FILE"
+    if upstream_modules_disabled; then
+        info "Skipping module build (CONFIG_MODULES is disabled)"
+    else
+        info "Building kernel modules..."
+        make ${make_cc_args[@]+"${make_cc_args[@]}"} -j"$PARALLEL_JOBS" modules 2>&1 | tee -a "$LOG_FILE"
+        info "See modules.order in the build directory for the module list"
+    fi
     
     success "Upstream build completed"
     info "Kernel image: $src_dir/$IMAGE_PATH"
-    info "Modules: $src_dir/drivers/**/*.ko"
 }
 
 # Regenerate GRUB configuration with the installed bootloader tool.
@@ -577,8 +590,15 @@ install_kernel() {
         
         cd "$src_dir"
         
-        info "Installing kernel modules..."
-        $SUDO_CMD make modules_install 2>&1 | tee -a "$LOG_FILE"
+        # Older Kbuild trees (e.g. Linux 6.1) have a joint error rule.
+        # Newer trees still install modules.builtin* without loadable modules.
+        if upstream_modules_disabled &&
+           grep -Eq '^modules[[:space:]]+modules_install:[[:space:]]*$' Makefile; then
+            info "Skipping unsupported modules_install (CONFIG_MODULES is disabled)"
+        else
+            info "Installing kernel modules..."
+            $SUDO_CMD make modules_install 2>&1 | tee -a "$LOG_FILE"
+        fi
         
         info "Installing kernel..."
         $SUDO_CMD make install 2>&1 | tee -a "$LOG_FILE"

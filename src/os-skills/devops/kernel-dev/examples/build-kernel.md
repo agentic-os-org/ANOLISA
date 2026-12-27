@@ -163,16 +163,20 @@ make "${MAKE_CC_ARGS[@]}" -j"$JOBS" "$IMAGE_TARGET"
 ### 5. 编译模块
 
 ```bash
-# 编译内核模块
-make "${MAKE_CC_ARGS[@]}" -j"$JOBS" modules 2>&1 | tee -a /tmp/upstream-kernel-build.log
+# tinyconfig 等配置可能关闭可加载模块
+if grep -Fxq '# CONFIG_MODULES is not set' .config; then
+    echo "未启用可加载模块，跳过模块编译"
+else
+    make "${MAKE_CC_ARGS[@]}" -j"$JOBS" modules 2>&1 | tee -a /tmp/upstream-kernel-build.log
+fi
 ```
 
 **编译产物：**
 
-| 架构 | 内核镜像 | 内核模块 |
+| 架构 | 内核镜像 | 启用可加载模块时的构建清单 |
 |------|---------|----------|
-| x86_64 | `arch/x86/boot/bzImage` | `drivers/.../*.ko` |
-| aarch64 | `arch/arm64/boot/Image` | `drivers/.../*.ko` |
+| x86_64 | `arch/x86/boot/bzImage` | `modules.order` |
+| aarch64 | `arch/arm64/boot/Image` | `modules.order` |
 
 ---
 
@@ -262,8 +266,13 @@ ls -lh /root/rpmbuild/RPMS/x86_64/kernel-*.rpm
 ```bash
 cd /root/upstream-kernel/linux-*
 
-# 安装模块
-sudo make modules_install
+# Linux 6.1 等旧版在关闭模块时拒绝 modules_install。新版仍需安装 modules.builtin*。
+if grep -Fxq '# CONFIG_MODULES is not set' .config &&
+   grep -Eq '^modules[[:space:]]+modules_install:[[:space:]]*$' Makefile; then
+    echo "跳过不支持的模块安装目标"
+else
+    sudo make modules_install
+fi
 
 # 安装内核
 sudo make install
@@ -345,7 +354,7 @@ make -j8
 
 ```bash
 # 只编译修改的部分
-make -j8 && make modules -j8
+make -j8  # 默认目标会在启用 CONFIG_MODULES 时一并编译模块
 
 # 清理特定目录后重新编译
 make M=drivers/net clean && make M=drivers/net -j8
