@@ -231,6 +231,11 @@ def validate_until(value):
 
 def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
     until = validate_until(until)
+    # Buildx parses builder prune's "until" with Go's time.ParseDuration.
+    if build_cache and until is not None and not DURATION_RE.fullmatch(until):
+        raise ValueError(
+            "--build-cache requires a duration such as 24h for --until"
+        )
     inventory = list(INVENTORY_COMMANDS)
     inventory.extend(_network_inventory_commands())
     _append_volume_inventory(inventory, volumes)
@@ -313,7 +318,7 @@ def parse_args(argv):
     parser.add_argument(
         "--build-cache",
         action="store_true",
-        help="include a separate builder cache prune",
+        help="include a separate builder prune (only durations for --until)",
     )
     return parser.parse_args(argv)
 

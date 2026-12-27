@@ -111,6 +111,13 @@ class PrunePlanUnitTests(unittest.TestCase):
             ],
         )
 
+    def test_build_cache_rejects_absolute_cutoffs(self) -> None:
+        for cutoff in ("2026-12-24", "2024-02-29T23:59:59+08:00", "1700000000"):
+            with self.subTest(cutoff=cutoff), self.assertRaisesRegex(
+                ValueError, "--build-cache"
+            ):
+                self.planner.build_plan(until=cutoff, build_cache=True)
+
     def test_build_cache_without_until(self) -> None:
         plan = self.planner.build_plan(build_cache=True)
         self.assertEqual(
@@ -333,9 +340,19 @@ class PrunePlanCliTests(unittest.TestCase):
                 self.assertIn("--until", result.stderr)
                 self.assertEqual(result.stdout, "")
 
-    def test_unix_nanoseconds_survive_both_filtered_steps(self) -> None:
+    def test_absolute_builder_cutoff_prints_no_partial_plan(self) -> None:
+        for cutoff in ("2026-12-24T00:00:00Z", "1700000000.000000001"):
+            with self.subTest(cutoff=cutoff):
+                result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("--build-cache", result.stderr)
+                self.assertIn("--until", result.stderr)
+                self.assertIn("duration", result.stderr)
+
+    def test_unix_nanoseconds_survive_system_prune_with_volumes(self) -> None:
         cutoff = "1700000000.000000001"
-        result = self.run_cli("--until", cutoff, "--volumes", "--build-cache")
+        result = self.run_cli("--until", cutoff, "--volumes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [
@@ -346,7 +363,6 @@ class PrunePlanCliTests(unittest.TestCase):
             [
                 f"docker system prune --filter until={cutoff}",
                 "docker volume prune",
-                f"docker builder prune --filter until={cutoff}",
             ],
         )
 
