@@ -136,6 +136,44 @@ install_deps
         self.assertEqual(self.rerun(), ["."])
         self.assertEqual(self.rerun(), [])
 
+    def test_restored_manifest_refreshes_once_and_again_when_reverted(self) -> None:
+        manifest = self.checkout / "pyproject.toml"
+        manifest.write_text('[project]\ndependencies = ["local"]\n')
+        self.git("-C", str(self.checkout), "add", "pyproject.toml")
+        self.publish("README.md", "docs only\n")
+        self.assertEqual(self.rerun(), ["."])
+        self.assertIn('"local"', manifest.read_text())
+        self.assertEqual(self.rerun(), [])
+        self.git("-C", str(self.checkout), "restore", "--staged", "--worktree", "pyproject.toml")
+        self.assertEqual(self.rerun(), ["."])
+        self.assertEqual(self.rerun(), [])
+
+    def test_failed_install_does_not_record_new_local_inputs(self) -> None:
+        manifest = self.checkout / "pyproject.toml"
+        manifest.write_text('[project]\ndependencies = ["one"]\n')
+        self.assertEqual(self.rerun(), ["."])
+        manifest.write_text('[project]\ndependencies = ["two"]\n')
+        self.assertTrue(self.rerun(fail=True))
+        self.assertEqual(self.rerun(), ["."])
+        self.assertEqual(self.rerun(), [])
+
+    def test_restored_termux_constraints_are_scoped_to_termux(self) -> None:
+        self.publish("constraints-termux.txt", "sample==1\n")
+        self.assertEqual(self.rerun(), [])
+        (self.checkout / "constraints-termux.txt").write_text("sample==2\n")
+        self.assertEqual(self.rerun(), [])
+        self.assertTrue(self.rerun(distro="termux"))
+        self.assertEqual(self.rerun(distro="termux"), [])
+
+    def test_occupied_record_path_does_not_abort_a_refresh(self) -> None:
+        record = self.checkout / "venv/.hermes-deps-inputs"
+        record.mkdir()
+        self.publish("pyproject.toml", '[project]\ndependencies = ["updated"]\n')
+        self.assertEqual(self.rerun(), ["."])
+        self.assertIn("Could not record", self.last_result.stdout + self.last_result.stderr)
+        self.assertEqual(list(record.iterdir()), [])
+        self.assertEqual(list(record.parent.glob(".hermes-deps-inputs.*")), [])
+
     def test_manifest_change_leaves_unrecognized_venv_untouched(self) -> None:
         occupied = self.checkout / "venv"
         (occupied / "bin/python").unlink()
