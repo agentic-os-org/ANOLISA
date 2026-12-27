@@ -1038,6 +1038,12 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 未指定主维度时，两条命令都考虑所有非效率维度。重新分析指定了主维度的失败轨迹时，
 旧版缓存的解释会刷新一次，原始得分和判定保持不变。
 
+原生试次超时或执行失败时，即使归档中有通过的评分，只要
+`trace_end.failure_modes` 非空，两个报告命令都会将该试次标为错误，
+跳过分类并清除报告中的分数。请重新运行该试次以获取完整轨迹。
+`grading_result.failure_modes` 描述评分结果，不影响已完成试次的有效性。
+原始轨迹和批次汇总保持不变。
+
 读取 trace 时，`generate_trial_reports.py` 和 `analyze.py` 要求 `grading_result.passed`
 为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
 `status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。

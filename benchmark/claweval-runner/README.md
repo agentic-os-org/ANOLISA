@@ -1270,6 +1270,13 @@ boolean in `grading_result.passed`. A missing value or a value of another type
 such as `"false"` produces a trial report with `status: "error"`. The scripts skip
 classification for that trial and continue processing the remaining traces.
 
+If a native run timed out or otherwise failed, a nonempty
+`trace_end.failure_modes` makes the trial report an error, even if the archive
+contains a passing grade. Both commands skip classification and discard the
+score in the report. Rerun the trial to collect a complete trace.
+`grading_result.failure_modes` describes the evaluation and does not invalidate
+a completed run. The original trace and batch totals stay unchanged.
+
 When present, `trace_start.task_id` must match the task ID in the filename.
 For example, `calendar_week_ab12.jsonl` expects `calendar_week`. A mismatch
 marks that trial as an error before either script reuses a score or requests

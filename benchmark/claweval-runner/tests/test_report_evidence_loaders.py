@@ -780,3 +780,51 @@ def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
     assert info["category"] == ""
     assert info["difficulty"] == ""
     assert info["judge_rubric"] == ""
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_execution_failure_overrides_archived_grade(
+    reporter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passed: bool
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    reports = tmp_path / "reports"
+    trace = traces / "calendar_ab12.jsonl"
+    grade = {
+        "type": "grading_result", "passed": passed, "task_score": 0.9 if passed else 0.2,
+        "scores": {"completion": 0.7}, "failure_modes": ["incomplete_answer"],
+    }
+    end = {"type": "trace_end", "failure_modes": []}
+    failed = {"type": "trace_end", "failure_modes": ["TimeoutError: private detail"]}
+
+    def report(*events: dict) -> dict:
+        trace.write_text("".join(json.dumps(event) + "\n" for event in events))
+        original = trace.read_bytes()
+        if hasattr(reporter, "process_one_trace"):
+            settings = {
+                "tasks_dir": str(tmp_path), "judge_api_key": "unused",
+                "judge_base_url": "", "judge_model_id": "fixture",
+            }
+            result = reporter.process_one_trace(str(trace), settings)[1]
+        else:
+            reporter.generate_reports(str(traces), str(tmp_path), str(reports), "", "", "")
+            result = json.loads((reports / "calendar_ab12.json").read_text())
+        assert trace.read_bytes() == original
+        return result
+
+    def unexpected_call(*args: object) -> None:
+        pytest.fail("Execution failures must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if passed:
+        assert report(end, grade)["status"] == "succ"
+        # The final end and grade still match the cached report.
+        assert report(failed, end, grade)["status"] == "error"
+
+    result = report(failed, grade)
+    assert result["status"] == "error"
+    assert result["task_score"] == 0 and result["scores"] == {}
+    assert "trace_end.failure_modes" in result["failure_reason"][0]["message"]
+    assert "private detail" not in json.dumps(result)
+    if passed:
+        assert report(end, grade)["task_score"] == 0.9

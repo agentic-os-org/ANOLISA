@@ -87,8 +87,7 @@ try:
     import yaml
     from generate_trial_reports import _finite_number, _scores
     from report_evidence import (
-        ConflictingTraceId,
-        DuplicateTraceField,
+        InvalidTrialEvidence,
         grading_error,
         index_report_tasks,
         load_grading_result,
@@ -197,7 +196,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         )
         try:
             grading, trace_end = load_grading_result(trace_path)
-        except (ConflictingTraceId, DuplicateTraceField) as exc:
+        except InvalidTrialEvidence as exc:
             grading = trace_end = None
             error = str(exc)
         else:

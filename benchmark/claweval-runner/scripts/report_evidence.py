@@ -188,11 +188,15 @@ def resolve_task_id(trace_filename: str) -> str:
     return trace_filename.removesuffix(".jsonl").rsplit("_", 1)[0]
 
 
-class ConflictingTraceId(ValueError):
+class InvalidTrialEvidence(ValueError):
+    """The report must discard this trial's grade and skip classification."""
+
+
+class ConflictingTraceId(InvalidTrialEvidence):
     """A trial report cannot combine evidence from different tasks or traces."""
 
 
-class DuplicateTraceField(ValueError):
+class DuplicateTraceField(InvalidTrialEvidence):
     """A trace event cannot carry two values for the same JSON field."""
 
 
@@ -241,6 +245,12 @@ def load_grading_result(
             if event.get("type") == "grading_result":
                 grading = event
             if event.get("type") == "trace_end":
+                # Native runs write trace_end even when the loop raises.
+                # Older archives can still contain a grade for that attempt.
+                if event.get("failure_modes"):
+                    raise InvalidTrialEvidence(
+                        f"trace_end.failure_modes records an execution failure at line {number}"
+                    )
                 trace_end = event
     return grading, trace_end
 
