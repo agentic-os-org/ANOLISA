@@ -189,3 +189,62 @@ def test_parallel_container_check_keeps_usable_ids(
     run_evaluation(path, tmp_path / "out", workers=workers)
 
     assert backend.call_args.kwargs["instance_ids"] == (["Repo-1", "repo-1"] if patch.strip() else ["Repo-1"])
+
+
+@pytest.mark.parametrize(
+    ("model", "run_id", "other_model", "other_run"),
+    [("agent.v2", "test", "agent", "v2.test"), ("org/model", "test", "org__model", "test")],
+)
+def test_report_belongs_to_its_original_model_and_run(
+    tmp_path: Path, mocker: MockerFixture, model: str, run_id: str, other_model: str, other_run: str
+) -> None:
+    from swebench.harness.reporting import make_run_report
+
+    output = tmp_path / "out"
+    source = tmp_path / "preds.json"
+
+    def report_only(*, predictions_path: str, run_id: str, **_kwargs: object) -> None:
+        predictions = json.loads(Path(predictions_path).read_bytes())
+        make_run_report(predictions, [{"instance_id": "i1"}, {"instance_id": "i2"}], run_id)
+
+    backend = mocker.patch("swebench.run_evaluation", side_effect=report_only)
+    source.write_text(json.dumps([dict(_PRED_I1, model_name_or_path=model)]), encoding="utf-8")
+    run_evaluation(source, output, run_id=run_id)
+    run_evaluation(source, output, run_id=run_id)
+    report = output / f"{model.replace('/', '__')}.{run_id}.json"
+    latest = output / "predictions.normalized.json"
+    before = report.read_bytes(), latest.read_bytes()
+
+    source.write_text(json.dumps([dict(_PRED_I2, model_name_or_path=other_model)]), encoding="utf-8")
+    with pytest.raises(PredictionInputError, match="report.*--run-id"):
+        run_evaluation(source, output, run_id=other_run)
+    assert backend.call_count == 2
+    assert (report.read_bytes(), latest.read_bytes()) == before
+
+    run_evaluation(source, output, run_id="separate")
+    assert report.read_bytes() == before[0]
+    assert backend.call_count == 3
+
+
+def test_interrupted_evaluation_keeps_its_report_name(tmp_path: Path, mocker: MockerFixture) -> None:
+    source = tmp_path / "preds.json"
+    dataset = tmp_path / "cases.json"
+    dataset.write_bytes(b'[{"instance_id": "i1"}]')
+    output = tmp_path / "out"
+    source.write_text(json.dumps([dict(_PRED_I1, model_name_or_path="agent.v2")]), encoding="utf-8")
+    backend = mocker.patch("swebench.run_evaluation", side_effect=RuntimeError("interrupted"))
+    with pytest.raises(RuntimeError, match="interrupted"):
+        run_evaluation(source, output, run_id="test")
+    assert not (output / "agent.v2.test.json").exists()
+
+    source.write_text(json.dumps([dict(_PRED_I1, model_name_or_path="agent")]), encoding="utf-8")
+    with pytest.raises(PredictionInputError, match="report"):
+        run_evaluation(source, output, run_id="v2.test", subset=str(dataset))
+    assert not (output / "logs/run_evaluation/v2.test").exists()
+
+    record = output / ".report-owners/agent.v2.test.json"
+    record.write_bytes(b"")
+    with pytest.raises(PredictionInputError, match="report"):
+        run_evaluation(source, output, run_id="v2.test")
+    assert record.read_bytes() == b""
+    backend.assert_called_once()
