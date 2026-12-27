@@ -129,30 +129,34 @@ BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
 fi
+if [[ "$BUILD_DIR" == *$'\n'* ]]; then
+    printf '  %b✗%b Kernel build directory path must not contain newlines\n' "$RED" "$NC" >&2
+    exit 1
+fi
 if [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] \
    && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
-    REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
-    echo -e "  ${GREEN}✓${NC} Kernel build directory: $REAL_PATH"
+    REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
+    printf '  %b✓%b Kernel build directory: %s\n' "$GREEN" "$NC" "$REAL_PATH"
 elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
-    echo -e "  ${RED}✗${NC} Kernel build directory symlink is broken: $BUILD_DIR" >&2
+    printf '  %b✗%b Kernel build directory symlink is broken: %s\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 elif [ -d "$BUILD_DIR" ] && { [ ! -r "$BUILD_DIR" ] || [ ! -x "$BUILD_DIR" ]; }; then
-    echo -e "  ${RED}✗${NC} Kernel build directory is not accessible: $BUILD_DIR" >&2
+    printf '  %b✗%b Kernel build directory is not accessible: %s\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 elif [ -d "$BUILD_DIR" ] && [ -L "$BUILD_DIR/Makefile" ] && [ ! -e "$BUILD_DIR/Makefile" ]; then
-    echo -e "  ${RED}✗${NC} Kernel build Makefile symlink is broken: $BUILD_DIR/Makefile" >&2
+    printf '  %b✗%b Kernel build Makefile symlink is broken: %s/Makefile\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 elif [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ ! -r "$BUILD_DIR/Makefile" ]; then
-    echo -e "  ${RED}✗${NC} Kernel build Makefile is not readable: $BUILD_DIR/Makefile" >&2
+    printf '  %b✗%b Kernel build Makefile is not readable: %s/Makefile\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 elif [ -d "$BUILD_DIR" ]; then
-    echo -e "  ${RED}✗${NC} Kernel build directory is incomplete (missing Makefile): $BUILD_DIR" >&2
+    printf '  %b✗%b Kernel build directory is incomplete (missing Makefile): %s\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 elif [ -e "$BUILD_DIR" ]; then
-    echo -e "  ${RED}✗${NC} Kernel build directory is not a directory: $BUILD_DIR" >&2
+    printf '  %b✗%b Kernel build directory is not a directory: %s\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 else
-    echo -e "  ${RED}✗${NC} Kernel build directory not found: $BUILD_DIR" >&2
+    printf '  %b✗%b Kernel build directory not found: %s\n' "$RED" "$NC" "$BUILD_DIR" >&2
     exit 1
 fi
 
