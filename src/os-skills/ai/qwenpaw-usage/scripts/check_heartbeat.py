@@ -10,10 +10,10 @@ from datetime import datetime, time, timedelta, timezone
 
 MAX_TIMEOUT_SECONDS = 3600
 TARGETS = ("main", "last", "inbox")
-EVERY_RE = re.compile(r"^(?:(?P<hours>\d+)h)?(?:(?P<minutes>\d+)m)?(?:(?P<seconds>\d+)s)?$", re.IGNORECASE)
-CRON_FIELD_RE = re.compile(r"^[\d*\-/,]+$")
+EVERY_RE = re.compile(r"^(?:(?P<hours>\d+)h)?(?:(?P<minutes>\d+)m)?(?:(?P<seconds>\d+)s)?$", re.IGNORECASE | re.ASCII)
+CRON_FIELD_RE = re.compile(r"^[\d*\-/,]+$", re.ASCII)
 DOW_NAMED = r"(?:mon|tue|wed|thu|fri|sat|sun)"
-DOW_FIELD_RE = re.compile(r"^(?:[\d*\-/,]+|" + DOW_NAMED + r"(?:-" + DOW_NAMED + r")?(?:/[\d]+)?)$", re.IGNORECASE)
+DOW_FIELD_RE = re.compile(r"^(?:[\d*\-/,]+|" + DOW_NAMED + r"(?:-" + DOW_NAMED + r")?(?:/[\d]+)?)$", re.IGNORECASE | re.ASCII)
 CRON_FIELD_RANGES = (("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12))
 CRON_DOW_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 TRUE_STRINGS = frozenset(("1", "on", "t", "true", "y", "yes"))
@@ -30,7 +30,7 @@ def _cron_field_in_range(field: str, low: int, high: int) -> bool:
         try:
             if base != "*":
                 first, dash, last = base.partition("-")
-                if not first.isdecimal() or (dash and not last.isdecimal()):
+                if not (first.isascii() and first.isdecimal()) or (dash and not (last.isascii() and last.isdecimal())):
                     return False
                 start = int(first)
                 if dash:
@@ -39,7 +39,7 @@ def _cron_field_in_range(field: str, low: int, high: int) -> bool:
                     return False
             # APScheduler measures a step from the first value to the last.
             # A bare start with a step (20/3) runs through the field maximum.
-            if slash and (not step.isdecimal() or not 1 <= int(step) <= end - start):
+            if slash and (not (step.isascii() and step.isdecimal()) or not 1 <= int(step) <= end - start):
                 return False
         except ValueError:
             # Python can reject very long decimal strings during conversion.

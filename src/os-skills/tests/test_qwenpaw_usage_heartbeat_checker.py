@@ -412,6 +412,18 @@ class CheckerTests(unittest.TestCase):
             self.assertEqual(res.stderr, "")
             self.assertIn("Heartbeat will NOT run:", res.stdout)
 
+    def test_rejects_non_ascii_digits_in_every_and_cron(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_heartbeat_unicode", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for bad in ("١h", "５m", "0 ٩ * * *", "*/５ * * * *", "0 9 * * mon/２"):
+            with self.subTest(every=bad):
+                _sec, err = mod._parse_every(bad)
+                self.assertIsNotNone(err)
+        self.assertFalse(mod._cron_field_in_range("٩", 0, 23))
+        self.assertFalse(mod._cron_field_in_range("*/５", 0, 59))
+
 
 if __name__ == "__main__":
     unittest.main()
