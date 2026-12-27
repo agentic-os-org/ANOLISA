@@ -523,6 +523,39 @@ _MCPORTER_CALL_OPTIONS = {
 }
 
 
+def _mcporter_expression_args(text: str) -> str:
+    """Translate literal call arguments to the existing inline JSON form."""
+    if text.startswith("{"):
+        fields = json.loads(text)
+    else:
+        fields = {}
+        decoder = json.JSONDecoder()
+        key = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*")
+        comma = re.compile(r"\s*,\s*")
+        simple_string = re.compile(r"'([^'\\\r\n]*)'")
+        pos = 0
+        while pos < len(text):
+            match = key.match(text, pos)
+            if not match:
+                raise ValueError("expected a named argument")
+            # Let the decoder consume embedded commas, quotes and nested JSON.
+            literal = simple_string.match(text, match.end())
+            if literal:
+                fields[match[1]], pos = literal[1], literal.end()
+            else:
+                fields[match[1]], pos = decoder.raw_decode(text, match.end())
+            if pos == len(text):
+                break
+            separator = comma.match(text, pos)
+            if not separator:
+                raise ValueError("expected a comma between arguments")
+            pos = separator.end()
+
+    payload = json.dumps(fields, ensure_ascii=False, allow_nan=False)
+    payload.encode("utf-8")
+    return payload
+
+
 def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     """Reconstruct inline fields without executing the command or reading files."""
     payload: dict[str, Any] = {}
@@ -549,7 +582,7 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
                 if value is None or value == "--":
                     break
             if flag not in _MCPORTER_CALL_OPTIONS:
-                named[flag[2:]] = value
+                payload[flag[2:]] = value
             continue
         # The first delimiter owns the rest, including a URL's query string.
         pair = re.fullmatch(r"([^:=]+)(:=|:|=)(.*)", part, re.DOTALL)
@@ -558,7 +591,7 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
             if delimiter == ":" and not value:
                 value = next(tokens, "")
             named[key] = value
-    # mcporter processes named pairs after JSON flags in either order.
+    # MCPorter applies positional pairs after all flags in either order.
     return {**payload, **named}
 
 
@@ -607,6 +640,26 @@ def _mcporter_call_args(argv: list[str]) -> list[str]:
         takes_value = (
             arg.startswith("--") and "=" not in arg and arg not in _MCPORTER_SWITCHES
         )
+
+    if remaining and "(" in remaining[0] and not remaining[0].startswith("-"):
+        selector, _, args = remaining[0].partition("(")
+        if not re.fullmatch(r"claw-eval-[^.\s]+\.[^.\s]+", selector.strip()):
+            return []
+        if not args.endswith(")"):
+            return []
+        try:
+            payload = _mcporter_expression_args(args[:-1].strip())
+        except (ValueError, RecursionError):
+            return []
+        # MCPorter applies the expression after JSON flags, before named pairs.
+        end = remaining.index("--") if "--" in remaining else len(remaining)
+        if any(
+            arg.partition("=")[0] in ("--server", "--mcp", "--tool")
+            for arg in remaining[1:end]
+        ):
+            return []
+        remaining[0] = selector.strip()
+        remaining[end:end] = ["--args", payload]
     return remaining
 
 

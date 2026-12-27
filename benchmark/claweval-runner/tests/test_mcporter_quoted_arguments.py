@@ -25,6 +25,39 @@ from ce_runner.session_trace_converter import convert_session_to_trace
     ("command", "parameters"),
     [
         (
+            (
+                "mcporter --config run.json call 'claw-eval-demo.lookup("
+                """query: "a, b: (c)", ids: ["007", "008"], ok: true)' --output json"""
+            ),
+            {"query": "a, b: (c)", "ids": ["007", "008"], "ok": True},
+        ),
+        (
+            """mcporter 'claw-eval-demo.lookup({"query":"x","limit":2})'""",
+            {"query": "x", "limit": 2},
+        ),
+        (
+            """mcporter call 'claw-eval-demo.lookup(query: "first")' query:last""",
+            {"query": "last"},
+        ),
+        (
+            """mcporter call 'claw-eval-demo.lookup(query: "x")' --args '{"query":"y","n":2}'""",
+            {"query": "x", "n": 2},
+        ),
+        (
+            """mcporter call 'claw-eval-demo.lookup(query: "x")' --query y""",
+            {"query": "x"},
+        ),
+        (
+            '''mcporter call "claw-eval-demo.lookup(query: 'a, b')"''',
+            {"query": "a, b"},
+        ),
+        (
+            """mcporter call lookup --query y --args '{"query":"x"}'""",
+            {"query": "x"},
+        ),
+        ("mcporter call lookup query:x --query y", {"query": "x"}),
+        ("mcporter call 'claw-eval-demo.lookup()'", {}),
+        (
             'mcporter call lookup query:"two words" limit:10',
             {"query": "two words", "limit": "10"},
         ),
@@ -165,6 +198,18 @@ def test_virtual_request_keeps_shell_parameters(
         "mcporter claw-eval-demo.lookup --help",
         "mcporter claw-eval-demo lookup",
         "mcporter list claw-eval-demo.lookup",
+        "mcporter call 'claw-eval-demo.lookup(query: missing)'",
+        "mcporter call 'claw-eval-demo.lookup(query: 1, broken)'",
+        "mcporter call 'claw-eval-demo.lookup(query: fn())'",
+        """mcporter 'claw-eval-demo.lookup("positional")'""",
+        "mcporter 'claw-eval-demo.lookup()' --help",
+        "mcporter 'claw-eval-demo.unknown()'",
+        "mcporter call 'claw-eval-demo.lookup()' --tool missing",
+        "mcporter call 'claw-eval-demo.lookup()' --server other",
+        "mcporter call 'lookup()'",
+        "mcporter call 'other.lookup()'",
+        "mcporter call 'claw-eval-demo.lookup(query: NaN)'",
+        r"""mcporter call 'claw-eval-demo.lookup(query: "\ud800")'""",
         "mcporter other.lookup",
         "mcporter claw-eval-demo.unknown",
         "mcporter lookup",
@@ -199,6 +244,7 @@ def test_unrecognized_commands_keep_only_original_exec_dispatch(
             {"status": "completed", "exitCode": 1},
             500,
         ),
+        ("mcporter call 'claw-eval-demo.lookup()'", {"status": "failed"}, 500),
         ("mcporter claw-eval-demo.lookup", {"status": "failed"}, 500),
         ("mcporter call lookup;", {"status": "completed", "exitCode": 1}, 500),
         ('mcporter call lookup query:"two\nlines"', {"status": "failed"}, 500),
