@@ -9,6 +9,7 @@ prune in separate steps and never executes docker.
 
 import argparse
 import calendar
+import codecs
 import re
 import sys
 
@@ -204,7 +205,17 @@ def main(argv=None):
     except ValueError as error:
         sys.stderr.write("error: %s\n" % error)
         return 2
-    print(render_plan(plan))
+    text = render_plan(plan)
+    # A lossy stream can silently turn 500µs into 500s. Go accepts "us"
+    # for both microsecond spellings, so use it only at the output boundary.
+    encoding = getattr(sys.stdout, "encoding", None)
+    try:
+        codec = codecs.lookup(encoding).name if encoding else None
+    except LookupError:
+        codec = None
+    if codec not in ("utf-8", "utf-8-sig"):
+        text = text.replace("µs", "us").replace("μs", "us")
+    print(text)
     return 0
 
 

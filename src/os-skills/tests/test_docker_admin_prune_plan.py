@@ -11,6 +11,7 @@ must never execute docker itself.
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import shlex
 import shutil
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 SCRIPT = (
@@ -156,6 +158,38 @@ class PrunePlanUnitTests(unittest.TestCase):
                     plan["steps"],
                     ["docker system prune --filter until=" + value],
                 )
+
+    def test_cli_preserves_microseconds_on_redirected_output(self) -> None:
+        cutoff = "1m2\u00b5s3\u03bcs"
+        for encoding, errors, expected in (
+            ("ascii", "ignore", "1m2us3us"),
+            ("ascii", "replace", "1m2us3us"),
+            ("ascii", "strict", "1m2us3us"),
+            ("utf-8", "strict", cutoff),
+            ("utf-8-sig", "strict", cutoff),
+        ):
+            with self.subTest(encoding=encoding, errors=errors):
+                raw = io.BytesIO()
+                with io.TextIOWrapper(raw, encoding=encoding, errors=errors) as stream:
+                    with redirect_stdout(stream):
+                        code = self.planner.main(["--until", cutoff, "--volumes", "--build-cache"])
+                    self.assertEqual(code, 0)
+                    stream.flush()
+                    lines = raw.getvalue().decode(encoding).splitlines()
+                self.assertIn(f"docker system prune --filter until={expected}", lines)
+                self.assertIn(f"docker builder prune --filter until={expected}", lines)
+                self.assertIn("docker volume prune", lines)
+
+    def test_unknown_output_encoding_only_changes_printed_units(self) -> None:
+        class CustomStream(io.StringIO):
+            encoding = "unknown-codec"
+
+        for stream in (io.StringIO(), CustomStream()):
+            with self.subTest(encoding=stream.encoding), redirect_stdout(stream):
+                self.assertEqual(self.planner.main(["--until", "500\u00b5s"]), 0)
+                self.assertIn("docker system prune --filter until=500us", stream.getvalue().splitlines())
+        plan = self.planner.build_plan(until="500\u00b5s")
+        self.assertIn("until=500\u00b5s", self.planner.render_plan(plan))
 
     def test_render_plan_keeps_inventory_and_steps_ordered(self) -> None:
         plan = self.planner.build_plan(until="24h", volumes=True)
