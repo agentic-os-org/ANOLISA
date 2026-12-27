@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import unicodedata
 from collections.abc import Sequence
@@ -193,6 +194,9 @@ def cached_diff(
         work_dir=resolved_work_dir,
         config=(
             ("core.quotepath", "off"),
+            # A personal order file can be relative to another checkout.
+            # An empty order file keeps Git's default order for predictions.
+            ("diff.orderFile", os.devnull),
             # With zero context, git apply can silently append a mid-file insertion.
             ("diff.context", "3"),
             # Submitted patches must keep the ``a/`` and ``b/`` prefixes that

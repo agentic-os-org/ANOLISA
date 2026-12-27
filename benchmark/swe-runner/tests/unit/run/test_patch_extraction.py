@@ -48,6 +48,28 @@ def _init_repo(repo: Path) -> str:
 
 
 class TestExtractPatch:
+    @pytest.mark.parametrize("present", [False, True], ids=["missing", "custom"])
+    def test_prediction_ignores_personal_diff_order(self, tmp_path: Path, present: bool) -> None:
+        repo = tmp_path / "project"
+        base = _init_repo(repo)
+        order = ".git/info/diff-order"
+        if present:
+            (repo / order).write_bytes(b"z.py\n")
+        _run_git(repo, "config", "diff.orderFile", order)
+        (repo / "foo.py").write_text("print('fixed')\n", encoding="utf-8")
+        (repo / "z.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+        patch = extract_patch(repo, base_revision=base)
+
+        assert patch is not None
+        assert patch.index(_SAMPLE_DIFF_FRAGMENT) < patch.index("diff --git a/z.py b/z.py")
+        assert _run_git(repo, "config", "--get", "diff.orderFile").stdout.strip() == order
+        checkout = tmp_path / "checkout"
+        _run_git(repo, "worktree", "add", "--quiet", "--detach", str(checkout), base)
+        subprocess.run(["git", "-C", str(checkout), "apply", "-"], input=patch.encode(), check=True)
+        assert (checkout / "foo.py").read_text(encoding="utf-8") == "print('fixed')\n"
+        assert (checkout / "z.py").read_text(encoding="utf-8") == "VALUE = 7\n"
+
     def test_extract_patch_respects_git_exclude_for_openclaw_workspace_files(self, tmp_path: Path) -> None:
         base_revision = _init_repo(tmp_path)
         info_dir = tmp_path / ".git" / "info"

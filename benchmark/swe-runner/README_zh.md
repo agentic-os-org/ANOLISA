@@ -151,6 +151,10 @@ lockfiles）和文档（`docs/**`、`doc/**`、`*.md`、`*.rst`），与根目�
 一致。根目录行为、二进制与 gitlink 剥离以及 `REPO_EXCLUDE_RULES` 均保持
 不变。
 
+提取 `model_patch` 时，运行器使用 Git 默认的文件顺序。如果个人配置中的
+`diff.orderFile` 指向实例工作区里不存在的文件，仍可正常提取补丁。
+此设置只在提取时被忽略，原有 Git 配置保持不变。
+
 ### 数据集
 
 `--subset` 支持四个内置别名：
