@@ -1002,6 +1002,35 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual((summary["success_count"], summary["failed_count"]), (0, 2))
             self.assertEqual([r["status"] for r in summary["results"]], ["failed", "failed"])
 
+    def test_templates_do_not_supply_a_guide_article_or_its_instructions(self) -> None:
+        html = (
+            '<template><h1>Preview</h1><div class="markdown-body">Draft</div></template>'
+            '<h1>Install</h1><div class="markdown-body"><p>Actual steps</p>'
+            '<template><p>Placeholder</p></template></div>'
+        )
+        data = self.crawl_docs.extract_markdown(html, "/guide")
+        self.assertIsNotNone(data)
+        self.assertEqual(data["title"], "Install")
+        self.assertEqual(data["content"], "Actual steps")
+
+    def test_template_image_alone_does_not_replace_cached_instructions(self) -> None:
+        html = '<div class="markdown-body"><template><img src="/preview.png"></template></div>'
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(self.crawl_docs, "_convert_guide", return_value="![](preview)") as convert,
+        ):
+            ref_dir = Path(tmp)
+            cached = ref_dir / "faq.md"
+            cached.write_bytes(CACHED_VALID_MD.encode("utf-8"))
+            summary = self._crawl(
+                ref_dir,
+                [("faq", "/zh/alinux/faq")],
+                {"https://help.aliyun.com/zh/alinux/faq": self._response(200, html, "OK")},
+            )
+            self.assertEqual(cached.read_bytes(), CACHED_VALID_MD.encode("utf-8"))
+            convert.assert_not_called()
+            self.assertEqual(summary["results"][0]["status"], "failed")
+
     def test_separator_only_article_does_not_replace_cached_instructions(self) -> None:
         html = '<h1>FAQ</h1><div class="markdown-body"><hr><br><p> </p></div>'
         with tempfile.TemporaryDirectory() as tmp:

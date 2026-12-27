@@ -643,6 +643,11 @@ def extract_markdown(html, url, final_url=None):
     html = html.replace("\r\n", "\n").replace("\r", "\n")
     soup = BeautifulSoup(html, 'html.parser')
 
+    # Inert templates can contain a full article skeleton or a placeholder
+    # image. Remove them before selecting the page metadata and article.
+    for template in reversed(soup.find_all("template")):
+        template.decompose()
+
     # 提取标题
     title = _extract_document_title(soup)
 
