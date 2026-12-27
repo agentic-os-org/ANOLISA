@@ -50,6 +50,7 @@ def run_mdadm_config(
     uid: int = 0,
     dracut_fail: bool = False,
     custom_stubs: dict[str, str] | None = None,
+    reference: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str], list[str], list[str]]:
     bindir = root / "bin"
     bindir.mkdir(exist_ok=True)
@@ -99,9 +100,12 @@ def run_mdadm_config(
     }
     if extra_env:
         env.update(extra_env)
+    command = [bash, SCRIPT.as_posix(), *args]
+    if reference is not None:
+        command = [bash, "-c", reference.replace("/etc/mdadm.conf", env["MDADM_CONFIG_FILE"])]
     proc = subprocess.run(
-        [bash, SCRIPT.as_posix(), *args],
-        cwd=str(root),
+        command,
+        cwd=SCRIPT.parents[1] if reference is not None else root,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -313,6 +317,7 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
                 mdadm_output=scan,
             )
             after_retry = config.read_text(encoding="utf-8")
+            self.assertEqual((config.parent / "mdadm.conf.bak").read_text(), original)
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(dracut_calls, ["-f"])
         self.assertIn("MAILADDR admin@example.com", after_failure)
@@ -322,6 +327,30 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertEqual(dracut_calls2, ["-f"])
         self.assertIn("MAILADDR admin@example.com", after_retry)
         self.assertEqual(after_retry.count("ARRAY /dev/md1 metadata=1.2 UUID=def"), 1)
+
+    def test_unchanged_scan_only_rebuilds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "mdadm.conf"
+            scan = "ARRAY /dev/md0 metadata=1.2 UUID=abc"
+            write_text_lf(config, scan)
+            tmpdir = root / "tmp"
+            tmpdir.mkdir()
+            proc, _, dracut, calls = run_mdadm_config(
+                root,
+                self.bash,
+                "--config",
+                config.as_posix(),
+                uid=1000,
+                mdadm_output=scan,
+                extra_env={"TMPDIR": tmpdir.as_posix()},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(list(tmpdir.iterdir()), [])
+            self.assertEqual(config.read_text(), scan)
+            self.assertFalse((root / "mdadm.conf.bak").exists())
+            self.assertFalse(any(call.startswith(("cp ", "tee ", "mv ")) for call in calls))
+            self.assertEqual(dracut, ["-f"])
 
     def test_initramfs_command_does_not_expand_globs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -355,7 +384,7 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertEqual(dracut_calls, [])
         self.assertEqual(sudo_calls, [])
 
-    def test_documented_reference_block_preserves_entries(self) -> None:
+    def reference_block(self) -> str:
         if not REFERENCE.is_file():
             self.skipTest(f"missing reference: {REFERENCE}")
         text = REFERENCE.read_text(encoding="utf-8")
@@ -364,94 +393,47 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         block_start = text.index("```bash", start) + len("```bash")
         block_end = text.index("```", block_start)
         block = text[block_start:block_end].strip()
-        self.assertIn("sudo dracut -f", block)
-        self.assertIn("grep -qxF", block)
+        return block
 
+    def test_documented_reference_block_preserves_entries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            config = root / "etc" / "mdadm.conf"
-            config.parent.mkdir(parents=True)
+            config = root / "mdadm.conf"
             original = (
                 "MAILADDR admin@example.com\n"
                 "PROGRAM /usr/sbin/mdadm-event\n"
                 "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
+                "# keep this comment"
             )
             write_text_lf(config, original)
-            bindir = root / "bin"
-            bindir.mkdir()
-            mdadm_log = root / "mdadm.log"
-            dracut_log = root / "dracut.log"
-            sudo_log = root / "sudo.log"
-            mdadm_output_file = root / "mdadm_output.txt"
-            write_text_lf(
-                mdadm_output_file,
-                "ARRAY /dev/md0 metadata=1.2 UUID=abc\n"
-                "ARRAY /dev/md1 metadata=1.2 UUID=def\n",
+            added = "ARRAY /dev/md1 metadata=1.2 UUID=def"
+            scan = "ARRAY /dev/md0 metadata=1.2 UUID=abc\n" + added + "\n"
+            for _ in range(2):
+                proc, mdadm, dracut, sudo = run_mdadm_config(
+                    root, self.bash, mdadm_output=scan, reference=self.reference_block(),
+                    extra_env={"MDADM_CONFIG_FILE": config.as_posix()},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(mdadm, ["--detail --scan"])
+                self.assertEqual(dracut, ["-f"])
+                self.assertEqual(config.read_text(), original + "\n" + added + "\n")
+                self.assertIn("bash scripts/mdadm-config.sh", sudo)
+                self.assertEqual((root / "mdadm.conf.bak").read_text(), original)
+
+    def test_failed_scan_in_reference_cannot_publish_partial_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "mdadm.conf"
+            write_text_lf(config, "# existing\n")
+            proc, _, dracut, _ = run_mdadm_config(
+                root, self.bash, reference=self.reference_block(),
+                extra_env={"MDADM_CONFIG_FILE": config.as_posix()},
+                custom_stubs={"mdadm": "#!/bin/sh\necho 'ARRAY /dev/md9 UUID=partial'\nexit 17\n"},
             )
-            write_executable(
-                bindir / "mdadm",
-                "#!/bin/sh\n"
-                'printf "%s\\n" "$*" >> "$MDADM_LOG"\n'
-                'cat "$MDADM_OUTPUT_FILE"\n',
-            )
-            write_executable(
-                bindir / "dracut",
-                "#!/bin/sh\n"
-                'printf "%s\\n" "$*" >> "$DRACUT_LOG"\n',
-            )
-            write_executable(
-                bindir / "sudo",
-                "#!/bin/sh\n"
-                'printf "%s\\n" "$*" >> "$SUDO_LOG"\n'
-                'exec "$@"\n',
-            )
-            script = block.replace("/etc/mdadm.conf", config.as_posix())
-            env = {
-                "PATH": bindir.as_posix() + os.pathsep + os.environ.get("PATH", ""),
-                "HOME": root.as_posix(),
-                "MDADM_LOG": mdadm_log.as_posix(),
-                "DRACUT_LOG": dracut_log.as_posix(),
-                "SUDO_LOG": sudo_log.as_posix(),
-                "MDADM_OUTPUT_FILE": mdadm_output_file.as_posix(),
-                "LC_ALL": "C",
-                "TERM": "dumb",
-            }
-            proc = subprocess.run(
-                [self.bash, "-c", script],
-                cwd=str(root),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-            )
-            content = config.read_text(encoding="utf-8")
-            proc2 = subprocess.run(
-                [self.bash, "-c", script],
-                cwd=str(root),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-            )
-            content2 = config.read_text(encoding="utf-8")
-            dracut_calls = read_log(dracut_log)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc2.returncode, 0, proc2.stderr)
-        self.assertEqual(dracut_calls, ["-f", "-f"])
-        for expected in (
-            "MAILADDR admin@example.com",
-            "PROGRAM /usr/sbin/mdadm-event",
-            "ARRAY /dev/md0 metadata=1.2 UUID=abc",
-            "ARRAY /dev/md1 metadata=1.2 UUID=def",
-        ):
-            self.assertIn(expected, content)
-            self.assertIn(expected, content2)
-        self.assertEqual(content.count("ARRAY /dev/md1 metadata=1.2 UUID=def"), 1)
-        self.assertEqual(content2.count("ARRAY /dev/md1 metadata=1.2 UUID=def"), 1)
+            self.assertEqual(proc.returncode, 17, proc.stderr)
+            self.assertEqual(dracut, [])
+            self.assertEqual(config.read_text(), "# existing\n")
+            self.assertFalse((root / "mdadm.conf.bak").exists())
 
     def test_empty_scan_fails_without_rebuilding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
