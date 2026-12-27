@@ -122,7 +122,8 @@ redis-cli --version
 # to the user, not a password guessing exercise.
 redis-cli --raw PING
 
-# If that fails, check whether a local server exists before asking anything
+# MISCONF on PING is a server reply. Check persistence below.
+# For a connection failure, check whether a local server exists.
 command -v redis-server systemctl 2>/dev/null
 systemctl is-active redis redis-server valkey 2>/dev/null
 
@@ -141,11 +142,12 @@ never `-a` on the command line.
 
 If `CONFIG` is unavailable (`NOPERM`, or `ERR unknown command 'CONFIG'`
 because it was renamed or ACL-denied - common on hardened or managed
-instances), take the same facts from `INFO` instead: `INFO server` carries
-`config_file` and `executable`, `INFO memory` carries `maxmemory` and
-`maxmemory_policy`, `INFO persistence` carries the appendonly/fsync state.
-Degrade to those and ask the user for the config file path; do not treat
-the missing command as an obstacle to work around.
+instances), use the facts available from `INFO`. Check `INFO server` for
+`config_file` and `executable`, `INFO memory` for `maxmemory` and
+`maxmemory_policy`, and `INFO persistence` for `aof_enabled`. Leave the
+`appendfsync` policy, `save` schedule and `stop-writes-on-bgsave-error`
+setting unknown until confirmed. Ask the user for the effective settings
+instead of trying to bypass the restriction.
 
 ---
 
@@ -280,8 +282,9 @@ act on confirmation only.
 ## Persistence and fork health
 
 ```bash
-# RDB and AOF status in one view
-redis-cli --raw INFO persistence | grep -E 'rdb_last_save_time|rdb_last_bgsave_status|rdb_changes_since_last_save|rdb_last_bgsave_time_sec|aof_enabled|aof_last_write_status|aof_last_bgrewrite_status|aof_current_size|aof_base_size|loading:'
+# One section includes both ongoing jobs and the last completed results
+redis-cli --raw INFO persistence
+redis-cli --raw CONFIG GET save stop-writes-on-bgsave-error
 
 # Fork cost - the single most common latency source on save/rewrite
 redis-cli --raw INFO stats | grep -E 'latest_fork_usec|total_forks'
@@ -339,15 +342,19 @@ remote (`6`), so the directory is not passed to the client's `df` by mistake.
 
 Reading it:
 
-- `rdb_last_bgsave_status: err` means the last `BGSAVE` failed - check the
-  logfile path (`CONFIG GET logfile`) and disk space before anything else;
-  a failed snapshot is silent data-risk, report it prominently. With the
-  default `stop-writes-on-bgsave-error yes`, every write is then rejected
-  with `MISCONF` - the write outage and the save failure are the same
-  incident. Fix the save failure; never just disable the guard.
-- `aof_last_write_status: err` (or `aof_last_bgrewrite_status: err`) means
-  AOF writes are failing - on `appendfsync everysec` this also means
-  potential fsync stalls (`INFO persistence: aof_delayed_fsync`).
+- `rdb_last_bgsave_status:err` means the last background save failed.
+  Report the snapshot risk even if writes still work. The RDB guard
+  rejects writes with `MISCONF` only with a non-empty `save` schedule and
+  `stop-writes-on-bgsave-error yes`. Check the error text, server log
+  (`CONFIG GET logfile`), disk space and permissions. Fix the save
+  failure. Never disable the guard or issue a test write to diagnose it.
+- With `aof_enabled:1`, `aof_last_write_status:err` signals a write or
+  fsync error. Check the log promptly. A rising `aof_delayed_fsync`
+  counter indicates delays with `appendfsync everysec`.
+- `aof_last_bgrewrite_status:err` means the last rewrite failed. Redis can
+  still append to the active AOF. Report the write status separately and
+  check disk headroom for continued growth. A successful write status
+  alone cannot confirm a successful rewrite.
 - `latest_fork_usec` above ~100ms (rule of thumb: fork cost grows with
   used_memory) predicts event-loop stalls on every `BGSAVE`/`BGREWRITEAOF`;
   the host-level fix (THP, overcommit) belongs to `ktuner` - report, don't
@@ -427,7 +434,7 @@ entirely (see scope rules above).
 | Replica lag growing | `INFO replication` on primary and replica | Identify IO vs apply bottleneck; topology changes are confirmed writes |
 | `master_link_status:down` | `INFO replication` on replica + `SENTINEL get-master-addr-by-name` | Report staleness and Sentinel view; no autonomous re-pointing |
 | RDB save failing | `rdb_last_bgsave_status` + `CONFIG GET dir` + `df -h` | Disk space / permissions first; `SAVE` is refused, `BGSAVE` proposed |
-| Writes suddenly all failing with `MISCONF` | `INFO persistence` `rdb_last_bgsave_status` | `stop-writes-on-bgsave-error` rejects writes after a failed BGSAVE; fix the save failure, never disable the guard to "restore" writes |
+| `MISCONF` on writes or `PING` | Exact error text, `INFO persistence`, `CONFIG GET save stop-writes-on-bgsave-error` | Distinguish RDB save failures from AOF write errors. Fix the underlying failure and keep the guard enabled |
 | Fragmentation ratio > 1.5 | `INFO memory` + stable-memory check | Report; `MEMORY PURGE` is a confirmed write; host swap (<1.0) is `ktuner` scope |
 | Auth failure in step zero | `redis-cli PING` NOAUTH error | Ask the user for `REDISCLI_AUTH`; no guessing, no `-a` |
 
