@@ -2,6 +2,8 @@
 
 set -euo pipefail
 
+# shellcheck source=lib-discover.sh
+source "$(dirname "$0")/lib-discover.sh"
 # shellcheck source=lib-openclaw.sh
 source "$(dirname "$0")/lib-openclaw.sh"
 
@@ -9,7 +11,6 @@ OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
 OPENCLAW_HOME="${OPENCLAW_HOME%/}"
-OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 SKILL_DST="${OPENCLAW_STATE_DIR%/}/skills/ws-ckpt"
 PLUGIN_ID="ws-ckpt"
@@ -19,6 +20,7 @@ if [[ "$OPENCLAW_CONFIG" == "~" || "$OPENCLAW_CONFIG" == "~/"* ]]; then
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
+    OPENCLAW_BIN="${OPENCLAW_BIN:-openclaw}"
     echo "DRY-RUN: probe '$OPENCLAW_BIN --version' before config cleanup"
     echo "DRY-RUN: when the detected version and root config permit safe writes, run 'env -u OPENCLAW_HOME OPENCLAW_STATE_DIR=$OPENCLAW_STATE_DIR $OPENCLAW_BIN plugins uninstall $PLUGIN_ID --force'"
     echo "DRY-RUN: rm -rf ${OPENCLAW_STATE_DIR%/}/extensions/ws-ckpt/"
@@ -30,7 +32,8 @@ fi
 
 openclaw_config_mutation_ok=0
 unsafe_cleanup_reason=""
-if command -v "$OPENCLAW_BIN" &>/dev/null; then
+if openclaw_cli="$(find_cli openclaw "$OPENCLAW_STATE_DIR" "${OPENCLAW_BIN:-}")"; then
+    OPENCLAW_BIN="$openclaw_cli"
     if ! probe_openclaw_compat "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR"; then
         unsafe_cleanup_reason="$OPENCLAW_COMPAT_ERROR"
     elif [ "$OPENCLAW_COMPAT_MODE" = "plain-json" ] \
@@ -49,7 +52,7 @@ if command -v "$OPENCLAW_BIN" &>/dev/null; then
         echo "WARN: skipping OpenClaw plugin unregister and allowlist cleanup: $unsafe_cleanup_reason. If OpenClaw is still in use, remove its ws-ckpt plugin registration and ws-ckpt-* entries from tools.allow/tools.alsoAllow manually, or upgrade OpenClaw and re-run this uninstall." >&2
     fi
 else
-    echo "WARN: openclaw CLI ('$OPENCLAW_BIN') not found; skipping plugin unregister and allowlist cleanup. If OpenClaw is still in use, remove its ws-ckpt plugin registration and ws-ckpt-* entries from tools.allow/tools.alsoAllow manually, or re-run this uninstall with the CLI on PATH." >&2
+    echo "WARN: openclaw CLI ('${OPENCLAW_BIN:-openclaw}') not found; skipping plugin unregister and allowlist cleanup. If OpenClaw is still in use, remove its ws-ckpt plugin registration and ws-ckpt-* entries from tools.allow/tools.alsoAllow manually, or re-run this uninstall with the CLI on PATH." >&2
 fi
 rm -rf "${OPENCLAW_STATE_DIR%/}/extensions/ws-ckpt/"
 echo "openclaw ws-ckpt plugin files removed"

@@ -6,7 +6,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib-discover.sh"
 
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-HERMES_BIN="${HERMES_BIN:-}"
+HERMES_BIN="$(find_cli hermes "$HERMES_HOME" "${HERMES_BIN:-}" || true)"
 HERMES_SKILLS_DIR="${HERMES_SKILLS_DIR:-${HERMES_HOME%/}/skills}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 PLUGIN_DST="${HERMES_HOME%/}/plugins/ws-ckpt"
@@ -47,10 +47,6 @@ reserve_backup_slot() {
         suffix=$((suffix + 1))
     done
 }
-
-if [ -z "$HERMES_BIN" ]; then
-    HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
-fi
 
 # 1. Try plugin install (preferred)
 if PLUGIN_SRC=$(find_plugin_src hermes); then
@@ -95,7 +91,7 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
         if [ -n "$backup_dst" ]; then
             echo "DRY-RUN: preserve existing ws-ckpt path at $backup_dst (automatic rollback on link failure)"
         fi
-        if [ -n "$HERMES_BIN" ] && [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
+        if [ -n "$HERMES_BIN" ]; then
             echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} timeout --kill-after=5s 30s $HERMES_BIN plugins enable ws-ckpt"
         else
             echo "DRY-RUN: hermes CLI not found; plugin would need manual enable"
@@ -155,7 +151,7 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
             exit "$ln_rc"
         fi
     fi
-    if [ -n "$HERMES_BIN" ] && [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
+    if [ -n "$HERMES_BIN" ]; then
         # Gateway reload can stall; bound even a CLI that ignores SIGTERM.
         HERMES_HOME="${HERMES_HOME%/}" timeout --kill-after=5s 30s "$HERMES_BIN" plugins enable ws-ckpt || {
             echo "Warning: hermes plugins enable failed or timed out; enable ws-ckpt manually." >&2
