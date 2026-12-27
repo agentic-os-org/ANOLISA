@@ -75,6 +75,8 @@ git bundle verify "$BUNDLE_FILE"
 
 ## 数据库备份
 
+以下压缩示例从 `backup-restore` 技能目录运行，需安装对应数据库客户端、Bash、gzip 和 GNU coreutils。`scripts/dump_sql_gzip.sh` 在目标目录内写入临时文件，导出和压缩都成功后才用硬链接发布权限为 `0600` 的归档。文件系统须支持硬链接；若同名文件已存在，命令失败并保留原文件。请检查退出状态，不能仅凭 gzip 文件可解压判断导出完整。
+
 ### MySQL / MariaDB
 
 > 以下为基础示例。涉及一致性语义（`--single-transaction` 与 FTWRL 的
@@ -87,13 +89,11 @@ DB_USER="root"
 DEST="/backups/db"
 mkdir -p "$DEST"
 
-# 备份单个数据库
-mysqldump -u "$DB_USER" -p "$DB_NAME" \
-    | gzip > "${DEST}/mysql_${DB_NAME}_$(date +%Y%m%d_%H%M%S).sql.gz"
-
-# 备份所有数据库
-mysqldump -u root -p --all-databases \
-    | gzip > "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz"
+# 先备份单个数据库，成功后再备份所有数据库
+bash scripts/dump_sql_gzip.sh "${DEST}/mysql_${DB_NAME}_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    mysqldump -u "$DB_USER" -p "$DB_NAME" &&
+bash scripts/dump_sql_gzip.sh "${DEST}/mysql_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    mysqldump -u root -p --all-databases
 ```
 
 ### SQLite
@@ -110,13 +110,11 @@ sqlite3 /path/to/database.db \
 DEST="/backups/db"
 mkdir -p "$DEST"
 
-# 备份单个数据库
-pg_dump -U postgres myapp \
-    | gzip > "${DEST}/pg_myapp_$(date +%Y%m%d_%H%M%S).sql.gz"
-
-# 备份所有数据库
-pg_dumpall -U postgres \
-    | gzip > "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz"
+# 先备份单个数据库，成功后再备份所有数据库
+bash scripts/dump_sql_gzip.sh "${DEST}/pg_myapp_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    pg_dump -U postgres myapp &&
+bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
+    pg_dumpall -U postgres
 ```
 
 ---
@@ -167,12 +165,18 @@ git remote set-url origin <原始远程地址>
 > 安全检查清单为准。
 
 ```bash
-# 恢复前建议先备份当前数据库（避免误操作）
-mysqldump -u root -p "$DB_NAME" | gzip > /tmp/pre_restore_backup.sql.gz
-
-# 从压缩备份恢复
-gunzip -c /backups/db/mysql_myapp_20240315.sql.gz \
-    | mysql -u root -p "$DB_NAME"
+# 从 backup-restore 技能目录运行，确认目标数据库和备份文件后再执行
+(
+    set -o pipefail
+    DEST="/backups/db"
+    SOURCE="$DEST/mysql_myapp_20240315.sql.gz"
+    : "${DB_NAME:?请先设置并确认目标数据库 DB_NAME}"
+    gzip -t -- "$SOURCE" || exit 1
+    # 恢复前先备份当前数据库。导出、压缩或发布失败时停止。
+    bash scripts/dump_sql_gzip.sh "$DEST/pre_restore_$(date +%Y%m%d_%H%M%S).sql.gz" \
+        mysqldump -u root -p "$DB_NAME" || exit 1
+    gunzip -c -- "$SOURCE" | mysql -u root -p "$DB_NAME"
+)
 ```
 
 ### PostgreSQL 恢复
