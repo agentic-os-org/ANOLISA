@@ -439,7 +439,7 @@ mount -a                           # 重启前验证 fstab 是否有效
 | `ALREADY_ENABLED` 防火墙错误                | 端口或服务已在防火墙中开放                 | 检查现有规则 `firewall-cmd --list-all`，忽略此警告或先移除再添加                        |
 | 脚本意外退出且无错误消息                      | `set -e` 被返回非零的命令触发            | 添加 `\|\|` 逻辑或确保命令失败时不会退出,或使用 `set +e` 临时禁用错误退出               |
 | `No package <name> available`               | 软件包不存在或软件源未启用                 | 检查软件包名称，使用 `yum search` 搜索，检查软件源配置 `yum repolist`                 |
-| nmcli 连接修改后未生效                        | 需要重新启用连接                           | 运行 `sudo nmcli connection up "连接名"` 或 `sudo nmcli connection reload`            |
+| nmcli 连接修改后未生效                        | 连接配置还未应用到设备                     | 确认有恢复途径后运行 `sudo nmcli connection up "连接名"`。若手动编辑了连接文件，先用 `sudo nmcli connection reload` 重读 |
 
 ---
 
