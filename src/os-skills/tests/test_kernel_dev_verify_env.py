@@ -110,6 +110,15 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
         build_dir.symlink_to(not_a_dir)
     elif build_dir_mode == "empty_dir":
         build_dir.mkdir()
+    elif build_dir_mode == "broken_makefile_symlink":
+        build_dir.mkdir()
+        (build_dir / "Makefile").symlink_to(root / "usr" / "src" / "missing-Kbuild")
+    elif build_dir_mode == "makefile_directory":
+        build_dir.mkdir()
+        (build_dir / "Makefile").mkdir()
+    elif build_dir_mode == "no_symvers":
+        build_dir.mkdir()
+        (build_dir / "Makefile").write_text("# stub kbuild\n", encoding="utf-8")
     elif build_dir_mode == "missing":
         pass
     else:
@@ -119,12 +128,31 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
 
 
 def run_verify_env(
-    root: Path, bash: str, *, build_dir_mode: str, probe=None, empty_module=False
+    root: Path,
+    bash: str,
+    *,
+    build_dir_mode: str,
+    probe=None,
+    empty_module=False,
+    make_log=None,
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
     if empty_module:
         make = bindir / "make"
         make.write_text(make.read_text().replace("echo module >", ": >"))
+    if make_log is not None:
+        make = bindir / "make"
+        make.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            '  echo "GNU Make 4.3"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'printf "%s\\n" "$*" >> "{make_log}"\n'
+            "echo module > test_module.ko\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
     if probe is not None:
         # Only override --version: a successful mock build must not hide a bad probe.
         tool, banner, status = probe
@@ -274,6 +302,46 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertNotIn("Build directory exists:", proc.stdout)
         self.assertIn("Build directory not found:", proc.stdout)
+
+    def test_invalid_build_dir_skips_test_compilation(self) -> None:
+        for mode, expected in (
+            ("dangling_symlink", "Build directory symlink is broken:"),
+            ("symlink_to_file", "Build directory is not a directory:"),
+            ("empty_dir", "Kbuild Makefile missing"),
+            ("missing", "Build directory not found:"),
+            ("broken_makefile_symlink", "Kbuild Makefile symlink is broken"),
+            ("makefile_directory", "Kbuild Makefile missing"),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                proc = run_verify_env(Path(tmp).resolve(), self.bash, build_dir_mode=mode)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(expected, proc.stdout)
+                self.assertIn("Skipping test compilation (build directory path invalid)", proc.stdout)
+                self.assertNotIn("Test module compiled successfully", proc.stdout)
+                self.assertNotIn("Test module compilation failed", proc.stdout)
+
+    def test_missing_module_symvers_still_compiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_verify_env(Path(tmp).resolve(), self.bash, build_dir_mode="no_symvers")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Module.symvers missing", proc.stdout)
+        self.assertIn("Test module compiled successfully", proc.stdout)
+
+    def test_invalid_build_dir_does_not_invoke_make(self) -> None:
+        for mode in (
+            "dangling_symlink",
+            "symlink_to_file",
+            "empty_dir",
+            "missing",
+            "broken_makefile_symlink",
+            "makefile_directory",
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                log = root / "make.log"
+                proc = run_verify_env(root, self.bash, build_dir_mode=mode, make_log=log)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertFalse(log.exists(), f"make invoked for {mode}")
 
     def test_failed_optional_tool_probes_warn_instead_of_passing(self) -> None:
         for tool, banner, status in (
