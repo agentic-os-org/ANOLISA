@@ -464,7 +464,9 @@ QwenPaw 安装步骤。记下脚本打印的备份路径以便取回个人文件
 ### DeepSeek Harness 插件
 
 DSH 原生 Bundle 默认关闭 PreTool RTK（`rtkEnabled: false`），设置 `rtkEnabled: true` 可按需
-开启阻止后建议式重试；在 `tools/post-execute` 阶段把可替换的单文本工具结果——以及非 `isError`、
+开启阻止后建议式重试。同一 Agent 原样执行建议命令时，DSH 保留重试的调用 ID。
+适配器把原调用 ID 传给 Core，以便匹配 RTK 回执，判断是否继续压缩 RTK 未改动的输出。
+在 `tools/post-execute` 阶段，适配器把可替换的单文本工具结果——以及非 `isError`、
 无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 交给 Tokenless
 PostTool Core。内容检测、JSON 格式压紧、错误日志压缩、TOON 选择与最终接受均由 Core
 负责；环境错误归因已下线，压缩开启且失败结果可替换时只返回优化后的输出。缩减结果包含 Retrieve Marker 时，模型可以通过已有 Shell Tool 执行其中的

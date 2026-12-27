@@ -438,8 +438,11 @@ function postToolRequest(
   if (typeof exec.agent?.id === 'string' && exec.agent.id.length > 0) {
     attribution.session_id = exec.agent.id
   }
-  if (typeof exec.callId === 'string' && exec.callId.length > 0) {
-    attribution.tool_use_id = exec.callId
+  // Core registered the receipt under the suggestion's PreTool ID. DSH
+  // keeps its new call ID for the retry and its own audit trail.
+  const callId = extra.suggestion?.callId ?? exec.callId
+  if (typeof callId === 'string' && callId.length > 0) {
+    attribution.tool_use_id = callId
   }
   const input = {
     result_kind: resultKind,
@@ -447,7 +450,7 @@ function postToolRequest(
     content,
     status,
     content_origin: origin,
-    output_optimization: 'none',
+    output_optimization: extra.suggestion ? 'rtk' : 'none',
     capabilities: {
       replace_output: replaceOutput,
       recovery: { kind: retrievalAvailable ? "shell" : "none" },
@@ -526,10 +529,10 @@ export function apply(ctx, config = {}) {
     if (response?.action !== 'block_and_suggest' || response.output_optimization !== 'rtk'
       || typeof rewritten !== 'string' || rewritten === command) return decision
     let commands = suggestedCommands.get(exec.agent)
-    if (!commands) suggestedCommands.set(exec.agent, commands = new Set())
+    if (!commands) suggestedCommands.set(exec.agent, commands = new Map())
     commands.delete(rewritten)
-    if (commands.size >= 1024) commands.delete(commands.values().next().value)
-    commands.add(rewritten)
+    if (commands.size >= 1024) commands.delete(commands.keys().next().value)
+    commands.set(rewritten, { callId: exec.callId })
     // DSH records and freezes arguments before this hook. Preserve that audit
     // boundary and let the model submit the suggested command as a new call.
     return { kind: 'deny', reason: `[tokenless:rewrite] Re-execute as: ${rewritten}` }
@@ -537,9 +540,11 @@ export function apply(ctx, config = {}) {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     // Consume even when a later policy rejects the result or the call aborts.
-    const rtkOutput = exec.agent && COMMAND_TOOLS.has(exec.name.toLowerCase())
-      && exec.parent === undefined
-      && suggestedCommands.get(exec.agent)?.delete(exec.arguments?.command)
+    const commands = suggestedCommands.get(exec.agent)
+    const command = exec.arguments?.command
+    const suggestion = exec.parent === undefined && COMMAND_TOOLS.has(exec.name.toLowerCase())
+      && commands?.get(command)
+    if (suggestion) commands.delete(command)
     // DSH post-execute is a waterfall; later policies own the final projection.
     const decision = await next()
     if (decision.kind !== 'accept' || exec.signal?.aborted) return decision
@@ -594,12 +599,9 @@ export function apply(ctx, config = {}) {
         contentOrigin(exec.name),
         true,
         retrieveResult ? 'retrieve' : 'tool',
-        !retrieveResult && tokenlessRetrieveCommandAvailable(config),
+        !suggestion && !retrieveResult && tokenlessRetrieveCommandAvailable(config),
+        { suggestion },
       )
-      if (rtkOutput) {
-        request.input.output_optimization = 'rtk'
-        request.input.capabilities.recovery = { kind: 'none' }
-      }
       const response = await runOperation(request, exec, config)
       if (response?.disposition !== 'applied' || typeof response.output !== 'string') {
         return decision
@@ -656,13 +658,9 @@ export function apply(ctx, config = {}) {
         contentOrigin(exec.name),
         true,
         'tool',
-        !rtkOutput && tokenlessRetrieveCommandAvailable(config),
-        { exitCode: parsedExit },
+        !suggestion && tokenlessRetrieveCommandAvailable(config),
+        { exitCode: parsedExit, suggestion },
       )
-      if (rtkOutput) {
-        request.input.output_optimization = 'rtk'
-        request.input.capabilities.recovery = { kind: 'none' }
-      }
       const response = await runOperation(request, exec, config)
       if (response?.disposition === 'applied' && typeof response.output === 'string') {
         return {
