@@ -61,8 +61,9 @@ run `MONITOR`.
 
 | Command | Purpose |
 |---------|---------|
-| `redis-cli --raw INFO persistence \| grep -E 'rdb_last_bgsave_status\|rdb_changes_since_last_save\|rdb_last_save_time\|aof_enabled\|aof_last_write_status\|aof_last_bgrewrite_status'` | RDB/AOF health in one view |
-| `redis-cli --raw INFO persistence \| grep -E 'aof_current_size\|aof_base_size\|aof_delayed_fsync'` | AOF growth vs last-rewrite baseline, and fsync stalls |
+| `redis-cli --raw INFO persistence` | Check `rdb_last_bgsave_status` for snapshots and `aof_last_bgrewrite_status` for rewrites. Read `aof_last_write_status` separately for active AOF writes |
+| `redis-cli --raw CONFIG GET save stop-writes-on-bgsave-error` | A failed background save can block writes when `save` is non-empty and the guard is enabled |
+| `redis-cli --raw INFO persistence \| grep -E 'aof_current_size\|aof_base_size\|aof_delayed_fsync'` | AOF growth vs last-rewrite baseline and cumulative delayed fsync count |
 | `redis-cli --raw INFO stats \| grep -E 'latest_fork_usec\|total_forks'` | Fork cost and frequency |
 | `redis-cli --raw CONFIG GET dir dbfilename appendfilename appenddirname appendfsync` | Persistence file locations from the server, not a guessed path |
 | `dir="$(python3 <skill-dir>/scripts/redis_persistence_dir.py --for-df)" && df -h "$dir"` | Free space on the persistence filesystem; the helper prints an absolute dir for a local connection and exits non-zero with a specific diagnostic for a relative dir (2), auth failure (3), CONFIG denied/unknown (4), CLI/connection/reply validation failure (5), a remote host (6 - run `df -h` there), or usage error (64) |

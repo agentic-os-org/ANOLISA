@@ -55,6 +55,8 @@ and return to read-only diagnostics.
       `scripts/redis_persistence_dir.py` - a non-zero exit names the
       real cause (relative dir, NOAUTH, NOPERM/renamed CONFIG, CLI or
       connection failure, or a remote host where `df -h` must run)
+- [ ] Record `rdb_saves` or `aof_rewrites` from `INFO persistence` as a
+      baseline for the requested job
 - [ ] `rdb_last_bgsave_status` / `aof_last_bgrewrite_status` from the
       last run shown - a previous failure has a cause to fix first
       (disk full, permissions), or the new run fails the same way
@@ -178,8 +180,14 @@ and return to read-only diagnostics.
 
 ## After execution
 
-- [ ] `INFO persistence` re-checked (`rdb_last_bgsave_status`,
-      `aof_last_write_status` now clean)
+- [ ] Re-check `INFO persistence` for the requested job. Confirm a new
+      run against the baseline or log before interpreting its last status.
+      Report a queued or running operation as pending.
+      - `BGSAVE` — check `rdb_bgsave_in_progress:0`, then
+        `rdb_last_bgsave_status`
+      - `BGREWRITEAOF` — check `aof_rewrite_scheduled:0` and
+        `aof_rewrite_in_progress:0`, then `aof_last_bgrewrite_status`.
+        Report `aof_last_write_status` separately for ongoing writes
 - [ ] `INFO replication` re-checked if replication was involved
 - [ ] Disk space re-checked (AOF rewrite leaves `.old` artifacts
       transiently)
