@@ -432,6 +432,26 @@ def _is_control_char(ch: str) -> bool:
     return code < 0x20 or 0x7F <= code <= 0x9F or 0xDC80 <= code <= 0xDCFF
 
 
+def _has_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _has_path_control_chars(value: str) -> bool:
+    if _has_ascii_control_chars(value):
+        return True
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in value):
+        return False
+    try:
+        raw = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return True
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return any(0x80 <= byte <= 0x9F for byte in raw)
+    return _has_ascii_control_chars(decoded)
+
+
 def _has_c1_control_chars(value: str) -> bool:
     return any(
         0x80 <= ord(ch) <= 0x9F or 0xDC80 <= ord(ch) <= 0xDC9F for ch in value
@@ -1531,6 +1551,8 @@ def validate_config_path(value):
         raise SystemExit("Invalid --config path: path must not be empty or whitespace-only.")
     if "\x00" in text:
         raise SystemExit("Invalid --config path: path must not contain NUL bytes.")
+    if _has_path_control_chars(text):
+        raise SystemExit("Invalid --config path: path must not contain control characters.")
 
     separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
     if text.endswith(separators):
@@ -3175,6 +3197,12 @@ def parse_args():
     ):
         if value <= 0:
             parser.error(f"{flag} must be a positive integer, got {value}")
+
+    path_options = [("--gateway-log", args.gateway_log)]
+    path_options.extend(("--skills-extra-dir", item) for item in args.skills_extra_dir)
+    for flag, value in path_options:
+        if _has_path_control_chars(value):
+            parser.error(f"{flag} must not contain control characters")
 
     return args
 
