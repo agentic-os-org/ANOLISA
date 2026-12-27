@@ -16,14 +16,16 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +191,42 @@ class RunOutputStore:
             summary["patch_produced"],
             result_file,
         )
+
+    @contextmanager
+    def reserve_run(self, agent_name: str) -> Iterator[None]:
+        """Hold one CLI writer from log setup through final metadata publication."""
+        lock_path = self.output_dir / ".swe-run.lock"
+        # Do not add a sidecar to incompatible output from an older runner.
+        # The authoritative check below also sees a run that finished meanwhile.
+        if self.output_dir.exists() and not lock_path.exists():
+            self.check_resume(agent_name)
+        with ExitStack() as stack:
+            try:
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                # Keep the file in place. Unlinking it lets a later owner
+                # lock a different inode while another process still holds it.
+                lock = stack.enter_context(lock_path.open("a+b"))
+            except OSError as exc:
+                raise RunResumeError(f"Cannot open run lock in {self.output_dir}: {exc}") from exc
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise RunResumeError(
+                        f"Another run is using {self.output_dir}. Wait for it to finish or choose another --output."
+                    ) from exc
+                raise RunResumeError(f"Cannot lock run directory {self.output_dir}: {exc}") from exc
+
+            self.check_resume(agent_name)
+            yield
 
     def check_resume(self, agent_name: str, *, successful_only: bool = False) -> set[str]:
         """Check the entire run for conflicting agents and return the IDs to skip."""

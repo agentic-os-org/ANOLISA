@@ -163,10 +163,10 @@ def run_instances_command(
         temperature=temperature,
         seed=seed,
     )
-    # File logging truncates the previous log before the batch can check its output.
-    RunOutputStore(settings.output.output_dir).check_resume(settings.agent.name)
-    setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
-    return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
+    # Each command replaces the log and updates a shared prediction map.
+    with RunOutputStore(settings.output.output_dir).reserve_run(settings.agent.name):
+        setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
+        return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 
 
 def build_run_settings(

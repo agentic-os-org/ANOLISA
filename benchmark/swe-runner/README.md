@@ -402,6 +402,14 @@ Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
 paths by ID. This also applies to custom datasets and direct `run_batch` calls.
 
+Run only one `swe-runner run` command at a time per output directory, even
+for disjoint instance lists. A second command exits before opening the
+run log. Wait for the first command to finish or choose another `--output`.
+For parallel cases within one command, use `--workers`. The CLI holds an
+advisory lock on `run/.swe-run.lock` through final report publication.
+Leave the file in place. The lock is released when the command exits.
+Use a filesystem that supports file locking.
+
 Use a separate `--output` directory for each agent. If saved results, predictions,
 run metadata, or input manifests identify another agent, the runner stops before
 starting the batch. This also applies to `--redo` and `--retry-failed` because
