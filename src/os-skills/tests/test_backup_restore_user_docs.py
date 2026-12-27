@@ -68,6 +68,63 @@ class BackupRestoreUserDocsTests(unittest.TestCase):
         (path,) = self.backups.glob(pattern)
         return path
 
+    def _package_commands(self) -> tuple[str, str]:
+        section = DOC.read_text(encoding="utf-8").split("\n## 软件包列表备份\n", 1)[1]
+        export, restore = re.findall(
+            r"```bash\n(.*?)```", section.split("\n## ", 1)[0], re.DOTALL
+        )
+        self._stub("date", "echo 20240315")
+        self._stub("yum", "echo 'Packages installed by user'; echo demo-editor-1.0-3.alnx4.noarch")
+        self._stub("sudo", 'printf "%s\\n" "$@" > "$HOME/install"')
+        return export, restore
+
+    def test_package_restore_keeps_first_spec_and_arch_without_pinning_versions(self) -> None:
+        export, restore = self._package_commands()
+        (self.backups / "user").mkdir(parents=True)
+        self._stub(
+            "dnf",
+            """
+            if [[ "$*" == 'list installed' ]]; then echo 'demo-editor.noarch 1.0-3.alnx4'; exit 0; fi
+            [[ "$*" == *repoquery* && "$*" == *--userinstalled* ]] || exit 2
+            [[ "$*" == *'%{name}.%{arch}'* ]] || exit 3
+            printf '%s\\n' demo-editor.noarch libdemo.x86_64 libdemo.i686 libdemo.x86_64
+            """,
+        )
+        result = self._run(export)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        inventory = self.backups / "user/packages_20240315.txt"
+        self.assertIn("1.0-3.alnx4", inventory.read_text())
+        result = self._run(restore)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.home / "install").read_text().splitlines(),
+            [
+                "dnf", "--setopt=assumeyes=False", "install", "--",
+                "demo-editor.noarch", "libdemo.i686", "libdemo.x86_64",
+            ],
+        )
+
+    def test_failed_package_query_preserves_the_previous_list(self) -> None:
+        export, _ = self._package_commands()
+        manifest = self.backups / "user/package_specs_20240315.txt"
+        inventory = self.backups / "user/packages_20240315.txt"
+        self._write(manifest, "demo-editor.noarch\n")
+        self._write(inventory, "old version\n")
+        for query in ("list", "repoquery"):
+            with self.subTest(query=query):
+                self._stub("dnf", f'echo partial.noarch; [[ "$*" != *{query}* ]]')
+                self.assertNotEqual(self._run(export).returncode, 0)
+                self.assertEqual(manifest.read_text(), "demo-editor.noarch\n")
+                self.assertEqual(inventory.read_text(), "old version\n")
+                self.assertEqual(set(manifest.parent.iterdir()), {manifest, inventory})
+
+    def test_empty_package_list_skips_installation(self) -> None:
+        export, restore = self._package_commands()
+        self._stub("dnf", "exit 0")
+        self.assertEqual(self._run(export).returncode, 0)
+        self.assertEqual(self._run(restore).returncode, 0)
+        self.assertFalse((self.home / "install").exists())
+
     def _restore_dotfiles(self, archive: Path, home: Path) -> subprocess.CompletedProcess:
         script, count = re.subn(
             r"/backups/dotfiles/\S+\.tar\.gz", f"/backups/dotfiles/{archive.name}", _block("从 dotfiles 备份恢复")
