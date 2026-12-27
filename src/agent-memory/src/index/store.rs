@@ -880,7 +880,8 @@ impl BM25Store {
     /// are filtered before ranking so they never consume the `top_k` budget.
     /// Vector rows without a matching `files` entry remain eligible.
     pub fn search_vec(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<(String, f64)>> {
-        self.search_vec_with_cold(query_vec, top_k, self.exclude_cold_on_search)
+        let now_ms = Utc::now().timestamp_millis();
+        self.search_vec_with_cold(query_vec, top_k, self.exclude_cold_on_search, now_ms)
     }
 
     // Keep this override private: vector searches use the store default,
@@ -891,6 +892,7 @@ impl BM25Store {
         query_vec: &[f32],
         top_k: usize,
         exclude_cold: bool,
+        now_ms: i64,
     ) -> Result<Vec<(String, f64)>> {
         let q_norm = l2_normalise(query_vec);
 
@@ -929,7 +931,7 @@ impl BM25Store {
                 tracing::debug!("skipping non-finite similarity for {path}: {similarity}");
                 continue;
             }
-            let decay = time_decay(mtime_opt.unwrap_or(0), self.time_decay_lambda);
+            let decay = time_decay_at(mtime_opt.unwrap_or(0), self.time_decay_lambda, now_ms);
             let adjusted = similarity * (1.0 + self.time_decay_alpha * decay);
             // Row decoding must still report errors when top_k is zero.
             if top_k == 0 || cutoff.is_some_and(|score| adjusted.total_cmp(&score).is_le()) {
@@ -962,7 +964,7 @@ impl BM25Store {
         query_vec: &[f32],
         top_k: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.search_hybrid_inner(query, query_vec, top_k, self.exclude_cold_on_search)
+        self.search_hybrid_with_cold(query, query_vec, top_k, self.exclude_cold_on_search)
     }
 
     /// Hybrid search with explicit cold control.
@@ -973,7 +975,9 @@ impl BM25Store {
         top_k: usize,
         exclude_cold: bool,
     ) -> Result<Vec<SearchHit>> {
-        self.search_hybrid_inner(query, query_vec, top_k, exclude_cold)
+        // Use one reference time for the vector scan and rank fusion.
+        let now_ms = Utc::now().timestamp_millis();
+        self.search_hybrid_inner(query, query_vec, top_k, exclude_cold, now_ms)
     }
 
     fn search_hybrid_inner(
@@ -982,6 +986,7 @@ impl BM25Store {
         query_vec: &[f32],
         top_k: usize,
         exclude_cold: bool,
+        now_ms: i64,
     ) -> Result<Vec<SearchHit>> {
         // A row decode failure makes a fallback result untrustworthy, even
         // when the other strategy succeeds with no matches.
@@ -996,7 +1001,8 @@ impl BM25Store {
             }
             result => result,
         };
-        let vec_hits = match self.search_vec_with_cold(query_vec, candidate_limit, exclude_cold) {
+        let vec_hits = self.search_vec_with_cold(query_vec, candidate_limit, exclude_cold, now_ms);
+        let vec_hits = match vec_hits {
             Err(e) if is_row_decode_error(&e) => {
                 tracing::error!(
                     "hybrid search: vector row decode failed (table=files_vec, db={}): {e}; {ROW_DECODE_RECOVERY}",
@@ -1078,7 +1084,7 @@ impl BM25Store {
         let mut merged: Vec<(String, f64)> = rrf
             .into_iter()
             .map(|(path, (rrf_score, mtime_ms))| {
-                let decay = time_decay(mtime_ms, self.time_decay_lambda);
+                let decay = time_decay_at(mtime_ms, self.time_decay_lambda, now_ms);
                 let final_score = rrf_score + self.time_decay_alpha * decay;
                 (path, final_score)
             })
@@ -1828,6 +1834,47 @@ mod tests {
             s.search_vec(&[1.0], 1).unwrap(),
             vec![("recent.md".to_string(), 1.5)]
         );
+    }
+
+    #[test]
+    fn vector_cutoff_uses_one_reference_time() {
+        let mut store = BM25Store::open_in_memory_with(1.0, 1.0, true).unwrap();
+        let now_ms = 86_400_000;
+        // At k=1 the first two rows establish a cutoff. The last row has
+        // the same similarity but is newer by exactly one millisecond.
+        for (path, mtime) in [("b.md", 0), ("a.md", 0), ("c.md", 1)] {
+            store.upsert(path, mtime, 4, "text", None).unwrap();
+            store.upsert_vec(path, &[1.0]).unwrap();
+        }
+        let hits = store.search_vec_with_cold(&[1.0], 3, true, now_ms).unwrap();
+        assert_eq!(hits[0].0, "c.md");
+        assert!(hits[0].1 > hits[1].1);
+        assert_eq!(hits[1], ("b.md".to_string(), 1.0 + (-1.0_f64).exp()));
+        assert_eq!(hits[2].1, hits[1].1);
+        let first = store.search_vec_with_cold(&[1.0], 1, true, now_ms).unwrap();
+        assert_eq!(first, hits[..1]);
+        let fallback = store
+            .search_hybrid_inner("absent", &[1.0], 1, true, now_ms)
+            .unwrap();
+        assert_eq!(fallback[0].path, hits[0].0);
+        assert_eq!(fallback[0].score, hits[0].1);
+    }
+
+    #[test]
+    fn hybrid_tied_ranks_share_one_recency_boost() {
+        let mut store = BM25Store::open_in_memory_with(1.0, 1.0, false).unwrap();
+        store.upsert("z.md", 100, 6, "marker", None).unwrap();
+        store.upsert("a.md", 100, 5, "other", None).unwrap();
+        store.upsert_vec("a.md", &[1.0]).unwrap();
+
+        // Each file ranks first in one list. Only the path breaks the tie.
+        let hits = store
+            .search_hybrid_inner("marker", &[1.0], 2, false, 86_400_100)
+            .unwrap();
+        assert_eq!(hits[0].path, "a.md");
+        assert_eq!(hits[1].path, "z.md");
+        assert_eq!(hits[0].score, 1.0 / 61.0 + (-1.0_f64).exp());
+        assert_eq!(hits[0].score, hits[1].score);
     }
 
     #[test]
