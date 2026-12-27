@@ -211,3 +211,92 @@ def test_replay_clock_cannot_change_the_final_turn(
         with pytest.raises(ValueError, match=f"stopReason={reason}"):
             convert(reply("draft"), reply("", reason, stamp))
         assert trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize("reader", ["reply", "tools", "history"])
+def test_linked_dialogue_does_not_retain_media_or_tool_inputs(
+    tmp_path: Path, monkeypatch, reader: str
+) -> None:
+    import tracemalloc
+
+    from ce_runner import agent
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import prompt_task
+
+    session = tmp_path / "session.jsonl"
+    payload = "A" * 16384
+    tool = {"type": "toolCall", "name": "read", "arguments": {"data": payload}}
+    draft = [{"type": "text", "text": "draft"}, {"type": "image", "data": payload}, tool]
+
+    def entry(key, parent, role, content):
+        event = {
+            "type": "message",
+            "id": key,
+            "parentId": parent,
+            "message": {"role": role, "content": content},
+        }
+        return json.dumps(event) + "\n"
+
+    with session.open("w", encoding="utf-8") as stream:
+        stream.write(entry("0", None, "user", "question"))
+        for index in range(1, 257):
+            stream.write(entry(str(index), str(index - 1), "assistant", draft))
+        # A replacement suffix leaves all 256 drafts off the active path.
+        answer = [{"type": "text", "text": "answer"}, tool]
+        stream.write(entry("end", "0", "assistant", answer))
+
+    call, expected = {
+        "reply": (prompt_task._parse_assistant_response, "answer"),
+        "tools": (agent._get_last_assistant_has_tool_calls, True),
+        "history": (
+            agent._build_conversation_for_user_agent,
+            [
+                {"role": "user", "text": "question"},
+                {"role": "assistant", "text": "answer"},
+            ],
+        ),
+    }[reader]
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        result = call(str(session))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert result == expected
+    # Retaining even one of the two payloads per event exceeds this bound.
+    assert peak - baseline < session.stat().st_size // 3
+
+
+def test_linked_dialogue_keeps_nested_times_and_full_reader(tmp_path: Path) -> None:
+    from ce_runner import agent, session_order
+
+    session = tmp_path / "session.jsonl"
+    messages = [
+        {
+            "role": "assistant",
+            "timestamp": 2000,
+            "content": [
+                {"type": "text", "text": "part one", "extra": "kept by default"},
+                {"type": "image", "data": "original"},
+                {"type": "text", "text": "part two"},
+            ],
+        },
+        {"role": "assistant", "timestamp": 1000, "stopReason": "error", "content": "failed"},
+    ]
+    events = [
+        {"type": "message", "id": str(i), "parentId": "0" if i else None, "message": msg}
+        for i, msg in enumerate(messages)
+    ]
+    session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    assert [msg for _, msg in session_order.dialogue_messages(str(session))] == messages
+    assert session_order.latest_value(str(session), lambda msg: msg, None) == messages[0]
+    assert agent._get_last_assistant_has_tool_calls(str(session)) is False
+    assert agent._build_conversation_for_user_agent(str(session)) == [
+        {"role": "assistant", "text": "part one\npart two"},
+    ]

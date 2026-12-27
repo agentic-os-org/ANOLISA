@@ -179,8 +179,31 @@ def _dialogue_records(path: str) -> Iterator[dict]:
                 yield event
 
 
-def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | None, dict]]:
-    """Keep links through tool and metadata entries without retaining their bodies."""
+def _dialogue_fields(msg: dict) -> dict:
+    """Keep text and tool-call markers without the associated media or arguments."""
+    content = msg.get("content")
+    if isinstance(content, list):
+        blocks = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                blocks.append({"type": "text", "text": block["text"]})
+            elif block.get("type") == "toolCall":
+                blocks.append({"type": "toolCall"})
+        content = blocks
+    return {
+        "role": msg["role"],
+        "stopReason": msg.get("stopReason"),
+        "timestamp": msg.get("timestamp"),
+        "content": content if isinstance(content, (str, list)) else None,
+    }
+
+
+def dialogue_messages(
+    path: str, *, compact: bool = False
+) -> Iterator[tuple[tuple[datetime, Decimal] | None, dict]]:
+    """Yield full dialogue messages unless only text and turn state are needed."""
 
     def dialogue(event: dict) -> dict | None:
         msg = event.get("message")
@@ -189,6 +212,10 @@ def dialogue_messages(path: str) -> Iterator[tuple[tuple[datetime, Decimal] | No
             and isinstance(msg, dict)
             and msg.get("role") in ("user", "assistant")
         ):
+            # Flat logs stream. Linked logs hold each projection until the
+            # final parent chain is known, including abandoned branches.
+            if compact and "parentId" in event:
+                return {"timestamp": event.get("timestamp"), "message": _dialogue_fields(msg)}
             return event
         return None
 
@@ -232,16 +259,19 @@ def latest_value(
     select: Callable[[dict], T | None],
     default: T,
     on_error: Callable[[Exception], None] | None = None,
+    *,
+    compact: bool = False,
 ) -> T:
     """Track both orders in one pass in case a late row lacks a timestamp.
 
     None skips a message. An empty reply and a false tool flag are updates.
+    Use compact only for selectors that need text, stop reasons and tool presence.
     """
     last = latest = default
     latest_time = None
     timed = True
     try:
-        for instant, msg in dialogue_messages(path):
+        for instant, msg in dialogue_messages(path, compact=compact):
             if instant is None:
                 timed = False
             value = select(msg)
