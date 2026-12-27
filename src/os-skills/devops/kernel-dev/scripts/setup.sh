@@ -200,6 +200,21 @@ else
     echo "  Install make manually ($PKG_MGR install -y make) and re-run this script."
     exit 1
 fi
+
+if command -v kmod &>/dev/null; then
+    if ! KMOD_VERSION=$(version_line kmod --combined); then
+        echo -e "  ${RED}✗${NC} kmod --version failed" >&2
+        echo "  The kmod binary is present but could not be executed." >&2
+        echo "  Reinstall kmod ($(reinstall_package_command kmod)) and re-run this script." >&2
+        exit 1
+    fi
+    echo -e "  ${GREEN}✓${NC} Kmod: $KMOD_VERSION"
+else
+    echo -e "  ${RED}✗${NC} kmod not found"
+    echo "  The package installation above may have failed to install kmod."
+    echo "  Install kmod manually ($PKG_MGR install -y kmod) and re-run this script."
+    exit 1
+fi
 echo ""
 
 # Summary

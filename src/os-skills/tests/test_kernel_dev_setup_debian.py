@@ -48,6 +48,7 @@ def _prepare_env(
         "uname": f'#!/bin/sh\n[ "$1" = "-m" ] && echo x86_64 || echo {kernel_ver}\n',
         "sudo": '#!/bin/sh\nexec "$@"\n',
         "make": '#!/bin/sh\necho "GNU Make 4.3"\n',
+        "kmod": '#!/bin/sh\necho "kmod version 31"\n',
         **stubs,
     }
     if with_gcc:

@@ -59,6 +59,10 @@ MAKE_STUB = """#!/bin/sh
 echo 'GNU Make 4.3'
 """
 
+KMOD_STUB = """#!/bin/sh
+echo 'kmod version 28'
+"""
+
 
 def build_env(
     root: Path,
@@ -67,7 +71,9 @@ def build_env(
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
     make_stub: str = MAKE_STUB,
+    kmod_stub: str = KMOD_STUB,
     with_make: bool = True,
+    with_kmod: bool = True,
     pkg_managers: tuple[str, ...] = ("yum",),
 ) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
@@ -81,6 +87,8 @@ def build_env(
     ]
     if with_make:
         stubs.append(("make", make_stub))
+    if with_kmod:
+        stubs.append(("kmod", kmod_stub))
     for name, body in stubs:
         stub = bindir / name
         stub.write_text(body)
@@ -165,7 +173,9 @@ def run_setup(
     build_dir_mode: str = "dir",
     gcc_stub: str = GCC_STUB,
     make_stub: str = MAKE_STUB,
+    kmod_stub: str = KMOD_STUB,
     with_make: bool = True,
+    with_kmod: bool = True,
     pkg_managers: tuple[str, ...] = ("yum",),
     kernel_build_dir: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -176,7 +186,9 @@ def run_setup(
         build_dir_mode=build_dir_mode,
         gcc_stub=gcc_stub,
         make_stub=make_stub,
+        kmod_stub=kmod_stub,
         with_make=with_make,
+        with_kmod=with_kmod,
         pkg_managers=pkg_managers,
     )
     script = redirected_script(root)
@@ -514,6 +526,44 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, output)
         self.assertIn("make not found", output)
         self.assertNotIn("Setup Complete", output)
+
+    def test_failing_kmod_probe_fails_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                kmod_stub="#!/bin/sh\nexit 127\n",
+            )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("kmod --version failed", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_missing_kmod_fails_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp), with_gcc=True, bash=self.bash, with_kmod=False
+            )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("kmod not found", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_minimum_make_and_kmod_pass_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                make_stub="#!/bin/sh\necho 'GNU Make 4.0'\n",
+                kmod_stub="#!/bin/sh\necho 'kmod version 28'\n",
+            )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("Make: GNU Make 4.0", output)
+        self.assertIn("Kmod: kmod version 28", output)
+        self.assertIn("Setup Complete", output)
 
     def test_dnf_only_host_completes_setup(self) -> None:
         """A host providing dnf without yum must complete setup using dnf."""
