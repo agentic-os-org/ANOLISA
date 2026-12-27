@@ -65,7 +65,25 @@ sudo systemctl status agentsight
 | `agentsight audit --type process` | 仅进程行为 |
 | `agentsight audit --summary` | 汇总统计 |
 | `agentsight audit --summary --last 72` | 最近 72 小时汇总 |
-| `agentsight audit --json` | JSON 格式 |
+| `agentsight audit --json` | 审计事件数组，无匹配时返回 `[]` |
+| `agentsight audit --summary --json` | 整个时间窗口的汇总对象 |
+
+## 按进程统计调用次数
+
+`--summary` 只按时间窗口汇总，会忽略 `--pid`、`--type` 和 `--exclude`。
+例如，要统计 PID 12345 最近 24 小时的 LLM 调用次数，先筛选明细，再数数组元素。
+下面的示例使用 Bash 和 Python 3。查询失败时保留错误，只有空数组才表示匹配到 0 条。
+
+```bash
+events=$(agentsight audit --last 24 --pid 12345 --type llm --json) &&
+    python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+if not isinstance(rows, list):
+    sys.exit("需要审计事件数组")
+print(len(rows))
+' <<< "$events"
+```
 
 ## 返回示例
 
@@ -85,10 +103,16 @@ Top commands:
   node server.js: 17 times
 ```
 
-**事件列表（JSON）：**
+**上述筛选命令的明细（JSON，摘录部分字段）：**
 ```json
-{"event_type":"llm_call","pid":1234,"comm":"python",
- "extra":{"provider":"OpenAI","model":"gpt-4o","input_tokens":1500,"output_tokens":800}}
+[
+  {
+    "event_type": "llm_call",
+    "pid": 12345,
+    "comm": "python",
+    "extra": {"provider": "OpenAI", "model": "gpt-4o", "input_tokens": 1500, "output_tokens": 800}
+  }
+]
 ```
 
 ## 事件类型
