@@ -684,6 +684,7 @@ class TestHandleWsCkptConfig:
         result = json.loads(handle_ws_ckpt_config(args))
         assert result["success"] is True
         assert "autoCheckpoint" in result["output"]
+        assert "auto-cleanup disabled" in result["output"]
         mock_cmd.assert_called_once_with(["ws-ckpt", "config", "-w", "/ws", "--format", "json"])
 
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "daemon down"))
@@ -805,7 +806,7 @@ class TestHandleWsCkptConfig:
         ))
         assert result["success"] is True
         cmd.assert_called_once_with(
-            ["ws-ckpt", "config", "-w", "/ws", "--enable-auto-cleanup", "--auto-cleanup-keep", expected]
+            ["ws-ckpt", "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", expected]
         )
 
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
@@ -813,13 +814,16 @@ class TestHandleWsCkptConfig:
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": "0"}))
         assert result["success"] is False
 
-    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @patch("hermes.tools._run_ws_ckpt_cmd")
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     def test_maxSnapshotsNum_success(self, _ws, _cmd):
+        effective = {"is_disabled": False, "auto_cleanup_keep": {"mode": "count", "count": 7}}
+        _cmd.return_value = True, json.dumps({"schema": "ws-ckpt-policy/v1", "effective": effective})
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsNum", "value": "7"}))
         assert result["success"] is True
+        assert "(auto-cleanup enabled, keep 7)" in result["output"]
         _cmd.assert_called_once_with(
-            ["ws-ckpt", "config", "-w", "/ws", "--enable-auto-cleanup", "--auto-cleanup-keep", "7"]
+            ["ws-ckpt", "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7"]
         )
 
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "error"))
@@ -846,23 +850,35 @@ class TestHandleWsCkptConfig:
             assert hint in result["error"]
         cmd.assert_not_called()
 
-    @pytest.mark.parametrize("value", ["7d", "24h", "1s", "5m", "2w", "7D"])
-    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok"))
+    @pytest.mark.parametrize("value", ["7d", "24h", "1.5d", "1s", "5m", "2w", "7D"])
+    @patch("hermes.tools._run_ws_ckpt_cmd")
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     def test_maxSnapshotsDuration_success(self, _ws, _cmd, value: str) -> None:
+        effective = {"is_disabled": False, "auto_cleanup_keep": {"mode": "age", "raw": value}}
+        _cmd.return_value = True, json.dumps({"schema": "ws-ckpt-policy/v1", "effective": effective})
         result = json.loads(handle_ws_ckpt_config(
             {"action": "update", "key": "maxSnapshotsDuration", "value": value}
         ))
         assert result["success"] is True
+        assert f"(auto-cleanup enabled, keep {value})" in result["output"]
         _cmd.assert_called_once_with(
-            ["ws-ckpt", "config", "-w", "/ws", "--enable-auto-cleanup", "--auto-cleanup-keep", value]
+            ["ws-ckpt", "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", value]
         )
+
+    @patch("hermes.tools._run_ws_ckpt_cmd")
+    @patch("hermes.tools._require_workspace", return_value=("/ws", None))
+    def test_positive_effective_duration(self, _ws, cmd) -> None:
+        effective = {"is_disabled": False, "auto_cleanup_keep": {"mode": "age", "raw": "7d"}}
+        cmd.return_value = True, json.dumps({"schema": "ws-ckpt-policy/v1", "effective": effective})
+        args = {"action": "update", "key": "maxSnapshotsDuration", "value": "7d"}
+        assert "(auto-cleanup enabled, keep 7d)" in json.loads(handle_ws_ckpt_config(args))["output"]
 
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "reset"))
     @patch("hermes.tools._require_workspace", return_value=("/ws", None))
     def test_maxSnapshotsDuration_unset(self, _ws, _cmd):
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsDuration", "value": "unset"}))
         assert result["success"] is True
+        assert "Cleared: maxSnapshotsDuration unset" in result["output"]
         _cmd.assert_called_once_with(["ws-ckpt", "config", "-w", "/ws", "--reset"])
 
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "error"))
@@ -1931,5 +1947,5 @@ class TestLeadingDashCliOptions:
             handle_ws_ckpt_config({"action": "update", "key": "maxSnapshotsDuration", "value": "-7d"})
         )["success"] is True
         mock_cmd.assert_called_with(
-            ["ws-ckpt", "config", "-w=-ws", "--enable-auto-cleanup", "--auto-cleanup-keep=-7d"]
+            ["ws-ckpt", "config", "-w=-ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep=-7d"]
         )

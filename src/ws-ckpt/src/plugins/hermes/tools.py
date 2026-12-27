@@ -168,6 +168,20 @@ def _parse_workspace_policy_json(stdout: str) -> Dict[str, Any]:
     return {"kind": "parse-error", "reason": f"unknown auto_cleanup_keep.mode: {mode!r}"}
 
 
+def _cleanup_update_status(stdout: str, key: str) -> str:
+    """Describe the effective policy after a successful retention update."""
+    policy = _parse_workspace_policy_json(stdout)
+    if policy["kind"] == "disabled":
+        return "disabled"
+    if key == "maxSnapshotsNum":
+        if policy["kind"] == "count" and policy["num"] > 0:
+            return "enabled"
+        return "status unknown"
+    if policy["kind"] == "age" and re.search(r"[1-9]", policy["duration"]):
+        return "enabled"
+    return "status unknown"
+
+
 def _render_workspace_policy(stdout: str, ws: str) -> list:
     """Render a parsed JSON policy as human-readable lines for `view`.
 
@@ -488,7 +502,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
     update autoCheckpoint / workspace / cronSchedules → save plugin
         settings in ~/.hermes/config.yaml and activate them in this process.
     update maxSnapshotsNum / maxSnapshotsDuration → shell out to
-        `ws-ckpt config -w <workspace> --enable-auto-cleanup --auto-cleanup-keep <v>`.
+        `ws-ckpt config -w <workspace> --format json --enable-auto-cleanup --auto-cleanup-keep <v>`.
 
     Scope is **per-workspace** (the workspace this plugin manages): a hermes
     user changing snapshot retention shouldn't accidentally rewrite the
@@ -610,6 +624,8 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                 "ws-ckpt",
                 "config",
                 *cli_option_args("-w", ws),
+                "--format",
+                "json",
                 "--enable-auto-cleanup",
                 *cli_option_args("--auto-cleanup-keep", keep),
             ]
@@ -618,9 +634,11 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             return _err(
                 f"Failed to configure workspace {ws}: {map_error_to_message(output)}"
             )
+
+        status = _cleanup_update_status(output, key)
         return _ok(
             f"Updated workspace policy for {ws}: {key} = {keep} "
-            f"(auto-cleanup enabled, keep {keep})"
+            f"(auto-cleanup {status}, keep {keep})"
         )
 
     # All plugin keys share one YAML mapping. Serialize from the first
