@@ -79,6 +79,9 @@ class TraceCollectionPlan(BaseModel):
         metadata = _load_metadata(resolved_metadata_path)
 
         resolved_start_ns = _resolve_start_ns(start, metadata)
+        # Match parse_time_value before deciding whether the recorded end applies.
+        if end.strip().lower() == "now":
+            end = "now"
 
         should_collect = resolved_start_ns is not None or resolved_metadata_path is not None
         if not should_collect and end != "now":
