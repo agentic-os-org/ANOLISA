@@ -28,7 +28,7 @@ vi.mock("../persist.js", () => ({
 
 import { accessSync, lstatSync, mkdirSync, rmdirSync, statSync } from "fs";
 import { runCrontab } from "../commands.js";
-import { LOCK_DIR } from "../cron.js";
+import { LOCK_DIR, STALE_CRON_WARNING } from "../cron.js";
 import { handleConfig } from "../handlers.js";
 import { registerHooks } from "../hooks.js";
 import { pluginState } from "../state.js";
@@ -180,6 +180,7 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
 
       expect(r.isError).toBe(false);
       expect(r.text).toContain("Failed to remove cron entries for old workspace /old");
+      expect(r.text).toContain(STALE_CRON_WARNING);
       expect(r.text).toContain("Failed to install cron entries for /new");
       expect(r.text).toContain(LOCK_DIR);
       expect(r.text).toContain(`\`rmdir ${LOCK_DIR}\``);
@@ -227,6 +228,7 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
       expect(msg).toContain(LOCK_DIR);
       expect(msg).toContain("Confirm no live holder process is running");
       expect(msg).toContain(`\`rmdir ${LOCK_DIR}\``);
+      expect(msg).toContain(STALE_CRON_WARNING);
       expect(msg).not.toContain("after 3 attempts");
       expect(mockRunCrontab).not.toHaveBeenCalled();
       expect(mockRmdirSync).not.toHaveBeenCalled();
@@ -252,6 +254,7 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
       expect(msg).toContain("EACCES: permission denied");
       expect(msg).toContain("confirming no live holder process is running");
       expect(msg).toContain(`\`rmdir ${LOCK_DIR}\``);
+      expect(msg).toContain(STALE_CRON_WARNING);
       expect(msg).not.toContain("after 3 attempts");
       expect(mockMkdirSync).toHaveBeenCalledTimes(1);
       expect(mockRunCrontab).not.toHaveBeenCalled();
@@ -270,9 +273,25 @@ describe("OpenClaw cron lock diagnostics surfaced through handlers and hooks", (
 
       expect(warnSpy).toHaveBeenCalledTimes(1);
       const msg = String(warnSpy.mock.calls[0][0]);
-      expect(msg).toBe("[ws-ckpt] Cron sync failed after 3 attempts");
+      expect(msg).toBe(`[ws-ckpt] Cron sync failed after 3 attempts. ${STALE_CRON_WARNING}`);
       expect(msg).not.toContain(LOCK_DIR);
       expect(msg).not.toContain("rmdir");
+    });
+
+    it("warns that stale jobs may remain when the session-start sync throws", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockRunCrontab.mockRejectedValue(new Error("crontab exploded"));
+
+      const runSessionStart = setupSessionStart({
+        workspace: "/ws",
+        autoCheckpoint: false,
+        cronSchedules: ["0 * * * *"],
+      });
+      await runSessionStart();
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const msg = String(warnSpy.mock.calls[0][0]);
+      expect(msg).toBe(`[ws-ckpt] Cron sync error: crontab exploded. ${STALE_CRON_WARNING}`);
     });
   });
 });
