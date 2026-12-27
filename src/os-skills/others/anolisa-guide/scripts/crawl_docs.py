@@ -811,25 +811,22 @@ def _html_int_attribute(tag: Any, attribute: str) -> int | None:
         return None
 
 
-def _ordered_item_number(item: Any) -> int:
-    """Return the authored number of an <li> inside an ordered <ol>."""
-    parent = item.parent
-    if parent is None or parent.name != "ol":
-        return 1
+def _ordered_item_numbers(parent: Any) -> dict[int, int]:
+    """Number the direct children of one <ol>, including empty reset items."""
     items = parent.find_all("li", recursive=False)
     reversed_list = parent.has_attr("reversed")
-    start = _html_int_attribute(parent, "start")
-    if start is None:
-        start = len(items) if reversed_list else 1
-    number = start
-    for candidate in items:
-        value = _html_int_attribute(candidate, "value")
+    number = _html_int_attribute(parent, "start")
+    if number is None:
+        number = len(items) if reversed_list else 1
+    # BeautifulSoup compares tags by contents. Equal siblings need distinct numbers.
+    numbers = {}
+    for item in items:
+        value = _html_int_attribute(item, "value")
         if value is not None:
             number = value
-        if candidate is item:
-            return number
+        numbers[id(item)] = number
         number += -1 if reversed_list else 1
-    return start
+    return numbers
 
 
 def _convert_guide(html: str) -> str:
@@ -874,6 +871,9 @@ def _convert_guide(html: str) -> str:
         # CommonMark reads a literal <instance-id> as a tag.
         return re.sub(rf"<(?={placeholder}>)", "&lt;", prose)
 
+    # The parsed tags stay alive for this conversion only.
+    ordered_numbers: dict[int, int] = {}
+
     class GuideConverter(markdownify.MarkdownConverter):
 
         def process_text(self, el: Any, parent_tags: Any = None) -> str:
@@ -898,7 +898,9 @@ def _convert_guide(html: str) -> str:
             text = (text or "").strip()
             if not text:
                 return "\n"
-            bullet = f"{_ordered_item_number(el)}. "
+            if id(el) not in ordered_numbers:
+                ordered_numbers.update(_ordered_item_numbers(parent))
+            bullet = f"{ordered_numbers[id(el)]}. "
             bullet_width = len(bullet)
             bullet_indent = " " * bullet_width
             text = re.sub(

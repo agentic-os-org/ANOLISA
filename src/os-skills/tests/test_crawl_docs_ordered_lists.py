@@ -19,6 +19,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -67,6 +68,26 @@ class CrawlDocsOrderedListTests(unittest.TestCase):
             ),
             ["8. eight", "7. seven", "6. six"],
         )
+
+    def test_numbering_is_local_even_with_equal_items_and_an_empty_reset(self) -> None:
+        self.assertEqual(
+            self.convert(
+                '<ol reversed><li>A</li><li value="8"></li><li>A</li>'
+                '<li>A<ol start="-1"><li>A</li><li>A</li></ol></li><li>A</li></ol>'
+            ),
+            ["5. A", "7. A", "6. A", "   -1. A", "   0. A", "5. A"],
+        )
+
+    def test_numbering_does_not_rescan_previous_items(self) -> None:
+        count = 32
+        html = '<ol start="7">' + "<li>same</li>" * count + "</ol>"
+        with patch.object(
+            self.crawler, "_html_int_attribute", wraps=self.crawler._html_int_attribute
+        ) as read_int:
+            lines = self.convert(html)
+        self.assertEqual(lines, [f"{i + 7}. same" for i in range(count)])
+        # One start and at most one value lookup per item, independent of timing.
+        self.assertLessEqual(read_int.call_count, count + 1)
 
     def test_invalid_list_attributes_fall_back_to_sequence(self) -> None:
         huge = "9" * 5000
