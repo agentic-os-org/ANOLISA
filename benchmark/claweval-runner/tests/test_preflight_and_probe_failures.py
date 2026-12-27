@@ -180,7 +180,8 @@ class TestPreflightSubprocessFailures:
             "print(json.dumps({'oc': check_openclaw_plugins(), 'dk': check_docker()}))"
         )
         env = _ascii_env()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        # execvp continues down PATH after EACCES. Do not run a real Docker CLI.
+        env["PATH"] = str(bin_dir)
         res = subprocess.run(
             [sys.executable, "-c", code],
             env=env,
