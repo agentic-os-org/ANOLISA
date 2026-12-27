@@ -38,6 +38,36 @@ else
     IS_INTERACTIVE=false
 fi
 
+validate_path_option() {
+    local flag="$1"
+    local value="$2"
+    local LC_ALL=C
+    case "$value" in
+        *[$'\001'-$'\037'$'\177']*|*$'\302'[$'\200'-$'\237']*)
+            echo "Error: $flag must not contain control characters" >&2
+            exit 1
+            ;;
+    esac
+    case "$value" in
+        *[$'\200'-$'\237']*)
+            if command -v iconv >/dev/null 2>&1; then
+                if ! printf '%s' "$value" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+                    echo "Error: $flag must not contain control characters" >&2
+                    exit 1
+                fi
+            elif command -v python3 >/dev/null 2>&1; then
+                if ! printf '%s' "$value" | python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' >/dev/null 2>&1; then
+                    echo "Error: $flag must not contain control characters" >&2
+                    exit 1
+                fi
+            else
+                echo "Error: $flag must not contain control characters" >&2
+                exit 1
+            fi
+            ;;
+    esac
+}
+
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -58,6 +88,7 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --branch requires a non-empty value" >&2
                 exit 1
             fi
+            validate_path_option "--branch" "$2"
             BRANCH="$2"
             shift 2
             ;;
@@ -66,6 +97,7 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --dir requires a non-empty value" >&2
                 exit 1
             fi
+            validate_path_option "--dir" "$2"
             INSTALL_DIR="$2"
             shift 2
             ;;
@@ -74,6 +106,7 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --hermes-home requires a non-empty value" >&2
                 exit 1
             fi
+            validate_path_option "--hermes-home" "$2"
             HERMES_HOME="$2"
             shift 2
             ;;
@@ -129,6 +162,8 @@ validate_home_dir() {
 }
 
 validate_home_dir
+validate_path_option "HERMES_HOME" "$HERMES_HOME"
+validate_path_option "HERMES_INSTALL_DIR" "$INSTALL_DIR"
 export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 
 # Default the checkout under the selected HERMES_HOME unless overridden via
