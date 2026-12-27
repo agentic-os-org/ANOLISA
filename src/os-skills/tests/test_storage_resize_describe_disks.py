@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the documented cloud steps without contacting ECS or touching disks."""
+"""Exercise storage-resize examples without contacting ECS or touching disks."""
 
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -206,6 +208,94 @@ class DescribeDisksTests(unittest.TestCase):
         result = self.run_steps(REFERENCE, reply(DISK), status=1)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.actions, ["DescribeDisks"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("findmnt"), "needs findmnt")
+class ResizeMountTests(unittest.TestCase):
+    auto = block("SKILL.md", "### 3. 自动化脚本")
+
+    def run_local(self, script: str, mounts: str, fs: str = "xfs") -> subprocess.CompletedProcess:
+        self.assertNotIn("aliyun ecs", script)
+        self.assertNotIn("/sys/", script)
+        stubs = r"""
+set -e
+table=$1
+fs=$2
+set -- vdb 1 200
+DEVICE=nvme0n1 BASE_DEVICE=vdb PART_DEV=/dev/vdb1 MOUNTPOINT=/data
+findmnt() { command findmnt --kernel --tab-file "$table" "$@"; }
+lsblk() { echo "$fs"; }
+df() {
+    if [[ "$1" == / ]]; then echo '/dev/nvme0n1p3 100 20 80 20% /'
+    else echo '/dev/vdb1 100 20 80 20% /srv/team data'; fi
+}
+growpart() { echo "GROW $*"; }
+xfs_growfs() { printf 'XFS <%s>\n' "$@"; }
+resize2fs() { echo "EXT $*"; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "mountinfo"
+            table.write_text(mounts, encoding="utf-8")
+            return subprocess.run(
+                ["bash", "-c", stubs + script, "test", str(table), fs],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+
+    def test_xfs_path_with_spaces_is_one_argument(self) -> None:
+        result = self.run_local(self.auto, "25 1 252:17 / /srv/team\\040data rw - xfs /dev/vdb1 rw\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GROW /dev/vdb 1", result.stdout.splitlines())
+        self.assertIn("XFS </srv/team data>", result.stdout.splitlines())
+
+    def test_missing_readonly_or_ambiguous_xfs_stops_before_growpart(self) -> None:
+        mount = "25 1 252:17 / /data rw - xfs /dev/vdb1 rw\n"
+        for rows in (
+            "",
+            mount.replace("rw", "ro"),
+            mount + "26 1 252:17 / /copy rw - xfs /dev/vdb1 rw\n",
+            mount + "26 25 0:28 / /data rw - tmpfs none rw\n",
+            mount + "26 25 252:33 / /data rw - xfs /dev/vdc1 rw\n",
+        ):
+            with self.subTest(rows=rows):
+                result = self.run_local(self.auto, rows)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("GROW", result.stdout)
+                self.assertNotIn("XFS <", result.stdout)
+
+    def test_online_ext4_requires_a_writable_mount_but_grows_the_device(self) -> None:
+        mount = "25 1 252:17 / /data rw - ext4 /dev/vdb1 rw\n"
+        for invalid in ("", mount.replace(" rw -", " ro -")):
+            with self.subTest(mount=invalid):
+                result = self.run_local(self.auto, invalid, "ext4")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("GROW", result.stdout)
+        result = self.run_local(self.auto, mount, "ext4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GROW /dev/vdb 1", result.stdout)
+        self.assertIn("EXT /dev/vdb1", result.stdout)
+
+    def test_online_scripts_check_the_expected_mount_before_growpart(self) -> None:
+        for page, heading, dev, target in (
+            ("examples.md", "## 示例一：系统盘在线扩容（NVMe 设备）", "nvme0n1p3", "/"),
+            ("examples.md", "## 示例二：数据盘在线扩容", "vdb1", "/data"),
+            ("reference.md", "### 系统盘扩容脚本（增强版）", "nvme0n1p3", "/"),
+        ):
+            with self.subTest(heading=heading):
+                script = re.split(r"(?m)^# =+ 步骤 \d+: 扩容分区 =+$", block(page, heading))[1]
+                mount = f"25 1 252:17 / {target} rw - xfs /dev/{dev} rw\n"
+                for wrong in (
+                    mount.replace(dev, "vdc1"),
+                    mount.replace(f" {target} rw", " /elsewhere rw"),
+                    mount + f"26 25 252:33 / {target} rw - xfs /dev/vdc1 rw\n",
+                ):
+                    result = self.run_local(script, wrong)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("GROW", result.stdout)
+                result = self.run_local(script, mount)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"XFS <{target}>", result.stdout)
 
 
 if __name__ == "__main__":

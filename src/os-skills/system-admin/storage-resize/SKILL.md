@@ -38,10 +38,10 @@ dependencies:
 
 ```bash
 # 检查并安装必要工具
-yum install -y python3 cloud-utils-growpart xfsprogs e2fsprogs btrfs-progs
+yum install -y python3 util-linux cloud-utils-growpart xfsprogs e2fsprogs btrfs-progs
 
 # 验证工具已安装
-which python3 growpart xfs_growfs resize2fs
+which python3 findmnt growpart xfs_growfs resize2fs
 ```
 
 ### 3. 权限要求
@@ -263,6 +263,10 @@ echo 1 > /sys/block/nvme0n1/device/rescan_controller
 
 ### 3. 自动化脚本
 
+以下脚本仅用于直接在分区上创建的 XFS 或 ext4 文件系统**在线扩容**。
+请先用 `findmnt --source /dev/vdb1`（替换为实际分区）核实唯一的可写挂载点。
+未挂载的 ext4 可能需要先离线检查，请勿用此脚本代替离线扩容流程。
+
 ```bash
 #!/bin/bash
 # auto-expand-disk.sh
@@ -292,19 +296,28 @@ case "$FS_TYPE" in
         ;;
 esac
 
+# 按设备筛选会漏掉覆盖该路径的其他挂载，因此还需单独核对挂载点。
+if ! MOUNTPOINT=$(findmnt --list --noheadings --output TARGET \
+    --source "$PART_DEV" --types "$FS_TYPE" --options rw) ||
+    [[ "$MOUNTPOINT" != /* || "$MOUNTPOINT" == *$'\n'* ]] ||
+    ! MOUNT_TYPES=$(findmnt -nro FSTYPE --mountpoint "$MOUNTPOINT") ||
+    [[ "$MOUNT_TYPES" != "$FS_TYPE" ]]; then
+    echo "❌ 无法确定 $PART_DEV 唯一的可写挂载点" >&2
+    exit 1
+fi
+
 # 扩容分区
 growpart "/dev/$DEVICE" "$PARTITION"
 
 # 扩容文件系统
 if [ "$FS_TYPE" = "xfs" ]; then
-    MOUNTPOINT=$(df "$PART_DEV" | tail -1 | awk '{print $6}')
     xfs_growfs "$MOUNTPOINT"
 else
     resize2fs "$PART_DEV"
 fi
 
 echo "✅ 扩容完成！"
-df -h /
+lsblk -f "$PART_DEV"
 ```
 
 ---
