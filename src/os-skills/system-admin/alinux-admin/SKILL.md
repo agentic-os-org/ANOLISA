@@ -412,16 +412,36 @@ lsblk -f                           # 列出带文件系统类型的块设备
 df -hT                             # 带文件系统类型的磁盘使用
 mount | column -t                  # 活动挂载
 findmnt --tree                     # 挂载树视图
-
-# 创建并挂载 ext4 文件系统
-mkfs.ext4 /dev/sdb1
-mkdir -p /mnt/data
-mount /dev/sdb1 /mnt/data
-
-# 通过 /etc/fstab 持久挂载
-echo "UUID=$(blkid -s UUID -o value /dev/sdb1)  /mnt/data  ext4  defaults  0  2" >> /etc/fstab
-mount -a                           # 重启前验证 fstab 是否有效
+findmnt --fstab -o SOURCE,TARGET,FSTYPE  # 核对已有配置
 ```
+
+**为已有的 ext4 文件系统配置持久挂载**
+
+下例假设已核对设备 `/dev/sdb1` 和挂载点 `/mnt/data`。已有文件系统无需格式化。
+只有在确认新分区为空、允许清空数据后，才可单独执行 `sudo mkfs.ext4 /dev/sdb1`。
+先预览一条配置，探测失败时停止。
+
+```bash
+(
+    device=/dev/sdb1
+    if ! fs_type=$(sudo blkid -p -s TYPE -o value "$device") || [[ $fs_type != ext4 ]]; then
+        echo "无法确认 $device 是 ext4 文件系统" >&2
+        exit 1
+    fi
+    if ! uuid=$(sudo blkid -p -s UUID -o value "$device") ||
+       [[ ! $uuid =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]]; then
+        echo "无法确认 $device 的 UUID" >&2
+        exit 1
+    fi
+    printf 'UUID=%s  /mnt/data  ext4  defaults  0  2\n' "$uuid"
+)
+```
+
+对照 `lsblk -f` 确认 UUID 唯一。若设备或挂载点已有配置，核对原条目，避免重复添加。
+确认变更后，若挂载点不存在，先用 `sudo mkdir -p /mnt/data` 创建。
+备份 `/etc/fstab` 后，用 `sudoedit /etc/fstab` 编辑。
+运行 `sudo findmnt --verify --verbose`，逐项检查错误和警告，确认无误后再按
+[`fstab` 操作步骤](references/filesystem-management.md#挂载和-fstab)应用变更。
 
 有关 LVM 卷管理、RAID 阵列和高级文件系统操作,
 请参见 `references/filesystem-management.md`。保存 RAID 配置可使用 `sudo bash scripts/mdadm-config.sh`。非 root 运行时通过 `sudo` 提权扫描阵列和检查已有配置。有新增条目时才备份并更新 `/etc/mdadm.conf`，写入失败或收到 `HUP`/`INT`/`TERM` 中断信号时终止活动子进程、自动清理临时文件并保留失败或中断退出码（`129`/`130`/`143`）。若 `dracut -f` 失败，扫描结果不变时可重试重建而保留原备份。
