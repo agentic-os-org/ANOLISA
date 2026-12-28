@@ -39,6 +39,7 @@ from swe_runner.common.dataset_registry import resolve_dataset_source
 from swe_runner.common.logging_config import log_filename, setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, EvaluationConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
+from swe_runner.run.dataset import check_run_dataset_alias
 from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
@@ -202,6 +203,7 @@ def build_run_settings(
     if tokenless and headroom:
         raise CommandUsageError("--tokenless and --headroom are mutually exclusive")
     try:
+        check_run_dataset_alias(subset)
         validate_agent_run_options(
             agent,
             requested_agent_run_options(

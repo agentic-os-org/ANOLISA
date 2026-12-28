@@ -47,6 +47,16 @@ def _dot_suffix_base(subset: str, dot_suffixes: tuple[str, ...]) -> str | None:
     return None
 
 
+def check_run_dataset_alias(subset: str) -> None:
+    """Built-in aliases always refer to the Hub, even inside a dataset checkout."""
+    repo = DATASET_MAPPING.get(subset)
+    if repo and Path(repo).is_dir():
+        raise ValueError(
+            f"Local directory {repo} shadows the Hub dataset for --subset {subset}. "
+            f"Run from another directory or select the local copy with --subset ./{repo}."
+        )
+
+
 def _resolve_dataset_load_path(subset: str) -> str:
     if not isinstance(subset, str):
         raise ValueError("Dataset subset must be a non-empty string without control characters")
@@ -55,6 +65,7 @@ def _resolve_dataset_load_path(subset: str) -> str:
     if not subset.strip():
         raise ValueError("Dataset subset must be a non-empty string without control characters")
     if subset in DATASET_MAPPING:
+        check_run_dataset_alias(subset)
         return resolve_dataset_source(subset)
     seps = tuple(sep for sep in (os.sep, os.altsep) if sep)
     local_prefixes = tuple(f"{dot}{sep}" for dot in (".", "..") for sep in seps)

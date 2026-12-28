@@ -168,6 +168,11 @@ are unchanged.
 | `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
+If the expanded name is a directory in the current working directory,
+`run` stops before opening the run log. Launch from another directory
+to use the Hub, or select the checkout explicitly with, for example,
+`--subset ./SWE-bench/SWE-bench_Lite`.
+
 You can also pass a custom HuggingFace dataset path:
 
 ```bash

@@ -162,6 +162,10 @@ lockfiles）和文档（`docs/**`、`doc/**`、`*.md`、`*.rst`），与根目�
 | `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
+如果当前目录存在与别名展开后同名的目录，`run` 会在打开运行日志前停止。
+请换个目录启动以使用 Hub 数据，或用 `--subset ./SWE-bench/SWE-bench_Lite`
+等显式路径选择本地副本。
+
 也可以传入自定义 HuggingFace dataset path：
 
 ```bash
