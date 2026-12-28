@@ -526,6 +526,52 @@ def test_saved_split_requires_one_selected_row_across_shards(tmp_path: Path, key
         backend.assert_called_once()
 
 
+def test_discovered_split_checks_input_before_reusing_a_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swebench.harness.utils import load_swebench_dataset
+
+    monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+    root = tmp_path / "tasks"
+    data = root / "data"
+    data.mkdir(parents=True)
+    shard = data / "test-00000-of-00001.parquet"
+    _write_cases(shard, [{"instance_id": "case-1", "test_patch": "old"}])
+    args = ["evaluate", "-p", str(_predictions(tmp_path)), "-o", str(tmp_path), "-s", str(root), "--run-id"]
+    run = tmp_path / "evaluate/logs/run_evaluation/manual"
+    with patch("swebench.run_evaluation") as backend:
+        first = CliRunner().invoke(app, [*args, "manual"])
+        assert first.exit_code == 0, first.exception
+        case = run / "model/case-1"
+        case.mkdir(parents=True)
+        (case / "report.json").write_bytes(b'{"case-1": {"resolved": true}}')
+        (case / "patch.diff").write_bytes(b"diff\n")
+        (run / "run.json").write_text(json.dumps({"dataset": str(root), "split": "test"}))
+        _write_cases(data / "train.parquet", [{"instance_id": "other", "test_patch": "train"}])
+        again = CliRunner().invoke(app, [*args, "manual"])
+        assert again.exit_code == 0, again.exception
+
+        _write_cases(shard, [{"instance_id": "case-1", "test_patch": "replacement"}])
+        assert load_swebench_dataset(str(root), "test", ["case-1"])[0]["test_patch"] == "replacement"
+        changed = CliRunner().invoke(app, [*args, "manual"])
+        assert changed.exit_code == 1 and "--run-id" in changed.output
+        assert backend.call_count == 2
+        fresh = CliRunner().invoke(app, [*args, "fresh"])
+        assert fresh.exit_code == 0, fresh.exception
+
+
+def test_discovered_split_rejects_duplicate_ids_across_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("datasets.config.HF_DATASETS_CACHE", tmp_path / "cache")
+    root = tmp_path / "tasks"
+    root.mkdir()
+    for i in range(2):
+        _write_cases(root / f"test-{i:05d}-of-00002.parquet", [{"instance_id": "case-1"}])
+    args = ["evaluate", "-p", str(_predictions(tmp_path)), "-o", str(tmp_path), "-s", str(root), "--run-id", "manual"]
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 1 and "case-1" in result.output
+        backend.assert_not_called()
+        assert not (tmp_path / "evaluate/logs/run_evaluation/manual").exists()
+
+
 def test_saved_split_missing_shard_does_not_bind_run(tmp_path: Path) -> None:
     root = tmp_path / "tasks"
     _save_split(root / "test", ["other", "case-1"], "first")

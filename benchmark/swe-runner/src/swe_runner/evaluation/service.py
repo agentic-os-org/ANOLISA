@@ -238,20 +238,28 @@ def _local_instance_ids(source: Path) -> Iterator[str]:
         ) from exc
 
 
-def _saved_split(source: Path) -> tuple[Iterable[str], list[Path]]:
+def _directory_split(source: Path, name: str) -> tuple[Iterable[str], list[Path]]:
     """Read the selected split as SWE-bench does, ignoring unrelated cache files."""
-    from datasets import load_from_disk
+    from datasets import load_dataset, load_from_disk
+    from datasets.exceptions import DatasetsError
 
     try:
-        split = load_from_disk(str(source), keep_in_memory=False)
-        files = [source / "state.json", source / "dataset_info.json"]
-        files.extend(Path(item["filename"]) for item in split.cache_files)
-        if len(files) == 2:
+        saved = source / name
+        files = []
+        if (saved / "dataset_info.json").is_file():
+            split = load_from_disk(str(saved), keep_in_memory=False)
+            files = [saved / "state.json", saved / "dataset_info.json"]
+        else:
+            # Let Datasets resolve split patterns and metadata just as the
+            # harness does. Only the chosen split's Arrow files affect reuse.
+            split = load_dataset(str(source), split=name, keep_in_memory=False)
+        if not split.cache_files:
             raise ValueError("No backing shards")
+        files.extend(Path(item["filename"]) for item in split.cache_files)
         ids = split.select_columns(["instance_id"])
         return (iid for batch in ids.iter(batch_size=1024) for iid in batch["instance_id"]), files
-    except (AttributeError, KeyError, TypeError, ValueError, OSError, IndexError) as exc:
-        raise PredictionInputError("Cannot verify the saved dataset split. Check --subset and --split.") from exc
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, IndexError, DatasetsError) as exc:
+        raise PredictionInputError("Cannot verify the local dataset split. Check --subset and --split.") from exc
 
 
 def _check_selected_ids(ids: Iterable[str], selected: set[str]) -> None:
@@ -284,22 +292,21 @@ def _check_local_dataset(output_dir: Path, run_id: str, dataset_name: str, split
     source = Path(dataset_name)
     # SWE-bench prefers <split>.parquet over other directory layouts.
     # Verify that file while keeping the directory as the run.json identity.
-    saved_split = None
-    if source.is_absolute() and source.is_dir():
+    directory = source.is_absolute() and source.is_dir()
+    if directory:
         parquet = source / f"{split}.parquet"
         if parquet.is_file():
             source = parquet
-        elif (source / split / "dataset_info.json").is_file():
-            saved_split = source / split
+            directory = False
     local = source.is_absolute() and source.suffix in {".json", ".jsonl", ".parquet"}
     error = f"Cannot verify the local dataset for run {run_id}. Use a fresh --run-id."
     try:
         # Never backfill an old run with today's data. Check for an empty run
         # before looking for the record so a concurrent creator is not ignored.
-        file_backed = saved_split is not None or (local and source.is_file())
+        file_backed = directory or (local and source.is_file())
         files = [source]
-        if saved_split is not None:
-            ids, files = _saved_split(saved_split)
+        if directory:
+            ids, files = _directory_split(source, split)
             _check_selected_ids(ids, selected)
         elif file_backed:
             _check_selected_ids(_local_instance_ids(source), selected)
