@@ -279,6 +279,12 @@ def _decode_cli_reply(
         # A failed wrapper can leave a partial path that looks like an error.
         return _query_error(b"", stderr, returncode)
 
+    # A client can report an error and still print a directory with status 0.
+    # Only inspect stderr here. The path itself may contain diagnostic text.
+    classified = _classify_error(_decode_diagnostic(stderr))
+    if classified:
+        return classified[0], b"", classified[1]
+
     # Only the key establishes the line ending. A CR before LF in a path
     # from an LF client belongs to the filename.
     eol = b"\r\n" if key.endswith(b"\r") else b"\n"

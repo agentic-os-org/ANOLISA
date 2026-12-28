@@ -121,6 +121,32 @@ class PersistenceDirTestBase(unittest.TestCase):
 
 
 class ScriptTest(PersistenceDirTestBase):
+    def test_stderr_errors_override_a_path_even_on_exit_zero(self) -> None:
+        for diagnostic, code, hint in (
+            ("Warning: AUTH failed", 3, "REDISCLI_AUTH"),
+            ("NOPERM CONFIG denied", 4, "INFO"),
+        ):
+            for args in ((), ("-h", "db.example")):
+                with self.subTest(diagnostic=diagnostic, args=args):
+                    result = self.run_script(
+                        *args,
+                        stdout="dir\n/var/lib/redis\n",
+                        stderr=f"Warning: client notice\n{diagnostic}\n",
+                        exit_code=0,
+                    )
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(hint, result.stderr)
+
+    def test_warning_preserves_a_path_containing_error_text(self) -> None:
+        result = self.run_script(
+            "--for-df",
+            stdout="dir\n/data/sent auth\n",
+            stderr="Warning: client notice\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "/data/sent auth\n")
+
     def test_failed_client_cannot_supply_a_directory(self) -> None:
         for stderr, code, message in (
             ("", 5, "status 1"),
@@ -476,6 +502,14 @@ class ScriptTest(PersistenceDirTestBase):
 
 
 class DocumentedBlockTest(PersistenceDirTestBase):
+    def test_auth_error_with_a_path_and_exit_zero_skips_df(self) -> None:
+        result = self.run_block(
+            stdout="dir\n/var/lib/redis\n", stderr="Warning: AUTH failed\n", exit_code=0
+        )
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("REDISCLI_AUTH", result.stderr)
+        self.assertEqual(self.df_calls(), [])
+
     def test_failed_client_with_a_path_does_not_run_df(self) -> None:
         result = self.run_block(
             stdout="dir\n/var/lib/redis\n", stderr="connection lost\n", exit_code=1
