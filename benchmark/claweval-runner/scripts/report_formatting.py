@@ -69,12 +69,17 @@ def _scores_disagree(current: object, saved: object) -> bool:
 
 
 def compatible_report(task_id: str, trial: dict, report: dict | None) -> dict | None:
-    """Match saved diagnoses to the task, verdict and recorded scores."""
+    """Match saved diagnoses to the trial identity, verdict and recorded scores."""
     if not report or trial.get("error"):
         return None
     # Older reports may omit task_id. Do not attach an explicit mismatch.
     if report.get("task_id", task_id) != task_id:
         return None
+    saved_trial_id = report.get("trial_id")
+    if isinstance(saved_trial_id, str) and saved_trial_id:
+        expected_trial_id = extract_trial_hash(trial.get("trace"))
+        if expected_trial_id and saved_trial_id != expected_trial_id:
+            return None
     passed = trial.get("passed")
     status = report.get("status")
     if (passed is True and status == "fail") or (passed is False and status == "succ"):
@@ -176,7 +181,7 @@ def extract_trial_hash(trace_field: str | None) -> str:
     E.g. 'traces/.../M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     Or 'M001_clock_8a61ea06.jsonl' -> '8a61ea06'
     """
-    base = trace_filename(trace_field).replace(".jsonl", "")
+    base = trace_filename(trace_field).removesuffix(".jsonl")
     parts = base.rsplit("_", 1)
     return parts[1] if len(parts) == 2 else ""
 

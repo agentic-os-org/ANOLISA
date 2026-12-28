@@ -1651,7 +1651,10 @@ After regrading, use reports from the same run as `batch_results.json`.
 Both summary tools omit a saved failure reason if the task score or any
 shared dimension score differs, even when both grades failed. The trial
 keeps its current scores and verdict. Missing scores in older reports do
-not count as mismatches.
+not count as mismatches. Both tools also omit a saved diagnosis if its
+explicit `trial_id` conflicts with the final trial suffix in the trace
+filename. Older reports without `trial_id` remain usable, and a mismatch
+changes neither the verdict nor the recorded scores.
 
 If multiple archived reports name the same trace, both summary tools
 ignore conflicting copies. JSON booleans and numeric scores such as

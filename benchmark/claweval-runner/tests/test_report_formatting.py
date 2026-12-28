@@ -179,6 +179,76 @@ def test_archive_paths_retain_failure_evidence(entrypoint: ModuleType, prefix: s
         assert result["tasks"][0]["trials"][0]["failure_reason"] == "timeout"
 
 
+@pytest.mark.parametrize("saved_id", ["feedbeef", "a1b2c3d4", None])
+def test_archived_trial_identity_keeps_only_compatible_diagnoses(
+    entrypoint: ModuleType, saved_id: str | None
+) -> None:
+    trace = "T001_plan.jsonl_notes_a1b2c3d4.jsonl"
+    neighbor_id = "ab12"
+    neighbor = f"T001_plan_notes_{neighbor_id}.jsonl"
+    data = [
+        {
+            "task_id": "T001",
+            "trials": [
+                {"trace": "C:\\archive\\" + trace, "passed": False, "task_score": 0.25},
+                {"trace": neighbor, "passed": False, "task_score": 0.5},
+            ],
+        }
+    ]
+    reports = {
+        trace: {
+            "task_id": "T001",
+            "status": "fail",
+            "task_score": 0.25,
+            "failure_classification": {
+                "category": "tool_error",
+                "key_reason_zh": "saved reason",
+            },
+        },
+        neighbor: {
+            "task_id": "T001",
+            "trial_id": neighbor_id,
+            "status": "fail",
+            "task_score": 0.5,
+            "failure_classification": {
+                "category": "other",
+                "key_reason_zh": "neighbor reason",
+            },
+        },
+    }
+    if saved_id is not None:
+        reports[trace]["trial_id"] = saved_id
+    compatible = saved_id != "feedbeef"
+    build = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    table = build(data, reports)
+    rows = list(csv.DictReader(entrypoint.render_csv(table).splitlines()))
+    assert [row["Trial ID"] for row in rows] == ["a1b2c3d4", neighbor_id]
+    assert rows[0]["Failure Reason"] == (
+        "tool_error | saved reason" if compatible else "N/A"
+    )
+    assert rows[1]["Failure Reason"] == "other | neighbor reason"
+    assert rows[0]["Task Score"] == "0.25"
+    assert rows[0]["Passed"] == "N"
+    assert ("saved reason" in entrypoint.render_table(table)) is compatible
+
+    if hasattr(entrypoint, "build_structured_data"):
+        result = entrypoint.build_structured_data(data, reports, "archived")
+        expected = {"other": 1}
+        if compatible:
+            expected["tool_error"] = 1
+        assert result["failure_distribution"] == expected
+        trial, next_trial = result["tasks"][0]["trials"]
+        assert trial.get("failure_category") == ("tool_error" if compatible else None)
+        assert trial["task_score"] == 0.25 and trial["passed"] is False
+        assert next_trial["failure_category"] == "other"
+
+
+def test_trial_id_strips_only_the_final_jsonl_extension(entrypoint: ModuleType) -> None:
+    assert (
+        entrypoint.extract_trial_hash("T001_ab12.jsonl.part.jsonl") == "ab12.jsonl.part"
+    )
+
+
 @pytest.mark.parametrize("with_reports", [False, True])
 def test_trial_rows_keep_order_and_summary_cells(
     entrypoint: ModuleType, with_reports: bool
