@@ -69,6 +69,73 @@ class GuideCacheParentLinkTests(unittest.TestCase):
             crawl_mock.assert_not_called()
             self.assertEqual(list(target.iterdir()), [])
 
+    def test_setup_env_main_rejects_symlinked_cache_before_mkdir_or_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            target = root / "target"
+            home.mkdir()
+            target.mkdir()
+            (home / ".cache").symlink_to(target)
+            base = home / ".cache" / "anolisa"
+            cache = base / "skills" / "anolisa-guide" / "reference"
+            venv = base / ".venv"
+            for argv in (["--force"], []):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(setup_env, "USER_CACHE_DIR", base),
+                    mock.patch.object(setup_env, "CACHE_DIR", cache),
+                    mock.patch.object(setup_env, "VENV_DIR", venv),
+                    mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)) as lock_mock,
+                    mock.patch.object(setup_env.subprocess, "run") as run_mock,
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        setup_env.main(argv)
+                self.assertEqual(ctx.exception.code, 1, err.getvalue())
+                self.assertIn("缓存路径不安全", err.getvalue())
+                self.assertEqual(list(target.iterdir()), [])
+                lock_mock.assert_not_called()
+                run_mock.assert_not_called()
+
+    def test_setup_env_check_and_reuse_reject_symlinked_cache_venv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            target = root / "target"
+            home.mkdir()
+            target.mkdir()
+            (home / ".cache").symlink_to(target)
+            base = home / ".cache" / "anolisa"
+            cache = base / "skills" / "anolisa-guide" / "reference"
+            venv = base / ".venv"
+            (target / "anolisa" / ".venv" / "bin").mkdir(parents=True)
+            (target / "anolisa" / ".venv" / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (target / "anolisa" / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            before = sorted(p.relative_to(target) for p in target.rglob("*"))
+            with (
+                mock.patch.object(setup_env, "USER_CACHE_DIR", base),
+                mock.patch.object(setup_env, "CACHE_DIR", cache),
+                mock.patch.object(setup_env, "VENV_DIR", venv),
+                mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)) as lock_mock,
+                mock.patch.object(setup_env.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run_mock,
+            ):
+                self.assertFalse(setup_env.check_venv())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+                    setup_env.main(["--check"])
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertEqual(out.getvalue().strip(), "NOT_READY")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    setup_env.main([])
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertIn("缓存路径不安全", err.getvalue())
+                lock_mock.assert_not_called()
+                run_mock.assert_not_called()
+            self.assertEqual(sorted(p.relative_to(target) for p in target.rglob("*")), before)
+
     def test_crawl_docs_rejects_junction_cache_component(self) -> None:
         crawler = _load_crawl_docs()
         with tempfile.TemporaryDirectory() as td:
@@ -76,9 +143,51 @@ class GuideCacheParentLinkTests(unittest.TestCase):
             home = root / "home"
             home.mkdir()
             cache = home / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
-            with mock.patch.object(Path, "is_junction", return_value=True, create=True):
+            static = root / "static"
+            static.mkdir()
+            script = root / "script"
+            script.mkdir()
+
+            def fake_is_junction(path):
+                return path == home / ".cache"
+
+            with mock.patch.object(Path, "is_junction", fake_is_junction, create=True):
                 self.assertTrue(crawler._has_symlink_component(cache, stop_at=home))
                 self.assertFalse(crawler._can_write_or_create_dir(cache, stop_at=home))
+                self.assertEqual(
+                    crawler._resolve_default_output_dir(cache_dir=cache, static_dir=static, script_dir=script),
+                    static,
+                )
+                normal_home = root / "normal-home"
+                (normal_home / ".cache").mkdir(parents=True)
+                normal_cache = normal_home / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+                self.assertFalse(crawler._has_symlink_component(normal_cache, stop_at=normal_home))
+                self.assertTrue(crawler._can_write_or_create_dir(normal_cache, stop_at=normal_home))
+                self.assertEqual(
+                    crawler._resolve_default_output_dir(cache_dir=normal_cache, static_dir=static, script_dir=script),
+                    normal_cache,
+                )
+
+    def test_crawl_docs_nt_reparse_tag_branch(self) -> None:
+        crawler = _load_crawl_docs()
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "junction"
+            target.mkdir()
+            real_lstat = os.lstat
+
+            def fake_lstat(path, tag):
+                if os.fspath(path) == os.fspath(target):
+                    real = real_lstat(target)
+                    return types.SimpleNamespace(st_mode=real.st_mode, st_reparse_tag=tag)
+                return real_lstat(path)
+
+            for tag, expected in ((crawler._JUNCTION_REPARSE_TAG, True), (0, False)):
+                with (
+                    mock.patch.object(Path, "is_junction", None, create=True),
+                    mock.patch.object(crawler.os, "name", "nt"),
+                    mock.patch.object(crawler.os, "lstat", side_effect=lambda path, t=tag: fake_lstat(path, t)),
+                ):
+                    self.assertIs(crawler._is_link_or_junction(target), expected)
 
 
 if __name__ == "__main__":
