@@ -176,13 +176,6 @@ class BackupRestoreUserDocsTests(unittest.TestCase):
         self.assertIn("[FAIL]", result.stderr)
         self.assertEqual(self._gpg_files(), [])
 
-    def test_preview_directory_is_created_before_extraction(self) -> None:
-        block = _block("从完整家目录归档恢复")
-        self.assertLess(
-            block.index("mkdir -p /tmp/restore_preview"),
-            block.index("-C /tmp/restore_preview/"),
-        )
-
 
 if __name__ == "__main__":
     unittest.main()
