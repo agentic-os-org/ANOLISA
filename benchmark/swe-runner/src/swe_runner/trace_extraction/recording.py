@@ -24,7 +24,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from swe_runner.trace_extraction.helpers import resolve_trace_io_path, sanitize_path_component
+from swe_runner.trace_extraction.helpers import ExtractionError, resolve_trace_io_path, sanitize_path_component
 from swe_runner.trace_extraction.openclaw_jsonl import (
     DEFAULT_OPENCLAW_PROFILES_DIR,
     iter_openclaw_jsonl_traces,
@@ -130,22 +130,35 @@ class OpenClawJsonlTraceRecorder:
     ) -> list[Path]:
         """Record OpenClaw JSONL traces by explicit session id or time window."""
         resolved_trace_root = resolve_trace_io_path(trace_root, label="trace_root", expect_dir=True)
-        recorded: list[Path] = []
-        for trace_data in iter_openclaw_jsonl_traces(
+        traces = iter_openclaw_jsonl_traces(
             profiles_root=self._profiles_root,
             profile_dirs=self._profile_dirs,
             start_ns=start_ns,
             end_ns=end_ns,
             instance_ids=instance_ids,
             session_ids=session_ids,
-        ):
+        )
+        # Check the whole selection before publishing even the first numbered
+        # trace. A copied transcript can have its own inode and the same ID.
+        bound_files: dict[str, str] = {}
+        for trace_data in traces:
             # Local agent IDs can lose punctuation or be truncated. Prefer the
             # original task name when the runner recorded a session binding.
             session_id = trace_data.get("session_id")
             if session_instances and isinstance(session_id, str) and session_id in session_instances:
                 bound_instance = session_instances[session_id]
                 if isinstance(bound_instance, str) and bound_instance.strip():
+                    if session_id in bound_files:
+                        raise ExtractionError(
+                            f"Multiple transcripts for session {session_id!r} bound to {bound_instance!r}: "
+                            f"{bound_files[session_id]} and {trace_data['session_file']}. "
+                            "Keep one transcript for this session and retry."
+                        )
+                    bound_files[session_id] = trace_data["session_file"]
                     trace_data["issue_id"] = bound_instance
+
+        recorded: list[Path] = []
+        for trace_data in traces:
             instance_id = trace_data.get("issue_id")
             if not isinstance(instance_id, str) or not instance_id.strip():
                 continue

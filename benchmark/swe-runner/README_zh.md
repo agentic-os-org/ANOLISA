@@ -753,6 +753,10 @@ swe-runner analyze-traces \
 覆盖 `run_metadata.json` 中记录的 `openclaw_profile_dirs` 路径，同时保留记录的
 `session_ids` 与实例绑定关系。
 
+使用 `--run-metadata` 时，每个已绑定的会话 ID 在选中的配置目录中应只对应一份会话记录。
+如果两个文件匹配同一绑定，采集会列出两个路径并停止，保留原有的编号轨迹和 CSV。
+请将备份移出扫描范围后重试。仅按时间窗口采集时，仍会分别统计不同配置目录中的记录。
+
 `--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
 正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。
 
