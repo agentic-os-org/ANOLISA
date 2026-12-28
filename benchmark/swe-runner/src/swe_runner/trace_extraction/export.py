@@ -29,6 +29,7 @@ from typing import BinaryIO
 from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files, validate_trim_ratio
 from swe_runner.trace_extraction.helpers import (
     ExtractionError,
+    _format_count,
     _format_metric,
     _mean,
     resolve_trace_io_path,
@@ -104,8 +105,12 @@ _MODEL_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _localized_row(row: dict[str, str | int], columns: tuple[tuple[str, str], ...]) -> dict[str, str | int]:
-    return {header: row.get(key, "") for header, key in columns}
+def _localized_row(row: dict[str, str | int], columns: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    localized: dict[str, str] = {}
+    for header, key in columns:
+        value = row.get(key, "")
+        localized[header] = _format_count(value) if isinstance(value, int) else value
+    return localized
 
 
 def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
