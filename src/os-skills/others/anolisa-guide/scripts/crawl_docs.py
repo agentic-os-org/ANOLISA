@@ -1532,14 +1532,37 @@ def crawl_all_docs(reference_dir):
     
     return summary
 
+_JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return False
+        return False
+    if os.name == "nt":
+        try:
+            return getattr(os.lstat(path), "st_reparse_tag", 0) == _JUNCTION_REPARSE_TAG
+        except OSError:
+            return False
+    return False
+
+
 def _has_symlink_component(path: Path, stop_at: Optional[Path] = None) -> bool:
-    """Return True if path or any managed ancestor below stop_at is a symlink."""
+    """Return True if path or any managed ancestor below stop_at is a link or junction."""
     candidate = path
     while True:
         if stop_at is not None and candidate == stop_at:
             return False
         try:
-            if candidate.is_symlink():
+            if _is_link_or_junction(candidate):
                 return True
         except OSError:
             return True
@@ -1558,7 +1581,7 @@ def _can_write_or_create_dir(path: Path, stop_at: Optional[Path] = None) -> bool
     candidate = path
     while True:
         try:
-            is_link = candidate.is_symlink()
+            is_link = _is_link_or_junction(candidate)
             exists = candidate.exists()
         except OSError:
             return False
