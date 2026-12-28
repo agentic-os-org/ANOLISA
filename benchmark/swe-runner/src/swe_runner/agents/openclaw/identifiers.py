@@ -20,6 +20,8 @@ import hashlib
 import uuid
 
 _MAX_SESSION_COMPONENT_BYTES = 200
+_MAX_AGENT_ID_LENGTH = 63
+_AGENT_ID_DIGEST_LENGTH = 8
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -49,15 +51,41 @@ def safe_session_component(value: str) -> str:
     return _bounded_session_component(safe, value)
 
 
-def _safe_agent_id_component(value: str) -> str:
-    chars = [char.lower() if char.isalnum() else char if char in "_-" else "-" for char in value]
-    safe = "".join(chars).strip("-_")
-    return safe or "agent"
+def _map_agent_id_component(value: str) -> str:
+    chars = [
+        char.lower() if char.isascii() and char.isalnum() else char if char in "_-" else "-"
+        for char in value
+    ]
+    return "".join(chars)
+
+
+def _agent_id_digest(instance_id: str) -> str:
+    return hashlib.sha256(instance_id.encode("utf-8")).hexdigest()[:_AGENT_ID_DIGEST_LENGTH]
 
 
 def build_openclaw_agent_id(instance_id: str) -> str:
-    """Use the SWE-bench instance id as the OpenClaw local agent id."""
-    return _safe_agent_id_component(instance_id)[:63].strip("-_") or "case"
+    """Use the SWE-bench instance id as the OpenClaw local agent id.
+
+    The readable form keeps lowercase ``[a-z0-9_-]`` ids that fit in 63
+    characters unchanged. OpenClaw truncates and lowercases agent ids, so an id
+    that is longer, or carries uppercase letters, would otherwise collide with
+    another instance's agent and share its sandbox scope key and profile
+    directory; those forms get a digest of the original id instead.
+    """
+    mapped = _map_agent_id_component(instance_id)
+    safe = mapped.strip("-_") or "agent"
+    readable = (
+        len(safe) <= _MAX_AGENT_ID_LENGTH
+        and len(instance_id) <= _MAX_AGENT_ID_LENGTH
+        and instance_id == instance_id.lower()
+        and instance_id.isascii()
+        and mapped == safe
+    )
+    if readable:
+        return safe
+    suffix = _agent_id_digest(instance_id)
+    prefix = safe[: _MAX_AGENT_ID_LENGTH - len(suffix) - 1].strip("-_")
+    return f"{prefix}-{suffix}" if prefix else suffix
 
 
 def build_openclaw_session_id(instance_id: str) -> str:
