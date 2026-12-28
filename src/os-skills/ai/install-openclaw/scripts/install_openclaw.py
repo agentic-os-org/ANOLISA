@@ -1059,6 +1059,8 @@ def extract_error_message(body):
                         return str(value)
                     except (ValueError, RecursionError):
                         return fallback
+        if isinstance(error, str) and error:
+            return error[:500]
         for key in ("message", "msg", "description", "request_id"):
             value = parsed.get(key)
             if value:
