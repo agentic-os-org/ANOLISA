@@ -151,15 +151,15 @@ the configured fallbacks.
 
 The external agent uses the latest nonblank `meta.agentMeta.sessionId`
 returned by OpenClaw for the next `--session-id` and for per-round usage.
-If a later reply switches IDs, only the new transcript supplies token counts.
+If a later reply switches IDs, usage comes only from the new session.
 A missing ID leaves the current selection unchanged. Harbor's
 `openclaw.session_id` still describes the final reply when available.
 When an ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If no turn returns an ID,
 the runner uses the newest regular session JSONL in the trial profile.
 It ignores `*.trajectory.jsonl` files even if they were written later.
-If the selected transcript has no usable rounds, the runner omits usage
-instead of borrowing it from an older session.
+If the selected transcript has no usable rounds, the runner does not borrow
+rows from an older session.
 
 Only assistant messages count toward model usage. The runner also accepts
 older records without a `message.role` field. It skips malformed records
@@ -169,11 +169,18 @@ the runner skips that record. A later valid record with the same event ID
 can still count. Repeated nonblank event IDs count only once. Missing,
 empty or whitespace-only IDs do not identify a replay, so each such round
 counts independently.
-Each round needs a positive whole number for `totalTokens`. When present,
-`input` and `output` must be non-negative whole numbers. Missing counts default
-to zero. Totals sum input and output across accepted rounds, and input deltas
-compare consecutive accepted rounds. If none qualify, the runner omits
-`session_tokens`.
+Each transcript round needs a positive whole number for `totalTokens`. When
+present, `input`, `output`, and `cacheRead` must be non-negative whole numbers.
+Missing counts default to zero. The report still sums uncached input and
+output in `total_tokens` and tracks input deltas between accepted rounds.
+If no round qualifies, the runner omits `session_tokens`.
+
+Harbor's trial and job totals include cache reads in input tokens and report
+those reads separately. Cache writes are not included. The runner uses the
+selected transcript or CLI reply usage, never both: CLI is used when the
+transcript has no usable rounds, or when every turn in the active session has
+measured CLI usage and the transcript has fewer rounds. Without measured usage,
+Harbor's token fields remain unset.
 
 ### Installed mode (harbor built-in)
 
