@@ -251,8 +251,14 @@ def _elapsed_seconds(
     return float(Decimal(whole_seconds) + end[1] - start[1])
 
 
+_SHORT_TIMEZONES = (
+    r"UTC|GMT|WET|WEST|BST|CET|CEST|EET|EEST|EST|EDT|CST|CDT|MST|MDT|"
+    r"PST|PDT|AKST|AKDT|HST|IST|JST|KST|HKT|SGT|AEST|AEDT|ACST|ACDT|"
+    r"AWST|NZST|NZDT|MSK"
+)
 _TIMESTAMP_PREFIX_RE = re.compile(
-    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} GMT[+-]\d+\]\s*"
+    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} "
+    rf"(?:(?:UTC|GMT)(?:[+-]\d{{1,2}}(?::\d{{2}})?)?|(?:{_SHORT_TIMEZONES}))\]\s*"
 )
 
 
