@@ -65,6 +65,7 @@ def finalize_instance_result(
             prediction=prediction,
             agent_result=agent_result,
             success=success,
+            agent_name=agent_name,
         )
         completed = True
         return result
@@ -87,6 +88,7 @@ def finalize_instance_result(
                 metadata=agent_result.metadata,
             ),
             success=False,
+            agent_name=agent_name,
         )
     finally:
         if completed and sys.exception() is None:

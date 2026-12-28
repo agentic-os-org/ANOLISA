@@ -160,12 +160,12 @@ class InstanceRunLifecycle:
         )
 
     def _finish_failed_prepare(self, instance: SWEInstance, error: str) -> InstanceResult:
-        result = _failed_result(instance, error)
+        result = _failed_result(instance, error, agent_name=self._agent.name)
         self._output_store.save_instance_result(result)
         return result
 
     def _finish_failed_manifest(self, prepared: PreparedAgentRun, error: str) -> InstanceResult:
-        result = _failed_result(prepared.instance, error, metadata=prepared.metadata)
+        result = _failed_result(prepared.instance, error, agent_name=self._agent.name, metadata=prepared.metadata)
         prepared.cleanup_after_abort()
         self._output_store.save_instance_result(result)
         return result
@@ -191,6 +191,7 @@ def _failed_result(
     instance: SWEInstance,
     error: str,
     *,
+    agent_name: str,
     raw_output: str = "",
     duration: float = 0.0,
     metadata: dict[str, str] | None = None,
@@ -207,4 +208,5 @@ def _failed_result(
             metadata=metadata if metadata is not None else {},
         ),
         success=False,
+        agent_name=agent_name,
     )

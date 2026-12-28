@@ -215,6 +215,7 @@ class InstanceResult(BaseModel):
     prediction: Prediction | None
     agent_result: AgentResult
     success: bool
+    agent_name: str | None = None
 
 
 class AgentConfig(BaseModel):
