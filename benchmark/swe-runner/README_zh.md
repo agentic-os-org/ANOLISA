@@ -164,6 +164,11 @@ swe-runner run \
 JSONL（`.jsonl`）以及 Parquet 表（`.parquet`）。仍然可以按 ID、正则表达式
 和切片过滤用例。
 
+指定本地目录时，`run --subset ./cases --split dev` 会先查找 `cases/dev.parquet`，
+再查找用 Datasets 的 `save_to_disk` 保存在 `cases/dev/` 下的分片，顺序与
+SWE-bench 评测时一致。两者都不存在时，仍由 Datasets 自动查找分片。
+生成补丁和评测时请使用相同的目录和分片名。
+
 自定义数据集需要提供 SWE-bench 兼容字段：`instance_id`、`repo`、
 `version`、`base_commit`、`problem_statement`、`patch`、`test_patch`。
 `image_name` 和 `docker_image` 为可选字段。
