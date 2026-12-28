@@ -14,10 +14,18 @@ import tarfile
 import tempfile
 import tomllib
 import uuid
+from typing import Dict, Iterator, List, Tuple
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from release_catalog import check_payload, read_catalog, release_manifest
+from release_catalog import (
+    ADAPTER_TABLE,
+    ADAPTER_VALUE,
+    TABLE,
+    check_payload,
+    read_catalog,
+    release_manifest,
+)
 
 
 def sha256(data: bytes) -> str:
@@ -39,6 +47,60 @@ def decode_git_path(raw: bytes) -> str:
         raise ValueError(f"git path is not valid UTF-8: {raw!r}") from error
 
 
+def _adapter_spans(contract: str) -> Iterator[Tuple[int, int]]:
+    """Use the catalog's table boundaries to exclude nested Skill entries."""
+    starts = [match.start() for match in TABLE.finditer(contract)]
+    for start, end in zip(starts, starts[1:] + [len(contract)]):
+        header = contract[start:end].partition("\n")[0].lstrip()
+        if ADAPTER_TABLE.fullmatch(header):
+            yield start, end
+
+
+def _raw_adapter_block(block: str, adapter: dict) -> str:
+    """Insert the parent source and update its destination without losing comments."""
+    if (
+        adapter.get("trust") != "first-party"
+        or adapter.get("dest") != "{datadir}/skills"
+    ):
+        raise ValueError("component.toml raw contract source has changed")
+    destination = f"{{datadir}}/adapters/os-skills/{adapter['framework']}"
+    lines = block.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        field = ADAPTER_VALUE.fullmatch(line.strip())
+        if field and field["key"] == "dest":
+            indent = line[: len(line) - len(line.lstrip())]
+            lines[index] = f'{indent}source = ".anolisa"\n' + line.replace(
+                field["value"], destination, 1
+            )
+            return "".join(lines)
+    raise ValueError("component.toml raw contract source has changed")
+
+
+def _rewrite_raw_adapters(contract: str, adapters: List[Dict]) -> str:
+    spans = list(_adapter_spans(contract))
+    expected = {"openclaw", "hermes"}
+    if len(spans) != len(expected) or {a["framework"] for a in adapters} != expected:
+        raise ValueError("raw adapter layout requires one table per framework")
+
+    # TOML arrays preserve declaration order. Pair each parent with its own
+    # parsed fields, leaving the text between parents exactly as filtered.
+    parts = []
+    cursor = 0
+    for (start, end), adapter in zip(spans, adapters):
+        parts.append(contract[cursor:start])
+        parts.append(_raw_adapter_block(contract[start:end], adapter))
+        cursor = end
+    parts.append(contract[cursor:])
+    return "".join(parts)
+
+
+def _verify_adapter_layout(adapters: List[Dict]) -> None:
+    for adapter in adapters:
+        expected = f"{{datadir}}/adapters/os-skills/{adapter['framework']}"
+        if adapter.get("source") != ".anolisa" or adapter.get("dest") != expected:
+            raise ValueError("raw adapter path does not match the package layout")
+
+
 def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> Path:
     released = read_catalog(source)
     check_payload(source, released)
@@ -48,33 +110,22 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
     manifest = tomllib.loads(source_contract)
     if manifest["component"]["name"] != "os-skills" or manifest["component"]["version"] != version:
         raise ValueError("component.toml identity does not match the requested release")
-    old_adapter = 'trust = "first-party"\ndest = "{datadir}/skills"'
-    new_adapter = (
-        'trust = "first-party"\nsource = ".anolisa"\n'
-        'dest = "{datadir}/adapters/os-skills/{framework}"'
-    )
     if (
         source_contract.count('anolisa_min_version = "0.1.15"') != 1
         or source_contract.count('modes = ["system"]') != 1
-        or source_contract.count(old_adapter) != 2
     ):
         raise ValueError("component.toml raw contract source has changed")
     contract = source_contract.replace(
         'anolisa_min_version = "0.1.15"', 'anolisa_min_version = "0.1.16"'
     )
     contract = contract.replace('modes = ["system"]', 'modes = ["user", "system"]')
-    for framework in ("openclaw", "hermes"):
-        contract = contract.replace(old_adapter, new_adapter.replace("{framework}", framework), 1)
+    contract = _rewrite_raw_adapters(contract, manifest.get("adapters", []))
     contract += "\n" + (Path(__file__).with_name("layout.toml")).read_text(encoding="utf-8")
     raw_manifest = tomllib.loads(contract)
     platform = raw_manifest["component"]["platform"]
     if "linux" not in platform["os"] or arch not in platform["arch"]:
         raise ValueError(f"raw contract does not support linux/{arch}")
-    for adapter in raw_manifest["adapters"]:
-        if adapter["source"] != ".anolisa" or adapter["dest"] != (
-            f"{{datadir}}/adapters/os-skills/{adapter['framework']}"
-        ):
-            raise ValueError("raw adapter path does not match the package layout")
+    _verify_adapter_layout(raw_manifest["adapters"])
     result = subprocess.run(
         ["git", "ls-files", "-z", "--", "."], cwd=source, check=True, capture_output=True
     )
