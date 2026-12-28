@@ -70,6 +70,26 @@ class KernelDevValidateDocsSymlinkTests(unittest.TestCase):
             errors = self.validator.validate(link)
         self.assertEqual(errors, ["docs directory: symlink not allowed"])
 
+    def test_broken_symlinked_document_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs"
+            docs.mkdir()
+            self.write_valid_docs(docs)
+            (docs / "troubleshooting.md").unlink()
+            self.symlink_or_skip(root / "missing.md", docs / "troubleshooting.md")
+            errors = self.validator.validate(docs)
+        self.assertIn("troubleshooting.md: symlink not allowed", errors)
+        self.assertNotIn("troubleshooting.md: missing file", errors)
+
+    def test_broken_symlinked_docs_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            link = root / "docs-link"
+            self.symlink_or_skip(root / "missing-docs", link)
+            errors = self.validator.validate(link)
+        self.assertEqual(errors, ["docs directory: symlink not allowed"])
+
     def test_symlink_to_directory_named_document_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -25,15 +27,19 @@ REQUIRED = {
 }
 
 
+def describe_os_error(exc: OSError) -> str:
+    return exc.strerror or type(exc).__name__
+
+
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
-    if path.is_symlink():
-        return [f"{path.name}: symlink not allowed"]
     try:
+        if path.is_symlink():
+            return [f"{path.name}: symlink not allowed"]
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return [f"{path.name}: cannot read file: invalid UTF-8"]
     except OSError as exc:
-        return [f"{path.name}: cannot read file: {exc.strerror or type(exc).__name__}"]
+        return [f"{path.name}: cannot read file: {describe_os_error(exc)}"]
     errors = []
     for pattern in forbidden:
         if pattern in text:
@@ -45,22 +51,32 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
 
 
 def check_docs_dir(docs_dir: Path) -> list[str]:
-    if docs_dir.is_symlink():
-        return ["docs directory: symlink not allowed"]
-    if not docs_dir.exists():
+    try:
+        mode = docs_dir.lstat().st_mode
+    except FileNotFoundError:
         return ["docs directory: missing"]
-    if not docs_dir.is_dir():
+    except OSError as exc:
+        return [f"docs directory: cannot access directory: {describe_os_error(exc)}"]
+    if stat.S_ISLNK(mode):
+        return ["docs directory: symlink not allowed"]
+    if not stat.S_ISDIR(mode):
         return ["docs directory: not a directory"]
+    if not os.access(docs_dir, os.R_OK | os.X_OK):
+        return ["docs directory: not readable"]
     return []
 
 
 def check_document(docs_dir: Path, name: str, forbidden: tuple[str, ...]) -> list[str]:
     path = docs_dir / name
-    if path.is_symlink():
-        return [f"{name}: symlink not allowed"]
-    if not path.exists():
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return [f"{name}: missing file"]
-    if not path.is_file():
+    except OSError as exc:
+        return [f"{name}: cannot access file: {describe_os_error(exc)}"]
+    if stat.S_ISLNK(mode):
+        return [f"{name}: symlink not allowed"]
+    if not stat.S_ISREG(mode):
         return [f"{name}: not a regular file"]
     return check_file(path, forbidden, REQUIRED.get(name, ()))
 
