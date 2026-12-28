@@ -364,6 +364,71 @@ def test_invalid_source_preserves_previous_output(tmp_path: Path, bad):
     assert "baseline.json" in result.stderr
 
 
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_nested_trial_metadata_reports_the_input_on_decoder_limit(
+    tmp_path: Path, side: str
+) -> None:
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text("[]", encoding="utf-8")
+    after.write_text("[]", encoding="utf-8")
+    source = before if side == "baseline" else after
+    depth = sys.getrecursionlimit() + 100
+    nested = "[" * depth + "0" + "]" * depth
+    source.write_text(
+        '[{"task_id":"a","avg_passed":true,"trials":[{"detail":' + nested + "}]}]",
+        encoding="utf-8",
+    )
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous")
+    result = run_comparison(before, after, "--output", str(output))
+
+    # Some Python versions can decode this input without exhausting the stack.
+    if result.returncode == 0:
+        rows = list(csv.DictReader(io.StringIO(output.read_text(encoding="utf-8"))))
+        assert rows[0]["task_id"] == "a"
+        return
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert source.name in result.stderr
+    assert "Cannot compare batches:" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_decoder_limit_diagnostic_is_independent_of_python_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    side: str,
+) -> None:
+    spec = importlib.util.spec_from_file_location("batch_decoder_limit_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text("[]", encoding="utf-8")
+    after.write_text("[]", encoding="utf-8")
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous")
+    error = RecursionError("decoder limit")
+    failures = [error] if side == "baseline" else [[], error]
+    monkeypatch.setattr(
+        module, "json", Mock(wraps=json, loads=Mock(side_effect=failures))
+    )
+
+    result = module.main(
+        ["--baseline", str(before), "--candidate", str(after), "-o", str(output)]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert captured.out == ""
+    assert f"{side}.json: JSON nesting exceeds the decoder limit" in captured.err
+    assert output.read_bytes() == b"previous"
+
+
 def test_file_export_is_utf8_and_input_bytes_remain_unchanged(tmp_path: Path):
     output = tmp_path / "nested/comparison.csv"
     before = [task("任务", False, 0.1, trials=[])]
