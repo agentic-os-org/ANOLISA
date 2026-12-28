@@ -104,17 +104,29 @@ def usage(arm, selected=None):
         or not selected <= set(instances)
     ):
         return None, None, "选定任务的实例计量缺失"
+    disagreeing = set()
+    if "totals" in report:
+        report_totals = report["totals"]
+        if not isinstance(report_totals, dict):
+            return None, None, "计量字段缺失或非法，不作为零费用"
+        if "instances_with_disagreeing_aggregate" in report_totals:
+            disputed = report_totals["instances_with_disagreeing_aggregate"]
+            if not isinstance(disputed, list) or not all(
+                isinstance(iid, str) and iid for iid in disputed
+            ):
+                return None, None, "计量字段缺失或非法，不作为零费用"
+            disagreeing = set(disputed)
     totals = {
         "input_tokens": 0,
         "cache_read_tokens": 0,
         "output_tokens": 0,
         "requests": 0,
     }
-    for iid in selected:
+    for iid in sorted(selected):
         instance = instances[iid]
         if not isinstance(instance, dict):
             return None, None, "计量字段缺失或非法，不作为零费用"
-        if instance.get("aggregate_agrees") is False:
+        if instance.get("aggregate_agrees") is False or iid in disagreeing:
             return None, None, "逐回合计量与总量不一致"
         for field in totals:
             value = count(instance.get(field))
