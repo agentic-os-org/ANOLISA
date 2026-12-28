@@ -1002,6 +1002,35 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual((summary["success_count"], summary["failed_count"]), (0, 2))
             self.assertEqual([r["status"] for r in summary["results"]], ["failed", "failed"])
 
+    def test_hidden_preview_does_not_shadow_the_visible_guide(self) -> None:
+        html = (
+            '<div hidden><h1>Preview</h1><div class="markdown-body">Old</div></div>'
+            '<h1>Install</h1><div class="markdown-body"><p>Actual steps</p> '
+            '<section hidden="hidden"><p hidden>Loading</p>Draft</section>'
+            '<p hidden="UNTIL-FOUND">Troubleshooting</p></div>'
+        )
+        data = self.crawl_docs.extract_markdown(html, "/guide")
+        self.assertIsNotNone(data)
+        self.assertEqual(data["title"], "Install")
+        self.assertEqual(
+            data["content"].split(), ["Actual", "steps", "Troubleshooting"]
+        )
+
+    def test_hidden_only_article_keeps_cached_instructions(self) -> None:
+        html = '<div class="markdown-body"><p hidden>Loading<img src="x.png"></p></div>'
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp)
+            cached = ref_dir / "faq.md"
+            cached.write_bytes(CACHED_VALID_MD.encode("utf-8"))
+            response = self._response(200, html, "OK")
+            summary = self._crawl(
+                ref_dir,
+                [("faq", "/zh/alinux/faq")],
+                {"https://help.aliyun.com/zh/alinux/faq": response},
+            )
+            self.assertEqual(cached.read_bytes(), CACHED_VALID_MD.encode("utf-8"))
+            self.assertEqual(summary["results"][0]["status"], "failed")
+
     def test_templates_do_not_supply_a_guide_article_or_its_instructions(self) -> None:
         html = (
             '<template><h1>Preview</h1><div class="markdown-body">Draft</div></template>'
