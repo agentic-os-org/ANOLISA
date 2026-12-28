@@ -899,6 +899,8 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
       fetchTokenSavings(startNs, endNs, agent).catch(() => null),
     ]);
       if (requestId !== loadRequestIdRef.current) return { ok: true, requestId };
+      // The previous results remain pageable while the query is pending.
+      setSessionPage(0);
       setSessions(sessData);
       setQueryRangeNs([startNs, endNs]);
       setQueriedAgent(agent ?? '');
@@ -930,7 +932,6 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
     const effectiveEnd = endMs;
     setError(null);
     setHasQueried(true);
-    setSessionPage(0); // reset to first page on new query
 
     const startNs = startMs * 1_000_000;
     const endNs = effectiveEnd * 1_000_000;

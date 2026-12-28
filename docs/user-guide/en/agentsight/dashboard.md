@@ -125,6 +125,9 @@ time series (total and per model), and the session table.
 
 ![Agent Observability page](../../../images/agentsight/en/dashboard-observability.png)
 
+You can browse the previous results while a query runs. A successful query opens the first page
+of the new results. If the query fails, the table stays on the page you were viewing.
+
 Click a session row to expand the conversations it contains. Each conversation row shows the user
 query, its Tokens, an interruption badge, and a quality **Eval** action:
 
