@@ -198,13 +198,13 @@ def _entry_role(entry: dict[str, Any]) -> str | None:
     role = entry.get("role")
     if isinstance(role, str) and role.strip():
         return role
-    message = entry.get("message")
-    if isinstance(message, dict):
-        message_role = message.get("role")
-        if isinstance(message_role, str):
-            return message_role
-    # Only absent roles qualify for the legacy role-less usage fallback.
-    return role if isinstance(role, str) else None
+    message = _entry_message(entry)
+    message_role = message.get("role")
+    if isinstance(message_role, str):
+        return message_role
+    # Reserve None for legacy usage without a role key on either level.
+    # Treat a malformed role like a blank one, never as a model turn.
+    return "" if "role" in entry or "role" in message else None
 
 
 def _normalize_part(part: dict[str, Any]) -> dict[str, Any]:

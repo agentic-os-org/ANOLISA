@@ -228,6 +228,23 @@ def test_non_model_usage_does_not_consume_tool_responses(tmp_path: Path) -> None
     assert trace["steps"][1]["tool_response_count"] == 1
 
 
+@pytest.mark.parametrize("role", [None, False, 0, [], {}])
+@pytest.mark.parametrize("nested", [False, True])
+def test_malformed_role_does_not_consume_pending_response(tmp_path: Path, role: object, nested: bool) -> None:
+    path = tmp_path / "session.jsonl"
+    rows = events("absent")
+    bad = {"role": role, "usage": {"input": 80}}
+    rows.insert(-1, {"message": bad} if nested else bad)
+    rows[-1]["role"] = role  # The usable nested assistant role still wins.
+    write_events(path, rows)
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_input_tokens"] == 16
+    assert trace["llm_turn_count"] == 2
+    assert trace["steps"][1]["tool_response_count"] == 1
+
+
 def test_flat_non_model_usage_and_legacy_roleless_usage(tmp_path: Path) -> None:
     path = tmp_path / "session.jsonl"
     rows = [{"role": role, "usage": {"input": 80}} for role in ("user", "toolResult", "system")]
