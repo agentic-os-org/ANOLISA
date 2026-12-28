@@ -330,9 +330,13 @@ the bytes cannot be decoded, `--for-df` exits with `5`, prints a diagnostic
 to stderr and leaves stdout empty. The command above then skips `df`.
 
 If `redis-cli` exits non-zero after printing a path, the helper discards
-it and the shell skips `df`. Warning lines before an authentication or `CONFIG`
-error on stdout or stderr (such as `Warning: AUTH failed`) still resolve
-to exit `3` or `4`. IPv6 unspecified or `localhost.` targets (`::`,
+it and the shell skips `df`. Even with exit status zero, an authentication
+error on stderr (such as `Warning: AUTH failed`) or a `CONFIG` denial
+suppresses the path and returns `3` or `4`, respectively. Earlier warnings
+on either stream do not hide these errors. An unrelated warning on stderr
+still allows a valid path.
+
+IPv6 unspecified or `localhost.` targets (`::`,
 `::ffff:0.0.0.0`, `localhost.`) are recognized as local rather than
 remote (`6`). Numeric IPv4 aliases such as `127.1` and `2130706433` are also
 treated as local when the platform's `AI_NUMERICHOST` resolver maps the whole
