@@ -939,9 +939,19 @@ def grade_trace(
     _validate_single_trial(_existing, start.trace_id, require_trace_end=require_trace_end)
     env_snapshot_data = _bind_env_snapshot(_existing, env_snapshot_data)
 
-    # Standalone regrades need the same evidence as the original conversion.
+    # The pinned reader supplies {} for an omitted audit_data field. Match
+    # its last snapshot per service without treating lost evidence as empty.
+    audit_rows = {
+        row["service_name"]: row
+        for row in _existing
+        if isinstance(row, dict) and row.get("type") == "audit_snapshot"
+    }
     for action in getattr(task, "expected_actions", ()):
-        if action.required and not isinstance(audit_data.get(action.service), dict):
+        row = audit_rows.get(action.service)
+        if action.required and (
+            not isinstance(audit_data.get(action.service), dict)
+            or (row is not None and "audit_data" not in row)
+        ):
             raise ValueError(f"Missing required audit object for {action.service}")
         audit_data = audit_for_action(
             audit_data, action.service, getattr(action, "action_key", None)

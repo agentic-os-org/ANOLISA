@@ -2489,6 +2489,66 @@ def test_missing_required_audit_stops_regrade_before_judge(
     assert sample_trace.read_bytes() == saved
 
 
+@pytest.mark.parametrize("earlier", [False, True])
+def test_regrade_needs_explicit_data_in_last_required_audit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    earlier: bool,
+) -> None:
+    module = grader_env.module
+    grader_env.task.expected_actions = [
+        SimpleNamespace(service="gmail", action_key="sent", required=True),
+        SimpleNamespace(service="calendar", required=False),
+    ]
+    events = module.load_trace(str(sample_trace))[:-1]
+
+    def load_trace(path: str) -> tuple:
+        # The pinned reader defaults absent payloads to {} and keys by service.
+        snapshots = {
+            row["service_name"]: row.get("audit_data", {})
+            for row in map(json.loads, Path(path).read_bytes().splitlines())
+            if row["type"] == "audit_snapshot"
+        }
+        return (*events, snapshots)
+
+    monkeypatch.setattr(module, "load_trace", load_trace)
+    mail = {
+        "type": "audit_snapshot",
+        "trace_id": "trace-1",
+        "service_name": "gmail",
+        "audit_url": "http://localhost:9100/audit",
+    }
+    sent = dict(mail, audit_data={"sent_messages": [{"subject": "Report"}]})
+    rows = list(map(json.loads, sample_trace.read_bytes().splitlines()))
+    rows[2:2] = [sent, dict(mail, service_name="calendar")]
+    if earlier:
+        rows.insert(2, mail)
+    sample_trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    module.grade_trace(str(sample_trace), "task.yaml")
+    assert grader_env.grade_calls.pop()["audit_data"]["gmail"]["sent"] == [
+        {"subject": "Report"}
+    ]
+
+    rows = list(map(json.loads, sample_trace.read_bytes().splitlines()))
+    if earlier:
+        rows[2] = sent
+    index = 3 if earlier else 2
+    rows[index] = mail
+    sample_trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    saved = sample_trace.read_bytes()
+    with pytest.raises(ValueError, match="Missing required audit object for gmail"):
+        module.grade_trace(str(sample_trace), "task.yaml", {"model": "test"})
+    assert not grader_env.grade_calls
+    assert not grader_env.judge_inits
+    assert sample_trace.read_bytes() == saved
+
+    rows[index] = dict(mail, audit_data={})
+    sample_trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    module.grade_trace(str(sample_trace), "task.yaml")
+    assert grader_env.grade_calls.pop()["audit_data"]["gmail"] == {}
+
+
 def test_retry_regrade_requires_its_own_snapshot(
     grader_env: SimpleNamespace, sample_trace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

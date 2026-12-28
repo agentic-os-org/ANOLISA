@@ -1212,6 +1212,11 @@ an audit object for every service with a required action. A missing or
 invalid object stops the operation before the output is replaced. An empty
 action list in a captured object still counts as evidence.
 
+For a regrade, check the last `audit_snapshot` for each required service.
+It must include `audit_data`. An explicit `{}` is valid. If the field is
+missing, restore the original trace before retrying. The grader keeps
+the previous score until the evidence is available.
+
 For tasks that declare `gmail.sent`, the grader reads the Gmail mock's
 `sent_messages` list when `sent` is absent. The converter uses the same
 list to check required sends against discarded branches. An explicit
