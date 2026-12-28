@@ -166,11 +166,16 @@ Safety rules:
 
 ```bash
 docker system df                 # totals and reclaimable per object type
-docker system df -v | head -80   # per-object detail - the longest listing, keep it bounded
-docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -50   # bounded on busy hosts
+bash -o pipefail -c 'docker system df -v | sed -n 1,80p'   # per-object detail - bounded, keeps Docker's exit status
+bash -o pipefail -c "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | sed -n 1,50p"   # bounded on busy hosts
 docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
 docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
 ```
+
+The bounded listings run under `pipefail` with `sed -n` instead of
+`| head`: `head` closes the pipe early (SIGPIPE) and its exit status hides
+a failing `docker system df -v` or `docker image ls`, so a script with
+`set -e` would continue with an incomplete inventory.
 
 An empty `docker volume ls` result is a successful inventory. The
 `dangling=true` result is a candidate list, not proof that a volume is

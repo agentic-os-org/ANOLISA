@@ -15,6 +15,7 @@ import io
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,71 @@ class PrunePlanUnitTests(unittest.TestCase):
             rendered.index("docker volume prune"),
         )
         self.assertIn("has no time filter", rendered)
+
+
+class InventoryListingFailureTests(unittest.TestCase):
+    """Bounded inventory listings keep Docker's exit status and line limits."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.planner = _load_planner()
+        cls.bounded = [
+            command
+            for command in cls.planner.INVENTORY_COMMANDS
+            if "sed -n" in command
+        ]
+
+    def run_listing(
+        self, command: str, *, output: str = "", status: int = 0
+    ) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "docker"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "printf '%s' \"$FAKE_LISTING_OUTPUT\"\n"
+                "exit \"$FAKE_LISTING_STATUS\"\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            env = dict(os.environ)
+            env["PATH"] = tmp + os.pathsep + env.get("PATH", "")
+            env["FAKE_LISTING_OUTPUT"] = output
+            env["FAKE_LISTING_STATUS"] = str(status)
+            return subprocess.run(
+                ["/bin/sh", "-ec", command + "\nprintf 'continued\\n'"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    def test_bounded_listings_are_planned(self) -> None:
+        self.assertEqual(len(self.bounded), 2)
+
+    def test_failing_listing_propagates_docker_status(self) -> None:
+        for command in self.bounded:
+            with self.subTest(command=command):
+                result = self.run_listing(command, status=7)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertNotIn("continued", result.stdout)
+
+    def test_large_listing_keeps_line_limit_without_sigpipe(self) -> None:
+        lines = "".join(f"line-{index}\n" for index in range(1, 201))
+        for command, limit in zip(self.bounded, (80, 50)):
+            with self.subTest(command=command):
+                result = self.run_listing(command, output=lines)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    lines.splitlines()[:limit] + ["continued"],
+                )
+
+    def test_empty_listing_is_successful(self) -> None:
+        for command in self.bounded:
+            with self.subTest(command=command):
+                result = self.run_listing(command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "continued\n")
 
 
 class PrunePlanCliTests(unittest.TestCase):
