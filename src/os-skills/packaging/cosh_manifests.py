@@ -4,34 +4,100 @@
 import argparse
 import json
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional, Tuple
 
 from release_catalog import read_catalog
 
 
-def sync_manifests(source: Path, *, write: bool) -> List[Path]:
-    """Return manifests whose Skill lists differ from the release catalog."""
-    released = read_catalog(source)
+class _ManifestObject(dict):
+    """JSON object that keeps its decoded pairs to detect repeated keys."""
+
+    def __init__(self, pairs: List[Tuple[str, Any]]) -> None:
+        super().__init__()
+        self.pairs = pairs
+        for key, value in pairs:
+            self.setdefault(key, value)
+
+
+def _child_path(parent: str, key: str) -> str:
+    """Append one object key to a JSON path."""
+    if key.isidentifier():
+        return f"{parent}.{key}"
+    return f"{parent}[{json.dumps(key, ensure_ascii=False)}]"
+
+
+def _duplicate_key(value: Any, path: str = "$") -> Optional[Tuple[str, str]]:
+    """Return the first repeated object key and its JSON path, if any."""
+    if isinstance(value, _ManifestObject):
+        seen = set()
+        for key, child in value.pairs:
+            child_path = _child_path(path, key)
+            if key in seen:
+                return key, child_path
+            seen.add(key)
+            found = _duplicate_key(child, child_path)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            found = _duplicate_key(child, f"{path}[{index}]")
+            if found is not None:
+                return found
+    return None
+
+
+def _load_manifest(path: Path) -> Dict[str, Any]:
+    """Read a COSH manifest without allowing duplicate object members."""
+    manifest = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=_ManifestObject
+    )
+    duplicate = _duplicate_key(manifest)
+    if duplicate is not None:
+        key, json_path = duplicate
+        raise ValueError(
+            f"{path}: duplicate COSH manifest key {key!r} at {json_path}"
+        )
+    return manifest
+
+
+def _manifest_expectations(source: Path, released: List[Path]) -> Dict[Path, List[str]]:
+    """Map each checked-in manifest directory to its catalog Skill names."""
     categories = {path.parent for path in released}
     categories.update(
         path.parent.relative_to(source) for path in source.glob("*/cosh-extension.json")
     )
     expected = {Path("."): [path.as_posix() for path in released]}
     for category in sorted(categories):
-        expected[category] = [path.name for path in released if path.parent == category]
+        expected[category] = [
+            path.name for path in released if path.parent == category
+        ]
+    return expected
+
+
+def _write_manifest(path: Path, manifest: Dict[str, Any], skills: List[str]) -> None:
+    """Write one validated manifest with the catalog-owned Skill list."""
+    manifest["skills"] = skills
+    path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def sync_manifests(source: Path, *, write: bool) -> List[Path]:
+    """Return manifests whose Skill lists differ from the release catalog."""
+    released = read_catalog(source)
+    expected = _manifest_expectations(source, released)
 
     changed = []
+    pending = []
     for directory, skills in expected.items():
         path = source / directory / "cosh-extension.json"
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = _load_manifest(path)
         if manifest.get("skills") != skills:
             changed.append(path)
-            if write:
-                manifest["skills"] = skills
-                path.write_text(
-                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+            pending.append((path, manifest, skills))
+    if write:
+        for path, manifest, skills in pending:
+            _write_manifest(path, manifest, skills)
     return changed
 
 
