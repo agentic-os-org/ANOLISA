@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep the probed uv executable usable after entering the Hermes checkout."""
+"""Keep probed executables usable after entering the Hermes checkout."""
 
 import subprocess
 import tempfile
@@ -63,6 +63,58 @@ install_python_packages
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("probed uv ran pip install in checkout", result.stdout)
             self.assertNotIn("falling back to pip", result.stdout)
+
+
+class HermesRelativeTermuxPythonTest(unittest.TestCase):
+    def test_existing_termux_python_on_relative_path(self) -> None:
+        self.check_python(download=False)
+
+    def test_installed_termux_python_on_relative_path(self) -> None:
+        self.check_python(download=True)
+
+    def check_python(self, download: bool) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("check_python() {")
+        function = source[start : source.index("\n}\n", start) + 3]
+        # PYTHON_PATH is used for venv creation after entering the checkout,
+        # so a relative PATH entry must not be stored as-is.
+        harness = (
+            "log_info() { :; }; log_warn() { :; }; "
+            "log_success() { :; }; log_error() { echo \"ERROR: $*\"; }\n"
+            + function
+            + "DISTRO=termux\nPYTHON_VERSION=3.11\ncheck_python\n"
+            + 'cd checkout\n"$PYTHON_PATH" --version\n'
+        )
+        python_stub = (
+            'case "$1" in\n'
+            "  -c) exit 0 ;;\n"
+            '  --version) echo "Python 3.12.4" ;;\n'
+            "  *) exit 1 ;;\nesac"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "py tools"
+            tools.mkdir()
+            (root / "checkout").mkdir()
+            if download:
+                write_executable(tools / "staged", python_stub)
+                write_executable(
+                    tools / "pkg", '/bin/mv "py tools/staged" "py tools/python"'
+                )
+            else:
+                write_executable(tools / "python", python_stub)
+
+            result = subprocess.run(
+                ["/bin/bash", "-c", harness],
+                cwd=directory,
+                env={"HOME": directory, "PATH": tools.name, "LC_ALL": "C"},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Python 3.12.4", result.stdout)
 
 
 if __name__ == "__main__":
