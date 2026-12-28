@@ -458,6 +458,10 @@ pub(crate) async fn init_authorized(
             }
         }
     }
+    if let Ok(original) = normalize_registration_path(std::path::Path::new(workspace)) {
+        crate::backends::btrfs_common::warn_about_retired_backups(&original.to_string_lossy())
+            .await;
+    }
     // 1. Canonicalize (resolves symlinks to real path)
     let abs_path = match tokio::fs::canonicalize(workspace).await {
         Ok(p) => p,

@@ -22,9 +22,13 @@ use ws_ckpt_common::{ChangeType, DiffEntry};
 
 use super::fd_fs::{
     dir_identity_from_fd, dir_identity_matches, dir_is_empty_at, open_nofollow_dir,
-    remove_verified_dir_all_at, rename_noreplace_at, DirIdentity,
+    read_dir_entries_fd, remove_verified_dir_all_at, rename_noreplace_at, DirIdentity,
 };
 use crate::util::proc_mounts_in;
+
+/// Name prefix of a pre-init backup that is being deleted. Whatever carries it
+/// may be half deleted and is never offered for restore.
+const DISCARD_PREFIX: &str = ".ws-ckpt-discard.";
 
 /// Verify that `path` (and its immediate parent) still refers to the exact
 /// non-symlink directory object authorized for `expected.peer_uid`.
@@ -345,8 +349,40 @@ impl PinnedParent {
     }
 
     pub(crate) fn remove_verified_backup_tree(&self, expected: &DirIdentity) -> Result<()> {
-        remove_verified_dir_all_at(self.fd.as_fd(), self.backup_name.as_os_str(), expected)
-            .with_context(|| format!("failed to remove backup {:?}", self.backup_display))
+        let (_fd, current) = self.open_backup_dir()?;
+        if !dir_identity_matches(&current, expected) {
+            bail!(
+                "refusing to remove replaced backup {:?}",
+                self.backup_display
+            );
+        }
+        // Retire the backup name before deleting anything: orphan recovery treats
+        // whatever carries it as a complete copy, so it must never be half deleted.
+        let discard = OsString::from(format!("{DISCARD_PREFIX}{}", expected.ino));
+        rename_noreplace_at(self.fd.as_fd(), self.backup_name.as_os_str(), &discard)
+            .with_context(|| format!("failed to retire backup {:?}", self.backup_display))?;
+        remove_verified_dir_all_at(self.fd.as_fd(), &discard, expected)
+            .with_context(|| format!("failed to remove retired backup {discard:?}"))
+    }
+
+    /// Retired backups next to the workspace whose deletion never finished.
+    fn retired_backups(&self) -> Result<Vec<PathBuf>> {
+        let raw = openat(
+            Some(self.fd.as_raw_fd()),
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        // SAFETY: `openat` just returned a newly created owned file descriptor.
+        let entries = read_dir_entries_fd(unsafe { OwnedFd::from_raw_fd(raw) })?;
+        Ok(entries
+            .into_iter()
+            .filter(|(name, _)| {
+                name.as_encoded_bytes()
+                    .starts_with(DISCARD_PREFIX.as_bytes())
+            })
+            .map(|(name, _)| self.parent_path.join(name))
+            .collect())
     }
 }
 
@@ -530,6 +566,31 @@ pub(crate) async fn inspect_orphan_backup_entry(
     })
     .await
     .context("orphan backup inspect task failed")?
+}
+
+/// Log every retired backup left next to `original_path`. A daemon killed while
+/// deleting one cannot report it, so the next init does. Call under the init
+/// lock, where no deletion can be in progress.
+pub(crate) async fn warn_about_retired_backups(original_path: &str) {
+    let orig = original_path.to_string();
+    let found = tokio::task::spawn_blocking(move || {
+        PinnedParent::open_for_workspace(&orig)?.retired_backups()
+    })
+    .await
+    .context("retired backup scan task failed")
+    .and_then(|found| found);
+    match found {
+        Ok(paths) => {
+            for path in paths {
+                warn!(
+                    "{:?} is left over from an interrupted deletion of a pre-init backup; \
+                     it may be incomplete, is not used by ws-ckpt, and can be removed by hand",
+                    path
+                );
+            }
+        }
+        Err(e) => debug!("cannot look for retired backups near {original_path:?}: {e:#}"),
+    }
 }
 
 /// Restore a backup only when no previous subvolume can contain newer data.
@@ -6648,6 +6709,53 @@ rootfs / rootfs rw 0 0
             subvol
         );
         assert!(!moved_parent.join("myws.pre-init-bak").exists());
+    }
+
+    #[test]
+    fn retired_backups_lists_only_unfinished_deletions() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["ws", "ws.pre-init-bak", ".ws-ckpt-discard.42", "other"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        let ws = tmp.path().join("ws");
+        let pinned = PinnedParent::open_for_workspace(ws.to_str().unwrap()).unwrap();
+        let expected = vec![tmp.path().join(".ws-ckpt-discard.42")];
+        // The scan must not consume the pinned descriptor's directory offset.
+        assert_eq!(pinned.retired_backups().unwrap(), expected);
+        assert_eq!(pinned.retired_backups().unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_backup_removal_never_leaves_partial_tree_under_backup_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // root can open a mode-0 directory, so the removal would not fail.
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("locked")).unwrap();
+        std::fs::write(ws.join("file.txt"), "user data").unwrap();
+
+        let pinned = PinnedParent::open_for_workspace(ws.to_str().unwrap()).unwrap();
+        let (_, _, backup_id) = pinned.inspect_original_dir().unwrap();
+        pinned.rename_original_to_backup().unwrap();
+        let locked = tmp.path().join("ws.pre-init-bak/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = pinned.remove_verified_backup_tree(&backup_id);
+
+        let backup_left = tmp.path().join("ws.pre-init-bak").exists();
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let locked = entry.unwrap().path().join("locked");
+            let _ = std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o700));
+        }
+        assert!(
+            result.is_err(),
+            "the locked directory must stop the removal"
+        );
+        assert!(!backup_left, "a partial tree must not keep the backup name");
     }
 
     #[test]

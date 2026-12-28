@@ -232,7 +232,7 @@ impl BtrfsBaseBackend {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 error!(
-                    "init ok but backup remove failed {:?}: {:#}; next init will fail until removed",
+                    "init ok but backup remove failed {:?}: {:#}; remove the leftover copy by hand",
                     backup_path, e
                 );
             }
