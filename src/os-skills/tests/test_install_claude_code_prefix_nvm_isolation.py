@@ -39,9 +39,9 @@ class ClaudeCodePrefixNvmIsolationTests(unittest.TestCase):
         write_stub(
             stubs / "npm",
             'printf "%s|UPPER=%s|LOWER=%s\\n" "$*" "${NPM_CONFIG_PREFIX-}" "${npm_config_prefix-}" >> "$HOME/sys_npm.log"\n'
-            f'case "$*" in\n  "config get prefix") echo "{system_prefix}" ;;\n'
+            f'case "$*" in\n  "prefix -g") echo "{system_prefix}" ;;\n'
             '  "config set prefix "*) printf "prefix=%s\\n" "${4:-}" >> "$HOME/.npmrc" ;;\n'
-            '  "config delete prefix") [ -f "$HOME/.npmrc" ] && { grep -iEv "^[[:space:]]*prefix[[:space:]]*=" "$HOME/.npmrc" > "$HOME/.npmrc.del" || true; mv -f "$HOME/.npmrc.del" "$HOME/.npmrc"; } ;;\n'
+            '  "config delete prefix"*) [ -f "$HOME/.npmrc" ] && { grep -iEv "^[[:space:]]*prefix[[:space:]]*=" "$HOME/.npmrc" > "$HOME/.npmrc.del" || true; mv -f "$HOME/.npmrc.del" "$HOME/.npmrc"; } ;;\n'
             '  "install -g @anthropic-ai/claude-code") exit 1 ;;\n  *) exit 91 ;;\nesac',
         )
         nvm_dir, nvm_bin = home / ".nvm", home / ".nvm/versions/node/v22.12.0/bin"
@@ -91,6 +91,10 @@ class ClaudeCodePrefixNvmIsolationTests(unittest.TestCase):
             updated_npmrc = npmrc.read_text(encoding="utf-8")
             self.assertIn("registry=https://registry.npmmirror.com/", updated_npmrc)
             self.assertNotIn("prefix=", updated_npmrc)
+            log = (home / "sys_npm.log").read_text(encoding="utf-8").splitlines()
+            delete = next(line for line in log if line.startswith("config delete prefix"))
+            self.assertIn("--location=user", delete)
+            self.assertIn("--workspaces=false", delete)
             self.assertIn("install -g @anthropic-ai/claude-code|UPPER=|LOWER=", (home / "nvm_npm.log").read_text(encoding="utf-8"))
 
 

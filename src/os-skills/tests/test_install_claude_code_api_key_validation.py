@@ -49,7 +49,7 @@ class ClaudeCodeApiKeyValidationTests(unittest.TestCase):
         for name, body in (
             ("git", "exit 0"), ("tar", "exit 0"), ("gzip", "exit 0"), ("rpm", "exit 0"),
             ("curl", "exit 1"), ("node", "echo v22.0.0"),
-            ("npm", 'case "$*" in "config get prefix") echo "$TEST_PREFIX" ;; esac'),
+            ("npm", 'case "$*" in "prefix -g") echo "$TEST_PREFIX" ;; esac'),
         ):
             stub = self.bin / name
             stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")

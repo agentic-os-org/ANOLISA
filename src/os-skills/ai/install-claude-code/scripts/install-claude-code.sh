@@ -592,10 +592,11 @@ try_npm_install() {
   # install succeeds; persisting a custom prefix too early breaks nvm fallback (exit 11).
   local npm_prefix custom_prefix="$HOME/.npm-global"
   local use_custom_prefix=false custom_prefix_existed=false npm_install_ok=false
-  if ! npm_prefix=$(npm config get prefix 2>/dev/null); then
+  # Match install -g. A project .npmrc can override a local prefix query.
+  if ! npm_prefix=$(npm prefix -g 2>/dev/null); then
     # A failed wrapper can still print a stale prefix before exiting.
     npm_prefix=""
-    warn "npm config get prefix failed. Ignoring its output and trying npm install."
+    warn "npm prefix -g failed. Ignoring its output and trying npm install."
   fi
   if [[ "$npm_prefix" == "/usr" || "$npm_prefix" == "/usr/local" ]]; then
     info "Using user-local npm prefix ($custom_prefix) to avoid permission issues..."
@@ -612,7 +613,10 @@ try_npm_install() {
 
   if [[ "$npm_install_ok" == true ]]; then
     if [[ "$use_custom_prefix" == true ]]; then
-      env -u npm_config_prefix -u NPM_CONFIG_PREFIX npm config set prefix "$custom_prefix" || warn "Failed to persist npm prefix $custom_prefix."
+      # Write to the user config even inside an npm workspace.
+      env -u npm_config_prefix -u NPM_CONFIG_PREFIX \
+        npm config set prefix "$custom_prefix" --location=user --workspaces=false \
+        || warn "Failed to persist npm prefix $custom_prefix."
       ensure_path "$custom_prefix/bin"
     elif [[ "$npm_prefix" == "$custom_prefix" ]] && is_cli_file "$npm_prefix/bin/claude" && ! command_exists claude; then
       # A rerun in a non-interactive shell may not have sourced .bashrc.
@@ -714,7 +718,7 @@ clear_nvm_conflicting_npm_prefix() {
 
   warn "Clearing conflicting npm prefix from $npmrc before running nvm."
   if [[ "$is_symlink" == false ]] && command_exists npm; then
-    npm config delete prefix 2>/dev/null || true
+    npm config delete prefix --location=user --workspaces=false 2>/dev/null || true
     # Re-resolve in case npm removed or replaced the file.
     if [[ ! -e "$npmrc" && ! -L "$npmrc" ]]; then
       return 0

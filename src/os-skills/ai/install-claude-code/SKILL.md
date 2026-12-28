@@ -114,14 +114,14 @@ Do NOT use `sudo npm install -g` — it causes permission issues. If you get `EA
 
 ```bash
 mkdir -p ~/.npm-global
-npm config set prefix '~/.npm-global'
+npm config set prefix "$HOME/.npm-global" --location=user --workspaces=false
 echo 'export PATH="$HOME/.npm-global/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 npm install -g @anthropic-ai/claude-code
 ```
 
 如果 npm 的 `prefix` 已配置为其他用户可写目录（例如 `~/.local`），安装脚本在 `claude` 尚未出现在 PATH 中时会把该前缀的 `bin` 目录写入 `~/.bashrc`，新开的 shell 可直接运行 `claude`。
-如果 `npm config get prefix` 失败，脚本会提示警告并继续尝试安装。失败命令输出的路径不会用于选择 `claude` 或写入 `~/.bashrc`。
+脚本通过 `npm prefix -g` 查询全局安装目录，与 `npm install -g` 一样忽略项目的 `.npmrc`。如果查询失败，脚本会提示警告并继续尝试安装。失败命令输出的路径不会用于选择 `claude` 或写入 `~/.bashrc`。
 
 **Method C: nvm + npm (When No Node.js 18+ Available)**
 
@@ -220,7 +220,7 @@ The settings paths below assume the default profile. If you exported
 | `command not found: claude` | Check `~/.local/bin` is in PATH: `export PATH="$HOME/.local/bin:$PATH"` |
 | Native installer hangs | Try npm method (Method B or C) |
 | `EACCES` permission error (npm) | Use the npm prefix fix shown in Method B |
-| `nvm is not compatible with the npm config "prefix" option` (exit 11) | Run `unset NPM_CONFIG_PREFIX npm_config_prefix && npm config delete prefix` before `nvm install --lts`; `scripts/install-claude-code.sh` isolates Method B's prefix override and clears conflicting prefixes automatically before nvm fallback |
+| `nvm is not compatible with the npm config "prefix" option` (exit 11) | Run `unset NPM_CONFIG_PREFIX npm_config_prefix && npm config delete prefix --location=user --workspaces=false` before `nvm install --lts`. The installer clears conflicting user prefixes automatically before nvm fallback. |
 | `model not found` | Verify `ANTHROPIC_MODEL` value matches the provider's model name exactly |
 | Timeout errors | Add `"API_TIMEOUT_MS": "600000"` to the env block in `settings.json` |
 | `--config` reports `cannot read ~/.claude/settings.json` and leaves it untouched | Fix what the message names (a syntax error, a duplicate key, a non-finite number such as `NaN` or `1e400`, a number that would be rounded or become zero such as `1e-400`, or an unpaired Unicode surrogate such as `\ud800`), then rerun with `--config` |
