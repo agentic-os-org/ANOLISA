@@ -121,9 +121,60 @@ LINUX_SANDBOX = _find_linux_sandbox()
 
 # 替换为沙箱执行的命令（文件系统/权限/服务类）- 网络隔离
 # 注意：sudo 不在此列表，由 strip_sudo() 预处理后对底层命令评估
+_DANGEROUS_RM_PATTERN = (
+    r"\brm\b[\s\S]*(?:"
+    r"(?:^|[\s(]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$[0-9@*#?])"
+    r"-(?=[a-zA-Z]*[rf])[a-zA-Z]+(?=[\s;&|)<>=]|[$]|[{}]|$)"
+    r"|(?:^|[\s(]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$[0-9@*#?])"
+    r"--(?:recursive|force)(?=[\s;&|)<>=]|[$]|[{}]|$)"
+    r")"
+)
+
+
+def _shell_segments(command: str) -> list:
+    """Split a command on unquoted shell separators while keeping quoted text intact."""
+    segments = []
+    current = []
+    quote = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            current.append(char)
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                index += 1
+                current.append(command[index])
+            elif char == quote:
+                quote = ""
+        elif char == "\\" and index + 1 < len(command):
+            current.append(char)
+            index += 1
+            current.append(command[index])
+        elif char in "'\"":
+            quote = char
+            current.append(char)
+        elif char in ";&|\n()":
+            segments.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    segments.append("".join(current))
+    return segments
+
+
+def _has_dangerous_rm_option(command: str) -> bool:
+    # Match standalone rm options per shell segment after removing quoting/escaping.
+    for segment in _shell_segments(command):
+        normalized = segment.replace('"', "").replace("'", "").replace("\\", "")
+        if re.search(_DANGEROUS_RM_PATTERN, normalized, re.IGNORECASE):
+            return True
+    return False
+
+
 DANGEROUS_PATTERNS = [
-    # rm 危险操作：-rf、-fr、-r -f、--recursive、--force 各种写法
-    (r"\brm\b.*(-[a-zA-Z]*[rf]|-[a-zA-Z]*[fr]|--recursive|--force)", "递归/强制删除"),
+    # rm 危险操作：仅匹配独立的递归/强制选项 token，避免把连字符文件名当成选项
+    (_has_dangerous_rm_option, "递归/强制删除"),
     # chmod 允许在模式前后带选项：-R、--recursive、-- 等
     (
         r"\bchmod\s+(?:-[-a-zA-Z]+\s+)*[0-7]{3,4}\s+(?:-[-a-zA-Z]+\s+)*/",
@@ -272,7 +323,12 @@ def detect_patterns(command: str, patterns: list) -> list:
     """检测命令中的危险模式，返回匹配的原因列表"""
     reasons = []
     for pattern, reason in patterns:
-        if re.search(pattern, command, re.IGNORECASE):
+        matched = (
+            pattern(command)
+            if callable(pattern)
+            else re.search(pattern, command, re.IGNORECASE)
+        )
+        if matched:
             reasons.append(reason)
     return reasons
 
