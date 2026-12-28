@@ -286,6 +286,15 @@ def _read_aggregate(connection: sqlite3.Connection, session_id: str, expected: d
     return first
 
 
+def _decode_store_text(raw: bytes) -> str | None:
+    # SQLite can store invalid UTF-8 as TEXT. Treat it as missing rather
+    # than repairing bytes that could change an event or session identity.
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def read_store_usage(store_path: Path) -> SessionUsage:
     """Read token usage from one ``openclaw-agent.sqlite``.
 
@@ -298,6 +307,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
     try:
         # SQLite's transaction context does not close the underlying file.
         with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
+            connection.text_factory = _decode_store_text
             # In legacy mode sqlite3 releases the snapshot when the first
             # cursor is exhausted. Pin it until we have read the aggregate.
             if not connection.in_transaction:
