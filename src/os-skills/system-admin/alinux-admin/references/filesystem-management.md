@@ -229,6 +229,9 @@ sudo mount /dev/md0 /mnt/raid
 ```
 
 **保存 RAID 配置 (Alinux4/RHEL):**
+
+`--config` 和 `MDADM_CONFIG_FILE` 指定的是配置文件路径。若该路径指向目录，或需要备份时 `<配置文件路径>.bak` 指向目录，脚本会报错并停止，不改写配置，也不重建 initramfs。首次创建配置或扫描结果不变时无需备份。
+
 ```bash
 # 在 alinux-admin 技能目录中运行，先核对阵列和目标系统
 sudo bash scripts/mdadm-config.sh

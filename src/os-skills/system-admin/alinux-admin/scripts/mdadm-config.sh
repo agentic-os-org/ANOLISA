@@ -22,6 +22,7 @@ usage() {
     'Merge mdadm --detail --scan output into the Alinux4 mdadm config' \
     '(default /etc/mdadm.conf), preserving existing MAILADDR, PROGRAM, ARRAY' \
     'and comment lines, then rebuild initramfs with dracut -f.' \
+    'Give a file path for --config. Neither it nor a required backup may be a directory.' \
     '' \
     'Requires root privileges: run as root or with sudo, for example:' \
     '  sudo bash scripts/mdadm-config.sh' \
@@ -90,6 +91,9 @@ write_config() {
   tmp_file="$config_dir/.$(basename "$config_file").tmp.$$"
   if run_privileged test -f "$config_file"; then
     config_exists=1
+  elif run_privileged test -d "$config_file"; then
+    printf 'Cannot save mdadm config: %s is a directory\n' "$config_file" >&2
+    return 1
   fi
 
   trap cleanup_temp_files EXIT
@@ -114,6 +118,13 @@ write_config() {
   # with the merged file. main still runs dracut and EXIT cleans up.
   if [ "$added" -eq 0 ]; then
     return 0
+  fi
+
+  # cp would put the old config inside a directory, possibly overwriting a
+  # saved file there. Only check this destination when we need a backup.
+  if [ "$config_exists" -eq 1 ] && run_privileged test -d "$config_file.bak"; then
+    printf 'Cannot save mdadm backup: %s.bak is a directory\n' "$config_file" >&2
+    return 1
   fi
 
   run_privileged mkdir -p "$config_dir"
