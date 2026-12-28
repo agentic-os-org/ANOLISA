@@ -469,8 +469,12 @@ OpenClaw profile、session 和 sandbox agent。
 `OpenClawClient` 会拒绝 `profile`、`agent_id`、`session_id` 与 `cli_path` 中的空白和
 Unicode `Cc` 控制字符，并校验路径形式的 `cli_path`（同时保留裸命令名用于 `PATH` 查找）；
 `build_openclaw_prompt` 即使在 `use_per_case_prompt=False` 时也会前置校验
-`instance_id` 与 `prompts_dir`。相对路径 `./~/...` 仍锚定到当前工作目录，合法路径中的
-字面空格会原样保留。
+`instance_id` 与 `prompts_dir`。类似地，`check_disk_space`、`check_agent_binary`、
+`OpenClawCaseProfileManager`、`OpenClawSandboxManager`、
+`validate_staged_openclaw_profile` 和 `install_repo_exclude_rules` 也会在磁盘或
+子进程副作用之前拒绝空白值、Unicode `Cc` 控制字符、主目录不可用的 `~` 路径、悬空
+符号链接、非目录祖先路径以及文件/目录类型不匹配。相对路径 `./~/...` 仍锚定到当前
+工作目录，合法路径中的字面空格会原样保留。
 
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续
 按当前实例补充 sandbox 配置。

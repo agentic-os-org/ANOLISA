@@ -512,7 +512,12 @@ paths; `OpenClawClient` rejects blank or Unicode `Cc` control characters in
 `profile`, `agent_id`, `session_id`, and `cli_path` and validates path-like
 `cli_path` values while keeping bare command names for `PATH` lookup; and
 `build_openclaw_prompt` validates `instance_id` and `prompts_dir` up front even
-when `use_per_case_prompt=False`. Relative `./~/...` paths stay anchored to the
+when `use_per_case_prompt=False`. Similarly, `check_disk_space`,
+`check_agent_binary`, `OpenClawCaseProfileManager`, `OpenClawSandboxManager`,
+`validate_staged_openclaw_profile`, and `install_repo_exclude_rules` reject
+blank values, Unicode `Cc` control characters, unavailable `~` homes,
+broken symlinks, non-directory ancestors, and file/directory mismatches before
+disk or subprocess side effects. Relative `./~/...` paths stay anchored to the
 working directory and literal spaces are preserved.
 
 If the base config file does not exist, runner writes an empty config object for
