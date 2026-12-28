@@ -62,46 +62,179 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 
-def _has_available_home() -> bool:
-    """Return True when a non-blank, NUL-free home directory is resolvable."""
-    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
-        if key in os.environ:
-            if not os.environ[key].strip():
-                return False
-            break
+
+def _platform_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _valid_home(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
+def _is_bare_home_target(raw: str) -> bool:
+    return raw == "~" or (os.name != "nt" and raw.startswith("~") and "/" not in raw and not raw.startswith("~\\"))
+
+
+def _control_char_error(raw: str, *, label: str) -> ValueError:
+    detail = "NUL or control characters" if "\x00" in raw else "control characters"
+    return ValueError(f"{label} must not contain {detail}")
+
+
+def _has_available_home(raw: str = "~") -> bool:
+    """Return True when the home directory referenced by leading ``~`` is usable."""
+    is_current = _is_current_user_tilde(raw)
+    if os.name == "nt":
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            return _valid_home(os.environ["HOMEPATH"]) and not _has_control_chars(
+                os.environ.get("HOMEDRIVE", "")
+            )
+        return _valid_home(os.environ.get("HOME", ""))
+    if not is_current:
+        if raw.startswith("~\\"):
+            return False
+        try:
+            import pwd
+
+            getpwnam = getattr(pwd, "getpwnam", None)
+            return callable(getpwnam) and _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
+        except (ImportError, KeyError, AttributeError):
+            return False
+    if "HOME" in os.environ:
+        return _valid_home(os.environ["HOME"])
     try:
-        home_str = str(Path.home())
+        return _valid_home(str(Path.home()))
     except RuntimeError:
         return False
-    return bool(home_str.strip()) and "\x00" not in home_str
 
 
 def _expand_path(path: str | Path, *, label: str = "--config") -> Path:
     raw = os.fsdecode(os.fspath(path))
+    if _has_control_chars(raw):
+        raise _control_char_error(raw, label=label)
     if not raw.strip():
         raise ValueError(f"{label} must not be empty")
-    if "\x00" in raw:
-        raise ValueError(f"{label} must not contain NUL bytes")
+    seps = _platform_separators()
+    if (
+        raw.endswith(seps)
+        or raw in (".", "..")
+        or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps)
+    ):
+        raise ValueError(f"{label} must be a file, not a directory: {raw}")
     if raw.startswith("~"):
-        if (raw == "~" or raw.startswith(("~/", "~\\"))) and not _has_available_home():
-            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
-        try:
-            return Path(raw).expanduser()
-        except RuntimeError as exc:
-            raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
+        is_current = _is_current_user_tilde(raw)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not _has_available_home(raw):
+                raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+            if _is_bare_home_target(raw):
+                raise ValueError(f"{label} must be a file, not a directory: {raw}")
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank") from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if os.name == "nt" and is_current and _valid_home(home_env):
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    expanded = str(Path(home_env) / suffix if suffix else Path(home_env))
+                else:
+                    raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+            if not _valid_home(expanded):
+                raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
+            if expanded.endswith(seps):
+                raise ValueError(f"{label} must be a file, not a directory: {raw}")
+            return Path(expanded)
     resolved = Path(raw)
     if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
         return Path.cwd() / resolved
     return resolved
 
 
+def _validate_config_file_target(path: Path, *, label: str = "--config") -> Path:
+    """Reject directory targets, broken symlinks, non-regular files, bad ancestors, and ELOOP."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        for ancestor in path.parents:
+            try:
+                anc_st = os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            except NotADirectoryError as exc:
+                raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from exc
+            except OSError as exc:
+                raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    anc_st = os.stat(ancestor)
+                except FileNotFoundError:
+                    raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from None
+                except OSError as exc:
+                    raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+            if not stat.S_ISDIR(anc_st.st_mode):
+                raise ValueError(f"{label} has a non-directory ancestor: {ancestor}")
+            break
+        return path
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            raise ValueError(f"{label} is a broken symlink: {path}") from None
+        except OSError as exc:
+            raise ValueError(f"Invalid {label} {path}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} is a directory, not a file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
+    return path
+
+
+def _resolve_home_dir() -> Path | None:
+    """Resolve the current user's home directory using the same guarded HOME fallback."""
+    if not _has_available_home("~"):
+        return None
+    try:
+        expanded = os.path.expanduser("~")
+    except RuntimeError:
+        expanded = "~"
+    if expanded.startswith("~"):
+        home_env = os.environ.get("HOME", "")
+        if os.name == "nt" and _valid_home(home_env):
+            expanded = home_env
+        else:
+            return None
+    return Path(expanded) if _valid_home(expanded) else None
+
+
+def _default_openclaw_config() -> Path | None:
+    home_dir = _resolve_home_dir()
+    return (home_dir / ".openclaw" / "openclaw.json") if home_dir is not None else None
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
-_DEFAULT_OPENCLAW_CONFIG = (Path.home() / ".openclaw" / "openclaw.json") if _has_available_home() else None
+_DEFAULT_OPENCLAW_CONFIG = _default_openclaw_config()
 
 
 def _initial_openclaw_config() -> Path | None:
@@ -122,10 +255,10 @@ def _validate_explicit_config_path(config_path: str | Path) -> str:
     raw = os.fspath(config_path)
     if not isinstance(raw, str):
         raw = os.fsdecode(raw)
+    if _has_control_chars(raw):
+        raise _control_char_error(raw, label="--config")
     if not raw.strip():
         raise ValueError("--config must not be empty")
-    if "\x00" in raw:
-        raise ValueError("--config must not contain NUL bytes")
     return raw
 
 
@@ -145,16 +278,25 @@ def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
             raise ValueError("OPENCLAW_CONFIG must not be empty")
         return _expand_path(OPENCLAW_CONFIG, label="OPENCLAW_CONFIG")
     raw_env = os.environ.get("OPENCLAW_CONFIG")
-    if raw_env is not None and raw_env.strip():
-        return _expand_path(raw_env, label="OPENCLAW_CONFIG")
-    if not _has_available_home():
+    if raw_env is not None:
+        if _has_control_chars(raw_env):
+            raise _control_char_error(raw_env, label="OPENCLAW_CONFIG")
+        if raw_env.strip():
+            return _expand_path(raw_env, label="OPENCLAW_CONFIG")
+    if not _has_available_home("~"):
         raise ValueError("Cannot resolve default openclaw config path: home directory is unavailable or blank")
-    return Path.home() / ".openclaw" / "openclaw.json"
+    return _expand_path("~/.openclaw/openclaw.json", label="OPENCLAW_CONFIG")
+
+
+def validate_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve and validate the OpenClaw config file target before filesystem or gateway use."""
+    label = "--config" if config_path is not None else "OPENCLAW_CONFIG"
+    return _validate_config_file_target(resolve_openclaw_config_path(config_path), label=label)
 
 
 def _gateway_env(config_path: str | Path | None = None) -> dict[str, str]:
     """Return a child environment pinned to the resolved OpenClaw config."""
-    resolved_config = resolve_openclaw_config_path(config_path)
+    resolved_config = validate_openclaw_config_path(config_path)
     env = os.environ.copy()
     env["OPENCLAW_CONFIG"] = str(resolved_config)
     env["OPENCLAW_CONFIG_PATH"] = str(resolved_config)
@@ -362,7 +504,7 @@ def ensure_uv():
         sys.exit(1)
 
     # The installer places the binary in ~/.local/bin (or ~/.cargo/bin on some systems)
-    home_dir = Path.home() if _has_available_home() else None
+    home_dir = _resolve_home_dir()
     for candidate in ([home_dir / ".local" / "bin", home_dir / ".cargo" / "bin"] if home_dir else []):
         if (candidate / "uv").exists():
             os.environ["PATH"] = str(candidate) + os.pathsep + os.environ.get("PATH", "")
@@ -1285,7 +1427,7 @@ def run_check_mode(config_path: str | Path | None = None):
     import socket
 
     try:
-        resolved_config = resolve_openclaw_config_path(config_path)
+        resolved_config = validate_openclaw_config_path(config_path)
     except ValueError as exc:
         print(f"[setup] ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -1634,9 +1776,7 @@ def run_check_mode(config_path: str | Path | None = None):
 
 def main(config_path: str | Path | None = None):
     try:
-        config_path = resolve_openclaw_config_path(config_path)
-        if config_path.is_dir():
-            raise ValueError(f"openclaw config path is a directory: {config_path}")
+        config_path = validate_openclaw_config_path(config_path)
     except ValueError as exc:
         print(f"[setup] ERROR: {exc}", file=sys.stderr)
         sys.exit(2)

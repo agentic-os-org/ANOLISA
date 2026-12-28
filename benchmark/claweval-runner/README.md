@@ -136,11 +136,13 @@ reads the config and accepts such a file.
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
 or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters
-(checked before blank checks), trailing platform path separators, directory-only
-syntax (`.`, `..`, `~`), directory, broken-symlink, non-regular-file, or
-non-directory-ancestor `--config` targets, and `~/...` or default config
-resolution when the home directory is blank, control-containing, or unavailable
-(exit status 2 before setup, probing, or cleanup). Omit `--config` to use
+(checked before blank checks and before `$OPENCLAW_CONFIG` fallback), trailing
+platform path separators, directory-only syntax (`.`, `..`, `~`, `*/.`, `*/..`,
+bare POSIX `~user`), directory, broken-symlink, non-regular-file, symlink-loop
+(`ELOOP`), or non-directory-ancestor `--config` targets, and `~/...` or default
+config resolution when the home directory is blank, control-containing
+(including `HOMEDRIVE` on Windows `HOMEPATH` fallback), or unavailable (exit
+status 2 before setup, probing, or cleanup). Omit `--config` to use
 `$OPENCLAW_CONFIG` (preserving literal spaces) or `~/.openclaw/openclaw.json`;
 literal `./~/...` (plus Windows `~user` and POSIX `~\...`) paths stay anchored
 to the current directory instead of expanding into `$HOME`.
@@ -360,7 +362,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trace-prefix` | `openclaw` | Single-segment prefix for trace directory name under `claw-eval/traces/` (trimmed; no blanks, path separators, drive prefixes, control characters, or leading dots) |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
-| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank home directory), preserves literal leading/trailing spaces and `./~/...`, and rejects blank values, control characters, missing paths, files, and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank, control-free home directory including `HOMEDRIVE` on Windows `HOMEPATH` fallback, rejecting unknown POSIX `~user`), preserves literal leading/trailing spaces and anchors `./~/...`, Windows `~user`, and POSIX `~\...` to cwd, and rejects Unicode `Cc` control characters (checked before blank checks), blank values, missing paths, files, symlink loops (`ELOOP`), and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); validates, deduplicates, and selects retained trials before copying their records, then re-runs errored and unattempted trials |
 
 During `--retry-failed`, errored trials selected for retry are discarded after
@@ -1234,7 +1236,7 @@ and preserves its metadata/grouping/order.
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
 | `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. Validates `--config`, `--report`, and `--tasks-string` (expanding leading `~` when home is available while preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing inputs) before `--cleanup` or task execution. |
-| `scripts/run_task_compare.py` | Compare native and ce-runner traces. In `--mode ce-runner --batch`, relative `--tasks-file` paths start in the directory where you invoke the script. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when home is available, preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing values). |
+| `scripts/run_task_compare.py` | Compare native and ce-runner traces. In `--mode ce-runner --batch`, relative `--tasks-file` paths start in the directory where you invoke the script. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when a control-free home including Windows `HOMEDRIVE` is available, rejecting unknown/bare POSIX `~user`, preserving literal spaces while anchoring `./~/...`, Windows `~user`, and POSIX `~\...` to cwd, and rejecting Unicode `Cc` control characters before blank checks, directory-only syntax, broken symlinks, non-regular files, symlink loops (`ELOOP`), non-directory parents, or path-traversing values). |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/task_index_map.py` | Print 1-based task index mapping matching `discover_tasks --prefix` + `--range` |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
