@@ -489,6 +489,10 @@ from `plugins.allow` and its paths from `plugins.load.paths`, then adds it to
 `plugins.deny` to prevent rediscovery. Requested plugins are removed from
 `plugins.deny` in the per-instance profile.
 
+When Headroom falls back to SQLite for session evidence, it counts only
+rows with the exact text session ID. Generated agent, instance and timestamp
+columns participate in the same checks as ordinary columns.
+
 Base OpenClaw config resolution order:
 
 1. Adapter-provided config path

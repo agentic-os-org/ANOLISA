@@ -186,11 +186,9 @@ def _read_sqlite_session_events(
     try:
         uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
-            col_lookup = {
-                str(row[1]).lower(): str(row[1])
-                for row in connection.execute("PRAGMA table_info(transcript_events)").fetchall()
-                if len(row) > 1
-            }
+            # table_info omits generated identity and timestamp columns.
+            columns = connection.execute("SELECT * FROM transcript_events LIMIT 0").description or ()
+            col_lookup = {column[0].lower(): column[0] for column in columns}
             if "session_id" not in col_lookup or "event_json" not in col_lookup:
                 return None
             select_cols = ["event_json"]
@@ -200,7 +198,12 @@ def _read_sqlite_session_events(
             order_expr = _quote_sqlite_ident(col_lookup["seq"]) if "seq" in col_lookup else "rowid"
             quoted_select = ", ".join(_quote_sqlite_ident(col_lookup[col]) for col in select_cols)
             session_col = _quote_sqlite_ident(col_lookup["session_id"])
-            query = f"SELECT {quoted_select} FROM transcript_events WHERE {session_col} = ? ORDER BY {order_expr}"
+            # Match the exact transcript ID even with numeric affinity or
+            # a case-insensitive collation on the store's session column.
+            query = (
+                f"SELECT {quoted_select} FROM transcript_events "
+                f"WHERE typeof({session_col}) = 'text' AND {session_col} COLLATE BINARY = ? ORDER BY {order_expr}"
+            )
             records = connection.execute(query, (session_id,)).fetchall()
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None

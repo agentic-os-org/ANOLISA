@@ -453,6 +453,9 @@ OpenClaw profile、session 和 sandbox agent。
 `plugins.load.paths` 中移除对应路径。为防止自动加载，运行器还会将该插件加入
 `plugins.deny`，并从中移除本次指定的插件。
 
+Headroom 回退到 SQLite 读取会话证据时，仅统计会话 ID 文本完全一致的记录。
+代理、实例与时间戳使用生成列时，也按普通列的规则校验。
+
 基础 OpenClaw 配置路径解析顺序：
 
 1. adapter 显式传入的配置路径
