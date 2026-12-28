@@ -1184,7 +1184,7 @@ def _residual_artifact_errors(
 
     if resolved_config.exists():
         try:
-            with open(resolved_config, encoding="utf-8") as f:
+            with open(resolved_config, encoding="utf-8-sig") as f:
                 oc_config = json.load(f)
         except (json.JSONDecodeError, OSError, UnicodeError, RecursionError):
             oc_config = None
@@ -1396,7 +1396,7 @@ def run_check_mode(config_path: str | Path | None = None):
         )
     else:
         try:
-            with open(resolved_config, encoding="utf-8") as f:
+            with open(resolved_config, encoding="utf-8-sig") as f:
                 oc_config = json.load(f)
             cfg_errors: list[str] = []
             if not isinstance(oc_config, dict):
@@ -1495,7 +1495,7 @@ def run_check_mode(config_path: str | Path | None = None):
     log("Checking openclaw gateway...")
     if resolved_config.exists():
         try:
-            with open(resolved_config, encoding="utf-8") as f:
+            with open(resolved_config, encoding="utf-8-sig") as f:
                 oc_config = json.load(f)
             gateway = oc_config.get("gateway") if isinstance(oc_config, dict) else None
             port = gateway.get("port") if isinstance(gateway, dict) else None

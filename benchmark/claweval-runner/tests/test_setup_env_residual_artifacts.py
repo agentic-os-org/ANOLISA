@@ -201,6 +201,49 @@ def test_setup_env_check_ignores_unrelated_agent_and_mcporter_entries(
     assert "Residual mcporter configs" not in output
 
 
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_setup_check_reads_bom_prefixed_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], has_residual: bool
+) -> None:
+    setup_env = _load_script("setup_env_bom", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    servers = {"ce-mock-test": {"command": "python"}} if has_residual else None
+    _write_openclaw_config(config, mcp_servers=servers)
+    config.write_bytes(b"\xef\xbb\xbf" + config.read_bytes())
+    original = config.read_bytes()
+
+    with pytest.raises(SystemExit) as exc_info:
+        _run_check_mode(setup_env, config, _prepare_claw_eval(tmp_path))
+
+    output = capsys.readouterr().out
+    assert "openclaw config well-formed" in output
+    assert "Gateway healthy (port 18789)" in output
+    assert config.read_bytes() == original
+    if has_residual:
+        assert exc_info.value.code == 1
+        assert "Residual MCP servers: ['ce-mock-test']" in output
+        assert "No residual artifacts" not in output
+    else:
+        assert exc_info.value.code == 0
+        assert "No residual artifacts" in output
+
+
+def test_setup_check_rejects_malformed_json_after_bom(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_env = _load_script("setup_env_invalid_bom", SETUP_ENV_SCRIPT)
+    config = tmp_path / "openclaw.json"
+    config.write_text('{"gateway":', encoding="utf-8-sig")
+
+    with pytest.raises(SystemExit) as exc_info:
+        _run_check_mode(setup_env, config, _prepare_claw_eval(tmp_path))
+
+    output = capsys.readouterr().out
+    assert exc_info.value.code == 1
+    assert "openclaw config unreadable" in output
+    assert "Gateway healthy" not in output
+
+
 def test_setup_env_check_flags_mixed_case_mcp_server(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
