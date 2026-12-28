@@ -26,6 +26,8 @@ REQUIRED = {
 
 
 def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
+    if path.is_symlink():
+        return [f"{path.name}: symlink not allowed"]
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -42,14 +44,33 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
     return errors
 
 
+def check_docs_dir(docs_dir: Path) -> list[str]:
+    if docs_dir.is_symlink():
+        return ["docs directory: symlink not allowed"]
+    if not docs_dir.exists():
+        return ["docs directory: missing"]
+    if not docs_dir.is_dir():
+        return ["docs directory: not a directory"]
+    return []
+
+
+def check_document(docs_dir: Path, name: str, forbidden: tuple[str, ...]) -> list[str]:
+    path = docs_dir / name
+    if path.is_symlink():
+        return [f"{name}: symlink not allowed"]
+    if not path.exists():
+        return [f"{name}: missing file"]
+    if not path.is_file():
+        return [f"{name}: not a regular file"]
+    return check_file(path, forbidden, REQUIRED.get(name, ()))
+
+
 def validate(docs_dir: Path = DOCS_DIR) -> list[str]:
-    errors = []
+    errors = check_docs_dir(docs_dir)
+    if errors:
+        return errors
     for name, forbidden in FORBIDDEN.items():
-        path = docs_dir / name
-        if not path.is_file():
-            errors.append(f"{name}: missing file")
-            continue
-        errors.extend(check_file(path, forbidden, REQUIRED.get(name, ())))
+        errors.extend(check_document(docs_dir, name, forbidden))
     return errors
 
 
