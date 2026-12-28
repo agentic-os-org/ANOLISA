@@ -494,3 +494,64 @@ def test_queued_grade_keeps_the_selected_digest(
     trial = results[0]["trials"][0]
     assert trial["error"] == "grader_rc_75"
     assert not trial["passed"]
+
+
+@pytest.mark.parametrize("results_only", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+def test_legacy_judge_is_not_inferred_on_rewrite(
+    batch: Batch, results_only: bool, retry: bool
+) -> None:
+    _, traces, work, gateway, scores, run = batch
+    scores["T001", 2] = {"error": "timeout", "passed": False, "task_score": 0}
+    run("judge-a", trials=2)
+    path = traces / "batch_checkpoint.json"
+    if results_only:
+        path.unlink()
+    else:
+        saved = json.loads(path.read_bytes())
+        saved.pop("judge_model")
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+    scores.clear()
+    work.clear()
+    run("judge-b", trials=2, resume=True, retry=retry)
+    assert work == ([("T001", 2)] if retry else [])
+    saved = json.loads(path.read_bytes())
+    assert "judge_model" not in saved
+    rows = {row["trial"]["trial"]: row for row in saved["entries"]}
+    assert "judge_model" not in rows[1]
+    if retry:
+        assert rows[2]["judge_model"] == "judge-b"
+        assert not rows[2]["trial"]["passed"]
+    run("judge-b", trials=2, resume=True)
+    assert json.loads(path.read_bytes())["entries"] == saved["entries"]
+
+    work.clear()
+    gateway.clear()
+    if retry:
+        before = path.read_bytes()
+        with pytest.raises(SystemExit):
+            run("judge-c", trials=2, resume=True)
+        assert before == path.read_bytes()
+        assert not gateway
+    else:
+        run("judge-a", trials=2, resume=True)
+    assert not work
+
+
+@pytest.mark.parametrize("value", [None, " ", 3, "judge-b"])
+def test_invalid_trial_judge_does_not_replace_checkpoint(
+    batch: Batch, value: Any
+) -> None:
+    _, traces, work, gateway, _, run = batch
+    run("judge-a")
+    path = traces / "batch_checkpoint.json"
+    saved = json.loads(path.read_bytes())
+    saved["entries"][0]["judge_model"] = value
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    before = path.read_bytes()
+    work.clear()
+    gateway.clear()
+    with pytest.raises(SystemExit):
+        run("judge-a", resume=True)
+    assert not work and not gateway and path.read_bytes() == before

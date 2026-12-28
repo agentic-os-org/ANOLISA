@@ -468,6 +468,13 @@ def load_resume_state(
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{checkpoint_path}: invalid model_id")
                 entry["model_id"] = model
+            if "judge_model" in item:
+                judge = item["judge_model"]
+                if not isinstance(judge, str) or not judge.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid trial judge_model")
+                if saved_judge is not None and judge != saved_judge:
+                    raise ValueError(f"{checkpoint_path}: conflicting judge_model")
+                entry["judge_model"] = judge
             if "web_real_warned" in item:
                 entry["web_real_warned"] = item["web_real_warned"] is True
             raw_entries.append(entry)
@@ -536,10 +543,14 @@ def load_resume_state(
             continue
         # A failing grade still came from the judge. An execution error
         # has no grade to protect, even when retained on ordinary resume.
+        # An explicit None distinguishes an unidentified legacy grade from
+        # a new result that should inherit the current judge when saved.
+        if not entry["trial"].get("error"):
+            entry.setdefault("judge_model", saved_judge)
         if (
-            saved_judge is not None
-            and judge_model is not None
-            and saved_judge != judge_model
+            judge_model is not None
+            and entry.get("judge_model") is not None
+            and entry["judge_model"] != judge_model
             and not entry["trial"].get("error")
         ):
             raise ValueError(
@@ -738,6 +749,7 @@ def write_batch_checkpoint(
         {
             "task_id": item["task_id"],
             "trial": copy.deepcopy(item["trial"]),
+            "judge_model": item.get("judge_model", judge_model),
             # Retained legacy grades have no known simulator. Never infer it
             # from this run, even if another trial of the same task used it.
             **(
@@ -768,8 +780,16 @@ def write_batch_checkpoint(
         "completed_runs": len(snapshot),
         "entries": snapshot,
     }
-    if judge_model is not None:
+    # Keep the original batch-wide field for homogeneous checkpoints.
+    # A mixed retry can identify only its newly graded trials.
+    if judge_model is not None and all(
+        row["trial"].get("error") or row["judge_model"] == judge_model
+        for row in snapshot
+    ):
         checkpoint_payload["judge_model"] = judge_model
+    for row in snapshot:
+        if "judge_model" in checkpoint_payload or row["trial"].get("error") or row["judge_model"] is None:
+            del row["judge_model"]
     if task_meta and all("task_yaml_sha256" in meta for meta in task_meta.values()):
         checkpoint_payload["task_yaml_sha256"] = {
             tid: meta["task_yaml_sha256"] for tid, meta in task_meta.items()

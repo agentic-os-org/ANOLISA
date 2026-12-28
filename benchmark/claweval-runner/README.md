@@ -520,6 +520,8 @@ failed grades retained by `--retry-failed`, keep that ID or start a new batch.
 You can rotate credentials or switch models when only errors remain. The
 check cannot detect a different deployment behind the same ID. For older
 checkpoints without an ID, verify the judge yourself before resuming.
+If a retry keeps such grades, only the newly graded trials record their
+judge ID. Further resumes check those IDs and leave old grades unidentified.
 
 For a retained dialogue grade, keep the same simulated user model as well.
 The checkpoint records the resolved `user_agent_model.model_id` on each
