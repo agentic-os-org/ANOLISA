@@ -33,6 +33,7 @@ from swe_runner.common.path_validation import resolve_directory_path, resolve_fi
 from swe_runner.run.io.input_manifest import dataset_row_digest, selected_manifest_paths
 from swe_runner.run.io.instance_result_summary import build_instance_result_summary
 from swe_runner.run.io.run_metadata import RunMetadataSnapshot, merge_run_metadata
+from swe_runner.run.prompting.prompt_resources import validate_instance_id
 
 logger = logging.getLogger(__name__)
 
@@ -333,13 +334,40 @@ class RunOutputStore:
         """Return the result file, preserving namespaces in the instance ID."""
         return self.results_dir / f"{instance_id}.json"
 
+    def _expected_result_file(self, instance_id: str) -> Path:
+        validate_instance_id(instance_id)
+        parts = instance_id.split("/")
+        return self.results_dir.joinpath(*parts[:-1], f"{parts[-1]}.json")
+
+    def _resolve_result_file_path(self, instance_id: str) -> Path:
+        result_file = self._expected_result_file(instance_id)
+        candidates = [self.results_dir]
+        current = self.results_dir
+        for part in instance_id.split("/")[:-1]:
+            current = current / part
+            candidates.append(current)
+        candidates.append(result_file)
+        for target in candidates:
+            if target.is_symlink() or target.is_junction():
+                raise ValueError(
+                    f"Refusing to write instance result for {instance_id!r} through symlink path: {target}"
+                )
+        try:
+            expected_root = self.output_dir.resolve() / _RESULTS_DIR
+            resolved_result = result_file.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"Cannot resolve result path for {instance_id!r}: {exc}") from exc
+        if not resolved_result.is_relative_to(expected_root) or resolved_result == expected_root:
+            raise ValueError(f"Instance result path for {instance_id!r} escapes results directory {self.results_dir}")
+        return result_file
+
     def write_instance_result_file(self, result: InstanceResult) -> None:
         """Write a per-instance result summary under ``results/<instance_id>.json``."""
-        self.results_dir.mkdir(parents=True, exist_ok=True)
+        result_file = self._resolve_result_file_path(result.instance.instance_id)
         summary = build_instance_result_summary(result)
         # A later attempt can overwrite the manifest before publishing its result.
         summary["row_sha256"] = dataset_row_digest(result.instance)
-        result_file = self.result_path(result.instance.instance_id)
+        self.results_dir.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(result_file, summary)
 
         logger.info(
@@ -431,7 +459,7 @@ class RunOutputStore:
     def _attempted_results(self, successful_only: bool, agent_name: str | None) -> Iterator[tuple[str, dict[str, Any]]]:
         current_ids: set[str] = set()
         damaged: set[Path] = set()
-        legacy: list[tuple[str, dict[str, Any]]] = []
+        legacy: list[tuple[str, dict[str, Any], Path | None]] = []
         for result_file in _result_files(self.results_dir):
             try:
                 text = result_file.read_text(encoding="utf-8-sig")
@@ -453,7 +481,11 @@ class RunOutputStore:
                 continue
             # Namespaced IDs are written under their own subdirectories.
             # Only count nested files at the exact path the writer uses.
-            current = result_file == self.result_path(instance_id)
+            try:
+                expected_file: Path | None = self._expected_result_file(instance_id)
+            except ValueError:
+                expected_file = None
+            current = expected_file is not None and result_file == expected_file
             if not current and result_file.parent != self.results_dir:
                 continue
             if agent_name is not None:
@@ -470,12 +502,12 @@ class RunOutputStore:
                 # Directory order is unspecified. Retain only the row check
                 # until we know whether the writer's path supplied a result.
                 row = {"row_sha256": data["row_sha256"]} if "row_sha256" in data else {}
-                legacy.append((instance_id, row))
+                legacy.append((instance_id, row, expected_file))
 
-        for instance_id, row in legacy:
+        for instance_id, row, expected_file in legacy:
             # A damaged summary cannot supply its ID, but its path still
             # distinguishes a broken current attempt from a legacy-only run.
-            if instance_id not in current_ids and self.results_dir / f"{instance_id}.json" not in damaged:
+            if instance_id not in current_ids and (expected_file is None or expected_file not in damaged):
                 yield instance_id, row
 
     def save_instance_result(self, result: InstanceResult) -> None:
@@ -487,6 +519,7 @@ class RunOutputStore:
             result.prediction is not None,
             self.output_dir,
         )
+        self._resolve_result_file_path(result.instance.instance_id)
         if result.prediction:
             self.write_prediction(result.prediction)
         else:

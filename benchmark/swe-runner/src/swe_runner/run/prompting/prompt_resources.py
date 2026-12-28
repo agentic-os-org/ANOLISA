@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from swe_runner.common.path_validation import has_control_chars, resolve_directory_path, resolve_file_path
 
@@ -57,14 +57,24 @@ def resolve_builtin_skill_path(skills_dir: str | Path | None = None) -> Path:
 
 
 def validate_instance_id(instance_id: str) -> str:
-    """Validate that *instance_id* is non-empty, trimmed, and free of control characters."""
+    """Validate that *instance_id* is a safe relative identifier without traversal or rooted paths."""
     if (
         not isinstance(instance_id, str)
         or has_control_chars(instance_id)
         or not instance_id
         or not instance_id.strip()
         or instance_id != instance_id.strip()
-        or any(part in (".", "..") for part in instance_id.replace("\\", "/").split("/"))
+        or "\\" in instance_id
+    ):
+        raise ValueError(f"Invalid instance_id: {instance_id!r}")
+    posix_path = PurePosixPath(instance_id)
+    windows_path = PureWindowsPath(instance_id)
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or bool(windows_path.drive)
+        or bool(windows_path.root)
+        or any(part in ("", ".", "..") or not part.strip() for part in instance_id.split("/"))
     ):
         raise ValueError(f"Invalid instance_id: {instance_id!r}")
     return instance_id

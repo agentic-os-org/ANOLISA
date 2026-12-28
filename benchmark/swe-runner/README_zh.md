@@ -271,6 +271,14 @@ prediction 和最大的单条记录。补丁中非 ASCII 字符较多时，转�
 记录仍可能不完整。如果该元数据写入失败，运行器会记录日志，但不会替换
 原始批次错误。
 
+单实例结果文件必须严格落在 `<output>/run/results/` 目录内。写入结果或更新
+`run/preds.json` 之前，runner 会以 `ValueError` 校验 `instance_id`——拒绝空白、
+首尾含空格、Unicode 控制字符、反斜杠、绝对路径或 Windows 盘符路径、空或纯空白
+斜杠路径段以及 `.` / `..` 越界段，并拒绝 `results/`、嵌套父目录或目标 JSON
+文件上的符号链接与目录联接。标准 SWE-bench ID（如 `django__django-11099`、
+`foo.bar-1_2`）以及相对斜杠命名空间 ID（如 `team/project/case-1`）继续受支持；
+续跑扫描嵌套目录时，也会忽略保存的 `instance_id` 无法精确对应到该相对路径的文件。
+
 ### Docker registry
 
 如果需要从指定 registry 拉取 SWE-bench 镜像，可以使用
