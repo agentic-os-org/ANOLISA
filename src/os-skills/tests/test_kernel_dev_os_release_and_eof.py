@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -242,6 +243,26 @@ class KernelDevOsReleaseAndEofTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn("System detected: x86_64 (unknown)", res.stdout)
+
+
+    def test_os_release_name_trims_whitespace_after_equals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os_release = root / "os-release"
+            os_release.write_text('PRETTY_NAME= "Alinux4"\n', encoding="utf-8")
+            script = (
+                f"source {shlex.quote(str(SCRIPTS_DIR / 'packages.sh'))}; "
+                f"read_alinux_os_name {shlex.quote(str(os_release))}"
+            )
+            res = subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout, "Alinux4\n")
 
 
 if __name__ == "__main__":

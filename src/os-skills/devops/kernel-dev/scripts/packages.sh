@@ -148,6 +148,14 @@ reinstall_package_command() {
     fi
 }
 
+# Trim leading and trailing whitespace from an os-release value.
+trim_os_release_value() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
 # Parse an exact uppercase key from an os-release file using last-assignment
 # precedence, stripping optional outer single/double quotes and rejecting empty
 # or whitespace-only values.
@@ -161,8 +169,7 @@ read_os_release_field() {
             ""|\#*) continue ;;
             "${key}="*)
                 # Prefix removal is case-sensitive even with nocasematch.
-                value="${trimmed#*=}"
-                value="${value%"${value##*[![:space:]]}"}"
+                value="$(trim_os_release_value "${trimmed#*=}")"
                 if [ "${#value}" -ge 2 ]; then
                     case "$value" in
                         \"*\") value="${value#\"}"; value="${value%\"}" ;;
@@ -195,9 +202,8 @@ is_alinux_marker() {
 
 # Strip optional padding and outer quotes from an identity field value.
 normalize_alinux_identity_value() {
-    local value="$1"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
+    local value
+    value="$(trim_os_release_value "$1")"
     case "$value" in
         \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
     esac
