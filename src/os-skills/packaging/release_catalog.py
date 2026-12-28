@@ -2,10 +2,13 @@
 """Select the Skill directories and adapter entries used by default delivery."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
-from typing import List
+import subprocess
+from typing import List, Optional, Set
+import unicodedata
 
 
 CATALOG = Path("packaging/released-skills.txt")
@@ -120,6 +123,7 @@ def release_manifest(text: str, released: List[Path]) -> str:
 
 
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
+    _check_payload_entries(source, released, None)
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")
@@ -128,23 +132,80 @@ def stage(source: Path, destination: Path, released: List[Path], layout: str) ->
         shutil.copytree(source / path, target)
 
 
+def _tracked_paths(source: Path) -> Optional[Set[str]]:
+    """Return paths in the source worktree, or ``None`` outside a worktree."""
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--", "."],
+            cwd=source,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    paths = set()
+    for raw_path in result.stdout.split(b"\0"):
+        if not raw_path:
+            continue
+        try:
+            paths.add(unicodedata.normalize("NFC", raw_path.decode("utf-8")))
+        except UnicodeDecodeError as error:
+            raise ValueError(f"git path is not valid UTF-8: {raw_path!r}") from error
+    return paths or None
+
+
+def _is_tracked(path: Path, source: Path, tracked: Optional[Set[str]]) -> bool:
+    """Treat non-worktree checks conservatively and normalize locale-dependent names."""
+    if tracked is None:
+        return True
+    raw = os.fsencode(path.relative_to(source).as_posix())
+    try:
+        name = unicodedata.normalize("NFC", raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return False
+    if name in tracked:
+        return True
+    if path.is_dir():
+        prefix = name + "/"
+        return any(item.startswith(prefix) for item in tracked)
+    return False
+
+
+def _validate_payload_entry(
+    child: Path, folder: Path, source: Path, tracked: Optional[Set[str]]
+) -> None:
+    """Validate one payload entry while ignoring untracked nested Skill roots."""
+    if child.is_symlink():
+        raise ValueError(
+            f"released Skill payload contains a symlink: {child.relative_to(source)}"
+        )
+    if not (child.is_file() or child.is_dir()):
+        raise ValueError(
+            f"released Skill payload is not a regular file or directory: {child.relative_to(source)}"
+        )
+    if child.name == "SKILL.md" and child.parent != folder:
+        if _is_tracked(child, source, tracked):
+            raise ValueError(
+                f"released Skill payload contains another Skill: {child.relative_to(source)}"
+            )
+
+
 def check_payload(source: Path, released: List[Path]) -> None:
-    """Do not let a released directory pull in unlisted Skill roots or links."""
+    """Reject tracked nested Skill roots while preserving payload safety checks."""
+    _check_payload_entries(source, released, _tracked_paths(source))
+
+
+def _check_payload_entries(
+    source: Path, released: List[Path], tracked: Optional[Set[str]]
+) -> None:
+    """Apply payload checks with an explicit tracking policy."""
     for path in released:
         folder = source / path
         for child in folder.rglob("*"):
-            if child.is_symlink():
-                raise ValueError(
-                    f"released Skill payload contains a symlink: {child.relative_to(source)}"
-                )
-            if child.name == "SKILL.md" and child.parent != folder:
-                raise ValueError(
-                    f"released Skill payload contains another Skill: {child.relative_to(source)}"
-                )
-            if not (child.is_file() or child.is_dir()):
-                raise ValueError(
-                    f"released Skill payload is not a regular file or directory: {child.relative_to(source)}"
-                )
+            _validate_payload_entry(child, folder, source, tracked)
 
 
 def main() -> None:
@@ -163,14 +224,13 @@ def main() -> None:
     try:
         released = read_catalog(args.source)
         if args.action == "paths":
-            check_payload(args.source, released)
+            _check_payload_entries(args.source, released, None)
             for path in released:
                 print(f"./{path.as_posix()}/SKILL.md")
         elif args.action == "manifest":
             text = (args.source / "component.toml").read_text(encoding="utf-8")
             args.output.write_text(release_manifest(text, released), encoding="utf-8")
         else:
-            check_payload(args.source, released)
             stage(args.source, args.destination, released, args.layout)
     except (OSError, ValueError) as error:
         parser.exit(1, f"os-skills release catalog: {error}\n")
