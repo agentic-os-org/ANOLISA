@@ -273,13 +273,13 @@ class TestSingleTaskPathValidation:
             assert exc.value.code == 2
             mock_run.assert_not_called()
 
-    def test_cli_trims_and_expands_tilde_task_path(self, tmp_path, monkeypatch):
+    def test_cli_expands_tilde_task_path(self, tmp_path, monkeypatch):
         from ce_runner.run_task import main
 
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
         expected = tmp_path / "tasks" / "T001"
-        for argv in (["ce-runner", "run", "  ~/tasks/T001  "], ["ce-runner", "  ~/tasks/T001  "]):
+        for argv in (["ce-runner", "run", "~/tasks/T001"], ["ce-runner", "~/tasks/T001"]):
             with patch.object(sys, "argv", argv), patch("ce_runner.run_task.run_single") as mock_run:
                 main()
                 assert Path(mock_run.call_args[0][0].task) == expected
@@ -303,7 +303,7 @@ class TestSingleTaskPathValidation:
         task_dir.mkdir(parents=True)
         task_yaml = task_dir / "task.yaml"
         task_yaml.write_text("task_id: T001\n", encoding="utf-8")
-        assert tuple(Path(p) for p in resolve_task("  ~/my_tasks/T001  ")) == (
+        assert tuple(Path(p) for p in resolve_task("~/my_tasks/T001")) == (
             task_yaml.resolve(),
             task_dir.resolve(),
         )

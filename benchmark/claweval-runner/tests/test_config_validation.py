@@ -28,7 +28,7 @@ Task type coverage:
 import os
 import sys
 from pathlib import Path
-from unittest.mock import patch, mock_open
+from unittest.mock import patch
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -438,21 +438,21 @@ class TestConfigPathResolutionAndValidation:
             encoding="utf-8",
         )
 
-    def test_load_and_require_valid_config_expand_tilde_and_trim(self, tmp_path, monkeypatch):
+    def test_load_and_require_valid_config_expand_tilde(self, tmp_path, monkeypatch):
         from ce_runner._common import load_config, require_valid_config, resolve_config_file_path
 
         self._set_home(monkeypatch, tmp_path)
         cfg_file = tmp_path / "cfg" / "eval.yaml"
         self._write_valid_config(cfg_file)
 
-        assert Path(resolve_config_file_path("  ~/cfg/eval.yaml  ")) == cfg_file
-        assert load_config("  ~/cfg/eval.yaml  ")["judge"]["api_key"] == "sk-judge"
+        assert Path(resolve_config_file_path("~/cfg/eval.yaml")) == cfg_file
+        assert load_config("~/cfg/eval.yaml")["judge"]["api_key"] == "sk-judge"
 
         judge = {"api_key": "sk-judge", "base_url": "https://judge.example/v1", "model": "judge-v1"}
         model = {"api_key": "sk-model", "base_url": "https://model.example/v1", "model_id": "model-v1"}
         for key in ("JUDGE_API_KEY", "MODEL_API_KEY"):
             monkeypatch.delenv(key, raising=False)
-        require_valid_config("  ~/cfg/eval.yaml  ", judge, model)
+        require_valid_config("~/cfg/eval.yaml", judge, model)
 
     @pytest.mark.parametrize("bad_path", ["", "   ", "\t\n", "bad\x00.yaml"])
     def test_blank_or_nul_config_path_rejected_even_with_env_vars(self, bad_path, monkeypatch):
@@ -506,21 +506,21 @@ class TestConfigPathResolutionAndValidation:
         run_single_mock.assert_not_called()
         run_batch_mock.assert_not_called()
 
-    def test_cli_trims_and_expands_tilde_config_for_run_and_batch(self, tmp_path, monkeypatch):
+    def test_cli_expands_tilde_config_for_run_and_batch(self, tmp_path, monkeypatch):
         from ce_runner import run_task
 
         self._set_home(monkeypatch, tmp_path)
         expected = os.path.expanduser("~/my-config.yaml")
 
         with (
-            patch.object(sys, "argv", ["ce-runner", "run", "T001", "--config", "  ~/my-config.yaml  "]),
+            patch.object(sys, "argv", ["ce-runner", "run", "T001", "--config", "~/my-config.yaml"]),
             patch.object(run_task, "run_single") as run_single_mock,
         ):
             run_task.main()
         assert run_single_mock.call_args[0][0].config == expected
 
         with (
-            patch.object(sys, "argv", ["ce-runner", "batch", "--config", "  ~/my-config.yaml  "]),
+            patch.object(sys, "argv", ["ce-runner", "batch", "--config", "~/my-config.yaml"]),
             patch.object(run_task.batch_runner, "run_batch") as run_batch_mock,
         ):
             run_task.main()
@@ -583,7 +583,7 @@ class TestConfigPathResolutionAndValidation:
                 )
             return exc.value.code
 
-        assert _invoke("  ~/batch/config.yaml  ") == 1
+        assert _invoke("~/batch/config.yaml") == 1
         assert gateway_calls == [True]
 
         broken = tmp_path / "broken.yaml"
