@@ -18,6 +18,7 @@ from reportgen.privacy import check_output
 from reportgen.render import comparisons, report
 from reportgen.semantic import attach
 from reportgen.statistics import summary
+from reportgen.terms import CATEGORIES
 
 
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
@@ -1754,6 +1755,117 @@ def test_paired_totals_skip_per_side_summaries(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr("reportgen.render.summary", unexpected_summary)
     line = next(line for line in comparisons(rows) if line.startswith("| L2 |"))
     assert line.split(" | ")[3:8] == ["2", "45.0%", "42.5%", "15.000", "[-10.0, 40.0]"]
+
+
+@pytest.mark.parametrize(
+    "category, alias",
+    [
+        ("search_results", "search-results"),
+        ("search_results", "search"),
+        ("paths", "path-list"),
+        ("buildlog", "build-log"),
+        ("buildlog", "build_log"),
+        ("plain_text", "text"),
+    ],
+)
+def test_l2_category_alias_keeps_pair_weights(category: str, alias: str) -> None:
+    tl = alias_rows("tokenless", "default")
+    hr = alias_rows()
+    for rows, first_after, second_after in [(tl, 20, 100), (hr, 50, 50)]:
+        for row in rows:
+            row.category = category
+            row.after = first_after
+            row.output_hash = digest(f"first output {first_after}")
+        rows[1].input_hash = digest("second input")
+        rows[1].output_hash = digest(f"second output {second_after}")
+        rows[1].after = second_after
+        rows[2].category = alias
+
+    measured = combine(tl)
+    assert len(measured) == 3
+    assert {row.category for row in measured} == {category, alias}
+    assert summary(measured)["weighted"] == pytest.approx(0.4)
+    pairs = [line for line in comparisons(combine(tl + hr)) if line.startswith("| L2 |")]
+    assert len(pairs) == 1
+    assert "| 2 | 40.0% | 50.0% | -10.000 |" in pairs[0]
+
+
+def test_l2_statistical_keys_follow_category_labels() -> None:
+    left, right = alias_rows()[:2]
+    for first, second in itertools.combinations(CATEGORIES, 2):
+        left.category, right.category = first, second
+        same_label = CATEGORIES[first] == CATEGORIES[second]
+        assert (left.independent_key == right.independent_key) == same_label, (first, second)
+        assert (left.pair_key == right.pair_key) == same_label, (first, second)
+
+
+def test_l2_alias_note_only_marks_details_of_the_same_observation() -> None:
+    first, copy, separate = alias_rows("tokenless", "default")
+    first.category, copy.category, separate.category = "build-log", "build_log", "buildlog"
+    copy.sample = first.sample
+    separate.processing_condition = "other"
+    rows = combine([first, copy, separate])
+    assert len(rows) == 3
+    assert summary(rows)["measured"] == 2
+    note = "同一输入有多种类别拼写，统计时按同一类别分组"
+    assert all((note in row.notes) == (not row.processing_condition) for row in rows)
+    rendered = report(rows)
+    assert note in rendered and "未登记限制说明已隐藏" not in rendered
+    assert note not in report(combine([first, separate]))
+
+
+def test_l2_category_alias_pairs_across_sides_and_detects_unstable_outputs() -> None:
+    first, other = alias_rows("tokenless", "default")[:2]
+    reference = alias_rows()[0]
+    first.category = "search_results"
+    reference.category = other.category = "search-results"
+    assert any(line.startswith("| L2 |") for line in comparisons([first, reference]))
+
+    other.output_hash = digest("changed result")
+    rows = combine([first, other])
+    assert all(len(row.output_hashes) == 2 for row in rows)
+    assert summary(rows)["measured"] == 0
+    assert not any(line.startswith("| L2 |") for line in comparisons(rows + [reference]))
+
+
+def test_l2_category_alias_requires_input_evidence_and_matching_conditions() -> None:
+    left, right = alias_rows("tokenless", "default")[:2]
+    left.category, right.category = "search-results", "search_results"
+    right.processing_condition = "explicit-condition"
+    assert summary(combine([left, right]))["measured"] == 2
+
+    right.processing_condition = left.processing_condition
+    right.sample = left.sample
+    left.input_hash = right.input_hash = None
+    assert summary(combine([left, right]))["measured"] == 2
+    assert left.pair_key != right.pair_key
+
+
+def test_l2_aggregate_categories_stay_distinct_even_with_fingerprints() -> None:
+    left, right = alias_rows()[:2]
+    left.category, right.category = "paths", "path-list"
+    left.evidence_kind = right.evidence_kind = "aggregate"
+    assert left.independent_key != right.independent_key
+    assert left.pair_key != right.pair_key
+
+
+@pytest.mark.parametrize(
+    "layer, category, other",
+    [
+        ("l1", "search_results", "search-results"),
+        ("l2", "custom_category", "custom-category"),
+        ("l2", "json", "schema"),
+        ("l2", "search_results", "grep"),
+    ],
+)
+def test_category_aliases_are_limited_to_known_l2_spellings(
+    layer: str, category: str, other: str
+) -> None:
+    left, right = alias_rows()[:2]
+    left.layer = right.layer = layer
+    left.category, right.category = category, other
+    assert summary(combine([left, right]))["measured"] == 2
+    assert left.pair_key != right.pair_key
 
 
 @pytest.mark.parametrize(

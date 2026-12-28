@@ -9,6 +9,19 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .terms import CATEGORIES, L2_ALIAS_NOTE
+
+
+def _l2_category_keys() -> dict[str, str]:
+    # Choose a registered spelling per label, independent of vocabulary order.
+    groups: dict[str, list[str]] = {}
+    for spelling, label in CATEGORIES.items():
+        groups.setdefault(label, []).append(spelling)
+    return {spelling: min(group) for group in groups.values() for spelling in group}
+
+
+_L2_CATEGORY_KEYS = _l2_category_keys()
+
 
 class ReportError(ValueError):
     """输入或输出不能满足报告可信度要求。"""
@@ -101,13 +114,25 @@ class Row:
         )
 
     @property
+    def is_fingerprinted_l2_row(self) -> bool:
+        # L2 imports free-form category names. L1 full_report uses one domain vocabulary.
+        return self.layer == "l2" and self.evidence_kind == "row" and self.input_hash is not None
+
+    @property
+    def _statistical_category(self) -> str:
+        # Keep the raw spelling in key so combine() preserves separate detail rows.
+        if self.is_fingerprinted_l2_row:
+            return _L2_CATEGORY_KEYS.get(self.category, self.category)
+        return self.category
+
+    @property
     def independent_key(self):
         return (
             self.layer,
             self.dataset,
             self.side,
             self.mode,
-            self.category,
+            self._statistical_category,
             self.processing_condition,
             self.applicable,
             self.source_run,
@@ -121,7 +146,7 @@ class Row:
             self.layer,
             self.dataset,
             self.source_run,
-            self.category,
+            self._statistical_category,
             self.input_hash,
             self.tokenizer,
         )
@@ -180,10 +205,15 @@ def combine(rows):
             if len(windows.get((row.source_run, row.side, row.mode, row.sample), ())) > 1:
                 row.notes.append("同一运行存在不同采集窗口；任务与计量不可直接累加")
     outputs = {}
+    spellings = {}
     for row in grouped.values():
+        if row.is_fingerprinted_l2_row:
+            spellings.setdefault(row.independent_key, set()).add(row.category)
         if row.input_hash is not None and row.output_hash is not None:
             outputs.setdefault(row.independent_key, set()).add(row.output_hash)
     for row in grouped.values():
+        if row.is_fingerprinted_l2_row and len(spellings[row.independent_key]) > 1:
+            row.notes.append(L2_ALIAS_NOTE)
         row.output_hashes = sorted(outputs.get(row.independent_key, []))
         if len(row.output_hashes) > 1:
             row.notes.append("同一输入观察到不同输出；不能声明确定性")

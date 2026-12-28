@@ -11,6 +11,7 @@ from .statistics import describe, independent, percentile, summary
 from .terms import (
     CATEGORIES,
     DISPOSITIONS,
+    L2_ALIAS_NOTE,
     L3_ORIGINS,
     MODES,
     OPERATIONS,
@@ -79,6 +80,7 @@ def operation_name(row):
 
 def limitations(row):
     allowed = {
+        L2_ALIAS_NOTE,
         "单组件尝试结果，不是生产入口最终结果",
         "显式手动 RTK 路径，不代表默认执行前处理",
         "处理后 Token 由原报告比例还原；不是新增实测",
