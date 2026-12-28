@@ -952,7 +952,8 @@ mod tests {
         )));
     }
 
-    struct DetachRaceBackend {
+    struct ServiceTestBackend {
+        pid_commands: bool,
         active: Arc<AtomicBool>,
     }
 
@@ -1031,7 +1032,53 @@ mod tests {
         let _ = std::fs::remove_file(socket_path);
     }
 
-    impl EnforcementBackend for DetachRaceBackend {
+    #[test]
+    fn cgroup_only_worker_rejects_pid_requests_before_subscription_ack() {
+        use agentsight_enforcement_protocol::{CgroupOperation, CgroupRequest, CgroupResponse};
+
+        let backend = Arc::new(ServiceTestBackend {
+            pid_commands: false,
+            active: Arc::new(AtomicBool::new(false)),
+        });
+        let subscriptions = Arc::new(RequiredSubscriptions::default());
+        let exchange = |command| {
+            let (service, mut client) = UnixStream::pair().unwrap();
+            let request = Request::new(command);
+            write_frame(&mut client, &request).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            handle_connection(service, backend.clone(), subscriptions.clone(), None, None).unwrap();
+            let response = read_frame::<_, Response>(&mut BufReader::new(client))
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.request_id, request.request_id);
+            response.result
+        };
+        for command in [
+            Command::Health,
+            Command::SubscribeRequiredViolations {
+                subscription_id: Uuid::new_v4(),
+            },
+            Command::SubscribeSecurityEvents,
+        ] {
+            assert_eq!(
+                exchange(command).unwrap_err().code,
+                "unsupported_environment"
+            );
+        }
+        let capabilities = exchange(Command::Cgroup(CgroupRequest {
+            operation: CgroupOperation::GetCapabilities,
+        }));
+        assert!(matches!(
+            capabilities,
+            Ok(ResponseBody::Cgroup(CgroupResponse::Capabilities(_)))
+        ));
+    }
+
+    impl EnforcementBackend for ServiceTestBackend {
+        fn supports_pid_commands(&self) -> bool {
+            self.pid_commands
+        }
+
         fn health(&self) -> Result<HealthStatus, BackendError> {
             Ok(HealthStatus {
                 ready: true,
@@ -1146,7 +1193,8 @@ mod tests {
             .install(subscription_id, &service_stream)
             .expect("fixture subscription should install");
         let active = Arc::new(AtomicBool::new(true));
-        let backend = Arc::new(DetachRaceBackend {
+        let backend = Arc::new(ServiceTestBackend {
+            pid_commands: true,
             active: Arc::clone(&active),
         });
         let (apply_entered, entered) = mpsc::channel();
