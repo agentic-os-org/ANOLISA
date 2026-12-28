@@ -1015,3 +1015,41 @@ def test_limited_history_truncated_before_a_new_line_preserves_recovery(
     assert runner.OpenClawExternalAgent._try_parse_json(log + reply) == json.loads(
         reply
     )
+
+
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize("stderr", [False, True])
+def test_trailing_comma_in_history_cannot_finish_the_turn(
+    runner: Any, array: bool, stderr: bool
+) -> None:
+    stale = json.dumps({"payloads": [{"text": "TASK_COMPLETE"}]})
+    label = json.dumps('history "example"}] ')
+    if array:
+        log = f"[{label},\n{stale},]"
+    else:
+        log = f'{{"label":{label},\n"previous":{stale},}}'
+    _, reply, _ = _reply("```bash\nprintf current\n```")
+    turn = (0, log, reply) if stderr else (0, f"[debug] {log} [info] {reply}", "")
+    result, calls = _run_loop(
+        runner, [_reply("```bash\nprintf first\n```"), turn, _reply("TASK_COMPLETE")]
+    )
+    assert result["returncode"] == 0
+    assert len(calls) == 3
+    assert [row["command"] for row in result["harbor_executions"]] == [
+        "printf first",
+        "printf current",
+    ]
+
+
+def test_malformed_history_alone_cannot_mask_missing_reply(runner: Any) -> None:
+    log = '[{"payloads":[{"text":"TASK_COMPLETE"}]},]'
+    result, _ = _run_loop(runner, [_reply("```bash\nprintf first\n```"), (0, log, "")])
+    assert result["returncode"] != 0
+    assert "missing OpenClaw JSON reply" in result["stderr"]
+
+
+@pytest.mark.parametrize("prefix", ["[info] ", "{retry: 1} ", '{"partial":\n'])
+def test_noisy_prefix_still_allows_a_top_level_reply(runner: Any, prefix: str) -> None:
+    _, reply, _ = _reply("TASK_COMPLETE")
+    parsed = runner.OpenClawExternalAgent._try_parse_json(prefix + reply)
+    assert parsed == json.loads(reply)

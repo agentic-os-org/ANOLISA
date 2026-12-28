@@ -220,9 +220,9 @@ continues until `-->` or the end of the reply. Inside a shell fence, `<!--`
 and `-->` remain part of the command, including in here-documents.
 
 A successful CLI exit without a JSON reply on either stream stops the trial with an error.
-If an integer or nesting depth exceeds the JSON decoder's limit, the
-runner skips the complete log object or array, even across lines. An
-earlier reply inside that record cannot finish the current turn.
+The runner skips a whole log object or array when it has a trailing comma
+or exceeds the JSON decoder's integer or nesting limit, even across lines.
+An earlier reply inside that record cannot finish the current turn.
 The no-output timeout permits one retry when neither stream contains an agent reply.
 If the guard fires after a reply arrives on stderr, the trial fails and retains
 the reply for diagnosis. The runner neither resubmits that turn nor runs its commands.
