@@ -5,6 +5,7 @@ CONFIG_FILE="${MDADM_CONFIG_FILE:-/etc/mdadm.conf}"
 INITRAMFS_CMD="${MDADM_INITRAMFS_CMD:-dracut -f}"
 TMP_MERGED=""
 TMP_STAGE=""
+ACTIVE_PID=""
 
 SUDO_CMD=()
 if [ -n "${SUDO+x}" ]; then
@@ -28,8 +29,9 @@ usage() {
     '  sudo bash scripts/mdadm-config.sh' \
     '' \
     'Back up the existing config to <config>.bak and replace it atomically' \
-    'only when adding entries. An unchanged scan still retries dracut.' \
-    'Use --dry-run to print the commands without changing anything.'
+    'only when adding entries, cleaning up temp files on exit or HUP/INT/TERM' \
+    '(preserving failure or signal statuses 129/130/143). An unchanged scan' \
+    'still retries dracut. Use --dry-run to print commands without changes.'
 }
 
 run_privileged() {
@@ -46,17 +48,49 @@ cmd_prefix() {
   fi
 }
 
+stop_active_child() {
+  if [ -n "$ACTIVE_PID" ]; then
+    # Send TERM (not INT, which POSIX ignores for backgrounded commands)
+    # and reap the child before deleting temp files it may still write.
+    if [ "${#SUDO_CMD[@]}" -gt 0 ]; then
+      run_privileged kill -TERM "$ACTIVE_PID" 2>/dev/null || kill -TERM "$ACTIVE_PID" 2>/dev/null || true
+    else
+      kill -TERM "$ACTIVE_PID" 2>/dev/null || true
+    fi
+    wait "$ACTIVE_PID" 2>/dev/null || true
+    ACTIVE_PID=""
+  fi
+}
+
+wait_active_child() {
+  local rc=0
+  ACTIVE_PID=$!
+  wait "$ACTIVE_PID" || rc=$?
+  ACTIVE_PID=""
+  return "$rc"
+}
+
+handle_signal() {
+  local rc="$1"
+  trap '' HUP INT TERM
+  exit "$rc"
+}
+
 cleanup_temp_files() {
   local status=$?
-  if [ -n "$TMP_MERGED" ]; then
-    rm -f -- "$TMP_MERGED" || true
-    TMP_MERGED=""
-  fi
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  stop_active_child
   if [ -n "$TMP_STAGE" ]; then
     run_privileged rm -f -- "$TMP_STAGE" || true
     TMP_STAGE=""
   fi
-  return "$status"
+  if [ -n "$TMP_MERGED" ]; then
+    rm -f -- "$TMP_MERGED" || true
+    TMP_MERGED=""
+  fi
+  exit "$status"
 }
 
 print_dry_run() {
@@ -96,11 +130,11 @@ write_config() {
     return 1
   fi
 
-  trap cleanup_temp_files EXIT
   merged=$(mktemp)
   TMP_MERGED="$merged"
   if [ "$config_exists" -eq 1 ]; then
-    run_privileged cat "$config_file" > "$merged"
+    ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} cat "$config_file" > "$merged" &
+    wait_active_child
     if [ -s "$merged" ] && [ "$(tail -c 1 "$merged" | wc -l)" -eq 0 ]; then
       printf '\n' >> "$merged"
     fi
@@ -115,8 +149,10 @@ write_config() {
   done <<< "$scan"
 
   # Retrying a failed dracut must not replace the pre-merge backup
-  # with the merged file. main still runs dracut and EXIT cleans up.
+  # with the merged file. Clean up the merged temp file before dracut runs.
   if [ "$added" -eq 0 ]; then
+    rm -f -- "$merged"
+    TMP_MERGED=""
     return 0
   fi
 
@@ -129,9 +165,13 @@ write_config() {
 
   run_privileged mkdir -p "$config_dir"
   TMP_STAGE="$tmp_file"
-  run_privileged tee "$tmp_file" < "$merged" >/dev/null
+  # Run staging and backup asynchronously under wait so HUP/INT/TERM traps
+  # fire immediately instead of blocking until the child finishes.
+  ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} tee "$tmp_file" < "$merged" >/dev/null &
+  wait_active_child
   if [ "$config_exists" -eq 1 ]; then
-    run_privileged cp -p "$config_file" "$config_file.bak"
+    ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} cp -p "$config_file" "$config_file.bak" &
+    wait_active_child
   fi
   run_privileged mv -f "$tmp_file" "$config_file"
   TMP_STAGE=""
@@ -147,7 +187,8 @@ rebuild_initramfs() {
   fi
   local cmd=()
   read -ra cmd <<< "$cmd_string"
-  run_privileged "${cmd[@]}"
+  ${SUDO_CMD[@]+"${SUDO_CMD[@]}"} "${cmd[@]}" &
+  wait_active_child
 }
 
 main() {
@@ -178,6 +219,10 @@ main() {
     return 0
   fi
 
+  trap cleanup_temp_files EXIT
+  trap 'handle_signal 129' HUP
+  trap 'handle_signal 130' INT
+  trap 'handle_signal 143' TERM
   write_config "$CONFIG_FILE"
   rebuild_initramfs "$INITRAMFS_CMD"
 }

@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -434,6 +436,7 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
         self.assertIn("root", proc.stdout)
         self.assertIn("preserving existing", proc.stdout)
         self.assertIn("dracut -f", proc.stdout)
+        self.assertIn("HUP/INT/TERM", proc.stdout)
         self.assertEqual(mdadm_calls, [])
         self.assertEqual(dracut_calls, [])
         self.assertEqual(sudo_calls, [])
@@ -732,6 +735,54 @@ class TestAlinuxAdminMdadmConfig(unittest.TestCase):
                     self.assertTrue(any(call.startswith("rm -f ") for call in sudo_calls), sudo_calls)
                 else:
                     self.assertEqual(sudo_calls, [])
+
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_documented_reference_sigterm_cleans_up_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bindir, tmpdir, etc = root / "bin", root / "tmp", root / "etc"
+            for d in (bindir, tmpdir, etc):
+                d.mkdir()
+            config, ready = etc / "mdadm.conf", root / "tee_ready"
+            original = "MAILADDR ops@example.com\nARRAY /dev/md0 metadata=1.2 UUID=abc\n"
+            write_text_lf(config, original)
+            write_executable(bindir / "sudo", '#!/bin/sh\nexec "$@"\n')
+            write_executable(bindir / "id", "#!/bin/sh\necho 0\n")
+            write_executable(bindir / "mdadm", "#!/bin/sh\necho 'ARRAY /dev/md1 metadata=1.2 UUID=def'\n")
+            write_executable(bindir / "dracut", "#!/bin/sh\nexit 0\n")
+            write_executable(
+                bindir / "tee",
+                '#!/bin/sh\nprintf partial > "$1"\nprintf "%s\\n" "$PPID" > "$READY.tmp"\n'
+                'mv "$READY.tmp" "$READY"\nsleep 30 >/dev/null 2>&1 &\nsp=$!\n'
+                'trap \'kill "$sp" 2>/dev/null || true; exit 143\' TERM\nwait "$sp"\n',
+            )
+            env = {
+                "PATH": bindir.as_posix() + os.pathsep + os.environ.get("PATH", ""),
+                "HOME": root.as_posix(), "TMPDIR": tmpdir.as_posix(),
+                "MDADM_CONFIG_FILE": config.as_posix(), "READY": ready.as_posix(),
+                "LC_ALL": "C", "TERM": "dumb",
+            }
+            proc = subprocess.Popen(
+                [self.bash, "-c", self.reference_block()], cwd=SCRIPT.parents[1], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ready.exists() and time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "tee stub did not start")
+                os.kill(int(ready.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 143, stdout + stderr)
+            self.assertEqual(list(tmpdir.iterdir()), [])
+            self.assertEqual(list(etc.glob(".mdadm.conf.tmp.*")), [])
+            self.assertEqual(config.read_text(encoding="utf-8"), original)
+            self.assertFalse((etc / "mdadm.conf.bak").exists())
 
 
 if __name__ == "__main__":

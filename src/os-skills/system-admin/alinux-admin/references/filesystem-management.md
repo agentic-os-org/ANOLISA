@@ -237,9 +237,9 @@ sudo mount /dev/md0 /mnt/raid
 sudo bash scripts/mdadm-config.sh
 ```
 
-脚本需要 root 权限。若 `mdadm --detail --scan` 失败或未找到阵列，脚本会停止，不写配置，也不重建 initramfs。有新增阵列行时，脚本先将已有的 `/etc/mdadm.conf` 备份为 `/etc/mdadm.conf.bak`，再合并写入，保留已有的 MAILADDR、PROGRAM、ARRAY 和注释。
+脚本需要 root 权限。若 `mdadm --detail --scan` 失败或未找到阵列，脚本会停止，不写配置，也不重建 initramfs。有新增阵列行时，脚本先将已有的 `/etc/mdadm.conf` 备份为 `/etc/mdadm.conf.bak`，再合并写入，保留已有的 MAILADDR、PROGRAM、ARRAY 和注释；写入失败或收到 `HUP`/`INT`/`TERM` 中断信号时会先终止活动子进程、清理临时文件，并保留失败或中断退出码（`129`/`130`/`143`）。
 
-如果 `dracut -f` 失败，先排查原因再重试。扫描结果没有新增行时，脚本仍会重建 initramfs，并保留原备份。Debian/Ubuntu 使用 `/etc/mdadm/mdadm.conf` 和 `sudo update-initramfs -u`。
+如果 `dracut -f` 失败或被中断，先排查原因再重试。扫描结果没有新增行时，脚本仍会重建 initramfs，并保留原备份。Debian/Ubuntu 使用 `/etc/mdadm/mdadm.conf` 和 `sudo update-initramfs -u`。
 
 **检查 RAID 状态:**
 ```bash
