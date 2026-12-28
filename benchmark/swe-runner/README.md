@@ -285,6 +285,17 @@ kill or an unwritable metadata file can still leave the record incomplete.
 If that metadata write fails, the runner logs the failure without replacing
 the original batch error.
 
+Per-instance result files must stay inside `<output>/run/results/`. Before
+writing a result or mutating `run/preds.json`, the runner validates
+`instance_id` with `ValueError`—rejecting blank or untrimmed values, Unicode
+control characters, backslashes, absolute or Windows drive-qualified paths,
+empty or whitespace-only slash segments, and `.` or `..` traversal segments—and
+refuses symlinks or junctions at `results/`, nested parent directories, or the
+target JSON file. Standard SWE-bench IDs (for example `django__django-11099` or
+`foo.bar-1_2`) and relative slash-namespaced IDs (for example
+`team/project/case-1`) remain supported, and nested resume scans ignore files
+whose saved `instance_id` does not resolve to that exact relative path.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.

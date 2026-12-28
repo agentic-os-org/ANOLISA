@@ -27,7 +27,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unicodedata import normalize
 
 from swe_runner.agents import AgentEnvironmentError
@@ -62,6 +62,15 @@ def validate_profile_instance_id(instance_id: str) -> None:
         or not instance_id.isprintable()
         or not any(ch.isalnum() for ch in instance_id)
         or any(part in (".", "..") for part in instance_id.replace("\\", "/").split("/"))
+    ):
+        raise ValueError(f"Invalid OpenClaw instance_id: {instance_id!r}")
+    posix_path = PurePosixPath(instance_id)
+    windows_path = PureWindowsPath(instance_id)
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or bool(windows_path.root)
+        or instance_id.endswith(("/", "\\"))
     ):
         raise ValueError(f"Invalid OpenClaw instance_id: {instance_id!r}")
 
