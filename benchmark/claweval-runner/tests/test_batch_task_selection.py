@@ -61,12 +61,13 @@ def _expect_batch_exit(tasks_dir: str | None, *, tasks_file: str | None = None, 
 def test_path_and_task_name_validators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _set_home(monkeypatch, tmp_path)
     assert resolve_cli_path(None) is None
-    assert Path(resolve_cli_path("  ~/tasks  ", label="--tasks-dir")) == tmp_path / "tasks"
-    for bad in ("", "   ", "\t\n", "bad\x00path", 123):
+    assert Path(resolve_cli_path("~/tasks", label="--tasks-dir")) == tmp_path / "tasks"
+    assert resolve_cli_path("  literal/tasks  ", label="--tasks-dir") == "  literal/tasks  "
+    for bad in ("", "   ", "\t\n", "bad\x00path", "bad\x85path", 123):
         with pytest.raises(ValueError):
             resolve_cli_path(bad, label="--tasks-dir")
     assert validate_task_dir_name("  T001zh_邮件  ") == "T001zh_邮件"
-    for bad_name in ("", "  ", ".", "..", "../out", "..\\out", "/abs/t", "a/b", "C:T1", "C:\\T1", "T1\x00", 42):
+    for bad_name in ("", "  ", "\nT001", "T001\x85x", ".", "..", "../out", "..\\out", "/abs/t", "a/b", "C:T1", "C:\\T1", "T1\x00", 42):
         with pytest.raises(ValueError):
             validate_task_dir_name(bad_name)
 
@@ -79,12 +80,12 @@ def test_cli_and_discover_tasks_validate_and_expand_paths(tmp_path: Path, monkey
                 run_task.main()
             assert exc.value.code == 2 and opt in capsys.readouterr().err
             mock_batch.assert_not_called()
-    with patch.object(sys, "argv", ["ce-runner", "batch", "--tasks-dir", "  ~/my-tasks  ", "--tasks-file", "  ~/list.txt  "]), patch.object(run_task.batch_runner, "run_batch") as mock_batch:
+    with patch.object(sys, "argv", ["ce-runner", "batch", "--tasks-dir", "~/my-tasks", "--tasks-file", "~/list.txt"]), patch.object(run_task.batch_runner, "run_batch") as mock_batch:
         run_task.main()
     parsed = mock_batch.call_args[0][0]
     assert parsed.tasks_dir == os.path.expanduser("~/my-tasks") and parsed.tasks_file == os.path.expanduser("~/list.txt")
     _make_task(tmp_path / "bench_tasks", "T001_demo")
-    assert [Path(p).name for p in run_task.discover_tasks("  ~/bench_tasks  ")] == ["T001_demo"]
+    assert [Path(p).name for p in run_task.discover_tasks("~/bench_tasks")] == ["T001_demo"]
     for bad in ("", "   ", "bad\x00dir"):
         with pytest.raises(SystemExit) as exc:
             run_task.discover_tasks(bad)
@@ -97,7 +98,7 @@ def test_tasks_file_bom_errors_and_tasks_dir_checks(tmp_path: Path, monkeypatch:
     _make_task(tasks_dir, "T001_alpha")
     _make_task(tasks_dir, "T002zh_邮件")
     (tmp_path / "selection.txt").write_bytes("\ufeffT001_alpha\nT002zh_邮件\n".encode("utf-8"))
-    with patch.object(sys, "argv", ["ce-runner", "batch", "--tasks-dir", "  ~/bench/tasks  ", "--tasks-file", "  ~/selection.txt  ", "--dry-run"]):
+    with patch.object(sys, "argv", ["ce-runner", "batch", "--tasks-dir", "~/bench/tasks", "--tasks-file", "~/selection.txt", "--dry-run"]):
         run_task.main()
     out = capsys.readouterr().out
     assert "T001_alpha" in out and "T002zh_邮件" in out and "2 tasks x 1 trials = 2 runs" in out

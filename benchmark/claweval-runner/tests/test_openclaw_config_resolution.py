@@ -38,22 +38,29 @@ def _set_fake_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
     monkeypatch.setenv("USERPROFILE", str(home))
 
 
-def test_common_openclaw_config_expands_tilde_trims_and_falls_back_on_blank(
+def test_common_openclaw_config_expands_tilde_preserves_spaces_and_falls_back_on_blank(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _set_fake_home(monkeypatch, tmp_path)
     expected = os.path.expanduser("~/iso/openclaw.json")
     default_cfg = str(Path.home() / ".openclaw" / "openclaw.json")
 
-    monkeypatch.setenv("OPENCLAW_CONFIG", "  ~/iso/openclaw.json  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG", "~/iso/openclaw.json")
     assert _common._default_openclaw_config() == expected
     assert _common._resolve_openclaw_config_path() == expected
 
+    monkeypatch.setenv("OPENCLAW_CONFIG", "  literal/openclaw.json  ")
+    assert _common._default_openclaw_config() == "  literal/openclaw.json  "
+
     monkeypatch.setenv("OPENCLAW_CONFIG", "   \t  ")
+    with pytest.raises(ValueError, match="control characters"):
+        _common._default_openclaw_config()
+
+    monkeypatch.setenv("OPENCLAW_CONFIG", "   ")
     assert _common._default_openclaw_config() == default_cfg
     assert _common._resolve_openclaw_config_path() == default_cfg
 
-    monkeypatch.setattr(_common, "OPENCLAW_CONFIG", "  ~/override/openclaw.json  ")
+    monkeypatch.setattr(_common, "OPENCLAW_CONFIG", "~/override/openclaw.json")
     assert _common._resolve_openclaw_config_path() == os.path.expanduser(
         "~/override/openclaw.json"
     )
@@ -62,7 +69,7 @@ def test_common_openclaw_config_expands_tilde_trims_and_falls_back_on_blank(
     assert _common._resolve_openclaw_config_path() == default_cfg
 
 
-def test_init_config_defaults_trims_and_expands_tilde_config_path(
+def test_init_config_defaults_expands_tilde_config_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _set_fake_home(monkeypatch, tmp_path)
@@ -72,7 +79,7 @@ def test_init_config_defaults_trims_and_expands_tilde_config_path(
         "run",
         lambda cmd, **_kw: (recorded_cmds.append(list(cmd)), SimpleNamespace(returncode=0, stdout="", stderr=""))[1],
     )
-    _common.init_config_defaults("  ~/trimmed/openclaw.json  ")
+    _common.init_config_defaults("~/trimmed/openclaw.json")
     assert recorded_cmds == [[
         _common._PYTHON,
         os.path.join(_common._SCRIPTS_DIR, "configure_openclaw.py"),
@@ -85,7 +92,7 @@ def test_batch_runner_uses_dynamically_resolved_tilde_openclaw_config(
 ) -> None:
     _set_fake_home(monkeypatch, tmp_path)
     expected_cfg = os.path.expanduser("~/batch-iso/openclaw.json")
-    monkeypatch.setenv("OPENCLAW_CONFIG", "  ~/batch-iso/openclaw.json  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG", "~/batch-iso/openclaw.json")
 
     tasks_dir = tmp_path / "tasks"
     task_dir = tasks_dir / "T001_demo"
@@ -173,7 +180,7 @@ def test_agent_multimodal_api_resolves_runtime_tilde_config_and_reads_utf8(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("OPENCLAW_CONFIG", "  ~/agent-iso/openclaw.json  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG", "~/agent-iso/openclaw.json")
 
     seen_request: dict[str, object] = {}
     response = MagicMock(headers={"content-type": "text/event-stream"})

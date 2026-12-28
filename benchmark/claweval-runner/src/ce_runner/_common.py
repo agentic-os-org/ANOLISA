@@ -24,13 +24,15 @@ import hashlib
 import json
 import math
 import os
+import stat
 import subprocess
 import sys
 import threading
+import unicodedata
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -117,34 +119,191 @@ def parse_nonnegative_int_env(name: str, default: int) -> int:
     return value
 
 
+def _platform_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _has_control_chars(value: str) -> bool:
+    """Return True if *value* contains any Unicode Cc control character."""
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _valid_home(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
+def _has_available_home(raw: str = "~") -> bool:
+    """Return True when the home directory referenced by leading ``~`` is usable."""
+    is_current = _is_current_user_tilde(raw)
+    if os.name == "nt":
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            return _valid_home(os.environ["HOMEPATH"]) and not _has_control_chars(
+                os.environ.get("HOMEDRIVE", "")
+            )
+        return _valid_home(os.environ.get("HOME", ""))
+    if is_current and "HOME" in os.environ:
+        return _valid_home(os.environ["HOME"])
+    try:
+        import pwd
+
+        if is_current:
+            getuid, getpwuid = getattr(os, "getuid", None), getattr(pwd, "getpwuid", None)
+            return callable(getuid) and callable(getpwuid) and _valid_home(getpwuid(getuid()).pw_dir)
+        username = raw[1:].partition("/")[0]
+        getpwnam = getattr(pwd, "getpwnam", None)
+        return callable(getpwnam) and _valid_home(getpwnam(username).pw_dir)
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def _expand_common_path(path: object, *, label: str) -> str:
+    """Validate and expand *path* without trimming literal spaces."""
+    if not isinstance(path, (str, os.PathLike)):
+        raise ValueError(f"{label} must be a non-empty path")
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a non-empty string path")
+    if _has_control_chars(raw):
+        raise ValueError(f"{label} must not contain control characters")
+    if not raw.strip():
+        raise ValueError(f"{label} must not be blank")
+    if raw.startswith("~"):
+        if not _is_current_user_tilde(raw) and (os.name == "nt" or raw.startswith("~\\")):
+            candidate = Path(raw)
+            return str(Path.cwd() / candidate) if str(candidate).startswith("~") else raw
+        if not _has_available_home(raw):
+            raise ValueError(f"cannot expand home directory in {label} ({raw!r}): home directory is unavailable")
+        try:
+            expanded = os.path.expanduser(raw)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"cannot expand home directory in {label} ({raw!r}): home directory is unavailable"
+            ) from exc
+        if expanded.startswith("~"):
+            home_env = os.environ.get("HOME", "")
+            if os.name == "nt" and _valid_home(home_env) and _is_current_user_tilde(raw):
+                suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                return str(Path(home_env) / suffix if suffix else Path(home_env))
+            raise ValueError(f"cannot expand home directory in {label} ({raw!r}): home directory is unavailable")
+        if not _valid_home(expanded):
+            raise ValueError(f"cannot expand home directory in {label} ({raw!r}): home directory is unavailable")
+        return expanded
+    resolved = Path(raw)
+    if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
+        return str(Path.cwd() / resolved)
+    return raw
+
+
+def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
+    return stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and path.is_dir())
+
+
+def _check_missing_ancestors(path: Path, *, label: str) -> None:
+    for ancestor in path.parents:
+        try:
+            anc_st = os.lstat(ancestor)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError as exc:
+            raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from exc
+        except OSError as exc:
+            raise ValueError(f"invalid {label} {path}: {exc}") from exc
+        if not _is_dir_entry(ancestor, anc_st):
+            raise ValueError(f"{label} has a non-directory ancestor: {ancestor}")
+        break
+
+
+def _validate_config_file_target(
+    path: Path, *, label: str, raw: object = None, must_exist: bool = False
+) -> Path:
+    """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
+    seps = _platform_separators()
+    raw_text = os.fsdecode(os.fspath(raw)) if isinstance(raw, (str, os.PathLike)) else str(path)
+    if (
+        raw_text.endswith(seps)
+        or raw_text in ("~", ".", "..")
+        or any(raw_text.endswith((f"{s}.", f"{s}..")) for s in seps)
+    ):
+        raise ValueError(f"{label} is a directory, not a file: {raw_text}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        _check_missing_ancestors(path, label=label)
+        if must_exist:
+            raise FileNotFoundError(f"{label} not found: {path}") from exc
+        return path
+    except NotADirectoryError as exc:
+        raise ValueError(f"{label} has a non-directory ancestor: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"invalid {label} {path}: {exc}") from exc
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{label} is a broken symlink: {path}") from exc
+        except OSError as exc:
+            raise ValueError(f"invalid {label} {path}: {exc}") from exc
+    if stat.S_ISDIR(target_st.st_mode):
+        raise ValueError(f"{label} is a directory, not a file: {path}")
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
+    return path
+
+
+def _resolve_env_or_home_path(env_var: str, default_rel: str) -> str:
+    raw_env = os.environ.get(env_var)
+    if raw_env is not None:
+        if _has_control_chars(raw_env):
+            raise ValueError(f"{env_var} must not contain control characters")
+        if raw_env.strip():
+            return _expand_common_path(raw_env, label=env_var)
+    return str(Path(_expand_common_path(default_rel, label=env_var)))
+
+
 def _default_openclaw_config() -> str:
     """Resolve openclaw config path: env var > ~/.openclaw/openclaw.json."""
-    env = os.environ.get("OPENCLAW_CONFIG", "").strip()
-    if env:
-        return os.path.expanduser(env)
-    return str(Path.home() / ".openclaw" / "openclaw.json")
+    return _resolve_env_or_home_path("OPENCLAW_CONFIG", "~/.openclaw/openclaw.json")
 
 
 def _default_sessions_dir() -> str:
     """Resolve sessions dir: env var > ~/.openclaw/agents/main/sessions."""
-    env = os.environ.get("OPENCLAW_SESSIONS_DIR")
-    if env:
-        return env
-    return str(Path.home() / ".openclaw" / "agents" / "main" / "sessions")
+    return _resolve_env_or_home_path("OPENCLAW_SESSIONS_DIR", "~/.openclaw/agents/main/sessions")
 
 
 def _resolve_openclaw_config_path() -> str:
     """Resolve OpenClaw config path dynamically: override > env > ~/.openclaw."""
     if OPENCLAW_CONFIG is not None and OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
-        override = str(os.fspath(OPENCLAW_CONFIG)).strip()
-        if override:
-            return os.path.expanduser(override)
+        if not isinstance(OPENCLAW_CONFIG, (str, os.PathLike)):
+            raise ValueError("OPENCLAW_CONFIG must be a non-empty path")
+        raw = os.fspath(OPENCLAW_CONFIG)
+        if not isinstance(raw, str):
+            raise ValueError("OPENCLAW_CONFIG must be a non-empty string path")
+        if _has_control_chars(raw):
+            raise ValueError("OPENCLAW_CONFIG must not contain control characters")
+        if raw.strip():
+            return _expand_common_path(raw, label="OPENCLAW_CONFIG")
     return _default_openclaw_config()
 
 
-OPENCLAW_CONFIG = _default_openclaw_config()
+def _safe_initial_path(resolver: Callable[[], str]) -> str:
+    try:
+        return resolver()
+    except ValueError:
+        return ""
+
+
+OPENCLAW_CONFIG = _safe_initial_path(_default_openclaw_config)
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
-SESSIONS_DIR = _default_sessions_dir()
+SESSIONS_DIR = _safe_initial_path(_default_sessions_dir)
 
 RESET_PATHS = {
     9100: "/gmail/reset",
@@ -176,12 +335,14 @@ def validate_task_id(task_id: object) -> str:
     batch metadata, grader lookups, and trace/snapshot filenames share one
     exact identity and stay within their expected directories.
     """
-    if not isinstance(task_id, str) or not task_id.strip():
+    if not isinstance(task_id, str):
         raise ValueError("expected a nonempty string task_id")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in task_id):
+    if _has_control_chars(task_id):
         raise ValueError(
             f"Invalid task_id {task_id!r}: control characters are not allowed"
         )
+    if not task_id.strip():
+        raise ValueError("expected a nonempty string task_id")
     if task_id != task_id.strip():
         raise ValueError(
             f"Invalid task_id {task_id!r}: leading or trailing whitespace is not allowed"
@@ -313,17 +474,25 @@ def init_config_defaults(config_path: str | Path | None = None):
     via ``--config`` so defaults are written to that file instead of falling
     back to ``$OPENCLAW_CONFIG`` or ``~/.openclaw/openclaw.json``.
     """
+    if config_path is not None:
+        target_str = _expand_common_path(config_path, label="config_path")
+        _validate_config_file_target(
+            Path(target_str),
+            label="config_path",
+            raw=config_path,
+            must_exist=False,
+        )
+    else:
+        target_str = _resolve_openclaw_config_path()
+        _validate_config_file_target(
+            Path(target_str), label="OPENCLAW_CONFIG", must_exist=False
+        )
     script = os.path.join(_SCRIPTS_DIR, "configure_openclaw.py")
     if not os.path.exists(script):
         log(f"[WARNING] Config init script not found: {script}")
         return
-    raw_target = str(os.fspath(config_path)).strip() if config_path is not None else ""
-    if raw_target:
-        target = os.path.expanduser(raw_target)
-    else:
-        target = _resolve_openclaw_config_path()
     result = subprocess.run(
-        [_PYTHON, script, f"--config={target}"],
+        [_PYTHON, script, f"--config={target_str}"],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.returncode != 0:
@@ -348,22 +517,14 @@ def load_task_yaml(task_yaml: str) -> dict:
 def resolve_cli_path(
     path: str | Path | None, *, label: str = "path"
 ) -> str | None:
-    """Trim whitespace and expand ``~`` for an optional CLI path argument."""
+    """Validate and expand leading ``~`` for an optional CLI path argument."""
     if path is None:
         return None
-    if not isinstance(path, (str, os.PathLike)):
-        raise ValueError(f"{label} must be a non-empty path")
-    raw = os.fsdecode(os.fspath(path))
-    if "\x00" in raw:
-        raise ValueError(f"{label} must not contain NUL bytes")
-    cleaned = raw.strip()
-    if not cleaned:
-        raise ValueError(f"{label} must not be blank")
-    return os.path.expanduser(cleaned)
+    return _expand_common_path(path, label=label)
 
 
 def resolve_config_file_path(config_path: str | Path | None) -> str | None:
-    """Trim whitespace and expand ``~`` for an optional ``--config`` path."""
+    """Validate and expand leading ``~`` for an optional ``--config`` path."""
     return resolve_cli_path(config_path, label="config path")
 
 
@@ -371,11 +532,11 @@ def validate_task_dir_name(name: object) -> str:
     """Validate a single-segment task directory name under ``--tasks-dir``."""
     if not isinstance(name, str):
         raise ValueError("task name must be a non-empty string")
+    if _has_control_chars(name):
+        raise ValueError(f"Invalid task name {name!r}: control characters are not allowed")
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("task name must not be blank")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise ValueError(f"Invalid task name {name!r}: control characters are not allowed")
     if "/" in cleaned or "\\" in cleaned:
         raise ValueError(f"Invalid task name {name!r}: path separators are not allowed")
     win_path, posix_path = PureWindowsPath(cleaned), PurePosixPath(cleaned)
@@ -466,11 +627,12 @@ def load_config(config_path: str | Path | None) -> dict:
         return {}
     resolved = resolve_config_file_path(config_path)
     assert resolved is not None
-    if not os.path.exists(resolved):
+    target = _validate_config_file_target(
+        Path(resolved), label="config path", raw=config_path, must_exist=False
+    )
+    if not os.path.exists(target):
         return {}
-    if os.path.isdir(resolved):
-        raise ValueError(f"Config path is a directory, not a file: {resolved}")
-    return _load_yaml_mapping(resolved, allow_empty=True)
+    return _load_yaml_mapping(str(target), allow_empty=True)
 
 
 def clean_config_value(value: object) -> str:
@@ -511,10 +673,13 @@ def require_valid_config(config_path: str | Path | None,
     if config_path is not None:
         try:
             resolved_config = resolve_config_file_path(config_path)
+            assert resolved_config is not None
+            _validate_config_file_target(
+                Path(resolved_config), label="config path", raw=config_path, must_exist=False
+            )
         except ValueError as exc:
             errors.append(f"Invalid --config path: {exc}")
         else:
-            assert resolved_config is not None
             if not os.path.exists(resolved_config):
                 errors.append(f"Config file not found: {resolved_config}")
             elif not os.path.isfile(resolved_config):
@@ -578,13 +743,13 @@ def validate_trace_prefix(prefix: object) -> str:
     """
     if not isinstance(prefix, str):
         raise ValueError("trace prefix must be a non-empty string")
-    cleaned = prefix.strip()
-    if not cleaned:
-        raise ValueError("trace prefix must not be blank")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+    if _has_control_chars(prefix):
         raise ValueError(
             f"Invalid trace prefix {prefix!r}: control characters are not allowed"
         )
+    cleaned = prefix.strip()
+    if not cleaned:
+        raise ValueError("trace prefix must not be blank")
     if "/" in cleaned or "\\" in cleaned:
         raise ValueError(
             f"Invalid trace prefix {prefix!r}: path separators are not allowed"
@@ -695,15 +860,19 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
 
     Raises ValueError for NaN or Infinity before touching any of the files.
     """
-    import stat
     import tempfile
 
-    link_path = Path(config_path).expanduser()
+    link_path = _validate_config_file_target(
+        Path(_expand_common_path(config_path, label="config_path")),
+        label="config_path",
+        raw=config_path,
+        must_exist=False,
+    )
+    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
     target = link_path.resolve()
     target_str = str(target)
     config_dir = str(target.parent)
     os.makedirs(config_dir, exist_ok=True)
-    data = json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
     existing_mode: int | None = None
     try:
         existing_mode = stat.S_IMODE(target.stat().st_mode)

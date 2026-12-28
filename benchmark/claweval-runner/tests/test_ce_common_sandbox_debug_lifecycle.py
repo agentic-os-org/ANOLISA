@@ -252,7 +252,7 @@ def test_debug_task_expands_tilde_and_blocks_tasks_root_escape(
     home_task = tmp_path / "home_task"
     home_task.mkdir()
     (home_task / "task.yaml").write_text("task_id: T001_home\n", encoding="utf-8")
-    assert tuple(Path(p) for p in mod._resolve_debug_task("  ~/home_task  ")) == (
+    assert tuple(Path(p) for p in mod._resolve_debug_task("~/home_task")) == (
         home_task / "task.yaml",
         home_task,
     )
