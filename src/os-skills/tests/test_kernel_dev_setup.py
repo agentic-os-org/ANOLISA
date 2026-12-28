@@ -663,6 +663,38 @@ class TestKernelDevSetup(unittest.TestCase):
             self.assertIn("must not contain newlines", proc.stderr)
             self.assertNotIn("Setup Complete!", proc.stdout)
 
+    def test_c1_control_kernel_build_dir_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root,
+                with_gcc=True,
+                bash=self.bash,
+                kernel_build_dir="missing\u009b[31m",
+            )
+            output = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, output)
+            self.assertIn("must not contain newlines or control characters", proc.stderr)
+            self.assertNotIn("Setup Complete!", proc.stdout)
+
+    @unittest.skipIf(os.name == "nt", "raw byte environment values are POSIX-only")
+    def test_raw_c1_and_invalid_utf8_kernel_build_dirs_are_rejected(self) -> None:
+        for raw in (os.fsdecode(b"missing\x9b[31m"), os.fsdecode(b"missing\xff[31m")):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                proc = run_setup(
+                    root,
+                    with_gcc=True,
+                    bash=self.bash,
+                    kernel_build_dir=raw,
+                )
+                output = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, output)
+                self.assertIn(
+                    "must not contain newlines or control characters", proc.stderr
+                )
+                self.assertNotIn("Setup Complete!", proc.stdout)
+
     def test_backslash_kernel_build_dir_is_printed_literally(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -10,6 +10,7 @@ rejected before the path is printed or make is invoked.
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -91,6 +92,64 @@ class TestKernelDevVerifyEnvControl(unittest.TestCase):
             )
             self.assertFalse(log.exists(), "make invoked for control-char build dir")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_c1_control_build_dir_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing = root / "missing\u009b[31m"
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                env_extra={"KERNEL_BUILD_DIR": str(missing)},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("Build directory not found:", proc.stdout)
+
+    @unittest.skipIf(os.name == "nt", "raw byte environment values are POSIX-only")
+    def test_raw_c1_byte_build_dir_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            raw = os.fsdecode(b"missing\x9b[31m")
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                env_extra={"KERNEL_BUILD_DIR": raw},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("Build directory not found:", proc.stdout)
+
+    @unittest.skipIf(os.name == "nt", "raw byte environment values are POSIX-only")
+    def test_invalid_utf8_build_dir_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            raw = os.fsdecode(b"missing\xff[31m")
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                env_extra={"KERNEL_BUILD_DIR": raw},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("Build directory not found:", proc.stdout)
+
+    def test_valid_utf8_build_dir_is_not_rejected_as_control(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing = root / "missing-\u00e9"
+            proc = run_verify_env(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                env_extra={"KERNEL_BUILD_DIR": str(missing)},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("must not contain newlines or control characters", proc.stdout)
+        self.assertIn("Build directory not found:", proc.stdout)
 
 
 if __name__ == "__main__":

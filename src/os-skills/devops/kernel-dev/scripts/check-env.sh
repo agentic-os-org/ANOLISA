@@ -98,9 +98,11 @@ if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
     BUILD_DIR="$KERNEL_BUILD_DIR"
 fi
 BUILD_DIR_MISSING=false
-if [[ "$BUILD_DIR" == *$'\n'* ]]; then
-    printf '  %b✗%b Kernel build directory path must not contain newlines\n' "$RED" "$NC"
+BUILD_DIR_INVALID=false
+if contains_control_char "$BUILD_DIR"; then
+    printf '  %b✗%b Kernel build directory path must not contain newlines or control characters\n' "$RED" "$NC"
     BUILD_DIR_MISSING=true
+    BUILD_DIR_INVALID=true
 elif [ -d "$BUILD_DIR" ] && [ -r "$BUILD_DIR" ] && [ -x "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ] && [ -r "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f -- "$BUILD_DIR" 2>/dev/null || printf '%s\n' "$BUILD_DIR")
     printf '  %b✓%b %s -> %s\n' "$GREEN" "$NC" "$BUILD_DIR" "$REAL_PATH"
@@ -169,7 +171,11 @@ else
         echo "    - $pkg"
     done
     if [ "$BUILD_DIR_MISSING" = true ]; then
-        echo "    - the build directory $BUILD_DIR (created by installing $DEVEL_PKG)"
+        if [ "$BUILD_DIR_INVALID" = true ]; then
+            echo "    - the kernel build directory path (contains control characters)"
+        else
+            echo "    - the build directory $BUILD_DIR (created by installing $DEVEL_PKG)"
+        fi
     fi
     if [ -n "$GCC_ERROR" ]; then
         echo "    - $GCC_ERROR"

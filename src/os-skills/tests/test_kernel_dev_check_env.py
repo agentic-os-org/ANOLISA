@@ -123,6 +123,7 @@ class TestCheckEnvBuildDir(unittest.TestCase):
             _write_exe(patched_script, text)
 
             env = os.environ.copy()
+            env["LC_ALL"] = "C"
             shutil.copy(SCRIPT.with_name("packages.sh"), root)
             (root / "packages.sh").chmod(0o644)
             for tool in ("bash", "dirname", "grep", "cut", "head", "readlink"):
@@ -445,8 +446,52 @@ class TestCheckEnvBuildDir(unittest.TestCase):
 
         proc = self._run_check_env(setup, kernel_build_dir="bad\nbuild")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("must not contain newlines", proc.stdout)
+        self.assertIn(
+            "must not contain newlines or control characters", proc.stdout
+        )
+        self.assertNotIn("bad\nbuild", proc.stdout)
         self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    def test_c1_control_kernel_build_dir_is_rejected(self) -> None:
+        proc = self._run_check_env(
+            lambda _root, _build: None, kernel_build_dir="missing\u009b[31m"
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "must not contain newlines or control characters", proc.stdout
+        )
+        self.assertNotIn("missing\u009b", proc.stdout)
+        self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    @unittest.skipIf(os.name == "nt", "raw byte environment values are POSIX-only")
+    def test_raw_c1_and_invalid_utf8_kernel_build_dirs_are_rejected(self) -> None:
+        for raw in (os.fsdecode(b"missing\x9b[31m"), os.fsdecode(b"missing\xff[31m")):
+            with self.subTest(raw=raw):
+                proc = self._run_check_env(
+                    lambda _root, _build: None, kernel_build_dir=raw
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(
+                    "must not contain newlines or control characters", proc.stdout
+                )
+                self.assertNotIn(raw, proc.stdout)
+                self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    def test_valid_utf8_kernel_build_dir_proceeds(self) -> None:
+        seen: dict = {}
+
+        def setup(root: Path, _build: Path) -> None:
+            build = root / "build-\u00e9"
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+            seen["root"] = root
+
+        proc = self._run_check_env(setup, kernel_build_dir="build-\u00e9")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            f"build-\u00e9 -> {seen['root']}/build-\u00e9", proc.stdout
+        )
+        self.assertIn("All dependencies are installed!", proc.stdout)
 
     def test_backslash_kernel_build_dir_is_printed_literally(self) -> None:
         seen: dict = {}

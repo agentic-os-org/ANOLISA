@@ -53,11 +53,6 @@ check_warn() {
     ((WARN++))
 }
 
-contains_control_char() {
-    local value="$1"
-    [[ "$value" == *[[:cntrl:]]* ]]
-}
-
 fail_build_dir() {
     BUILD_DIR_VALID=0
     check_fail "$1"
