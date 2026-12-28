@@ -205,6 +205,10 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+When a fenced shell command spans reply blocks, the runner preserves blank
+lines and whitespace-only rows in the command. For example, a here-document
+can include an empty line between mail headers and the message body.
+
 A crossed-out marker such as `~~TASK_COMPLETE~~` leaves the trial open.
 A later `TASK_COMPLETE` outside the strikethrough can still finish it.
 

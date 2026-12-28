@@ -2242,7 +2242,7 @@ class OpenClawExternalAgent(BaseAgent):
         tool_commands = self._extract_toolcall_commands(parsed)
         if tool_commands:
             return tool_commands
-        text = self._extract_final_text(parsed) or ""
+        text = self._extract_final_text(parsed, for_commands=True) or ""
         return self._extract_commands_from_text(text)
 
     @staticmethod
@@ -2401,7 +2401,9 @@ class OpenClawExternalAgent(BaseAgent):
         return cls._select_reply(cls._iter_json_dicts(text))
 
     @staticmethod
-    def _extract_final_text(data: dict[str, Any]) -> str | None:
+    def _extract_final_text(
+        data: dict[str, Any], *, for_commands: bool = False
+    ) -> str | None:
         """Extract the final visible/raw text from OpenClaw response dict."""
         if not data:
             return None
@@ -2414,27 +2416,37 @@ class OpenClawExternalAgent(BaseAgent):
 
         payloads = data.get("payloads")
         if isinstance(payloads, list):
-            # A fenced command may span blocks. Keep indentation inside
-            # the reply and trim outer whitespace only after joining.
-            texts = []
+            texts: list[str] = []
+
+            def append_block(value: str) -> None:
+                if for_commands:
+                    # Joining supplies one line break. Extra breaks and
+                    # whitespace-only rows can be literal heredoc data.
+                    texts.append(re.sub(r"\A\r?\n|\r?\n\Z", "", value))
+                elif value.strip():
+                    texts.append(value.strip("\r\n"))
+
             for item in payloads:
                 if isinstance(item, dict):
                     text = item.get("text")
-                    if isinstance(text, str) and text.strip():
-                        texts.append(text.strip("\r\n"))
+                    content = item.get("content")
+                    if isinstance(text, str) and (text.strip() or not content):
+                        append_block(text)
                         continue
                     # Some replies carry only structured content. Read
                     # visible text once, excluding reasoning and tool data.
-                    content = item.get("content")
                     if isinstance(content, list):
                         for block in content:
-                            if not isinstance(block, dict) or block.get("type") != "text":
+                            if (
+                                not isinstance(block, dict)
+                                or block.get("type") != "text"
+                            ):
                                 continue
                             value = block.get("text")
-                            if isinstance(value, str) and value.strip():
-                                texts.append(value.strip("\r\n"))
+                            if isinstance(value, str):
+                                append_block(value)
             if texts:
-                return "\n".join(texts).strip()
+                return "\n".join(texts).strip() or None
         return None
 
     @staticmethod

@@ -191,6 +191,9 @@ harbor run \
 5. 将结果反馈给 OpenClaw 进入下一轮迭代
 6. 当 OpenClaw 输出 `TASK_COMPLETE` 或达到 `OPENCLAW_MAX_ITERATIONS` 时停止
 
+当一段 shell 命令分散在多个回复块中时，运行器会保留命令内的空行和仅含空白字符的行。
+例如，使用 here-document 生成邮件时，邮件头与正文之间的空行会保留。
+
 如果用双波浪线划掉完成标记（`~~TASK_COMPLETE~~`），试验会继续。
 后续未划掉的 `TASK_COMPLETE` 仍可结束试验。
 

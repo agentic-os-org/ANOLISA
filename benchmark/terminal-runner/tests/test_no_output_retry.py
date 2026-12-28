@@ -945,6 +945,48 @@ def test_split_command_keeps_heredoc_indentation(runner: Any, structured: bool) 
     ]
 
 
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (["Subject: demo\n\n", "body"], "Subject: demo\n\nbody"),
+        (["Subject: demo", "\r\n\r\nbody"], "Subject: demo\n\nbody"),
+        (["Subject: demo", "   ", "body"], "Subject: demo\n   \nbody"),
+        (["Subject: demo", "", "body"], "Subject: demo\n\nbody"),
+        (["Subject: demo\n", "body"], "Subject: demo\nbody"),
+    ],
+)
+def test_split_heredoc_preserves_data_lines(
+    runner: Any, structured: bool, lines: list[str], expected: str
+) -> None:
+    parts = ["```bash\ncat > mail.eml <<'EOF'", *lines, "EOF\n```"]
+    if structured:
+        blocks = [{"type": "text", "text": part} for part in parts]
+        payloads = [{"text": "", "content": blocks}]
+    else:
+        payloads = [{"text": part} for part in parts]
+    result, _ = _run_loop(
+        runner, [(0, json.dumps({"payloads": payloads}), ""), _reply("TASK_COMPLETE")]
+    )
+    assert [row["command"] for row in result["harbor_executions"]] == [
+        f"cat > mail.eml <<'EOF'\n{expected}\nEOF"
+    ]
+
+
+def test_empty_placeholder_does_not_detach_a_negative_status(runner: Any) -> None:
+    reply = {"payloads": [{"text": "TASK_COMPLETE:"}, {"text": ""}, {"text": "false"}]}
+    result, calls = _run_loop(
+        runner,
+        [
+            _reply("```bash\nprintf first\n```"),
+            (0, json.dumps(reply), ""),
+            _reply("TASK_COMPLETE"),
+        ],
+    )
+    assert result["returncode"] == 0
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize("previous", [False, True])
 @pytest.mark.parametrize("retry_id", [None, "fixture-session"])
 def test_retry_resumes_session_reported_before_timeout(
