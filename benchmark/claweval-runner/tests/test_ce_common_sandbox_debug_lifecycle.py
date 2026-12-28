@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import shlex
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -306,7 +308,21 @@ def test_debug_task_rejects_blank_or_invalid_config(
     assert exc.value.code == 1
 
 
-@pytest.mark.parametrize("argv", [["debug_task.py", ""], ["debug_task.py", "T001", "--config", ""]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["debug_task.py", ""],
+        ["debug_task.py", "T001", "--config", ""],
+        ["debug_task.py", "T001", "--sandbox-image", ""],
+        ["debug_task.py", "T001", "--sandbox-image", "   "],
+        ["debug_task.py", "T001", "--sandbox-image=-bad"],
+        ["debug_task.py", "T001", "--sandbox-image", "img with space"],
+        ["debug_task.py", "T001", "--sandbox-image", " custom:latest "],
+        ["debug_task.py", "T001", "--sandbox-image", "img\nbad"],
+        ["debug_task.py", "T001", "--sandbox-image", "img\x00bad"],
+        ["debug_task.py", "T001", "--sandbox-image", "img\u0085bad"],
+    ],
+)
 def test_debug_task_cli_rejects_blank_args(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     mod = _load_debug_task()
     monkeypatch.setattr(sys, "argv", argv)
@@ -314,3 +330,78 @@ def test_debug_task_cli_rejects_blank_args(monkeypatch: pytest.MonkeyPatch, argv
     with pytest.raises(SystemExit) as exc:
         mod.main()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "bad_image",
+    [123, "", "   ", "-flag", "img name", " custom:latest ", "img\x00bad", "img\nbad", "img\u0085bad"],
+)
+def test_debug_task_rejects_invalid_sandbox_image_before_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_image: object
+) -> None:
+    mod = _load_debug_task()
+    task_dir = tmp_path / "T001_ok"
+    task_dir.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: T001_ok\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "check_gateway", lambda _cp: pytest.fail("must not check gateway"))
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image=bad_image))
+    assert exc.value.code == 1
+
+
+def _extract_banner_curl_payload(output: str) -> dict[str, object]:
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if "curl -s -X POST http://127.0.0.1:" in line)
+    cmd_parts: list[str] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if not stripped:
+            break
+        if stripped.endswith("\\"):
+            cmd_parts.append(stripped[:-1].rstrip())
+        else:
+            cmd_parts.append(stripped)
+            break
+    tokens = shlex.split(" ".join(cmd_parts))
+    data_idx = tokens.index("-d")
+    return json.loads(tokens[data_idx + 1])
+
+
+@pytest.mark.parametrize(
+    ("model_id", "prompt_yaml", "expected_content"),
+    [
+        ("test-model", "prompt: null\n", ""),
+        ("test-model", "prompt:\n  text: null\n", ""),
+        ("test-model", "prompt: 123\n", ""),
+        ("test-model", 'prompt:\n  text: "say \\"hi\\"\\nnext"\n', 'say "hi"\nnext'),
+        ("team's-model", 'prompt:\n  text: "Alice\'s \\"quoted\\"\\nnext"\n', 'Alice\'s "quoted"\nnext'),
+    ],
+)
+def test_debug_task_shell_quotes_ready_banner_json_and_handles_prompt_variants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    model_id: str,
+    prompt_yaml: str,
+    expected_content: str,
+) -> None:
+    mod, task_dir, task_yaml, iso_cfg, events = _wire_debug_lifecycle(
+        tmp_path, monkeypatch, "T003_prompt", "dbg-3"
+    )
+    task_yaml.write_text(f"task_id: T003_prompt\n{prompt_yaml}", encoding="utf-8")
+    monkeypatch.setattr(mod, "restart_gateway", lambda cp, _p: True)
+    monkeypatch.setattr(mod, "verify_mcp_tools", lambda _ty: [])
+    monkeypatch.setattr(mod, "get_model_config", lambda _cfg: {"model_id": model_id})
+    monkeypatch.setattr(mod.signal, "signal", lambda _sig, _h: None)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: (_ for _ in ()).throw(KeyboardInterrupt()))
+
+    mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image="custom:latest"))
+
+    out = capsys.readouterr().out
+    assert "Debug Session Ready" in out
+    payload = _extract_banner_curl_payload(out)
+    assert payload == {
+        "model": model_id,
+        "messages": [{"role": "user", "content": expected_content}],
+    }
+    assert ("stop_container", "dbg-3") in events
