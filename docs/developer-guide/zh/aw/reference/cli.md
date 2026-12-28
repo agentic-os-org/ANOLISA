@@ -3,15 +3,25 @@
 [English](../../../en/aw/reference/cli.md)
 
 本页面向脚本、CI 流水线与审计导出消费者，说明 `aw` 的机器可读输出合同。
-完整子命令与交互参数见用户手册的 [CLI 命令参考](../../../../user-guide/zh/aw/cli-reference.md)。
+公开命令与交互参数见用户手册的 [CLI 命令参考](../../../../user-guide/zh/aw/cli-reference.md)。
 运行 `aw commands --json` 获取结构化命令清单，运行 `<子命令> --help` 查看条件约束。
+
+## 隐藏的自动化与协议命令
+
+脚本和 Adapter 可直接调用以下命令。上级命令帮助、Shell 补全和公开命令清单均省略这些入口。在完整命令后加 `--help` 可查看选项。
+
+- `aw commands` 离线列出公开命令。加 `--json` 可获取参数元数据。清单省略 `aw commands` 自身。
+- `aw request --socket ABS_PATH [--timeout-ms 1..60000]` 从 stdin 读取一条 JSON 请求并发往已有服务，返回 JSON。默认超时为 5000 ms。详见[本地服务契约](../../../../../src/aw/docs/design/zh/runtime/local-service.md)。
+- `aw policy` 通过 stdin 和 stdout 运行 [command Provider 协议](../providers/hooks.md)。
+- 应用属主进程直接创建子进程运行 `aw instance prepare --agent TARGET`。应用返回的 `environment` 并保存私有 `binding`。任务结束后，属主进程直接创建子进程运行 `aw instance release --binding FILE`。详见[独立实例接入](../deployment/independent-instances.md)。
+- `aw config add-*`、`aw config remove-*` 和 `aw config native-sources` 见[配置编辑器](configuration-editor.md)。
 
 ## 输出选择
 
 | 入口 | 输出合同 |
 | --- | --- |
 | `install`、`uninstall`、`list --installed`、`doctor`、`recover`、`config init/validate/add-*/remove-*` | 可选局部 `--json`（人类模式支持 `--quiet`、`--verbose`、`--color auto\|always\|never`） |
-| `service status/stop`、活连接 `connect`、`disconnect`、`instance`、`request`、`config show`、`update` | 固定 JSON（不要加 `--json`） |
+| `service status/stop`、活连接 `connect`、`disconnect`、`instance`、`request`、`config native-sources`、`config show`、`update` | 固定 JSON（不要加 `--json`） |
 | 不带 `--pid` 的 `connect --agent TARGET` | 通过退出码判断持久 Hook 接线结果（可能打印设置提示） |
 | `inspect` | 必须传 `--json` |
 | `run` | 保留原生 Agent 输出、退出码与信号；原样透传 `--` 后参数 |

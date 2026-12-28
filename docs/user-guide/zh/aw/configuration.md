@@ -2,7 +2,7 @@
 
 [English](../../en/aw/configuration.md)
 
-`aw.yaml` 用于声明 Agent 目标、Provider 和 Hook 规则。
+建议先用 `aw config init --short` 生成 `aw/v1alpha2` 短策略。`aw.yaml` 保存能力设置，`aw.deployment.json` 保存部署路径。
 请先完成[快速入门](index.md)与[安装指南](installation.md)；下文沿用其中的 `AW_HOME`、`AW_PREFIX`、`AW_EXTENSION_PREFIX` 和 `AW_QODER`。
 
 ## 选择策略格式与执行模式
@@ -88,25 +88,7 @@
 
 ### 使用完整 `aw/v1alpha1` 模板
 
-需要显式编排 `aw/v1alpha1` 步骤时，去掉 `--short` 并选择模板：
-
-| 目标 | `aw config init` 参数 | 完整步骤 |
-| --- | --- | --- |
-| 启动 Agent（空策略） | 不加模板 | [安装](installation.md) |
-| 压缩工具输出 | `--template "$AW_TEMPLATE_DIR/tokenless.json"` | [Tokenless](tokenless.md) |
-| 检查工具命令 | `--template "$AW_TEMPLATE_DIR/sec-core.json"` | [安全检查](security.md) |
-| 同时启用两者 | `--template "$AW_TEMPLATE_DIR/sec-core-tokenless.json"` | [Tokenless](tokenless.md) · [安全检查](security.md) |
-
-Qoder 与 OpenClaw 的模板行为差异：
-
-- **仅 OpenClaw**：使用 `tokenless-openclaw.json` 或 `sec-core-tokenless-openclaw.json`。
-- **Qoder + OpenClaw（`tokenless.json`）**：在同次调用中改写 Qoder 命令，对 OpenClaw 返回阻断后重试建议。
-- **Qoder + OpenClaw（`sec-core-tokenless.json`）**：在执行前扫描两者的 Shell 工具，同时保留上述各自的 Tokenless 行为。
-- **Qoder + OpenClaw（`sec-core-tokenless-openclaw.json`）**：扫描两者的 Shell 工具，并对两者均使用阻断后重试建议。
-
-生成 Provider 配置时，`--prefix` 填写 Provider 的实际安装前缀，并通过 `--template-var` 传入后端路径、socket 与校验和。
-`PROVIDERS_DIR` 独立于 AW CLI 前缀，用于定位已安装的 Provider 程序。若 Provider 数据安装在命名空间或自定义目录，再传入 `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"`。
-`--provider` 仅接受 `none` 或 `command`。生成器支持 Qoder 和 OpenClaw；SDK 应用与其他 Agent 见[接入指南](../../../developer-guide/zh/aw/native-agents.md)。
+如需自定义 Provider 传输参数或逐事件编排步骤，请参阅[完整配置模板](../../../developer-guide/zh/aw/configuration.md#完整-awv1alpha1-模板)和[配置编辑器](../../../developer-guide/zh/aw/reference/configuration-editor.md)。
 
 ## 修改配置
 
@@ -203,7 +185,7 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directo
 
 2. 等待终端出现 `AW openclaw native hooks ready`，再使用连接到该 Gateway 的客户端（`agent --local` 会绕过 Gateway）。
 
-需要安全检查或输出压缩时，选用[选择能力](#选择能力)中的 OpenClaw 模板。
+需要安全检查或输出压缩时，选用[完整配置模板](../../../developer-guide/zh/aw/configuration.md#完整-awv1alpha1-模板)中的 OpenClaw 模板。
 
 ### QwenPaw
 
@@ -244,27 +226,4 @@ Profile 内设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 
 ## 记录原生配置来源
 
-接入共享 native-loader API 的应用可在 AW 策略旁记录原生配置来源引用，原文件留在原位不动。
-内置 `aw run` Adapter 仍通过既有命令行参数选择来源；仅声明引用不会加载配置或扩大覆盖范围。
-
-1. 创建权限为 `600` 的来源定义文件，为 `qoder` 目标添加记录并查看结果。
-
-   ```bash
-   cat > "$AW_HOME/native-source.json" <<'JSON'
-   {"id":"project","kind":"file","scope":"project","reference":"./native.yaml"}
-   JSON
-   chmod 600 "$AW_HOME/native-source.json"
-   aw config add-native-source --config "$AW_HOME/aw.yaml" --agent qoder \
-     --definition "$AW_HOME/native-source.json"
-   aw config native-sources --config "$AW_HOME/aw.yaml" --agent qoder
-   ```
-
-2. 确认 `aw config native-sources` 输出 `declared_not_loaded` / `not_admitted` 及来源序号与类别（不输出原生内容或凭据）。
-
-3. 需要移除引用时执行以下命令（不删除原文件）。
-
-   ```bash
-   aw config remove-native-source --config "$AW_HOME/aw.yaml" --agent qoder --id project
-   ```
-
-来源字段、原子编辑与准入状态说明见[编辑器与 loader 参考](../../../developer-guide/zh/aw/reference/configuration-editor.md#原生配置来源)。
+内置 `aw run` Adapter 通过原生命令行选项选择配置来源。使用原生加载器的应用可[记录和查看来源引用](../../../developer-guide/zh/aw/reference/configuration-editor.md#原生配置来源)。记录引用不会加载原文件。

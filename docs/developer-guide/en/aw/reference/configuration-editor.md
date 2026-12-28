@@ -5,6 +5,8 @@
 Use `aw config` editing commands to add or remove Providers, events, steps, and native source references atomically in an existing YAML/JSON file.
 Before editing, exit all Agents using the file and stop the local service (or apply edits via [policy updates](../deployment/policy-updates.md) on supported idle instances).
 
+The `aw/v1alpha1` editor commands (`aw config add-*`, `aw config remove-*` and `aw config native-sources`) remain available to scripts. Parent help, shell completion and the public command inventory omit them. Run a command with `--help` to check its options. See [CLI automation](cli.md) for output formats and other hidden entrypoints.
+
 ## Commands
 
 | Command | Action |
@@ -100,6 +102,28 @@ rm -r -- "$AW_DEMO"
 - The editor never opens referenced native files, preserves order, rejects conflicting IDs, and drops the `native_config` section when the last entry is removed (remove `native_config` from every target before downgrading to an older AW build).
 - Source descriptors are launch settings: `aw config validate --against` rejects changing them during a policy update.
 - `aw config native-sources` prints redacted entries (`native: declared_not_loaded`, `aw: not_admitted`) without changing built-in `aw run` source selection.
+
+For this example, set `AW_HOME` to a private directory with an `aw/v1alpha1` file named `aw.yaml` and a `qoder` target. Check that the file name `native-source.json` and the source ID `project` are both available.
+
+1. Write a private mode `600` source definition, register it for `qoder`, and inspect recorded sources.
+
+   ```bash
+   cat > "$AW_HOME/native-source.json" <<'JSON'
+   {"id":"project","kind":"file","scope":"project","reference":"./native.yaml"}
+   JSON
+   chmod 600 "$AW_HOME/native-source.json"
+   aw config add-native-source --config "$AW_HOME/aw.yaml" --agent qoder \
+     --definition "$AW_HOME/native-source.json"
+   aw config native-sources --config "$AW_HOME/aw.yaml" --agent qoder
+   ```
+
+2. Confirm that `aw config native-sources` prints `declared_not_loaded` / `not_admitted` with the source index and category (no native contents or credentials appear).
+
+3. Remove the reference without deleting the original native file when finished.
+
+   ```bash
+   aw config remove-native-source --config "$AW_HOME/aw.yaml" --agent qoder --id project
+   ```
 
 ## Embedding a native loader
 

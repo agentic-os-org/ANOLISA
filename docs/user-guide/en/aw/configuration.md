@@ -2,7 +2,7 @@
 
 [中文版](../../zh/aw/configuration.md)
 
-`aw.yaml` declares Agent targets, Providers, and Hook rules.
+Start with an `aw/v1alpha2` short policy. Use `aw config init --short` to keep capability settings in `aw.yaml` and deployment paths in `aw.deployment.json`.
 Complete [Quickstart](index.md) and [Installation](installation.md) first; the commands below reuse `AW_HOME`, `AW_PREFIX`, `AW_EXTENSION_PREFIX`, and `AW_QODER`.
 
 ## Choose a policy format and enforcement mode
@@ -86,25 +86,7 @@ Additional short-policy capabilities:
 
 ### Use explicit `aw/v1alpha1` templates
 
-If you need explicit `aw/v1alpha1` steps instead of `--short`, omit `--short` and select a template:
-
-| Goal | `aw config init` option | Guide |
-| --- | --- | --- |
-| Launch an Agent (empty policy) | No template | [Installation](installation.md) |
-| Compress tool output | `--template "$AW_TEMPLATE_DIR/tokenless.json"` | [Tokenless](tokenless.md) |
-| Check tool commands | `--template "$AW_TEMPLATE_DIR/sec-core.json"` | [Security](security.md) |
-| Enable both | `--template "$AW_TEMPLATE_DIR/sec-core-tokenless.json"` | [Tokenless](tokenless.md) · [Security](security.md) |
-
-Template behavior for Qoder and OpenClaw:
-
-- **OpenClaw only**: Use `tokenless-openclaw.json` or `sec-core-tokenless-openclaw.json`.
-- **Qoder + OpenClaw (`tokenless.json`)**: Rewrites Qoder commands in place and gives OpenClaw a block-and-retry suggestion.
-- **Qoder + OpenClaw (`sec-core-tokenless.json`)**: Scans both Shell tools before execution while keeping the per-Agent Tokenless behavior above.
-- **Qoder + OpenClaw (`sec-core-tokenless-openclaw.json`)**: Scans both Shell tools and uses block-and-retry for both Agents.
-
-Pass `--prefix` with the Provider installation prefix and supply backend paths, sockets, and checksums via `--template-var`.
-`PROVIDERS_DIR` selects installed Provider binaries independently of the AW CLI prefix. For namespaced or relocated data installs, also pass `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"`.
-`--provider` accepts only `none` or `command`. The generator supports Qoder and OpenClaw; see [integration guides](../../../developer-guide/en/aw/native-agents.md) for SDK applications and other Agents.
+For custom Provider transports or individual event steps, see [full configuration templates](../../../developer-guide/en/aw/configuration.md#explicit-awv1alpha1-templates) and the [configuration editor](../../../developer-guide/en/aw/reference/configuration-editor.md).
 
 ## Edit configuration
 
@@ -201,7 +183,7 @@ Prerequisites: initialized OpenClaw profile (verified baseline: `2026.9.6`; othe
 
 2. Wait for `AW openclaw native hooks ready`, then connect a client to that Gateway (`agent --local` bypasses the Gateway).
 
-Add one of the OpenClaw templates from [Choose capabilities](#choose-capabilities) to enable security or compression.
+Add one of the OpenClaw templates from [full configuration templates](../../../developer-guide/en/aw/configuration.md#explicit-awv1alpha1-templates) to enable security or compression.
 
 ### QwenPaw
 
@@ -242,27 +224,4 @@ One target accepts up to 16 builtin and custom profiles combined (all sharing on
 
 ## Record native configuration sources
 
-Applications using the shared native-loader API can record native configuration references beside AW policy without moving the original files.
-Built-in `aw run` Adapters still select native sources through their existing CLI flags; declaring a reference alone does not load it or activate coverage.
-
-1. Write a private mode `600` source definition, register it for `qoder`, and inspect recorded sources.
-
-   ```bash
-   cat > "$AW_HOME/native-source.json" <<'JSON'
-   {"id":"project","kind":"file","scope":"project","reference":"./native.yaml"}
-   JSON
-   chmod 600 "$AW_HOME/native-source.json"
-   aw config add-native-source --config "$AW_HOME/aw.yaml" --agent qoder \
-     --definition "$AW_HOME/native-source.json"
-   aw config native-sources --config "$AW_HOME/aw.yaml" --agent qoder
-   ```
-
-2. Confirm that `aw config native-sources` prints `declared_not_loaded` / `not_admitted` with the source index and category (no native contents or credentials appear).
-
-3. Remove the reference without deleting the original native file when finished.
-
-   ```bash
-   aw config remove-native-source --config "$AW_HOME/aw.yaml" --agent qoder --id project
-   ```
-
-See the [editor and loader reference](../../../developer-guide/en/aw/reference/configuration-editor.md#native-source-references) for source fields, atomic editing, and admission states.
+Built-in `aw run` Adapters use their native options to select sources. For applications that use the native loader, see [how to record and inspect source references](../../../developer-guide/en/aw/reference/configuration-editor.md#native-source-references). Recording a reference does not load the file.

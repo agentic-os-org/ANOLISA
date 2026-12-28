@@ -112,4 +112,4 @@ AW CLI 与后端组件仍由各自原安装程序或 OS 包管理器维护。
 - **QwenPaw 版本探测**：先静态检查生成的控制台入口脚本，无法静态读取时回退执行 `--version`（stdout 仅可输出 `QwenPaw, version <version>`），共享 5 秒时限。
 - **Claude Python SDK 与 AgentScope 探测**：`aw run` 与 `aw instance prepare` 为版本探测预留 15 秒；内置 Claude CLI `--version` 限时 4 秒；启用 `security.violation` 时另增 15 秒指纹探测时限。
 
-使用 `aw --help`、`aw commands` 与 `aw completion bash`（或 `zsh`、`fish`）查询命令与补全。自动化 JSON 报告见 [CLI 参考](../../../developer-guide/zh/aw/reference/cli.md)，持久化与容量规划见[部署指南](../../../developer-guide/zh/aw/deployment/lifecycle.md)。
+使用 `aw --help` 查看公开命令。运行 `aw completion bash` 输出补全脚本。命令元数据与 JSON 报告见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)，持久化与容量规划见[部署指南](../../../developer-guide/zh/aw/deployment/lifecycle.md)。

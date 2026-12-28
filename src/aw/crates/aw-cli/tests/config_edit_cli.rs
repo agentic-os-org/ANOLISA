@@ -567,16 +567,7 @@ fn help_exposes_config_actions_and_the_private_value_display_boundary() {
         .unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
-    for action in [
-        "init",
-        "show",
-        "validate",
-        "add-provider",
-        "remove-provider",
-        "add-event",
-        "add-hook",
-        "remove-hook",
-    ] {
+    for action in ["init", "validate", "show", "profile", "descriptor"] {
         assert!(text.contains(action), "missing config {action}");
     }
     assert!(!text.contains("aw-package"));

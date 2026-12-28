@@ -2,6 +2,53 @@
 
 use std::process::Stdio;
 
+const PUBLIC: &[&str] = &[
+    "aw",
+    "aw run",
+    "aw connect",
+    "aw disconnect",
+    "aw update",
+    "aw service",
+    "aw service serve",
+    "aw service status",
+    "aw service stop",
+    "aw config",
+    "aw config init",
+    "aw config validate",
+    "aw config show",
+    "aw config profile",
+    "aw config descriptor",
+    "aw install",
+    "aw uninstall",
+    "aw list",
+    "aw doctor",
+    "aw recover",
+    "aw plan",
+    "aw inspect",
+    "aw audit-export",
+    "aw instance",
+    "aw instance setup",
+    "aw instance exec",
+    "aw instance list",
+    "aw completion",
+];
+
+const HIDDEN: &[&str] = &[
+    "commands",
+    "request",
+    "policy",
+    "instance prepare",
+    "instance release",
+    "config native-sources",
+    "config add-native-source",
+    "config remove-native-source",
+    "config add-provider",
+    "config remove-provider",
+    "config add-event",
+    "config add-hook",
+    "config remove-hook",
+];
+
 fn invoke(arguments: &[&str], directory: &std::path::Path) -> std::process::Output {
     super::aw()
         .args(arguments)
@@ -26,50 +73,7 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
         .iter()
         .map(|entry| entry["command"].as_str().unwrap())
         .collect();
-    for public in [
-        "aw",
-        "aw completion",
-        "aw commands",
-        "aw connect",
-        "aw disconnect",
-        "aw update",
-        "aw config profile",
-        "aw config validate",
-        "aw service stop",
-        "aw list",
-        "aw doctor",
-        "aw instance prepare",
-        "aw instance setup",
-        "aw instance release",
-    ] {
-        assert!(names.contains(&public), "missing {public}");
-    }
-    for hidden in [
-        "aw instance ensure-service",
-        "aw hook",
-        "aw bridge",
-        "aw serve",
-        "aw status",
-        "aw stop",
-        "aw validate",
-        "aw native-prepare",
-        "aw native-setup",
-        "aw native-release",
-    ] {
-        assert!(!names.contains(&hidden), "exposed {hidden}");
-    }
-    for absent in [
-        "aw provider",
-        "aw migrate",
-        "aw service start",
-        "aw agent",
-        "aw agent connect",
-        "aw instance update",
-        "aw instance attach",
-        "aw instance detach",
-    ] {
-        assert!(!names.contains(&absent));
-    }
+    assert_eq!(names, PUBLIC);
     let binding_commands: Vec<_> = commands
         .iter()
         .filter(|entry| {
@@ -83,23 +87,21 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
         .collect();
     assert_eq!(
         binding_commands,
-        vec![
+        [
             "aw run",
-            "aw plan",
             "aw connect",
             "aw disconnect",
-            "aw config descriptor",
-            "aw config show",
-            "aw config validate",
+            "aw update",
             "aw service serve",
             "aw service status",
             "aw service stop",
-            "aw update",
+            "aw config validate",
+            "aw config show",
+            "aw config descriptor",
+            "aw plan",
             "aw inspect",
             "aw instance setup",
             "aw instance exec",
-            "aw instance prepare",
-            "aw instance release",
             "aw instance list",
         ]
     );
@@ -134,11 +136,52 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
     let human = invoke(&["commands"], directory.path());
     assert!(human.status.success() && human.stderr.is_empty());
     let text = String::from_utf8(human.stdout).unwrap();
-    assert_eq!(text.lines().count(), names.len());
-    for name in names {
-        assert!(text
+    let human_names: Vec<_> = text
+        .lines()
+        .map(|line| line.split_once("  ").unwrap().0)
+        .collect();
+    assert_eq!(human_names, PUBLIC);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn help_lists_only_public_children_in_inventory_order() {
+    let directory = tempfile::tempdir().unwrap();
+    for parent in ["aw", "aw service", "aw config", "aw instance"] {
+        let mut args: Vec<_> = parent.split_whitespace().skip(1).collect();
+        args.push("--help");
+        let output = invoke(&args, directory.path());
+        assert!(output.status.success() && output.stderr.is_empty());
+        let help = String::from_utf8(output.stdout).unwrap();
+        let children: Vec<_> = help
+            .split_once("Commands:\n")
+            .unwrap()
+            .1
             .lines()
-            .any(|line| line.starts_with(&format!("{name}  "))));
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split_whitespace().next().unwrap())
+            .collect();
+        let prefix = format!("{parent} ");
+        let expected: Vec<_> = PUBLIC
+            .iter()
+            .filter_map(|name| name.strip_prefix(&prefix))
+            .filter(|name| !name.contains(' '))
+            .collect();
+        assert_eq!(children, expected, "{parent}");
+    }
+}
+
+#[test]
+fn hidden_commands_still_accept_direct_help_without_runtime_work() {
+    let directory = tempfile::tempdir().unwrap();
+    for command in HIDDEN {
+        let mut args: Vec<_> = command.split_whitespace().collect();
+        args.push("--help");
+        let output = invoke(&args, directory.path());
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        assert!(output.stderr.is_empty(), "{command}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(&format!("Usage: aw {command}")), "{help}");
     }
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
@@ -156,6 +199,28 @@ fn every_shell_uses_public_tree_and_does_not_install_a_script() {
             "{shell}"
         );
         assert!(text.contains("prefix"), "{shell}");
+        // Match command candidates, since descriptions and flags also use
+        // words such as "policy" and "request".
+        for command in HIDDEN
+            .iter()
+            .copied()
+            .chain(["run", "config init", "instance setup"])
+        {
+            let name = command.split_whitespace().last().unwrap();
+            let candidate = match shell {
+                "bash" => format!(",{name})"),
+                "zsh" => format!("'{name}:"),
+                "fish" => format!("-a \"{name}\""),
+                "powershell" => format!("::new('{name}',"),
+                "elvish" => format!("cand {name} "),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                text.contains(&candidate),
+                !HIDDEN.contains(&command),
+                "{shell}: {command}"
+            );
+        }
         for hidden in [
             "aw__hook",
             "aw__bridge",

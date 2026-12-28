@@ -26,6 +26,8 @@ enum Action {
     Setup(Setup),
     /// Replace AW with the configured application and connect its SDK profiles directly
     Exec(Exec),
+    /// List live applications that published cooperative SDK support
+    List(SdkList),
     #[command(hide = true)]
     EnsureService {
         config: std::path::PathBuf,
@@ -34,11 +36,11 @@ enum Action {
         deadline_ns: u64,
     },
     /// Prepare bridge assets for the calling application's native factory
+    #[command(hide = true)]
     Prepare(PrepareCommand),
     /// Release the calling application's registration and staged bridge assets
+    #[command(hide = true)]
     Release(Release),
-    /// List live applications that published cooperative SDK support
-    List(SdkList),
 }
 
 #[derive(Args, Debug, PartialEq)]

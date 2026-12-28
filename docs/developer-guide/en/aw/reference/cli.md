@@ -3,15 +3,25 @@
 [中文版](../../../zh/aw/reference/cli.md)
 
 Use this reference to integrate `aw` into scripts, CI pipelines, and audit exporters.
-For full command flags and interactive usage, see the user [CLI reference](../../../../user-guide/en/aw/cli-reference.md).
+For public commands and interactive usage, see the user [CLI reference](../../../../user-guide/en/aw/cli-reference.md).
 Run `aw commands --json` for machine-readable command discovery and `<subcommand> --help` for conditional rules.
+
+## Hidden automation and protocol commands
+
+Scripts and Adapters can invoke these commands directly. Parent help, shell completion and the public inventory omit them. Use the full command with `--help` for its options.
+
+- `aw commands` lists public commands offline. Add `--json` for argument metadata. The inventory excludes `aw commands` itself.
+- `aw request --socket ABS_PATH [--timeout-ms 1..60000]` sends one JSON request from stdin to an existing service and returns JSON. The default timeout is 5000 ms. See the [local service contract](../../../../../src/aw/docs/design/en/runtime/local-service.md).
+- `aw policy` serves the [command Provider protocol](../providers/hooks.md) over stdin and stdout.
+- The application owner runs `aw instance prepare --agent TARGET` as a direct child. Apply the returned `environment` and keep the private `binding`. After tasks drain, run `aw instance release --binding FILE` as a direct child. See [independent instances](../deployment/independent-instances.md).
+- See the [configuration editor](configuration-editor.md) for `aw config add-*`, `aw config remove-*` and `aw config native-sources`.
 
 ## Output selection
 
 | Entrypoint | Output contract |
 | --- | --- |
 | `install`, `uninstall`, `list --installed`, `doctor`, `recover`, `config init/validate/add-*/remove-*` | Optional local `--json` (human output accepts `--quiet`, `--verbose`, `--color auto\|always\|never`) |
-| `service status/stop`, live-app `connect`, `disconnect`, `instance`, `request`, `config show`, `update` | Always JSON (do not pass `--json`) |
+| `service status/stop`, live-app `connect`, `disconnect`, `instance`, `request`, `config native-sources`, `config show`, `update` | Always JSON (do not pass `--json`) |
 | `connect --agent TARGET` (without `--pid`) | Check exit code for persistent Hook wiring (may print setup text) |
 | `inspect` | Requires `--json` |
 | `run` | Preserves native Agent stdio, exit code, and signals; forwards args after `--` |

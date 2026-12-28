@@ -75,6 +75,28 @@ Key short-policy compilation rules:
 - AW sets **`required: true`** in the expanded policy only if the event has an `enforce` step and every target that matches a step also matches an `enforce` step. If Pi matches an `enforce` step and OpenClaw matches only a `best_effort` step, the shared flag is `false`. Pi still requires the event.
 - **Step IDs & revisions**: Step IDs default to `<provider>.<capability>.<binding>` (or a digest when ambiguous/long/split); inspect with `aw config show --agent TARGET`. When a binding is present, `aw config validate` validates expansion and reports `policy_source_sha256`, `policy_mapping_sha256`, `provider_versions`, and `config_revision`.
 
+## Explicit `aw/v1alpha1` templates
+
+To generate explicit steps, run `aw config init` without `--short`. For Provider templates, set `AW_TEMPLATE_DIR` to the absolute path of the unpacked Provider archive’s `templates/` directory.
+
+| Goal | `aw config init` option | Guide |
+| --- | --- | --- |
+| Launch an Agent (empty policy) | No template | [Installation](../../../user-guide/en/aw/installation.md) |
+| Compress tool output | `--template "$AW_TEMPLATE_DIR/tokenless.json"` | [Tokenless](../../../user-guide/en/aw/tokenless.md) |
+| Check tool commands | `--template "$AW_TEMPLATE_DIR/sec-core.json"` | [Security](../../../user-guide/en/aw/security.md) |
+| Enable both | `--template "$AW_TEMPLATE_DIR/sec-core-tokenless.json"` | [Tokenless](../../../user-guide/en/aw/tokenless.md) · [Security](../../../user-guide/en/aw/security.md) |
+
+### Qoder and OpenClaw template behavior
+
+- **OpenClaw only**: Use `tokenless-openclaw.json` or `sec-core-tokenless-openclaw.json`.
+- **Qoder + OpenClaw (`tokenless.json`)**: Rewrites Qoder commands in place and gives OpenClaw a block-and-retry suggestion.
+- **Qoder + OpenClaw (`sec-core-tokenless.json`)**: Scans both Shell tools before execution while keeping the per-Agent Tokenless behavior above.
+- **Qoder + OpenClaw (`sec-core-tokenless-openclaw.json`)**: Scans both Shell tools and uses block-and-retry for both Agents.
+
+Pass `--prefix` with the Provider installation prefix and supply backend paths, sockets, and checksums via `--template-var`.
+`PROVIDERS_DIR` selects installed Provider binaries independently of the AW CLI prefix. For namespaced or relocated data installs, also pass `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"`.
+`--provider` accepts only `none` or `command`. The generator supports Qoder and OpenClaw. See [integration guides](native-agents.md) for SDK applications and other Agents.
+
 ## Document fields
 
 The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfiguration`, `metadata: {name: ...}`, and `spec: {...}`. Flat legacy keys and runtime `status` fields are rejected. All fields below belong inside `spec` unless noted.
