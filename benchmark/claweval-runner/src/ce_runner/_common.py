@@ -837,7 +837,7 @@ def load_config_for_update(config_path: str | Path) -> Any:
     That script runs standalone, so it keeps its own copy. The message does not
     repeat the number or the key.
     """
-    with open(config_path, encoding="utf-8") as f:
+    with open(config_path, encoding="utf-8-sig") as f:
         try:
             return json.load(
                 f,

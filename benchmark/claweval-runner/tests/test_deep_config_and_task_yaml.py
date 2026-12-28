@@ -161,6 +161,13 @@ def test_atomic_write_config_rejects_deep_mapping_without_writing(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_load_config_for_update_accepts_bom_prefixed_config(tmp_path):
+    config_path = tmp_path / "openclaw.json"
+    payload = {"gateway": {"port": 18789}}
+    config_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+    assert _common.load_config_for_update(config_path) == payload
+
+
 def test_restart_gateway_rejects_deep_config_before_openclaw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
