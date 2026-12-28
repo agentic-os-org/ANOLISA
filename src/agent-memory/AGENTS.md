@@ -96,3 +96,8 @@ packaging and this complete test target require Python 3.11 or later as
 `python3` on `PATH`. This does not change the installation helpers' Python
 compatibility. Follow the root platform restrictions before running native
 builds or Rust checks.
+
+## Snapshot audit bytes
+
+`mem_snapshot_list` audits the serialized snapshot response length rather than
+the number of snapshots; `mem_snapshot` audits the archive size.
