@@ -258,6 +258,8 @@ rm -f gpg_private.asc
 
 ## 自动化用户备份脚本
 
+请确认 `USER` 与 `HOME` 对应同一用户。新归档通过校验并发布后，脚本只清理目标目录第一层中按当前用户名命名、符合 `home_用户名_YYYYMMDD_HHMMSS.tar.gz` 格式且满足 `-mtime +30` 的普通文件。同名规则也适用于手动备份。需要长期保留的归档请放到单独的子目录。
+
 ```bash
 #!/bin/bash
 set -euo pipefail
@@ -275,7 +277,17 @@ verify_archive() {
 }
 
 rotate_backups() {
-    find "$DEST" -name "home_*.tar.gz" -mtime +"${KEEP_DAYS}" -delete \
+    local account day clock
+    # Match the account literally in the find pattern, even for names like dev[1].
+    account=${USER//\\/\\\\}
+    account=${account//\*/\\*}
+    account=${account//\?/\\?}
+    account=${account//\[/\\[}
+    day='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+    clock='[0-9][0-9][0-9][0-9][0-9][0-9]'
+    LC_ALL=C find "$DEST" -maxdepth 1 -type f \
+        -name "home_${account}_${day}_${clock}.tar.gz" \
+        -mtime +"${KEEP_DAYS}" -delete \
         || fail "$?" "清理旧备份失败（$DEST）"
 }
 
@@ -305,7 +317,7 @@ TMP_BACKUP=""
 
 rotate_backups
 echo "[OK] 用户备份成功：$(du -sh "$BACKUP_FILE" | cut -f1)"
-echo "已清理 ${KEEP_DAYS} 天前的旧备份"
+echo "已清理 ${KEEP_DAYS} 天前的当前用户备份"
 ```
 
 加入定时任务：

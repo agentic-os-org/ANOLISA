@@ -4,17 +4,22 @@
 
 from __future__ import annotations
 
+import glob
 import io
+import os
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-REFERENCES = Path(__file__).resolve().parents[1] / "system-admin/backup-restore/references"
+REFERENCES = (
+    Path(__file__).resolve().parents[1] / "system-admin/backup-restore/references"
+)
 JOBS = {
-    "workspace": ("自动化备份脚本", "workspace_", "workspace_*.tar.gz", 14),
-    "user": ("自动化用户备份脚本", "home_demo_", "home_*.tar.gz", 30),
+    "workspace": ("自动化备份脚本", "workspace_", 14),
+    "user": ("自动化用户备份脚本", "home_{user}_", 30),
 }
 STUBS = r"""
 mkdir() { :; }
@@ -56,8 +61,19 @@ def archive_bytes() -> bytes:
 
 
 class BackupRotationTests(unittest.TestCase):
-    def run_job(self, name, payload, *, create=0, verify=0, clean=0):
-        _, prefix, _, _ = JOBS[name]
+    def run_job(
+        self,
+        name: str,
+        payload: bytes | None,
+        *,
+        create: int = 0,
+        verify: int = 0,
+        clean: int = 0,
+        user: str = "demo",
+    ) -> tuple[
+        subprocess.CompletedProcess[str], list[list[str]], bytes | None, int | None
+    ]:
+        prefix = JOBS[name][1].format(user=user)
         with tempfile.TemporaryDirectory(prefix="backup rotation ") as directory:
             root = Path(directory)
             old = root / f"{prefix}20200101_120000.tar.gz"
@@ -69,13 +85,27 @@ class BackupRotationTests(unittest.TestCase):
             staged_prefix = str(root / f".{prefix}20260101_120000")
             result = subprocess.run(
                 ["bash", "-c", STUBS + backup_script(name)],
-                cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
-                env={"PATH": "/usr/bin:/bin", "HOME": str(root / "demo"), "USER": "demo",
-                     "TARGET": directory, "EXPECTED": staged_prefix, "CREATE_RC": str(create),
-                     "VERIFY_RC": str(verify), "CLEAN_RC": str(clean)},
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(root / user),
+                    "USER": user,
+                    "TARGET": directory,
+                    "EXPECTED": staged_prefix,
+                    "CREATE_RC": str(create),
+                    "VERIFY_RC": str(verify),
+                    "CLEAN_RC": str(clean),
+                },
             )
             self.assertEqual(old.read_bytes(), original)
-            self.assertEqual(list(root.glob(f".{prefix}20260101_120000.*")), [])
+            self.assertEqual(
+                list(root.glob(f".{glob.escape(prefix)}20260101_120000.*")), []
+            )
             log = (root / "calls").read_text(encoding="utf-8").splitlines()
             calls = [line.split("\t") for line in log]
             self.assertEqual(calls[0][0], "-czf")
@@ -95,7 +125,7 @@ class BackupRotationTests(unittest.TestCase):
             )
 
     def test_success_prunes_only_after_verifying_the_new_archive(self) -> None:
-        for name, (_, _, pattern, days) in JOBS.items():
+        for name, (_, _, days) in JOBS.items():
             with self.subTest(job=name):
                 payload = archive_bytes()
                 result, calls, published, mode = self.run_job(name, payload)
@@ -106,9 +136,46 @@ class BackupRotationTests(unittest.TestCase):
                 path = calls[0][1]
                 dest = str(Path(path).parent)
                 self.assertEqual(calls[1], ["-tzf", path])
-                self.assertEqual(calls[2:], [["find", dest, "-name", pattern, "-mtime", f"+{days}", "-delete"]])
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[2][:2], ["find", dest])
+                self.assertEqual(calls[2][-3:], ["-mtime", f"+{days}", "-delete"])
+                if name == "workspace":
+                    self.assertEqual(calls[2][2:-3], ["-name", "workspace_*.tar.gz"])
                 self.assertIn("[OK]", result.stdout)
                 self.assertIn(f"已清理 {days}", result.stdout)
+
+    def test_user_rotation_selects_only_own_expired_archives(self) -> None:
+        for user in ("demo", "team_one", "dev[1]", "dev?", "dev*", r"dev\1"):
+            with self.subTest(user=user), tempfile.TemporaryDirectory() as directory:
+                result, calls, _, _ = self.run_job("user", archive_bytes(), user=user)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                root = Path(directory)
+                expired = f"home_{user}_20200101_120000.tar.gz"
+                (root / "hold").mkdir()
+                for name in (
+                    expired,
+                    f"hold/{expired}",
+                    f"home_{user}_two_20200101_120000.tar.gz",
+                    f"home_{user}_manual.tar.gz",
+                    f"home_{user}_20200101_manual.tar.gz",
+                    "home_dev1_20200101_120000.tar.gz",
+                ):
+                    (root / name).touch()
+                (root / f"home_{user}_20200102_120000.tar.gz").mkdir()
+                (root / f"home_{user}_20200103_120000.tar.gz").symlink_to(expired)
+                old = time.time() - 35 * 86400
+                for path in root.rglob("*"):
+                    os.utime(path, (old, old), follow_symlinks=False)
+                (root / f"home_{user}_20200104_120000.tar.gz").touch()
+
+                # Replay the recorded predicate without its destructive action.
+                args = calls[-1]
+                self.assertEqual(args[-1], "-delete")
+                self.assertNotIn("-delete", args[:-1])
+                selected = subprocess.check_output(
+                    ["find", ".", *args[2:-1], "-print"], cwd=root, text=True, timeout=5
+                )
+                self.assertEqual(selected.splitlines(), [f"./{expired}"])
 
     def test_create_failure_stops_before_verification(self) -> None:
         for name in JOBS:
@@ -122,7 +189,9 @@ class BackupRotationTests(unittest.TestCase):
         for name in JOBS:
             for status in (1, 2):
                 with self.subTest(job=name, status=status):
-                    result, calls, published, _ = self.run_job(name, archive_bytes(), verify=status)
+                    result, calls, published, _ = self.run_job(
+                        name, archive_bytes(), verify=status
+                    )
                     self.assertEqual(result.returncode, status)
                     self.assertEqual(calls[1:], [["-tzf", calls[0][1]]])
                     self.assertIn("校验", result.stderr)
