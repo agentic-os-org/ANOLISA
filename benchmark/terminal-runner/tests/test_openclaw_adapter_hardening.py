@@ -435,6 +435,14 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
         ("Unclosed `sample\n\nTASK_COMPLETE\nend`", True),
         ("> Example `status:\nTASK_COMPLETE\n> end`", True),
         ("Checked `status`. TASK_COMPLETE", True),
+        ("~~TASK_COMPLETE~~", False),
+        ("~~Done: task_complete~~ Still checking.", False),
+        ("~~Old status:\nTASK_COMPLETE~~", False),
+        ("~~TASK_COMPLETE~~ Rechecked. TASK_COMPLETE", True),
+        ("~~Old status\n\nTASK_COMPLETE\nend~~", True),
+        (r"\~~TASK_COMPLETE~~", True),
+        ("`~~` TASK_COMPLETE `~~`", True),
+        ("~~old~~ TASK_COMPLETE ~~other~~", True),
         ("All checks passed.\nTASK_COMPLETE.", True),
         ("Do NOT output TASK_COMPLETE yet, still verifying.", False),
         ("I cannot say TASK_COMPLETE before running tests.", False),
@@ -487,6 +495,7 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
     "The log contained `TASK_COMPLETE`. I still need to run step 2.",
     "The log contained `status:\nTASK_COMPLETE`. I still need to run step 2.",
     "> TASK_COMPLETE\nThat was the example. Running step 2 next.",
+    "~~TASK_COMPLETE~~ I still need to run step 2.",
 ])
 def test_negated_task_complete_reprompts_instead_of_exiting_early(
     runner: Any, monkeypatch: pytest.MonkeyPatch, intermediate: str
