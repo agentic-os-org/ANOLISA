@@ -449,7 +449,9 @@ predictions outside the selected batch remain on disk. Older output without
 agent information still uses the instance IDs to resume.
 
 If `run/preds.json` repeats an instance ID or a field within a prediction,
-the runner stops before replacing the log or the predictions. Restore a
+the runner stops before replacing the log or the predictions. It also stops
+if `run/run_metadata.json` contains duplicate keys, such as two entries for
+one case in a session map, to preserve the previous run history. Restore a
 copy with unique keys or use a new `--output` directory. This also applies
 to `--redo` and `--retry-failed`.
 
