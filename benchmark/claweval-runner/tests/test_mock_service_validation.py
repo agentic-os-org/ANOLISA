@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +30,21 @@ import yaml
 
 from ce_runner import parallel
 from ce_runner.mcp_mock_services import AuditHTTPServer, MockServiceManager
+
+
+def test_standalone_mock_cli_validates_task_before_startup(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "src/ce_runner/mcp_mock_services.py"
+    result = subprocess.run(
+        [sys.executable, "-E", str(script), "--task-yaml", "missing.yaml"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "--task-yaml" in result.stderr
+    assert "missing.yaml" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def _write_task(tmp_path: Path, data: dict[str, object]) -> Path:

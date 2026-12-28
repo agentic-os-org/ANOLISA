@@ -43,7 +43,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .worker_paths import has_control_chars, validate_file_path
+if __package__:
+    from .worker_paths import has_control_chars, validate_file_path
+else:  # Direct CLI or a sibling import from session_trace_converter.py.
+    from worker_paths import has_control_chars, validate_file_path
 
 try:
     import yaml
