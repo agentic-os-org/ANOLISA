@@ -409,6 +409,17 @@ def resolve_openclaw_state_dir(config_path: str | Path | None = None) -> Path:
     return resolve_openclaw_config_target(config_path, label="config_path").parent
 
 
+def _openclaw_cli_env(config_path: str | Path | None = None) -> dict[str, str]:
+    """Return a child environment pinned to the resolved OpenClaw config and state dir."""
+    resolved_config = resolve_openclaw_config_target(config_path, label="config_path")
+    abs_config = os.path.abspath(resolved_config)
+    env = os.environ.copy()
+    env["OPENCLAW_CONFIG"] = abs_config
+    env["OPENCLAW_CONFIG_PATH"] = abs_config
+    env["OPENCLAW_STATE_DIR"] = os.path.dirname(abs_config)
+    return env
+
+
 @dataclass
 class ToolInjectionContext:
     """Tracks resources created during tool injection for cleanup."""
@@ -436,6 +447,10 @@ class ToolInjector:
     def _state_dir(self) -> Path:
         """Return the OpenClaw state directory for this injector's config."""
         return resolve_openclaw_state_dir(self.config_path)
+
+    def _cli_env(self) -> dict[str, str]:
+        """Return a child environment pinned to this injector's OpenClaw config."""
+        return _openclaw_cli_env(self.config_path)
 
     def configure(
         self,
@@ -478,7 +493,7 @@ class ToolInjector:
                 "openclaw", "agents", "add", agent_id,
                 "--workspace", str(workspace),
                 "--non-interactive",
-            ], capture_output=True, timeout=15)
+            ], capture_output=True, timeout=15, env=self._cli_env())
         except (OSError, subprocess.SubprocessError) as exc:
             log(f"[tool-injector] openclaw agents add {agent_id} skipped: {exc}")
 
@@ -1048,19 +1063,28 @@ class ToolInjector:
         return deny
 
     @staticmethod
-    def _register_mcp_cli(name: str, config: dict):
+    def _register_mcp_cli(
+        name: str,
+        config: dict,
+        config_path: str | Path | None = None,
+    ):
         """Register MCP server via ``openclaw mcp set`` CLI (persisted)."""
         r = subprocess.run(
             ["openclaw", "mcp", "set", name, json.dumps(config)],
             capture_output=True, text=True, timeout=15,
+            env=_openclaw_cli_env(config_path),
         )
         if r.returncode != 0:
             log(f"[tool-injector] openclaw mcp set {name} failed: {r.stderr}")
 
     @staticmethod
-    def _unregister_mcp_cli(name: str):
+    def _unregister_mcp_cli(
+        name: str,
+        config_path: str | Path | None = None,
+    ):
         """Remove MCP server via ``openclaw mcp unset`` CLI."""
         subprocess.run(
             ["openclaw", "mcp", "unset", name],
             capture_output=True, timeout=10,
+            env=_openclaw_cli_env(config_path),
         )
