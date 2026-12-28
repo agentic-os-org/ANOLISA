@@ -492,9 +492,18 @@ running the judge. It leaves the file and any existing scores unchanged.
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # Converted trace
+├── batch_checkpoint.json  # Resume state
 ├── batch_results.json     # Per-trial results
+├── session_map.json       # Trace and session links
 └── batch_summary.json     # Aggregate summary
 ```
+
+After grading each chunk, the runner replaces the checkpoint, results and
+session map one file at a time. If the last chunk saved all three files,
+only the summary remains to be written. The checkpoint's `updated_at`
+records the save time, which can precede worker cleanup. If that save
+failed or a resume had no work left, the runner writes all three files
+before publishing the summary.
 
 In `batch_results.json`, `task_name` and `difficulty` preserve strings and
 use `""` for missing or non-string values. Quote dates such as `"2026-12-20"`

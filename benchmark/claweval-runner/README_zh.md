@@ -380,9 +380,16 @@ trace ID 不一致，或试验起止范围外出现评测数据，评分器会�
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # 转换后的 trace
+├── batch_checkpoint.json  # 续跑状态
 ├── batch_results.json     # 每次试验结果
+├── session_map.json       # 轨迹与会话文件路径
 └── batch_summary.json     # 聚合汇总
 ```
+
+每组任务评分结束后，运行器依次替换检查点、试验结果和会话索引。
+若最后一组已成功保存这三个文件，收尾时只写汇总。检查点中的
+`updated_at` 记录保存时间，可能早于工作进程的清理时间。若最后一次
+保存失败，或续跑时没有待执行任务，运行器会在写汇总前写入这三个文件。
 
 `batch_results.json` 中的 `task_name` 和 `difficulty` 会原样保留字符串。
 字段缺失或值为其他类型时，写入空字符串 `""`。要保留日期文本，请在
