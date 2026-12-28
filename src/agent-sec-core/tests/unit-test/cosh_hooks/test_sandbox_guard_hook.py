@@ -184,6 +184,25 @@ class TestDangerousPatterns:
             ("rm -fr /tmp/data", "递归/强制删除"),
             ("rm --recursive --force build/", "递归/强制删除"),
             ("rm -r -f old_dir", "递归/强制删除"),
+            ("rm -f file.txt", "递归/强制删除"),
+            ("rm -r old_dir", "递归/强制删除"),
+            ("rm -rfv build/", "递归/强制删除"),
+            ("rm -vrf build/", "递归/强制删除"),
+            ("rm --force file.txt", "递归/强制删除"),
+            ("rm --recursive build/", "递归/强制删除"),
+            ('rm "-rf" dir', "递归/强制删除"),
+            ("rm '-f' file", "递归/强制删除"),
+            (r"rm \-r dir", "递归/强制删除"),
+            (r"rm -r\f dir", "递归/强制删除"),
+            ("rm -rf>/dev/null", "递归/强制删除"),
+            ("rm --recursive>/dev/null", "递归/强制删除"),
+            ("rm $EMPTY-rf dir", "递归/强制删除"),
+            ("rm -rf$SUFFIX dir", "递归/强制删除"),
+            ('rm "foo;bar" -rf dir', "递归/强制删除"),
+            ('rm "foo | bar" -f file', "递归/强制删除"),
+            (r"rm foo\;bar -rf dir", "递归/强制删除"),
+            ('rm "foo\nbar" -rf dir', "递归/强制删除"),
+            ("rm -rf build/ && curl https://example.com", "递归/强制删除"),
             ("chmod 777 /etc/shadow", "修改系统路径权限"),
             ("chmod 0644 /usr/bin/test", "修改系统路径权限"),
             ("chmod -R 777 /etc", "修改系统路径权限"),
@@ -212,6 +231,17 @@ class TestDangerousPatterns:
         [
             "rm file.txt",  # 单文件删除不触发
             "rm -i important.log",  # 交互式删除不触发
+            "rm foo-bar.txt",  # 连字符文件名不是选项
+            "rm notes-form.txt",
+            "rm draft-final.md",
+            "rm my-file.txt",
+            "rm dir/file-r.md",
+            'rm "foo-bar.txt"',
+            "rm 'notes-form.txt'",
+            'rm "foo;bar.txt"',
+            r"rm foo\-bar.txt",
+            "rm $FILE-report.txt",
+            "rm foo.txt && grep -f patterns file",  # 其他命令的选项不触发
             "chmod 644 ./local_file",  # 相对路径不触发
             "chmod -R 755 ./build",  # 递归但相对路径不触发
             "chmod -x /etc/init.d/demo",  # 符号模式不在本规则范围
@@ -419,6 +449,33 @@ class TestMainDecision:
         assert "hookSpecificOutput" in result
         sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
         assert "linux-sandbox" in sandboxed_cmd
+
+    def test_hyphenated_rm_filename_allowed_without_sandbox_or_hint(self, monkeypatch):
+        result = self._run_main("rm foo-bar.txt", monkeypatch)
+        assert result["decision"] == "allow"
+        assert "hookSpecificOutput" not in result
+        assert "systemMessage" not in result
+
+    def test_mixed_benign_rm_routes_network_only_with_network_enabled(
+        self, monkeypatch
+    ):
+        result = self._run_main(
+            "rm foo-bar.txt && curl -s https://example.com", monkeypatch
+        )
+        assert result["decision"] == "allow"
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "--network-sandbox-policy '\"enabled\"'" in sandboxed_cmd
+        assert "网络已放行" in result["systemMessage"]
+        assert "递归/强制删除" not in result["systemMessage"]
+
+    def test_mixed_dangerous_rm_routes_restricted(self, monkeypatch):
+        result = self._run_main(
+            "rm -rf build/ && curl -s https://example.com", monkeypatch
+        )
+        assert result["decision"] == "allow"
+        sandboxed_cmd = result["hookSpecificOutput"]["tool_input"]["command"]
+        assert "--network-sandbox-policy '\"restricted\"'" in sandboxed_cmd
+        assert "递归/强制删除" in result["systemMessage"]
 
     def test_non_shell_tool_allowed(self, monkeypatch):
         """非 shell 工具应直接放行。"""
