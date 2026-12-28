@@ -93,6 +93,9 @@ def _validate_cli_paths(args: argparse.Namespace) -> None:
     """Validate and expand explicit CLI path arguments before disk I/O."""
     for attr, flag in (("input", "--input"), ("config", "--config"), ("output", "--output")):
         raw = getattr(args, attr)
+        if attr == "output" and raw == os.devnull:
+            # Only the literal discard target is special, never an alias or input.
+            continue
         if raw is not None:
             setattr(args, attr, str(_validate_file_arg(raw, flag)))
     if args.report_dir is not None:
@@ -216,6 +219,8 @@ def write_summary(
     parser: argparse.ArgumentParser,
 ) -> None:
     """Publish a regular file only after the complete stream has closed."""
+    if path == os.devnull:
+        return
     # Keep the original path for the OS checks (including a trailing slash).
     try:
         destination = os.stat(path)
