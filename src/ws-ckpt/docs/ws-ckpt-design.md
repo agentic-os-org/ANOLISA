@@ -421,6 +421,12 @@ ws-ckpt recover --all [--force]
 使用不覆盖目标的原子 rename 保留内容并释放原备份名，允许重新 init。
 归档失败会返回包含检查、移动备份指引的警告。
 
+init 成功后清理备份时，先把 `.pre-init-bak` 原子改名为同目录下的
+`.ws-ckpt-discard.<inode>`，再递归删除，因此 `.pre-init-bak` 始终是完整备份。
+daemon 在删除途中被杀或删除出错时，会留下 `.ws-ckpt-discard.<inode>`：内容可能不完整，
+ws-ckpt 不会用它恢复，也不会自动回收，只占用磁盘空间，可以手工删除。
+之后在同一父目录下执行 init 时，daemon 日志会以 warn 级别给出它的绝对路径。
+
 常规响应保持 `RecoverOk { workspace }`；需要用户检查保留数据时返回
 `RecoverWithWarning { workspace, warning }`。`Unregister`、`RecoverWithWarning`
 和 `UnregisterOk` 追加在实际 IPC 枚举末尾，保留旧 bincode 变体编号与字段布局。
