@@ -18,6 +18,11 @@ description: Search, install, uninstall, update and manage agent skills. Use whe
 
 **强烈警告：以下所有 skill 操作命令都必须包含 `--dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com` 参数，否则可能无法获得完整或准确的结果。`login`、`whoami` 等认证命令不需要这两个参数。**
 
+安装、列出、更新和卸载时，请固定使用同一个 `--workdir`（包装脚本也需要显式传入）。
+`--dir` 指定文件目录，ClawHub 将安装记录保存在工作目录的 `.clawhub/lock.json` 中。
+下方管理命令使用 `~/.copilot-shell` 管理新安装。已有安装请将 `--workdir` 换成原工作目录，
+先用 `list` 核对版本。若只显示手动安装，请先找回原记录，否则 `update --all` 可能跳过该技能。
+
 **错误示例：**
 ```bash
 # ❌  错误 - 不要使用这种简化命令
@@ -34,7 +39,7 @@ clawhub search <关键词> --dir ~/.copilot-shell/skills --registry https://cn.c
 
 ```bash
 ./scripts/clawhub.sh search <关键词>
-./scripts/clawhub.sh uninstall <slug> --yes
+./scripts/clawhub.sh uninstall <slug> --yes --workdir ~/.copilot-shell
 ./scripts/clawhub.sh --no-input login --token clh_xxx
 ```
 
@@ -97,7 +102,7 @@ clawhub explore --json --dir ~/.copilot-shell/skills --registry https://cn.clawh
 ### 安装 skill
 
 ```bash
-clawhub install <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
+clawhub install <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
 ```
 
 下载并安装 skill 到 `~/.copilot-shell/skills/<slug>`，同时写入 lockfile 和 origin.json。
@@ -105,7 +110,7 @@ clawhub install <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawh
 ### 卸载 skill
 
 ```bash
-clawhub uninstall <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --yes
+clawhub uninstall <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --yes --workdir ~/.copilot-shell
 ```
 
 移除 skill 目录和 lockfile 记录。
@@ -113,7 +118,7 @@ clawhub uninstall <slug> --dir ~/.copilot-shell/skills --registry https://cn.cla
 ### 查看已安装 skill
 
 ```bash
-clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
+clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
 ```
 
 展示已安装的 skill 列表。
@@ -121,9 +126,14 @@ clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.
 ### 更新 skill
 
 ```bash
-clawhub update <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com          # 更新指定 skill
-clawhub update --all --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com            # 更新全部 skill
-clawhub update --force --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com          # 强制覆盖本地修改
+clawhub update <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell  # 更新指定 skill
+clawhub update --all --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell  # 更新全部 skill
+```
+
+非交互模式下，即使退出码为 0，输出中的 `local changes (no match)` 也可能表示该 skill 已跳过更新。仅在用户确认放弃该 skill 的本地修改后，指定其名称重试。
+
+```bash
+clawhub update <slug> --force --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
 ```
 
 ### 认证

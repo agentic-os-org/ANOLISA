@@ -111,7 +111,7 @@ class TestClawhubSkillMng(unittest.TestCase):
                 ("search", "demo"),
                 ("uninstall", "demo", "--yes"),
                 ("list",),
-                ("update", "--force"),
+                ("update", "demo", "--force"),
             ):
                 proc, calls = run_wrapper(root, self.bash, *args)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -203,7 +203,7 @@ class TestClawhubSkillMng(unittest.TestCase):
         self.assertIn("/tmp/skills", calls[0])
         self.assertIn("https://example.test", calls[0])
 
-    def test_leading_dir_and_registry_flags_are_preserved(self) -> None:
+    def test_explicit_global_flags_are_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             expected_dir = f"{root}/.copilot-shell/skills"
@@ -223,6 +223,11 @@ class TestClawhubSkillMng(unittest.TestCase):
                 (
                     ("--registry=https://custom.test", "install", "demo"),
                     f"--registry=https://custom.test install demo --dir {expected_dir}",
+                ),
+                (
+                    ("list", "--workdir", "/tmp/skill-state"),
+                    f"list --workdir /tmp/skill-state --dir {expected_dir} "
+                    "--registry https://cn.clawhub-mirror.com",
                 ),
             )
             for args, expected in cases:
@@ -316,13 +321,37 @@ class TestClawhubSkillMng(unittest.TestCase):
             "clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com",
             reference,
         )
-        self.assertIn(
-            "clawhub update --force --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com",
-            reference,
-        )
         self.assertIn("clawhub logout", reference)
         self.assertIn("clawhub --cli-version", reference)
         self.assertIn("./scripts/clawhub.sh", reference)
+
+    def test_management_examples_share_the_install_workdir(self) -> None:
+        commands = {"install", "list", "update", "uninstall"}
+        for doc in (SKILL, REFERENCE):
+            found = set()
+            for line in doc.read_text(encoding="utf-8").splitlines():
+                args = line.partition("#")[0].split()
+                if len(args) < 2 or args[0] not in {"clawhub", "./scripts/clawhub.sh"}:
+                    continue
+                if args[1] in commands:
+                    found.add(args[1])
+                    with self.subTest(doc=doc.name, example=line):
+                        self.assertEqual(args.count("--workdir"), 1)
+                        self.assertEqual(
+                            args[args.index("--workdir") + 1], "~/.copilot-shell"
+                        )
+            self.assertEqual(found, commands)
+
+    def test_force_update_examples_target_one_skill(self) -> None:
+        for doc in (SKILL, REFERENCE):
+            with self.subTest(doc=doc.name):
+                text = doc.read_text(encoding="utf-8")
+                self.assertIn(
+                    "clawhub update <slug> --force --dir ~/.copilot-shell/skills "
+                    "--registry https://cn.clawhub-mirror.com",
+                    text,
+                )
+                self.assertNotIn("clawhub update --force --dir", text)
 
 
 if __name__ == "__main__":

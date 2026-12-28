@@ -8,18 +8,32 @@ All skill operations must include:
 
 Auth and version commands (`login`, `logout`, `whoami`, `-V`, `--cli-version`) do not take these flags.
 
+Use the same `--workdir` for install, list, update and uninstall, including
+wrapper calls. `--dir` selects the skill files. The CLI tracks versions in
+`.clawhub/lock.json` under the working directory. For existing installations,
+substitute the original working directory for `~/.copilot-shell` in
+`--workdir` and verify the version with `list` first. If the skill appears
+as manual, locate the original lock before updating or uninstalling.
+
 ## Skill operations
 
 ```bash
 clawhub search <关键词> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
 clawhub inspect <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
 clawhub explore --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
-clawhub install <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
-clawhub uninstall <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --yes
-clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
-clawhub update <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
-clawhub update --all --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
-clawhub update --force --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com
+clawhub install <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
+clawhub uninstall <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --yes --workdir ~/.copilot-shell
+clawhub list --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
+clawhub update <slug> --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
+clawhub update --all --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
+```
+
+If a non-interactive update reports `local changes (no match)`, it can
+skip the skill even on exit code 0. Confirm that the user wants to
+discard those edits before retrying with the affected skill's slug.
+
+```bash
+clawhub update <slug> --force --dir ~/.copilot-shell/skills --registry https://cn.clawhub-mirror.com --workdir ~/.copilot-shell
 ```
 
 ## Auth and version
@@ -40,8 +54,8 @@ clawhub whoami
 ```bash
 ./scripts/clawhub.sh search <关键词>
 ./scripts/clawhub.sh --dir /custom/skills search <关键词>
-./scripts/clawhub.sh uninstall <slug> --yes
-./scripts/clawhub.sh list
+./scripts/clawhub.sh uninstall <slug> --yes --workdir ~/.copilot-shell
+./scripts/clawhub.sh list --workdir ~/.copilot-shell
 ./scripts/clawhub.sh --no-input login --token clh_xxx
 ./scripts/clawhub.sh logout
 ./scripts/clawhub.sh search -- --dir
