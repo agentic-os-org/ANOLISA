@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import os
 import re
@@ -18,6 +19,7 @@ from pathlib import Path
 SKILL_DIR = Path(__file__).resolve().parents[1] / "system-admin/backup-restore"
 DOC = SKILL_DIR / "references/os.md"
 SCRIPT = SKILL_DIR / "scripts/lvm_snapshot_backup.sh"
+TAR_RESTORES = ("从 tar 恢复系统", "方式 A：从 tar 归档恢复系统文件")
 VIRTUAL = ("proc", "sys", "dev", "run", "tmp", "mnt", "media")
 
 
@@ -71,6 +73,83 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         step = steps[steps.index("# 3. ") : steps.index("# 4. ")]
         return self._run("set -e\n" + step.replace("/mnt/", f"{target}/"))
 
+    def _system_archive(self, source: Path) -> Path:
+        script = _block("方法二：tar 全量系统打包")
+        script = script.replace("/backups/system", "$SOURCE/backups/system")
+        script = re.sub(r"--exclude=('?/)", r'--exclude="$SOURCE"\1', script)
+        script, count = re.subn(r"(?m)^    /$", '    "$SOURCE"', script)
+        self.assertEqual(count, 1)
+        result = self._run(script, {"SOURCE": str(source)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        (archive,) = (source / "backups/system").glob("system_*.tar.gz")
+        return archive
+
+    def _metadata_archives(self, source: Path) -> dict[Path, Path]:
+        """Map each archive to the location of its source tree after extraction."""
+        self.mount_point = source
+        backup_dir = self.root / "snapshots"
+        # Stub LVM and mount operations, but run the script's actual tar command.
+        result, _ = self._snapshot_backup("ext4", backup_dir=backup_dir, tar_status=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (snapshot,) = backup_dir.glob("system_snap_*.tar.gz")
+        # The snapshot archives "." from the mount point. Method 2 archives an absolute path.
+        return {snapshot: Path("."), self._system_archive(source): source.relative_to("/")}
+
+    def _restore_system_tar(self, archive: Path, heading: str) -> Path:
+        target = self.root / f"{archive.stem}-{heading}"
+        target.mkdir()
+        self._stub("mountpoint", 'test -d "${!#}"')
+        script = _block(heading)
+        script, count = re.subn(r'(?m)^    BACKUP=".*"$', '    BACKUP="$ARCHIVE"', script)
+        self.assertEqual(count, 1)
+        script = script.replace('"/mnt/newroot"', '"$DEST"').replace(" /mnt ", ' "$DEST" ')
+        self.assertNotRegex(script, r'-C /|"/mnt|/backups/')
+        result = self._run(script, {"ARCHIVE": str(archive), "DEST": str(target)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return target
+
+    @unittest.skipUnless(_is_gnu_tar() and hasattr(os, "setxattr"), "requires GNU tar and xattrs")
+    def test_system_tar_restores_user_attributes(self) -> None:
+        source = self.root / "source"
+        source.mkdir()
+        (source / "report").write_bytes(b"ready")
+        try:
+            os.setxattr(source / "report", "user.report", b"v1\x00\xff")
+        except OSError as exc:
+            if exc.errno == errno.ENOTSUP:
+                self.skipTest("filesystem lacks user xattrs")
+            raise
+        for archive, prefix in self._metadata_archives(source).items():
+            for heading in TAR_RESTORES:
+                with self.subTest(archive=archive.name, heading=heading):
+                    restored = self._restore_system_tar(archive, heading) / prefix
+                    self.assertEqual(os.getxattr(restored / "report", "user.report"), b"v1\x00\xff")
+
+    @unittest.skipUnless(_is_gnu_tar() and shutil.which("setfacl"), "requires GNU tar and setfacl")
+    def test_system_tar_restores_inheritance_for_new_files(self) -> None:
+        source = self.root / "source"
+        (source / "reports").mkdir(parents=True)
+        acl = subprocess.run(
+            ["setfacl", "-m", "d:u::rwx,d:g::r-x,d:o::---", source / "reports"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        if "Operation not supported" in acl.stderr:
+            self.skipTest("filesystem lacks ACL support")
+        self.assertEqual(acl.returncode, 0, acl.stderr)
+        for archive, prefix in self._metadata_archives(source).items():
+            for heading in TAR_RESTORES:
+                with self.subTest(archive=archive.name, heading=heading):
+                    restored = self._restore_system_tar(archive, heading) / prefix
+                    report = restored / "reports/new"
+                    result = self._run('umask 022; touch "$REPORT"', {"REPORT": str(report)})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(report.stat().st_mode & 0o777, 0o640)
+
     @unittest.skipUnless(_is_gnu_tar(), "the documented command needs GNU tar")
     def test_tar_backup_keeps_mount_points_without_their_contents(self) -> None:
         source = self.root / "source"
@@ -82,19 +161,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
             (source / name).parent.mkdir(parents=True)
             (source / name).write_text("keep", encoding="utf-8")
 
-        script = _block("方法二：tar 全量系统打包")
-        script = script.replace("/backups/system", str(source / "backups/system"))
-        script = re.sub(r"(--exclude='?)/", rf"\g<1>{source}/", script)
-        script, count = re.subn(r"(?m)^    /$", f"    {source}", script)
-        self.assertEqual(count, 1)
-        result = self._run(script)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-        restored = self.root / "restored"
-        restored.mkdir()
-        (archive,) = (source / "backups/system").glob("system_*.tar.gz")
-        subprocess.run(["tar", "-xzpf", archive, "-C", restored], check=True)
-        restored /= source.relative_to("/")
+        restored = self._restore_system_tar(self._system_archive(source), "从 tar 恢复系统") / source.relative_to("/")
         for name in VIRTUAL:
             with self.subTest(name=name):
                 self.assertTrue((restored / name).is_dir())
@@ -250,7 +317,7 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         fs_type: str,
         mount_status: int = 0,
         *,
-        tar_status: int = 0,
+        tar_status: int | None = 0,
         umount_status: int = 0,
         lvremove_status: int = 0,
         backup_dir: Path | None = None,
@@ -262,7 +329,8 @@ class BackupRestoreOsDocsTests(unittest.TestCase):
         self._stub("mount", f'echo "mount $*" >> "$LOG"; exit {mount_status}')
         self._stub("umount", f'echo "umount $*" >> "$LOG"; exit {umount_status}')
         self._stub("lvremove", f'echo "lvremove $*" >> "$LOG"; exit {lvremove_status}')
-        self._stub("tar", f'echo "tar" >> "$LOG"; exit {tar_status}')
+        if tar_status is not None:
+            self._stub("tar", f'echo "tar" >> "$LOG"; exit {tar_status}')
         script = _block("方法四：LVM 快照（适用于 LVM 环境）").replace(
             "scripts/lvm_snapshot_backup.sh", SCRIPT.as_posix()
         )
