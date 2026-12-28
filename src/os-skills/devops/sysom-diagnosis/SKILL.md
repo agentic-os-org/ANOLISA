@@ -36,7 +36,8 @@ ECS performance and stability diagnosis.
 
 When the user reports a symptom and has not provided fresh SysOM envelope output,
 run the matching SysOM command from **Domain Routing** below before ad hoc Linux
-inspection or manual probing. Then follow the returned `agent.summary`,
+inspection or manual probing. Check `ok` before following any next step. If it
+is false, use **Error Handling** below. On success, read `agent.summary`,
 `agent.findings[].detail/category`, and `agent.next_steps[]`. Raw Linux commands
 are bounded fallbacks only when a SysOM command is unavailable, outputs
 contradict each other, or a required entity remains missing after the focused
@@ -78,7 +79,8 @@ command -v sysom-osops
    memory classify for unclear memory symptoms; for other domains, use the
    matching documented remote action.
 3. Read only the default envelope fields: `ok`, `error`, `command`, and
-   `agent`.
+   `agent`. If `ok` is false or there is no envelope, go to **Error Handling**
+   before interpreting findings or following a suggested command.
 4. Build the answer from `agent.summary`, `agent.findings[].detail`,
    `agent.findings[].category`, and `agent.next_steps[]`. Keep evidence
    qualifiers that change interpretation, including currentness, unavailable
@@ -87,8 +89,8 @@ command -v sysom-osops
    already visible, stop and answer. Run one targeted follow-up only when a
    required entity is missing or the command explicitly recommends it.
 
-When classify returns a command in `agent.next_steps[]` and no root-cause
-finding already contains enough evidence to answer, run the first command next.
+When classify succeeds and no root-cause finding contains enough evidence to
+answer, run the first relevant diagnostic command in `agent.next_steps[]`.
 Do not replace an Agent-visible SysOM next step with manual shell probing. Raw
 Linux checks are bounded fallbacks after the SysOM next step succeeds, fails, or
 times out.
@@ -143,7 +145,7 @@ Default command output is the Agent contract:
 ```json
 {
   "ok": true,
-  "command": "sysom-osops memory classify",
+  "command": "memory.classify",
   "agent": {
     "status": "warning",
     "summary": "Concise diagnosis summary.",
@@ -178,7 +180,8 @@ victim, limit/current, residue, holder, or cleanup target must be written in
   best matches the user's reported symptom.
 - Treat `root_cause` as stop-ready when visible `detail` contains the entities
   needed to explain the symptom and a safe next action.
-- Treat `agent.next_steps[]` as a priority plan, not a checklist.
+- After a successful diagnosis, choose a relevant diagnostic step from
+  `agent.next_steps[]`. A `kind=command` suggestion can also be a setup action.
 - Run another SysOM command only when it can fill a named missing entity or
   change remediation.
 - Preserve visible qualifiers that affect interpretation, such as current versus
@@ -219,8 +222,20 @@ victim, limit/current, residue, holder, or cleanup target must be written in
 
 ## Error Handling
 
+The CLI can exit 0 with `ok: false`. Read `error.code` and `agent.summary`
+before deciding whether a retry is appropriate. If a remote precheck fails,
+the target has not been diagnosed. Do not run setup commands from its
+`agent.next_steps[]` or substitute a local diagnosis for the remote result.
+See the [failed precheck example](references/report-interpretation.md#failed-precheck).
+
+If there is no envelope, check the exit status and stderr. For example,
+remote `memory classify` needs both `--instance` and `--region`. Other actions
+may fail while loading their command catalog, before the CLI can recognize
+their parameters. Report the blocker and leave any setup outside the session.
+
 | `error.code` | Action |
 |--------------|--------|
+| `no_credentials_found` | Stop at the precheck. Ask the user to configure access outside the session. |
 | `Sysom.TargetRequired` | Ask for instance ID and region, or explain ECS metadata auto-detection requirements |
 | `Sysom.FallbackClassify` | Present the local classify result and continue only if a focused next step is available |
 | `Sysom.PermissionDenied` | Use `references/ram-policies.md` to explain required RAM permissions |
