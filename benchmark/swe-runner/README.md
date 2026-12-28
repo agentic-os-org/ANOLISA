@@ -404,6 +404,15 @@ When enabled, runner:
 - Writes tokenless evidence into run results so the configuration and runtime
   hook state can be inspected.
 
+When collecting tokenless session evidence, the runner prefers
+`<session_id>.jsonl` (`session.source: "jsonl"`) and falls back read-only to
+`agents/<agent_id>/agent/openclaw-agent.sqlite` (`session.source: "sqlite"`)
+when no readable session JSONL is present (such as on OpenClaw 2026.8.2). The
+SQLite fallback matches only rows with the exact text `session_id`, applies
+optional `agent_id` and `instance_id` checks across ordinary and generated
+columns, and reports `observation_status: "partial"` when malformed rows appear
+alongside valid `exec` and RTK calls.
+
 Only executable regular files (including executable symlink targets) are
 eligible host binaries. Non-executable candidates are skipped so later
 installed candidates remain available. Both helpers must resolve before any
