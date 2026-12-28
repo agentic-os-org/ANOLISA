@@ -135,13 +135,15 @@ containers and directories, then exits with 2. Without `--fix`, the script only
 reads the config and accepts such a file.
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
-or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters,
-trailing platform path separators, directory or non-directory-ancestor `--config`
-targets, and `~/...` or default config resolution when the home directory is
-blank, control-containing, or unavailable (exit status 2 before setup, probing,
-or cleanup). Omit `--config` to use `$OPENCLAW_CONFIG` (preserving literal spaces)
-or `~/.openclaw/openclaw.json`; literal `./~/...` paths stay anchored to the
-current directory instead of expanding into `$HOME`.
+or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters
+(checked before blank checks), trailing platform path separators, directory-only
+syntax (`.`, `..`, `~`), directory, broken-symlink, non-regular-file, or
+non-directory-ancestor `--config` targets, and `~/...` or default config
+resolution when the home directory is blank, control-containing, or unavailable
+(exit status 2 before setup, probing, or cleanup). Omit `--config` to use
+`$OPENCLAW_CONFIG` (preserving literal spaces) or `~/.openclaw/openclaw.json`;
+literal `./~/...` (plus Windows `~user` and POSIX `~\...`) paths stay anchored
+to the current directory instead of expanding into `$HOME`.
 
 ### Running a unit test without a gateway
 
@@ -745,9 +747,10 @@ estimate is 75% while both tasks pass at least once.
 When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
 the grader validates `--trace`, `--task-yaml`, `--env-snapshot`, and `--task-snapshot`
 before reading snapshot JSON or creating temp directories (expanding leading `~` only
-when home is available, anchoring `./~/...` to `cwd`, preserving literal spaces and
-POSIX trailing `\`, rejecting blank values, control characters, directories,
-non-directory ancestors, and non-object `--env-snapshot` payloads). The task YAML
+when home is available, anchoring `./~/...`, Windows `~user`, and POSIX `~\...` to
+`cwd`, preserving literal spaces and POSIX trailing `\`, rejecting blank values,
+control characters, directory-only syntax, directories, broken symlinks, non-regular
+files, non-directory ancestors, and non-object `--env-snapshot` payloads). The task YAML
 must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
@@ -1240,9 +1243,11 @@ In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
 `--model-id` enters direct-credential mode and requires all three to be
 non-blank (exiting with status 2 instead of falling back to
 `claw-eval/config.yaml`); explicit `--config` expands leading `~` only when a
-non-blank home directory is available (preserving literal spaces and `./~/...`)
-and rejects blank values, control characters, directories, trailing separators,
-and non-directory ancestors with status 2 before probing. When the YAML
+non-blank home directory is available (preserving literal spaces and anchoring
+`./~/...`, Windows `~user`, and POSIX `~\...` to `cwd`) and rejects blank values,
+control characters, directory-only syntax (`.`, `..`, `~`), directories, trailing
+separators, broken symlinks, non-regular files, and non-directory ancestors with
+status 2 before probing. When the YAML
 config contains a `user_agent_model` section, `scripts/check_api_key.py`
 also probes the resolved simulator target: missing or blank `api_key`,
 `base_url`, and `model_id` fields in that section fall back to the

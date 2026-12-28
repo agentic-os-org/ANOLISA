@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import stat
-import sys
 import unicodedata
 from pathlib import Path
 
@@ -36,9 +35,17 @@ def _is_current_user_tilde(raw: str) -> bool:
     return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
 
 
+def _is_bare_home_target(raw: str) -> bool:
+    return raw == "~" or (
+        os.name != "nt" and raw.startswith("~") and not raw.startswith("~\\") and "/" not in raw
+    )
+
+
 def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by a leading '~' is usable."""
     is_current = _is_current_user_tilde(raw)
+    if not is_current and (os.name == "nt" or raw.startswith("~\\")):
+        return False
     if os.name == "nt":
         for key in ("USERPROFILE", "HOMEPATH"):
             if key in os.environ:
@@ -48,20 +55,21 @@ def has_available_home(raw: str = "~") -> bool:
                 if key == "HOMEPATH" and has_control_chars(os.environ.get("HOMEDRIVE", "")):
                     return False
                 return True
-        if is_current and "HOME" in os.environ:
+        if "HOME" in os.environ:
             val = os.environ["HOME"]
             return bool(val.strip()) and not has_control_chars(val)
     elif is_current and "HOME" in os.environ:
         val = os.environ["HOME"]
         return bool(val.strip()) and not has_control_chars(val)
     elif not is_current:
-        if sys.platform == "win32":
-            return False
         username = raw[1:].split("/", 1)[0]
         try:
             import pwd
 
-            pw_dir = pwd.getpwnam(username).pw_dir
+            getpwnam = getattr(pwd, "getpwnam", None)
+            if not callable(getpwnam):
+                return False
+            pw_dir = getpwnam(username).pw_dir
             return bool(pw_dir.strip()) and not has_control_chars(pw_dir)
         except (ImportError, KeyError, AttributeError):
             return False
@@ -75,36 +83,43 @@ def has_available_home(raw: str = "~") -> bool:
 def expand_config_path(path: str | Path, *, label: str = "config path") -> Path:
     """Validate and expand *path* without misdirecting ``~`` or trimming spaces."""
     raw = os.fsdecode(os.fspath(path))
-    if not raw.strip():
-        raise ValueError(f"{label} must not be empty")
     if "\x00" in raw:
         raise ValueError(f"{label} must not contain NUL bytes")
     if has_control_chars(raw):
         raise ValueError(f"{label} must not contain control characters")
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
     if raw.startswith("~"):
-        if not has_available_home(raw):
-            raise ValueError(
-                f"cannot expand home directory in {label}: home directory is unavailable or blank"
-            )
-        expanded = os.path.expanduser(raw)
-        if expanded.startswith("~"):
-            home_env = os.environ.get("HOME", "")
-            if (
-                os.name == "nt"
-                and home_env.strip()
-                and not has_control_chars(home_env)
-                and _is_current_user_tilde(raw)
-            ):
-                suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-                return Path(home_env) / suffix if suffix else Path(home_env)
-            raise ValueError(
-                f"cannot expand home directory in {label}: home directory is unavailable or blank"
-            )
-        if has_control_chars(expanded):
-            raise ValueError(
-                f"cannot expand home directory in {label}: home directory is unavailable or blank"
-            )
-        return Path(expanded)
+        is_current = _is_current_user_tilde(raw)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not has_available_home(raw):
+                raise ValueError(
+                    f"cannot expand home directory in {label}: home directory is unavailable or blank"
+                )
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise ValueError(
+                    f"cannot expand home directory in {label}: home directory is unavailable or blank"
+                ) from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if (
+                    os.name == "nt"
+                    and home_env.strip()
+                    and not has_control_chars(home_env)
+                    and is_current
+                ):
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    return Path(home_env) / suffix if suffix else Path(home_env)
+                raise ValueError(
+                    f"cannot expand home directory in {label}: home directory is unavailable or blank"
+                )
+            if not expanded.strip() or has_control_chars(expanded):
+                raise ValueError(
+                    f"cannot expand home directory in {label}: home directory is unavailable or blank"
+                )
+            return Path(expanded)
     resolved = Path(raw)
     if not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
         return Path.cwd() / resolved
@@ -119,9 +134,12 @@ def _check_existing_ancestors(path: Path, *, label: str) -> None:
             continue
         except NotADirectoryError as exc:
             raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from exc
-        if not stat.S_ISDIR(anc_st.st_mode) and not (
-            stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()
-        ):
+        if stat.S_ISLNK(anc_st.st_mode):
+            try:
+                anc_st = os.stat(ancestor)
+            except FileNotFoundError:
+                raise ValueError(f"{label} has a non-directory ancestor: {ancestor}") from None
+        if not stat.S_ISDIR(anc_st.st_mode):
             raise ValueError(f"{label} has a non-directory ancestor: {ancestor}")
         break
 
@@ -129,18 +147,17 @@ def _check_existing_ancestors(path: Path, *, label: str) -> None:
 def validate_file_target(
     path: Path, *, raw: str | Path | None = None, label: str = "config path"
 ) -> None:
-    """Reject trailing platform separators, directories, and non-directory ancestors."""
+    """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
     seps = _platform_separators()
-    if raw is not None:
-        raw_str = os.fsdecode(os.fspath(raw))
-        if (
-            raw_str.endswith(seps)
-            or raw_str.endswith(tuple(f"{sep}." for sep in seps))
-            or raw_str.endswith(tuple(f"{sep}.." for sep in seps))
-        ):
-            raise IsADirectoryError(f"{label} is a directory: {raw_str}")
-    if path.name in (".", ".."):
-        raise IsADirectoryError(f"{label} is a directory: {path}")
+    raw_str = os.fsdecode(os.fspath(raw)) if raw is not None else str(path)
+    if (
+        raw_str.endswith(seps)
+        or _is_bare_home_target(raw_str)
+        or raw_str in (".", "..")
+        or any(raw_str.endswith((f"{sep}.", f"{sep}..")) for sep in seps)
+        or path.name in (".", "..")
+    ):
+        raise IsADirectoryError(f"{label} is a directory: {raw_str}")
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -148,12 +165,20 @@ def validate_file_target(
         return
     except NotADirectoryError as exc:
         raise ValueError(f"{label} has a non-directory ancestor: {path}") from exc
-    if stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and path.is_dir()):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} is a broken symlink: {path}") from exc
+    if stat.S_ISDIR(target_st.st_mode):
         raise IsADirectoryError(f"{label} is a directory: {path}")
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"{label} must be a regular file: {path}")
 
 
 def validate_dir_target(path: Path, *, label: str = "--config-dir") -> None:
-    """Reject non-directory targets and non-directory ancestors for directory flags."""
+    """Reject non-directory targets, broken symlinks, and non-directory ancestors."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -161,7 +186,11 @@ def validate_dir_target(path: Path, *, label: str = "--config-dir") -> None:
         return
     except NotADirectoryError as exc:
         raise ValueError(f"{label} has a non-directory ancestor: {path}") from exc
-    if not stat.S_ISDIR(st.st_mode) and not (
-        stat.S_ISLNK(st.st_mode) and path.is_dir()
-    ):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise ValueError(f"{label} is a broken symlink: {path}") from exc
+    if not stat.S_ISDIR(target_st.st_mode):
         raise ValueError(f"{label} is not a directory: {path}")
