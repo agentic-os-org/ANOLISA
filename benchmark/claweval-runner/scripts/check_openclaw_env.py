@@ -32,7 +32,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import shlex
 import shutil
 import signal
@@ -231,11 +230,19 @@ def atomic_write_config(config_path: str | Path, config: dict) -> None:
         raise
 
 
-# Regex to match leftover mock service worker processes started by ce-runner.
-# Examples:
-#   python mock_services/contacts/server.py
-#   /usr/bin/python3.11 mock_services/web_real/server.py
-_MOCK_PROC_RE = re.compile(r"mock_services[/\\][\w-]+[/\\]server\.py")
+# Non-target host tools, Python runners, and env flags filtered from ps scans
+# (mirroring ce_runner.infra so check_openclaw_env.py stays standalone).
+_NON_MOCK_SERVICE_EXECUTABLES = frozenset({
+    "grep", "egrep", "fgrep", "rg", "ag", "pgrep", "pkill", "pytest",
+    "vim", "nvim", "vi", "nano", "less", "more", "cat", "tail", "head",
+    "git", "sed", "awk",
+})
+_NON_MOCK_SERVICE_PY_MODULES = frozenset({
+    "pytest", "unittest", "ruff", "flake8", "mypy",
+})
+_ENV_VALUE_FLAGS = frozenset({
+    "-u", "--unset", "-C", "--chdir", "-S", "--split-string",
+})
 
 
 def _load_json_noting_rewrite_problems(stream: Any, rewrite_problems: list[str]) -> Any:
@@ -377,14 +384,117 @@ def check_config(config_path: str | Path | None = None) -> list[str]:
     return issues
 
 
+def _tokenize_args(args: str) -> list[str]:
+    """Split a ``ps`` command string into tokens without breaking Windows paths."""
+    if '"' not in args and "'" not in args:
+        return args.split()
+    posix = os.name != "nt"
+    try:
+        tokens = shlex.split(args, posix=posix)
+    except ValueError:
+        return args.split()
+    if posix:
+        return tokens
+    return [
+        t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t
+        for t in tokens
+    ]
+
+
+def _exe_basename(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _unwrap_env_tokens(tokens: list[str]) -> list[str]:
+    """Strip leading ``env [opts] [VAR=VAL ...]`` wrappers from command tokens."""
+    idx = 0
+    while idx < len(tokens) and _exe_basename(tokens[idx]) in ("env", "env.exe"):
+        idx += 1
+        opts_done = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not opts_done and tok == "--":
+                opts_done = True
+                idx += 1
+            elif not opts_done and tok in _ENV_VALUE_FLAGS:
+                idx += 2
+            elif not opts_done and tok.startswith("-"):
+                idx += 1
+            elif "=" in tok and not tok.startswith("="):
+                idx += 1
+            else:
+                break
+    return tokens[idx:]
+
+
+def _is_mock_service_args(args: str) -> bool:
+    """Return True when *args* belongs to a spawned HTTP mock service."""
+    tokens = _tokenize_args(args)
+    unwrapped = _unwrap_env_tokens(tokens)
+    if not unwrapped:
+        return False
+    if _exe_basename(unwrapped[0]).removesuffix(".exe") in _NON_MOCK_SERVICE_EXECUTABLES:
+        return False
+    if any(
+        tok == "-m" and unwrapped[idx + 1].split(".")[0].lower() in _NON_MOCK_SERVICE_PY_MODULES
+        for idx, tok in enumerate(unwrapped[:-1])
+    ):
+        return False
+    if any("mcp_mock_services" in tok for tok in tokens):
+        return False
+    for tok in unwrapped:
+        if tok.startswith("-"):
+            continue
+        path_parts = [p for p in tok.replace("\\", "/").split("/") if p]
+        if "mock_services" in path_parts:
+            return True
+        last_part = path_parts[-1] if path_parts else tok
+        if "mock_services" in [p for p in last_part.replace(":", ".").split(".") if p]:
+            return True
+    return False
+
+
+def _parse_ps_entries(stdout: str) -> list[tuple[int, int | None, str]]:
+    """Parse ``ps -ww -eo pid,ppid,args`` (or legacy 2-col ``pid,args``) output."""
+    lines = stdout.splitlines()
+    if not lines:
+        return []
+    has_ppid = "PPID" in lines[0].upper().split()
+    entries: list[tuple[int, int | None, str]] = []
+    for line in lines[1:]:
+        parts = line.strip().split(None, 2 if has_ppid else 1)
+        if len(parts) < (3 if has_ppid else 2):
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1]) if has_ppid else None
+        except ValueError:
+            continue
+        if pid > 0:
+            entries.append((pid, ppid, parts[2] if has_ppid else parts[1]))
+    return entries
+
+
+def _protected_pids(entries: list[tuple[int, int | None, str]], my_pid: int) -> set[int]:
+    """Return PIDs that must never be matched or signaled (init, self, and ancestors)."""
+    ppid_by_pid = {pid: ppid for pid, ppid, _ in entries if ppid is not None}
+    protected: set[int] = {1, my_pid}
+    current = ppid_by_pid.get(my_pid)
+    while current is not None and current > 1 and current not in protected:
+        protected.add(current)
+        current = ppid_by_pid.get(current)
+    return protected
+
+
 def _scan_mock_processes() -> tuple[list[tuple[int, str]], str | None]:
     """Return ``([(pid, cmdline)], error)`` for leftover mock_services workers.
 
-    Excludes the current process and any ``grep``/``ps`` helpers.
+    Uses wide ``ps -ww`` output and excludes PID 1, the current process and its
+    ancestor chain, ``mcp_mock_services`` bridges, and non-target host tools.
     """
     try:
         result = subprocess.run(
-            ["ps", "-eo", "pid,args"],
+            ["ps", "-ww", "-eo", "pid,ppid,args"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -403,26 +513,13 @@ def _scan_mock_processes() -> tuple[list[tuple[int, str]], str | None]:
         suffix = f": {detail}" if detail else ""
         return [], f"ps exited with status {result.returncode}{suffix}"
 
-    my_pid = os.getpid()
-    found: list[tuple[int, str]] = []
-    for line in (result.stdout or "").splitlines()[1:]:  # skip header
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        if pid <= 0 or pid == my_pid:
-            continue
-        cmd = parts[1]
-        if " grep " in cmd or cmd.startswith("grep "):
-            continue
-        if _MOCK_PROC_RE.search(cmd):
-            found.append((pid, cmd))
+    entries = _parse_ps_entries(result.stdout or "")
+    protected = _protected_pids(entries, os.getpid())
+    found = [
+        (pid, cmd)
+        for pid, _, cmd in entries
+        if pid not in protected and _is_mock_service_args(cmd)
+    ]
     return found, None
 
 

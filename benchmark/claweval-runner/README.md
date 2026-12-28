@@ -132,7 +132,12 @@ timeouts or command errors log a warning so chunk teardown still completes.
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
 containers and directories, then exits with 2. Without `--fix`, the script only
-reads the config and accepts such a file.
+reads the config and accepts such a file. Its mock-service process check reads
+untruncated `ps -ww -eo pid,ppid,args` command lines, matches path- and
+module-form `mock_services` workers (including `_service_exec.py` and `env`
+wrappers), and spares PID 1, the script's own ancestor chain, `mcp_mock_services`
+bridges, and non-target host tools (such as `grep`, `rg`, editors, `git`, and
+`pytest`/`unittest`).
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
 or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters
