@@ -40,10 +40,28 @@ def write_output(output):
     finally:
         sys.stdout.flush()
 
+def reject_invalid_unicode(value):
+    """Reject lone surrogates anywhere in the decoded document."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("unpaired surrogate in input") from exc
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
 
 def load_json(stream):
     try:
-        return json.load(stream, parse_constant=reject_constant)
+        data = json.load(stream, parse_constant=reject_constant)
+        reject_invalid_unicode(data)
+        return data
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
 

@@ -101,6 +101,35 @@ class BackupRestoreJsonGetTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "\U0001f4e6\n")
 
+    def test_invalid_utf8_in_unselected_field_rejects_whole_document(self) -> None:
+        payload = b'{"SnapshotId":"s-test","Description":"backup-\xff"}\n'
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), ".SnapshotId"],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+            env={"PYTHONIOENCODING": "utf-8:surrogateescape"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertTrue(result.stderr.startswith(b"json_get: invalid JSON:"))
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_surrogate_outside_selected_field_rejects_whole_document(self) -> None:
+        payload = '{"SnapshotId":"s-test","Description":"backup-\\ud800"}'
+        result = self._run(payload, ".SnapshotId")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("json_get: invalid JSON:", result.stderr)
+
+    def test_valid_utf8_description_does_not_block_other_fields(self) -> None:
+        payload = '{"SnapshotId":"s-test","Description":"backup-\\u4e2d"}'
+        result = self._run(payload, ".SnapshotId")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "s-test\n")
+
     def test_crafted_path_is_not_evaluated(self) -> None:
         payload = json.dumps({"SnapshotId": "s-123"})
         result = self._run(payload, "__import__('os').system('echo pwned')")
