@@ -1,7 +1,10 @@
 """Run the mysql-admin dump recipes against a local mysqldump stub."""
 
+import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -81,4 +84,41 @@ class MysqlDumpTests(unittest.TestCase):
         for args in (("auto", "sales"), ("gtid", ""), ("filepos", "other/db"), ("gtid",)):
             self.assertEqual(self.dump(*args).returncode, 2)
         self.assertFalse((self.root / "args").exists())
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signals")
+    def test_skill_command_sigterm_stops_mysqldump_and_cleans_staged_file(self):
+        ready = self.root / "dump_ready"
+        stub = self.root / "mysqldump"
+        stub.write_text(
+            "#!/bin/sh\n"
+            'printf "INSERT INTO items VALUES (1);\\n"\n'
+            'printf "%s\\n" "$PPID" > "$READY.tmp" && mv "$READY.tmp" "$READY"\n'
+            "exec sleep 30\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        cmd_line = next(
+            line.strip()
+            for line in (SKILL / "SKILL.md").read_text(encoding="utf-8").splitlines()
+            if 'scripts/mysql_dump.sh" gtid "$DB"' in line
+        ).replace("<skill-dir>", SKILL.as_posix())
+        proc = subprocess.Popen(
+            ["bash", "-c", cmd_line], cwd=self.out,
+            env={"PATH": f"{self.root}:/usr/bin:/bin", "DB": "sales", "READY": str(ready)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists() and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "mysqldump stub did not start")
+            os.kill(int(ready.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 143, stdout + stderr)
+        self.assertEqual(stdout, "")
         self.assertEqual(list(self.out.iterdir()), [])

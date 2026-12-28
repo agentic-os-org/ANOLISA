@@ -420,9 +420,11 @@ The helper runs `mysqldump --single-transaction --routines --triggers --events`.
 It adds `--set-gtid-purged=ON` for `gtid` or
 `--source-data=2 --set-gtid-purged=OFF` for `filepos`. It enables comments
 and the dump date for the checklist's footer check. Only a successful
-export with that footer is published. Record the printed path, which
-includes the date, database, mode and a unique suffix. The destination
-must support hard links.
+export with that footer is published; on `HUP`/`INT`/`TERM` it stops and
+waits for `mysqldump`, removes the staged temporary file, publishes nothing,
+and exits with `129`/`130`/`143`. Record the printed path, which includes
+the date, database, mode and a unique suffix. The destination must support
+hard links.
 
 - `--single-transaction` gives a consistent snapshot for InnoDB. MyISAM
   tables are outside that snapshot. The initial table flush can wait for

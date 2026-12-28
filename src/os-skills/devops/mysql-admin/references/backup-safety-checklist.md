@@ -45,8 +45,11 @@ diagnostics.
       with `--source-data=2` - the user confirmed the choice
 - [ ] Dump file name carries the date and scope; it lands on a filesystem
       with retention (not `/tmp`). Run `scripts/mysql_dump.sh` in that
-      directory and record its output path only on exit 0. A hidden
-      `.mysqldump.*` file left by an interruption is incomplete.
+      directory and record its output path only on exit 0. On
+      `HUP`/`INT`/`TERM` the helper stops `mysqldump`, removes its staged
+      `.mysqldump.*` file, and exits `129`/`130`/`143`; any hidden
+      `.mysqldump.*` file left after an uncatchable kill or crash is
+      incomplete.
 
 ## Before any restore (highest-risk operation)
 
