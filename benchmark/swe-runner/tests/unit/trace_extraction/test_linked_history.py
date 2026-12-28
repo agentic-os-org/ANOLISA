@@ -120,6 +120,40 @@ def test_branch_metadata_selects_the_leaf_even_without_usage(tmp_path):
     assert data["steps"][0]["tool_responses"][0]["response"] == "long response"
 
 
+def test_quoted_call_selects_the_branch_without_consuming_its_result(tmp_path: Path) -> None:
+    rows = _history()
+    rows.append({**_call("tip", "old", "A"), "type": "custom"})
+    path = tmp_path / "session.jsonl"
+    _write(path, rows)
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["total_input_tokens"] == 10
+    assert trace["total_cost"] == 0.125
+    assert trace["tool_call_counts"] == {"read": 1}
+    (step,) = trace["steps"]
+    assert step["event_id"] == "a"
+    assert step["tool_responses"][0]["response"] == "long response"
+
+
+def test_flat_metadata_cannot_select_another_case_or_add_usage(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    _write(
+        path,
+        [
+            {"type": "session", "id": "demo", "timestamp_ns": 7, "usage": {"input": 90}},
+            {"type": "custom", "message": {"role": "user", "content": "Issue ID: org__old-3"}},
+            {"type": "message", "message": {"role": "user", "content": "Issue ID: org__new-4"}},
+            {"usage": {"input": 10}},
+        ],
+    )
+    trace = reconstruct_openclaw_jsonl_session(path, instance_ids={"org__new-4"}, window=(1, 10))
+    assert trace is not None
+    assert trace["session_id"] == "demo"
+    assert trace["total_input_tokens"] == 10
+    assert trace["total_steps"] == 1
+
+
 def test_unlinked_log_keeps_physical_order_and_repeated_calls(tmp_path):
     rows = _history()
     for row in rows:

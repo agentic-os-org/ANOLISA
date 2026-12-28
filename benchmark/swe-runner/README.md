@@ -835,6 +835,11 @@ For linked logs the reader indexes IDs and reads the file a second time.
 If links are ambiguous or the file changes during analysis, retry with a
 complete, stable copy.
 
+Only `message` entries and legacy rows without a `type` supply prompts,
+tool activity and usage. A `custom` entry can select the active branch
+through its parent link, but a message it quotes does not add a turn
+or change the case ID.
+
 Keep each OpenClaw session in its own JSONL file. If a selected file
 contains messages or usage after a second, different session ID, collection
 reports the path and stops before writing traces or CSVs. Split the file at
