@@ -1,7 +1,6 @@
 """Regression tests for symlink rejection in kernel-dev validate-docs.py."""
 
-from __future__ import annotations
-
+import errno
 import importlib.util
 import os
 import tempfile
@@ -110,6 +109,66 @@ class KernelDevValidateDocsSymlinkTests(unittest.TestCase):
             self.write_valid_docs(docs)
             errors = self.validator.validate(docs)
         self.assertEqual(errors, [])
+
+    def test_lookup_rejects_unresolvable_directory_links_before_search(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for target in ("missing", "self"):
+                with self.subTest(target=target):
+                    link = root / ("link-" + target)
+                    source = link if target == "self" else root / target
+                    self.symlink_or_skip(source, link)
+                    self.assertEqual(
+                        self.validator.validate(link),
+                        ["docs directory: symlink not allowed"],
+                    )
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX ELOOP")
+    def test_lookup_reports_a_loop_above_the_docs_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "first", root / "second"
+            self.symlink_or_skip(first, second)
+            self.symlink_or_skip(second, first)
+            for parent in (first, second):
+                with self.subTest(parent=parent.name):
+                    errors = self.validator.validate(parent / "docs")
+                    self.assertEqual(
+                        errors,
+                        ["docs directory: cannot inspect: " + os.strerror(errno.ELOOP)],
+                    )
+
+    def test_lookup_distinguishes_document_links_from_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp)
+            missing = docs / "troubleshooting.md"
+            dangling = docs / "module-signing.md"
+            loop = docs / "build-performance.md"
+            for source, link in ((missing, dangling), (loop, loop)):
+                self.symlink_or_skip(source, link)
+            self.assertEqual(
+                self.validator.validate(docs),
+                [
+                    "troubleshooting.md: missing file",
+                    "module-signing.md: symlink not allowed",
+                    "build-performance.md: symlink not allowed",
+                ],
+            )
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX ELOOP")
+    def test_lookup_distinguishes_a_loop_from_a_final_file_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            loop = Path(tmp) / "loop"
+            self.symlink_or_skip(loop, loop)
+            for name, patterns in self.validator.FORBIDDEN.items():
+                with self.subTest(name=name):
+                    errors = self.validator.check_document(loop, name, patterns)
+                    self.assertEqual(
+                        errors, [f"{name}: cannot inspect: " + os.strerror(errno.ELOOP)]
+                    )
+            self.assertEqual(
+                self.validator.check_file(loop, (), ()), ["loop: symlink not allowed"]
+            )
 
 
 if __name__ == "__main__":

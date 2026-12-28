@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Validate kernel-dev reference commands against known bad patterns."""
 
-from __future__ import annotations
-
+import os
+import stat
 import sys
 from pathlib import Path
+from typing import List, Tuple
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 
@@ -25,16 +26,43 @@ REQUIRED = {
 }
 
 
-def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]) -> list[str]:
-    if path.is_symlink():
-        return [f"{path.name}: symlink not allowed"]
+def _reason(exc: OSError) -> str:
+    return exc.strerror or type(exc).__name__
+
+
+def _check_entry(path: Path, *, directory: bool) -> List[str]:
+    label = "docs directory" if directory else path.name
+    # One non-following lookup preserves the difference between ENOENT
+    # and failures that pathlib predicates can turn into False.
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return ["docs directory: missing" if directory else f"{label}: missing file"]
+    except OSError as exc:
+        return [f"{label}: cannot inspect: {_reason(exc)}"]
+
+    if stat.S_ISLNK(mode):
+        return [f"{label}: symlink not allowed"]
+    if directory:
+        if not stat.S_ISDIR(mode):
+            return ["docs directory: not a directory"]
+    elif not stat.S_ISREG(mode):
+        return [f"{label}: not a regular file"]
+    return []
+
+
+def check_file(
+    path: Path, forbidden: Tuple[str, ...], required: Tuple[str, ...]
+) -> List[str]:
+    errors = _check_entry(path, directory=False)
+    if errors:
+        return errors
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return [f"{path.name}: cannot read file: invalid UTF-8"]
     except OSError as exc:
-        return [f"{path.name}: cannot read file: {exc.strerror or type(exc).__name__}"]
-    errors = []
+        return [f"{path.name}: cannot read file: {_reason(exc)}"]
     for pattern in forbidden:
         if pattern in text:
             errors.append(f"{path.name}: forbidden pattern {pattern!r}")
@@ -44,28 +72,24 @@ def check_file(path: Path, forbidden: tuple[str, ...], required: tuple[str, ...]
     return errors
 
 
-def check_docs_dir(docs_dir: Path) -> list[str]:
-    if docs_dir.is_symlink():
-        return ["docs directory: symlink not allowed"]
-    if not docs_dir.exists():
-        return ["docs directory: missing"]
-    if not docs_dir.is_dir():
-        return ["docs directory: not a directory"]
+def check_docs_dir(docs_dir: Path) -> List[str]:
+    errors = _check_entry(docs_dir, directory=True)
+    if errors:
+        return errors
+    # Looking up "." requires search permission without requiring a listing.
+    # Path would normalize the trailing dot away before the system call.
+    try:
+        os.stat(os.path.join(str(docs_dir), os.curdir))
+    except OSError as exc:
+        return [f"docs directory: cannot search: {_reason(exc)}"]
     return []
 
 
-def check_document(docs_dir: Path, name: str, forbidden: tuple[str, ...]) -> list[str]:
-    path = docs_dir / name
-    if path.is_symlink():
-        return [f"{name}: symlink not allowed"]
-    if not path.exists():
-        return [f"{name}: missing file"]
-    if not path.is_file():
-        return [f"{name}: not a regular file"]
-    return check_file(path, forbidden, REQUIRED.get(name, ()))
+def check_document(docs_dir: Path, name: str, forbidden: Tuple[str, ...]) -> List[str]:
+    return check_file(docs_dir / name, forbidden, REQUIRED.get(name, ()))
 
 
-def validate(docs_dir: Path = DOCS_DIR) -> list[str]:
+def validate(docs_dir: Path = DOCS_DIR) -> List[str]:
     errors = check_docs_dir(docs_dir)
     if errors:
         return errors
