@@ -21,7 +21,13 @@ KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
 REAL_TOOLS = ("grep", "dirname")
 
 
-def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subprocess.CompletedProcess[str]:
+def run_install_deps(
+    root: Path,
+    bash: str,
+    *,
+    build_dir_mode: str,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     bindir = root / "bin"
     bindir.mkdir()
 
@@ -89,6 +95,8 @@ def run_install_deps(root: Path, bash: str, *, build_dir_mode: str) -> subproces
         "LC_ALL": "C",
         "TERM": "dumb",
     }
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [bash, str(script)],
         cwd=str(root),
@@ -150,6 +158,107 @@ class TestKernelDevInstallDeps(unittest.TestCase):
         self.assertIn("Installation Incomplete", proc.stdout)
         self.assertIn(f"kernel-devel-{KERNEL_VER}", proc.stdout)
         self.assertIn(f"kernel-headers-{KERNEL_VER}", proc.stdout)
+
+    def test_kernel_build_dir_override_verifies_custom_kbuild_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom = root / "custom-kbuild"
+            custom.mkdir()
+            (custom / "Makefile").write_text("# stub kbuild" + chr(10), encoding="utf-8")
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="missing",
+                extra_env={"KERNEL_BUILD_DIR": str(custom)},
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Kernel build directory verified", proc.stdout)
+        self.assertIn("Installation Complete!", proc.stdout)
+
+    def test_kernel_build_dir_override_missing_makefile_fails_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom = root / "custom-kbuild"
+            custom.mkdir()
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                extra_env={"KERNEL_BUILD_DIR": str(custom)},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Kernel build directory verified", proc.stdout)
+        self.assertIn("missing Kbuild Makefile", proc.stdout)
+        self.assertIn("Installation Incomplete", proc.stdout)
+
+    def test_kernel_build_dir_override_with_newline_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom = root / "custom-kbuild"
+            custom.mkdir()
+            (custom / "Makefile").write_text("# stub kbuild" + chr(10), encoding="utf-8")
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="missing",
+                extra_env={"KERNEL_BUILD_DIR": str(custom) + chr(10) + "INJECTED"},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Kernel build directory verified", proc.stdout)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertIn("Installation Incomplete", proc.stdout)
+        self.assertNotIn("Using KERNEL_BUILD_DIR override", proc.stdout)
+        self.assertNotIn(str(custom), proc.stdout)
+        self.assertNotIn(custom.name, proc.stdout)
+        self.assertNotIn("INJECTED", proc.stdout)
+        self.assertNotIn(str(custom) + chr(10) + "INJECTED", proc.stdout)
+
+    @unittest.skipIf(os.name == "nt", "raw byte environment values are POSIX-only")
+    def test_kernel_build_dir_override_raw_c1_byte_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            raw = os.fsdecode(b"missing\x9b[31m")
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                extra_env={"KERNEL_BUILD_DIR": raw},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Kernel build directory verified", proc.stdout)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertIn("Installation Incomplete", proc.stdout)
+        self.assertNotIn("Using KERNEL_BUILD_DIR override", proc.stdout)
+        self.assertNotIn(raw, proc.stdout + proc.stderr)
+        self.assertNotIn(chr(0x9B), proc.stdout + proc.stderr)
+
+    def test_kernel_build_dir_override_backslash_escape_is_printed_verbatim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom = root / "custom-kbuild"
+            override = str(custom) + chr(92) + "033[31m"
+            proc = run_install_deps(
+                root,
+                self.bash,
+                build_dir_mode="valid_symlink",
+                extra_env={"KERNEL_BUILD_DIR": override},
+            )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Kernel build directory verified", proc.stdout)
+        self.assertIn("Kernel build directory not found", proc.stdout)
+        self.assertIn("Installation Incomplete", proc.stdout)
+        self.assertIn(override, proc.stdout)
+        self.assertNotIn(chr(27) + "[31m", proc.stdout)
+
+    def test_default_build_dir_is_verified_without_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_install_deps(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Kernel build directory verified", proc.stdout)
 
 
 if __name__ == "__main__":
