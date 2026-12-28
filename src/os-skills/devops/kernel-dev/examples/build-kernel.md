@@ -24,6 +24,18 @@ sudo ./scripts/build-kernel.sh srpm 6.6.102-5.2.alnx4.x86_64
 sudo ./scripts/build-kernel.sh install upstream
 ```
 
+使用 `current` 时，脚本会将当前内核的启动配置复制到 Kbuild 将读取的位置，
+再执行 `olddefconfig`。默认写入源码目录的 `.config`。如需分离输出目录，
+可在干净的源码树上使用以下命令。请先备份目标配置，已有文件将被替换。
+
+```bash
+sudo KBUILD_OUTPUT=/root/kernel-out KCONFIG_CONFIG=board.config \
+    ./scripts/build-kernel.sh upstream 6.12.9 4 current
+```
+
+此例写入 `/root/kernel-out/board.config`。相对的 `KBUILD_OUTPUT` 从内核源码目录
+起算，绝对的 `KCONFIG_CONFIG` 则直接使用。后续调用 make 时保持这两个变量一致。
+
 > 注意：运行 `build-kernel.sh srpm` 或 `build-kernel.sh upstream` 时，并行编译任务数参数 `jobs`（第 3 个参数，默认 `$(nproc)`）必须为正整数（如 `4`、`8`），否则脚本会在安装依赖前直接拒绝执行；`menuconfig` 要求标准输入与标准输出均为交互式终端（TTY），会直接连接终端运行而不经过 `tee` 管道（非交互环境请使用 `defconfig`、`tinyconfig` 或 `current`）；缺少或无 `ID=` 的 `/etc/os-release` 会安全回退为 `unknown`（可通过 `OS_RELEASE_FILE` 覆盖路径）。
 
 ---
