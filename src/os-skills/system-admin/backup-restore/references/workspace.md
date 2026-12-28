@@ -230,14 +230,47 @@ git remote set-url origin <原始远程地址>
 
 ### PostgreSQL 恢复
 
-```bash
-# 恢复单个数据库
-gunzip -c /backups/db/pg_myapp_20240315.sql.gz \
-    | psql -U postgres myapp
+按归档类型选一种方式。归档损坏或任一条 SQL 出错时，命令停止并返回非零状态，此时不要当作已恢复。目标服务器和 `psql` 的版本不要低于导出时的版本。
 
-# 恢复所有数据库
-gunzip -c /backups/db/pg_all_20240315.sql.gz \
-    | psql -U postgres
+#### 单个数据库
+
+用于 `pg_dump` 生成的归档。恢复到新建的空库，核对数据后再切换应用。若 `DB_NAME` 已存在，`createdb` 会失败，原库不变。归档中用到的角色须事先存在。SQL 在同一事务中执行，出错时回滚，只留下空库，确认后删除即可重试。
+
+```bash
+(
+    set -o pipefail
+    SOURCE="/backups/db/pg_myapp_20240315_143022.sql.gz"
+    : "${DB_NAME:?请先设置新数据库名 DB_NAME}"
+    gzip -t -- "$SOURCE" || exit 1
+    createdb -U postgres -T template0 -- "$DB_NAME" || exit 1
+    gunzip -c -- "$SOURCE" \
+        | psql -X -v ON_ERROR_STOP=1 --single-transaction -U postgres -d "$DB_NAME" -f -
+)
+```
+
+#### 所有数据库
+
+用于 `pg_dumpall` 生成的归档。只恢复到新初始化的空集群，用 `PGHOST` 和 `PGPORT` 指定目标。集群中已有其他数据库或角色时，命令在写入前停止。归档总会创建新集群自带的 `postgres` 角色，下面跳过这一条，否则会报错停止。整库恢复无法放进一个事务，失败后请重新初始化空集群再试。
+
+```bash
+(
+    set -o pipefail
+    SOURCE="/backups/db/pg_all_20240315_143022.sql.gz"
+    gzip -t -- "$SOURCE" || exit 1
+    existing=$(psql -X -At -v ON_ERROR_STOP=1 -U postgres -d postgres -c "
+        SELECT datname FROM pg_database
+        WHERE datname NOT IN ('postgres', 'template0', 'template1')
+        UNION ALL
+        SELECT rolname FROM pg_roles
+        WHERE rolname <> 'postgres' AND rolname !~ '^pg_'") || exit 1
+    if [ -n "$existing" ]; then
+        printf '目标集群不是空集群，停止恢复。已有：\n%s\n' "$existing" >&2
+        exit 1
+    fi
+    gunzip -c -- "$SOURCE" \
+        | LC_ALL=C sed '1,/^CREATE ROLE postgres;$/{/^CREATE ROLE postgres;$/d;}' \
+        | psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -f -
+)
 ```
 
 ---
