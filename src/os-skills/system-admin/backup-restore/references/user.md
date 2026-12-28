@@ -184,36 +184,75 @@ awk 'NR>1 {print $1}' /backups/user/packages_manual_20240315.txt \
 
 ### 从完整家目录归档恢复
 
+第一步：完整读取归档，并解压到全新的暂存目录。暂存目录仅当前用户可访问，需有空间容纳解压后的全部文件。失败时家目录不变。
+
 ```bash
-BACKUP="/backups/user/home_alice_20240315_143022.tar.gz"
+(
+    set -o pipefail
+    BACKUP="/backups/user/home_alice_20240315_143022.tar.gz"
+    RESTORE_TO="/backups/restore"
+    stage=""
+    trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT
 
-# 恢复前预览内容，确认无误
-tar -tzf "$BACKUP" | head -30
+    # 完整校验归档，只显示前 30 项
+    [ -s "$BACKUP" ] || { echo "归档不存在或为空：$BACKUP" >&2; exit 1; }
+    tar -tzf "$BACKUP" | sed -n '1,30p' || exit 1
 
-# 恢复到原始路径（会覆盖现有文件）
-tar -xzf "$BACKUP" -C /
+    mkdir -p -- "$RESTORE_TO" || exit 1
+    stage=$(mktemp -d "$RESTORE_TO/home.XXXXXX") || exit 1
+    tar -xzf "$BACKUP" -C "$stage" || exit 1
 
-# 或恢复到临时目录供选择性恢复
-mkdir -p /tmp/restore_preview
-tar -xzf "$BACKUP" -C /tmp/restore_preview/
+    printf '已解压到暂存目录：%s\n' "$stage"
+    stage=""
+)
 ```
+
+第二步：核对暂存目录。只需要部分文件时，从中复制即可。确认要覆盖原始路径的现有文件后，再运行：
+
+```bash
+(
+    BACKUP="/backups/user/home_alice_20240315_143022.tar.gz"
+    [ -s "$BACKUP" ] && tar -tzf "$BACKUP" > /dev/null || {
+        echo "归档校验失败，未改动现有文件" >&2
+        exit 1
+    }
+    tar -xzf "$BACKUP" -C / || {
+        echo "恢复未完成，部分文件可能已被覆盖。排除故障后请重新运行" >&2
+        exit 1
+    }
+    echo "已恢复到原始路径"
+)
+```
+
+暂存目录含有密钥等个人数据，确认恢复无误后请删除。
 
 ### 从 dotfiles 备份恢复
 
+以下命令会覆盖家目录中的同名文件。归档须先完整读取，并成功解压到临时目录，之后才会改动家目录。
+
 ```bash
-BACKUP="/backups/dotfiles/dotfiles_20240315_143022.tar.gz"
+(
+    BACKUP="/backups/dotfiles/dotfiles_20240315_143022.tar.gz"
+    stage=""
+    trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT
 
-# 恢复前预览内容，确认路径形式（会覆盖同名文件）
-tar -tzf "$BACKUP"
+    # 预览内容，确认路径形式
+    [ -s "$BACKUP" ] || { echo "归档不存在或为空：$BACKUP" >&2; exit 1; }
+    tar -tzf "$BACKUP" || exit 1
+    stage=$(mktemp -d) || exit 1
+    tar -xzf "$BACKUP" -C "$stage" || exit 1
 
-# 路径为 .bashrc 等相对家目录的形式
-tar -xzf "$BACKUP" -C ~
-
-# 重新加载 Shell 配置
+    # 路径为 .bashrc 等相对家目录的形式
+    tar -xzf "$BACKUP" -C ~ || {
+        echo "恢复未完成，部分文件可能已被覆盖。排除故障后请重新运行" >&2
+        exit 1
+    }
+) &&
+# 恢复成功后重新加载 Shell 配置
 source ~/.bashrc
 ```
 
-> 旧归档的路径以 `home/用户名/` 或 `root/` 开头，应改用 `tar -xzf "$BACKUP" -C /`，恢复到原用户的家目录。解压到 `~` 只会得到 `~/home/用户名/`，原配置不变。
+> 旧归档的路径以 `home/用户名/` 或 `root/` 开头，应把上面最后一次解压的 `-C ~` 改为 `-C /`，恢复到原用户的家目录。解压到 `~` 只会得到 `~/home/用户名/`，原配置不变。
 
 ### SSH 密钥恢复
 

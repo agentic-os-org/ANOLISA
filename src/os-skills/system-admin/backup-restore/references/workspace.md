@@ -180,18 +180,28 @@ bash scripts/dump_sql_gzip.sh "${DEST}/pg_all_$(date +%Y%m%d_%H%M%S).sql.gz" \
 
 ### 从 tar 归档恢复
 
+先完整读取归档，再解压到 `RESTORE_TO` 下的全新目录，不覆盖已有文件。任一步失败都会返回非零状态，并删除未完成的目录。核对内容后再切换工作区。
+
 ```bash
-BACKUP="/backups/workspace_20240315_143022.tar.gz"
-RESTORE_TO="/path/to/restore"
+(
+    set -o pipefail
+    BACKUP="/backups/workspace_20240315_143022.tar.gz"
+    RESTORE_TO="/path/to/restore"
+    stage=""
+    trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT
 
-# 第一步：预览归档内容，确认文件无误
-tar -tzf "$BACKUP" | head -20
+    # 第一步：完整校验归档，只显示前 20 项。sed 会读完整个列表，head 会提前退出
+    [ -s "$BACKUP" ] || { echo "归档不存在或为空：$BACKUP" >&2; exit 1; }
+    tar -tzf "$BACKUP" | sed -n '1,20p' || exit 1
 
-# 第二步：创建恢复目录并解压
-mkdir -p "$RESTORE_TO"
-tar -xzf "$BACKUP" -C "$RESTORE_TO"
+    # 第二步：解压到全新目录
+    mkdir -p -- "$RESTORE_TO" || exit 1
+    stage=$(mktemp -d "$RESTORE_TO/workspace.XXXXXX") || exit 1
+    tar -xzf "$BACKUP" -C "$stage" || exit 1
 
-echo "已恢复到：$RESTORE_TO"
+    printf '已恢复到：%s\n' "$stage"
+    stage=""
+)
 ```
 
 ### 从 rsync 备份恢复

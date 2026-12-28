@@ -170,14 +170,26 @@ tar -tzf "$BACKUP_FILE" | tail -5
 
 ### 从 tar 恢复系统
 
-从 Live 环境（或挂载目标盘后）执行：
+从 Live 环境执行。先把刚格式化的目标盘挂载到 `/mnt/newroot`。归档通过完整校验后才会写入，目标盘未挂载时也会停止。解压中途失败时，不要继续安装引导，请重新格式化目标盘后再试。
 
 ```bash
 # 挂载目标磁盘（如恢复到新盘）
 # sudo mkfs.xfs /dev/vda1
 # sudo mount /dev/vda1 /mnt/newroot
-
-sudo tar -xzpf /backups/system/system_20240315.tar.gz -C /mnt/newroot
+(
+    BACKUP="/backups/system/system_20240315_143022.tar.gz"
+    TARGET="/mnt/newroot"
+    mountpoint -q -- "$TARGET" || { echo "目标盘未挂载：$TARGET" >&2; exit 1; }
+    sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" > /dev/null || {
+        echo "归档校验失败，未写入目标盘" >&2
+        exit 1
+    }
+    sudo tar -xzpf "$BACKUP" -C "$TARGET" || {
+        echo "解压失败，目标盘上的系统不完整，请重新格式化后再试" >&2
+        exit 1
+    }
+    echo "系统文件已恢复到 $TARGET"
+)
 
 # 恢复后重装 GRUB 引导（见下方裸机恢复章节）
 ```
@@ -324,8 +336,11 @@ sudo mkfs.xfs /dev/vda1       # 如需格式化（全新磁盘）
 sudo mount /dev/vda1 /mnt
 
 # 2. 恢复系统文件（二选一）
-# 方式 A：从 tar 备份
-sudo tar -xzpf /backups/system/system_20240315.tar.gz -C /mnt
+# 方式 A：从 tar 备份。先完整校验，未显示“[OK]”时不要继续后面的步骤
+BACKUP="/backups/system/system_20240315_143022.tar.gz"
+sudo test -s "$BACKUP" && sudo tar -tzf "$BACKUP" > /dev/null \
+    && sudo tar -xzpf "$BACKUP" -C /mnt \
+    && echo "[OK] 系统文件已恢复"
 # 方式 B：从 restic
 sudo restic -r /backups/system-repo \
     --password-file /root/.restic-password \
