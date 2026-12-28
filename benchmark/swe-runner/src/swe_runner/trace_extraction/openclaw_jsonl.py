@@ -593,6 +593,54 @@ def _strip_literal_cat_heredocs(command: str) -> str:
     return "".join(lines)
 
 
+def _command_scopes(command: str) -> Iterable[str]:
+    """Separate substitutions from the surrounding words without evaluating them."""
+    if "$(" not in command and "`" not in command:
+        yield command
+        return
+
+    # Each substitution has its own quoting context. A stack also keeps
+    # deeply nested recorded commands off the Python call stack.
+    parents: list[tuple[list[str], str | None, str, int]] = []
+    parts: list[str] = []
+    quote: str | None = None
+    closing_token = ""
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote == "'":
+            if ch == quote:
+                quote = None
+        elif ch == "\\":
+            i += 1
+        elif ch == closing_token and not depth and quote is None:
+            yield "".join(parts) + command[start:i]
+            parts, quote, closing_token, depth = parents.pop()
+            start = i + 1
+        elif ch == "`" or command.startswith("$(", i):
+            parts.extend((command[start:i], "_"))
+            parents.append((parts, quote, closing_token, depth))
+            closing_token = "`" if ch == "`" else ")"
+            if ch == "$":
+                i += 1
+            start = i + 1
+            parts, quote, depth = [], None, 0
+        elif quote == '"':
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        i += 1
+    # Preserve the existing best-effort handling of incomplete records.
+    yield command if parents else "".join(parts) + command[start:]
+
+
 def _matches_command(command: str, pattern: str) -> bool:
     # A comment starts at a word boundary. Consume quotes and escapes
     # first so a literal hash cannot hide a later command on the line.
@@ -601,19 +649,10 @@ def _matches_command(command: str, pattern: str) -> bool:
         parameter = r"\$\{[^{}]*\}"
         words = rf"""(?:{quoted}|{parameter}|[^ \t\n;&|()<>'"\\])+"""
         command = re.sub(rf"\\\n|#[^\n]*|({words})", r"\1", command, flags=re.DOTALL)
-    # A raw search misses quoted shell scripts and counts examples in
-    # arguments. Only fall back to it for command substitutions.
-    if "$(" in command or "`" in command:
-        # Single-quoted scripts are parsed by the inner shell. Let the
-        # recursive call remove its comments before checking substitutions.
-        expanding = re.sub(
-            quoted, lambda m: "" if m[0].startswith("'") else m[0], command, flags=re.DOTALL
-        )
-        if "$(" in expanding or "`" in expanding:
-            # Leave word boundaries around simple substitutions.
-            if re.search(pattern, re.sub(r"\$\(([^()]*)\)", r" \1 ", expanding)):
-                return True
-            # Other segments can still contain a quoted shell script.
+    return any(_matches_scope(scope, pattern, quoted) for scope in _command_scopes(command))
+
+
+def _matches_scope(command: str, pattern: str, quoted: str) -> bool:
     # Keep quoted arguments intact until we know whether one is a shell
     # script. For other commands do not turn "git diff" into two words.
     parents: list[str] = []
