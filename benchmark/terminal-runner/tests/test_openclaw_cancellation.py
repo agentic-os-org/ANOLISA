@@ -132,3 +132,24 @@ def test_cancel_queued_trial_does_not_wait_for_an_executor_slot(runner: Any) -> 
 
     asyncio.run(trial())
     assert not called.is_set()
+
+
+def test_sync_run_openclaw_passes_owned_pgid_on_cancel(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cancel = threading.Event()
+    cancel.set()
+    captured: list[dict[str, Any]] = []
+
+    def fake_kill(proc: Any, *, pgid: int | None = None) -> None:
+        captured.append({"pid": proc.pid, "pgid": pgid})
+        proc.kill()
+
+    monkeypatch.setattr(runner, "_kill_process_tree", fake_kill)
+    rc, _, _ = runner.OpenClawExternalAgent._sync_run_openclaw(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        cancelled=cancel,
+    )
+    assert rc != 0
+    assert len(captured) == 1
+    assert captured[0]["pgid"] == captured[0]["pid"]

@@ -1875,7 +1875,7 @@ class OpenClawExternalAgent(BaseAgent):
                 elapsed = time.monotonic() - start
 
                 if cancelled is not None and cancelled.is_set():
-                    _kill_process_tree(proc)
+                    _kill_process_tree(proc, pgid=owned_pgid)
                     break
 
                 # Guard 1: total timeout.
