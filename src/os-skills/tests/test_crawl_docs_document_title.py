@@ -31,6 +31,25 @@ class CrawlDocsDocumentTitleTests(unittest.TestCase):
         self.assertIsNotNone(data, output.getvalue())
         return data
 
+    def test_heading_breaks_separate_words_in_the_saved_title(self) -> None:
+        data = self._extract(
+            '<h1><span>ANO</span>LISA<br>Quick <em>start<br/>guide</em></h1>'
+            '<div class="markdown-body">Install</div>'
+        )
+        self.assertEqual(data["title"], "ANOLISA Quick start guide")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "guide.md"
+            self.crawl_docs.save_markdown_file(data, target)
+            heading = target.read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(heading, "# ANOLISA Quick start guide")
+
+    def test_break_only_heading_still_falls_back_to_page_title(self) -> None:
+        data = self._extract(
+            "<title>Install - Site</title><h1><br></h1>"
+            '<div class="markdown-body">Run</div>'
+        )
+        self.assertEqual(data["title"], "Install")
+
     def test_link_and_image_titles_do_not_replace_document_title(self) -> None:
         html_doc = (
             "<html><head><title>Guide - Alibaba Cloud Linux</title></head>"
