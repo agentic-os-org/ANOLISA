@@ -354,6 +354,72 @@ def test_only_loaded_images_in_the_active_prompt_count(tmp_path):
     assert len([e for e in events if e["type"] == "message"]) == 4
 
 
+@pytest.mark.parametrize(
+    ("with_text", "image_count"), [(True, 0), (True, 1), (False, 1), (True, 2)]
+)
+def test_tool_result_images_survive_conversion(tmp_path, with_text, image_count):
+    png = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42"
+        "YAAAAASUVORK5CYII="
+    )
+    frames = [
+        {"type": "image", "data": png, "mimeType": "image/png"},
+        {
+            "type": "image",
+            "data": png,
+            "mime_type": "image/png",
+            "source_path": "preview.png",
+        },
+    ]
+    text = [{"type": "text", "text": "Screenshot ready"}] if with_text else []
+    call = _image_turn(
+        1,
+        {
+            "type": "toolCall",
+            "id": "call-1",
+            "name": "BrowserScreenshot",
+            "arguments": {},
+        },
+        role="assistant",
+    )
+    result = _image_turn(2, *frames[:image_count], *text, role="toolResult")
+    result["message"].update(toolCallId="call-1", toolName="BrowserScreenshot")
+    answer = _image_turn(3, {"type": "text", "text": "Done"}, role="assistant")
+
+    events = _convert_images(tmp_path, call, result, answer)
+    (user,) = [
+        e["message"] for e in events if e.get("message", {}).get("role") == "user"
+    ]
+    tool_result, *images = user["content"]
+    assert tool_result == {
+        "type": "tool_result",
+        "tool_use_id": "call-1",
+        "content": text or [{"type": "text", "text": ""}],
+        "is_error": False,
+    }
+    assert images == [
+        {"type": "image", "data": png, "mime_type": "image/png", "source_path": source}
+        for source in (None, "preview.png")[:image_count]
+    ]
+    (dispatch,) = [e for e in events if e["type"] == "tool_dispatch"]
+    assert dispatch["response_status"] == 200
+    assert dispatch["response_body"] == ("Screenshot ready" if with_text else "")
+    assert not any(e["type"] == "media_load" for e in events)
+    assert events[-1]["final_text"] == "Done"
+
+
+def test_leading_tool_result_image_is_not_prompt_media(tmp_path):
+    image = {"type": "image", "data": "iVBORw0KGgo=", "mime_type": "image/png"}
+    result = _image_turn(1, image, role="toolResult")
+    answer = _image_turn(2, {"type": "text", "text": "Done"}, role="assistant")
+    events = _convert_images(tmp_path, result, answer)
+
+    assert not any(e["type"] == "media_load" for e in events)
+    blocks = events[1]["message"]["content"]
+    assert [block["type"] for block in blocks] == ["tool_result", "image"]
+    assert blocks[1]["data"] == image["data"]
+
+
 class TestUserAgentMessages:
     """Test UserAgent multi-turn messages (C tasks)."""
 
