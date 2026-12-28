@@ -170,6 +170,7 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
 _BINARY_MARKER_RE = re.compile(r"^Binary files .+ differ\s*$")
 _GIT_BINARY_PATCH_RE = re.compile(r"^GIT binary patch\s*$")
 _DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*?) b/(.*?)\s*$")
+_QUOTED_DIFF_HEADER_RE = re.compile('^diff --git "a/(.*?)" "b/(.*?)"\s*$')
 _HUNK_RE = re.compile(r"^@@ ")
 _NEW_FILE_RE = re.compile(r"^new file mode ")
 _DEV_NULL_OLD_RE = re.compile(r"^--- /dev/null(?:\t|\s*$)")
