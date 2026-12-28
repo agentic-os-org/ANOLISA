@@ -533,22 +533,29 @@ def _heredoc_specs(line: str) -> list[tuple[str, bool, bool, bool]] | None:
             pos += 1
         delimiter: list[str] = []
         quoted = False
-        if pos < len(line) and line[pos] in ("'", '"'):
-            quoted = True
-            end_quote = line[pos]
+        # Quoting any part of the word makes the entire heredoc literal.
+        # Match the terminator after removing quotes, including in <<\EOF.
+        while pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
+            ch = line[pos]
             pos += 1
-            while pos < len(line) and line[pos] != end_quote:
+            if ch == "\\":
+                quoted = True
+                if pos >= len(line) or line[pos] in "\r\n":
+                    return None
                 delimiter.append(line[pos])
                 pos += 1
-            if pos >= len(line):
-                return None
-            pos += 1
-            if pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
-                return None
-        else:
-            while pos < len(line) and line[pos] not in " \t\r\n;&|()<>":
-                delimiter.append(line[pos])
+            elif ch in ("'", '"'):
+                quoted = True
+                while pos < len(line) and line[pos] != ch:
+                    if ch == '"' and line[pos] == "\\" and line[pos + 1 : pos + 2] in ("$", "`", '"', "\\"):
+                        pos += 1
+                    delimiter.append(line[pos])
+                    pos += 1
+                if pos >= len(line):
+                    return None
                 pos += 1
+            else:
+                delimiter.append(ch)
         if not delimiter:
             return None
         specs.append(("".join(delimiter), strip_tabs, quoted, is_cat))
@@ -581,7 +588,7 @@ def _strip_literal_cat_heredocs(command: str) -> str:
                 complete = False
                 break
             if is_cat and quoted:
-                removals.append((body_start, body_index))
+                removals.append((body_start, body_index + 1))
             body_index += 1
         if not complete:
             index += 1
