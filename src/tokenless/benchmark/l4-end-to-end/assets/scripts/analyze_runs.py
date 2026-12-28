@@ -110,7 +110,12 @@ def load_arm(runs, hosts_map, host, arm, *, allow_missing_report=False):
     if allow_missing_report and not os.path.lexists(report_path):
         rep = None
     else:
-        rep = json.load(open(report_path))
+        with open(report_path, encoding="utf-8") as report_file:
+            rep = json.load(report_file)
+        if not isinstance(rep, dict):
+            raise ValueError(
+                f"Expected JSON object in {report_path}, got {type(rep).__name__}"
+            )
     res = {}
     for f in glob_under(d, "run/results/*.json"):
         o = json.load(open(f))

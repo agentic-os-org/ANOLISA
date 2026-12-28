@@ -433,6 +433,19 @@ def test_analyze_runs_tolerates_missing_report_only_for_refused_arms(
     assert doc_two["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
     assert doc_two["paired_prompt_tokens"]["salvage_all_hosts_pool"]["b"]["n"] == 1
 
+    # 5. Negative control: present report.json containing JSON null fails loudly instead of looking missing.
+    runs_null = tmp_path / "null-report"
+    repeat_null = write_host(
+        runs_null, "host1", refused_arm=None, durations={"a": 10, "b": 15}, drop_report_arm=None
+    )
+    (repeat_null / "arm-b" / "report.json").write_text("null\n", encoding="utf-8")
+    null_out = tmp_path / "null-report.json"
+    null_res = run_analyze(runs_null, null_out)
+    assert null_res.returncode != 0
+    assert "report.json" in null_res.stderr
+    assert "ValueError" in null_res.stderr
+    assert not null_out.exists()
+
 
 def test_provisioned_tokenless_binary_is_rebuilt_incrementally(tmp_path: Path) -> None:
     work = tmp_path / "work"
