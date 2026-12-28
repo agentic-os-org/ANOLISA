@@ -161,6 +161,33 @@ fn mkdir_idempotent() {
 }
 
 #[test]
+fn mkdir_symlink_failure_is_audited() {
+    let (_t, svc) = setup();
+    let outside = tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), svc.mount.root.join("link")).unwrap();
+
+    let err = svc.mkdir("link/sub").unwrap_err();
+
+    assert!(
+        matches!(err, MemoryError::PathOutsideMount(_)),
+        "expected path-outside error, got {err:?}"
+    );
+    let entries: Vec<serde_json::Value> = svc
+        .session
+        .as_ref()
+        .unwrap()
+        .read_log()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|entry: &serde_json::Value| entry["tool"] == "mem_mkdir")
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["ok"], false);
+    assert_eq!(entries[0]["path"], "link/sub");
+}
+
+#[test]
 fn remove_file_then_dir() {
     let (_t, svc) = setup();
     svc.write("d/x.md", "x", false).unwrap();

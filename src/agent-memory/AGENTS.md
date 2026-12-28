@@ -107,3 +107,9 @@ the number of snapshots; `mem_snapshot` audits the archive size.
 `mem_read` and `mem_diff` enforce `max_read_bytes` on the bytes actually read
 through `tools::read::read_limited`, so a file that grows after the metadata
 check cannot bypass the response cap.
+
+## File tool audit rule
+
+`mem_mkdir` records every failed call through `AuditEntry::error` for
+path-validation, metadata-probe, and directory-creation errors, in addition
+to its success entry.
