@@ -49,7 +49,9 @@ diagnostics.
       `HUP`/`INT`/`TERM` the helper stops `mysqldump`, removes its staged
       `.mysqldump.*` file, and exits `129`/`130`/`143`; any hidden
       `.mysqldump.*` file left after an uncatchable kill or crash is
-      incomplete.
+      incomplete. `--defaults-extra-file=` stays optional on bash 4.3 and
+      bash 3.2: without it the helper passes no defaults option at all and
+      still runs `mysqldump` under `set -u`.
 
 ## Before any restore (highest-risk operation)
 
