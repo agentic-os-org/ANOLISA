@@ -4,6 +4,8 @@ set -euo pipefail
 METADATA_BASE="${METADATA_BASE:-http://100.100.100.200/latest/meta-data}"
 TOKEN_URL="${TOKEN_URL:-http://100.100.100.200/latest/api/token}"
 TOKEN_TTL="${TOKEN_TTL:-21600}"
+CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-2}"
+MAX_TIME="${MAX_TIME:-5}"
 
 usage() {
   printf '%s\n' \
@@ -12,18 +14,54 @@ usage() {
     'Fetch an Aliyun ECS metadata path. Use --v2 to request an IMDSv2 token first.'
 }
 
+curl_imds() {
+  curl -fsS --noproxy '*' --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$@"
+}
+
+validate_positive_int() {
+  if [[ ! $2 =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Invalid %s: %s\n' "$1" "$2" >&2
+    return 1
+  fi
+}
+
+validate_token_ttl() {
+  if [[ ! $1 =~ ^[1-9][0-9]{0,4}$ ]] || [ "$1" -gt 21600 ]; then
+    printf 'Invalid TOKEN_TTL: %s (expected 1..21600)\n' "$1" >&2
+    return 1
+  fi
+}
+
+validate_token() {
+  if [ -z "$1" ] || [[ $1 == *[[:space:][:cntrl:]]* ]]; then
+    printf 'Failed to obtain valid IMDSv2 token\n' >&2
+    return 1
+  fi
+}
+
+normalize_metadata_base() {
+  while [[ $METADATA_BASE == */ ]]; do
+    METADATA_BASE="${METADATA_BASE%/}"
+  done
+  if [ -z "$METADATA_BASE" ]; then
+    printf 'Invalid METADATA_BASE: must not be empty\n' >&2
+    return 1
+  fi
+}
+
 fetch_token() {
-  curl -fsS -X PUT "$TOKEN_URL" \
+  curl_imds -X PUT "$TOKEN_URL" \
     -H "X-aliyun-ecs-metadata-token-ttl-seconds: $TOKEN_TTL"
 }
 
 fetch_metadata() {
   local path="$1"
-  local token="${2:-}"
-  if [ -n "$token" ]; then
-    curl -fsS -H "X-aliyun-ecs-metadata-token: $token" "$METADATA_BASE/$path"
+  if [ "$#" -ge 2 ]; then
+    local token="$2"
+    validate_token "$token" || return 1
+    curl_imds -H "X-aliyun-ecs-metadata-token: $token" "$METADATA_BASE/$path"
   else
-    curl -fsS "$METADATA_BASE/$path"
+    curl_imds "$METADATA_BASE/$path"
   fi
 }
 
@@ -67,12 +105,21 @@ main() {
 
   local path="$1"
   validate_path "$path" || return 2
+  normalize_metadata_base || return 2
+  validate_positive_int CONNECT_TIMEOUT "$CONNECT_TIMEOUT" || return 2
+  validate_positive_int MAX_TIME "$MAX_TIME" || return 2
 
-  local token=""
   if [ "$use_v2" -eq 1 ]; then
+    validate_token_ttl "$TOKEN_TTL" || return 2
+    local token=""
+    local cr=$'\r'
     token=$(fetch_token)
+    token="${token%"$cr"}"
+    validate_token "$token" || return 1
+    fetch_metadata "$path" "$token"
+  else
+    fetch_metadata "$path"
   fi
-  fetch_metadata "$path" "$token"
   printf '\n'
 }
 
