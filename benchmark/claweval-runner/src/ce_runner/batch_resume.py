@@ -98,22 +98,51 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
                 pass
 
 
+def _platform_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
 def _has_control_chars(text: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in text)
 
 
-def _has_available_home() -> bool:
-    """Return True when a non-blank, control-free home directory is resolvable."""
-    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
-        if key in os.environ:
-            if not os.environ[key].strip() or _has_control_chars(os.environ[key]):
-                return False
-            break
+def _valid_home(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
+def _has_available_home(raw: str = "~") -> bool:
+    """Return True when the home directory referenced by leading ``~`` is usable."""
+    is_current = _is_current_user_tilde(raw)
+    if os.name == "nt":
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            return _valid_home(os.environ["HOMEPATH"]) and not _has_control_chars(
+                os.environ.get("HOMEDRIVE", "")
+            )
+        return _valid_home(os.environ.get("HOME", ""))
+    if not is_current:
+        if raw.startswith("~\\"):
+            return False
+        try:
+            import pwd
+
+            getpwnam = getattr(pwd, "getpwnam", None)
+            return callable(getpwnam) and _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
+        except (ImportError, KeyError, AttributeError):
+            return False
+    if "HOME" in os.environ:
+        return _valid_home(os.environ["HOME"])
     try:
-        home_str = str(Path.home())
+        return _valid_home(str(Path.home()))
     except RuntimeError:
         return False
-    return bool(home_str.strip()) and not _has_control_chars(home_str)
 
 
 def _coerce_resume_path(resume_from: object) -> str | None:
@@ -128,24 +157,36 @@ def _coerce_resume_path(resume_from: object) -> str | None:
 def normalize_resume_path(resume_from: str | os.PathLike[str]) -> str:
     """Validate syntax and expand leading ``~`` for ``--resume-from`` without trimming."""
     raw = _coerce_resume_path(resume_from)
-    if raw is None or not raw.strip():
+    if raw is None:
         raise ValueError("--resume-from must be a non-empty directory path")
     if _has_control_chars(raw):
         raise ValueError("--resume-from must not contain control characters")
+    if not raw.strip():
+        raise ValueError("--resume-from must be a non-empty directory path")
     if raw.startswith("~"):
-        tilde_prefixes = tuple(f"~{sep}" for sep in (os.sep, os.altsep) if sep)
-        if (raw == "~" or raw.startswith(tilde_prefixes)) and not _has_available_home():
-            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
-        try:
-            expanded = str(Path(raw).expanduser())
-        except RuntimeError as exc:
-            raise ValueError(
-                "Cannot resolve --resume-from: home directory is unavailable or blank"
-            ) from exc
-        if not expanded.strip() or _has_control_chars(expanded):
-            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
-        return expanded
-    # Preserve literal whitespace and anchor ./~/... to cwd so downstream ~ expansion cannot misdirect.
+        is_current = _is_current_user_tilde(raw)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not _has_available_home(raw):
+                raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise ValueError(
+                    "Cannot resolve --resume-from: home directory is unavailable or blank"
+                ) from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if os.name == "nt" and is_current and _valid_home(home_env):
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    expanded = str(Path(home_env) / suffix if suffix else Path(home_env))
+                else:
+                    raise ValueError(
+                        "Cannot resolve --resume-from: home directory is unavailable or blank"
+                    )
+            if not _valid_home(expanded):
+                raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+            return expanded
+    # Preserve literal whitespace and anchor ./~/..., Windows ~user, and POSIX ~\... to cwd.
     candidate = Path(raw)
     if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
         return str(Path.cwd() / candidate)
@@ -156,14 +197,20 @@ def _check_missing_resume_ancestors(candidate: Path, resume_from: object) -> Non
     for ancestor in candidate.parents:
         try:
             anc_st = os.lstat(ancestor)
-            anc_is_dir = stat.S_ISDIR(anc_st.st_mode) or (
-                stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()
-            )
         except FileNotFoundError:
             continue
+        except NotADirectoryError:
+            raise ValueError(f"Resume path has a non-directory ancestor: {ancestor}") from None
         except OSError as exc:
             raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
-        if not anc_is_dir:
+        if stat.S_ISLNK(anc_st.st_mode):
+            try:
+                anc_st = os.stat(ancestor)
+            except FileNotFoundError:
+                raise ValueError(f"Resume path has a non-directory ancestor: {ancestor}") from None
+            except OSError as exc:
+                raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+        if not stat.S_ISDIR(anc_st.st_mode):
             raise ValueError(f"Resume path has a non-directory ancestor: {ancestor}") from None
         break
 
@@ -173,6 +220,8 @@ def validate_resume_args(
 ) -> str | None:
     """Validate --resume-from and --retry-failed CLI arguments before batch setup."""
     raw = _coerce_resume_path(resume_from)
+    if raw is not None and _has_control_chars(raw):
+        raise ValueError("--resume-from must not contain control characters")
     if retry_failed and (raw is None or not raw.strip()):
         raise ValueError("--retry-failed requires --resume-from DIR")
     if resume_from is None:
@@ -187,19 +236,26 @@ def validate_resume_args(
         raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
     except OSError as exc:
         raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
-    if not stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(candidate)
+        except FileNotFoundError:
+            raise ValueError(f"Resume directory not found: {resume_from}") from None
+        except NotADirectoryError as exc:
+            raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not stat.S_ISDIR(target_st.st_mode):
         raise ValueError(f"Resume path is not a directory: {resume_from}")
     try:
         resolved = candidate.resolve(strict=True)
-        is_dir = resolved.is_dir()
     except FileNotFoundError:
         raise ValueError(f"Resume directory not found: {resume_from}") from None
     except NotADirectoryError as exc:
         raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
-    if not is_dir:
-        raise ValueError(f"Resume path is not a directory: {resume_from}")
     return str(resolved)
 
 

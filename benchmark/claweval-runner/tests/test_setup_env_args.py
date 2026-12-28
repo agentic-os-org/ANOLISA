@@ -97,6 +97,45 @@ class SetupEnvArgsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("Usage:", output)
 
+    def test_startup_succeeds_with_only_home_env_set(self):
+        env = {
+            "PATH": str(self.empty_bin),
+            "HOME": str(self.home),
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUTF8": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if os.environ.get("SYSTEMROOT"):
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
+        help_result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        help_output = help_result.stdout + help_result.stderr
+        self.assertEqual(help_result.returncode, 0, help_output)
+        self.assertIn("Usage:", help_output)
+
+        check_result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--check"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        check_output = check_result.stdout + check_result.stderr
+        self.assertEqual(check_result.returncode, 1, check_output)
+        self.assertIn("Checking prerequisites", check_output)
+
     def test_blank_config_flag_is_rejected_before_setup_or_check_runs(self):
         default_cfg = self.home / ".openclaw" / "openclaw.json"
         default_cfg.parent.mkdir(parents=True)
@@ -107,16 +146,16 @@ class SetupEnvArgsTests(unittest.TestCase):
         env_cfg.write_text(original, encoding="utf-8")
 
         cases = (
-            ("--config", ""),
-            ("--config", "   "),
-            ("--config=",),
-            ("-c", ""),
-            ("-c", "\t "),
-            ("--check", "--config", ""),
-            ("--check", "--config", "   "),
-            ("--check", "-c", ""),
+            (("--config", ""), "--config must not be empty"),
+            (("--config", "   "), "--config must not be empty"),
+            (("--config=",), "--config must not be empty"),
+            (("-c", ""), "--config must not be empty"),
+            (("-c", "\t "), "control characters"),
+            (("--check", "--config", ""), "--config must not be empty"),
+            (("--check", "--config", "   "), "--config must not be empty"),
+            (("--check", "-c", ""), "--config must not be empty"),
         )
-        for cli_args in cases:
+        for cli_args, expected_msg in cases:
             with self.subTest(args=cli_args):
                 result = self.run_setup(
                     *cli_args,
@@ -124,7 +163,7 @@ class SetupEnvArgsTests(unittest.TestCase):
                 )
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 2, output)
-                self.assertIn("--config must not be empty", output)
+                self.assertIn(expected_msg, output)
                 self.assertNotIn("Checking prerequisites", output)
                 self.assertEqual(default_cfg.read_text(encoding="utf-8"), original)
                 self.assertEqual(env_cfg.read_text(encoding="utf-8"), original)
@@ -141,10 +180,13 @@ class SetupEnvArgsTests(unittest.TestCase):
 
     def test_resolve_openclaw_config_path_rejects_explicit_blank_or_nul(self):
         setup_env = _load_setup_env("setup_env_resolve_validation")
-        for bad in ("", "   ", "\t\n"):
+        for bad in ("", "   "):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, "--config must not be empty"):
                     setup_env.resolve_openclaw_config_path(bad)
+
+        with self.assertRaisesRegex(ValueError, "control characters"):
+            setup_env.resolve_openclaw_config_path("\t\n")
 
         with self.assertRaisesRegex(ValueError, "NUL"):
             setup_env.resolve_openclaw_config_path("bad\x00path.json")

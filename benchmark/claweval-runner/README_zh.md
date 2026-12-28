@@ -105,9 +105,9 @@ MCP 桥接进程，避免误杀 `openclaw gateway` 及无关的宿主机工具�
 等无关宿主机工具。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
-`--config` / `-c`、Unicode `Cc` 控制字符（先于空白校验）、尾随平台路径分隔符、目录型
-路径语法（`.`、`..`、`~`）、目录、损坏符号链接、非普通文件或非目录父路径型
-`--config`，或在主目录为空白、含控制字符或不可用时解析 `~/...` 或默认配置路径，
+`--config` / `-c`、Unicode `Cc` 控制字符（先于空白校验与 `$OPENCLAW_CONFIG` 回退）、尾随平台路径分隔符、目录型
+路径语法（`.`、`..`、`~`、`*/.`、`*/..` 及裸 POSIX `~user`）、目录、损坏符号链接、非普通文件、符号链接循环（`ELOOP`）或非目录父路径型
+`--config`，或在主目录为空白、含控制字符（含 Windows `HOMEPATH` 回退时的 `HOMEDRIVE`）或不可用时解析 `~/...` 或默认配置路径，
 都会在执行搭建、探测或清理前以状态码 2 报错退出。
 省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
 解析；字面相对路径 `./~/...`（以及 Windows 下的 `~user` 和 POSIX 下的 `~\...`）会锚定在当前目录，不会被展开到 `$HOME`。
@@ -290,7 +290,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--trace-prefix` | `openclaw` | `claw-eval/traces/` 下单段 trace 目录名前缀（自动去首尾空白；禁止空白、路径分隔符、盘符前缀、控制字符或以 `.` 开头） |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用且非空白），保留字面前导/尾随空格及 `./~/...`，并拒绝空白值、控制字符、不存在路径、文件及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用、非空白且不含控制字符，含 Windows `HOMEPATH` 回退时的 `HOMEDRIVE`，并拒绝未知 POSIX `~user`），保留字面前导/尾随空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、空白值、不存在路径、文件、符号链接循环（`ELOOP`）及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用（会在任务发现及 `--dry-run` 之前校验）；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 检查点条目中的 `web_real_warned` 若存在，必须为布尔值。旧条目缺少该字段时，仍可从 `batch_results.json` 中匹配的试验恢复搜索警告。
@@ -1033,7 +1033,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id（在裁剪首尾空格前拒绝非空值中的首尾或内部 Unicode `Cc`/`Cf`/`Cs` 控制/格式字符） |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置（同时校验 `CE_RESERVE_TOKENS` 不含控制字符与非 ASCII 数字） |
 | `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
-| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。使用 `--mode ce-runner --batch` 时，`--tasks-file` 的相对路径以调用脚本时的工作目录为准。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
+| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。使用 `--mode ce-runner --batch` 时，`--tasks-file` 的相对路径以调用脚本时的工作目录为准。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用且不含控制字符含 Windows `HOMEDRIVE` 时展开开头 `~`，拒绝未知/裸 POSIX `~user`，保留字面空格并将 `./~/...`、Windows `~user` 及 POSIX `~\...` 锚定到当前目录，并优先于空白校验拒绝 Unicode `Cc` 控制字符、目录型路径语法、损坏符号链接、非普通文件、符号链接循环（`ELOOP`）、非目录父路径或越界路径值）。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |

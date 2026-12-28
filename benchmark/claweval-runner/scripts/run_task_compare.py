@@ -41,6 +41,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 # Repo root
@@ -49,22 +50,51 @@ CLAW_EVAL_DIR = REPO_ROOT / "claw-eval"
 TASKS_DIR = CLAW_EVAL_DIR / "tasks"
 
 
+def _platform_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _valid_home(value: str) -> bool:
+    return bool(value.strip()) and not _has_control_chars(value)
+
+
+def _is_current_user_tilde(raw: str) -> bool:
+    return raw == "~" or any(raw.startswith(f"~{sep}") for sep in _platform_separators())
+
+
+def _is_bare_home_target(raw: str) -> bool:
+    return raw == "~" or (os.name != "nt" and raw.startswith("~") and "/" not in raw and not raw.startswith("~\\"))
+
+
 def _has_available_home(raw: str) -> bool:
     """Return True if the home directory referenced by a leading '~' is available."""
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
-    is_current = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    is_current = _is_current_user_tilde(raw)
     if os.name == "nt":
-        for key in ("USERPROFILE", "HOMEPATH"):
-            if key in os.environ:
-                return bool(os.environ[key].strip())
-        return is_current and bool(os.environ.get("HOME", "").strip())
+        if not is_current:
+            return False
+        if "USERPROFILE" in os.environ:
+            return _valid_home(os.environ["USERPROFILE"])
+        if "HOMEPATH" in os.environ:
+            return _valid_home(os.environ["HOMEPATH"]) and not _has_control_chars(
+                os.environ.get("HOMEDRIVE", "")
+            )
+        return _valid_home(os.environ.get("HOME", ""))
+    if not is_current and raw.startswith("~\\"):
+        return False
     if is_current and "HOME" in os.environ:
-        return bool(os.environ["HOME"].strip())
+        return _valid_home(os.environ["HOME"])
     try:
         import pwd
 
-        entry = pwd.getpwuid(os.getuid()) if is_current else pwd.getpwnam(raw[1:].split("/", 1)[0])
-        return bool(entry.pw_dir.strip())
+        if is_current:
+            getuid, getpwuid = getattr(os, "getuid", None), getattr(pwd, "getpwuid", None)
+            return callable(getuid) and callable(getpwuid) and _valid_home(getpwuid(getuid()).pw_dir)
+        getpwnam = getattr(pwd, "getpwnam", None)
+        return callable(getpwnam) and _valid_home(getpwnam(raw[1:].split("/", 1)[0]).pw_dir)
     except (ImportError, KeyError, AttributeError):
         return False
 
@@ -72,40 +102,54 @@ def _has_available_home(raw: str) -> bool:
 def _require_nonblank(value: str | None, *, label: str) -> str | None:
     if value is None:
         return None
+    if _has_control_chars(value):
+        raise ValueError(f"{label} must not contain control characters")
     if not value.strip():
         raise ValueError(f"{label} must not be empty")
-    if "\x00" in value:
-        raise ValueError(f"{label} must not contain NUL bytes")
     return value
 
 
-def _expand_path(path: str | Path, *, label: str = "path") -> Path:
+def _expand_path(path: str | Path, *, label: str = "path", allow_dir: bool = False) -> Path:
     """Expand leading '~' on the raw string without trimming or re-expanding './~/...'."""
     raw = os.fsdecode(os.fspath(path))
     _require_nonblank(raw, label=label)
-    if not raw.startswith("~"):
-        candidate = Path(raw)
-        return Path.cwd() / candidate if str(candidate).startswith("~") else candidate
-    if not _has_available_home(raw):
-        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
-    expanded = os.path.expanduser(raw)
-    if expanded.startswith("~"):
-        home_env = os.environ.get("HOME", "")
-        if os.name == "nt" and home_env.strip() and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
-    return Path(expanded)
+    if raw.startswith("~"):
+        is_current = _is_current_user_tilde(raw)
+        if is_current or (os.name != "nt" and not raw.startswith("~\\")):
+            if not _has_available_home(raw):
+                raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+            if not allow_dir and _is_bare_home_target(raw):
+                raise ValueError(f"{label} must be a file, not a directory: {raw}")
+            try:
+                expanded = os.path.expanduser(raw)
+            except RuntimeError as exc:
+                raise ValueError(f"cannot expand home directory in {label}: {raw!r}") from exc
+            if expanded.startswith("~"):
+                home_env = os.environ.get("HOME", "")
+                if os.name == "nt" and is_current and _valid_home(home_env):
+                    suffix = raw[2:].lstrip("/\\") if len(raw) > 1 else ""
+                    expanded = str(Path(home_env) / suffix if suffix else Path(home_env))
+                else:
+                    raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+            if not _valid_home(expanded):
+                raise ValueError(f"cannot expand home directory in {label}: {raw!r}")
+            return Path(expanded)
+    candidate = Path(raw)
+    if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
+        return Path.cwd() / candidate
+    return candidate
 
 
 def _validate_file_path(value: str | Path, *, label: str, resolve: bool = False) -> str:
     """Validate and normalize a file path option before reading, writing, or running."""
     raw = os.fsdecode(os.fspath(value))
     expanded = _expand_path(raw, label=label)
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    seps = _platform_separators()
     if (
         raw.endswith(seps)
-        or raw.endswith(tuple(f"{sep}." for sep in seps))
+        or raw in (".", "..")
+        or _is_bare_home_target(raw)
+        or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps)
         or expanded.name in (".", "..")
     ):
         raise ValueError(f"{label} must be a file, not a directory: {expanded}")
@@ -114,21 +158,34 @@ def _validate_file_path(value: str | Path, *, label: str, resolve: bool = False)
             if not str(ancestor):
                 continue
             try:
-                os.lstat(ancestor)
+                anc_st = os.lstat(ancestor)
             except FileNotFoundError:
                 continue
             except NotADirectoryError as exc:
                 raise ValueError(f"{label} has a non-directory parent: {ancestor}") from exc
-            if os.path.lexists(ancestor) and not ancestor.is_dir():
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    anc_st = os.stat(ancestor)
+                except FileNotFoundError:
+                    raise ValueError(f"{label} has a non-directory parent: {ancestor}") from None
+            if not stat.S_ISDIR(anc_st.st_mode):
                 raise ValueError(f"{label} has a non-directory parent: {ancestor}")
         try:
-            os.lstat(expanded)
+            st = os.lstat(expanded)
         except FileNotFoundError:
-            pass
+            st = None
         except NotADirectoryError as exc:
             raise ValueError(f"{label} has a non-directory parent: {expanded.parent}") from exc
-        if expanded.is_dir():
-            raise ValueError(f"{label} must be a file, not a directory: {expanded}")
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    st = os.stat(expanded)
+                except FileNotFoundError:
+                    raise ValueError(f"{label} is a broken symlink: {expanded}") from None
+            if stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"{label} must be a file, not a directory: {expanded}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} must be a regular file: {expanded}")
         return str(expanded.resolve()) if resolve else str(expanded)
     except OSError as exc:
         raise ValueError(f"invalid {label} {expanded}: {exc}") from exc
@@ -369,7 +426,7 @@ def run_native_batch(task_ids: list[str], config: str | None = None,
         )
     _validate_batch_selectors(task_ids, filter_str, tag, prefix, range_str, sandbox_image)
     if tasks_dir is not None:
-        tasks_dir = str(_expand_path(tasks_dir, label="--tasks-dir"))
+        tasks_dir = str(_expand_path(tasks_dir, label="--tasks-dir", allow_dir=True))
 
     cmd = [
         "claw-eval", "batch",
