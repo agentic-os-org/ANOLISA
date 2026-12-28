@@ -696,6 +696,8 @@ Keep each OpenClaw session in its own JSONL file. If a selected file
 contains messages or usage after a second, different session ID, collection
 reports the path and stops before writing traces or CSVs. Split the file at
 the session headers and retry. A repeated header with the same ID is valid.
+A trailing header without a new turn does not start a second conversation,
+including in sessions with parent links.
 
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
