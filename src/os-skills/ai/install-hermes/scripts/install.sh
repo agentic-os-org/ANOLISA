@@ -1978,11 +1978,18 @@ SOUL_EOF
     fi
     if "$sync_python" "$INSTALL_DIR/tools/skills_sync.py" 2>/dev/null; then
         log_success "Skills synced to ~/.hermes/skills/"
-    else
-        # Fallback: simple directory copy if Python sync fails
-        if [ -d "$INSTALL_DIR/skills" ] && [ ! "$(ls -A "$HERMES_HOME/skills/" 2>/dev/null | grep -v '.bundled_manifest')" ]; then
-            cp -r "$INSTALL_DIR/skills/"* "$HERMES_HOME/skills/" 2>/dev/null || true
-            log_success "Skills copied to ~/.hermes/skills/"
+    elif [ -d "$INSTALL_DIR/skills" ]; then
+        # A plain copy cannot merge personal edits. Inspect only direct entries
+        # and ignore the exact manifest name, never parts of other names.
+        local skills_dir="$HERMES_HOME/skills" entries
+        if ! entries="$(find "$skills_dir/." ! -name . -prune ! -name .bundled_manifest -print)"; then
+            log_warn "Could not inspect $skills_dir. Skipping the bundled skill copy."
+        elif [ -z "$entries" ]; then
+            if cp -r "$INSTALL_DIR/skills/"* "$skills_dir/"; then
+                log_success "Skills copied to $skills_dir/"
+            else
+                log_warn "Could not copy bundled skills to $skills_dir. Check for a partial copy."
+            fi
         fi
     fi
 }

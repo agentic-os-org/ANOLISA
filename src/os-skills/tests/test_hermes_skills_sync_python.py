@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify copy_config_templates uses the active Python interpreter for skills_sync."""
+"""Verify the Hermes skill sync interpreter and copy fallback."""
 
 import subprocess
 import tempfile
@@ -111,6 +111,78 @@ copy_config_templates
                     observed_label, observed_home = marker.read_text(encoding="utf-8").split("|", 1)
                     self.assertEqual(observed_label, label)
                     self.assertEqual(Path(observed_home).resolve(), root / "relative data dir")
+
+
+class HermesSkillsFallbackTest(unittest.TestCase):
+    def _copy(self, root: Path) -> str:
+        install_dir = root / "checkout"
+        (install_dir / "tools").mkdir()
+        (install_dir / "tools" / "skills_sync.py").write_text(
+            "raise SystemExit(1)\n", encoding="utf-8"
+        )
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = source[: source.index("\nmain() {")]
+        script += '\nPYTHON_PATH="$(command -v python3)"\ncopy_config_templates\n'
+        result = subprocess.run(
+            ["/bin/bash", "-s", "--", "--no-venv"],
+            input=script,
+            cwd=root,
+            env={
+                "HOME": str(root),
+                "HERMES_HOME": str(root / "data dir"),
+                "HERMES_INSTALL_DIR": str(install_dir),
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout + result.stderr
+
+    def test_sync_failure_preserves_personal_skills(self):
+        for category in (
+            "notes.bundled_manifest.old",
+            "abundled_manifest",
+            ".bundled_manifest.bak",
+            "\n",
+            "personal",
+        ):
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bundled = root / "checkout/skills" / category
+                installed = root / "data dir/skills" / category
+                for path, text in ((bundled, "default"), (installed, "user edit")):
+                    path.mkdir(parents=True)
+                    (path / "SKILL.md").write_text(text, encoding="utf-8")
+                log = self._copy(root)
+                self.assertEqual((installed / "SKILL.md").read_text(encoding="utf-8"), "user edit")
+                self.assertNotIn("Skills copied", log)
+
+    def test_empty_or_manifest_only_directory_still_gets_skills(self):
+        for marker in (False, True):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bundled = root / "checkout/skills/example"
+                bundled.mkdir(parents=True)
+                (bundled / "SKILL.md").write_text("default", encoding="utf-8")
+                skills = root / "data dir/skills"
+                skills.mkdir(parents=True)
+                manifest = skills / ".bundled_manifest"
+                if marker:
+                    manifest.write_bytes(b"{}")
+                self.assertIn("Skills copied", self._copy(root))
+                self.assertEqual((skills / "example/SKILL.md").read_bytes(), b"default")
+                if marker:
+                    self.assertEqual(manifest.read_bytes(), b"{}")
+
+    def test_failed_copy_does_not_report_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "checkout/skills").mkdir(parents=True)
+            log = self._copy(root)
+            self.assertNotIn("Skills copied", log)
+            self.assertIn("Could not copy bundled skills", log)
 
 
 if __name__ == "__main__":
