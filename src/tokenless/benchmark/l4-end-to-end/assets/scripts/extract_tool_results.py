@@ -126,19 +126,55 @@ def recovery_events(
         return None
     since = datetime.datetime.fromtimestamp(
         since_ns / 1_000_000_000, datetime.timezone.utc
-    ).isoformat()
+    )
+    # Recorder backfill stores malformed/overflowing legacy timestamps under
+    # this sentinel. Fall back to the text timestamp for that value so a
+    # malformed legacy row is skipped both before and after backfill.
+    unparseable_instant_ns = 2**63 - 1
     try:
-        records = connection.execute(
-            "SELECT hash, outcome, tool_use_id FROM retrieve_events WHERE session_id = ? AND timestamp >= ?",
-            (session, since),
-        ).fetchall()
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(retrieve_events)")
+        }
+        if "timestamp_ns" in columns:
+            records = connection.execute(
+                "SELECT hash, outcome, tool_use_id, timestamp, timestamp_ns "
+                "FROM retrieve_events WHERE session_id = ? "
+                "AND (timestamp_ns >= ? OR timestamp_ns IS NULL)",
+                (session, since_ns),
+            ).fetchall()
+        else:
+            records = connection.execute(
+                "SELECT hash, outcome, tool_use_id, timestamp, NULL "
+                "FROM retrieve_events WHERE session_id = ?",
+                (session,),
+            ).fetchall()
     except sqlite3.Error:
         return None
-    return [
-        {"key": key, "outcome": outcome, "call_id": call_id}
-        for key, outcome, call_id in records
-    ]
-
+    events = []
+    for key, outcome, call_id, timestamp, event_ns in records:
+        instant_ns = None
+        if event_ns is not None:
+            try:
+                instant_ns = int(event_ns)
+            except (TypeError, ValueError):
+                instant_ns = None
+        if instant_ns is not None and instant_ns != unparseable_instant_ns:
+            if instant_ns < since_ns:
+                continue
+            events.append({"key": key, "outcome": outcome, "call_id": call_id})
+            continue
+        if not isinstance(timestamp, str):
+            continue
+        try:
+            when = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        if when < since:
+            continue
+        events.append({"key": key, "outcome": outcome, "call_id": call_id})
+    return events
 
 def from_stats(
     db: Path, since_ns: int, arm: str, attribution: Attribution
