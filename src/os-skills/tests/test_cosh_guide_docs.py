@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +39,22 @@ class TestCoshGuideDocs(unittest.TestCase):
 
     def test_repository_references_pass(self) -> None:
         self.assertEqual(self.validator.validate(), [])
+
+    def _copy_references(self, root: str) -> Path:
+        return shutil.copytree(self.validator.REFERENCE_DIR, Path(root) / "reference")
+
+    def test_each_reference_linked_from_the_skill_is_required(self) -> None:
+        skill = (SCRIPT.parents[1] / "SKILL.md").read_text(encoding="utf-8")
+        names = set(re.findall(r"\]\(reference/([^/#)\s]+\.md)(?:#[^)]*)?\)", skill))
+        self.assertTrue(names)
+        for missing in sorted(names):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                refs = self._copy_references(tmp)
+                (refs / missing).unlink()
+                self.assertEqual(
+                    self.validator.validate(refs),
+                    [f"missing required file: {missing}"],
+                )
 
     def test_misspelled_coplit_shell_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -94,10 +112,8 @@ class TestCoshGuideDocs(unittest.TestCase):
             root = Path(tmp)
             refs = root / "refs"
             refs.mkdir()
-            real = root / "real"
-            real.mkdir()
+            real = self._copy_references(tmp)
             target = real / "features.md"
-            target.write_text("~/.copilot-shell/locales/es.js", encoding="utf-8")
             (refs / "features.md").symlink_to(target)
             errors = self.validator.validate(refs)
             self.assertIn("features.md: symlink", "\n".join(errors))
@@ -163,7 +179,7 @@ class TestCoshGuideDocs(unittest.TestCase):
 
     def test_backticked_locale_example_satisfies_required_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            refs = Path(tmp)
+            refs = self._copy_references(tmp)
             (refs / "features.md").write_text(
                 "Create files in `~/.copilot-shell/locales/` and read "
                 "`~/.copilot-shell/locales/es.js`.\n",
@@ -173,7 +189,7 @@ class TestCoshGuideDocs(unittest.TestCase):
 
     def test_sentence_ending_locale_example_satisfies_required_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            refs = Path(tmp)
+            refs = self._copy_references(tmp)
             (refs / "features.md").write_text(
                 "The Spanish locale lives in ~/.copilot-shell/locales/es.js.\n",
                 encoding="utf-8",

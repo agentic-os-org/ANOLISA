@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate cosh-guide reference paths against known typos."""
+"""Check the cosh-guide reference files and their path examples."""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ from pathlib import Path
 
 REFERENCE_DIR = Path(__file__).resolve().parent.parent / "reference"
 FORBIDDEN = ("coplit-shell",)
+# Every guide in the skill index must exist, even without a required example.
 REQUIRED = {
+    "commands.md": (),
+    "configuration.md": (),
     "features.md": ("~/.copilot-shell/locales/es.js",),
 }
 
