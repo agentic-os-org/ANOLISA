@@ -62,7 +62,15 @@ def test_repeated_model_names_share_one_summary_with_step_metadata(tmp_path: Pat
     assert rows[0]["总Token数"] == "60"
 
 
-@pytest.mark.parametrize("metadata", [{"model": "A;B"}, {"models": ["A;B"]}, {"steps": [{"model": "A;B"}]}])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"model": "A;B"},
+        {"models": ["A;B"]},
+        {"models": "A;B"},
+        {"steps": [{"model": "A;B"}]},
+    ],
+)
 def test_literal_model_delimiter_does_not_merge_budgets(tmp_path: Path, metadata: dict[str, Any]) -> None:
     root = tmp_path / "traces"
     _trace(root, "case-1", 1, **metadata, total_input_tokens=7)
