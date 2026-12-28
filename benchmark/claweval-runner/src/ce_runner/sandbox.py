@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -345,16 +346,24 @@ def _read_local_grader_file(task_root: Path, rel_path: object) -> bytes | None:
             os.close(fd)
 
 
-def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> None:
+def attach_local_grader_files(
+    env_snapshot: dict,
+    task_def: TaskDefinition,
+    task_dir: str,
+    *,
+    expected_sha256: dict[str, str | None] | None = None,
+) -> None:
     """Populate host-side local grader files into *env_snapshot* before saving."""
     raw_files = getattr(task_def, "local_grader_files", None)
     if raw_files is None:
-        return
+        raw_files = []
     if not isinstance(raw_files, (list, tuple)):
         raise ValueError(
             "local_grader_files must be a list or tuple, "
             f"got {type(raw_files).__name__}"
         )
+    if expected_sha256 is not None and set(raw_files) != expected_sha256.keys():
+        raise ValueError("Local grader file list changed after selection")
     if not raw_files:
         return
 
@@ -368,6 +377,12 @@ def attach_local_grader_files(env_snapshot: dict, task_def, task_dir: str) -> No
     entries: dict[str, dict[str, str]] = {}
     for rel_path in raw_files:
         data = _read_local_grader_file(task_root, rel_path)
+        if expected_sha256 is not None:
+            digest = None if data is None else hashlib.sha256(data).hexdigest()
+            if digest != expected_sha256[rel_path]:
+                raise ValueError(
+                    f"Local grader file changed after selection: {rel_path}"
+                )
         if data is not None:
             entries[f"local_file:{rel_path}"] = {
                 "encoding": "base64",

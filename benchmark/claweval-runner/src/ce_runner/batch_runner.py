@@ -1069,7 +1069,16 @@ def _run_batch(
                 # Collect env_snapshot from sandbox container + host local grader files
                 task_data = checked_task(task_yaml)
                 env_snapshot = collect_env_snapshot(slot["sandbox_url"], task_data)
-                attach_local_grader_files(env_snapshot, task_def, task_dir)
+                # The checkpoint lists local references before sandbox files.
+                # Bind the snapshot itself, even if a file is restored before grading.
+                local_files = task_data.get("local_grader_files", [])
+                digests = task_meta[task_id].get("task_grader_files_sha256", [])
+                references = dict(
+                    zip(local_files, digests[: len(local_files)], strict=True)
+                )
+                attach_local_grader_files(
+                    env_snapshot, task_def, task_dir, expected_sha256=references
+                )
 
                 snapshot_stem = f"{task_id}_t{trial}_{os.urandom(4).hex()}"
                 temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
