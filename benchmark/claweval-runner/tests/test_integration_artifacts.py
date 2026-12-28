@@ -216,6 +216,44 @@ def test_summary_rejects_impossible_pass_counts(tmp_path, monkeypatch, value):
     assert _run_cli(tmp_path, monkeypatch, "ce-runner", produce, trials=2) == 1
 
 
+@pytest.mark.parametrize("mode", ["ce-runner", "native"])
+@pytest.mark.parametrize(
+    ("trial", "summary", "problem"),
+    [
+        ('"passed":"false"', '"pass_hat_1":1', "passed"),
+        ('"passed":0', '"pass_hat_1":1', "passed"),
+        ('"passed":true,"error":false', '"pass_hat_1":1', "error"),
+        (r'"passed":false,"pa\u0073sed":true', '"pass_hat_1":1', "duplicate"),
+        ('"passed":true', '"pass_hat_1":0,"pass_hat_1":1', "duplicate"),
+        ('"passed":null', '"pass_hat_1":1', None),
+    ],
+)
+def test_integration_requires_unambiguous_pass_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    trial: str,
+    summary: str,
+    problem: str | None,
+) -> None:
+    def produce(command: str) -> None:
+        run = tmp_path / "traces" / command
+        _write_batch(run, None, None)
+        results = '[{"task_id":"T001","trials":[{' + trial + "}]}]"
+        (run / "batch_results.json").write_text(results, encoding="utf-8-sig")
+        (run / "batch_summary.json").write_text(
+            "{" + summary + "}", encoding="utf-8-sig"
+        )
+
+    status = _run_cli(tmp_path, monkeypatch, mode, produce)
+    if problem is None:
+        assert status == 0
+    else:
+        assert status == 1
+        assert problem in capsys.readouterr().out
+
+
 def test_summary_count_includes_extra_native_tasks(tmp_path, monkeypatch):
     def produce(command):
         rows = [{"task_id": task, "trials": [{}]} for task in ("T001", "T001_extra")]

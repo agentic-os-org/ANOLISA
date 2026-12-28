@@ -67,12 +67,18 @@ _REPO_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_SCRIPT_DIR))
 
+from report_formatting import unique_batch_fields, validate_pass_flags
 from run_task_compare import (
-    CLAW_EVAL_DIR, _resolve_config, _validate_file_path, _validate_task_id,
-    run_ce_runner_batch, run_native_batch,
+    CLAW_EVAL_DIR,
+    _resolve_config,
+    _validate_file_path,
+    _validate_task_id,
+    run_ce_runner_batch,
+    run_native_batch,
 )
-from tests.helpers import TRACES_DIR
+
 from ce_runner._common import DEFAULT_AGENT_TIMEOUT_S as DEFAULT_TIMEOUT
+from tests.helpers import TRACES_DIR
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -292,7 +298,10 @@ def _check_batch_artifacts(
     bounds: dict[str, tuple[int, int]] = {}
     mixed = 0
     try:
-        data = json.loads(results.read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            results.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=unique_batch_fields,
+        )
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise ValueError("expected a list of task objects")
         # Native substring filtering can select extra tasks.
@@ -305,19 +314,20 @@ def _check_batch_artifacts(
                 if task_id in by_id:
                     raise ValueError(f"duplicate task {task_id}")
                 by_id[task_id] = row
+        # Only an absent or null verdict can still go either way. Check
+        # the requested rows before computing bounds for either backend.
+        validate_pass_flags(list(by_id.values()))
         for task_id in task_ids:
             if task_id not in by_id:
                 raise ValueError(f"missing task {task_id}")
-            entries = by_id[task_id].get("trials")
-            if not isinstance(entries, list) or len(entries) != trials:
+            entries = by_id[task_id].get("trials", [])
+            if len(entries) != trials:
                 raise ValueError(f"{task_id}: expected {trials} trials")
             # Native successes omit the number and native errors count from
             # zero. ce-runner numbers from one. Keep legacy unnumbered rows.
             numbers = set()
             first = 0 if native else 1
             for entry in entries:
-                if not isinstance(entry, dict):
-                    raise ValueError(f"{task_id}: expected a trial object")
                 if "trial" not in entry:
                     continue
                 number = entry["trial"]
@@ -353,7 +363,10 @@ def _check_batch_artifacts(
 
     summary = run_dir / "batch_summary.json"
     try:
-        data = json.loads(summary.read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            summary.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=unique_batch_fields,
+        )
         if not isinstance(data, dict) or all_key not in data:
             raise ValueError(f"expected a summary object containing {all_key}")
         keys = [all_key, any_key] if any_key in data else [all_key]
