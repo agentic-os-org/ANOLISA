@@ -108,7 +108,6 @@ class OpenClawHttp200ErrorTests(unittest.TestCase):
         self.assertNotIn('{\\"error\\"', str(error))
         self.assertNotIn("[OK]", output)
 
-
     def test_normal_anthropic_message_still_succeeds(self) -> None:
         body = {"type": "message", "role": "assistant", "content": []}
         error, output, _ = self._run(json.dumps(body))
