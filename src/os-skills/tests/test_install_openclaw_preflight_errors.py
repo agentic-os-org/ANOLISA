@@ -222,6 +222,61 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
                     msg = str(caught)
                     self.assertIn("http:// or https://", msg)
 
+    def test_http_error_bounds_body_and_closes_response(self) -> None:
+        limit = self.installer.PREFLIGHT_REPLY_LIMIT
+        url = "https://example.invalid"
+        # A truncated prefix can still be valid JSON. Only trust a complete body.
+        payload = b'{"error":{"message":"quota exceeded"}}'.ljust(limit)
+        for body in (payload, payload + b" "):
+            with self.subTest(size=len(body)):
+                stream = io.BytesIO(body)
+                error = urllib.error.HTTPError(url, 429, "Busy", None, stream)
+                with (
+                    mock.patch.object(error, "read", wraps=error.read) as read,
+                    mock.patch.object(
+                        self.installer.urllib.request.OpenerDirector,
+                        "open",
+                        side_effect=error,
+                    ),
+                ):
+                    caught, _ = self._run_preflight(url)
+
+                read.assert_called_once_with(limit + 1)
+                self.assertTrue(stream.closed)
+                self.assertIn("HTTP 429", str(caught))
+                self.assertIn("retry later", str(caught))
+                if len(body) == limit:
+                    self.assertIn("provider message: quota exceeded", str(caught))
+                else:
+                    self.assertNotIn("provider message:", str(caught))
+
+    def test_http_error_limits_structured_provider_message(self) -> None:
+        message = "é" * 500
+        body = ('{"message":"' + message + 'extra"}').encode("utf-8")
+        url = "https://example.invalid"
+        error = urllib.error.HTTPError(url, 400, "Bad Request", None, io.BytesIO(body))
+        with mock.patch.object(
+            self.installer.urllib.request.OpenerDirector, "open", side_effect=error
+        ):
+            caught, _ = self._run_preflight(url)
+
+        self.assertIn("HTTP 400", str(caught))
+        self.assertIn(f"provider message: {message}\n", str(caught))
+
+    def test_http_error_omits_body_when_connection_ends_early(self) -> None:
+        port, thread = _serve_raw_once(
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 100\r\n\r\n"
+            b'{"message":"partial'
+        )
+        try:
+            caught, _ = self._run_preflight(f"http://127.0.0.1:{port}")
+        finally:
+            thread.join(timeout=5)
+
+        self.assertIn("HTTP 429", str(caught))
+        self.assertIn("retry later", str(caught))
+        self.assertNotIn("provider message:", str(caught))
+
     def test_http_error_with_unreadable_body_still_reports_status_and_hint(self) -> None:
         class BrokenHttpError(urllib.error.HTTPError):
             def read(self, amt=None):
@@ -243,6 +298,7 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
         msg = str(caught)
         self.assertIn("HTTP 401", msg)
         self.assertIn("Authentication failed.", msg)
+        self.assertTrue(fake_err.closed)
 
     def test_valid_http_200_endpoint_succeeds(self) -> None:
         port, thread = _serve_raw_once(
