@@ -651,6 +651,10 @@ def _plain_title_line(text: str, *, strip_site_suffix: bool = False) -> str:
 def _extract_document_title(soup: Any) -> str:
     """Return a single-line non-empty page title from <h1>, <title>, or default."""
     for heading in soup.find_all('h1'):
+        # A heading is one line in the cache. Only explicit breaks need a
+        # separator. Inline tags can split a word across several text nodes.
+        for br in heading.find_all("br"):
+            br.replace_with(" ")
         title = _plain_title_line(heading.get_text())
         if title:
             return title
