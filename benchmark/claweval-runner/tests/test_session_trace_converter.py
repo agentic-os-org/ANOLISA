@@ -915,6 +915,40 @@ def test_trace_retains_sub_microsecond_ordering_precision_and_true_ties(tmp_path
     assert events[-1]["final_text"] == "later"
 
 
+@pytest.mark.parametrize("week", ["2026-W01", "2026W01", "2026-W01-1"])
+def test_week_date_keeps_the_latest_answer_below_one_microsecond(
+    tmp_path: Path, week: str
+) -> None:
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    # Monday of ISO week 1 is still in the previous calendar year.
+    rows = [
+        (f"{week}T08:00:00.1234569+08:00", "final"),
+        ("2025-12-29T00:00:00.1234561Z", "draft"),
+    ]
+    session.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "type": "message",
+                    "timestamp": timestamp,
+                    "message": {"role": "assistant", "content": text},
+                }
+            )
+            for timestamp, text in rows
+        ),
+        encoding="utf-8",
+    )
+
+    convert_session_to_trace(
+        str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+    )
+    end = json.loads(trace.read_bytes().splitlines()[-1])
+    assert end["final_text"] == "final"
+
+
 def test_tool_result_does_not_finish_an_assistant_turn(tmp_path: Path) -> None:
     from ce_runner.session_trace_converter import convert_session_to_trace
 
