@@ -371,17 +371,23 @@ retained record cannot be copied, resume stops with the source filename, task
 ID, and trial number so the input can be repaired before retrying.
 
 Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-file`,
-`--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
-at least one non-whitespace character, including in dry runs.
+`--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` reject Unicode
+`Cc` control characters ahead of blank checks and must contain at least one
+non-whitespace character, including in dry runs.
 `--tag` requires an exact, case-sensitive match in the YAML `tags` list.
 Leading and trailing whitespace count as part of the tag.
 For `--tasks-file` and `--tasks-string`, every named directory must contain
 `task.yaml`. If any are missing, the command lists the missing names and
 exits before setup instead of running or previewing a smaller batch.
-`--tasks-dir` and `--tasks-file` trim whitespace and expand `~`; `--tasks-file`
-reads UTF-8 (with optional BOM) and rejects directories, and exact names must
-be single directory names whose resolved task directory and `task.yaml` stay
-within `--tasks-dir` (no path separators, `.`/`..`, or symlink escapes).
+`--tasks-dir` and `--tasks-file` preserve literal spaces and expand `~` when
+home is available (anchoring `./~/...`, Windows `~user`, and POSIX `~\...`
+under `cwd`); `--tasks-dir` validates an existing directory (rejecting broken
+symlinks, non-directories, non-directory ancestors, and `ELOOP` symlink loops,
+and `preflight.find_missing_fixtures_in_tasks_dir` applies the same `tasks_dir`
+and control-character fixture checks); `--tasks-file` reads UTF-8 (with optional
+BOM) and rejects directories, and exact names must be single directory names
+whose resolved task directory and `task.yaml` stay within `--tasks-dir` (no path
+separators, `.`/`..`, or symlink escapes).
 
 To look up a position for `ce-runner batch --range N-N`, run
 `python scripts/task_index_map.py` with the same task directory and prefix.
@@ -395,9 +401,12 @@ single directory name prefix without path separators, drive prefixes, control
 characters, or a leading dot so trace outputs stay under `claw-eval/traces/`.
 Invalid limits or trace prefixes fail before evaluation setup.
 Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
-the same `--timeout` values and use the same default. Task path arguments trim
-surrounding whitespace, expand `~`, reject blank or NUL-byte values, and require
-a regular `task.yaml` file rather than falling back to the current directory.
+the same `--timeout` values and use the same default. Task path arguments
+preserve literal spaces, expand `~` (anchoring `./~/...`, Windows `~user`, and
+POSIX `~\...` under `cwd`), reject blank values, Unicode `Cc` control
+characters, broken symlinks, non-regular files, and `ELOOP` symlink loops,
+require a regular `task.yaml` file rather than falling back to the current
+directory, and validate `OPENCLAW_CONFIG` before creating a trace directory.
 
 Runtime environment overrides `CE_RUNNER_HTTP_INACTIVITY_S` (default `120`,
 finite positive seconds up to `1000000`), `CE_RUNNER_HTTP_MAX_RETRIES` (default
@@ -629,10 +638,12 @@ directories, the CLI validates all supplied file paths (including an explicit
 blank `--audit-data ""`) and exits with status 2 on blank values, Unicode `Cc`
 control characters, trailing platform separators (preserving POSIX literal
 trailing `\`), unavailable/blank home directories for leading `~`, directories,
-broken symlinks, non-regular files, non-directory ancestors, unreadable or
-non-mapping `--task-yaml`, unreadable or non-object `--audit-data`, or
-`--output` aliasing an input; literal spaces are preserved and `./~/...` stays
-anchored to the current directory. The converter replaces an existing trace only
+broken symlinks, non-regular files, non-directory ancestors, `ELOOP` symlink
+loops, unreadable or non-mapping `--task-yaml`, unreadable or non-object
+`--audit-data`, or `--output` aliasing an input; literal spaces are preserved,
+unknown or bare POSIX `~user` paths are rejected, and `./~/...`, Windows
+`~user`, and POSIX `~\...` stay anchored to the current directory. The converter
+replaces an existing trace only
 after writing the complete JSONL file. A symlink to a separate destination keeps
 its target.
 
@@ -1254,7 +1265,7 @@ and preserves its metadata/grouping/order.
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records, validating `--root`/`--run`/`--csv` paths (including `~`, control chars, and non-directory ancestors) before scanning or writing |
 | `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV, validating `--baseline`/`--candidate`/`--output` paths before reading or writing |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths when home is usable, anchors `./~/...` to `cwd`, rejects blank/control-character/directory/non-directory-ancestor `--config` and `--trace-dir`/`--tasks-dir`/`--output-dir` flags before scanning or writing) |
-| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG` before task loading or gateway checks, rejecting blank, control-character, directory, non-directory-ancestor, or unavailable-home `~` paths while preserving literal spaces and `./~/...`) |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG`, task paths, and `--sandbox-image` before task loading or gateway checks, rejecting Unicode `Cc` control characters ahead of blank fallbacks as well as blank, directory, broken-symlink, non-regular, non-directory-ancestor, `ELOOP`, escaping bare-name, or unavailable-home `~` paths while preserving literal spaces and anchoring `./~/...`, Windows `~user`, and POSIX `~\...`) |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |

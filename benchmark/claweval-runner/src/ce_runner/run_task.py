@@ -35,6 +35,7 @@ M tasks (multimodal): First turn via HTTP API for image attachments; sandbox
 import argparse
 import os
 import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -48,6 +49,7 @@ from .sandbox import (_atomic_write_json, execute_task_sandbox,
 from .sandbox_helpers import validate_sandbox_image
 from .infra import (_resolve_config_path, check_gateway, cleanup_config,
                     cleanup_mock_services, kill_mcp_bridges)
+from .worker_paths import has_control_chars, validate_dir_path
 
 # Add claw-eval to path (repo root is two levels up from src/ce_runner/)
 _CLAW_EVAL_SRC = Path(__file__).resolve().parent.parent.parent / "claw-eval" / "src"
@@ -122,6 +124,22 @@ def get_user_agent_config(config: dict) -> dict:
 
 
 
+def _stat_task_path(path: Path, *, display: str, label: str) -> os.stat_result:
+    """Resolve *path* via lstat/stat, exiting cleanly on missing or broken symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        log(f"Error: {label} not found: {display}")
+        sys.exit(1)
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return os.stat(path)
+        except FileNotFoundError:
+            log(f"Error: {label} is a broken symlink: {display}")
+            sys.exit(1)
+    return st
+
+
 def resolve_task(task_path: str) -> tuple[str, str]:
     """Resolve task directory or file to (task_yaml_abs, task_dir_abs)."""
     try:
@@ -129,15 +147,21 @@ def resolve_task(task_path: str) -> tuple[str, str]:
         if resolved_path is None:
             raise ValueError("task path must not be blank")
         p = Path(resolved_path)
-        if p.is_dir():
+        target_st = _stat_task_path(p, display=resolved_path, label="task path")
+        if stat.S_ISDIR(target_st.st_mode):
             task_yaml = p / "task.yaml"
-        elif p.is_file():
+            yaml_st = _stat_task_path(task_yaml, display=str(task_yaml), label="task.yaml")
+            if not stat.S_ISREG(yaml_st.st_mode):
+                log(f"Error: task.yaml is not a regular file: {task_yaml}")
+                sys.exit(1)
+        elif stat.S_ISREG(target_st.st_mode):
+            seps = tuple(s for s in (os.sep, os.altsep) if s)
+            if resolved_path.endswith(seps):
+                log(f"Error: task path is a file, not a directory: {resolved_path}")
+                sys.exit(1)
             task_yaml = p
         else:
-            log(f"Error: task path not found: {resolved_path}")
-            sys.exit(1)
-        if not task_yaml.is_file():
-            log(f"Error: task.yaml not found in {task_yaml.parent}")
+            log(f"Error: task path must be a regular file or directory: {resolved_path}")
             sys.exit(1)
         return str(task_yaml.resolve()), str(task_yaml.parent.resolve())
     except (OSError, RuntimeError, ValueError) as exc:
@@ -149,14 +173,9 @@ def discover_tasks(tasks_dir: str, tag: str = None, range_str: str = None,
                    filter_str: str = None, prefix: str = None) -> list[str]:
     """Discover and filter task directories (matches claw-eval logic)."""
     try:
-        resolved_tasks_dir = resolve_cli_path(tasks_dir, label="--tasks-dir")
+        p = validate_dir_path(tasks_dir, label="--tasks-dir", must_exist=True)
     except ValueError as exc:
         log(f"[ERROR] Invalid --tasks-dir: {exc}")
-        sys.exit(1)
-    assert resolved_tasks_dir is not None
-    p = Path(resolved_tasks_dir)
-    if not p.is_dir():
-        log(f"Error: tasks directory not found: {resolved_tasks_dir}")
         sys.exit(1)
 
     # Step 1: discover all task dirs staying within tasks_dir
@@ -264,6 +283,12 @@ def run_single(args):
     log(f" Mode: sandbox")
     log("=" * 42)
 
+    try:
+        openclaw_config_path = _resolve_config_path()
+    except (OSError, ValueError) as exc:
+        log(f"[ERROR] Invalid OpenClaw config path: {exc}")
+        sys.exit(1)
+
     trace_dir = make_trace_dir(trace_prefix)
 
     wall_start = time.time()
@@ -272,7 +297,6 @@ def run_single(args):
     runner_cfg = raw_runner if isinstance(raw_runner, dict) else {}
     skip_cleanup_dirs = bool(runner_cfg.get("skip_cleanup_agent_dirs", False))
 
-    openclaw_config_path = _resolve_config_path()
     gateway_port = check_gateway(openclaw_config_path)
     if not gateway_port:
         log(f"[ERROR] openclaw gateway is not running")
@@ -408,6 +432,8 @@ def run_single(args):
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def _nonblank_selector(value: str) -> str:
+    if has_control_chars(value):
+        raise argparse.ArgumentTypeError("must not contain control characters")
     if not value.strip():
         raise argparse.ArgumentTypeError("must not be blank")
     return value
