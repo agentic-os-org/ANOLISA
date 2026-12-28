@@ -24,10 +24,14 @@ The public API is kept as stubs so existing callers don't break.
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import unicodedata
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 def _has_control_chars(text: str) -> bool:
@@ -194,12 +198,16 @@ def _safe_unlink_file(target: Path, expected_parent: Path) -> None:
             return
     except (OSError, RuntimeError):
         return
-    if target.is_symlink():
+    try:
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+            return
+        if not target.exists() or target.is_dir():
+            return
         target.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Failed to remove leftover artifact %s: %s", target, exc)
         return
-    if not target.exists() or target.is_dir():
-        return
-    target.unlink(missing_ok=True)
 
 
 def resolve_openclaw_dir(
