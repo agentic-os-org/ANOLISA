@@ -268,6 +268,118 @@ fn dangling_escapes_never_produce_readonly_execution_plans() {
 }
 
 #[test]
+fn quoted_escapes_and_substitutions_never_desync_risk_or_auto_allow() {
+    use crate::tools::command_risk::CommandShape;
+    use crate::tools::readonly_compound::build_readonly_compound_plan;
+
+    // Double-quote escapes, ANSI-C escapes, locale strings, `$$'` PID-before-single-quote,
+    // and line-continued ANSI-C strings must never swallow `; reboot`.
+    for command in [
+        r#"ls "a\""; reboot; echo \" "b""#,
+        r#"ls $"a\""; reboot; echo \" "b""#,
+        r#"ls $'a\''; reboot; echo \' 'b'"#,
+        r#"ls $$$'a\''; reboot; echo \' 'b'"#,
+        "grep x $\\\n'a\\''; reboot; echo \\' 'b'",
+        r#"grep x $$'a\'; reboot; echo '\'"#,
+        r#"ls $$'a\'; reboot; echo '\'"#,
+        r#"ls "a\\"; reboot"#,
+        r#"ls $'a\\'; reboot"#,
+        r#"ls $'a\"'; reboot"#,
+    ] {
+        let assessment = auto(command);
+        assert_eq!(assessment.shape, CommandShape::Sequence, "{command}");
+        assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        assert_ne!(
+            assessment.execution,
+            ExecutionDecision::AutoAllow,
+            "{command}"
+        );
+        assert!(
+            assessment.reasons.contains(&"system-control"),
+            "{command}: {:?}",
+            assessment.reasons
+        );
+    }
+
+    // Escaped quote inside a null-sink lookalike must fail closed as RedirectionWrite (High).
+    let escaped_sink = auto(r#"ls 2>"/dev/null\""; reboot"#);
+    assert_eq!(escaped_sink.shape, CommandShape::RedirectionWrite);
+    assert_eq!(escaped_sink.impact, RiskImpact::High);
+    assert_ne!(escaped_sink.execution, ExecutionDecision::AutoAllow);
+
+    // Compound readonly must reject desynced reboot payloads.
+    let compound = r#"pwd && ls "a\""; reboot; echo \" "b""#;
+    assert!(build_readonly_compound_plan(compound).is_none());
+    let compound_assessment = auto(compound);
+    assert_eq!(compound_assessment.impact, RiskImpact::High);
+    assert_ne!(compound_assessment.execution, ExecutionDecision::AutoAllow);
+
+    // Unescaped command substitutions (including after `\\`, `$$$`, or `\\\n` continuations)
+    // must be flagged High.
+    for command in [
+        r#"grep x "$(reboot)""#,
+        r#"ls "$(rm -rf /)""#,
+        r#"echo "`id`""#,
+        r#"echo "\\$(reboot)""#,
+        r#"echo "\\`id`""#,
+        r#"echo "$$$(reboot)""#,
+        r#"echo "$((1+2))""#,
+        "grep x \"$\\\n(reboot)\"",
+        "grep x \"$\\\n\\\n(reboot)\"",
+        "echo $\\\n(reboot)",
+    ] {
+        let assessment = auto(command);
+        assert_eq!(
+            assessment.shape,
+            CommandShape::CommandSubstitution,
+            "{command}"
+        );
+        assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        assert_ne!(
+            assessment.execution,
+            ExecutionDecision::AutoAllow,
+            "{command}"
+        );
+    }
+
+    // Double-quoted `${...}` with nested quotes or substitutions must fail closed to High.
+    for command in [
+        r#"grep x "${x:-'"'}"; reboot; echo \'"#,
+        r#"ls "${x:-"'"}"; reboot; echo "${y:-"'"}""#,
+        r#"grep x "${x:-$(reboot)}""#,
+    ] {
+        let assessment = auto(command);
+        assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        assert_ne!(
+            assessment.execution,
+            ExecutionDecision::AutoAllow,
+            "{command}"
+        );
+    }
+
+    // Escaped `$`, backticks, `$$(safe)` PID expansion, and benign `${HOME}` stay Simple.
+    for command in [
+        r#"echo "\$(safe)""#,
+        r#"echo "\`safe\`""#,
+        r#"echo "$$(safe)""#,
+        r#"echo "${HOME}""#,
+        r#"echo "${FOO:-default}""#,
+    ] {
+        assert_eq!(auto(command).shape, CommandShape::Simple, "{command}");
+    }
+
+    // Unterminated escaped quotes and dangling backslashes inside quotes stay Unparseable.
+    for command in [
+        r#"ls "unterminated\""#,
+        r#"ls $'unterminated\'"#,
+        r#"ls "unterminated\"#,
+        r#"ls $'unterminated\"#,
+    ] {
+        assert_eq!(auto(command).shape, CommandShape::Unparseable, "{command}");
+    }
+}
+
+#[test]
 fn shell_expansions_require_approval_but_quoted_patterns_remain_literal() {
     use crate::tools::readonly_compound::build_readonly_compound_plan;
 

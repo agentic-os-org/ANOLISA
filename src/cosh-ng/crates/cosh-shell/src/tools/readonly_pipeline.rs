@@ -189,6 +189,8 @@ fn parse_pipeline(command: &str) -> Result<Vec<Vec<String>>, ReadonlyPipelineErr
         if let Some(quote_ch) = quote {
             if ch == quote_ch {
                 quote = None;
+            } else if quote_ch == '"' && matches!(ch, '\\' | '$' | '`') {
+                return Err(error("unsupported-shell-syntax", ch.to_string()));
             } else {
                 token.push(ch);
             }

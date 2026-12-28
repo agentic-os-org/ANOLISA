@@ -9,6 +9,7 @@ mod command_risk_launcher;
 mod command_risk_model;
 pub(crate) mod command_risk_output;
 mod command_risk_parser;
+mod command_risk_parser_quotes;
 mod command_risk_pipeline;
 #[cfg(test)]
 mod command_risk_tests;
