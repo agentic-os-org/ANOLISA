@@ -2,13 +2,79 @@
 # Print one server data directory for a disk check on the database host.
 
 query_datadir() {
-    local rc
+    local output extra extra_rc=0
+    local -a statuses
     # MySQL requires the optional defaults file before other client options.
-    mysql "$@" --batch --raw -N -e 'SELECT @@datadir;' || {
-        rc=$?
-        printf 'mysql_datadir: SELECT @@datadir failed (mysql exit %d)\n' "$rc" >&2
-        return "$rc"
+    # Append a NUL sentinel and read with -d '': a second NUL means mysql
+    # emitted NUL before command substitution could silently drop it. Drain
+    # the pipe so mysql never gets SIGPIPE before wait/PIPESTATUS.
+    {
+        local rc=0
+        mysql "$@" --batch --raw -N -e 'SELECT @@datadir;' || rc=$?
+        printf '\0'
+        exit "$rc"
+    } | {
+        IFS= read -r -d '' output
+        IFS= read -r -d '' extra
+        extra_rc=$?
+        while IFS= read -r -d '' _; do :; done
+        if (( extra_rc == 0 )); then
+            exit 42
+        fi
+        printf '%s' "$output"
     }
+    statuses=("${PIPESTATUS[@]}")
+    if (( statuses[0] != 0 )); then
+        printf 'mysql_datadir: SELECT @@datadir failed (mysql exit %d)\n' "${statuses[0]}" >&2
+        return "${statuses[0]}"
+    fi
+    if (( statuses[1] == 42 )); then
+        printf 'mysql_datadir: expected one absolute path from @@datadir\n' >&2
+        return 1
+    fi
+}
+
+has_control_chars() {
+    local value=$1
+    local LC_ALL=C
+    [[ "$value" == *[$'\x01'-$'\x08'$'\x0a'-$'\x1f'$'\x7f']* ]] && return 0
+    [[ "$value" == *$'\xc2'[$'\x80'-$'\x9f']* ]] && return 0
+
+    local i=0 len=${#value} byte need=0 lo=0 hi=0 code
+    while [ "$i" -lt "$len" ]; do
+        byte="${value:i:1}"
+        if [ "$need" -gt 0 ]; then
+            case "$byte" in
+                [$'\x80'-$'\xbf']) ;;
+                *) return 0 ;;
+            esac
+            if [ "$lo" -gt 0 ] || [ "$hi" -gt 0 ]; then
+                code=$(printf '%d' "'$byte")
+                if [ "$code" -lt "$lo" ] || [ "$code" -gt "$hi" ]; then
+                    return 0
+                fi
+                lo=0
+                hi=0
+            fi
+            need=$((need - 1))
+        else
+            case "$byte" in
+                [$'\x09'$'\x20'-$'\x7e']) ;;
+                [$'\x80'-$'\xbf']) return 0 ;;
+                [$'\xc2'-$'\xdf']) need=1 ;;
+                $'\xe0') need=2; lo=160; hi=191 ;;
+                [$'\xe1'-$'\xec'$'\xee'-$'\xef']) need=2 ;;
+                $'\xed') need=2; lo=128; hi=159 ;;
+                $'\xf0') need=3; lo=144; hi=191 ;;
+                [$'\xf1'-$'\xf3']) need=3 ;;
+                $'\xf4') need=3; lo=128; hi=143 ;;
+                *) return 0 ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    [ "$need" -eq 0 ] && return 1
+    return 0
 }
 
 validate_datadir() {
@@ -18,7 +84,7 @@ validate_datadir() {
         *$'\n')   dir=${dir%$'\n'} ;;
     esac
 
-    if [[ $dir != /* || $dir == *$'\n'* || $dir == *$'\r'* ]]; then
+    if [[ $dir != /* ]] || has_control_chars "$dir"; then
         printf 'mysql_datadir: expected one absolute path from @@datadir\n' >&2
         return 1
     fi
