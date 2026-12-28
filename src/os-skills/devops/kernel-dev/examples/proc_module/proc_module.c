@@ -3,11 +3,13 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/atomic.h>
+#include <linux/fs.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <linux/uts.h>
 #include <linux/utsname.h>
+#include <linux/version.h>
 
 #define PROC_NAME "hello_proc"
 
@@ -38,12 +40,22 @@ static int hello_proc_open(struct inode *inode, struct file *file)
 }
 
 /* Proc file operations */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
 static const struct proc_ops hello_proc_ops = {
     .proc_open = hello_proc_open,
     .proc_read = seq_read,
     .proc_lseek = seq_lseek,
     .proc_release = single_release,
 };
+#else
+static const struct file_operations hello_proc_ops = {
+    .owner = THIS_MODULE,
+    .open = hello_proc_open,
+    .read = seq_read,
+    .llseek = seq_lseek,
+    .release = single_release,
+};
+#endif
 
 /* Module initialization */
 static int __init proc_module_init(void)

@@ -56,6 +56,13 @@ static inline int atomic_inc_return(atomic_t *v) {
 }
 #endif
 """,
+    "linux/fs.h": """\
+#ifndef _STUB_FS_H
+#define _STUB_FS_H
+struct inode;
+struct file;
+#endif
+""",
     "linux/seq_file.h": """\
 #ifndef _STUB_SEQ_FILE_H
 #define _STUB_SEQ_FILE_H
@@ -123,6 +130,13 @@ static inline struct new_utsname *utsname(void) {
     static struct new_utsname u = { "6.6.0-stub", "x86_64" };
     return &u;
 }
+#endif
+""",
+    "linux/version.h": """\
+#ifndef _STUB_VERSION_H
+#define _STUB_VERSION_H
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + ((c) > 255 ? 255 : (c)))
+#define LINUX_VERSION_CODE KERNEL_VERSION(6, 6, 0)
 #endif
 """,
 }

@@ -132,6 +132,7 @@ sudo make unload
 - 创建 `/proc/hello_proc` 文件
 - 使用 seq_file 接口简化读取
 - 每次读取计数器递增
+- 兼容 Linux < 5.6（`struct file_operations`）与 >= 5.6（`struct proc_ops`）的 `proc_create` 接口
 
 **编译和测试：**
 ```bash
