@@ -41,7 +41,7 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self._stub(
             "npm",
             'case "$*" in\n'
-            '"config get prefix") echo "$TEST_PREFIX" ;;\n'
+            '"prefix -g") echo "$TEST_PREFIX" ;;\n'
             '"config set prefix "*) ;;\n'
             'esac',
         )

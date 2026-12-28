@@ -26,7 +26,7 @@ TOOLS = (
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "bash required")
 class NpmPrefixPathTests(unittest.TestCase):
     def run_install(self, prefix, *, npm_creates=True, existing_cli=False,
-                    fallback_cli=False, failed_query=False):
+                    fallback_cli=False, failed_query=False, project_prefix=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -51,7 +51,8 @@ class NpmPrefixPathTests(unittest.TestCase):
         if npm_creates:
             install_body = (
                 'mkdir -p "$PREFIX_DIR/bin"\n'
-                'printf \'#!/bin/bash\\necho "managed:$*" >> "$HOME/calls"\\n\''
+                'printf \'#!/bin/bash\\necho "managed:$*" >> "$HOME/calls"\\n'
+                'echo "2.1.0 (Claude Code)"\\n\''
                 ' > "$PREFIX_DIR/bin/claude"\n'
                 'chmod +x "$PREFIX_DIR/bin/claude"\n'
                 "exit 0"
@@ -60,10 +61,15 @@ class NpmPrefixPathTests(unittest.TestCase):
         if failed_query:
             stub(home / "old/bin/claude", 'echo "stale:$*" >> "$HOME/calls"')
             query = 'printf "%s\\n" "$HOME/old"; exit 7'
+        local_query = query
+        if project_prefix:
+            stub(root / "project/bin/claude", 'echo "project:$*" >> "$HOME/calls"')
+            local_query = 'printf "%s\\n" "$PWD/project"'
         stub(
             tools / "npm",
             'case "$*" in\n'
-            '  "config get prefix") ' + query + ";;\n"
+            '  "config get prefix") ' + local_query + ";;\n"
+            '  "prefix -g") ' + query + ";;\n"
             '  "install -g @anthropic-ai/claude-code") ' + install_body + ";;\n"
             "  *) exit 91;;\n"
             "esac",
@@ -108,12 +114,24 @@ class NpmPrefixPathTests(unittest.TestCase):
         shell = self.new_shell(home)
         self.assertEqual(shell.stdout.strip(), str(home / ".local/bin/claude"), shell.stderr)
 
+    def test_project_prefix_does_not_override_global_install(self) -> None:
+        result, _, home, bashrc, calls = self.run_install(
+            "$HOME/global tools", project_prefix=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["managed:--version"])
+        self.assertIn("2.1.0 (Claude Code)", result.stdout)
+        self.assertEqual(bashrc, 'export PATH="%s/global tools/bin:$PATH"\n' % home)
+        shell = self.new_shell(home)
+        self.assertEqual(shell.returncode, 0, shell.stderr)
+        self.assertEqual(shell.stdout.strip(), str(home / "global tools/bin/claude"))
+
     def test_failed_query_cannot_select_a_stale_cli(self) -> None:
         result, _, home, bashrc, calls = self.run_install(
             "$HOME/.local", failed_query=True
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("npm config get prefix", result.stdout + result.stderr)
+        self.assertIn("npm prefix -g", result.stdout + result.stderr)
         self.assertEqual(calls, ["managed:--version"])
         self.assertEqual(bashrc, 'export PATH="%s/.local/bin:$PATH"\n' % home)
         shell = self.new_shell(home)

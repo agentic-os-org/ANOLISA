@@ -38,7 +38,7 @@ class ClaudeCodeVerificationTests(unittest.TestCase):
             stub(
                 bindir / "npm",
                 'case "$*" in\n'
-                '  "config get prefix") printf "%s/.local\\n" "$HOME";;\n'
+                '  "prefix -g") printf "%s/.local\\n" "$HOME";;\n'
                 '  "install -g @anthropic-ai/claude-code") exit 0;;\n'
                 '  *) exit 92;;\nesac\n',
             )

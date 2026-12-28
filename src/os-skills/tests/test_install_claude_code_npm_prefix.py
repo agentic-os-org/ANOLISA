@@ -33,7 +33,7 @@ class NpmPrefixTests(unittest.TestCase):
             stub(tools / "curl", "exit 1")
             stub(tools / "node", "echo v22.0.0")
             stub(tools / "npm", 'case "$*" in\n'
-                 '  "config get prefix") echo "$HOME/$PREFIX";;\n'
+                 '  "prefix -g") echo "$HOME/$PREFIX";;\n'
                  '  "install -g @anthropic-ai/claude-code") exit 0;;\n'
                  '  *) exit 91;;\nesac')
             stub(home / ".npm-global/bin/claude", 'echo "managed:$*" >> "$HOME/calls"')
@@ -78,7 +78,7 @@ class NpmPrefixTests(unittest.TestCase):
             npm = tools / "npm"
             npm.write_text(
                 '#!/bin/bash\necho "$*|UPPER=${NPM_CONFIG_PREFIX-}|LOWER=${npm_config_prefix-}" >> "$HOME/npm.log"\n'
-                f'case "$*" in\n  "config get prefix") echo "{system_prefix}";;\n  "config set prefix "*) echo "prefix=$4" > "$HOME/.npmrc";;\n'
+                f'case "$*" in\n  "prefix -g") echo "{system_prefix}";;\n  "config set prefix "*) echo "prefix=$4" > "$HOME/.npmrc";;\n'
                 f'  "install -g @anthropic-ai/claude-code") [ {install_rc} -eq 0 ] && {{ mkdir -p "$NPM_CONFIG_PREFIX/bin"; printf "#!/bin/bash\\necho 1.0\\n" > "$NPM_CONFIG_PREFIX/bin/claude"; chmod +x "$NPM_CONFIG_PREFIX/bin/claude"; }}; exit {install_rc};;\n'
                 '  *) exit 91;;\nesac\n', encoding="utf-8",
             )
@@ -95,6 +95,8 @@ class NpmPrefixTests(unittest.TestCase):
         set_idx = next(i for i, line in enumerate(log) if line.startswith("config set prefix "))
         self.assertLess(install_idx, set_idx)
         self.assertTrue(log[install_idx].endswith("|LOWER="))
+        self.assertIn("--location=user", log[set_idx])
+        self.assertIn("--workspaces=false", log[set_idx])
 
     def test_failed_system_prefix_install_leaves_npmrc_and_bashrc_untouched(self):
         res, log, has_npmrc, has_bashrc, has_dir, _ = self._run_system_prefix_case("/usr", 1)

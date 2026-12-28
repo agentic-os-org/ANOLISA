@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Regression test: try_npm_install survives failing `npm config get prefix`."""
+"""Regression test: try_npm_install survives failing `npm prefix -g`."""
 
 import os
 import subprocess
@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).with_name("install-claude-code.sh")
 
 
 class NpmPrefixFallbackTests(unittest.TestCase):
-    def test_failed_npm_config_get_prefix_does_not_abort_install(self):
+    def test_failed_npm_prefix_query_does_not_abort_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
@@ -27,7 +27,7 @@ class NpmPrefixFallbackTests(unittest.TestCase):
             (stubs / "npm").write_text(
                 f"""#!/bin/sh
 echo "$*" >> "{npm_log}"
-if [ "$1" = "config" ] && [ "$2" = "get" ] && [ "$3" = "prefix" ]; then
+if [ "$*" = "prefix -g" ]; then
   exit 1
 fi
 if [ "$1" = "install" ]; then
@@ -55,7 +55,7 @@ exit 0
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             logged = npm_log.read_text(encoding="utf-8")
-            self.assertIn("config get prefix", logged)
+            self.assertIn("prefix -g", logged)
             self.assertIn("install -g @anthropic-ai/claude-code", logged)
             self.assertIn("Claude Code installed via npm.", res.stdout + res.stderr)
 
