@@ -445,10 +445,12 @@ agent 专属参数（`--tokenless`、`--headroom`、`--base-config`、`--tempera
 ID 会在 agent 准备前报告。此约束同样适用于自定义数据集和直接调用
 `run_batch` 的方式。
 
-为每个 agent 指定单独的 `--output` 目录。如果已有结果、预测、运行元数据或输入清单
-记录了其他 agent，运行器会在批次启动前停止。由于未选中实例的预测仍会保留，
-`--redo` 和 `--retry-failed` 也会执行这项检查。缺少 agent 信息的旧版输出仍按
-实例 ID 续跑。
+为每个 agent 指定单独的 `--output` 目录。单实例失败结果（`run/results/*.json`）
+在准备、清单写入、agent 执行、无补丁及后处理失败时也会记录 `agent_name`。
+如果已有结果、预测、运行元数据或输入清单记录了其他 agent，运行器会在批次启动前
+停止——即使上次运行在写入 `run_metadata.json` 之前就已中止。由于未选中实例的预测
+仍会保留，`--redo` 和 `--retry-failed` 也会执行这项检查。缺少 agent 信息的旧版
+输出仍按实例 ID 续跑。
 
 如果 `run/preds.json` 中实例 ID 重复，或某条预测内有重名字段，运行器会在
 替换日志和预测文件前停止。如果 `run/run_metadata.json` 含有重复键，例如同一
