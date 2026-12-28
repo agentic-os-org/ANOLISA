@@ -474,7 +474,8 @@ impl ContentGenerator for OpenAICompatProvider {
                                     ),
                                 ));
                             }
-                            SseDispatch::Malformed(message) => {
+                            SseDispatch::Malformed(message)
+                            | SseDispatch::ProviderError(message) => {
                                 return Some((
                                     GenerateEvent::Error(message),
                                     (
@@ -615,7 +616,8 @@ impl ContentGenerator for OpenAICompatProvider {
                                         SseDispatch::Done => {
                                             terminal = Some(GenerateEvent::MessageEnd);
                                         }
-                                        SseDispatch::Malformed(message) => {
+                                        SseDispatch::Malformed(message)
+                                        | SseDispatch::ProviderError(message) => {
                                             terminal = Some(GenerateEvent::Error(message));
                                         }
                                         SseDispatch::Events(events) => queued = events,
@@ -906,6 +908,27 @@ enum SseDispatch {
     /// Non-empty data that is not valid JSON. Skipping it would drop part of
     /// the model output while the rest still parses, so it is a stream error.
     Malformed(String),
+    /// The provider reported a failure inside the already accepted stream.
+    ProviderError(String),
+}
+
+/// Message of a failure reported inside the stream.
+///
+/// OpenAI-compatible servers cannot change the status after a 200 response, so
+/// they send a chunk with a top-level `error` and often still finish with
+/// `[DONE]`. Some servers put an empty `error` on healthy chunks.
+fn in_band_error(chunk: &Value) -> Option<String> {
+    match chunk.get("error")? {
+        Value::String(message) if !message.is_empty() => Some(message.clone()),
+        Value::Object(error) if !error.is_empty() => Some(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .map_or_else(|| Value::Object(error.clone()).to_string(), str::to_string),
+        ),
+        _ => None,
+    }
 }
 
 fn dispatch_sse_data(
@@ -918,10 +941,15 @@ fn dispatch_sse_data(
         return SseDispatch::Done;
     }
     match serde_json::from_str::<Value>(data) {
-        Ok(chunk) => SseDispatch::Events(
-            parse_sse_chunk_with_state(&chunk, thinking_field, defer_message_end, stream_state)
-                .unwrap_or_default(),
-        ),
+        Ok(chunk) => match in_band_error(&chunk) {
+            Some(message) => {
+                SseDispatch::ProviderError(format!("provider stream error: {message}"))
+            }
+            None => SseDispatch::Events(
+                parse_sse_chunk_with_state(&chunk, thinking_field, defer_message_end, stream_state)
+                    .unwrap_or_default(),
+            ),
+        },
         Err(error) => SseDispatch::Malformed(format!("malformed SSE data: {error}")),
     }
 }
@@ -2514,6 +2542,57 @@ mod tests {
             matches!(events.first(), Some(GenerateEvent::Error(_))),
             "malformed SSE data must surface an Error even before [DONE], got: {events:?}"
         );
+    }
+
+    // A failure after the 200 response arrives as an `error` chunk; the [DONE]
+    // that follows must not turn the partial text into a success.
+    #[tokio::test]
+    async fn in_band_provider_error_before_done_reports_error() {
+        for (error, expected) in [
+            (r#"{"message":"engine overloaded","code":503}"#, "engine overloaded"),
+            (r#"{"code":"rate_limit"}"#, "rate_limit"),
+            (r#""upstream timeout""#, "upstream timeout"),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: {{\"error\":{error}}}\n\ndata: [DONE]\n\n",
+                text_chunk("partial", None)
+            );
+            let events =
+                terminal_events_from_sse(&body, true, Box::new(profile::GenericProfile)).await;
+
+            assert!(
+                matches!(&events[0], GenerateEvent::TextDelta(text) if text == "partial"),
+                "partial delta must be preserved: {events:?}"
+            );
+            assert!(
+                matches!(events.last(), Some(GenerateEvent::Error(message)) if message.contains(expected)),
+                "{error} must end the stream in Error, got: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|event| matches!(event, GenerateEvent::MessageEnd)),
+                "a failed stream must not also complete: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_in_band_error_field_keeps_the_chunk() {
+        for error in ["null", "\"\"", "{}"] {
+            let chunk = text_chunk("whole", Some("stop"));
+            let chunk = chunk.replacen('{', &format!("{{\"error\":{error},"), 1);
+            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let events =
+                terminal_events_from_sse(&body, false, Box::new(profile::GenericProfile)).await;
+
+            assert!(
+                matches!(&events[0], GenerateEvent::TextDelta(text) if text == "whole"),
+                "{error}: {events:?}"
+            );
+            assert!(
+                matches!(events.last(), Some(GenerateEvent::MessageEnd)),
+                "{error}: {events:?}"
+            );
+        }
     }
 
     // The space after `data:` is optional on the wire. A mid-stream frame
