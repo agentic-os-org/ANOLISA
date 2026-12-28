@@ -254,6 +254,61 @@ def test_calendar_date_rejection_is_not_availability(
         assert module._grading_dispatch(other) is other
 
 
+def test_node_warning_before_missing_record_does_not_earn_read_credit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = grader_env.module
+    warning = (
+        "(node:95243) ExperimentalWarning: SQLite is an experimental feature "
+        "and might change at any time\n"
+        "(Use `node --trace-warnings ...` to show where the warning was created)\n"
+    )
+    miss = {"error": "Note mem_missing not found"}
+    raw = warning + json.dumps(miss)
+    lookup = SimpleNamespace(
+        tool_name="notes_get",
+        request_body={"note_id": "mem_missing"},
+        response_status=200,
+        response_body=raw,
+    )
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [lookup], media, end, audit),
+    )
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    attempts = grader_env.grade_calls[0]["dispatches"]
+    assert [call.response_status for call in attempts] == [404]
+    assert lookup.response_status == 200 and lookup.response_body == raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "unrelated prose\n{\"error\": \"Note mem_missing not found\"}",
+        "(node:95243) ExperimentalWarning: SQLite is an experimental feature\n"
+        "(Use `node --trace-warnings ...` to show where the warning was created)\n"
+        "{\"error\": \"Note mem_missing not found\"}\n"
+        "{\"error\": \"Note other not found\"}",
+    ],
+)
+def test_ambiguous_merged_output_keeps_recorded_status(
+    grader_env: SimpleNamespace, raw: str
+) -> None:
+    call = SimpleNamespace(
+        tool_name="notes_get",
+        request_body={"note_id": "mem_missing"},
+        response_status=200,
+        response_body=raw,
+    )
+    assert grader_env.module._grading_dispatch(call) is call
+
+
 def test_unrelated_errors_keep_their_recorded_status(
     grader_env: SimpleNamespace,
 ) -> None:
