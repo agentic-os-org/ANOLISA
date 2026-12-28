@@ -864,6 +864,8 @@ OpenClaw JSONL traces can share a directory when their original instance IDs
 map to the same directory name. Analysis uses the recorded `issue_id` when it
 maps back to that directory. Older traces without this information and traces
 moved to a differently named directory keep the directory name as their ID.
+For sanitized names longer than 255 bytes, the recorder shortens the directory
+name and adds a stable digest suffix. Analysis and CSV rows retain the full ID.
 
 `trace_model_summary.csv` groups executions by the reported model and includes distinct
 case counts, execution counts, total input/output tokens, and mean tokens/steps per execution.

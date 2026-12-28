@@ -109,3 +109,31 @@ def test_case_only_rename_still_uses_directory_on_case_sensitive_fs(tmp_path: Pa
         pytest.skip("case-only rename is not distinguishable on this filesystem")
     trace = {"source": "openclaw-jsonl", "issue_id": "project__case-123"}
     assert _trace_instance_id(directory.name, trace, directory) == directory.name
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_long_recorded_ids_round_trip(tmp_path: Path, scan: bool) -> None:
+    prefix = "project__" + "a" * 280
+    ids = {prefix + "-1": "a", prefix + "-2": "b", "b" * 255: "c"}
+    metadata = tmp_path / "run_metadata.json"
+    metadata.write_text(json.dumps({"started_at_ns": 1, "ended_at_ns": 2, "session_ids": ids}), encoding="utf-8")
+    folder = tmp_path / "openclaw-profiles/case/agents/test/sessions"
+    folder.mkdir(parents=True)
+    for sid in ids.values():
+        rows = [{"type": "session", "id": sid}, {"role": "assistant", "usage": {"input": 1}}]
+        (folder / f"{sid}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+
+    root = tmp_path / "traces"
+    files = TraceCollectionPlan.resolve(run_metadata_path=metadata).collect(root)
+    assert files and len(files) == len(ids)
+    assert len({path.parent for path in files}) == len(ids)
+    assert all(len(path.parent.name.encode()) <= 255 for path in files)
+    assert (root / ("b" * 255)).is_dir()
+
+    selected = None if scan else files
+    traces, _ = analyze_trace_files(root, trace_files=selected)
+    assert {row["instance_id"]: row["task_id"] for row in traces} == ids
+    details, summary = write_trace_analysis_csvs(root, tmp_path / "out", trace_files=selected)
+    assert len(list(details.glob("*.csv"))) == len(ids)
+    with summary.open(encoding="utf-8", newline="") as stream:
+        assert [row[0] for row in list(csv.reader(stream))[1:]] == sorted(ids)
