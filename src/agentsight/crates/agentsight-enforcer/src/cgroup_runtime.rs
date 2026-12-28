@@ -82,16 +82,19 @@ pub struct CgroupRuntime<P> {
     metadata_bytes: usize,
     worker_restart_recovery: bool,
     audit: AuditState,
+    sessions: Option<Box<dyn crate::session_control::SessionExecution>>,
 }
 
 impl<P: CgroupProvider> CgroupRuntime<P> {
     /// 所有必要 hooks 加载成功后才创建执行核心，失败不返回假ready。
     pub fn load(provider: P) -> Result<Self, GuardError> {
-        if provider.observed_mode() {
-            crate::cgroup_file_guard::verify_observed_lsm()?;
-        }
+        let guard = if provider.observed_mode() {
+            CgroupFileGuard::load_observed()?
+        } else {
+            CgroupFileGuard::load()?
+        };
         Ok(Self {
-            guard: CgroupFileGuard::load()?,
+            guard,
             provider,
             targets: HashMap::new(),
             records: HashMap::new(),
@@ -100,6 +103,7 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
             metadata_bytes: 0,
             worker_restart_recovery: false,
             audit: AuditState::default(),
+            sessions: None,
         })
     }
 
@@ -108,6 +112,78 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         let mut runtime = Self::load(provider)?;
         runtime.guard.pin_kernel(directory)?;
         Ok(runtime)
+    }
+
+    /// 仅由可信 holder 接入会话执行器，不改变旧容器或 PID 后端。
+    pub fn attach_sessions(
+        &mut self,
+        sessions: Box<dyn crate::session_control::SessionExecution>,
+    ) -> Result<(), RemoteError> {
+        if self.sessions.is_some() {
+            return Err(failure(
+                "registration_conflict",
+                "session execution already attached",
+            ));
+        }
+        self.sessions = Some(sessions);
+        Ok(())
+    }
+
+    fn dispatch_session(
+        &mut self,
+        operation: agentsight_enforcement_protocol::SessionOperation,
+    ) -> Result<CgroupResponse, RemoteError> {
+        use agentsight_enforcement_protocol::{
+            SESSION_CARRIER_ABI, SessionCapabilities, SessionOperation, SessionResponse,
+        };
+        let Some(sessions) = &mut self.sessions else {
+            return if matches!(operation, SessionOperation::GetCapabilities) {
+                Ok(CgroupResponse::Session(SessionResponse::Capabilities(
+                    SessionCapabilities {
+                        carrier_abi: SESSION_CARRIER_ABI,
+                        gaps: vec!["session_execution_disabled".into()],
+                        ..Default::default()
+                    },
+                )))
+            } else {
+                Err(failure(
+                    "unsupported_environment",
+                    "session execution disabled",
+                ))
+            };
+        };
+        match &operation {
+            SessionOperation::RegisterInstance {
+                registration_id, ..
+            } => {
+                let target = self
+                    .targets
+                    .get(registration_id)
+                    .ok_or_else(|| failure("not_found", "unknown session parent root"))?
+                    .clone();
+                self.guard
+                    .verify_registration(*registration_id)
+                    .map_err(guard_error)?;
+                let view = self
+                    .provider
+                    .view(&target)?
+                    .session_root()
+                    .map_err(guard_error)?;
+                sessions.provide_target(target, view)?;
+            }
+            SessionOperation::Apply(request) => {
+                let id = request.registration_id;
+                if !self.targets.contains_key(&id) {
+                    return Err(failure(
+                        "target_stale",
+                        "session parent registration was released",
+                    ));
+                }
+                self.guard.verify_registration(id).map_err(guard_error)?;
+            }
+            _ => {}
+        }
+        sessions.execute(operation).map(CgroupResponse::Session)
     }
 
     /// 处理既定子协议；未知/失败不回退 PID，不隐式撤销原策略。
@@ -125,10 +201,7 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
         })?;
         self.refresh_audit();
         let result = match request.operation {
-            CgroupOperation::Session(_) => Err(failure(
-                "unsupported_environment",
-                "session execution is unavailable",
-            )),
+            CgroupOperation::Session(operation) => self.dispatch_session(operation),
             CgroupOperation::GetCapabilities => {
                 Ok(CgroupResponse::Capabilities(CgroupCapabilities {
                     cgroup: CgroupFileCapabilities {
@@ -229,6 +302,16 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                 .audit_page(after_sequence, limit)
                 .map(CgroupResponse::Audit),
             CgroupOperation::DetachCgroupFilePolicy(request) => {
+                if self
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|sessions| sessions.depends_on(request.registration_id))
+                {
+                    return Err(failure(
+                        "binding_conflict",
+                        "active sessions depend on this container baseline",
+                    ));
+                }
                 let record = self
                     .records
                     .get(&request.binding_id)
@@ -252,6 +335,16 @@ impl<P: CgroupProvider> CgroupRuntime<P> {
                     .map(CgroupResponse::Detached)
             }
             CgroupOperation::ReleaseCgroupTarget { registration_id } => {
+                if self
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|sessions| sessions.depends_on(registration_id))
+                {
+                    return Err(failure(
+                        "binding_conflict",
+                        "active sessions depend on this container root",
+                    ));
+                }
                 if self.released.contains(&registration_id) {
                     return Ok(CgroupResponse::Released { registration_id });
                 }

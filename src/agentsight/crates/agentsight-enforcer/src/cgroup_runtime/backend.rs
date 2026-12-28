@@ -14,6 +14,12 @@ impl<P: CgroupProvider> CgroupExecution for CgroupRuntime<P> {
     }
     fn tick(&mut self) {
         self.refresh_audit();
+        if let Some(sessions) = &mut self.sessions {
+            sessions.tick();
+            sessions.poll_carrier(&|id| {
+                self.targets.contains_key(&id) && self.guard.verify_registration(id).is_ok()
+            });
+        }
     }
 }
 use crate::{BackendError, EnforcementBackend, SubscriberClass};

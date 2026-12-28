@@ -7,6 +7,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=bpf/cgroup_identity.bpf.c");
     println!("cargo:rerun-if-changed=bpf/cgroup_observed.bpf.c");
     println!("cargo:rerun-if-changed=bpf/file_identity.bpf.c");
+    println!("cargo:rerun-if-changed=bpf/session_guard.h");
+    println!("cargo:rerun-if-changed=bpf/cgroup_session_guard.bpf.c");
+    println!("cargo:rerun-if-changed=bpf/session_identity.bpf.c");
     if env::var_os("CARGO_FEATURE_CGROUP_FILE_GUARD").is_none() {
         return Ok(());
     }
@@ -49,14 +52,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("unsupported cgroup-file-guard architecture".into()),
     };
     let clang = env::var_os("CLANG").unwrap_or_else(|| "clang".into());
-    for source in [
+    let mut sources = vec![
         "cgroup_file_guard",
         "cgroup_identity",
         "file_identity",
         "cgroup_observed",
-    ] {
+    ];
+    if env::var_os("CARGO_FEATURE_CGROUP_SESSION_GUARD").is_some() {
+        sources.extend(["cgroup_session_guard", "session_identity"]);
+    }
+    for source in sources {
         let mut compiler = Command::new(&clang);
-        if source == "cgroup_file_guard" && rename_has_flags {
+        if matches!(source, "cgroup_file_guard" | "cgroup_session_guard") && rename_has_flags {
             compiler.arg("-DRENAME_HAS_FLAGS");
         }
         let status = compiler

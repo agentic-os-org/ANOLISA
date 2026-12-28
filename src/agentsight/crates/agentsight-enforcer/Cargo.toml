@@ -10,6 +10,8 @@ mock-backend = []
 actplane = ["dep:actplane-ifc-compiler", "dep:ebpf-ifc-engine"]
 # 独立验证入口；不自动加入现有发布版或 Host PID 执行链路。
 cgroup-file-guard = ["dep:libbpf-rs"]
+# 候选会话模块默认关闭，不改变现有容器执行或旧 pins。
+cgroup-session-guard = ["cgroup-file-guard", "dep:socket2"]
 
 [dependencies]
 agentsight-enforcement-protocol = { path = "../enforcement-protocol" }
@@ -18,7 +20,9 @@ ctrlc = { workspace = true }
 env_filter = { workspace = true }
 libc = { workspace = true }
 libbpf-rs = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
 log = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
@@ -36,6 +40,14 @@ required-features = ["actplane"]
 [[example]]
 name = "cgroup_file_guard"
 required-features = ["cgroup-file-guard"]
+
+[[example]]
+name = "session_probe"
+required-features = ["cgroup-session-guard"]
+
+[[example]]
+name = "session_harness"
+required-features = ["cgroup-session-guard"]
 
 # Live audit-chain demo: a real file-delete denial must reach System Audit.
 [[example]]

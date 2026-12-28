@@ -25,6 +25,12 @@ fn main() -> anyhow::Result<()> {
         )?;
         return Ok(());
     }
+    // Only the holder can install session policies. Never report a healthy PID fallback.
+    if agentsight_enforcer::session_control::deployment_enabled()
+        .map_err(|error| anyhow::anyhow!(error.message))?
+    {
+        anyhow::bail!("AGENTSIGHT_SESSION_ENABLED requires an AGENTSIGHT_CGROUP_CONFIG holder");
+    }
     run(socket_path)
 }
 

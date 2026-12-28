@@ -6,6 +6,38 @@ use uuid::Uuid;
 
 mod audit;
 
+/// Resolve the explicit session opt-in before opening a backend or reading a carrier FD.
+///
+/// # Errors
+/// Reject an invalid switch or a request for a guard omitted from this build.
+pub fn deployment_enabled() -> Result<bool, RemoteError> {
+    let enabled = match std::env::var("AGENTSIGHT_SESSION_ENABLED").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("" | "0" | "false") => false,
+        Ok("1" | "true") => true,
+        _ => {
+            return Err(failure(
+                "invalid_request",
+                "AGENTSIGHT_SESSION_ENABLED must be 1, true, 0 or false",
+            ));
+        }
+    };
+    if enabled && !cfg!(feature = "cgroup-session-guard") {
+        return Err(failure(
+            "unsupported_environment",
+            "AGENTSIGHT_SESSION_ENABLED requires the cgroup-session-guard build feature",
+        ));
+    }
+    if !enabled
+        && (std::env::var_os("AGENTSIGHT_SESSION_CONFIG").is_some()
+            || std::env::var_os("AGENTSIGHT_SESSION_BOOTSTRAP_FD").is_some())
+    {
+        log::warn!(
+            "session protection disabled; ignoring session settings without AGENTSIGHT_SESSION_ENABLED=1"
+        );
+    }
+    Ok(enabled)
+}
+
 /// 内核后端必须先使旧授权失效，且在新规则完全提交后才能确认成功。
 pub trait SessionKernel: Send {
     /// Advance pending FD handoffs only while the parent registration is live.

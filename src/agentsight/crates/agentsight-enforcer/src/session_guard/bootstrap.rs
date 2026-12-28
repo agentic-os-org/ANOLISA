@@ -36,19 +36,20 @@ struct Acknowledgement {
 
 impl NativeSessionKernel {
     /// Enable the configured private listener or the preconnected test fixture.
-    /// Omitting both environment variables leaves the session guard disabled.
+    /// Ignore shared deployment settings unless the holder explicitly opts in.
     pub fn from_deployment_env() -> Result<Option<Self>, RemoteError> {
-        let config = std::env::var_os("AGENTSIGHT_SESSION_CONFIG");
-        let fd = std::env::var_os("AGENTSIGHT_SESSION_BOOTSTRAP_FD");
-        if config.is_none() && fd.is_none() {
+        if !crate::session_control::deployment_enabled()? {
             return Ok(None);
         }
-        let config = config.ok_or_else(|| {
-            failure(
-                "invalid_request",
-                "session bootstrap requires private instance configuration",
-            )
-        })?;
+        let fd = std::env::var_os("AGENTSIGHT_SESSION_BOOTSTRAP_FD");
+        let config = std::env::var_os("AGENTSIGHT_SESSION_CONFIG")
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                failure(
+                    "invalid_request",
+                    "AGENTSIGHT_SESSION_ENABLED requires AGENTSIGHT_SESSION_CONFIG",
+                )
+            })?;
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)

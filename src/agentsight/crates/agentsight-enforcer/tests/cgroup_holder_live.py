@@ -111,6 +111,9 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
     try:
         resource.setrlimit(resource.RLIMIT_MEMLOCK, (64 * 1024 * 1024, 64 * 1024 * 1024))
         env = dict(os.environ, AGENTSIGHT_CGROUP_CONFIG=str(config), AGENTSIGHT_ENFORCER_SOCKET=str(path))
+        # Shared deployment settings must not opt a plain cgroup holder into sessions.
+        env.pop('AGENTSIGHT_SESSION_ENABLED', None)
+        env.update(AGENTSIGHT_SESSION_CONFIG=str(run / 'absent.json'), AGENTSIGHT_SESSION_BOOTSTRAP_FD='invalid')
         with (run / 'holder.log').open('w') as log:
             parent = subprocess.Popen([str(binary)], stdout=log, stderr=log, env=env)
         last_worker = wait_for_worker()
@@ -124,6 +127,10 @@ def verify(binary, hierarchy='v1_memory', mount_root=Path('/sys/fs/cgroup/memory
                forged.returncode > 0 and not invalid_socket.exists())
         record('separate_holder_and_worker', {'holder': parent.pid, 'worker': last_worker}, parent.pid != last_worker)
         caps = call({'command': 'get_capabilities'})
+        session = call({'command': 'session', 'params': {'command': 'get_capabilities'}})
+        coverage = session['Ok']['data']['data']['data']
+        record('session_settings_ignored_by_default', coverage,
+               not coverage['file_syscalls'] and not coverage['shell_inheritance'])
         fields = caps['Ok']['data']['data']
         record('process_recovery_not_sidecar_recovery', caps,
                fields['enforcer_restart_recovery'] and not fields['pinned_restart_recovery']

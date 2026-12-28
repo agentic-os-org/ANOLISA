@@ -13,6 +13,8 @@ mod event_hub;
 mod mock;
 mod service;
 pub mod session_control;
+#[cfg(feature = "cgroup-session-guard")]
+pub mod session_guard;
 
 #[cfg(feature = "actplane")]
 pub use actplane::{ActPlaneBackend, compile_credential_exfiltration_policy};
