@@ -327,8 +327,10 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         if _NEW_FILE_RE.match(line) or _DEV_NULL_OLD_RE.match(line):
             is_created = True
             continue
-        if line.startswith("+++ b/"):
-            plus_dest = _unquote_git_path(line[6:].split("\t", 1)[0])
+        if line.startswith("+++ "):
+            plus_path = _unquote_git_path(line[4:].split("\t", 1)[0])
+            if plus_path.startswith("b/"):
+                plus_dest = plus_path[2:]
             continue
 
     if not is_created:
@@ -337,7 +339,7 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         return relocated_dest
     if plus_dest is not None:
         return plus_dest
-    diff_header = _DIFF_HEADER_RE.match(header_lines[0])
+    diff_header = _DIFF_HEADER_RE.match(header_lines[0]) or _QUOTED_DIFF_HEADER_RE.match(header_lines[0])
     if diff_header:
         return _unquote_git_path(diff_header.group(2))
     return None
