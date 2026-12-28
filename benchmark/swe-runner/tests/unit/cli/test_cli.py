@@ -62,6 +62,20 @@ def test_run_requires_agent():
     assert result.exit_code != 0
 
 
+@pytest.mark.parametrize("value", ["", "5", "0:1:2", "0:end"])
+def test_run_rejects_invalid_slice_before_setup(value: str) -> None:
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--slice", value])
+
+    assert result.exit_code == 1
+    assert "Error:" in result.output and "slice_range" in result.output
+    logging.assert_not_called()
+    session.assert_not_called()
+
+
 def test_run_invalid_agent():
     with patch(
         "swe_runner.cli_commands.RunSession.execute",
