@@ -163,6 +163,33 @@ def _mapped(tmp_path):
     return run
 
 
+@pytest.mark.parametrize("trial", [0, 1, 2])
+def test_worker_mapping_needs_a_unique_positive_trial(tmp_path, trial):
+    run = _mapped(tmp_path)
+    mapping = run / "session_map.json"
+    data = json.loads(mapping.read_bytes())
+    session = f"sessions/T001_t{trial}_other.session.jsonl"
+    trace = "T001_other.jsonl"
+    _session(run / session, tokens=22)
+    _trace(run / trace, tokens=22)
+    data["entries"].append({
+        "task_id": "T001", "trial": trial, "session_file": session, "trace_file": trace,
+    })
+    mapping.write_text(json.dumps(data), encoding="utf-8")
+
+    rows = {row["trial"]: row["status"] for row in _rows(run)}
+    if trial == 2:
+        assert rows == {"T001_converted": "ok", "T001_other": "ok"}
+        return
+    assert rows["T001_other"] == "missing_session"
+    assert rows[f"T001_t{trial}_other"] == "missing_trace"
+    if trial == 1:
+        assert rows["T001_converted"] == "missing_session"
+        assert rows["T001_t1_saved"] == "missing_trace"
+    else:
+        assert rows["T001_converted"] == "ok"
+
+
 def test_same_stem_pair_wins_over_a_stale_map(tmp_path):
     run = _mapped(tmp_path)
     _session(run / "sessions/T001_converted.session.jsonl", tokens=17)

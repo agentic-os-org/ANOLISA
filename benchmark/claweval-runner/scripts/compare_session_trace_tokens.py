@@ -394,6 +394,7 @@ def _join_worker_copies(
     # open original_session_path or resolve paths supplied by an archive.
     by_session: Counter[str] = Counter()
     by_trace: Counter[str] = Counter()
+    by_trial: Counter[tuple[str, int]] = Counter()
     candidates = []
     for item in entries:
         if not isinstance(item, dict):
@@ -406,7 +407,7 @@ def _join_worker_copies(
         if source not in sessions or target not in traces:
             continue
         task, trial = item.get("task_id"), item.get("trial")
-        if not isinstance(task, str) or not task or type(trial) is not int:
+        if not isinstance(task, str) or not task or type(trial) is not int or trial < 1:
             continue
         # Batch worker and converter choose independent random suffixes.
         if (
@@ -414,12 +415,15 @@ def _join_worker_copies(
             and traces[target][0].rsplit("_", 1)[0] == task
             and header_tasks.get(target, task) == task
         ):
-            candidates.append((source, target))
+            # A retry can leave two complete pairs with distinct filenames.
+            key = (task, trial)
+            by_trial[key] += 1
+            candidates.append((source, target, key))
 
     joined = []
     used = set()
-    for source, target in candidates:
-        if by_session[source] != 1 or by_trace[target] != 1:
+    for source, target, key in candidates:
+        if by_session[source] != 1 or by_trace[target] != 1 or by_trial[key] != 1:
             continue
         session_stem, session = sessions[source]
         trace_stem, trace = traces[target]
