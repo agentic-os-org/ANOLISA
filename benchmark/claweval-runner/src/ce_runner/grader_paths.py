@@ -165,9 +165,20 @@ def validate_grader_file_path(raw_path: str | os.PathLike[str], *, label: str, m
 def load_env_snapshot_file(raw_path: str | os.PathLike[str], *, label: str = "--env-snapshot") -> dict[str, Any]:
     """Validate and load a JSON object from ``--env-snapshot``."""
     snapshot_path = validate_grader_file_path(raw_path, label=label, must_exist=True)
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        # A repeated ID or nested exit code can hide a different trial or a
+        # timeout. Field names can include private paths and command lines.
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError(
+                f"Failed to read {label} {snapshot_path}: duplicate JSON field"
+            )
+        return record
+
     try:
         with open(snapshot_path, encoding="utf-8-sig") as handle:
-            payload = json.load(handle)
+            payload = json.load(handle, object_pairs_hook=unique_fields)
     except RecursionError as exc:
         raise ValueError(
             f"Failed to read {label} {snapshot_path}: JSON nesting exceeds the decoder limit"
