@@ -462,9 +462,9 @@ def _check_runner_wall_time(summary: dict, groups: list) -> float | None:
     total = 0.0
     for group in groups:
         for trial in group:
-            if "wall_time_s" not in trial:
+            seconds = trial.get("wall_time_s")
+            if seconds is None:
                 return None
-            seconds = trial["wall_time_s"]
             if (
                 type(seconds) not in (int, float)
                 or not 0 <= seconds <= sys.float_info.max
