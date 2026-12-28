@@ -539,6 +539,11 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+SWE-bench lowercases instance IDs in container names. When two submitted
+IDs differ only in case, use `--workers 1` or evaluate them with separate
+run IDs. Parallel evaluation rejects the pair before starting Docker
+so one worker cannot remove the other's container.
+
 Use one `model_name_or_path` per evaluation. SWE-bench names the combined
 report after the first model. To avoid attributing other models' results to
 it, the runner rejects missing, blank, non-string or differing model names

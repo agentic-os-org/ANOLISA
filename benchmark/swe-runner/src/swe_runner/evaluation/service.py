@@ -563,6 +563,17 @@ def run_evaluation(
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
     _verify_report_model(predictions)
     instance_ids = list(predictions)
+    if config.workers > 1:
+        # SWE-bench reuses sweb.eval.<lowercase ID>.<run ID> across
+        # workers and removes any previous container with that name.
+        owners: dict[str, str] = {}
+        for instance_id in instance_ids:
+            owner = owners.setdefault(instance_id.lower(), instance_id)
+            if owner != instance_id:
+                raise PredictionInputError(
+                    f"Instances {owner!r} and {instance_id!r} share a SWE-bench container name. "
+                    "Use --workers 1 or evaluate them with separate run IDs."
+                )
 
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
