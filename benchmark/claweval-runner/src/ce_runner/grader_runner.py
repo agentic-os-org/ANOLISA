@@ -649,13 +649,45 @@ def _publish_graded_trace(
 
 # The pinned get endpoints report a missing record under HTTP 200. Graders
 # count successful reads and recovery by status alone, even on regrades.
+_NODE_WARNING_RE = re.compile(
+    r"^\(node:\d+\) (?:\[DEP\d+\] )?[A-Za-z]+Warning: .*$"
+)
+_NODE_TRACE_WARNING_RE = re.compile(
+    r"^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)$"
+)
+
+
 def _response_object(body: Any) -> dict | None:
-    if isinstance(body, str):
-        try:
-            body = json.loads(body)
-        except (ValueError, RecursionError):
-            return None
-    return body if isinstance(body, dict) else None
+    if isinstance(body, dict):
+        return body
+    if not isinstance(body, str):
+        return None
+    try:
+        parsed = json.loads(body)
+    except (ValueError, RecursionError):
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    warnings = 0
+    while lines and (
+        _NODE_WARNING_RE.match(lines[0].lstrip())
+        or _NODE_TRACE_WARNING_RE.match(lines[0].lstrip())
+    ):
+        warnings += 1
+        lines.pop(0)
+    if not warnings:
+        return None
+    payload = "\n".join(lines).strip()
+    if not payload:
+        return None
+    try:
+        parsed = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 _LOOKUP_RESOURCES = {
