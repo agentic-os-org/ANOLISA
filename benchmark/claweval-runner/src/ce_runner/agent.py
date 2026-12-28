@@ -141,7 +141,7 @@ def _gateway_credentials() -> tuple[int, str]:
     from .infra import _config_object, _gateway_settings
 
     try:
-        with open(_resolve_agent_openclaw_config(), encoding="utf-8") as f:
+        with open(_resolve_agent_openclaw_config(), encoding="utf-8-sig") as f:
             config = json.load(f)
     except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"cannot read OpenClaw config ({type(exc).__name__})") from exc
