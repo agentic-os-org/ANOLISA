@@ -28,6 +28,15 @@ LIMITATIONS = (
     "file.",
 )
 
+# Use skillfs explain escapes and cover Unicode line and paragraph separators.
+_TEXT_ESCAPES = {
+    code: rf"\u{{{code:x}}}"
+    for code in (*range(32), *range(0x7F, 0xA0), 0x2028, 0x2029)
+}
+_TEXT_ESCAPES.update(
+    str.maketrans({"\\": r"\\", "\n": r"\n", "\r": r"\r", "\t": r"\t"})
+)
+
 
 class ReportError(ValueError):
     """A report field needed for comparison is missing or malformed."""
@@ -680,7 +689,7 @@ def render_text(result: dict[str, Any]) -> str:
     lines.append("Next steps:")
     for item in result["next_steps"]:
         lines.append(f"  - {item}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(line.translate(_TEXT_ESCAPES) for line in lines) + "\n"
 
 
 def build_parser() -> argparse.ArgumentParser:
