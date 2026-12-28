@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+resolve_script_dir() {
+  local source="$1" dir target
+  while [ -L "$source" ]; do
+    dir="$(CDPATH= cd -- "$(dirname -- "$source")" && pwd)"
+    target="$(readlink "$source")"
+    case "$target" in
+      /*) source="$target" ;;
+      *) source="$dir/$target" ;;
+    esac
+  done
+  CDPATH= cd -- "$(dirname -- "$source")" && pwd
+}
+
+# Follow a symlinked wrapper to the directory that holds the installer.
+SCRIPT_DIR="$(resolve_script_dir "${BASH_SOURCE[0]}")"
 
 # bash's [:space:] is locale-dependent: under LC_ALL=C it matches ASCII
 # whitespace only, while the Python side trims with locale-independent
