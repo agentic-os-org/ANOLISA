@@ -64,9 +64,15 @@ def read_predictions(path):
     for key, record in doc.items() if isinstance(doc, dict) else enumerate(doc):
         if not isinstance(record, dict):
             raise ReportError("L4 predictions 记录必须是对象")
-        iid = key if isinstance(doc, dict) else record.get("instance_id")
-        if not isinstance(iid, str) or not iid.strip() or iid in submitted:
-            raise ReportError("L4 predictions 任务 ID 缺失、重复或格式错误")
+        nested = record.get("instance_id")
+        if isinstance(doc, dict):
+            iid = nested if isinstance(nested, str) and nested else key
+        else:
+            iid = nested
+        if not isinstance(iid, str) or not iid.strip():
+            raise ReportError("L4 predictions 任务 ID 缺失或格式错误")
+        if iid in submitted:
+            raise ReportError(f"L4 predictions 任务 ID 重复或冲突: {iid}")
         submitted.add(iid)
     return submitted, hashlib.sha256(raw).hexdigest()
 
@@ -97,7 +103,22 @@ def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
     if not set(resolved) <= submitted:
+        if selected is not None and not submitted <= selected:
+            raise ReportError("L4 predictions 包含选定任务集之外的任务")
         raise ReportError("L4 评分将未提交预测的任务标记为已解决")
+    error_ids = report.get("error_ids") or []
+    if (
+        not isinstance(error_ids, list)
+        or not all(isinstance(iid, str) and iid for iid in error_ids)
+        or len(set(error_ids)) != len(error_ids)
+    ):
+        raise ReportError("L4 评分报告 error_ids 格式错误")
+    if not set(error_ids) <= selected:
+        raise ReportError("L4 评分报告 error_ids 与选定任务集不一致")
+    if set(error_ids) & set(resolved):
+        raise ReportError("L4 评分报告 resolved_ids 与 error_ids 冲突")
+    if set(error_ids) & submitted:
+        return None
     return sorted(resolved)
 
 
