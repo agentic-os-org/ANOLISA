@@ -644,7 +644,7 @@ check_git() {
                 ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
                     log_info "  sudo apt update && sudo apt install git"
                     ;;
-                fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+                fedora|rhel|centos|rocky|almalinux|alma|alinux|anolis|amzn|ol|oracle|scientific|cloudlinux)
                     log_info "  sudo dnf install git"
                     ;;
                 arch|manjaro|endeavouros|garuda|artix|arcolinux)
@@ -1005,7 +1005,7 @@ install_system_packages() {
     case "$DISTRO" in
         ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
             pkg_install="apt install -y" ;;
-        fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+        fedora|rhel|centos|rocky|almalinux|alma|alinux|anolis|amzn|ol|oracle|scientific|cloudlinux)
             pkg_install="dnf install -y" ;;
         arch|manjaro|endeavouros|garuda|artix|arcolinux)
             pkg_install="pacman -S --noconfirm" ;;
@@ -1099,7 +1099,7 @@ show_manual_install_hint() {
             case "$DISTRO" in
                 ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
                     log_info "  sudo apt install $pkg" ;;
-                fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+                fedora|rhel|centos|rocky|almalinux|alma|alinux|anolis|amzn|ol|oracle|scientific|cloudlinux)
                     log_info "  sudo dnf install $pkg" ;;
                 arch|manjaro|endeavouros|garuda|artix|arcolinux)
                     log_info "  sudo pacman -S $pkg" ;;
@@ -2125,7 +2125,7 @@ install_node_deps() {
                     log_warn "Playwright browser installation failed — browser tools will not work."
                 fi
                 ;;
-            fedora|rhel|centos|rocky|alma|almalinux|alinux|amzn|ol|oracle|scientific|cloudlinux)
+            fedora|rhel|centos|rocky|alma|almalinux|alinux|anolis|amzn|ol|oracle|scientific|cloudlinux)
                 log_warn "Playwright does not support automatic dependency installation on RPM-based systems."
                 log_info "Install Chromium system dependencies manually before using browser tools:"
                 log_info "  sudo dnf install nss atk at-spi2-core cups-libs libdrm libxkbcommon mesa-libgbm pango cairo alsa-lib"
@@ -2621,7 +2621,7 @@ print_success() {
                 echo "install ripgrep: brew install ripgrep" ;;
             ubuntu|debian|raspbian|linuxmint|pop|elementary|zorin|kali|parrot|neon|devuan|mx|deepin)
                 echo "install ripgrep: sudo apt install ripgrep" ;;
-            fedora|rhel|centos|rocky|almalinux|alma|alinux|amzn|ol|oracle|scientific|cloudlinux)
+            fedora|rhel|centos|rocky|almalinux|alma|alinux|anolis|amzn|ol|oracle|scientific|cloudlinux)
                 echo "install ripgrep: sudo dnf install ripgrep" ;;
             arch|manjaro|endeavouros|garuda|artix|arcolinux)
                 echo "install ripgrep: sudo pacman -S ripgrep" ;;

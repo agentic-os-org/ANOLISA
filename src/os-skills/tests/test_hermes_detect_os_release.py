@@ -112,6 +112,8 @@ class HermesDetectOsReleaseTests(unittest.TestCase):
         cases = [
             ("double_quoted", b'NAME="Ubuntu"\nID="ubuntu"\nID_LIKE=debian\n', "ubuntu"), ("single_quoted", b"ID='debian'\nVERSION_ID='12'\n", "debian"),
             ("unquoted_crlf", b"ID=arch\r\nID_LIKE=linux\r\n", "arch"), ("quoted_with_trailing_spaces_crlf", b'ID="almalinux"  \r\nID_LIKE="rhel fedora"\r\n', "almalinux"),
+            ("anolis_8_rpm_id_like", b'NAME="Anolis OS"\nID="anolis"\nID_LIKE="rhel fedora centos"\nVERSION_ID="8.9"\n', "anolis"),
+            ("anolis_23_fedora_id_like", b'NAME="Anolis OS"\nID="anolis"\nID_LIKE="fedora"\nVERSION_ID="23"\n', "anolis"),
             ("trailing_line_without_newline_eof", b'NAME="Alpine Linux"\nID=alpine', "alpine"), ("ignores_comments_and_keeps_last_id", b'ID="first"\n# ID="commented"\nID=\'second\'\n', "second"),
             ("strips_only_matching_outer_quotes", b'ID="\'quoted\'"\n', "'quoted'"), ("preserves_single_quote_character_literally", b'ID="\n', '"'),
         ]
