@@ -25,7 +25,7 @@ python3 scripts/json_get.py '.SnapshotId' <<< "$JSON"
 
 `json_get.py` 只按点号路径读取对象字段，不使用 `eval`；缺少字段、路径为空或中间值不是对象时会输出错误并以非零状态退出。详细说明见 `references/json-get-helper.md`。
 
-从 `backup-restore` 技能目录运行下方的快照创建脚本。脚本使用 Python 3 和 `scripts/ecs_snapshot_id.py` 核对 [CreateSnapshot 响应](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createsnapshot)。只有命令成功且响应中有明确的 `s-` 开头的快照 ID 时，脚本才报告已提交。若无法确认，请先按云盘和快照名称核对状态，避免重复提交。
+从 `backup-restore` 技能目录运行下方的快照创建脚本。脚本使用 Python 3 和 `scripts/ecs_snapshot_id.py` 核对 [CreateSnapshot 响应](https://help.aliyun.com/zh/ecs/developer-reference/api-ecs-2014-05-26-createsnapshot)。只有命令成功且响应中有明确的 `s-` 开头的快照 ID 时，脚本才报告已提交；响应开头的 UTF-8 BOM 会被忽略。若无法确认，请先按云盘和快照名称核对状态，避免重复提交。
 
 ---
 

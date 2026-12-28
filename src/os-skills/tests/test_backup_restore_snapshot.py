@@ -118,6 +118,12 @@ class SnapshotInventoryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("s-valid", result.stdout)
 
+    def test_bom_prefixed_create_snapshot_reply_is_accepted(self) -> None:
+        result, calls = self.run_example(reply='\ufeff{"SnapshotId":"s-valid"}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("s-valid", result.stdout)
+
     def test_single_requires_success_and_an_unambiguous_id(self) -> None:
         for status, reply in (
             (9, '{"SnapshotId":"s-stale"}'),
