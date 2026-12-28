@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import errno
 import glob
 import hashlib
 import inspect
@@ -23,9 +24,10 @@ import json
 import logging
 import os
 import stat
+import sys
 import tarfile
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from io import BytesIO, StringIO
 from pathlib import Path, PurePosixPath
@@ -612,6 +614,40 @@ def _ensure_docker_host_for_rootless_context(
     logger.info("EVAL_DOCKER_HOST_ROOTLESS docker_host=%s", os.environ["DOCKER_HOST"])
 
 
+@contextmanager
+def _reserve_evaluation(output_dir: Path, run_id: str) -> Iterator[None]:
+    """Keep another evaluator from changing this run after the resume checks."""
+    # run.json and the dataset digest are shared across models and instances.
+    # Keep the lock outside the run: an empty log directory has special meaning
+    # to _check_local_dataset. Never unlink a lock another process may have open.
+    locks = output_dir / ".evaluation-locks"
+    try:
+        locks.mkdir(parents=True, exist_ok=True)
+        lock = (locks / run_id).open("a+b")
+    except OSError as exc:
+        raise PredictionInputError(f"Cannot open evaluation lock for run {run_id}: {exc}") from exc
+
+    with lock:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise PredictionInputError(
+                    f"Evaluation run {run_id} is already active in {output_dir}. "
+                    "Wait for it to finish or use a different --run-id."
+                ) from exc
+            raise PredictionInputError(f"Cannot lock evaluation run {run_id}: {exc}") from exc
+        yield
+
+
 def run_evaluation(
     preds_path: Path | str,
     output_dir: Path | str,
@@ -697,23 +733,36 @@ def run_evaluation(
     # that argument in run.json. Hash the literal file, not the pattern.
     dataset_name = glob.escape(source) if source.endswith(".parquet") else source
 
-    _verify_run_dataset(output_dir, run_id, dataset_name, split)
-    _verify_completed_patches(output_dir, run_id, predictions)
-    # Encode before binding the run to a dataset. Only the bytes are needed
-    # while reading the dataset, which may itself be a large JSON array.
-    payload = _encode_normalized_predictions(predictions, preds_path)
-    del predictions
-    _check_local_dataset(output_dir, run_id, source, split, set(instance_ids))
+    # SWE-bench checks for completed reports again during dispatch. Hold the
+    # run through its final report so those checks see the patch we verified.
+    with _reserve_evaluation(output_dir, run_id):
+        _verify_run_dataset(output_dir, run_id, dataset_name, split)
+        _verify_completed_patches(output_dir, run_id, predictions)
+        # Encode before binding the run to a dataset. Only the bytes are needed
+        # while reading the dataset, which may itself be a large JSON array.
+        payload = _encode_normalized_predictions(predictions, preds_path)
+        del predictions
+        _check_local_dataset(output_dir, run_id, source, split, set(instance_ids))
 
-    from swebench import run_evaluation as swebench_run_evaluation
+        from swebench import run_evaluation as swebench_run_evaluation
 
-    _install_swebench_rootless_copy_patch()
-    _ensure_docker_host_for_rootless_context()
+        _install_swebench_rootless_copy_patch()
+        _ensure_docker_host_for_rootless_context()
 
-    normalized_path = _save_normalized_predictions(output_dir, payload)
-    del payload
-    logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
+        normalized_path = _save_normalized_predictions(output_dir, payload)
+        del payload
+        logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
+        _dispatch_evaluation(swebench_run_evaluation, config, output_dir, dataset_name, instance_ids, normalized_path)
 
+
+def _dispatch_evaluation(
+    swebench_run_evaluation: Callable[..., Any],
+    config: EvaluationConfig,
+    output_dir: Path,
+    dataset_name: str,
+    instance_ids: list[str],
+    normalized_path: Path,
+) -> None:
     # swebench's entry point is not a stable API: 5.x dropped cache_level,
     # force_rebuild, clean and namespace, and passing any of them raises TypeError
     # before a single instance is evaluated. Filter against the installed signature
@@ -721,13 +770,13 @@ def run_evaluation(
     # up in the run log rather than as an unexplained result difference.
     candidate_kwargs = {
         "dataset_name": dataset_name,
-        "split": split,
+        "split": config.split,
         "instance_ids": instance_ids,
         "predictions_path": str(normalized_path),
-        "max_workers": workers,
-        "run_id": run_id,
-        "timeout": timeout,
-        "cache_level": cache_level,
+        "max_workers": config.workers,
+        "run_id": config.run_id,
+        "timeout": config.timeout,
+        "cache_level": config.cache_level,
         "force_rebuild": False,
         "clean": False,
         "open_file_limit": 4096,

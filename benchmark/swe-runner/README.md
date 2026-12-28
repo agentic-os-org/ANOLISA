@@ -734,6 +734,14 @@ If the runner cannot decode a saved `report.json` or finds duplicate fields,
 it cannot verify the verdict. Use a fresh `--run-id` to regrade the patches
 and keep the original run directory for inspection.
 
+Only one `evaluate` process can use a given run ID in the same output
+directory at a time. A competing evaluation stops before reading saved
+verdicts or publishing predictions. Wait for the first command to finish
+or choose another `--run-id`. Runs with different IDs can proceed in
+parallel. The files under `evaluate/.evaluation-locks/` stay in place
+after exit. The operating system releases the lock when the process exits.
+Leave those files in place while evaluations are running.
+
 When reusing `--run-id`, keep the same patch for each completed instance.
 SWE-bench skips instances with a saved `report.json`. Before publishing new
 predictions, the runner compares each such instance's `patch.diff` with the
