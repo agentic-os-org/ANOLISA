@@ -63,11 +63,11 @@ detect_debian_architecture() {
     printf '%s\n' "$arch"
 }
 
-# Check whether a Debian package is fully installed for the native architecture
-# or architecture-independent ("all").
+# Check whether a single Debian package is fully installed for the native
+# architecture or architecture-independent ("all").
 # A hold changes the requested action, not the installed state.
 # Multi-Arch packages can return one status row per architecture.
-is_dpkg_package_installed() {
+_is_single_dpkg_package_installed() {
     local pkg="$1" deb_arch="$2" status arch flag state
     status=$(dpkg-query -W -f='${Architecture} ${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) || return 1
     while read -r arch flag state; do
@@ -75,6 +75,21 @@ is_dpkg_package_installed() {
             return 0
         fi
     done <<< "$status"
+    return 1
+}
+
+# Check whether a required Debian dependency is satisfied.
+# Ubuntu 20.04/22.04 and Debian 11 provide pahole inside dwarves, while
+# Debian 12+ and Ubuntu 23.04+ split the binaries into pahole with dwarves
+# as a transitional package; accept either when verifying dwarves.
+is_dpkg_package_installed() {
+    local pkg="$1" deb_arch="$2"
+    if _is_single_dpkg_package_installed "$pkg" "$deb_arch"; then
+        return 0
+    fi
+    if [ "$pkg" = dwarves ] && _is_single_dpkg_package_installed pahole "$deb_arch"; then
+        return 0
+    fi
     return 1
 }
 
@@ -93,13 +108,15 @@ contains_package() {
 
 # The module installer also needs Kbuild for the running kernel. A source
 # build uses its own tree and can run without matching host headers.
-# The calling scripts consume the package arrays.
+# Ubuntu 20.04/22.04 and Debian 11 only provide dwarves (not standalone pahole),
+# while Debian 12+ and Ubuntu 23.04+ keep dwarves as a transitional package for
+# pahole. The calling scripts consume the package arrays.
 # shellcheck disable=SC2034
 set_apt_package_lists() {
     PACKAGES=(gcc g++ make binutils flex bison libelf-dev libssl-dev
-              libncurses-dev bc pahole perl python3 kmod)
+              libncurses-dev bc dwarves perl python3 kmod)
     KERNEL_PACKAGES=("linux-headers-$KERNEL_VER")
-    COMMON_PACKAGES=("${PACKAGES[@]}" python3-dev git ccache dwarves wget curl)
+    COMMON_PACKAGES=("${PACKAGES[@]}" python3-dev git ccache wget curl)
 }
 
 # Alinux4 provides elfutils-libelf-devel and dwarves (which provides pahole),

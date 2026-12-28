@@ -46,7 +46,7 @@ lifecycle: production
 
 在 `kernel-dev` 目录中运行以下命令。Debian 和 Ubuntu 使用 `dpkg-query` 检查软件包，
 使用 `apt-get` 更新索引并安装依赖。Alinux4 使用 `rpm` 检查软件包，使用 `dnf` 或 `yum` 安装依赖。
-`setup.sh`、`install-deps.sh`、`check-env.sh` 与 `verify-env.sh` 共用 `scripts/packages.sh` 的包管理器检测、软件包列表与安装/重装命令，在 Alinux4、Debian 和 Ubuntu 上均可配置并验证依赖与编译环境（非 Alinux 主机运行 `setup.sh` 时仍会先提示确认）。
+`setup.sh`、`install-deps.sh`、`check-env.sh` 与 `verify-env.sh` 共用 `scripts/packages.sh` 的包管理器检测、软件包列表与安装/重装命令，在 Alinux4、Debian 和 Ubuntu 上均可配置并验证依赖与编译环境（非 Alinux 主机运行 `setup.sh` 时仍会先提示确认）。在 Debian 和 Ubuntu 上，安装脚本统一安装 `dwarves`（兼容 Debian 11 / Ubuntu 20.04/22.04，并在 Debian 12+ / Ubuntu 23.04+ 上通过过渡包拉取 `pahole`），`check-env.sh` 与 `verify-env.sh` 检查 `dwarves` 时同时认可已安装的 `dwarves` 或 `pahole`。
 
 ```bash
 sudo ./scripts/install-deps.sh
