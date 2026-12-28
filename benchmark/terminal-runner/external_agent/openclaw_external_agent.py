@@ -989,7 +989,19 @@ class OpenClawExternalAgent(BaseAgent):
 
         self._harbor_container_id = container_id
 
-        returncode, stdout, stderr = await self._run_openclaw(["openclaw", "--version"], {})
+        # Apply the same subprocess guards during setup without passing
+        # unrelated trial settings (such as provider keys) to the probe.
+        limits = {
+            key: self._extra_env[key]
+            for key in (
+                "OPENCLAW_TIMEOUT",
+                "OPENCLAW_NO_OUTPUT_TIMEOUT",
+                "OPENCLAW_MAX_STDOUT_BYTES",
+                "OPENCLAW_MAX_STDERR_BYTES",
+            )
+            if key in self._extra_env
+        }
+        returncode, stdout, stderr = await self._run_openclaw(["openclaw", "--version"], limits)
         if returncode != 0:
             raise RuntimeError(
                 "openclaw not available on host\n"
