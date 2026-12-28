@@ -185,7 +185,7 @@ def check_gateway(config_path: str) -> int:
     try:
         resolved = _expand_openclaw_path(config_path, label="config_path")
         _validate_config_target(resolved, config_path)
-        with open(resolved, encoding="utf-8") as f:
+        with open(resolved, encoding="utf-8-sig") as f:
             gateway = _gateway_settings(json.load(f))
         if "port" not in gateway:
             raise ValueError("missing gateway.port")
@@ -230,7 +230,7 @@ def restart_gateway(config_path: str, gateway_port: int):
     if not os.path.dirname(config_path_str):
         config_path_str = os.path.abspath(config_path_str)
     try:
-        with open(config_path_str, encoding="utf-8") as f:
+        with open(config_path_str, encoding="utf-8-sig") as f:
             config = json.load(f)
     except RecursionError:
         raise RuntimeError(

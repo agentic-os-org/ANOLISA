@@ -84,6 +84,28 @@ def test_check_gateway_bypasses_proxy(tmp_path, loopback):
     assert received == [("GET", "/health")]
 
 
+def test_check_gateway_accepts_bom_prefixed_config(tmp_path, loopback):
+    port, received = loopback
+    path = tmp_path / "openclaw.json"
+    path.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps({"gateway": {"port": port}}).encode("utf-8")
+    )
+    assert infra.check_gateway(str(path)) == port
+    assert received == [("GET", "/health")]
+
+
+def test_restart_gateway_accepts_bom_prefixed_config(tmp_path, loopback, restart):
+    port, received = loopback
+    path = tmp_path / "openclaw.json"
+    path.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps({"gateway": {"mode": "local"}}).encode("utf-8")
+    )
+    assert infra.restart_gateway(str(path), port) is True
+    assert received == [("GET", "/health")]
+
+
 def test_restart_poll_bypasses_proxy(tmp_path, loopback, restart):
     port, received = loopback
     path = tmp_path / "openclaw.json"
