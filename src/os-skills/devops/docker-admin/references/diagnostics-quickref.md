@@ -12,6 +12,7 @@ production hosts at any time.
 | `bash -o pipefail -c 'docker system df -v \| sed -n 1,80p'` | Per-image / per-container / per-volume detail (bounded; keeps Docker's exit status) |
 | `docker ps` | Running containers |
 | `docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'` | All containers with exit status |
+| `docker network ls --filter type=custom` | Custom networks a `docker system prune` can remove |
 
 ## Single container
 

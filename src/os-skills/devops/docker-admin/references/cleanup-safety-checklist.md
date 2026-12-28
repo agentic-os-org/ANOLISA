@@ -18,6 +18,10 @@ return to read-only diagnostics.
       (exit state can be incident evidence)
 - [ ] Dangling images are build intermediates, not images referenced
       directly by `docker run <image-id>`
+- [ ] Custom networks and their endpoints were listed
+      (`docker network ls --filter type=custom` plus the per-ID
+      `docker network inspect` loop) before a system prune, which also
+      removes unused custom networks
 - [ ] Scope bounded with `--filter until=...` only where the subcommand
       supports it (container / image / network prune; builder prune uses
       `until=24h`) - volume prune has no time filter

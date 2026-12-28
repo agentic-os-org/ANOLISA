@@ -307,6 +307,92 @@ class InventoryListingFailureTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "continued\n")
 
 
+class NetworkInventoryTests(unittest.TestCase):
+    """Every plan lists custom networks and their endpoints before pruning."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.planner = _load_planner()
+
+    def test_every_plan_lists_custom_networks_and_endpoints(self) -> None:
+        for until in (None, "24h"):
+            for volumes in (False, True):
+                with self.subTest(until=until, volumes=volumes):
+                    inventory = self.planner.build_plan(
+                        until=until, volumes=volumes
+                    )["inventory"]
+                    for command in self.planner.NETWORK_INVENTORY:
+                        self.assertIn(command, inventory)
+                    inspect = next(
+                        command
+                        for command in inventory
+                        if "docker network inspect" in command
+                    )
+                    for field in (
+                        "{{.Name}}",
+                        "{{.Created}}",
+                        "{{.Driver}}",
+                        "{{.Scope}}",
+                        "{{.Internal}}",
+                        "{{.Attachable}}",
+                        "{{len .Containers}}",
+                    ):
+                        self.assertIn(field, inspect)
+
+    def test_network_review_notes_cover_bounded_and_unbounded_plans(self) -> None:
+        for until in (None, "24h"):
+            with self.subTest(until=until):
+                rendered = self.planner.render_plan(
+                    self.planner.build_plan(until=until)
+                )
+                self.assertIn("# Network review", rendered)
+                self.assertIn("also removes unused custom networks", rendered)
+                self.assertIn(
+                    "docker network prune --filter until=<timestamp>", rendered
+                )
+
+    def test_network_inspect_loop_runs_under_sh(self) -> None:
+        command = next(
+            item
+            for item in self.planner.NETWORK_INVENTORY
+            if "docker network inspect" in item
+        )
+        for ls_status, inspect_status in ((0, 0), (0, 7), (7, 0)):
+            with self.subTest(ls_status=ls_status, inspect_status=inspect_status):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake = Path(tmp) / "docker"
+                    fake.write_text(
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = network ] && [ \"$2\" = ls ]; then\n"
+                        "  printf 'net-1\\nnet-2\\n'\n"
+                        "  exit \"$FAKE_LS_STATUS\"\n"
+                        "fi\n"
+                        "printf 'inspected=%s\\n' \"$5\"\n"
+                        "exit \"$FAKE_INSPECT_STATUS\"\n",
+                        encoding="utf-8",
+                    )
+                    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+                    env = dict(os.environ)
+                    env["PATH"] = tmp + os.pathsep + env.get("PATH", "")
+                    env["FAKE_LS_STATUS"] = str(ls_status)
+                    env["FAKE_INSPECT_STATUS"] = str(inspect_status)
+                    result = subprocess.run(
+                        ["/bin/sh", "-ec", command + "\nprintf 'continued\\n'"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                expected_status = ls_status or inspect_status
+                self.assertEqual(result.returncode, expected_status, result.stderr)
+                self.assertEqual("continued" in result.stdout, expected_status == 0)
+                if expected_status == 0:
+                    self.assertEqual(
+                        result.stdout.splitlines(),
+                        ["inspected=net-1", "inspected=net-2", "continued"],
+                    )
+
+
 class PrunePlanCliTests(unittest.TestCase):
     def run_cli(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(

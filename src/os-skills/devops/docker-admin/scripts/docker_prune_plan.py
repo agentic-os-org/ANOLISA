@@ -39,13 +39,46 @@ TIMESTAMP_RE = re.compile(
 )
 UNIX_RE = re.compile(r"^([0-9]{9,})(?:\.[0-9]{1,9})?\Z")
 
+_NETWORK_INSPECT_FORMAT = (
+    "{{.Name}} created={{.Created}} driver={{.Driver}} scope={{.Scope}} "
+    "internal={{.Internal}} attachable={{.Attachable}} "
+    "endpoints={{len .Containers}}"
+)
+_NETWORK_INSPECT_LOOP = (
+    "(ids=$(docker network ls --filter type=custom -q) || exit $?; "
+    "for id in $ids; do docker network inspect --format '%s' \"$id\" || exit $?; done)"
+    % _NETWORK_INSPECT_FORMAT
+)
+NETWORK_INVENTORY = (
+    "docker network ls --filter type=custom --format '{{.ID}}\\t{{.Name}}\\t{{.Driver}}\\t{{.Scope}}'",
+    _NETWORK_INSPECT_LOOP,
+)
+
 INVENTORY_COMMANDS = [
     "docker system df",
     "bash -o pipefail -c 'docker system df -v | sed -n 1,80p'",
     "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Image}}'",
     "bash -o pipefail -c \"docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | sed -n 1,50p\"",
+    *NETWORK_INVENTORY,
 ]
 VOLUME_INVENTORY = "docker volume ls --format '{{.Name}}\\t{{.Driver}}'"
+
+
+def _network_review_notes():
+    """Explain why custom networks need review before a system prune."""
+    return (
+        "# `docker system prune` also removes unused custom networks.",
+        "# The inspect loop above reports each custom network's endpoints;",
+        "# confirm no endpoint is still needed before pruning.",
+        "# `docker network prune --filter until=<timestamp>` bounds network removal.",
+    )
+
+
+def _append_network_review(lines):
+    """Add the network review guidance immediately after the inventory."""
+    lines.append("")
+    lines.append("# Network review")
+    lines.extend(_network_review_notes())
 
 
 def _volume_inventory_commands():
@@ -214,6 +247,7 @@ def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
 def render_plan(plan):
     lines = ["# 1. Read-only inventory (show to the user before pruning)"]
     lines.extend(plan["inventory"])
+    _append_network_review(lines)
     _append_volume_review(lines, plan["volumes"])
     lines.append("")
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")

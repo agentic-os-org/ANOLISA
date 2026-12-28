@@ -168,6 +168,8 @@ Safety rules:
 docker system df                 # totals and reclaimable per object type
 bash -o pipefail -c 'docker system df -v | sed -n 1,80p'   # per-object detail - bounded, keeps Docker's exit status
 bash -o pipefail -c "docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | sed -n 1,50p"   # bounded on busy hosts
+docker network ls --filter type=custom --format '{{.ID}}\t{{.Name}}\t{{.Driver}}\t{{.Scope}}'   # custom networks a system prune can remove
+for id in $(docker network ls --filter type=custom -q); do docker network inspect --format '{{.Name}} created={{.Created}} driver={{.Driver}} scope={{.Scope}} internal={{.Internal}} attachable={{.Attachable}} endpoints={{len .Containers}}' "$id"; done   # endpoints per custom network
 docker volume ls --format '{{.Name}}\t{{.Driver}}'                    # all volumes with driver context
 docker volume ls --filter dangling=true --format '{{.Name}}\t{{.Driver}}' # unreferenced candidates
 ```
@@ -176,6 +178,12 @@ The bounded listings run under `pipefail` with `sed -n` instead of
 `| head`: `head` closes the pipe early (SIGPIPE) and its exit status hides
 a failing `docker system df -v` or `docker image ls`, so a script with
 `set -e` would continue with an incomplete inventory.
+
+`docker system prune` also removes unused custom networks, so list them
+and their endpoints before pruning. `docker network prune --filter
+until=<timestamp>` bounds network removal; the inspect loop reports each
+network's name, creation time, driver, scope, internal/attachable flags
+and endpoint count.
 
 An empty `docker volume ls` result is a successful inventory. The
 `dangling=true` result is a candidate list, not proof that a volume is
