@@ -665,6 +665,10 @@ SHA-256 of the current normalized predictions. If the file has changed,
 published `predictions.normalized.json`. Use a fresh `--output` directory to
 continue while you inspect the old snapshot.
 
+If `--predictions` reads `evaluate/predictions.normalized.json` in the chosen
+output directory, directly or through a symlink, `evaluate` still grades a
+separate snapshot but does not replace the latest file.
+
 Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
 `run.json`, the runner checks the resolved dataset and split before publishing
 predictions. Use a fresh ID if the grading source changes, if the runner

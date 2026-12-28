@@ -278,9 +278,7 @@ def build_evaluation_config(
     namespace: str | None = "swebench",
 ) -> EvaluationConfig:
     """Build validated evaluation options from CLI values."""
-    actual_run_id = (
-        run_id if run_id is not None else f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
-    )
+    actual_run_id = run_id if run_id is not None else f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     try:
         return EvaluationConfig.model_validate(
             {
@@ -345,13 +343,14 @@ def evaluate_patches_command(
     if not expanded_predictions.exists():
         raise CommandUsageError(f"Predictions file not found: {expanded_predictions}")
 
-    resolved_predictions = expanded_predictions.resolve()
-    _check_evaluation_log(evaluate_output, resolved_predictions, config.subset)
+    # Preserve the final symlink chain when checking whether publication would change it.
+    predictions_path = expanded_predictions.absolute()
+    _check_evaluation_log(evaluate_output, predictions_path, config.subset)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
     logger.info(
         "EVALUATE_START predictions=%s subset=%s split=%s output_root=%s output=%s workers=%s run_id=%s namespace=%s",
-        resolved_predictions,
+        predictions_path,
         config.subset,
         config.split,
         expanded_output,
@@ -361,7 +360,7 @@ def evaluate_patches_command(
         config.namespace,
     )
     run_patch_evaluation(
-        resolved_predictions,
+        predictions_path,
         evaluate_output,
         subset=config.subset,
         split=config.split,

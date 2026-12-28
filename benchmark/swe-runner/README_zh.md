@@ -583,6 +583,10 @@ SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型
 `evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
 
+如果 `--predictions` 直接或通过符号链接读取所选输出目录中的
+`evaluate/predictions.normalized.json`，`evaluate` 仍使用单独的快照评分，
+但不会替换这份最新预测文件。
+
 复用 `--run-id` 时，请保持数据集和分区不变。如果 SWE-bench 已保存 `run.json`，
 工具会在发布预测前核对解析后的数据集和分区。评测来源变化、`run.json` 无法读取
 或含有重复字段时，请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
