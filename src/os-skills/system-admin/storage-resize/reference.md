@@ -22,6 +22,7 @@ read_disk() (
   esac
 
   aliyun ecs DescribeDisks --RegionId "${REGION_ID:?missing region ID}" \
+    --MaxResults 50 --pager path=Disks.Disk \
     "${filters[@]}" | python3 -B -c '
 import json
 import re
