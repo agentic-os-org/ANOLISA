@@ -20,6 +20,7 @@ import os
 import stat
 import sys
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -186,3 +187,27 @@ def find_latest_batch_dir(trace_root: Path) -> Path | None:
             continue
     newest = max(candidates, key=lambda item: item[:3], default=None)
     return newest[3] if newest is not None else None
+
+class ExportBusyError(RuntimeError):
+    """Raised when another export already reserves the output directory."""
+
+
+@contextmanager
+def reserve_export_directory(output_dir: Path):
+    """Hold an exclusive, cross-platform writer reservation for one export."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    reservation = output_dir / ".export.lock"
+    try:
+        reservation.mkdir()
+    except FileExistsError as exc:
+        raise ExportBusyError(
+            f"another export is already in progress for {output_dir}; "
+            "retry after it finishes"
+        ) from exc
+    try:
+        yield reservation
+    finally:
+        try:
+            reservation.rmdir()
+        except OSError:
+            pass
