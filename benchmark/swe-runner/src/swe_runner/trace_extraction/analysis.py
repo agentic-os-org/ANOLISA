@@ -21,7 +21,7 @@ import stat
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from swe_runner.trace_extraction.helpers import (
     ExtractionError,
@@ -91,7 +91,7 @@ def _trace_identity(trace_file: Path) -> tuple[int, int] | Path:
     """Include hard links in alias detection where file IDs are available."""
     try:
         resolved = trace_file.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise ExtractionError(f"Cannot resolve trace file {trace_file}: {exc}") from exc
     try:
         info = resolved.stat()
@@ -197,17 +197,16 @@ def _json_counter_value(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _counter_from_mapping(value: Any) -> Counter[str]:
     if not isinstance(value, dict):
         return Counter()
     counter: Counter[str] = Counter()
     for raw_key, raw_value in value.items():
-        if (
-            isinstance(raw_key, str)
-            and isinstance(raw_value, int)
-            and not isinstance(raw_value, bool)
-            and raw_value >= 0
-        ):
+        if isinstance(raw_key, str) and _is_int(raw_value) and raw_value >= 0:
             counter[raw_key] += raw_value
     return counter
 
@@ -224,19 +223,21 @@ def _counter_from_row(row: dict[str, str | int], key: str) -> Counter[str]:
 
 def validate_trim_ratio(trim_ratio: float) -> None:
     """Check the tail fraction for both CLI requests and direct analysis calls."""
+    if isinstance(trim_ratio, bool) or not isinstance(trim_ratio, (int, float)):
+        raise ExtractionError("trim_ratio must be a number in [0, 0.5)")
     if not 0 <= trim_ratio < 0.5:
-        raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
+        raise ExtractionError("trim_ratio must be in [0, 0.5)")
 
 
 def _usage_samples(rows: list[dict[str, str | int]]) -> tuple[list[int], list[int], list[int], list[int]]:
     """Exclude diagnostic strings per field and only sum tokens from the same execution."""
-    step_counts = [row["total_steps"] for row in rows if isinstance(row["total_steps"], int)]
-    input_tokens_list = [row["total_input_tokens"] for row in rows if isinstance(row["total_input_tokens"], int)]
-    output_tokens_list = [row["total_output_tokens"] for row in rows if isinstance(row["total_output_tokens"], int)]
+    step_counts = [value for row in rows if _is_int(value := row["total_steps"])]
+    input_tokens_list = [value for row in rows if _is_int(value := row["total_input_tokens"])]
+    output_tokens_list = [value for row in rows if _is_int(value := row["total_output_tokens"])]
     total_tokens_list = [
-        row["total_input_tokens"] + row["total_output_tokens"]
+        input_count + output_count
         for row in rows
-        if isinstance(row["total_input_tokens"], int) and isinstance(row["total_output_tokens"], int)
+        if _is_int(input_count := row["total_input_tokens"]) and _is_int(output_count := row["total_output_tokens"])
     ]
     return step_counts, input_tokens_list, output_tokens_list, total_tokens_list
 
@@ -331,7 +332,7 @@ def analyze_trace_files(
         }
         if include_metrics:
             for field in _TRACE_NUMERIC_FIELDS:
-                values = [row[field] for row in rows if isinstance(row[field], int)]
+                values = [value for row in rows if _is_int(value := row[field])]
                 summary_row[f"avg_{field}"] = _format_metric(_mean(values))
             for field in _TRACE_COUNTER_FIELDS:
                 counter = grouped_counters[instance_id][field]

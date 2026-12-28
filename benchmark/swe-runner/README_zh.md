@@ -876,6 +876,11 @@ swe-runner analyze-traces \
 | `--run-metadata` | 无 | `run` 命令生成的 `run_metadata.json` |
 | `--dry-run` | 关闭 | 以 JSON 预览采集计划、trace 根目录和四个报告位置，包括 `planned_report_paths.model_summary_csv`。预览不会写入文件。 |
 
+通过 Python 调用 `analyze_trace_files` 时，`trim_ratio` 必须是 `[0, 0.5)` 范围内
+的有限数值。布尔值、数字字符串等无效类型会引发 `ExtractionError`。输入 trace 中
+用布尔值表示的 token 数、步数或数值指标会保留在逐条明细中，但不会按 `0` 或 `1`
+计入汇总。
+
 ## `swe-runner token-report`
 
 报告按原始实例 ID 统计，每个实例只计入当前 profile 的 SQLite 库。

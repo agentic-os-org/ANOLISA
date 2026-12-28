@@ -1035,6 +1035,12 @@ relative `./~/...` paths and literal spaces are preserved.
 | `--run-metadata` | none | `run_metadata.json` produced by `run` |
 | `--dry-run` | off | Preview the collection plan, trace root and all four report locations as JSON, including `planned_report_paths.model_summary_csv`. Writes no files. |
 
+Python callers of `analyze_trace_files` must pass a finite number in
+`[0, 0.5)` as `trim_ratio`. Invalid types, including booleans and numeric
+strings, raise `ExtractionError`. A boolean token count, step count, or
+numeric metric in an input trace stays visible in the per-trace detail but
+is not counted as `0` or `1` in the summary.
+
 ## `swe-runner token-report`
 
 The report counts one active SQLite store per original instance ID. After

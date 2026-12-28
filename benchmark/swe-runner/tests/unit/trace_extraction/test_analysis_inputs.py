@@ -16,11 +16,11 @@
 
 import json
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 import pytest
-
-from swe_runner.trace_extraction.analysis import analyze_trace_files
+from swe_runner.trace_extraction.analysis import _usage_samples, analyze_trace_files
 from swe_runner.trace_extraction.helpers import ExtractionError
 
 
@@ -97,18 +97,53 @@ def test_unreadable_trace_preserves_cause(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("selected", [False, True])
-def test_resolve_failure_reports_trace_filename(tmp_path: Path, selected: bool) -> None:
+@pytest.mark.parametrize("failure", [PermissionError("resolve denied"), RuntimeError("symlink loop")])
+def test_resolve_failure_reports_trace_filename(tmp_path: Path, selected: bool, failure: Exception) -> None:
     path = tmp_path / "case" / "trace.json"
     path.parent.mkdir()
     path.write_text("{}", encoding="utf-8")
     kwargs = {"trace_files": [path]} if selected else {}
 
-    with patch.object(Path, "resolve", side_effect=PermissionError("resolve denied")):
-        with pytest.raises(ExtractionError) as error:
-            analyze_trace_files(tmp_path, **kwargs)
+    with patch.object(Path, "resolve", side_effect=failure), pytest.raises(ExtractionError) as error:
+        analyze_trace_files(tmp_path, **kwargs)
 
     assert str(path) in str(error.value)
-    assert isinstance(error.value.__cause__, PermissionError)
+    assert error.value.__cause__ is failure
+
+
+@pytest.mark.parametrize("ratio", [False, True, None, "0.1", float("nan"), float("inf"), -0.1, 0.5])
+def test_invalid_trim_ratio_uses_analysis_error(tmp_path: Path, ratio: object) -> None:
+    with pytest.raises(ExtractionError, match="trim_ratio"):
+        analyze_trace_files(tmp_path, trim_ratio=cast(float, ratio))
+
+
+@pytest.mark.parametrize("digits", [400, 5000])
+def test_oversized_integer_trim_ratio_uses_analysis_error(tmp_path: Path, digits: int) -> None:
+    with pytest.raises(ExtractionError, match="trim_ratio"):
+        analyze_trace_files(tmp_path, trim_ratio=10**digits)
+
+
+def test_usage_samples_exclude_booleans_but_include_zero() -> None:
+    rows = [
+        {"total_steps": False, "total_input_tokens": True, "total_output_tokens": 8},
+        {"total_steps": 3, "total_input_tokens": 10, "total_output_tokens": False},
+        {"total_steps": 0, "total_input_tokens": 0, "total_output_tokens": 2},
+    ]
+    assert _usage_samples(rows) == ([3, 0], [10, 0], [8, 2], [2])
+
+
+def test_boolean_trace_measurements_stay_visible_without_affecting_means(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    case.mkdir()
+    fields = ("total_steps", "total_input_tokens", "total_output_tokens", "llm_turn_count")
+    for name, value in [("boolean", True), ("number", 8), ("zero", 0)]:
+        (case / f"trace-{name}.json").write_text(json.dumps(dict.fromkeys(fields, value)), encoding="utf-8")
+
+    details, (summary,) = analyze_trace_files(tmp_path, trim_ratio=0, include_metrics=True)
+
+    assert all(details[0][field] == "True" for field in fields)
+    assert summary["avg_steps"] == summary["avg_llm_turn_count"] == "4.00"
+    assert summary["avg_total_tokens"] == "8.00"
 
 
 def test_trace_root_must_be_a_directory(tmp_path: Path) -> None:
