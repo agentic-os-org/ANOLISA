@@ -871,6 +871,14 @@ def test_non_string_text_metadata_is_projected_as_empty_text(tmp_path, bad):
         ([{"type": "trace_end", "failure_modes": ["TimeoutError: private detail"]}], "trace_end.failure_modes"),
         ([{"type": "trace_start", "trace_id": "A"}] * 2, "second trace_start"),
         ([{"type": "trace_start"}] * 2, "second trace_start"),
+        (
+            [{"type": "trace_end"}, {"type": "message", "message": {"role": "user"}}],
+            "message after trace_end",
+        ),
+        (
+            [{"type": "trace_end"}, {"type": "grading_result"}, {"type": "tool_dispatch"}],
+            "tool_dispatch after trace_end",
+        ),
     ],
 )
 def test_invalid_trial_overrides_archived_grade(

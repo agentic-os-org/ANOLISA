@@ -907,3 +907,24 @@ def test_repeated_trace_start_keeps_counts_without_certifying_usage(
     del trace[2]
     _, recovered = _turn_report(tmp_path, session, trace, *flags)
     assert recovered["status"] == "ok"
+
+
+@pytest.mark.parametrize("flags", [(), ("--per-turn",)])
+@pytest.mark.parametrize("kind", ["message", "tool_dispatch", "media_load", "compact", "audit_snapshot"])
+def test_execution_after_end_invalidates_matching_counts(
+    tmp_path: Path, flags: tuple[str, ...], kind: str
+) -> None:
+    session = [_turn((3, 2))]
+    turn = _turn((3, 2), trace=True)
+    end = {"type": "trace_end", "total_tokens": 5, "total_turns": 1}
+    grade = {"type": "grading_result"}
+    before = [] if kind == "message" else [turn]
+    late = turn if kind == "message" else {"type": kind}
+    trace = [*before, end, grade, late]
+    summary, row = _turn_report(tmp_path, session, trace, *flags)
+    assert row["status"] == "insufficient_evidence"
+    assert (row["trace_input"], row["trace_output"]) == ("3", "2")
+    assert "  matched: 0\n" in summary
+
+    _, restored = _turn_report(tmp_path, session, [*before, late, end, grade, grade], *flags)
+    assert restored["status"] == "ok"

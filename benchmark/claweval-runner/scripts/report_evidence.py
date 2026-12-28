@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from trace_events import EXECUTION_EVENTS
 
 
 def _validate_task_id(task_id: str) -> str:
@@ -258,9 +259,12 @@ def load_grading_result(
                 if started:
                     raise InvalidTrialEvidence(f"second trace_start at line {number}")
                 started = True
-            if event.get("type") == "grading_result":
+            kind = event.get("type")
+            if trace_end is not None and kind in EXECUTION_EVENTS:
+                raise InvalidTrialEvidence(f"{kind} after trace_end at line {number}")
+            if kind == "grading_result":
                 grading = event
-            if event.get("type") == "trace_end":
+            if kind == "trace_end":
                 # Native runs write trace_end even when the loop raises.
                 # Older archives can still contain a grade for that attempt.
                 if event.get("failure_modes"):
