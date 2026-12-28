@@ -875,7 +875,10 @@ def _convert_guide(html: str) -> str:
     # In <your region>, CommonMark treats the second word as an HTML attribute.
     word = r"[A-Za-z][A-Za-z0-9-]*"
     placeholder = rf"(?!br(?:&gt;|>))/?{word}(?:[ \t\r\n]+{word})*"
-    has_placeholders = re.search(rf"&lt;{placeholder}&gt;", html)
+    # Decoded comments, declarations and tags with attributes can disappear
+    # as raw HTML. Keep URL and email autolinks outside this prefix match.
+    markup = rf"(?!br(?:&gt;|>))(?:[!?]|/?{word}(?=[ \t\r\n/]|&gt;|>))"
+    has_placeholders = re.search(rf"&lt;{markup}", html)
     if (
         "<pre" not in html and "<code" not in html and not heading_images
         and not has_labels and not table_markup and not has_scripts
@@ -887,7 +890,7 @@ def _convert_guide(html: str) -> str:
 
     def escape_placeholders(prose: str) -> str:
         # CommonMark reads a literal <instance-id> as a tag.
-        return re.sub(rf"<(?={placeholder}>)", "&lt;", prose)
+        return re.sub(rf"<(?={markup})", "&lt;", prose)
 
     # The parsed tags stay alive for this conversion only.
     ordered_numbers: dict[int, int] = {}

@@ -92,6 +92,31 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
                 if expected_code is not None:
                     self.assertIn(f'<code>{expected_code}</code>', rendered)
 
+    def test_literal_markup_in_prose_stays_visible(self) -> None:
+        try:
+            for package in ("markdownify", "requests", "bs4"):
+                importlib.import_module(package)
+            from bs4 import BeautifulSoup
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("Requires crawler dependencies and markdown-it-py")
+
+        crawler = _load_crawl_docs()
+        markdown = MarkdownIt().enable("table")
+        for body, expected in (
+            ("<p>Keep &lt;!-- note --&gt; here.</p>", "Keep <!-- note --> here."),
+            ('<p>&lt;?xml version="1.0"?&gt;</p>', '<?xml version="1.0"?>'),
+            ('<a href="/doc">Use &lt;item id="a"&gt;</a>', 'Use <item id="a">'),
+            ("<table><tr><td>&lt;option/&gt;</td></tr></table>", "<option/>"),
+            ('<p><code>&lt;item id="a"&gt;</code></p>', '<item id="a">'),
+            ("<p>Read<!-- omit --> <b>this</b>.</p>", "Read this."),
+        ):
+            with self.subTest(body=body):
+                page = f'<div class="markdown-body">{body}</div>'
+                content = crawler.extract_markdown(page, "/guide")["content"]
+                view = BeautifulSoup(markdown.render(content), "html.parser")
+                self.assertEqual(view.get_text().strip(), expected)
+
     def test_html_list_start_survives_commonmark(self) -> None:
         try:
             for package in ('markdownify', 'requests', 'bs4'):
