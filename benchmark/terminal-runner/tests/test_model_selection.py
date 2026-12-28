@@ -150,3 +150,33 @@ def test_trial_provider_skips_invalid_model_ids(runner: Any, tmp_path: Path, bad
         keep, {"id": "trial", "name": "trial", "api": "openai-completions"},
     ]
     assert host.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("host_key", [None, "", "host-key"])
+def test_env_configured_provider_retains_declared_model_protocol(
+    runner: Any, tmp_path: Path, host_key: str | None
+) -> None:
+    host = tmp_path / ".openclaw" / "openclaw.json"
+    host.parent.mkdir()
+    model = {"id": "trial", "name": "Trial", "api": "anthropic-messages", "maxTokens": 4096}
+    provider: dict[str, Any] = {"models": [model], "baseUrl": "https://host.invalid"}
+    if host_key is not None:
+        provider["apiKey"] = host_key
+    if not host_key:
+        provider["headers"] = {"X-Host-Only": "fixture"}
+    providers = {"custom": provider, "unused": {"models": [model]}}
+    original = json.dumps({"models": {"providers": providers}})
+    host.write_text(original, encoding="utf-8")
+    agent = runner.OpenClawExternalAgent(
+        model_name="custom/trial",
+        extra_env={"CUSTOM_BASE_URL": "https://trial.invalid", "CUSTOM_API_KEY": "fixture"},
+    )
+    agent._profile_name = "provider"
+    agent._run_openclaw = AsyncMock(return_value=(1, "", "fixture stopped after setup"))
+    result = asyncio.run(agent._run_agent_loop("task", object()))
+    profile = Path(result["openclaw_profile_dir"]) / "openclaw.json"
+    actual = json.loads(profile.read_text(encoding="utf-8"))["models"]["providers"]
+    assert actual == {
+        "custom": {"baseUrl": "https://trial.invalid", "apiKey": "fixture", "models": [model]}
+    }
+    assert host.read_text(encoding="utf-8") == original
