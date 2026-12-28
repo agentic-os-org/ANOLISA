@@ -55,6 +55,14 @@ aliyun() {
     printf 'CALL\t%s\n' "$*" >&3
     case "$2" in
         DescribeDisks)
+            if [[ -n "${ALL_PAGES:-}" ]]; then
+                if [[ " $* " == *$'\t--pager\tpath=Disks.Disk\t'* ]]; then
+                    printf '%s\n' "$ALL_PAGES"
+                else
+                    printf '%s\n' "$FIRST_PAGE"
+                fi
+                return "$STATUS"
+            fi
             read -r response || return 99
             printf '%s\n' "${!response}"
             return "$STATUS" ;;
@@ -96,11 +104,11 @@ class DescribeDisksTests(unittest.TestCase):
         doc = {"other": other, "Disks": {"Disk": [DISK]}}
         after = reply(DATA, dict(DISK, Size=90), **COMPACT)
         expected = [
-            "DescribeDisks --RegionId cn-test --InstanceId i-test --DiskType system",
+            "DescribeDisks --RegionId cn-test --MaxResults 50 --pager path=Disks.Disk --InstanceId i-test --DiskType system",
             "CreateSnapshot --DiskId d-demo --SnapshotName pre-resize-FIXED",
             "ResizeDisk --DiskId d-demo --NewSize 90 --RegionId cn-test "
             "--ClientToken test-uuid",
-            'DescribeDisks --RegionId cn-test --DiskIds ["d-demo"]',
+            'DescribeDisks --RegionId cn-test --MaxResults 50 --pager path=Disks.Disk --DiskIds ["d-demo"]',
         ]
         for options in ({}, COMPACT, {"indent": 2, "sort_keys": True}):
             with self.subTest(options=options):
@@ -135,7 +143,7 @@ class DescribeDisksTests(unittest.TestCase):
         self.assertIn("/dev/vdb", result.stdout)
         self.assertNotIn("/dev/vdc", result.stdout)
         self.assertIn("OS_STAGE", result.stdout)
-        query = f'DescribeDisks --RegionId cn-hangzhou --DiskIds ["{DATA_ID}"]'
+        query = f'DescribeDisks --RegionId cn-hangzhou --MaxResults 50 --pager path=Disks.Disk --DiskIds ["{DATA_ID}"]'
         resize = f"ResizeDisk --DiskId {DATA_ID} --NewSize 200 --RegionId cn-hangzhou"
         self.assertEqual(self.calls, [query.split(), resize.split(), query.split()])
 
@@ -208,6 +216,27 @@ class DescribeDisksTests(unittest.TestCase):
         result = self.run_steps(REFERENCE, reply(DISK), status=1)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.actions, ["DescribeDisks"])
+
+    def test_paged_disk_lookup_finds_disk_beyond_first_page(self) -> None:
+        first = reply(DISK)
+        all_pages = reply(DISK, DATA)
+        script = "set -e\n" + HELPERS + f"read_disk id {DATA_ID}\n"
+        result = subprocess.run(
+            ["bash", "-c", STUBS + script],
+            env={
+                "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+                "REGION_ID": "cn-test",
+                "FIRST_PAGE": first,
+                "ALL_PAGES": all_pages,
+                "STATUS": "0",
+            },
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{DATA_ID}\t100", result.stdout)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("findmnt"), "needs findmnt")
