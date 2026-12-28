@@ -16,9 +16,9 @@ CHECK_ENV_SH = SCRIPTS_DIR / "check-env.sh"
 DEB_KERNEL, RPM_KERNEL = "6.8.0-51-generic", "6.6.102-5.3.1.alnx4.x86_64"
 DEB_REQUIRED = {
     "gcc", "g++", "make", "binutils", "flex", "bison", "libelf-dev",
-    "libssl-dev", "libncurses-dev", "bc", "pahole", "perl", "python3", "kmod",
+    "libssl-dev", "libncurses-dev", "bc", "dwarves", "perl", "python3", "kmod",
 }
-DEB_COMMON_ONLY = {"python3-dev", "git", "ccache", "dwarves", "wget", "curl"}
+DEB_COMMON_ONLY = {"python3-dev", "git", "ccache", "wget", "curl"}
 DEB_COMMON = DEB_REQUIRED | DEB_COMMON_ONLY
 REAL_TOOLS = ("dirname", "readlink", "mktemp", "cat", "rm", "grep", "cut", "head")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -111,7 +111,7 @@ class KernelDevVerifyDebianTests(unittest.TestCase):
     def test_verify_env_rejects_missing_common_only_packages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            missing = ("python3-dev", "git", "ccache", "dwarves", "wget", "curl")
+            missing = ("python3-dev", "git", "ccache", "wget", "curl")
             cases = " ".join(f"{pkg}) exit 1 ;;" for pkg in missing)
             env = _prepare_fixture(root, DEB_KERNEL, 'ID=ubuntu\nPRETTY_NAME="Ubuntu 24.04 LTS"\n', {
                 "apt-get": "#!/bin/sh\nexit 0\n",
@@ -123,6 +123,37 @@ class KernelDevVerifyDebianTests(unittest.TestCase):
             for pkg in missing:
                 self.assertIn(f"{pkg} (missing)", proc.stdout)
             self.assertNotIn("Environment is ready", proc.stdout)
+
+    def test_verify_env_accepts_only_dwarves_or_only_pahole_on_debian(self) -> None:
+        cases = (
+            ("only_dwarves", "pahole) exit 1 ;;", 0),
+            ("only_pahole", "dwarves) exit 1 ;;", 0),
+            ("neither_installed", "dwarves|pahole) exit 1 ;;", 1),
+            (
+                "foreign_arch_pahole_only",
+                'dwarves) exit 1 ;;\n  pahole) echo "i386 ok installed" ;;',
+                1,
+            ),
+        )
+        for label, branch, expected_rc in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                env = _prepare_fixture(root, DEB_KERNEL, 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04 LTS"\n', {
+                    "apt-get": "#!/bin/sh\nexit 0\n",
+                    "dpkg": '#!/bin/sh\n[ "$1" = "--print-architecture" ] && echo amd64\n',
+                    "dpkg-query": f'#!/bin/sh\ncase "$3" in\n  {branch}\n  *) echo "amd64 ok installed" ;;\nesac\n',
+                })
+                proc = _run_cli(self.bash, VERIFY_ENV_SH, root, env)
+                plain = ANSI_RE.sub("", proc.stdout)
+                self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
+                if expected_rc == 0:
+                    self.assertIn("✓ dwarves", plain)
+                    self.assertNotIn("dwarves (missing)", plain)
+                    self.assertNotIn("pahole (missing)", plain)
+                    self.assertIn("Environment is ready", plain)
+                else:
+                    self.assertEqual(plain.count("dwarves (missing)"), 1, plain)
+                    self.assertNotIn("Environment is ready", plain)
 
     def test_verify_and_check_env_agree_on_arch_and_missing_query_tools(self) -> None:
         cases = (

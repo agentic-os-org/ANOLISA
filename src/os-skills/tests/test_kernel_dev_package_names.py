@@ -71,6 +71,12 @@ class KernelDevPackageNameTests(unittest.TestCase):
         common = lists["COMMON_PACKAGES"]
         self.assertIn("libelf-dev", packages)
         self.assertNotIn("elfutils-libelf-devel", packages)
+        self.assertIn("dwarves", packages)
+        self.assertNotIn("pahole", packages)
+        self.assertNotIn("pahole", common)
+        self.assertEqual(packages.count("dwarves"), 1)
+        self.assertEqual(common.count("dwarves"), 1)
+        self.assertEqual(len(common), len(set(common)))
         self.assertIn("ccache", common)
         self.assertIn("python3-dev", common)
         self.assertEqual(lists["KERNEL_PACKAGES"], [f"linux-headers-{KERNEL}"])

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise kernel-dev package operations without access to host package managers."""
 
+from __future__ import annotations
+
 import shutil
 import subprocess
 import tempfile
@@ -21,12 +23,12 @@ DEB_TOOLS = {
     "libssl-dev",
     "libncurses-dev",
     "bc",
-    "pahole",
+    "dwarves",
     "perl",
     "python3",
     "kmod",
 }
-DEB_COMMON = DEB_TOOLS | {"python3-dev", "git", "ccache", "dwarves", "wget", "curl"}
+DEB_COMMON = DEB_TOOLS | {"python3-dev", "git", "ccache", "wget", "curl"}
 MANAGER = """echo "${0##*/} ${DEBIAN_FRONTEND:-default} $*" >> calls
 [ "$1" != "$FAIL" ] || exit 42
 """
@@ -269,6 +271,87 @@ esac""",
         self.assertIn("All dependencies are installed!", proc.stdout)
         self.assertEqual(self._install_lines(proc.stdout), [], output)
 
+    def test_debian_check_env_accepts_only_dwarves_installed(self) -> None:
+        self.stub("apt-get", MANAGER)
+        self.stub(
+            "dpkg-query",
+            r"""
+echo "$3" >> calls
+case "$3" in
+    pahole) exit 1 ;;
+    *) echo "amd64 ok installed" ;;
+esac""",
+        )
+        proc = self.run_script("check-env.sh")
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn("All dependencies are installed!", proc.stdout)
+        self.assertNotIn("pahole", self.calls())
+        self.assertEqual(self.calls().count("dwarves"), 1)
+
+    def test_debian_check_env_accepts_only_pahole_installed(self) -> None:
+        self.stub("apt-get", MANAGER)
+        for dwarves_case in (
+            "dwarves) exit 1 ;;",
+            'dwarves) echo "amd64 ok config-files" ;;',
+        ):
+            with self.subTest(dwarves_case=dwarves_case):
+                self.stub(
+                    "dpkg-query",
+                    f"""
+echo "$3" >> calls
+case "$3" in
+    {dwarves_case}
+    pahole) echo "amd64 ok installed" ;;
+    *) echo "amd64 ok installed" ;;
+esac""",
+                )
+                proc = self.run_script("check-env.sh")
+                output = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 0, output)
+                self.assertIn("All dependencies are installed!", proc.stdout)
+                self.assertNotIn("dwarves (missing)", proc.stdout)
+                self.assertIn("pahole", self.calls())
+
+    def test_debian_check_env_missing_dwarves_and_pahole_suggests_dwarves_once(self) -> None:
+        self.stub("apt-get", MANAGER)
+        cases = (
+            ("neither_installed", "dwarves|pahole) exit 1 ;;"),
+            (
+                "foreign_arch_pahole",
+                'dwarves) exit 1 ;;\n    pahole) echo "i386 ok installed" ;;',
+            ),
+            (
+                "incomplete_pahole",
+                'dwarves) exit 1 ;;\n    pahole) echo "amd64 ok config-files" ;;',
+            ),
+            (
+                "broken_pahole",
+                'dwarves) exit 1 ;;\n    pahole) echo "amd64 reinstreq installed" ;;',
+            ),
+        )
+        for label, case_branch in cases:
+            with self.subTest(case=label):
+                self.stub(
+                    "dpkg-query",
+                    f"""
+case "$3" in
+    {case_branch}
+    *) echo "amd64 ok installed" ;;
+esac""",
+                )
+                proc = self.run_script("check-env.sh")
+                output = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 1, output)
+                self.assertIn("dwarves (missing)", proc.stdout)
+                self.assertEqual(proc.stdout.count("dwarves (missing)"), 1, output)
+                self.assertNotIn("pahole", proc.stdout)
+                self.assertEqual(
+                    self._install_lines(proc.stdout),
+                    ["sudo apt-get install -y dwarves"],
+                    output,
+                )
+
     def test_debian_install(self) -> None:
         for tool in ("apt-get", "dnf", "yum"):
             self.stub(tool, MANAGER)
@@ -282,10 +365,10 @@ esac""",
                 self.assertTrue(
                     install.startswith("apt-get noninteractive install -y ")
                 )
-                self.assertEqual(
-                    set(install.split()[4:]),
-                    DEB_COMMON,
-                )
+                tokens = install.split()[4:]
+                self.assertEqual(set(tokens), DEB_COMMON)
+                self.assertEqual(tokens.count("dwarves"), 1)
+                self.assertNotIn("pahole", tokens)
                 if script == "install-deps.sh":
                     self.assertEqual(
                         rest,

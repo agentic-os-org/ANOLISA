@@ -13,8 +13,8 @@ SETUP_SH = Path(__file__).resolve().parents[1] / "devops" / "kernel-dev" / "scri
 DEB_KERNEL, RPM_KERNEL = "6.8.0-51-generic", "6.6.102-5.3.1.alnx4.x86_64"
 DEB_COMMON = {
     "gcc", "g++", "make", "binutils", "flex", "bison", "libelf-dev", "libssl-dev",
-    "libncurses-dev", "bc", "pahole", "perl", "python3", "kmod", "python3-dev",
-    "git", "ccache", "dwarves", "wget", "curl",
+    "libncurses-dev", "bc", "dwarves", "perl", "python3", "kmod", "python3-dev",
+    "git", "ccache", "wget", "curl",
 }
 RPM_COMMON = {
     "gcc", "gcc-c++", "make", "binutils", "flex", "bison", "elfutils-libelf-devel", "openssl-devel",
@@ -101,7 +101,10 @@ class KernelDevSetupDebianTests(unittest.TestCase):
         self.assertEqual(len(calls), 3, calls)
         self.assertEqual(calls[0], "apt-get default update")
         self.assertTrue(calls[1].startswith("apt-get noninteractive install -y "), calls[1])
-        self.assertEqual(set(calls[1].split()[4:]), DEB_COMMON)
+        tokens = calls[1].split()[4:]
+        self.assertEqual(set(tokens), DEB_COMMON)
+        self.assertEqual(tokens.count("dwarves"), 1)
+        self.assertNotIn("pahole", tokens)
         self.assertEqual(calls[2], f"apt-get noninteractive install -y linux-headers-{DEB_KERNEL}")
         self.assertFalse(any(line.startswith(("dnf ", "yum ")) for line in calls), calls)
 
