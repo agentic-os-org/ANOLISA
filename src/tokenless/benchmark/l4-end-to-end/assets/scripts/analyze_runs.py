@@ -294,21 +294,42 @@ def totals(runs, hosts_map):
             if rejected:
                 excluded += len(rejected)
                 retained = [usage for iid, usage in rep["instances"].items() if iid not in rejected]
-                totals = {metric: sum(row[metric] for row in retained) for metric in metrics}
-                totals["instances"] = len(retained)
+                totals = {"instances": len(retained)}
+                for metric in metrics:
+                    values = [row.get(metric) for row in retained]
+                    if all(
+                        isinstance(value, int)
+                        and not isinstance(value, bool)
+                        and value >= 0
+                        for value in values
+                    ):
+                        totals[metric] = sum(values)
+                    else:
+                        totals[metric] = None
             for metric in g:
-                g[metric] += totals.get(metric, 0)
+                value = totals.get(metric)
+                if (
+                    value is None
+                    or isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value < 0
+                ):
+                    g[metric] = None
+                elif g[metric] is not None:
+                    g[metric] += value
             durations += [
                 o["duration_seconds"]
                 for o in res.values()
                 if o.get("duration_seconds") is not None
             ]
         pt = g["prompt_tokens"]
+        fresh = g["input_tokens"]
+        cached = g["cache_read_tokens"]
         out[a] = dict(
             g,
             excluded_billing_instances=excluded,
-            fresh_input_share=round(g["input_tokens"] / pt, 4) if pt else None,
-            cache_read_share=round(g["cache_read_tokens"] / pt, 4) if pt else None,
+            fresh_input_share=round(fresh / pt, 4) if pt and fresh is not None else None,
+            cache_read_share=round(cached / pt, 4) if pt and cached is not None else None,
             median_duration_seconds=round(st.median(durations), 1)
             if durations
             else None,
