@@ -39,11 +39,11 @@ def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by *raw* is usable."""
     seps = _seps()
     if raw != "~" and not any(raw.startswith(f"~{sep}") for sep in seps):
-        if sys.platform == "win32":
+        if os.name == "nt" or sys.platform == "win32" or raw.startswith("~\\"):
             return False
         try:
             import pwd
-            pw_dir = pwd.getpwnam(raw[1:].split(os.sep, 1)[0]).pw_dir
+            pw_dir = pwd.getpwnam(raw[1:].split("/", 1)[0]).pw_dir
         except (ImportError, KeyError, AttributeError):
             return False
         return bool(pw_dir.strip()) and not has_control_chars(pw_dir)
@@ -65,13 +65,13 @@ def has_available_home(raw: str = "~") -> bool:
 def expand_worker_path(value: object, *, label: str) -> Path:
     """Validate and expand *value* without misdirecting ``~`` or trimming spaces."""
     raw = _raw_str(value, label=label)
-    if not raw.strip():
-        raise ValueError(f"{label} must not be empty")
     if has_control_chars(raw):
         raise ValueError(f"{label} must not contain control characters")
+    if not raw.strip():
+        raise ValueError(f"{label} must not be empty")
     if raw.startswith("~"):
         seps = _seps()
-        if raw == "~" or raw.startswith(tuple(f"~{sep}" for sep in seps)) or os.name != "nt":
+        if raw == "~" or raw.startswith(tuple(f"~{sep}" for sep in seps)) or (os.name != "nt" and not raw.startswith("~\\")):
             if not has_available_home(raw):
                 raise ValueError(f"Cannot resolve {label}: home directory is unavailable or blank")
             try:
@@ -98,7 +98,14 @@ def _stat_target(path: Path, *, label: str, must_exist: bool) -> os.stat_result 
                 continue
             except OSError as anc_exc:
                 raise ValueError(f"Invalid {label} {path}: {anc_exc}") from anc_exc
-            if not (stat.S_ISDIR(anc_st.st_mode) or (stat.S_ISLNK(anc_st.st_mode) and anc.is_dir())):
+            if stat.S_ISLNK(anc_st.st_mode):
+                try:
+                    anc_st = os.stat(anc)
+                except FileNotFoundError:
+                    raise ValueError(f"{label} has a non-directory ancestor: {anc}") from None
+                except OSError as anc_exc:
+                    raise ValueError(f"Invalid {label} {path}: {anc_exc}") from anc_exc
+            if not stat.S_ISDIR(anc_st.st_mode):
                 raise ValueError(f"{label} has a non-directory ancestor: {anc}") from None
             break
         if isinstance(exc, NotADirectoryError):
@@ -122,13 +129,16 @@ def validate_file_path(value: object, *, label: str, must_exist: bool = False) -
     path = expand_worker_path(value, label=label)
     raw = _raw_str(value, label=label)
     seps = _seps()
-    if (raw.startswith("~") and not any(s in raw for s in seps)) or raw.endswith(seps) or raw in (".", "..") or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps):
+    bare_home = raw == "~" or (
+        os.name != "nt" and raw.startswith("~") and not raw.startswith("~\\") and "/" not in raw
+    )
+    if bare_home or raw.endswith(seps) or raw in (".", "..") or any(raw.endswith((f"{s}.", f"{s}..")) for s in seps):
         raise ValueError(f"{label} must be a file path, not a directory: {raw}")
     st = _stat_target(path, label=label, must_exist=must_exist)
     if st is not None:
         if stat.S_ISDIR(st.st_mode):
             raise ValueError(f"{label} must be a file, not a directory: {path}")
-        if must_exist and not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{label} must be a regular file: {path}")
     return path
 
@@ -146,7 +156,7 @@ def resolve_openclaw_config_target(config_path: str | os.PathLike[str] | None = 
         return validate_file_path(config_path, label=label)
     raw_env = os.environ.get("OPENCLAW_CONFIG")
     if raw_env is not None:
-        if any(ch != "\t" and unicodedata.category(ch) == "Cc" for ch in raw_env):
+        if has_control_chars(raw_env):
             raise ValueError("OPENCLAW_CONFIG must not contain control characters")
         if raw_env.strip():
             return validate_file_path(raw_env, label="OPENCLAW_CONFIG")

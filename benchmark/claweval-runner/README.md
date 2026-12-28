@@ -95,14 +95,16 @@ directory. Likewise,
 `task_yaml`/`task_yamls`, `task_dir`, `trace_path`, `trace_dir`, and
 `preserve_session_file` before disk I/O, subprocesses, HTTP calls, or container
 startup: leading `~` expands only when a non-blank, control-free home directory
-is available, `./~/...` stays anchored to the current directory, literal spaces
-and missing output file paths are allowed, and blank explicit paths, Unicode `Cc`
-control characters, trailing platform separators, directory/file type mismatches,
+is available, `./~/...` (plus Windows `~user` and POSIX `~\...`) stays anchored
+to the current directory, literal spaces and missing output file paths are
+allowed, and blank explicit paths, Unicode `Cc` control characters (including
+tabs, checked before blank fallbacks), trailing platform separators,
+directory-only file syntax, directory/file type mismatches, non-regular files,
 non-directory ancestors, and existing broken symlinks are rejected. As fallback
 exceptions, an empty `preserve_session_file` (`""`) still skips session
 preservation (like `None`, whereas whitespace-only `preserve_session_file` is
-rejected), and an empty or whitespace-only `OPENCLAW_CONFIG` (without other `Cc`
-control characters) still falls back to `~/.openclaw/openclaw.json`. The same
+rejected), and an empty or ASCII-space-only `OPENCLAW_CONFIG` still falls back
+to `~/.openclaw/openclaw.json`. The same
 path validation rules apply to `ce_runner.pipeline`
 (`archive_session_alongside_trace` and `phase_convert`),
 `ce_runner.mcp_mock_services` (`MockServiceManager` and `--task-yaml`),
@@ -1364,10 +1366,12 @@ When `--config` is passed to `generate_trial_reports.py` or `analyze.py`,
 leading `~` is expanded when a home directory is available (and rejected if
 home is unavailable, blank, or contains Unicode `Cc` control characters) while
 preserving the original path (without trimming leading or trailing spaces) and
-anchoring `./~/...` to the current directory. Blank values, Unicode `Cc` control
-characters (including tabs, newlines, and C1 characters such as `U+0085`),
-trailing platform path separators, directories, non-directory ancestors, or NUL
-bytes are rejected instead of falling back to repository defaults. Leading `~`
+anchoring `./~/...` (plus Windows `~user` and POSIX `~\...`) to the current
+directory. Blank values, Unicode `Cc` control characters (including tabs,
+newlines, and C1 characters such as `U+0085`), trailing platform path
+separators, directory-only syntax (`.`, `..`, `~`), directories, existing broken
+symlinks, non-regular files, non-directory ancestors, or NUL bytes are rejected
+instead of falling back to repository defaults. Leading `~`
 in `defaults.trace_dir`, `defaults.tasks_dir`, and explicit `--trace-dir` /
 `--tasks-dir` / `--output-dir` overrides is expanded rather than joined under
 the config directory, and rejected when home is unavailable, blank, or contains

@@ -35,9 +35,9 @@ def has_available_home(raw: str = "~") -> bool:
     """Return True when the home directory referenced by *raw* is usable."""
     is_current = raw == "~" or any(raw.startswith(f"~{s}") for s in _platform_separators())
     if not is_current:
-        if sys.platform == "win32":
+        if os.name == "nt" or sys.platform == "win32" or raw.startswith("~\\"):
             return False
-        sep_idx = raw.find(os.sep)
+        sep_idx = raw.find("/")
         user = raw[1:] if sep_idx < 0 else raw[1:sep_idx]
         try:
             import pwd
@@ -75,7 +75,7 @@ def expand_report_path(
         raise ValueError(f"{flag} must not be empty")
     if raw.startswith("~"):
         tilde_prefixes = tuple(f"~{sep}" for sep in _platform_separators())
-        if raw == "~" or raw.startswith(tilde_prefixes) or os.name != "nt":
+        if raw == "~" or raw.startswith(tilde_prefixes) or (os.name != "nt" and not raw.startswith("~\\")):
             if not has_available_home(raw):
                 raise ValueError(f"Cannot resolve {flag}: home directory is unavailable or blank")
             try:
@@ -84,17 +84,13 @@ def expand_report_path(
                 raise ValueError(
                     f"Cannot resolve {flag}: home directory is unavailable or blank"
                 ) from exc
-            if expanded.startswith("~") or has_control_chars(expanded):
+            if not expanded.strip() or expanded.startswith("~") or has_control_chars(expanded):
                 raise ValueError(f"Cannot resolve {flag}: home directory is unavailable or blank")
             return Path(expanded)
     resolved = Path(raw)
     if anchor_relative_tilde and not resolved.is_absolute() and resolved.parts and resolved.parts[0].startswith("~"):
         return Path.cwd() / resolved
     return resolved
-
-
-def _is_dir_entry(path: Path, st: os.stat_result) -> bool:
-    return stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and path.is_dir())
 
 
 def _check_ancestors(path: Path, *, flag: str) -> None:
@@ -105,15 +101,30 @@ def _check_ancestors(path: Path, *, flag: str) -> None:
             continue
         except NotADirectoryError as exc:
             raise NotADirectoryError(f"{flag} has a non-directory ancestor: {ancestor}") from exc
-        if not _is_dir_entry(ancestor, anc_st):
+        if stat.S_ISLNK(anc_st.st_mode):
+            try:
+                anc_st = os.stat(ancestor)
+            except FileNotFoundError as exc:
+                raise NotADirectoryError(f"{flag} has a non-directory ancestor: {ancestor}") from exc
+        if not stat.S_ISDIR(anc_st.st_mode):
             raise NotADirectoryError(f"{flag} has a non-directory ancestor: {ancestor}")
         break
 
 
 def validate_file_target(path: Path, *, flag: str, raw: str | os.PathLike[str] | None = None) -> None:
-    """Reject directory targets, trailing platform separators, and bad ancestors."""
-    if raw is not None and os.fsdecode(os.fspath(raw)).endswith(_platform_separators()):
-        raise IsADirectoryError(f"{flag} is a directory: {raw}")
+    """Reject directory targets, broken symlinks, non-regular files, and bad ancestors."""
+    seps = _platform_separators()
+    raw_text = os.fsdecode(os.fspath(raw)) if raw is not None else str(path)
+    bare_home = raw_text == "~" or (
+        os.name != "nt" and raw_text.startswith("~") and not raw_text.startswith("~\\") and "/" not in raw_text
+    )
+    if (
+        raw_text.endswith(seps)
+        or bare_home
+        or raw_text in (".", "..")
+        or any(raw_text.endswith((f"{s}.", f"{s}..")) for s in seps)
+    ):
+        raise IsADirectoryError(f"{flag} is a directory: {raw_text}")
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -121,12 +132,20 @@ def validate_file_target(path: Path, *, flag: str, raw: str | os.PathLike[str] |
         return
     except NotADirectoryError as exc:
         raise NotADirectoryError(f"{flag} has a non-directory ancestor: {path}") from exc
-    if _is_dir_entry(path, st):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{flag} is a broken symlink: {path}") from exc
+    if stat.S_ISDIR(target_st.st_mode):
         raise IsADirectoryError(f"{flag} is a directory: {path}")
+    if not stat.S_ISREG(target_st.st_mode):
+        raise ValueError(f"{flag} must be a regular file: {path}")
 
 
 def validate_dir_target(path: Path, *, flag: str) -> None:
-    """Reject existing non-directory targets and non-directory ancestors."""
+    """Reject existing non-directory targets, broken symlinks, and non-directory ancestors."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -134,7 +153,13 @@ def validate_dir_target(path: Path, *, flag: str) -> None:
         return
     except NotADirectoryError as exc:
         raise NotADirectoryError(f"{flag} has a non-directory ancestor: {path}") from exc
-    if not _is_dir_entry(path, st):
+    target_st = st
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(path)
+        except FileNotFoundError as exc:
+            raise NotADirectoryError(f"{flag} is a broken symlink: {path}") from exc
+    if not stat.S_ISDIR(target_st.st_mode):
         raise NotADirectoryError(f"{flag} is not a directory: {path}")
 
 
