@@ -516,6 +516,13 @@ Conversion and grading read the same temporary copy of the verified
 definition. Edits between those steps cannot change the trial's rubric.
 Grader lookup and relative file paths still use the original directory.
 
+Before scheduling pending trials, `--resume-from` checks `input_tokens` and
+`output_tokens` in retained trials from the checkpoint or legacy results. Counts
+can be missing, `null`, or nonnegative whole numbers (including `12.0`). Boolean,
+negative, fractional, and other nonnumeric values stop the run before worker
+startup or any checkpoint rewrite. The error names the task and field. Restore a
+known-good recording or start a new batch if it cannot be recovered.
+
 Before reusing a trial, the runner compares the parsed `task.yaml` and the
 selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
 Moving the task or editing YAML comments is fine. A change to any byte of
