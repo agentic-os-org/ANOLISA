@@ -24,6 +24,7 @@ from swe_runner.run.workspace.git import (
     GitCommandError,
     cached_diff,
     stage_all,
+    validate_base_revision,
 )
 from swe_runner.run.workspace.patch_policy import PATCH_DIFF_EXCLUDE_PATHSPECS, clean_model_patch_diff
 
@@ -45,7 +46,9 @@ def extract_patch(
       ``build/`` artefacts, pycache, agent workspace files).
     * Guarantees a trailing newline so ``patch`` does not fail with
       ``patch unexpectedly ends in middle of line``.
+    * Rejects an invalid base revision before modifying the Git index.
     """
+    revision = validate_base_revision(base_revision)
     if work_dir is not None:
         resolved_work_dir = resolve_directory_path(work_dir, label="work_dir")
         try:
@@ -53,7 +56,7 @@ def extract_patch(
             # Intentionally NO ``--binary``: produce a text-only diff.
             raw = cached_diff(
                 resolved_work_dir,
-                base_revision=base_revision,
+                base_revision=revision,
                 pathspecs=PATCH_DIFF_EXCLUDE_PATHSPECS,
             )
         except GitCommandError as exc:

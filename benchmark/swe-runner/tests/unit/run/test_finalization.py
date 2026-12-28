@@ -122,3 +122,25 @@ def test_finalize_patch_error_returns_post_processing_failure_and_cleans_up() ->
     assert result.agent_result.error == "Post-processing error: git failed"
     assert result.agent_result.metadata == {"session_id": "sess-1"}
     cleanup.assert_called_once_with()
+
+
+def test_finalize_invalid_revision_reports_failure_without_staging() -> None:
+    cleanup = Mock()
+    prepared = _prepared(cleanup)
+    prepared.base_revision = "bad\nrevision"
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=1.0)
+
+    with (
+        patch("swe_runner.run.workspace.patches.stage_all") as mock_stage,
+        patch("swe_runner.run.workspace.git.run_git") as mock_git,
+    ):
+        result = finalize_instance_result(agent_name="cosh", prepared=prepared, agent_result=agent_result)
+
+    assert not result.success
+    assert result.prediction is None
+    assert result.agent_result.patch is None
+    assert result.agent_result.error is not None
+    assert result.agent_result.error.startswith("Post-processing error: Invalid base revision:")
+    mock_stage.assert_not_called()
+    mock_git.assert_not_called()
+    cleanup.assert_called_once_with()
