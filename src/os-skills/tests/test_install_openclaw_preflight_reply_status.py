@@ -101,6 +101,14 @@ class OpenClawHttp200ErrorTests(unittest.TestCase):
         self.assertIn("not enabled", str(error))
         self.assertNotIn("[OK]", output)
 
+    def test_top_level_error_string_is_reported_without_json_wrapper(self) -> None:
+        error, output, _ = self._run('{"type":"error","error":"unknown model"}')
+        self.assertIsNotNone(error)
+        self.assertIn("provider message: unknown model", str(error))
+        self.assertNotIn('{\\"error\\"', str(error))
+        self.assertNotIn("[OK]", output)
+
+
     def test_normal_anthropic_message_still_succeeds(self) -> None:
         body = {"type": "message", "role": "assistant", "content": []}
         error, output, _ = self._run(json.dumps(body))
