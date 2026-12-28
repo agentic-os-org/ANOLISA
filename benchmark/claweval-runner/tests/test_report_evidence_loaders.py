@@ -14,6 +14,7 @@
 
 """Characterize the evidence consumed by both standalone report entry points."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -129,6 +130,173 @@ def test_absent_events(reporter, tmp_path, events, expected):
         "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
     )
     assert reporter.load_grading_result(str(trace)) == expected
+
+
+@pytest.mark.parametrize(
+    ("turns", "seconds", "expected"),
+    [
+        (True, float("inf"), (None, None)),
+        (10**400, 10**400, (None, None)),
+        (1.5, -1, (None, None)),
+        (-1, False, (None, None)),
+        (0, 0.0, (0, 0.0)),
+        (12, 4.2, (12, 4.2)),
+    ],
+    ids=["bool-inf", "overflow", "fraction-negative", "negative-bool", "zero", "valid"],
+)
+def test_report_trace_timing(reporter, tmp_path, monkeypatch, turns, seconds, expected):
+    tasks = tmp_path / "tasks"
+    traces = tmp_path / "traces"
+    reports = tmp_path / "reports"
+    task_dir = tasks / "task"
+    task_dir.mkdir(parents=True)
+    traces.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: task\n", encoding="utf-8")
+    events = [
+        {
+            "type": "grading_result",
+            "task_id": "task",
+            "passed": False,
+            "task_score": 0.25,
+        },
+        {"type": "trace_end", "total_turns": turns, "wall_time_s": seconds},
+    ]
+    (traces / "task_ab12.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    if reporter.__name__.endswith("generate_trial_reports"):
+        report_path = tmp_path / "trial.json"
+        _, report = reporter.process_one_trace(
+            str(traces / "task_ab12.jsonl"),
+            {
+                "tasks_dir": str(tasks),
+                "classify_failures": False,
+            },
+        )
+        reporter.write_report_atomically(report, report_path)
+    else:
+        report_path = reports / "task_ab12.json"
+        monkeypatch.setattr(
+            reporter,
+            "llm_classify_failure",
+            lambda *args: {"category": "tool_error", "key_reason_zh": "fixture"},
+        )
+        reporter.generate_reports(
+            str(traces), str(tasks), str(reports), "unused", "", "fixture"
+        )
+    report = _read_strict_report(report_path)
+    assert (report["total_turns"], report["wall_time_s"]) == expected
+    assert type(report["total_turns"]) is type(expected[0])
+    assert type(report["wall_time_s"]) is type(expected[1])
+
+
+def _read_strict_report(path: Path) -> dict:
+    def reject_constant(token: str) -> None:
+        pytest.fail(f"non-JSON constant in report: {token}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
+
+
+@pytest.mark.parametrize(
+    ("raw_timing", "stale_timing", "expected"),
+    [
+        (
+            (True, float("inf")),
+            {"total_turns": True, "wall_time_s": float("inf")},
+            (None, None),
+        ),
+        ((True, 10**400), {"total_turns": True, "wall_time_s": 10**400}, (None, None)),
+        ((1, 0.0), {"total_turns": True, "wall_time_s": False}, (1, 0.0)),
+        ((None, None), {}, (None, None)),
+    ],
+)
+@pytest.mark.parametrize("reporter", ["analyze"], indirect=True)
+def test_analyze_repairs_invalid_trace_end_cache_without_regrading(
+    reporter, tmp_path, monkeypatch, raw_timing, stale_timing, expected
+):
+    tasks = tmp_path / "tasks"
+    traces = tmp_path / "traces"
+    reports = tmp_path / "reports"
+    task_dir = tasks / "task"
+    task_dir.mkdir(parents=True)
+    traces.mkdir()
+    (task_dir / "task.yaml").write_text("task_id: task\n", encoding="utf-8")
+    grading = {
+        "type": "grading_result",
+        "task_id": "task",
+        "passed": False,
+        "task_score": 0.25,
+    }
+    raw_trace_end = {
+        "type": "trace_end",
+        "total_turns": raw_timing[0],
+        "wall_time_s": raw_timing[1],
+    }
+    (traces / "task_ab12.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in (grading, raw_trace_end)),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        reporter,
+        "llm_classify_failure",
+        lambda *args: {"category": "tool_error", "key_reason_zh": "cached"},
+    )
+
+    def generate(model: str = "fixture") -> None:
+        reporter.generate_reports(
+            str(traces), str(tasks), str(reports), "unused", "", model
+        )
+
+    generate()
+    report_path = reports / "task_ab12.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    task_info = reporter._report_metadata(reporter.load_task_info("task", str(tasks)))
+    raw_key = hashlib.sha256(
+        json.dumps(
+            [task_info, grading, raw_trace_end, "", "fixture"], sort_keys=True
+        ).encode()
+    ).hexdigest()
+    assert report["evidence_sha256"] == raw_key
+    del report["total_turns"], report["wall_time_s"]
+    report.update(stale_timing)
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    def unexpected_regrade(*args):
+        pytest.fail("cached failure classification was regraded")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_regrade)
+    generate()
+    repaired = _read_strict_report(report_path)
+    assert (repaired["total_turns"], repaired["wall_time_s"]) == expected
+    assert type(repaired["total_turns"]) is type(expected[0])
+    assert type(repaired["wall_time_s"]) is type(expected[1])
+    assert repaired["evidence_sha256"] == raw_key
+    assert repaired["failure_classification"] == report["failure_classification"]
+
+    def unexpected_rewrite(*args):
+        pytest.fail("the repaired report was not reused")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reporter, "write_report_atomically", unexpected_rewrite)
+        generate()
+
+    calls = []
+
+    def classify(task_info, updated_grade, trace_end, api_key, base_url, model_id):
+        calls.append((updated_grade["task_score"], model_id))
+        return {"category": "tool_error", "key_reason_zh": "new evidence or judge"}
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", classify)
+    generate("other-model")
+    grading["task_score"] = 0.5
+    (traces / "task_ab12.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in (grading, raw_trace_end)),
+        encoding="utf-8",
+    )
+    generate("other-model")
+    assert calls == [(0.25, "other-model"), (0.5, "other-model")]
 
 
 @pytest.mark.parametrize("content", ["not JSON\n", "\n"])
