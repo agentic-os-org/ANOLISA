@@ -1502,6 +1502,11 @@ When pairing different filenames, a task ID in the opening `trace_start`
 must agree with the map. A conflict leaves both files unpaired. Older
 headers without a task ID can still use the map.
 
+If the audit cannot list a run or its `sessions/` directory, it exits
+with status 2 before printing totals or replacing the CSV. Restore
+directory access and retry. A missing `sessions/` directory still allows
+the audit to report traces without an archive.
+
 For `--csv`, choose a separate output file. If the destination is a selected
 session, trace or session map, even through a hard link or symlink, the
 command exits with an error and preserves the input.

@@ -106,6 +106,46 @@ def test_default_scan_dedupes_latest_symlink_alias(tmp_path: Path) -> None:
     assert "matched: 1" in selected.stdout
 
 
+@pytest.mark.parametrize("directory", ["zeta", "zeta/sessions"])
+@pytest.mark.parametrize("selected", [False, True])
+def test_failed_directory_scan_preserves_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, directory: str, selected: bool
+) -> None:
+    write_pair(tmp_path, "alpha")
+    write_pair(tmp_path, "zeta")
+    run = tmp_path / "zeta"
+    (run / "unpaired.jsonl").write_text('{"type":"trace_start"}\n', encoding="utf-8")
+    blocked = tmp_path / directory
+    output = tmp_path / "audit.csv"
+    output.write_bytes(b"previous audit\n")
+    args = [str(SCRIPT), "--root", str(tmp_path), "--csv", str(output)]
+    if selected:
+        args.extend(["--run", "zeta"])
+
+    # Directory permissions vary under root and on Windows. Exercise both
+    # enumeration backends used by pathlib across supported Python versions.
+    def deny_listing(listing):
+        def guarded(path="."):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == blocked:
+                raise PermissionError(f"cannot list {blocked}")
+            return listing(path)
+
+        return guarded
+
+    monkeypatch.setattr(os, "listdir", deny_listing(os.listdir))
+    monkeypatch.setattr(os, "scandir", deny_listing(os.scandir))
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+
+    result = capsys.readouterr()
+    assert exc.value.code == 2
+    assert result.out == ""
+    assert f"cannot list {blocked}" in result.err
+    assert "Traceback" not in result.err
+    assert output.read_bytes() == b"previous audit\n"
+
+
 def test_unselected_empty_root_still_reports_zero(tmp_path: Path) -> None:
     result = invoke(tmp_path)
     assert result.returncode == 0, result.stderr

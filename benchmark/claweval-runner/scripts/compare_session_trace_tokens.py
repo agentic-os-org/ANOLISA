@@ -445,11 +445,16 @@ def _join_worker_copies(
 
 def find_pairs(run_dir: Path):
     sess_dir = run_dir / "sessions"
-    sessions = {
-        path.name.removesuffix(".session.jsonl"): path
-        for path in sess_dir.glob("*.session.jsonl")
-        if path.is_file()
-    }
+    # glob() can hide scan errors. Only an absent archive directory is
+    # expected when conversion saved the traces but no session copies.
+    try:
+        sessions = {
+            path.name.removesuffix(".session.jsonl"): path
+            for path in sess_dir.iterdir()
+            if path.match("*.session.jsonl") and path.is_file()
+        }
+    except FileNotFoundError:
+        sessions = {}
     pairs = []
     for stem, session in sessions.items():
         trace = run_dir / f"{stem}.jsonl"
@@ -457,8 +462,8 @@ def find_pairs(run_dir: Path):
     header_tasks = {}
     # Conversion writes trace_start first. Other JSONL files at the run
     # root (logs, timers) do not represent trials with a missing archive.
-    for trace in run_dir.glob("*.jsonl"):
-        if trace.stem not in sessions and trace.is_file():
+    for trace in run_dir.iterdir():
+        if trace.match("*.jsonl") and trace.stem not in sessions and trace.is_file():
             # Decode errors are signalled by None. Only the first readable
             # object can identify a trace, even if a log mentions one later.
             for record in _iter_jsonl_records(trace):
@@ -602,7 +607,10 @@ def main():
         summary["turn_usage_mismatch"] = 0
 
     for run_dir in runs:
-        pairs = find_pairs(run_dir)
+        try:
+            pairs = find_pairs(run_dir)
+        except OSError as exc:
+            ap.error(f"cannot scan run {run_dir}: {exc}")
         mapping = run_dir / "session_map.json"
         if args.csv and mapping.is_file():
             sources.append(mapping)
