@@ -50,6 +50,22 @@ class WorkspaceDumpTests(unittest.TestCase):
                 self.assertIn("empty", result.stderr)
                 self.assertEqual(list(self.out.iterdir()), [])
 
+    def assert_restore_rejects_source(self, data: bytes) -> None:
+        source = self.out / "mysql_myapp_20240315.sql.gz"
+        source.write_bytes(data)
+        self.stub("mysqldump", 'touch "$HOME/dump-started"; echo "sample SQL"')
+        result = self.run_example(RESTORE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "dump-started").exists())
+        self.assertFalse((self.root / "restored").exists())
+        self.assertEqual(list(self.out.iterdir()), [source])
+
+    def test_empty_source_stops_before_safety_dump(self) -> None:
+        self.assert_restore_rejects_source(gzip.compress(b""))
+
+    def test_truncated_source_stops_before_safety_dump(self) -> None:
+        self.assert_restore_rejects_source(gzip.compress(b"SELECT 1;")[:-5])
+
     def test_empty_safety_dump_stops_restore(self):
         source = self.out / "mysql_myapp_20240315.sql.gz"
         source.write_bytes(gzip.compress(b"restore me"))
