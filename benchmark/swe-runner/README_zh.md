@@ -729,6 +729,10 @@ CSV 统计。没有父子关系的会话仍按文件顺序读取。对于带有�
 JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
 按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
 
+差异检查计数支持 `-C`、`-c` 和 `--no-pager` 等 Git 全局选项。
+例如，`git -C src diff` 计入一次检查，`git -C diff status` 中的
+`diff` 是目录名，不计入检查。
+
 统计 pytest、git diff 和搜索命令时，读取器会忽略完整且带引号的 `cat` heredoc
 正文，避免把 README 示例计为已执行的检查。结束符之后的命令以及传给 shell 的
 脚本仍会计数；不完整或会展开变量的 heredoc 沿用原有启发式行为。
