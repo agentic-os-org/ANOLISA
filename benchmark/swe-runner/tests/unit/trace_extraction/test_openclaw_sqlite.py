@@ -573,3 +573,29 @@ def test_deep_event_json_is_skipped_without_aborting_usage(tmp_path: Path) -> No
     assert usage.requests == 1
     assert usage.input_tokens == 10
     assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_skip_undecodable_event_text(tmp_path: Path, aggregate: bool) -> None:
+    counters = {"input": 17, "output": 3, "cacheRead": 5}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        if aggregate:
+            connection.execute("INSERT INTO trajectory_runtime_events VALUES (CAST(x'ff' AS TEXT))")
+        else:
+            connection.execute("INSERT INTO transcript_events VALUES ('session-1', 2, CAST(x'ff' AS TEXT), '')")
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 22
+    assert usage.aggregate_agrees is True
+
+
+def test_undecodable_billed_session_id_is_still_an_error(tmp_path: Path) -> None:
+    counters = {"input": 17, "output": 3, "cacheRead": 5}
+    store = _write_store(tmp_path / "agent.sqlite", turns=[counters], aggregate=counters)
+    with closing(sqlite3.connect(store)) as connection, connection:
+        connection.execute("UPDATE transcript_events SET session_id = CAST(x'ff' AS TEXT) WHERE seq = 1")
+
+    with pytest.raises(SqliteUsageError, match="session_id"):
+        read_store_usage(store)
