@@ -658,3 +658,30 @@ def test_report_with_non_directory_ancestor_stops_before_cleanup(
     assert error.value.code == 2
     assert calls == []
     assert "--report" in capsys.readouterr().err
+
+
+def test_gbk_console_banner_prints_replacement_text() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_integration_test.py"
+    repo_root = script.parent.parent
+    existing_path = os.environ.get("PYTHONPATH", "")
+    src = str(repo_root / "src")
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONIOENCODING": "gbk",
+        "LC_ALL": "C",
+        "PYTHONPATH": os.pathsep.join([src, existing_path]) if existing_path else src,
+    }
+
+    result = subprocess.run(
+        [sys.executable, str(script), "--range", "1-2"],
+        capture_output=True,
+        cwd=str(repo_root),
+        env=env,
+    )
+
+    assert result.returncode == 1
+    assert b"Traceback" not in result.stderr
+    transcript = result.stdout.decode("gbk", "replace")
+    assert transcript.splitlines().count("=" * 72) == 2

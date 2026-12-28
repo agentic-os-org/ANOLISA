@@ -73,6 +73,7 @@ from run_task_compare import (
 )
 from tests.helpers import TRACES_DIR
 from ce_runner._common import DEFAULT_AGENT_TIMEOUT_S as DEFAULT_TIMEOUT
+from ce_runner.console_streams import configure_output_streams
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -419,6 +420,7 @@ def _print_summary(
 # Main
 # ---------------------------------------------------------------------------
 def main():
+    configure_output_streams()
     parser = argparse.ArgumentParser(
         description="一键完整集成测试：批量运行任务 → 对比结果 → 执行全量pytest测试",
         formatter_class=argparse.RawDescriptionHelpFormatter,

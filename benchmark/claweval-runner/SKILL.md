@@ -58,3 +58,23 @@ become `""`. The `analyze.py` summaries (`report.json`, `summary.txt`,
 
 List metadata keeps its existing rules: `scoring_components` is preserved when
 it is a list, and `primary_dimensions` keeps only non-blank string entries.
+
+# ClawEval integration test console output
+
+`scripts/run_integration_test.py` prints Chinese status lines and emoji such as
+the `🚀` banner. Before parsing arguments it calls
+`ce_runner.console_streams.configure_output_streams()`, which reconfigures
+`sys.stdout` and `sys.stderr` with `errors="replace"`, matching the standalone
+scripts that already do so (`check_openclaw_env.py`, `configure_openclaw.py`,
+`configure_model.py`, `check_api_key.py`, `check_judge_multimodal.py`).
+
+- On a console whose encoding cannot represent those glyphs (Chinese Windows
+  `cp936`, `LC_ALL=C`, `PYTHONIOENCODING=ascii`), unencodable characters are
+  written as the stream's replacement character instead of raising
+  `UnicodeEncodeError` and exiting 1 before argument validation or task
+  selection.
+- Documented validation errors (an empty or malformed `--range`, a missing
+  tasks directory, an invalid `--report`) still reach their own exit status
+  and message.
+- A failing `reconfigure()` call (for example on a detached or already closed
+  stream) is ignored so the script keeps running with the original stream.
