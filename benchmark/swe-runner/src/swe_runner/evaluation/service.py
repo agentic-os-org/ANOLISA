@@ -578,10 +578,17 @@ def run_evaluation(
     # Share dataset resolution with run/dataset.py and anchor local paths
     # before the harness switches into output_dir.
     source = resolve_dataset_source(subset, anchor_local=True)
+    # Explicit local sources are absolute by now. The harness looks for
+    # local splits again after _pushd, before consulting the Hub.
+    directory = Path(source)
+    if not directory.is_absolute() and (output_dir / directory).is_dir():
+        raise PredictionInputError(
+            f"A local directory under the evaluation output shadows Hub dataset {source!r}. "
+            "Use a different --output or pass the local path explicitly with --subset."
+        )
     # The harness also passes <directory>/<split>.parquet to a glob reader.
     # Escaping the directory itself would break its literal existence check.
     # Pin just these ambiguous splits to the single-file path below.
-    directory = Path(source)
     if directory.is_absolute() and directory.is_dir():
         parquet = directory / f"{split}.parquet"
         if glob.escape(str(parquet)) != str(parquet) and parquet.is_file():
