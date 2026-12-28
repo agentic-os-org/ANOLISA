@@ -42,8 +42,16 @@ def _has_control_chars(value: str) -> bool:
     return any(unicodedata.category(ch) == "Cc" for ch in value)
 
 
+def _platform_separators() -> tuple[str, ...]:
+    return tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _is_current_user_tilde(value: str) -> bool:
+    return value == "~" or any(value.startswith(f"~{sep}") for sep in _platform_separators())
+
+
 def _is_home_prefixed_path(value: str) -> bool:
-    return value == "~" or value.startswith(("~/", "~\\"))
+    return _is_current_user_tilde(value)
 
 
 def _is_valid_home_text(value: str) -> bool:
@@ -52,8 +60,7 @@ def _is_valid_home_text(value: str) -> bool:
 
 def _has_available_home(raw: str) -> bool:
     """Return whether the home directory referenced by a leading ``~`` is available."""
-    seps = ("/", "\\") if os.name == "nt" else ("/",)
-    is_current_user = raw == "~" or any(raw.startswith(f"~{sep}") for sep in seps)
+    is_current_user = _is_current_user_tilde(raw)
     if os.name == "nt":
         if not is_current_user:
             return False
@@ -84,8 +91,8 @@ def _has_available_home(raw: str) -> bool:
         return False
 
 
-def expand_home_path(value: str | Path) -> Path:
-    """Validate *value* and expand a leading ``~`` only when home is available."""
+def expand_home_path(value: str | Path, *, label: str | None = None) -> Path:
+    """Validate and expand a home path, optionally naming its input in diagnostics."""
     raw = os.fspath(value)
     if not isinstance(raw, str) or "\x00" in raw:
         raise ValueError("must be a non-empty path without NUL bytes")
@@ -100,14 +107,19 @@ def expand_home_path(value: str | Path) -> Path:
         if str(path).startswith("~"):
             return Path.cwd() / path
         return path
+    if (os.name == "nt" and not _is_current_user_tilde(raw)) or (os.name != "nt" and raw.startswith("~\\")):
+        path = Path(raw)
+        return Path.cwd() / path if str(path).startswith("~") else path
+    location = f"{label} {raw!r}" if label else repr(raw)
     if not _has_available_home(raw):
-        raise ValueError(f"cannot expand home directory in {raw!r}: home directory is unavailable")
+        raise ValueError(f"cannot expand home directory in {location}: home directory is unavailable")
     try:
         expanded = Path(raw).expanduser()
     except RuntimeError as exc:
-        raise ValueError(f"cannot expand home directory in {raw!r}: {exc}") from exc
+        raise ValueError(f"cannot expand home directory in {location}: {exc}") from exc
     if str(expanded).startswith("~") or _has_control_chars(str(expanded)):
-        raise ValueError(f"cannot expand home directory in {raw!r}: home directory is unavailable")
+        detail = "invalid home directory" if label else "home directory is unavailable"
+        raise ValueError(f"cannot expand home directory in {location}: {detail}")
     return expanded
 
 

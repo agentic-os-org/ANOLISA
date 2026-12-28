@@ -81,22 +81,26 @@ def test_path_validation_rejects_broken_symlinks_dir_syntax_and_cc_first(
     assert str(resolve_file_path(" spaced.json ", label="cfg")) == " spaced.json "
 
 
-def test_dataset_registry_home_availability_rejects_windows_tilde_user_and_cc_home(
+def test_dataset_registry_anchors_windows_tilde_user_and_rejects_cc_home(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("swe_runner.common.dataset_registry.os.name", "nt")
+    monkeypatch.chdir(tmp_path)
+    platform = SimpleNamespace(name="nt", sep="\\", altsep="/", environ=os.environ, fspath=os.fspath)
+    monkeypatch.setattr("swe_runner.common.dataset_registry.os", platform)
     monkeypatch.setenv("USERPROFILE", r"C:\Users\alice")
     monkeypatch.delenv("HOMEPATH", raising=False)
     assert _has_available_home("~/data.jsonl") is True and _has_available_home("~other/data.jsonl") is False
-    with pytest.raises(ValueError, match="home directory is unavailable"):
-        expand_home_path("~other/data.jsonl")
+    assert expand_home_path("~other/data.jsonl") == tmp_path / "~other" / "data.jsonl"
     monkeypatch.setenv("USERPROFILE", "C:\\Users\\bad\u0085home")
     assert _has_available_home("~") is False
     monkeypatch.delenv("USERPROFILE")
     monkeypatch.setenv("HOMEPATH", r"\Users\alice")
     monkeypatch.setenv("HOMEDRIVE", "C:\x1b")
     assert _has_available_home("~") is False
-    monkeypatch.setattr("swe_runner.common.dataset_registry.os.name", "posix")
+    platform.name = "posix"
+    platform.sep = "/"
+    platform.altsep = None
     monkeypatch.setenv("HOME", "/home/bad\u009buser")
     assert _has_available_home("~/data.jsonl") is False
 
