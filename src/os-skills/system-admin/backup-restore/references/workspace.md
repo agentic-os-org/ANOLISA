@@ -76,16 +76,31 @@ echo "文件大小：$(du -sh "$BACKUP_FILE" | cut -f1)"
 
 适合：将完整 Git 历史打包为单个可移植文件
 
+`git bundle verify` 只检查文件头和所需的先决提交，不读取对象数据，截断的文件也能通过。下面先把 bundle 克隆到临时仓库，确认历史完整且引用与源仓库一致，再发布备份。任一步失败都会返回非零状态，不留下新备份。备份期间不要更新源仓库，`DEST` 使用绝对路径，并留出约三倍于 bundle 的空间。浅克隆缺少历史，须先运行 `git fetch --unshallow`。
+
 ```bash
-cd /path/to/repo
+(
+    umask 077
+    REPO="/path/to/repo"
+    DEST="/backups"
+    BUNDLE_FILE="$DEST/repo_$(date +%Y%m%d_%H%M%S).bundle"
+    mkdir -p -- "$DEST" || exit 1
+    work=$(mktemp -d "$DEST/.repo_bundle.XXXXXX") || exit 1
+    trap 'rm -rf -- "$work"' EXIT
 
-BUNDLE_FILE="/backups/repo_$(date +%Y%m%d_%H%M%S).bundle"
+    # 创建包含所有分支和标签的 bundle 文件
+    git -C "$REPO" bundle create "$work/repo.bundle" --all || exit 1
 
-# 创建包含所有分支和标签的 bundle 文件
-git bundle create "$BUNDLE_FILE" --all
+    # 实际恢复一次，检查历史和引用
+    git clone --quiet --mirror -- "$work/repo.bundle" "$work/check.git" || exit 1
+    git -C "$work/check.git" fsck --connectivity-only --no-dangling || exit 1
+    git -C "$REPO" show-ref --head > "$work/source.refs" || exit 1
+    git -C "$work/check.git" show-ref --head > "$work/restored.refs" || exit 1
+    cmp -- "$work/source.refs" "$work/restored.refs" || exit 1
 
-# 验证 bundle 文件是否完整
-git bundle verify "$BUNDLE_FILE"
+    mv -fT -- "$work/repo.bundle" "$BUNDLE_FILE" || exit 1
+    printf '备份完成：%s\n' "$BUNDLE_FILE"
+)
 ```
 
 ---
@@ -200,13 +215,24 @@ echo "已恢复到：$RESTORE_TO"
 
 ### 从 Git Bundle 恢复
 
-```bash
-# 从 bundle 克隆仓库
-git clone /backups/repo_20240315.bundle /path/to/restored-repo
+恢复到不存在的目录。旧备份可能未经完整校验，因此克隆后还会检查历史。失败时不要使用该目录。
 
-# 修复远程地址（bundle 克隆后 origin 指向 bundle 文件）
-cd /path/to/restored-repo
-git remote set-url origin <原始远程地址>
+```bash
+(
+    BUNDLE_FILE="/backups/repo_20240315_143022.bundle"
+    RESTORE_TO="/path/to/restored-repo"
+    REMOTE_URL=""    # 原始远程地址，没有则留空
+
+    # 从 bundle 克隆仓库
+    git clone -- "$BUNDLE_FILE" "$RESTORE_TO" || exit 1
+    git -C "$RESTORE_TO" fsck --connectivity-only --no-dangling || exit 1
+
+    # 修复远程地址（bundle 克隆后 origin 指向 bundle 文件）
+    if [ -n "$REMOTE_URL" ]; then
+        git -C "$RESTORE_TO" remote set-url origin "$REMOTE_URL" || exit 1
+    fi
+    printf '已恢复到：%s\n' "$RESTORE_TO"
+)
 ```
 
 ### MySQL / MariaDB 恢复
