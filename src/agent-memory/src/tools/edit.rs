@@ -9,6 +9,11 @@ use crate::service::MemoryService;
 
 const TOOL: &str = "mem_edit";
 
+fn audit_error(svc: &MemoryService, path: &str, err: MemoryError) -> MemoryError {
+    svc.audit_log(AuditEntry::new(TOOL).path(path).error(err.to_string()));
+    err
+}
+
 /// Replace exactly one occurrence, counting overlapping matches.
 ///
 /// - `old_str` MUST occur exactly once in the file. Zero occurrences →
@@ -58,8 +63,8 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
     // dropped a multi-GB log into the mount) makes mem_edit OOM the
     // process. Use the same cap as mem_read for symmetry.
     let cap = svc.config.memory.max_read_bytes;
-    if let Ok(meta) = safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
-        if meta.len() > cap {
+    match safe_fs::metadata(svc.mount.root_fd.as_fd(), rel_path) {
+        Ok(meta) if meta.len() > cap => {
             let err = MemoryError::InvalidArgument(format!(
                 "file '{rel}' exceeds edit limit: {} > {} bytes",
                 meta.len(),
@@ -68,6 +73,9 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
             svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
             return Err(err);
         }
+        Ok(_) => {}
+        Err(MemoryError::NotFound(_)) => {}
+        Err(e) => return Err(audit_error(svc, &rel, e)),
     }
 
     let body = match safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel_path) {
