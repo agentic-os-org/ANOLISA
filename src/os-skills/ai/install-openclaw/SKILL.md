@@ -135,6 +135,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - Preserves a valid dotfile symlink at `--config` by locking, staging, and atomically replacing its resolved target (mode `0600`) while keeping `OPENCLAW_CONFIG_PATH` set to the symlink spelling; dangling or broken symlinks are replaced atomically without creating missing targets, and symlinks pointing into unsearchable directories fail closed.
 - Uses short, random temporary names in each destination directory. First-time creation needs no extra space in the `--config` filename for staging.
   On updates, the installer saves the original bytes as `<filename>.bak` beside the selected path, even when that path is a symlink.
+  If a valid config symlink depends on that backup entry, the installer rejects the path, including during `--dry-run`. Choose a `--config` path that does not go through its own backup.
   On a filesystem with a 255-byte filename limit, allow up to 251 bytes for the config filename and four for `.bak`.
   If the backup name is too long, the installer leaves the config unchanged. Rename the existing file to a shorter name and retry with its new `--config` path.
 - Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.

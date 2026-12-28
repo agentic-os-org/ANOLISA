@@ -14,6 +14,12 @@ character in the existing JSON or the supplied settings. Correct the value
 and retry. If writing the temporary config fails, the installer leaves
 `openclaw.json` and any existing `openclaw.json.bak` unchanged.
 
+If the config depends on its own backup path, replacing the backup could break
+its symlink chain or overwrite the only recovery copy. For example, avoid pointing
+`openclaw.json` at `openclaw.json.bak`. Keep the original file and links intact,
+copy the desired settings to a separate private file, and use that file with
+`--config`. Check the path with `--dry-run` before installing.
+
 If the installer reports `Cannot write OpenClaw config`, check write permissions
 on the config directory and verify `openclaw.json.bak` is not a directory, then retry.
 

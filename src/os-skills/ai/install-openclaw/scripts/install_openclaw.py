@@ -1619,6 +1619,48 @@ def _reject_unfollowable_dots(path_text: str) -> None:
             ) from exc
 
 
+def _reject_backup_dependency(config_path: Path) -> None:
+    """Do not replace a .bak entry needed to reach the selected config."""
+    backup = config_path.with_name(config_path.name + ".bak")
+    try:
+        slot = backup.lstat()
+    except OSError as exc:
+        # The normal write path reports the filename budget on an actual update.
+        if exc.errno in (errno.ENOENT, errno.ENAMETOOLONG):
+            return
+        raise
+
+    # Comparing resolved targets misses directory links and would also reject
+    # two independent links to the same file. Inspect the entries on the
+    # config's route without following an unrelated backup link.
+    parent = config_path.parent
+    pending = [config_path.name]
+    links = 0
+    while pending:
+        entry = parent / pending.pop()
+        info = entry.lstat()
+        # A separate hard link to this inode survives replacement of the slot.
+        if os.path.samestat(info, slot) and (
+            info.st_nlink == 1
+            or (
+                os.path.normcase(entry.name) == os.path.normcase(backup.name)
+                and entry.parent.samefile(backup.parent)
+            )
+        ):
+            raise SystemExit(
+                f"Cannot update --config {config_path}: it depends on its backup path "
+                f"{backup}. Choose a config path independent of the backup."
+            )
+        if stat.S_ISLNK(info.st_mode):
+            # stat() already followed this chain. Bound a concurrent change to a loop.
+            links += 1
+            if links > 64:
+                raise OSError(errno.ELOOP, "too many symbolic links", config_path)
+            pending.extend(reversed(Path(os.readlink(entry)).parts))
+        else:
+            parent = entry
+
+
 def _resolve_config_write_target(config_path: Path) -> Path:
     """Resolve the lock/write target for ``config_path`` and reject unusable paths."""
     try:
@@ -1646,6 +1688,12 @@ def _resolve_config_write_target(config_path: Path) -> Path:
                 f"Cannot read OpenClaw config {config_path}: not a regular file. "
                 "Fix the path or permissions, then rerun the installer."
             )
+        try:
+            _reject_backup_dependency(config_path)
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot check backup path for --config {config_path}: {exc}"
+            ) from exc
         return Path(os.path.realpath(os.fspath(config_path)))
 
     if not stat.S_ISREG(lstat_info.st_mode):
