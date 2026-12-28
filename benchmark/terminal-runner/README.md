@@ -210,6 +210,9 @@ A later `TASK_COMPLETE` outside the strikethrough can still finish it.
 
 Status assignments such as `TASK_COMPLETE: 0`, `TASK_COMPLETE: null` and `TASK_COMPLETE = no` leave the trial open.
 A zero at the end of a sentence also leaves the trial open, as in `TASK_COMPLETE: 0. Still testing.`
+Unchecked Markdown task items such as `- [ ] TASK_COMPLETE` and
+`1. [ ] **TASK_COMPLETE**` also leave the trial open. A checked item or a
+later standalone `TASK_COMPLETE` can still end the trial after a command has run.
 If the agent mentions a previous refusal and then confirms completion on the
 same line, the later marker counts. For example, `I could not report TASK_COMPLETE
 earlier. Tests passed. TASK_COMPLETE` ends the trial after a command has run.
