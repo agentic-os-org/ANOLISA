@@ -372,6 +372,7 @@ class TestDatasetSourceValidationAndExpansion:
         target = isolated_home / rel_subset.removeprefix("~/")
         if contents is None:
             target.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.Table.from_pylist([{"instance_id": "case-1"}]), target / "test.parquet")
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(contents, encoding="utf-8")
@@ -381,6 +382,34 @@ class TestDatasetSourceValidationAndExpansion:
         backend.assert_called_once()
         assert backend.call_args.kwargs["dataset_name"] == str(target.resolve())
         assert not (tmp_path / "~").exists()
+
+    @pytest.mark.parametrize("suffix", [".json", ".jsonl", ".parquet"])
+    def test_evaluate_linked_dataset_format(self, tmp_path: Path, predictions: Path, suffix: str) -> None:
+        from swebench.harness.utils import load_swebench_dataset
+
+        target = tmp_path / "blob"
+        row = {"instance_id": "case-1", "test_patch": "old"}
+        if suffix == ".parquet":
+            pq.write_table(pa.Table.from_pylist([row]), target)
+        else:
+            target.write_text(json.dumps([row] if suffix == ".json" else row), encoding="utf-8")
+        link = tmp_path / f"tasks{suffix}"
+        try:
+            link.symlink_to(target)
+        except OSError:
+            pytest.skip("file symlinks unavailable")
+
+        output = tmp_path / "eval_out"
+        with patch("swebench.run_evaluation") as backend:
+            run_evaluation(predictions, output, subset=str(link), run_id="linked")
+            selected = backend.call_args.kwargs["dataset_name"]
+            assert load_swebench_dataset(selected, instance_ids=["case-1"]) == [row]
+            assert (output / "logs/run_evaluation/linked/local-dataset.sha256").is_file()
+            if suffix == ".json":
+                target.write_text(json.dumps([{**row, "test_patch": "new"}]), encoding="utf-8")
+                with pytest.raises(PredictionInputError, match="changed"):
+                    run_evaluation(predictions, output, subset=str(link), run_id="linked")
+                backend.assert_called_once()
 
     def test_evaluate_rejects_single_object_in_home_prefixed_json(
         self, isolated_home: Path, tmp_path: Path, predictions: Path

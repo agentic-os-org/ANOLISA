@@ -180,6 +180,9 @@ swe-runner run \
 JSONL（`.jsonl`）以及 Parquet 表（`.parquet`）。仍然可以按 ID、正则表达式
 和切片过滤用例。
 
+如果 `tasks.jsonl` 等符号链接指向无扩展名的缓存文件，`run` 和 `evaluate`
+都会按链接名选择文件格式。链接指向的内容变化后，请使用新的评估运行 ID。
+
 指定本地目录时，`run --subset ./cases --split dev` 会先查找 `cases/dev.parquet`，
 再查找用 Datasets 的 `save_to_disk` 保存在 `cases/dev/` 下的分片，顺序与
 SWE-bench 评测时一致。两者都不存在时，仍由 Datasets 自动查找分片。

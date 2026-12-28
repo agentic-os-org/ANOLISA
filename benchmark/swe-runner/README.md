@@ -187,6 +187,10 @@ For a single local file, pass its path directly, for example
 array (`.json`), one object per line (`.jsonl`), or a Parquet table
 (`.parquet`). The usual ID, regex and slice filters still apply.
 
+For a symbolic link such as `tasks.jsonl` pointing to a cache object without
+an extension, both `run` and `evaluate` use the format named by the link.
+Changing the linked contents requires a new evaluation run ID.
+
 For a local directory, `run --subset ./cases --split dev` first looks for
 `cases/dev.parquet`, then for a Datasets split saved in `cases/dev/` with
 `save_to_disk`. This matches the order used by SWE-bench during evaluation.

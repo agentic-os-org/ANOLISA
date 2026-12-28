@@ -169,4 +169,12 @@ def resolve_dataset_source(subset: str, *, anchor_local: bool = False) -> str:
         or source.suffix in _LOCAL_DATASET_SUFFIXES
         or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
     )
-    return str(source.resolve()) if is_local else subset
+    if not is_local:
+        return subset
+    resolved = source.resolve()
+    # SWE-bench chooses a reader by suffix. Cache links can point at
+    # extensionless objects. Keep existing run identities when the format
+    # survives resolution, and anchor the link itself otherwise.
+    if source.suffix in _LOCAL_DATASET_SUFFIXES and source.suffix != resolved.suffix and source.is_file():
+        return str(source.parent.resolve() / source.name)
+    return str(resolved)
