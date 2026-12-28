@@ -348,6 +348,68 @@ fn approval_capture_ignores_removed_decision_slashes() {
 }
 
 #[test]
+fn decision_capture_drops_pasted_text_and_accepts_the_next_enter() {
+    let approval = RawInputCapture::Approval {
+        id: "req-1".to_string(),
+        action_set: crate::ui::ApprovalActionSet::Standard,
+    };
+    let consultation = RawInputCapture::Consultation {
+        id: "req-1".to_string(),
+    };
+    let reads: [&[&[u8]]; 9] = [
+        &[b"para one\r\rpara two"],
+        &[b"para one\r\n\r\npara two\r\n"],
+        &[b"notes\r\n"],
+        &[b"notes\rdetails"],
+        &[b"\x1b[200~one line\x1b[201~"],
+        &[b"\x1b[200~\r\nnotes\x1b[201~"],
+        &[b"\x1b[200~details\r\r\x1b[201~"],
+        &[b"\x1b[200~foo\r", "段落".as_bytes(), b"\x1b[201~"],
+        &[b"\x1b[20", b"0~\r", b"\r\x1b[201~"],
+    ];
+    for capture in [&approval, &consultation] {
+        for paste in reads {
+            let mut state = CardInputState::default();
+            state.apply_capture(capture);
+            for read in paste {
+                assert_eq!(state.consume(capture, read), vec![], "{paste:?}");
+            }
+            assert_eq!(
+                state.consume(capture, b"\r"),
+                vec![RawInputEvent::CardApprove("req-1".to_string())],
+                "Enter after {paste:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn approval_capture_keeps_keys_sent_with_a_paste() {
+    let capture = RawInputCapture::Approval {
+        id: "req-1".to_string(),
+        action_set: crate::ui::ApprovalActionSet::Standard,
+    };
+    let approve = RawInputEvent::CardApprove("req-1".to_string());
+    let details = RawInputEvent::CardDetails("req-1".to_string());
+    let cancel = RawInputEvent::CardCancel("req-1".to_string());
+    let reads: [(&[u8], RawInputEvent, &[u8]); 4] = [
+        (b"\rls\r", approve.clone(), b"ls\r"),
+        (b"\x1b[200~foo\r\x1b[201~\r", approve, b""),
+        (b"\x1b[200~foo\x1b[201~d", details, b""),
+        (b"foo\rbar\x03", cancel, b""),
+    ];
+    for (read, event, remainder) in reads {
+        let mut state = CardInputState::default();
+        state.apply_capture(&capture);
+        assert_eq!(
+            state.consume_split(&capture, read),
+            (vec![event], remainder.to_vec()),
+            "{read:?}"
+        );
+    }
+}
+
+#[test]
 fn question_capture_still_submits_selected_option() {
     let capture = RawInputCapture::Question {
         id: "q-1".to_string(),
