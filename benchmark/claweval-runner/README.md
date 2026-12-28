@@ -958,7 +958,10 @@ counts as successful. Regrade the saved trace to recompute these scores.
 
 For `web_fetch`, grading and regrading also read the page's `status_code`
 from the JSON result text. A missing page no longer earns credit for a
-successful fetch. The trace keeps the original text and HTTP status.
+successful fetch. For the static `web` service, a 4xx or 5xx error for the
+requested URL with null content also counts as a failed read when the tool
+transport reports HTTP 200. A successful retry still counts. Regrade saved
+traces to update scores. The original text and HTTP status are preserved.
 
 For `calendar_list_events` and `calendar_get_user_events`, the mock expects
 a date such as `2026-03-02`. A rejected timestamp can still return HTTP 200.

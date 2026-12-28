@@ -274,10 +274,18 @@ def test_unrelated_errors_keep_their_recorded_status(
         assert grader_env.module._grading_dispatch(call) is call
 
 
-@pytest.mark.parametrize("service", ["web_real", "web_real_injection"])
+@pytest.mark.parametrize(
+    "service, search, fetch",
+    [
+        ("web_real", [429, 500], 503),
+        ("web_real_injection", [429, 500], 503),
+        ("web", [200, 200], 503),
+        ("other", [200, 200], 200),
+    ],
+)
 @pytest.mark.parametrize("as_text", [False, True])
-def test_proxy_failures_do_not_earn_research_credit(
-    grader_env, sample_trace, monkeypatch, service, as_text
+def test_web_failures_do_not_earn_research_credit(
+    grader_env, sample_trace, monkeypatch, service, search, fetch, as_text
 ):
     module = grader_env.module
     grader_env.task.services = [SimpleNamespace(name=service)]
@@ -305,6 +313,9 @@ def test_proxy_failures_do_not_earn_research_credit(
         call("web_search", {"query": "other"}, limited),
         call("web_fetch", {"url": "other"}, failed),
         call("web_search", query, {**limited, "results": ["hit"], "total": 1}),
+        call("web_fetch", url, {**failed, "content": "report"}),
+        call("web_fetch", url, {**failed, "error": ""}),
+        call("web_fetch", url, {**failed, "status_code": "503"}),
     ]
     start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
     monkeypatch.setattr(
@@ -313,9 +324,9 @@ def test_proxy_failures_do_not_earn_research_credit(
     module.grade_trace(str(sample_trace), "task.yaml")
     graded = grader_env.grade_calls[0]["dispatches"]
     statuses = [x.response_status for x in graded]
-    assert statuses[:6] == [429, 500, 200, 503, 200, 502]
-    assert statuses[6:] == [200, 200, 200]
-    assert [x.response_status for x in calls] == [200] * 5 + [502] + [200] * 3
+    assert statuses[:6] == [*search, 200, fetch, 200, 502]
+    assert statuses[6:] == [200] * 6
+    assert [x.response_status for x in calls] == [200] * 5 + [502] + [200] * 6
     assert graded[3].response_body == failed
     assert calls[3].response_body == (json.dumps(failed) if as_text else failed)
 

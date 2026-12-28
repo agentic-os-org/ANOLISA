@@ -675,8 +675,8 @@ _LOOKUP_RESOURCES = {
 }
 
 
-def _proxy_error_status(dispatch: Any, body: dict) -> int | None:
-    """Recognize the real-web proxy's failure replies for this request."""
+def _web_error_status(dispatch: Any, body: dict) -> int | None:
+    """Recognize the configured web service's failure reply for this request."""
     error = body.get("error")
     if not isinstance(error, str) or not error.strip():
         return None
@@ -706,7 +706,7 @@ def _proxy_error_status(dispatch: Any, body: dict) -> int | None:
     return None
 
 
-def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
+def _grading_dispatch(dispatch: Any, *, web_tools: tuple[str, ...] = ()) -> Any:
     """Expose mock outcomes to graders without changing recorded HTTP data."""
     tool = getattr(dispatch, "tool_name", None)
     if tool in ("calendar_list_events", "calendar_get_user_events"):
@@ -724,8 +724,7 @@ def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
         return dispatch
 
     resource = _LOOKUP_RESOURCES.get(tool)
-    proxy_tool = real_web and tool in ("web_search", "web_fetch")
-    if resource is None and tool != "web_fetch" and not proxy_tool:
+    if resource is None and tool != "web_fetch" and tool not in web_tools:
         return dispatch
     body = _response_object(dispatch.response_body)
     if body is None:
@@ -743,7 +742,7 @@ def _grading_dispatch(dispatch: Any, *, real_web: bool = False) -> Any:
             return graded
         return dispatch
 
-    failure = _proxy_error_status(dispatch, body) if proxy_tool else None
+    failure = _web_error_status(dispatch, body) if tool in web_tools else None
     page = tool == "web_fetch" and type(body.get("status_code")) is int
     if failure is None and not (page and body is not dispatch.response_body):
         return dispatch
@@ -1012,11 +1011,13 @@ def grade_trace(
         kwargs["env_snapshot"] = env_snapshot_data
 
     history = _grading_messages(messages, _existing)
-    real_web = any(
-        service.name in ("web_real", "web_real_injection")
-        for service in getattr(task, "services", ())
-    )
-    dispatches = [_grading_dispatch(call, real_web=real_web) for call in dispatches]
+    services = {service.name for service in getattr(task, "services", ())}
+    web_tools = ()
+    if services & {"web_real", "web_real_injection"}:
+        web_tools = ("web_search", "web_fetch")
+    elif "web" in services:
+        web_tools = ("web_fetch",)
+    dispatches = [_grading_dispatch(call, web_tools=web_tools) for call in dispatches]
     with _track_completions(judge, grader):
         scores = grader.grade(history, dispatches, task, **kwargs)
     # Count recorded assistant turns even when their text was excluded.

@@ -755,8 +755,10 @@ HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 正常返回空结果的搜索仍算成功。可用保存的轨迹重新评分。
 
 对 `web_fetch`，首次评分和重新评分都会读取 JSON 结果文本中的页面
-`status_code`，找不到的页面不会再获得成功读取的分数。轨迹保留原始文本
-和 HTTP 状态码。
+`status_code`，找不到的页面不会再获得成功读取的分数。对于静态 `web`
+服务，如果请求的 URL 返回 4xx 或 5xx 错误且内容为 null，即使工具传输层
+返回 HTTP 200，也会计为读取失败。重试成功仍可得分。重新评分即可更新
+已有轨迹的分数，原始文本和 HTTP 状态码保持不变。
 
 `calendar_list_events` 和 `calendar_get_user_events` 要求传入日期，例如
 `2026-03-02`。模拟服务拒绝带时间的日期时仍可能返回 HTTP 200。若响应
