@@ -44,7 +44,7 @@ def _session_timestamp(event: dict) -> str:
 
 
 _ISO_TIME_AND_TZ_RE = re.compile(
-    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
+    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}(?:-?\d)?)[^\d]([^Zz+-]+)"
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _ZERO_FRACTION = Decimal(0)
