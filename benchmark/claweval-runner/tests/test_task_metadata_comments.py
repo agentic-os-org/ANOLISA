@@ -1,6 +1,7 @@
 """Run the actual inventory script on ordinary flat task YAML with comments."""
 
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
@@ -105,6 +106,90 @@ class TaskMetadataCommentTests(unittest.TestCase):
                 "tags": '["tag # one", plain#two]',
             },
         )
+
+    def test_cli_decodes_yaml_block_scalars_without_retyping_metadata(self) -> None:
+        self.write_task(
+            '"task_id": "T001_demo" # actual comment\n'
+            "task_name: >-\n  Uneven\n  ground\n"
+            "difficulty: |-\n  hard\n"
+            "category: 007\n"
+            'tags: [one, "two # literal"]\n'
+            "prompt:\n  task_name: Wrong\n  difficulty: easy\n"
+        )
+        (row,) = json.loads(
+            self.run_inventory("--difficulty", "hard", "--format", "json")
+        )
+        self.assertEqual(row["directory_name"], "T001_demo")
+        self.assertEqual(row["task_id"], "T001_demo")
+        self.assertEqual(row["task_name"], "Uneven ground")
+        self.assertEqual(row["difficulty"], "hard")
+        self.assertEqual(row["category"], "007")
+        self.assertEqual(row["tags"], '[one, "two # literal"]')
+
+    def test_cli_decodes_yaml_only_escapes_and_literal_newlines(self) -> None:
+        self.write_task('task_name: "First\\_name"\ncategory: |-\n  One\n  Two\n')
+        (row,) = json.loads(self.run_inventory("--format", "json"))
+        self.assertEqual(row["task_name"], "First\u00a0name")
+        self.assertEqual(row["category"], "One\nTwo")
+
+    def test_cli_without_pyyaml_keeps_legacy_flat_selection(self) -> None:
+        self.write_task('task_id: "T001_demo" # identity\ndifficulty: hard # rating\n')
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                str(self.script),
+                "--difficulty",
+                "hard",
+                "--format",
+                "json",
+            ],
+            cwd=self.runner,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (row,) = json.loads(result.stdout)
+        self.assertEqual(row["task_id"], "T001_demo")
+        self.assertEqual(row["difficulty"], "hard")
+
+    def test_cli_without_pyyaml_keeps_indented_root_and_ignores_nested_fields(
+        self,
+    ) -> None:
+        self.write_task(
+            "\ufeff# inventory\n---\n"
+            '  "task_id": T001_demo # root identity\n'
+            "  difficulty: 'hard' # root rating\n"
+            "  prompt:\n"
+            "    task_id: C002\n"
+            "    difficulty: easy\n"
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                str(self.script),
+                "--prefix",
+                "T",
+                "--difficulty",
+                "hard",
+                "--format",
+                "json",
+            ],
+            cwd=self.runner,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (row,) = json.loads(result.stdout)
+        self.assertEqual(row["task_id"], "T001_demo")
+        self.assertEqual(row["difficulty"], "hard")
 
     def test_existing_plain_listing_and_filter_are_unchanged(self) -> None:
         self.write_task("task_id: T001_demo\ndifficulty: hard\n")
