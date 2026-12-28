@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for the alinux-admin default gateway helper."""
 
+from __future__ import annotations
+
 import re
 import shlex
 import shutil
@@ -64,7 +66,7 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
         routes: list[str],
         ping_stub: str = PING_STUB,
         ping_rc: str = "0",
-        ping_count: str = "4",
+        ping_count: str | None = "4",
     ) -> tuple[Path, Path, Path, dict[str, str]]:
         root = Path(tmpdir)
         bin_dir = root / "bin"
@@ -77,8 +79,9 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "LOG_FILE": str(log_file),
             "PING_RC": ping_rc,
-            "PING_COUNT": ping_count,
         }
+        if ping_count is not None:
+            env["PING_COUNT"] = ping_count
         return root, bin_dir, log_file, env
 
     @staticmethod
@@ -91,7 +94,7 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
         routes: list[str],
         args: tuple[str, ...] = (),
         ping_rc: str = "0",
-        ping_count: str = "4",
+        ping_count: str | None = "4",
         ping_stub: str = PING_STUB,
     ) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
         root, bin_dir, log_file, env = self._prepare(tmpdir, routes, ping_stub, ping_rc, ping_count)
@@ -375,6 +378,67 @@ class AlinuxAdminNetworkGatewayTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("Error: unexpected argument: unexpected", result.stderr)
             self.assertEqual(lines, [])
+
+    def test_invalid_ping_count_fails_before_route_lookup(self) -> None:
+        invalid_counts = (
+            "0", "00", "04", "-1", "+4", "1.5", "abc",
+            " 4", "4 ", "\t4", "   ", "2 3", "2\n3",
+            "-c", "--help", "-w 1",
+        )
+        for bad_count in invalid_counts:
+            with self.subTest(ping_count=bad_count), tempfile.TemporaryDirectory() as tmpdir:
+                root, bin_dir, log_file, env = self._prepare(tmpdir, [], ping_count=bad_count)
+                _write_stub(bin_dir, "ip", 'printf "ip %s\\n" "$*" >> "$LOG_FILE"\nexit 3\n')
+                result = subprocess.run(
+                    [BASH, str(SCRIPT)],
+                    cwd=root,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"Error: invalid PING_COUNT: {bad_count}", result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self._log_lines(log_file), [])
+
+    def test_unset_and_empty_ping_count_default_to_four(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        for ping_count in (None, ""):
+            with self.subTest(ping_count=ping_count), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, ping_count=ping_count)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Default gateway: 192.168.1.1", result.stdout)
+                self.assertEqual(lines, ["ping -c 4 192.168.1.1"])
+
+    def test_help_succeeds_with_invalid_ping_count(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, (flag,), ping_count="0")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Usage:", result.stdout)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(lines, [])
+
+    def test_argument_checks_precede_ping_count_validation(self) -> None:
+        routes = ["default via 192.168.1.1 dev eth0"]
+        cases = (
+            (("unexpected",), "Error: unexpected argument: unexpected"),
+            (("--help", "extra"), "Error: unexpected argument: extra"),
+            (("",), "Error: unexpected argument"),
+        )
+        for args, expected_err in cases:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmpdir:
+                result, lines, _ = self._run_script(tmpdir, routes, args, ping_count="0")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(expected_err, result.stderr)
+                self.assertNotIn("invalid PING_COUNT", result.stderr)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(lines, [])
 
 
 if __name__ == "__main__":
