@@ -164,16 +164,16 @@ def run(
             verbose=verbose,
         )
     except (ResultScanError, RunResumeError) as e:
-        console.print(f"Error: {e}", style="red", markup=False)
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
     except (CommandUsageError, DuplicateInstanceError) as e:
-        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
     except AgentEnvironmentError as e:
-        console.print(f"[red]Environment check failed:[/red] {e}")
+        console.print("[red]Environment check failed:[/red]", Text(str(e)), soft_wrap=True)
         raise typer.Exit(code=1) from None
     except KeyError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print("[red]Error:[/red]", Text(str(e)), soft_wrap=True)
         raise typer.Exit(code=1) from None
 
     if report.total == 0:
@@ -181,7 +181,7 @@ def run(
         raise typer.Exit(code=0)
 
     console.print(f"\n[green]Done:[/green] {report.succeeded}/{report.total} succeeded")
-    console.print(f"[green]Run metadata:[/green] {report.metadata_path}")
+    console.print("[green]Run metadata:[/green]", Text(str(report.metadata_path)), soft_wrap=True)
 
     # A batch where every instance failed (agent crashes, timeouts, prepare or
     # post-processing errors) produced no usable work. Pipelines that chain
@@ -232,7 +232,7 @@ def evaluate(
             verbose=verbose,
         )
     except (CommandUsageError, PredictionInputError) as e:
-        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
 
@@ -368,12 +368,12 @@ def token_report(
         report = build_usage_report(arm=validated_arm, profiles_root=expanded_profiles_dir)
         _write_token_report(expanded_output, report)
     except (CommandUsageError, SqliteUsageError, OSError) as e:
-        console.print(f"Error: {e}", style="red", markup=False, emoji=False)
+        console.print(f"Error: {e}", style="red", markup=False, emoji=False, soft_wrap=True)
         raise typer.Exit(code=1) from None
 
     totals = report["totals"]
     assert isinstance(totals, dict)
-    console.print("[green]Token report:[/green]", Text(str(expanded_output)))
+    console.print("[green]Token report:[/green]", Text(str(expanded_output)), soft_wrap=True)
     console.print(
         f"instances={totals['instances']} requests={totals['requests']} prompt_tokens={totals['prompt_tokens']}"
     )
@@ -381,11 +381,19 @@ def token_report(
 
     without_aggregate = totals["instances_without_aggregate"]
     if without_aggregate:
-        console.print(f"[yellow]No aggregate to cross-check (uncorroborated):[/yellow] {', '.join(without_aggregate)}")
+        console.print(
+            "[yellow]No aggregate to cross-check (uncorroborated):[/yellow]",
+            Text(", ".join(without_aggregate)),
+            soft_wrap=True,
+        )
 
     disagreeing = totals["instances_with_disagreeing_aggregate"]
     if disagreeing:
-        console.print(f"[red]Per-turn sum disagrees with the recorded aggregate:[/red] {', '.join(disagreeing)}")
+        console.print(
+            "[red]Per-turn sum disagrees with the recorded aggregate:[/red]",
+            Text(", ".join(disagreeing)),
+            soft_wrap=True,
+        )
         raise typer.Exit(code=1)
 
 

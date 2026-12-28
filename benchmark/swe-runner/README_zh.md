@@ -314,6 +314,9 @@ Run settings 会展开 `output.output_dir`、`dataset.subset`、`agent.skills_di
 数据集 ID 与名称内部的 tilde 字符保持字面含义。Run settings、数据集解析与磁盘空间预检
 在展开 `~` 前缀时要求可用的非空主目录（主目录为空或不可用时会在写日志或环境检查前直接
 报错），拒绝空白和含 NUL 字节的路径，保持 `./~/...` 以工作目录为基准而不展开 `~` 并保留字面空格。
+`run`、`evaluate`、`analyze-traces` 和 `token-report` 的终端摘要与报错信息均按字面量渲染动态路径、
+实例 ID 与错误文本，不执行 Rich 标记解析、表情替换或路径内硬折行（例如 `./out[/v1]`、
+`[eval]/run` 等名称会原样输出）。
 
 #### Skill
 
