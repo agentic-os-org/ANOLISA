@@ -55,6 +55,11 @@ from urllib.parse import urlsplit
 
 try:
     import yaml
+
+    if __package__:
+        from .yaml_validation import load_yaml_unique
+    else:
+        from yaml_validation import load_yaml_unique
 except ImportError:
     print("pyyaml required: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -282,8 +287,8 @@ def load_task_yaml(path: str | os.PathLike[str]) -> dict:
     task_path = validate_runtime_file_path(path, label="--task-yaml", must_exist=True)
     try:
         with open(task_path, encoding="utf-8-sig") as f:
-            data = yaml.safe_load(f)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            data = load_yaml_unique(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"Failed to read --task-yaml {task_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Task YAML must be a mapping: {task_path}")

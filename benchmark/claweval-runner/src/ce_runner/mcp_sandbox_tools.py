@@ -441,9 +441,14 @@ def _resolve_sandbox_task_id(task_yaml: str | os.PathLike[str] | None) -> str:
     try:
         import yaml  # type: ignore[import-untyped]
 
+        if __package__:
+            from .yaml_validation import load_yaml_unique
+        else:
+            from yaml_validation import load_yaml_unique
+
         with open(validated, encoding="utf-8-sig") as f:
-            task_data = yaml.safe_load(f)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            task_data = load_yaml_unique(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"Failed to read --task-yaml {validated}: {exc}") from exc
     if not isinstance(task_data, dict):
         raise ValueError(f"--task-yaml must contain a YAML mapping: {validated}")

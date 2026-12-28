@@ -50,6 +50,11 @@ else:  # Direct CLI or a sibling import from session_trace_converter.py.
 
 try:
     import yaml
+
+    if __package__:
+        from .yaml_validation import load_yaml_unique
+    else:
+        from yaml_validation import load_yaml_unique
 except ImportError:
     print("pyyaml required: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -364,8 +369,8 @@ class MockServiceManager:
 
         try:
             with open(self.task_yaml_path, encoding="utf-8-sig") as f:
-                loaded = yaml.safe_load(f)
-        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+                loaded = load_yaml_unique(f)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             raise ValueError(
                 f"Failed to read --task-yaml {self.task_yaml_path}: {exc}"
             ) from exc
