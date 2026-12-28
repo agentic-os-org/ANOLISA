@@ -175,37 +175,50 @@ def validate_until(value):
     )
 
 
-def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
-    until = validate_until(until)
-    inventory = list(INVENTORY_COMMANDS)
-    _append_volume_inventory(inventory, volumes)
-    steps = []
-    system = ["docker system prune"]
+def _split_volume_step(until, all_images, volumes):
+    """Return whether volume pruning needs its own reviewable step."""
+    return bool(volumes and (until is not None or all_images))
+
+
+def _system_step(until, all_images, include_volumes):
+    """Build the system prune command without mixing a split volume step."""
+    command = ["docker system prune"]
     if all_images:
-        system.append("-a")
-    if until and volumes:
-        system.extend(["--filter", "until=" + until])
-        steps.append(" ".join(system))
+        command.append("-a")
+    if until:
+        command.extend(["--filter", "until=" + until])
+    if include_volumes:
+        command.append("--volumes")
+    return " ".join(command)
+
+
+def _prune_steps(until, all_images, volumes, build_cache):
+    """Build ordered prune commands and report whether volumes were split."""
+    split_volumes = _split_volume_step(until, all_images, volumes)
+    steps = [_system_step(until, all_images, volumes and not split_volumes)]
+    if split_volumes:
         steps.append("docker volume prune")
-    elif until:
-        system.extend(["--filter", "until=" + until])
-        steps.append(" ".join(system))
-    elif volumes:
-        system.append("--volumes")
-        steps.append(" ".join(system))
-    else:
-        steps.append(" ".join(system))
     if build_cache:
         builder = ["docker builder prune"]
         if until:
             builder.extend(["--filter", "until=" + until])
         steps.append(" ".join(builder))
+    return steps, split_volumes
+
+
+def build_plan(until=None, all_images=False, volumes=False, build_cache=False):
+    until = validate_until(until)
+    inventory = list(INVENTORY_COMMANDS)
+    _append_volume_inventory(inventory, volumes)
+    steps, split_volumes = _prune_steps(
+        until, all_images, volumes, build_cache
+    )
     return {
         "inventory": inventory,
         "steps": steps,
         "until": until,
         "volumes": volumes,
-        "split_volumes": bool(until and volumes),
+        "split_volumes": split_volumes,
     }
 
 
@@ -216,13 +229,21 @@ def render_plan(plan):
     lines.append("")
     lines.append("# 2. Prune one step at a time; re-check `docker system df` between steps")
     for index, command in enumerate(plan["steps"], 1):
+        if command == "docker volume prune" and plan["split_volumes"]:
+            if plan.get("until"):
+                lines.append(
+                    "# The until filter applies only to the preceding system prune;"
+                )
+            else:
+                lines.append(
+                    "# The all-image system prune is complete; review volumes before"
+                )
+            lines.append(
+                "# `docker volume prune` has no time filter, so confirm the inventory."
+            )
         lines.append("# step %d" % index)
         lines.append(command)
         lines.append("docker system df")
-    if plan["split_volumes"]:
-        lines.append("")
-        lines.append("# `docker volume prune` has no time filter: it prunes every unused")
-        lines.append("# anonymous volume, so confirm the inventory before running it.")
     return "\n".join(lines)
 
 

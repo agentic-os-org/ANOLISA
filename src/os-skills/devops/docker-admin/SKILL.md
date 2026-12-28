@@ -217,6 +217,11 @@ ordered inventory and prune commands without executing them.
 For microsecond cutoffs, the CLI preserves `µs` and `μs` on UTF-8 output.
 On other or unknown output encodings it prints the equivalent `us`, so a
 redirected command keeps the same duration.
+When requesting both `--all` and `--volumes` (for example,
+`scripts/docker_prune_plan.py --all --volumes`), the planner also emits
+`docker system prune -a` followed by a separate `docker volume prune` step,
+even without an `--until` cutoff. Never replace those two reviewable steps with
+one `docker system prune -a --volumes` wipe.
 For a Unix cutoff, pass at least nine ASCII digits of epoch seconds with
 an optional fraction of up to nine digits, such as
 `--until 1700000000.000000001`. The planner preserves the fraction and
