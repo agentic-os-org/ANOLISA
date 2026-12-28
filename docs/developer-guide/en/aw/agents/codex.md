@@ -179,6 +179,41 @@ Gateway contract rules:
   notifications separately. A peer credential `PreToolUse` is rejected when AW
   input checks are `required`.
 
+### Check Responses before dispatch
+
+Use `createCodexResponsesSender` for a gateway that controls every direct
+Responses POST. The default CLI and gateway worker profiles do not provide
+this check. Configure a separate [SDK model policy](../deployment/native-sdk.md#check-each-model-send)
+with `availability: "required"`. Bind the SDK session ID to the authenticated
+Codex thread ID. Reject requests without a trusted thread and task binding.
+
+Create one sender before the retry loop. Supply the native `turnId` only when
+known. Pass the final model and explicit input in `payload`. Use the selected
+Responses URL and the current cancellation signal for the transport.
+
+```js
+import { createCodexResponsesSender } from "@anolisa/aw-sdk/codex-gateway";
+
+const send = createCodexResponsesSender(session, { turnId, signal });
+const attempt = (payload, url, threadId) => send(
+  payload, text => redactor.text(text),
+  body => fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body, redirect: "error", signal,
+  }),
+  { threadId },
+);
+```
+
+Call `attempt` for each retry or fallback. Create a new sender for a tool
+continuation. The sender runs the existing credential filter, serializes the
+result once and calls `beforeModelRequest` with `api: "responses"`. Only a
+checked `continue` releases the same UTF-8 string. A filter or check failure
+stops this sender. An explicit policy denial raises `SourceDenied` from
+`@anolisa/aw-sdk/sources` and stops the sender. Disable automatic retries and protocol conversion in the
+transport. Direct CLI connections and other upstream routes remain outside
+this check.
+
 ## Attach after app-server initialization
 
 Use a dedicated Node process with the same private `CODEX_HOME`, reviewed Hook
