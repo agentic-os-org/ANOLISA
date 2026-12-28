@@ -125,6 +125,119 @@ class TestResolveWithMetadata:
         plan = TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
         assert plan.profiles_root == tmp_path / "openclaw-profiles"
 
+    @pytest.mark.parametrize("recorded", [None, 42, "   ", "profile\n", "profile\x00suffix", "profile\u0085"])
+    def test_invalid_recorded_profile_dir_uses_run_local_fallback(self, tmp_path, recorded):
+        metadata_path = tmp_path / "run_metadata.json"
+        profile = tmp_path / "openclaw-profiles" / "case-a"
+        sessions_dir = profile / "agents" / build_openclaw_agent_id("case-a") / "sessions"
+        sessions_dir.mkdir(parents=True)
+        rows = [
+            {"type": "session", "id": "sess-new"},
+            {"role": "user", "content": "Issue ID: case-a"},
+            {"role": "assistant", "usage": {"input": 42, "output": 1}},
+        ]
+        (sessions_dir / "sess-new.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        metadata = {
+            "started_at_ns": 1,
+            "ended_at_ns": 2,
+            "session_ids": {"case-a": "sess-new"},
+            "openclaw_profile_dirs": {"case-a": recorded},
+        }
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        plan = TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
+
+        assert plan.profile_dirs is None
+        files = plan.collect(tmp_path / "traces")
+        assert files is not None and len(files) == 1
+
+    def test_mixed_redo_preserves_the_sibling_path_and_uses_validated_case_ids(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        sibling = Path(" sibling profile ")
+        redo = tmp_path / "openclaw-profiles" / "case-a"
+        for profile, case, session in [(sibling, "case-b", "retained"), (redo, "case-a", "after")]:
+            sessions = profile / "agents" / build_openclaw_agent_id(case) / "sessions"
+            sessions.mkdir(parents=True)
+            (sessions / f"{session}.jsonl").write_text(
+                json.dumps({"message": {"role": "assistant", "content": "recorded", "usage": {"input": 5}}}) + "\n",
+                encoding="utf-8",
+            )
+        metadata_path = tmp_path / "run_metadata.json"
+        metadata = {
+            "started_at_ns": 1,
+            "ended_at_ns": 2,
+            "instance_ids": [" case-a ", " case-b ", "invalid\ncase"],
+            "session_ids": {" case-a ": " after ", " case-b ": " retained ", "invalid\ncase": "ignored"},
+            "openclaw_profile_dirs": {"case-a": "invalid\x00", "case-b": str(sibling)},
+        }
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        plan = TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
+        assert plan.profile_dirs == [sibling, redo]
+        assert plan.instance_ids == {"case-a", "case-b"}
+        files = plan.collect(tmp_path / "traces")
+        assert files is not None and len(files) == 2
+        payloads = [json.loads(path.read_bytes()) for path in files]
+        assert {payload["issue_id"]: payload["session_id"] for payload in payloads} == {
+            "case-a": "after",
+            "case-b": "retained",
+        }
+
+    @pytest.mark.parametrize(
+        ("field", "conflicting", "message"),
+        [
+            ("session_ids", {"case-a": "s1", " case-a ": "s2"}, "Duplicate OpenClaw instance"),
+            ("session_ids", {"case-a": "s1", "case-b": " s1 "}, "belongs to multiple instances"),
+            (
+                "openclaw_profile_dirs",
+                {"case-a": "profile-1", " case-a ": "profile-2"},
+                "Duplicate OpenClaw profile mapping",
+            ),
+        ],
+    )
+    def test_metadata_rejects_ambiguous_normalized_mappings(
+        self, tmp_path: Path, field: str, conflicting: dict[str, str], message: str
+    ) -> None:
+        path = tmp_path / "run_metadata.json"
+        metadata = {"started_at_ns": 1, "ended_at_ns": 2, "session_ids": {"case-a": "s1"}, field: conflicting}
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        with pytest.raises(ExtractionError, match=message):
+            TraceCollectionPlan.resolve(run_metadata_path=path)
+
+    def test_explicit_profiles_dir_accepts_string(self, tmp_path):
+        profiles_dir = tmp_path / "openclaw-profiles"
+
+        plan = TraceCollectionPlan.resolve(start="1", end="2", openclaw_profiles_dir=str(profiles_dir))
+
+        assert plan.profiles_root == profiles_dir
+
+    @pytest.mark.parametrize("bad_id", ["   ", "case\n", "sess\x00"])
+    def test_invalid_session_metadata_is_ignored(self, tmp_path, bad_id):
+        metadata_path = tmp_path / "run_metadata.json"
+        metadata = {"started_at_ns": 1, "ended_at_ns": 2, "session_ids": {"case-a": bad_id}}
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        with pytest.raises(ExtractionError, match="requires session_ids"):
+            TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
+
+    def test_metadata_ids_are_trimmed(self, tmp_path):
+        metadata_path = tmp_path / "run_metadata.json"
+        metadata = {
+            "started_at_ns": 1,
+            "ended_at_ns": 2,
+            "instance_ids": [" case-a "],
+            "session_ids": {" case-a ": " sess-new "},
+        }
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        plan = TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
+
+        assert plan.instance_ids == {"case-a"}
+        assert plan.session_ids == {"sess-new"}
+
     def test_explicit_profiles_dir_overrides_default(self, tmp_path):
         metadata_path = tmp_path / "run_metadata.json"
         profiles_dir = tmp_path / "custom-profiles"
