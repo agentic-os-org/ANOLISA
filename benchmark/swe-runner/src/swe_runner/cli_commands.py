@@ -159,6 +159,10 @@ def run_instances_command(
         seed=seed,
     )
     run_dir = settings.output.output_dir
+    # A read-only preflight keeps rejected output directories untouched.  The
+    # check is repeated after ownership is acquired because another process
+    # may start between the preflight and lock acquisition.
+    RunOutputStore(run_dir).check_resume(settings.agent.name)
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
         lock = (run_dir / ".run.lock").open("a+b")
@@ -171,7 +175,8 @@ def run_instances_command(
             raise CommandUsageError(f"A run is already using {run_dir}; retry after it finishes") from exc
         except OSError as exc:
             raise CommandUsageError(f"Cannot lock {run_dir}: {exc}") from exc
-        # Hold ownership before checking resume state or truncating the log.
+        # The authoritative check must run under the lock to close the race
+        # with a concurrent writer that passed the read-only preflight.
         RunOutputStore(run_dir).check_resume(settings.agent.name)
         setup_logging(run_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
         return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()

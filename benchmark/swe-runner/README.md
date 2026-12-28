@@ -241,6 +241,13 @@ exiting so a resume can skip them without losing their trace bindings.
 Queued cases that never started do not count as attempts. A hard process
 kill or an unwritable metadata file can still leave the record incomplete.
 
+Each output directory has a `.run.lock` ownership file. The runner performs a
+read-only resume check before creating that file, then repeats the authoritative
+agent and saved-artifact check after acquiring the nonblocking lock. A concurrent
+run targeting the same directory receives a retryable error and does not truncate
+the existing log or create a new lock as a side effect of a rejected preflight.
+Keep one output directory per agent and retry after the active owner exits.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.
