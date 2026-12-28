@@ -448,6 +448,31 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         self.assertIn("must not contain newlines", proc.stdout)
         self.assertNotIn("All dependencies are installed!", proc.stdout)
 
+    def test_control_char_kernel_build_dir_is_rejected(self) -> None:
+        for name in ("bad\rINJECTED", "bad\x1b[31mINJECTED", "bad\tINJECTED"):
+            with self.subTest(name=name):
+                def setup(root: Path, _build: Path, dirname: str = name) -> None:
+                    build = root / dirname
+                    build.mkdir()
+                    (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+                proc = self._run_check_env(setup, kernel_build_dir=name)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(
+                    "must not contain newlines or control characters", proc.stdout
+                )
+                self.assertNotIn("INJECTED", proc.stdout)
+                self.assertNotIn("All dependencies are installed!", proc.stdout)
+
+    def test_missing_control_char_kernel_build_dir_is_rejected_before_lookup(self) -> None:
+        proc = self._run_check_env(
+            lambda _root, _build: None, kernel_build_dir="missing\rINJECTED"
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("must not contain newlines or control characters", proc.stdout)
+        self.assertNotIn("INJECTED", proc.stdout)
+        self.assertNotIn("(not found)", proc.stdout)
+
     def test_backslash_kernel_build_dir_is_printed_literally(self) -> None:
         seen: dict = {}
 
