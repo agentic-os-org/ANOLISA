@@ -907,6 +907,10 @@ When scanning existing traces, the command stops if it cannot list the root
 or inspect a case directory. Previous CSVs stay in place. Restore access to
 the reported path and rerun the command. An empty directory is still valid.
 
+Keep `trace_details/` and `trace_metrics/` as regular directories. The exporter
+rejects symbolic links and junctions there to avoid replacing another report's
+CSVs. To relocate a report, link the whole analysis directory instead.
+
 The exporter finishes writing all CSVs before replacing the previous report.
 Close any program locking a report file before rerunning. If publication fails,
 the exporter tries to restore the previous CSVs. If a file cannot be restored,

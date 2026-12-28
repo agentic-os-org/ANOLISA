@@ -217,8 +217,14 @@ def _publish_csvs(staged: Path, output: Path) -> None:
     """Roll back ordinary publication failures while the writer holds the lock."""
     details = output / "trace_details"
     metrics = output / "trace_metrics"
-    details.mkdir(exist_ok=True)
-    metrics.mkdir(exist_ok=True)
+    # Only the output root is locked. A linked child could belong to a
+    # different report whose CSVs we would retire as stale below.
+    for folder in (details, metrics):
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            if not stat.S_ISDIR(folder.lstat().st_mode) or folder.is_junction():
+                raise OSError(f"Expected a local report directory: {folder}") from None
     summary = output / "trace_summary.csv"
     model_summary = output / "trace_model_summary.csv"
     metrics_csv = metrics / "trace_metrics.csv"
