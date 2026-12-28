@@ -65,7 +65,11 @@ class TestOpenClawHttpErrorJsonExtraction(unittest.TestCase):
             ('{"msg": "Top-level msg field"}', "Top-level msg field"),
             ('{"description": "Top-level description"}', "Top-level description"),
             ('{"request_id": "req-987654321"}', "req-987654321"),
-            ('{"error": "rate_limited"}', '{"error": "rate_limited"}'),
+            ('{"error": "rate_limited"}', "rate_limited"),
+            ('{"error": "模型不可用"}', "模型不可用"),
+            ('{"error": ""}', '{"error": ""}'),
+
+
             ('["bad", "payload"]', '["bad", "payload"]'),
             ("null", "null"),
             ('{"code": "InvalidParameter", "detail": "模型不可用"}', '{"code": "InvalidParameter", "detail": "模型不可用"}'),
@@ -76,6 +80,8 @@ class TestOpenClawHttpErrorJsonExtraction(unittest.TestCase):
                 self.assertEqual(self.ioc.extract_error_message(body), expected)
         long_plain = "  " + ("upstream-gateway-error-" * 40) + "  "
         self.assertEqual(self.ioc.extract_error_message(long_plain), long_plain.strip()[:500])
+        long_error = json.dumps({"error": "e" * 700})
+        self.assertEqual(self.ioc.extract_error_message(long_error), "e" * 500)
         long_json = json.dumps({"detail": "z" * 700})
         self.assertEqual(self.ioc.extract_error_message(long_json), long_json[:500])
 
