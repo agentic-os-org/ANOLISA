@@ -27,7 +27,7 @@ from swe_runner.agents import input_manifest as agents_input_manifest
 from swe_runner.agents import registry
 from swe_runner.agents.input_manifest import CollectedInputManifest, collect_input_manifest
 from swe_runner.agents.lifecycle import PreparedAgentRun
-from swe_runner.agents.openclaw.input_manifest import collect_openclaw_input_manifest
+from swe_runner.agents.openclaw.input_manifest import _normalize_text, collect_openclaw_input_manifest
 from swe_runner.common.models import AgentConfig, Settings, SWEInstance
 from swe_runner.run.io import input_manifest as io_input_manifest
 from swe_runner.run.io.input_manifest import build_input_manifest, write_input_manifest
@@ -225,6 +225,18 @@ def test_openclaw_collector_ignores_blank_and_nul_paths_without_scanning_cwd_and
     assert oc_collected.files["openclaw_agents"] == {"path": None, "exists": False}
     assert oc_collected.sections["openclaw"]["workspace_root"] == str(tmp_path / "ws-root")
     assert oc_collected.sections["openclaw"]["config_redacted"] is None
+
+
+@pytest.mark.parametrize("bad_value", ["prof\x85ile", "prof\u200bile", "prof\ufeffile", "prof\u2028ile", "prof\u202eile"])
+def test_openclaw_manifest_rejects_unicode_control_metadata(bad_value: str) -> None:
+    assert _normalize_text(bad_value) is None
+
+
+def test_non_openclaw_control_only_metadata_does_not_emit_manifest(tmp_path: Path) -> None:
+    prepared = _make_prepared(tmp_path, agent_name="cosh", metadata={"openclaw_profile": "\x01"})
+    collected = collect_openclaw_input_manifest(prepared, prepared.metadata)
+    assert collected.files == {}
+    assert collected.sections == {}
 
 
 def test_build_and_write_input_manifest_protects_provenance_cache_fallback_and_atomic_write(

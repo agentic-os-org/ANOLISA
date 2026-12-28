@@ -50,6 +50,12 @@ def test_collect_result_metadata_extracts_openclaw_fields() -> None:
     }
 
 
+@pytest.mark.parametrize("bad_path", [" /tmp/profile\x85", " /tmp/profile\u200b", " /tmp/profile\ufeff"])
+def test_collect_result_metadata_drops_invalid_openclaw_profile_path(bad_path: str) -> None:
+    collected = collect_result_metadata({"openclaw_profile_dir": bad_path})
+    assert "openclaw_profile_dirs" not in collected.run_metadata_mappings
+
+
 def test_collect_result_metadata_keeps_input_mapping_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     def mutator(metadata: Mapping[str, object]) -> CollectedMetadata:
         with pytest.raises(TypeError):
