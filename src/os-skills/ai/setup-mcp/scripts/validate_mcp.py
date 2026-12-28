@@ -388,7 +388,7 @@ def merge(json_str, config_path):
 def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     """Read the current settings only after the preceding writer has finished."""
     existing = {}
-    backup_path = None
+    needs_backup = False
     try:
         config_stat = os.stat(config_path)
     except OSError as e:
@@ -432,15 +432,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             print(f"ERROR: Cannot decode {config_path} as UTF-8: {e}", file=sys.stderr)
             sys.exit(1)
         except json.JSONDecodeError as e:
-            # Recoverable -- the caller can repair the JSON -- but the
-            # rewrite still replaces it, so preserve the raw bytes privately
-            # (`0600` from creation) and atomically via `os.replace` so a
-            # pre-existing `.bak` symlink cannot be overwritten with secrets.
-            # Validate the backup slot now, but defer writing until the new
-            # config is staged and synced so failed writes do not block retry.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
-            backup_path = f"{config_path}.bak"
-            _ensure_backup_writable(config_path, backup_path)
+            needs_backup = True
         except OSError as e:
             print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
             sys.exit(1)
@@ -454,6 +447,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     # lenient policy as an unparseable config file: warn and start fresh.
     if not isinstance(existing.get("mcpServers"), dict):
         if "mcpServers" in existing:
+            needs_backup = True
             print(f"WARNING: mcpServers in {config_path} is not an object; resetting it",
                   file=sys.stderr)
         existing["mcpServers"] = {}
@@ -462,6 +456,9 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     if "mcp" in new and isinstance(new["mcp"], dict):
         if not isinstance(existing.get("mcp"), dict):
             if "mcp" in existing:
+                # The validator treats a null mcp as unset.
+                if existing["mcp"] is not None:
+                    needs_backup = True
                 print(
                     f"WARNING: mcp in {config_path} is not an object; resetting it",
                     file=sys.stderr,
@@ -477,6 +474,13 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             file=sys.stderr,
         )
         sys.exit(1)
+
+    # A section reset can discard data even when the rest of the JSON parsed.
+    # Both resets share the same private backup. Check its path now and
+    # publish the original bytes only after the new settings have synced.
+    backup_path = f"{config_path}.bak" if needs_backup else None
+    if backup_path is not None:
+        _ensure_backup_writable(config_path, backup_path)
 
     # Pre-serialize before staging or replacing so a RecursionError on a
     # parsable-but-deep structure fails cleanly with no .tmp or .bak left behind.
@@ -528,6 +532,10 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                 print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
                 sys.exit(1)
         try:
+            # Replacing a .bak symlink can redirect the config path itself.
+            # Use the same rollback as a failed rename before changing the target.
+            if previous_backup_symlink is not None and not os.path.samefile(config_path, target):
+                raise OSError("replacing the backup changed the config path")
             os.replace(staging, target)
             staging = None
         except OSError:
