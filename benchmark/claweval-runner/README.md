@@ -532,7 +532,12 @@ On a mismatch it leaves the trace ungraded and reports `grader_rc_75`.
 Restore the selected file and use `--resume-from DIR --retry-failed`
 to rerun affected trials, or start a new batch for the new revision.
 
-Imported helpers and other external fixtures are outside its scope.
+For variants that assign a base class with `load_peer_grader("task_id")`,
+the digest also covers that peer's `grader.py` in the ClawEval checkout.
+The worker checks both files before and after loading. Start a new batch
+for retained variants whose checkpoint only hashed the entry file.
+Standalone graders keep their existing digests. Dynamic loads, other
+imported helpers and external fixtures are outside this check.
 Check other unrecorded inputs before the first resume, since the next
 checkpoint records them as the baseline.
 

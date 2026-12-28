@@ -1807,6 +1807,57 @@ def test_resume_matches_the_selected_grader(tmp_path: Path, by_id: bool) -> None
     assert pending() == [2]
 
 
+def test_resume_checks_the_inherited_grader(tmp_path, monkeypatch):
+    from ce_runner import _common
+
+    monkeypatch.setattr(_common, "_REPO_DIR", tmp_path)
+    task = _make_task_dir(tmp_path / "custom", "alias", "T002")
+    (task / "grader.py").write_text(
+        "from claw_eval.graders.base import load_peer_grader\n"
+        '_Base = load_peer_grader("T001")\n',
+        encoding="utf-8",
+    )
+    peer = tmp_path / "claw-eval" / "tasks" / "T001" / "grader.py"
+    peer.parent.mkdir(parents=True)
+    original = b"raise AssertionError('selection must not import the grader')\n"
+    peer.write_bytes(original)
+
+    def metadata():
+        return batch_runner._collect_task_inputs([str(task)])[2]
+
+    checkpoint = Path(
+        batch_resume.write_batch_checkpoint(
+            tmp_path,
+            [_trial_entry("T002", 1)],
+            task_meta=metadata(),
+            trials_per_task=2,
+            chunk_size=1,
+            n_chunks=1,
+        )
+    )
+    saved = checkpoint.read_bytes()
+
+    def pending():
+        return batch_resume.load_resume_state(
+            tmp_path, ["T002"], 2, task_meta=metadata(), retry_failed=True
+        )[1]["T002"]
+
+    # A custom task root does not change load_peer_grader's default.
+    sibling = task.parent / "T001" / "grader.py"
+    sibling.parent.mkdir()
+    sibling.write_bytes(b"unrelated")
+    assert pending() == [2]
+    peer.write_bytes(b"credit = 0.25\n")
+    with pytest.raises(ValueError, match="Grader mismatch for T002"):
+        pending()
+    peer.unlink()
+    with pytest.raises(ValueError, match="Grader mismatch for T002"):
+        pending()
+    assert checkpoint.read_bytes() == saved
+    peer.write_bytes(original)
+    assert pending() == [2]
+
+
 def test_changed_definition_can_replace_discarded_errors_only(tmp_path):
     task = _make_task_dir(tmp_path / "tasks", "T001", "T001")
     _, _, original = batch_runner._collect_task_inputs([str(task)])

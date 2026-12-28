@@ -33,7 +33,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import inspect
 import json
@@ -90,7 +89,11 @@ class _GraderChanged(RuntimeError):
 
 def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
     """Compile the exact bytes checked against the batch checkpoint."""
-    from ce_runner._common import task_grader_digest, task_grader_path
+    from ce_runner._common import (
+        grader_source_digest,
+        task_grader_digest,
+        task_grader_path,
+    )
 
     path = task_grader_path(directory, task_id)
     changed = _GraderChanged(
@@ -108,9 +111,10 @@ def _load_batch_grader(directory: Path, task_id: str, expected: str) -> Any:
         raise ImportError(f"Cannot load grader module from {path}")
     try:
         source = spec.loader.get_data(str(path))
+        digest = grader_source_digest(source)
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise changed from exc
-    if hashlib.sha256(source).hexdigest() != expected:
+    if digest != expected:
         raise changed
 
     # Mirror the pinned registry's class lookup without reopening the source.

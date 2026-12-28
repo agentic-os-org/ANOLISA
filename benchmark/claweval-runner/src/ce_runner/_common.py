@@ -20,6 +20,7 @@ circular import issues.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -382,8 +383,50 @@ def task_grader_digest(directory: Path, task_id: str) -> str | None:
     grader = task_grader_path(directory, task_id)
     if not grader.is_file():
         return None
-    with grader.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+    return grader_source_digest(grader.read_bytes())
+
+
+def grader_source_digest(source: bytes) -> str:
+    """Include the pinned variants' literal peer loads without importing tasks."""
+    entry = hashlib.sha256(source)
+    if b"load_peer_grader" not in source:
+        return entry.hexdigest()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        # Leave diagnostics for an invalid grader to the grading worker.
+        return entry.hexdigest()
+
+    # The default in claw_eval.graders.base is relative to its own checkout,
+    # even when --tasks-dir points at a different collection of wrappers.
+    tasks = (_REPO_DIR / "claw-eval" / "src").resolve().parent / "tasks"
+    peers = []
+    for statement in tree.body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        call = statement.value
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "load_peer_grader"
+            and not call.keywords
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Constant)
+            and isinstance(call.args[0].value, str)
+        ):
+            continue
+        peer = tasks / validate_task_id(call.args[0].value) / "grader.py"
+        if not peer.resolve().is_relative_to(tasks.resolve()):
+            raise ValueError(
+                f"Peer grader outside the ClawEval tasks directory: {peer}"
+            )
+        if peer.is_file():
+            peers.append(b"\x01" + hashlib.sha256(peer.read_bytes()).digest())
+        else:
+            peers.append(b"\x00")
+    if not peers:
+        return entry.hexdigest()
+    return hashlib.sha256(entry.digest() + b"".join(peers)).hexdigest()
 
 
 def task_agent_id(task_id: str) -> str:

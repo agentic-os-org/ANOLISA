@@ -571,6 +571,44 @@ def test_cli_loads_current_grader_source(
     assert cache.read_bytes() == cached
 
 
+def test_batch_checks_peer_before_and_after_loading(
+    grader_module, tmp_path, monkeypatch
+):
+    from ce_runner import _common
+
+    monkeypatch.setattr(_common, "_REPO_DIR", tmp_path)
+    peer = tmp_path / "claw-eval" / "tasks" / "T002" / "grader.py"
+    peer.parent.mkdir(parents=True)
+    peer.write_bytes(b"credit = 1.0\n")
+    task = tmp_path / "T001"
+    task.mkdir()
+    (task / "grader.py").write_text(
+        "from claw_eval.graders.base import load_peer_grader\n"
+        '_Base = load_peer_grader("T002")\n'
+        "class Local(_Base): pass\n",
+        encoding="utf-8",
+    )
+    loads = []
+
+    def load(task_id):
+        loads.append(task_id)
+        peer.write_bytes(b"credit = 0.5\n")
+        return base.AbstractGrader
+
+    base = ModuleType("claw_eval.graders.base")
+    base.AbstractGrader = type("AbstractGrader", (), {})
+    base.load_peer_grader = load
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    expected = _common.task_grader_digest(task, "T001")
+    for _ in range(2):
+        with pytest.raises(grader_module._GraderChanged):
+            grader_module._load_batch_grader(task, "T001", expected)
+    assert loads == ["T002"]
+    updated = _common.task_grader_digest(task, "T001")
+    assert grader_module._load_batch_grader(task, "T001", updated)
+    assert loads == ["T002", "T002"]
+
+
 @pytest.mark.parametrize("change", ["edit", "remove", "appear", "during_load", "post_remove", "swap", "unchanged"])
 def test_batch_grader_revision(
     grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch, change: str,
